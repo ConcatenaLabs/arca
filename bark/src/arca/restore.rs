@@ -320,6 +320,85 @@ fn unix_now() -> u64 {
 /// the median time its hold ends ([`Wallet::spent_elsewhere`]).
 const SPENT_ELSEWHERE: &str = "spent_elsewhere";
 
+/// Whether served entry `e`'s record matches the held coin `c` (an
+/// empty-record batch/history entry carries no distinct record to conflict
+/// with `c`, and `restore_given` checks owner signatures against `c`).
+/// For round leaves (`CoinRecord::Leaf` / `CoinRecord::Accumulator`), compares
+/// the decoded [`NewRecord`] identity so re-signed exit authorisations still
+/// match the same leaf while any different leaf served under `c.leaf_id` is
+/// rejected.
+fn entry_matches_held(e: &Value, c: &super::store::CoinRow) -> bool {
+	let raw = e["record"].as_str().unwrap_or("");
+	if raw.is_empty() {
+		return true;
+	}
+	let Ok(bytes) = unhex(raw) else { return false };
+	if c.record.is_empty() {
+		return false;
+	}
+	if c.record == bytes {
+		return true;
+	}
+	let Ok(held_rec) = CoinRecord::from_bytes(&c.record) else { return false };
+	if held_rec.to_bytes().ok().as_deref() == Some(bytes.as_slice()) {
+		return true;
+	}
+	let Ok(served_rec) = CoinRecord::from_bytes(&bytes) else { return false };
+	match (NewRecord::of_coin(&held_rec), NewRecord::of_coin(&served_rec)) {
+		(Some((held_new, _, _)), Some((served_new, _, _))) => served_new == held_new,
+		_ => false,
+	}
+}
+
+/// Canonical JSON representation for exact-entry deduplication, independent of
+/// object key order.
+fn canonical_json(v: &Value) -> String {
+	match v {
+		Value::Object(map) => {
+			let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+			let mut out = String::from("{");
+			for (i, (k, val)) in sorted.into_iter().enumerate() {
+				if i > 0 {
+					out.push(',');
+				}
+				out.push_str(&serde_json::to_string(k).expect("string"));
+				out.push(':');
+				out.push_str(&canonical_json(val));
+			}
+			out.push('}');
+			out
+		},
+		Value::Array(arr) => {
+			let mut out = String::from("[");
+			for (i, val) in arr.iter().enumerate() {
+				if i > 0 {
+					out.push(',');
+				}
+				out.push_str(&canonical_json(val));
+			}
+			out.push(']');
+			out
+		},
+		_ => v.to_string(),
+	}
+}
+
+/// Appends `other["given"]` items onto `base["given"]`, so `restore_given`
+/// processes all distinct entries for one held coin in a single call
+/// (participations before transfers).
+fn merge_given(base: &mut Value, other: &Value) {
+	let Some(more) = other["given"].as_array() else { return };
+	if more.is_empty() {
+		return;
+	}
+	if !base["given"].is_array() {
+		base["given"] = Value::Array(vec![]);
+	}
+	if let Some(arr) = base["given"].as_array_mut() {
+		arr.extend(more.iter().cloned());
+	}
+}
+
 impl Wallet {
 	/// After the operator refused a spend of this store's because coin
 	/// `leaf` of the wallet's own is spent already (`double_spend`), by
@@ -759,11 +838,6 @@ impl Wallet {
 			return Err(format!("a leaf of another key: the record's owner key {} is not the key this wallet derives from its owner nonce {} ({})",
 				owner, hex(&nonce), mine));
 		}
-		if let Some(n) = self.store.nonce(&nonce).map_err(|e| e.to_string())? {
-			if n.leaf_id.as_deref().is_some_and(|l| l != id) {
-				return Err(format!("a second coin for the single-use key {} (the wallet holds {})", owner, n.leaf_id.unwrap_or_default()));
-			}
-		}
 		if kind_of(&served) != kind {
 			return Err(format!("the server names it a {}, its record a {}", kind, kind_of(&served)));
 		}
@@ -791,6 +865,19 @@ impl Wallet {
 		}
 		self.take_served_bases(e);
 		let a = self.checked_as_held(&record, &owner, &nonce, now)?;
+		let actual = a.valid.id.to_string();
+		if id != actual {
+			let served_id = if id.is_empty() { "<empty>" } else { &id };
+			return Err(format!("the server names the coin {}, its record makes it {}", served_id, actual));
+		}
+		if let Some(n) = self.store.nonce(&nonce).map_err(|e| e.to_string())? {
+			if n.leaf_id.as_deref().is_some_and(|l| l != actual) {
+				return Err(format!("a second coin for the single-use key {} (the wallet holds {})", owner, n.leaf_id.unwrap_or_default()));
+			}
+		}
+		if self.store.coin(&actual).map_err(|e| e.to_string())?.is_some() {
+			return Err(format!("coin {} is already held", actual));
+		}
 		let (mut state, mut note) = if a.all_final() { ("live", String::new()) } else { ("pending", format!("waiting: {}", a.waiting())) };
 		// A lock served to its payee is held apart from the spendable coins,
 		// as the mailbox holds it ([`super::lock`]).
@@ -814,11 +901,11 @@ impl Wallet {
 				s.put_nonce(&nonce, &owner.serialize(), "restored")?;
 			}
 			s.put_coin(&row)?;
-			s.use_nonce(&nonce, &id)
+			s.use_nonce(&nonce, &actual)
 		}).map_err(|e| e.to_string())?;
 		if matches!(record, CoinRecord::Transfer(_)) {
-			if let Err(err) = self.keep_coin_head(&id, &entry_head) {
-				let _ = self.store.refused(&format!("the head of restored coin {}", id), &err.to_string());
+			if let Err(err) = self.keep_coin_head(&actual, &entry_head) {
+				let _ = self.store.refused(&format!("the head of restored coin {}", actual), &err.to_string());
 			}
 		} else if !e["batch"]["signer_record"].is_null() {
 			let _ = self.witness_record(&e["batch"]["signer_record"], false);
@@ -913,7 +1000,9 @@ impl Wallet {
 		let mut named: BTreeSet<Txid> = BTreeSet::new();
 		let mut batches: BTreeSet<(String, u32)> = BTreeSet::new();
 		for e in entries {
-			if self.store.coin(e["leaf_id"].as_str().unwrap_or(""))?.is_none() && !(catching_up && self.drew_nonce_of(e)?) {
+			if self.store.coin(e["leaf_id"].as_str().unwrap_or(""))?.is_none_or(|c| !entry_matches_held(e, &c))
+				&& !(catching_up && self.drew_nonce_of(e)?)
+			{
 				named.extend(Self::served_bases(e).iter().filter_map(|t| Txid::from_str(t).ok()));
 				for g in e["given"].as_array().into_iter().flatten() {
 					for f in g["participation"]["forfeits"].as_array().into_iter().flatten() {
@@ -931,24 +1020,39 @@ impl Wallet {
 		}
 		self.chain.read_ahead_of(&named.into_iter().collect::<Vec<_>>(), &[]);
 
-		// Every coin served with a record, checked; the same leaf served twice
-		// is looked at once, its first copy.
-		let mut seen = BTreeSet::new();
+		// Every coin served with a record, checked; exact duplicate entries
+		// are looked at once, their first copy. Deduplicate only identical
+		// complete entries so a failed forged entry with wrong owner or batch
+		// reference cannot suppress a later valid entry with the same
+		// `(leaf_id, record)`.
+		let mut seen: BTreeSet<String> = BTreeSet::new();
+		// Distinct matching entries for already-held coins on catch-up,
+		// grouped by leaf_id with their `given` arrays merged so an empty-record
+		// stub cannot shadow a record-bearing entry carrying a co-signed transfer.
+		let mut held_matching: BTreeMap<String, (Value, super::store::CoinRow)> = BTreeMap::new();
 		// Coins this store holds that another store of the mnemonic gave up.
 		let mut elsewhere: BTreeMap<String, Taken> = BTreeMap::new();
 		for e in entries {
 			let id = e["leaf_id"].as_str().unwrap_or("").to_string();
-			if !seen.insert(id.clone()) {
+			if !seen.insert(canonical_json(e)) {
 				not_recovered.push(missed(&id, "the server serves this leaf twice: the wallet looked at its first copy alone"));
 				continue;
 			}
 			if let Some(c) = self.store.coin(&id)? {
-				if catching_up && matches!(c.state.as_str(), "live" | "pending") && self.given_elsewhere(e)? {
-					if let Some(coin) = self.held_valid(&c, now) {
-						elsewhere.insert(id, Taken { entry: e.clone(), coin });
+				if entry_matches_held(e, &c) {
+					if let Some(t) = taken.get_mut(&id) {
+						merge_given(&mut t.entry, e);
+						not_recovered.push(missed(&id, "the server serves this leaf twice: the wallet looked at its first copy alone"));
+						continue;
 					}
+					if catching_up && matches!(c.state.as_str(), "live" | "pending") {
+						match held_matching.get_mut(&id) {
+							Some((combined, _)) => merge_given(combined, e),
+							None => { held_matching.insert(id, (e.clone(), c)); },
+						}
+					}
+					continue;
 				}
-				continue;
 			}
 			// A coin under a nonce this store drew is its own mailbox's to
 			// take, with its arrival; a catch-up takes the other stores'.
@@ -957,9 +1061,10 @@ impl Wallet {
 			}
 			match self.restore_coin(e, &mut trees, now) {
 				Ok(Some((row_state, coin))) => {
-					restored.push(json!({"leaf_id": id, "kind": e["kind"], "asset": coin.asset.to_string(), "value": coin.value.to_string(),
+					let actual = coin.id.to_string();
+					restored.push(json!({"leaf_id": actual, "kind": e["kind"], "asset": coin.asset.to_string(), "value": coin.value.to_string(),
 						"state": row_state}));
-					taken.insert(id, Taken { entry: e.clone(), coin });
+					taken.insert(actual, Taken { entry: e.clone(), coin });
 				},
 				Ok(None) => {},
 				Err(why) => {
@@ -968,6 +1073,13 @@ impl Wallet {
 					}
 					not_recovered.push(missed(&id, why));
 				},
+			}
+		}
+		for (id, (merged, c)) in held_matching {
+			if self.given_elsewhere(&merged)? {
+				if let Some(coin) = self.held_valid(&c, now) {
+					elsewhere.insert(id, Taken { entry: merged, coin });
+				}
 			}
 		}
 
@@ -1154,9 +1266,19 @@ impl Wallet {
 		Ok(false)
 	}
 
-	/// Whether this store drew the owner nonce served coin `e` names.
+	/// Whether this store drew the owner nonce of served coin `e`: derived from
+	/// the decoded `CoinRecord` when `e["record"]` is non-empty, falling back
+	/// to JSON `owner_nonce` only when `e["record"]` is empty.
 	fn drew_nonce_of(&self, e: &Value) -> Result<bool, Error> {
-		let Ok(nonce) = unhex32(e["owner_nonce"].as_str().unwrap_or("")) else { return Ok(false) };
+		let raw = e["record"].as_str().unwrap_or("");
+		let nonce = if raw.is_empty() {
+			let Ok(n) = unhex32(e["owner_nonce"].as_str().unwrap_or("")) else { return Ok(false) };
+			n
+		} else {
+			let Ok(bytes) = unhex(raw) else { return Ok(false) };
+			let Ok(record) = CoinRecord::from_bytes(&bytes) else { return Ok(false) };
+			owner_of(&record).1
+		};
 		Ok(self.store.nonce(&nonce)?.is_some())
 	}
 
@@ -1650,14 +1772,35 @@ impl Wallet {
 	/// those the store does not hold, in place of any list kept before.
 	fn keep_history(&self, history: &[Value]) -> Result<(), Error> {
 		let ids = self.store.coin_ids()?;
-		let left: Vec<Value> = history.iter().filter(|e| !ids.contains(e["leaf_id"].as_str().unwrap_or(""))).cloned().collect();
+		let mut left = vec![];
+		let mut history_ids = vec![];
+		for e in history {
+			let id = e["leaf_id"].as_str().unwrap_or("");
+			if ids.contains(id) {
+				match self.store.coin(id)? {
+					Some(c) if entry_matches_held(e, &c) => continue,
+					Some(_) => {
+						// Keep mismatched entry in RESTORE_HISTORY so restore_history
+						// still refuses it, while keeping the held coin's id out of
+						// RESTORE_HISTORY_IDS so catch-up continues syncing the held coin.
+						left.push(e.clone());
+					},
+					None => {
+						left.push(e.clone());
+						history_ids.push(e["leaf_id"].clone());
+					},
+				}
+			} else {
+				left.push(e.clone());
+				history_ids.push(e["leaf_id"].clone());
+			}
+		}
 		if left.is_empty() {
 			// The list and its ids together, so a program stopped between the
 			// two never leaves ids with no list.
 			self.store.delete_metas(&[RESTORE_HISTORY, RESTORE_HISTORY_IDS])
 		} else {
-			let ids: Vec<Value> = left.iter().map(|e| e["leaf_id"].clone()).collect();
-			self.store.set_metas(&[(RESTORE_HISTORY, Value::Array(left).to_string()), (RESTORE_HISTORY_IDS, Value::Array(ids).to_string())])
+			self.store.set_metas(&[(RESTORE_HISTORY, Value::Array(left).to_string()), (RESTORE_HISTORY_IDS, Value::Array(history_ids).to_string())])
 		}
 	}
 
@@ -1896,14 +2039,18 @@ impl Wallet {
 		// given up later: those are settled in the next round, until a round
 		// brings in nothing, so none leaves the list unsettled.
 		loop {
-			let (mut held, mut unheld) = (vec![], vec![]);
+			let mut held: BTreeMap<String, (Value, super::store::CoinRow)> = BTreeMap::new();
+			let mut unheld = vec![];
 			// One read of the ids held for the whole list, which a long history
 			// makes hundreds of coins; each coin held is read then.
 			let ids = self.store.coin_ids()?;
 			for e in rest {
 				let id = e["leaf_id"].as_str().unwrap_or("");
-				match if ids.contains(id) { self.store.coin(id)? } else { None } {
-					Some(c) => held.push((e, c)),
+				match if ids.contains(id) { self.store.coin(id)?.filter(|c| entry_matches_held(&e, c)) } else { None } {
+					Some(c) => match held.get_mut(&c.leaf_id) {
+						Some((combined, _)) => merge_given(combined, &e),
+						None => { held.insert(c.leaf_id.clone(), (e, c)); },
+					},
 					None => unheld.push(e),
 				}
 			}
@@ -1911,10 +2058,10 @@ impl Wallet {
 			if held.is_empty() {
 				return Ok((rest, notes));
 			}
-			let wanted: BTreeSet<[u8; 32]> = held.iter().map(|(_, c)| c.owner_nonce).collect();
+			let wanted: BTreeSet<[u8; 32]> = held.values().map(|(_, c)| c.owner_nonce).collect();
 			let spenders = self.held_spenders(&wanted, &BTreeSet::new(), now)?;
 			let mut settled = 0;
-			for (e, c) in held {
+			for (_, (e, c)) in held {
 				if !matches!(c.state.as_str(), "live" | "pending" | "sending") {
 					continue;
 				}
@@ -2689,7 +2836,45 @@ impl Wallet {
 			let Ok(nonce) = unhex32(w["nonce"].as_str().unwrap_or("")) else { continue };
 			let (Some(vout), Some(index)) = (o["batch_vout"].as_u64(), o["leaf_index"].as_u64()) else { continue };
 			let leaf_id = o["leaf_id"].as_str().unwrap_or("").to_string();
-			let held = self.store.coin(&leaf_id)?;
+			// Derive the coin's actual id from the published tree first so a
+			// forged `o["leaf_id"]` cannot load another held coin's preimage
+			// or drop a verified on-chain leaf.
+			let actual = {
+				let (_, tree) = match self.published_tree(trees, &rtx, vout as u32) {
+					Ok(t) => t,
+					Err(why) => {
+						not_recovered.push(missed(&leaf_id, format!("a new leaf of participation {}: {}", pid, why)));
+						notes.push(json!({"participation": pid, "leaf_id": leaf_id, "note": why}));
+						continue;
+					},
+				};
+				if index as usize >= tree.len() {
+					let why = format!("the published tree of {}:{} has no leaf {}", rtx, vout, index);
+					not_recovered.push(missed(&leaf_id, format!("a new leaf of participation {}: {}", pid, why)));
+					notes.push(json!({"participation": pid, "leaf_id": leaf_id, "note": why}));
+					continue;
+				}
+				let rec = NewRecord::of(tree, index as usize);
+				let leaf_id_res = match &rec {
+					NewRecord::Tree(r) => r.leaf_id().map_err(|e| e.to_string()),
+					NewRecord::Accumulator(r) => r.leaf_id().map_err(|e| e.to_string()),
+				};
+				match leaf_id_res {
+					Ok(id) => id.to_string(),
+					Err(why) => {
+						not_recovered.push(missed(&leaf_id, format!("a new leaf of participation {}: {}", pid, why)));
+						notes.push(json!({"participation": pid, "leaf_id": leaf_id, "note": why}));
+						continue;
+					},
+				}
+			};
+			if leaf_id != actual {
+				let served_id = if leaf_id.is_empty() { "<empty>" } else { &leaf_id };
+				let why = format!("the server names the coin {}, its record makes it {}", served_id, actual);
+				self.store.refused(&format!("participation {} leaf {}", pid, served_id), &why)?;
+				notes.push(json!({"participation": pid, "leaf_id": actual, "served_leaf_id": leaf_id, "note": why}));
+			}
+			let held = self.store.coin(&actual)?;
 			let served_preimage = match &held {
 				Some(c) => NewRecord::of_coin(&Self::record_of(c)?).map(|(_, p, _)| p),
 				None => None,
@@ -2701,9 +2886,9 @@ impl Wallet {
 				Err(why) if why.contains("its preimage has not gone out") => None,
 				Err(why) => {
 					if held.is_none() {
-						not_recovered.push(missed(&leaf_id, format!("a new leaf of participation {}: {}", pid, why)));
+						not_recovered.push(missed(&actual, format!("a new leaf of participation {}: {}", pid, why)));
 					}
-					notes.push(json!({"participation": pid, "leaf_id": leaf_id, "note": why}));
+					notes.push(json!({"participation": pid, "leaf_id": actual, "note": why}));
 					continue;
 				},
 			};
@@ -2729,13 +2914,14 @@ impl Wallet {
 					(record, valid.sign_auths(&key, at), None)
 				},
 			};
+			let held_actual = held.is_some();
 			if p.is_some() {
 				preimage = p;
 			}
-			if held.is_none() {
-				withheld.push(leaf_id.clone());
+			if !held_actual {
+				withheld.push(actual.clone());
 			}
-			news.push((leaf_id.clone(), held.is_some(), nonce, record.clone(), auths.clone(),
+			news.push((actual, held_actual, nonce, record.clone(), auths.clone(),
 				json!({"record": hex(&record.to_bytes()?), "nonce": hex(&nonce),
 				"auths": auths.iter().map(|(s, t)| json!({"signature": hex(s.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()})));
 		}
@@ -2808,5 +2994,1262 @@ impl Wallet {
 			},
 		}
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use elements::secp256k1_zkp::{Keypair, Secp256k1};
+
+	const TEST_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+	/// A wallet in memory connected to `server` and mock node `node`, with
+	/// operator `operator` and genesis `genesis`.
+	fn test_wallet(server: &str, node: &str, genesis: elements::BlockHash, operator: XOnlyPublicKey) -> Wallet {
+		let s = super::super::store::Store::open_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let meta = [
+			("server", server.to_string()),
+			("node_url", node.to_string()),
+			("node_user", "u".to_string()),
+			("node_cookie", String::new()),
+			("account", "0".to_string()),
+			("exit_delay_units", "254".to_string()),
+			("min_exit_delay_units", "254".to_string()),
+			("max_exit_delay_units", "338".to_string()),
+			("chain_name", "elementsregtest".to_string()),
+			("operator", operator.to_string()),
+			("keepers", json!({"keys": [], "required": 0}).to_string()),
+			("anchor_depth", String::new()),
+			("birthday", "1".to_string()),
+			("tip_height", "10".to_string()),
+			("tip_hash", genesis.to_string()),
+			("genesis", genesis.to_string()),
+			("mailbox_key", keys.mailbox().unwrap().x_only_public_key().0.to_string()),
+		];
+		s.set_metas(&meta).unwrap();
+		Wallet::open_in(s, TEST_MNEMONIC, Some("p".into())).unwrap()
+	}
+
+	/// A local JSON-RPC node holding one confirmed, certified board transaction.
+	fn mock_board_node(board_tx: elements::Transaction) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		let txid = board_tx.txid().to_string();
+		let tx_hex = hex(&elements::encode::serialize(&board_tx));
+		let header = elements::BlockHeader {
+			version: 0x20000000,
+			prev_blockhash: elements::BlockHash::all_zeros(),
+			merkle_root: elements::TxMerkleNode::all_zeros(),
+			time: 1_800_000_000,
+			height: 5,
+			ext: Default::default(),
+			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+		};
+		let block_hash = header.block_hash().to_string();
+		let header_hex = hex(&elements::encode::serialize(&header));
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => json!({
+						"chain": "elementsregtest", "blocks": 5, "headers": 5,
+						"bestblockhash": block_hash, "mediantime": 1_800_000_000u64, "initialblockdownload": false,
+					}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" | "getsupervisedassets" => json!([]),
+					"getrawtransaction" => {
+						if call["params"][0].as_str() != Some(txid.as_str()) {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such transaction"}});
+						}
+						if call["params"].get(1) == Some(&json!(true)) {
+							json!({"txid": txid, "hex": tx_hex, "blockhash": block_hash, "confirmations": 1})
+						} else {
+							json!(tx_hex)
+						}
+					},
+					"getblockheader" => {
+						if call["params"].get(1) == Some(&json!(false)) {
+							json!(header_hex)
+						} else {
+							json!({"confirmations": 1, "height": 5, "mediantime": 1_800_000_000u64, "poscertified": true})
+						}
+					},
+					"getblockhash" => json!(block_hash),
+					"gettxout" => json!({"value": 1}),
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		url
+	}
+
+	/// A wallet, a valid on-chain board record derived from its mnemonic, its
+	/// computed leaf id, its owner nonce, and the served JSON entry builder.
+	fn board_fixture() -> (Wallet, [u8; 32], String, Value) {
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let nonce = [0x42u8; 32];
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let board = arca_covenant::BoardRecord {
+			template: Template::Board1,
+			owner,
+			owner_nonce: nonce,
+			operator_nonce: [0x24u8; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			asset,
+			value: 100_000,
+			chain: arca_covenant::Chain::new(genesis),
+			operator: op,
+			landing: None,
+		};
+		let board_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![board.output().txout()],
+		};
+		let actual = board.leaf_id().to_string();
+		let record = CoinRecord::Board(board);
+		let record_hex = hex(&record.to_bytes().unwrap());
+		let node = mock_board_node(board_tx.clone());
+		let server = super::super::wallet::operator_answering(json!({"state": "credited"}));
+		let wallet = test_wallet(&server, &node, genesis, op);
+		let entry = json!({
+			"leaf_id": actual,
+			"kind": "board",
+			"owner": hex(&owner.serialize()),
+			"owner_nonce": hex(&nonce),
+			"record": record_hex,
+			"board": {"txid": board_tx.txid().to_string()},
+		});
+		(wallet, nonce, actual, entry)
+	}
+
+	#[test]
+	fn restore_coin_refuses_mismatched_leaf_id() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, nonce, actual, mut entry) = board_fixture();
+		let fake = "aa".repeat(32);
+		assert_ne!(fake, actual);
+		entry["leaf_id"] = json!(fake);
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let mut trees = BTreeMap::new();
+		let err = w.restore_coin(&entry, &mut trees, now).unwrap_err();
+		assert!(err.contains(&fake) && err.contains(&actual), "error should name both served and computed ids: {}", err);
+		assert_eq!(err, format!("the server names the coin {}, its record makes it {}", fake, actual));
+		assert!(w.store.coin(&actual).unwrap().is_none(), "no coin row written under actual id");
+		assert!(w.store.coin(&fake).unwrap().is_none(), "no coin row written under fake id");
+		assert!(w.store.nonce(&nonce).unwrap().is_none_or(|n| n.leaf_id.is_none()), "no nonce.leaf_id written");
+	}
+
+	#[test]
+	fn restore_coin_refuses_empty_leaf_id() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, nonce, actual, mut entry) = board_fixture();
+		entry["leaf_id"] = json!("");
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let mut trees = BTreeMap::new();
+		let err = w.restore_coin(&entry, &mut trees, now).unwrap_err();
+		assert_eq!(err, format!("the server names the coin <empty>, its record makes it {}", actual));
+		assert!(w.store.coin(&actual).unwrap().is_none(), "no coin row written");
+		assert!(w.store.nonce(&nonce).unwrap().is_none_or(|n| n.leaf_id.is_none()), "no nonce.leaf_id written");
+	}
+
+	#[test]
+	fn restore_coin_accepts_matching_leaf_id() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, nonce, actual, entry) = board_fixture();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let mut trees = BTreeMap::new();
+		let (state, coin) = w.restore_coin(&entry, &mut trees, now).unwrap().expect("restored");
+		assert_eq!(state, "live");
+		assert_eq!(coin.id.to_string(), actual);
+		assert!(w.store.coin(&actual).unwrap().is_some(), "coin row written under actual id");
+		assert_eq!(w.store.nonce(&nonce).unwrap().and_then(|n| n.leaf_id), Some(actual));
+	}
+
+	#[test]
+	fn restore_coin_refuses_second_coin_for_single_use_nonce() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, nonce, actual, entry) = board_fixture();
+		let owner = w.keys.leaf_xonly(&nonce).unwrap();
+		let other = "bb".repeat(32);
+		assert_ne!(other, actual);
+		w.store.put_nonce(&nonce, &owner.serialize(), "receive").unwrap();
+		w.store.use_nonce(&nonce, &other).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let mut trees = BTreeMap::new();
+		let err = w.restore_coin(&entry, &mut trees, now).unwrap_err();
+		assert!(err.contains("a second coin for the single-use key") && err.contains(&other), "unexpected error: {}", err);
+		assert!(w.store.coin(&actual).unwrap().is_none(), "no second coin written");
+		assert_eq!(w.store.nonce(&nonce).unwrap().and_then(|n| n.leaf_id), Some(other));
+	}
+
+	/// A local JSON-RPC node holding multiple confirmed, certified transactions.
+	fn mock_multi_tx_node(txs: Vec<elements::Transaction>, fee_asset: AssetId) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		let tx_map: BTreeMap<String, String> = txs.iter()
+			.map(|t| (t.txid().to_string(), hex(&elements::encode::serialize(t)))).collect();
+		let script_utxos: BTreeMap<String, Vec<(String, u32)>> = {
+			let mut m: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
+			for t in &txs {
+				let txid = t.txid().to_string();
+				for (i, o) in t.output.iter().enumerate() {
+					m.entry(hex(o.script_pubkey.as_bytes())).or_default().push((txid.clone(), i as u32));
+				}
+			}
+			m
+		};
+		let header = elements::BlockHeader {
+			version: 0x20000000,
+			prev_blockhash: elements::BlockHash::all_zeros(),
+			merkle_root: elements::TxMerkleNode::all_zeros(),
+			time: 1_800_000_000,
+			height: 5,
+			ext: Default::default(),
+			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+		};
+		let block_hash = header.block_hash().to_string();
+		let header_hex = hex(&elements::encode::serialize(&header));
+		let fee_asset_str = fee_asset.to_string();
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => json!({
+						"chain": "elementsregtest", "blocks": 5, "headers": 5,
+						"bestblockhash": block_hash, "mediantime": 1_800_000_000u64, "initialblockdownload": false,
+					}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" | "getsupervisedassets" => json!([]),
+					"getfeeexchangerates" => json!({fee_asset_str.clone(): 100_000_000u64}),
+					"dumpassetlabels" => json!({}),
+					"getmempoolinfo" => json!({"minrelaytxfee": 0.00001}),
+					"scantxoutset" => {
+						let mut unspents = vec![];
+						for d in call["params"][1].as_array().cloned().unwrap_or_default() {
+							let Some(s) = d.as_str().and_then(|s| s.strip_prefix("raw(")).and_then(|s| s.strip_suffix(')')) else { continue };
+							if let Some(hits) = script_utxos.get(s) {
+								for (txid, vout) in hits {
+									unspents.push(json!({"txid": txid, "vout": vout, "scriptPubKey": s, "height": 5}));
+								}
+							}
+						}
+						json!({"success": true, "bestblock": block_hash, "unspents": unspents})
+					},
+					"getrawtransaction" => {
+						let q = call["params"][0].as_str().unwrap_or("");
+						let Some(tx_hex) = tx_map.get(q) else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such transaction"}});
+						};
+						if call["params"].get(1) == Some(&json!(true)) {
+							json!({"txid": q, "hex": tx_hex, "blockhash": block_hash, "confirmations": 1})
+						} else {
+							json!(tx_hex)
+						}
+					},
+					"getblockheader" => {
+						if call["params"].get(1) == Some(&json!(false)) {
+							json!(header_hex)
+						} else {
+							json!({"hash": block_hash, "confirmations": 1, "height": 5, "mediantime": 1_800_000_000u64, "poscertified": true})
+						}
+					},
+					"getblockhash" => json!(block_hash),
+					"gettxout" => json!({"value": 1}),
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		url
+	}
+
+	/// A local HTTP mock operator routing answers by endpoint path segment.
+	fn mock_operator_routes(routes: BTreeMap<String, Value>) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let (mut length, mut path) = (0usize, String::new());
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if path.is_empty() {
+						path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let call = path.rsplit('/').next().unwrap_or("");
+				let out = routes.get(call).cloned().unwrap_or_else(|| json!({})).to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		url
+	}
+
+	/// A wallet and two distinct valid on-chain board coins (`A`, `B`) served by
+	/// a shared mock node and operator.
+	fn two_board_fixture() -> (Wallet, String, Value, String, Value) {
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let make = |nonce_b: u8, op_b: u8, val: u64| {
+			let nonce = [nonce_b; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let board = arca_covenant::BoardRecord {
+				template: Template::Board1,
+				owner,
+				owner_nonce: nonce,
+				operator_nonce: [op_b; 32],
+				exit_delay: RelativeTime::from_units(254).unwrap(),
+				asset,
+				value: val,
+				chain: arca_covenant::Chain::new(genesis),
+				operator: op,
+				landing: None,
+			};
+			let tx = elements::Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn::default()],
+				output: vec![board.output().txout()],
+			};
+			let id = board.leaf_id().to_string();
+			let record_hex = hex(&CoinRecord::Board(board).to_bytes().unwrap());
+			let entry = json!({
+				"leaf_id": id,
+				"kind": "board",
+				"owner": hex(&owner.serialize()),
+				"owner_nonce": hex(&nonce),
+				"record": record_hex,
+				"board": {"txid": tx.txid().to_string()},
+			});
+			(id, entry, tx)
+		};
+		let (id_a, entry_a, tx_a) = make(0x41, 0x21, 100_000);
+		let (id_b, entry_b, tx_b) = make(0x42, 0x22, 200_000);
+		assert_ne!(id_a, id_b);
+		let node = mock_multi_tx_node(vec![tx_a, tx_b], asset);
+		let mut routes = BTreeMap::new();
+		routes.insert("board_status".to_string(), json!({"state": "credited"}));
+		routes.insert("info".to_string(), json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"keepers": {"keys": [], "required": 0},
+		}));
+		let server = mock_operator_routes(routes);
+		let wallet = test_wallet(&server, &node, genesis, op);
+		(wallet, id_a, entry_a, id_b, entry_b)
+	}
+
+	/// When the wallet already holds coin `A` and the operator serves coin `B`'s
+	/// record claiming `leaf_id = A`:
+	/// - `take_served` must NOT silently skip it via the held-coin shortcut;
+	/// - `take_served` on catch-up must NOT pair `B`'s entry with held coin `A`
+	///   in `elsewhere`;
+	/// - the mismatch must be refused and recorded in `not_recovered` and `refused`.
+	#[test]
+	fn take_served_refuses_forged_leaf_id_matching_held_coin() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, id_a, entry_a, id_b, entry_b) = two_board_fixture();
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		// First restore coin A legitimately.
+		let first = w.take_served(&info, &[entry_a], &[], false, None).unwrap();
+		assert_eq!(first.restored.len(), 1);
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+
+		// Forged entry: coin B's valid record disguised under A's leaf_id,
+		// carrying a signed `given` transfer to exercise catch-up `elsewhere`.
+		let mut forged = entry_b.clone();
+		forged["leaf_id"] = json!(id_a);
+		forged["given"] = json!([{"transfer": {"state": "signed", "transfer_id": "t1"}}]);
+
+		// Restore pass (`catching_up = false`): must refuse and record in refused + not_recovered.
+		let res = w.take_served(&info, &[forged.clone()], &[], false, None).unwrap();
+		assert!(res.restored.is_empty());
+		assert_eq!(res.not_recovered.len(), 1, "forged entry must not be silently skipped: {:?}", res.not_recovered);
+		let why = res.not_recovered[0]["why"].as_str().unwrap_or("");
+		assert!(why.contains(&id_a) && why.contains(&id_b), "mismatch error should name both ids: {}", why);
+		assert!(w.store.refusals().unwrap().iter().any(|(_, _, r)| r.contains(&id_a) && r.contains(&id_b)),
+			"refusal must be recorded in store");
+		assert!(w.store.coin(&id_b).unwrap().is_none(), "coin B must not be stored");
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live", "held coin A must remain untouched");
+
+		// Catch-up pass (`catching_up = true`): must NOT pair forged entry with held coin A in elsewhere.
+		let catch = w.take_served(&info, &[forged], &[], true, None).unwrap();
+		assert!(catch.given_elsewhere.is_empty(), "must not pair B's entry with A in elsewhere");
+		assert_eq!(catch.not_recovered.len(), 1, "forged entry must be reported in not_recovered on catch-up");
+		let why = catch.not_recovered[0]["why"].as_str().unwrap_or("");
+		assert!(why.contains(&id_a) && why.contains(&id_b), "mismatch error should name both ids: {}", why);
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+	}
+
+	/// A forged entry (`leaf_id = A`, record = `B`) placed BEFORE the real entry
+	/// for `A` in `take_served` must NOT consume `seen` and shadow the real
+	/// entry for `A`.
+	#[test]
+	fn take_served_forged_entry_does_not_shadow_real_entry_for_same_id() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, id_a, entry_a, id_b, entry_b) = two_board_fixture();
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let mut forged = entry_b;
+		forged["leaf_id"] = json!(id_a);
+
+		let res = w.take_served(&info, &[forged, entry_a], &[], false, None).unwrap();
+		assert_eq!(res.restored.len(), 1, "real entry for A must still be restored: {:?}", res.restored);
+		assert_eq!(res.restored[0]["leaf_id"], id_a);
+		assert_eq!(res.not_recovered.len(), 1, "forged entry must be refused: {:?}", res.not_recovered);
+		let why = res.not_recovered[0]["why"].as_str().unwrap_or("");
+		assert!(why.contains(&id_a) && why.contains(&id_b), "forged entry refusal must name both ids: {}", why);
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+		assert!(w.store.coin(&id_b).unwrap().is_none());
+	}
+
+	/// Through `keep_history` and `settle_held_history`, an entry claiming a
+	/// held coin's `leaf_id` (`A`) while carrying another coin's record (`B`)
+	/// is NOT dropped by `keep_history` and NOT settled onto `A` by
+	/// `settle_held_history`; the subsequent `take_served` pass then catches
+	/// and refuses it.
+	#[test]
+	fn keep_history_and_settle_held_history_do_not_drop_or_settle_forged_leaf_id() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, id_a, entry_a, id_b, entry_b) = two_board_fixture();
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		w.take_served(&info, std::slice::from_ref(&entry_a), &[], false, None).unwrap();
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+
+		let mut forged = entry_b;
+		forged["leaf_id"] = json!(id_a);
+
+		// keep_history drops the matching real entry for held A, but keeps the forged one.
+		w.keep_history(&[entry_a, forged.clone()]).unwrap();
+		let kept = w.history().unwrap();
+		assert_eq!(kept.len(), 1, "forged entry must NOT be dropped by keep_history: {:?}", kept);
+		assert_eq!(kept[0]["record"], forged["record"]);
+
+		// settle_held_history leaves the forged entry in `unheld` rather than pairing it with held A.
+		let (unheld, _notes) = w.settle_held_history(&kept).unwrap();
+		assert_eq!(unheld.len(), 1, "forged entry must remain unheld in settle_held_history");
+		assert_eq!(unheld[0]["record"], forged["record"]);
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+
+		// Passing `unheld` through `take_served` (as `restore_history` does) runs `restore_coin`
+		// and catches/refuses the mismatch.
+		let step = w.take_served(&info, &unheld, &[], false, None).unwrap();
+		assert!(step.restored.is_empty());
+		assert_eq!(step.not_recovered.len(), 1, "history pass must refuse forged entry: {:?}", step.not_recovered);
+		let why = step.not_recovered[0]["why"].as_str().unwrap_or("");
+		assert!(why.contains(&id_a) && why.contains(&id_b), "refusal must name both ids: {}", why);
+		assert!(w.store.refusals().unwrap().iter().any(|(_, _, r)| r.contains(&id_a) && r.contains(&id_b)));
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+		assert!(w.store.coin(&id_b).unwrap().is_none());
+	}
+
+	/// `rebuild_participation` with two wallet outputs where one output carries
+	/// another held coin's `leaf_id` must NOT inject that held coin's preimage
+	/// or drop the leaf: it notes/refuses the mismatch and recovers BOTH
+	/// verified leaves from the published tree under their computed `actual` ids.
+	#[test]
+	fn rebuild_participation_recovers_both_leaves_when_one_names_another_held_coin() {
+		let _serial = super::super::chain::gap_serial();
+		use arca_covenant::encode::Encoding;
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap().x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let chain = arca_covenant::Chain::new(genesis);
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w_delay = RelativeTime::from_units(254).unwrap();
+		let expiries = vec![MedianTime::from_consensus(1_800_000_000 + 28 * 86_400).unwrap()];
+
+		// Build a round tree with two wallet outputs (index 0 and index 1) sharing `preimage_p`.
+		let issuance_in = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x44; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x12; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let schedule = arca_covenant::ClockSchedule::new(token, op, w_delay, expiries.clone()).unwrap();
+		let preimage_p = [0x55u8; 32];
+		let unlock_hash_p = sha256::Hash::hash(&preimage_p).to_byte_array();
+		let nonce_1 = [0x11u8; 32];
+		let nonce_2 = [0x12u8; 32];
+		let owner_1 = keys.leaf_xonly(&nonce_1).unwrap();
+		let owner_2 = keys.leaf_xonly(&nonce_2).unwrap();
+		let other_owner = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let leaves = vec![
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: owner_1, value: 500_000,
+				owner_nonce: nonce_1, operator_nonce: [0x71; 32], exit_delay: w_delay,
+				unlock_hash: unlock_hash_p, htlc: None, order: None, landing: None, channel: None,
+			},
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: owner_2, value: 600_000,
+				owner_nonce: nonce_2, operator_nonce: [0x72; 32], exit_delay: w_delay,
+				unlock_hash: unlock_hash_p, htlc: None, order: None, landing: None, channel: None,
+			},
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: other_owner(30), value: 500_000,
+				owner_nonce: [0x73; 32], operator_nonce: [0x83; 32], exit_delay: w_delay,
+				unlock_hash: [0x93; 32], htlc: None, order: None, landing: None, channel: None,
+			},
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: other_owner(31), value: 500_000,
+				owner_nonce: [0x74; 32], operator_nonce: [0x84; 32], exit_delay: w_delay,
+				unlock_hash: [0x94; 32], htlc: None, order: None, landing: None, channel: None,
+			},
+		];
+		let params = TreeParams {
+			asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+			radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+		};
+		let tree = Tree::build(params, &leaves).unwrap();
+		let round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let round_txid = round_tx.txid().to_string();
+		let actual_1 = tree.record(0).leaf_id().unwrap().to_string();
+		let actual_2 = tree.record(1).leaf_id().unwrap().to_string();
+
+		// Build a separate held batch leaf with a DIFFERENT preimage (`other_preimage`)
+		// so that if `rebuild_participation` looks up `o["leaf_id"]` before deriving
+		// `actual`, it injects `other_preimage` and breaks leaf 0!
+		let other_issuance = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x45; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x13; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let other_token = other_issuance.issuance_ids().0;
+		let other_schedule = arca_covenant::ClockSchedule::new(other_token, op, w_delay, expiries).unwrap();
+		let other_preimage = [0x66u8; 32];
+		let other_unlock = sha256::Hash::hash(&other_preimage).to_byte_array();
+		let other_nonce = [0x13u8; 32];
+		let other_owner_pk = keys.leaf_xonly(&other_nonce).unwrap();
+		let other_leaves: Vec<LeafSpec> = (0..4u8).map(|i| LeafSpec {
+			claim: None, template: Template::Vtxo1,
+			owner: if i == 0 { other_owner_pk } else { other_owner(40 + i) },
+			value: 400_000,
+			owner_nonce: if i == 0 { other_nonce } else { [0xa0 + i; 32] },
+			operator_nonce: [0xb0 + i; 32],
+			exit_delay: w_delay,
+			unlock_hash: if i == 0 { other_unlock } else { [0xc0 + i; 32] },
+			htlc: None, order: None, landing: None, channel: None,
+		}).collect();
+		let other_tree = Tree::build(TreeParams {
+			asset, chain, schedule: other_schedule.clone(), burn: false, delegated_reclaim: false,
+			radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+		}, &other_leaves).unwrap();
+		let other_round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![other_issuance],
+			output: vec![
+				other_tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(other_token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: other_schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let other_leaf_rec = other_tree.record(0);
+		let other_valid = other_leaf_rec.validate(&other_round_tx, &arca_covenant::WalletPolicy::new(chain, op, now), &other_owner_pk, &other_nonce).unwrap();
+		let other_kp = keys.leaf(&other_nonce).unwrap();
+		let other_auths = super::super::round::NewValid::Tree(other_valid).sign_auths(&other_kp, auth_time(other_leaf_rec.schedule.expiries()[0].to_consensus_u32(), now).unwrap());
+		let other_coin_rec = CoinRecord::Leaf { record: other_leaf_rec, preimage: other_preimage, auths: other_auths };
+		let other_leaf_id = other_tree.record(0).leaf_id().unwrap().to_string();
+		assert_ne!(other_leaf_id, actual_1);
+		assert_ne!(other_leaf_id, actual_2);
+
+		let tree_json = json!({
+			"round_txid": round_txid,
+			"batch_vout": 0,
+			"kind": "tree",
+			"asset": asset.to_string(),
+			"genesis_hash": genesis.to_string(),
+			"schedule": hex(&schedule.encode()),
+			"burn": false,
+			"delegated_reclaim": false,
+			"radix": 4,
+			"reserve": {"fixed": {"node": "1000", "entry": "1000"}},
+			"min_leaf": "1000",
+			"leaves": leaves.iter().enumerate().map(|(i, l)| {
+				let mut v = json!({
+					"template": "vtxo-1",
+					"owner": hex(&l.owner.serialize()),
+					"value": l.value.to_string(),
+					"owner_nonce": hex(&l.owner_nonce),
+					"operator_nonce": hex(&l.operator_nonce),
+					"exit_delay_units": l.exit_delay.units(),
+					"unlock_hash": hex(&l.unlock_hash),
+				});
+				if i < 2 {
+					v["preimage"] = json!(hex(&preimage_p));
+				}
+				v
+			}).collect::<Vec<_>>(),
+		});
+		let status_json = json!({
+			"state": "released",
+			"round": {"txid": round_txid},
+			"outputs": [
+				{"batch_vout": 0, "leaf_index": 0, "leaf_id": other_leaf_id},
+				{"batch_vout": 0, "leaf_index": 1, "leaf_id": actual_2},
+			],
+		});
+
+		let mut routes = BTreeMap::new();
+		routes.insert("tree".to_string(), tree_json);
+		routes.insert("participation_status".to_string(), status_json);
+		let server = mock_operator_routes(routes);
+		let node = mock_multi_tx_node(vec![round_tx, other_round_tx.clone()], asset);
+		let mut w = test_wallet(&server, &node, genesis, op);
+
+		// Store the unrelated held batch coin `other_leaf_id` (with `other_preimage`).
+		w.store.put_tx(&other_round_tx.txid().to_string(), &elements::encode::serialize(&other_round_tx), "round").unwrap();
+		let other_a = w.checked_as_held(&other_coin_rec, &other_owner_pk, &other_nonce, now).unwrap();
+		let other_row = w.row(&other_coin_rec, &other_a, "live", "").unwrap();
+		w.store.put_nonce(&other_nonce, &other_owner_pk.serialize(), "restored").unwrap();
+		w.store.put_coin(&other_row).unwrap();
+		w.store.use_nonce(&other_nonce, &other_leaf_id).unwrap();
+
+		// Store the restored participation in forfeiting state with both wanted nonces.
+		let pid = "part-1";
+		let wanted_json = json!([{"nonce": hex(&nonce_1)}, {"nonce": hex(&nonce_2)}]).to_string();
+		w.store.put_participation(pid, &json!({"restored": true}).to_string(), "[]", &wanted_json).unwrap();
+		w.store.set_participation(pid, "forfeiting", None, Some(&round_txid)).unwrap();
+		w.store.put_nonce(&nonce_1, &owner_1.serialize(), "refresh").unwrap();
+		w.store.put_nonce(&nonce_2, &owner_2.serialize(), "refresh").unwrap();
+
+		let mut trees = BTreeMap::new();
+		let mut restored = vec![];
+		let mut not_recovered = vec![];
+		let notes = w.restore_participations(&mut trees, now, &mut restored, &mut not_recovered).unwrap();
+
+		assert!(not_recovered.is_empty(), "neither verified on-chain leaf should be dropped: {:?}", not_recovered);
+		assert!(w.store.coin(&actual_1).unwrap().is_some(), "leaf 0 must be recovered under actual_1 despite forged o[\"leaf_id\"]");
+		assert!(w.store.coin(&actual_2).unwrap().is_some(), "leaf 1 must be recovered under actual_2");
+		assert_eq!(w.store.coin(&actual_1).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.coin(&actual_2).unwrap().unwrap().state, "live");
+		let restored_ids: BTreeSet<String> = restored.iter().filter_map(|r| r["leaf_id"].as_str().map(String::from)).collect();
+		assert!(restored_ids.contains(&actual_1) && restored_ids.contains(&actual_2), "both leaves must be reported restored: {:?}", restored);
+		assert!(notes.iter().any(|n| n["note"].as_str().is_some_and(|s| s.contains(&other_leaf_id) && s.contains(&actual_1))),
+			"mismatch must be recorded in notes: {:?}", notes);
+		assert!(w.store.refusals().unwrap().iter().any(|(_, _, r)| r.contains(&other_leaf_id) && r.contains(&actual_1)),
+			"mismatch must be recorded in store refusals");
+	}
+
+	/// `settle_held_history` must group duplicate matching entries for one held
+	/// coin and apply their merged `given` items once (participations before
+	/// transfers), so transfer-then-void duplicates cannot resurrect a spent
+	/// coin back to `live`.
+	#[test]
+	fn settle_held_history_duplicate_transfer_then_void_leaves_coin_spent() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, id_a, entry_a, _, _) = two_board_fixture();
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		w.take_served(&info, std::slice::from_ref(&entry_a), &[], false, None).unwrap();
+		let c = w.store.coin(&id_a).unwrap().unwrap();
+		assert_eq!(c.state, "live");
+		let coin = w.held_valid(&c, now).unwrap();
+		let kp = w.keys.leaf(&c.owner_nonce).unwrap();
+
+		let cpv = coin.value - 1_000;
+		let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(coin.clone(), cpv)], outputs: vec![] };
+		let cp_sig = super::super::wallet::sign(&kp, &plan.checkpoint_message(0).unwrap().digest);
+		let mut e_transfer = entry_a.clone();
+		e_transfer["given"] = json!([{
+			"transfer": {
+				"transfer_id": "tx-1",
+				"state": "signed",
+				"checkpoint_value": cpv.to_string(),
+				"checkpoint_sig": hex(cp_sig.as_ref()),
+			}
+		}]);
+
+		let pid_bytes = participation_id(&w.genesis, &w.operator, &[coin.id], &[], &[], None);
+		let att = super::super::wallet::sign(&kp, &pid_bytes);
+		let mut e_void = entry_a;
+		e_void["given"] = json!([{
+			"participation": {
+				"participation_id": hex(&pid_bytes),
+				"state": "void",
+				"inputs": [id_a.clone()],
+				"outputs": [],
+				"fees": [],
+				"attestation": hex(att.as_ref()),
+				"forfeits": [],
+			}
+		}]);
+
+		let (unheld, _notes) = w.settle_held_history(&[e_transfer, e_void]).unwrap();
+		assert!(unheld.is_empty());
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "spent",
+			"transfer-then-void duplicate entries must leave held coin spent, not resurrect it to live");
+	}
+
+	/// `take_served` deduplicates only identical complete entries, so a failed
+	/// forged entry with the same `(leaf_id, record)` (e.g. bad `owner`) cannot
+	/// suppress a subsequent valid entry.
+	#[test]
+	fn take_served_failed_forged_entry_same_id_record_does_not_suppress_valid_entry() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, _, actual, entry) = board_fixture();
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let mut bad = entry.clone();
+		bad["owner"] = json!("00".repeat(32));
+
+		let res = w.take_served(&info, &[bad, entry], &[], false, None).unwrap();
+		assert_eq!(res.restored.len(), 1, "valid entry after bad entry with same (id, record) must restore: {:?}", res.restored);
+		assert_eq!(res.restored[0]["leaf_id"], actual);
+		assert_eq!(res.not_recovered.len(), 1, "bad entry must still be reported in not_recovered");
+		assert_eq!(w.store.coin(&actual).unwrap().unwrap().state, "live");
+	}
+
+	/// On catch-up, an empty-record stub matching a held coin must NOT insert
+	/// into `seen_verified` and shadow a later record-bearing entry carrying a
+	/// co-signed transfer; their `given` arrays merge and the coin becomes `spent`.
+	#[test]
+	fn take_served_catch_up_empty_stub_does_not_shadow_record_bearing_transfer() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, id_a, entry_a, _, _) = two_board_fixture();
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		w.take_served(&info, std::slice::from_ref(&entry_a), &[], false, None).unwrap();
+		let c = w.store.coin(&id_a).unwrap().unwrap();
+		assert_eq!(c.state, "live");
+		let coin = w.held_valid(&c, now).unwrap();
+		let kp = w.keys.leaf(&c.owner_nonce).unwrap();
+
+		let cpv = coin.value - 1_000;
+		let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(coin, cpv)], outputs: vec![] };
+		let cp_sig = super::super::wallet::sign(&kp, &plan.checkpoint_message(0).unwrap().digest);
+
+		let stub = json!({
+			"leaf_id": id_a,
+			"kind": "batch",
+			"record": "",
+			"given": [],
+		});
+		let mut with_transfer = entry_a;
+		with_transfer["given"] = json!([{
+			"transfer": {
+				"transfer_id": "tx-catchup",
+				"state": "signed",
+				"checkpoint_value": cpv.to_string(),
+				"checkpoint_sig": hex(cp_sig.as_ref()),
+			}
+		}]);
+
+		let res = w.take_served(&info, &[stub, with_transfer], &[], true, None).unwrap();
+		assert_eq!(res.given_elsewhere.len(), 1, "merged transfer must mark coin given_elsewhere: {:?}", res.given_elsewhere);
+		assert_eq!(res.given_elsewhere[0]["leaf_id"], id_a);
+		assert_eq!(res.given_elsewhere[0]["state"], "spent");
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "spent");
+	}
+
+	/// On catch-up, a lying JSON `owner_nonce` naming a nonce this store drew
+	/// on a record belonging to another nonce must NOT be silently skipped by
+	/// `drew_nonce_of`.
+	#[test]
+	fn take_served_catch_up_lying_owner_nonce_is_not_skipped_by_drew_nonce_of() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, _, _, _, entry_b) = two_board_fixture();
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let local_nonce = [0x41u8; 32];
+		let local_owner = w.keys.leaf_xonly(&local_nonce).unwrap();
+		w.store.put_nonce(&local_nonce, &local_owner.serialize(), "receive").unwrap();
+
+		let mut lying = entry_b;
+		lying["owner_nonce"] = json!(hex(&local_nonce));
+
+		assert!(!w.drew_nonce_of(&lying).unwrap(), "drew_nonce_of must derive nonce from decoded record, not lying JSON");
+		let res = w.take_served(&info, &[lying], &[], true, None).unwrap();
+		assert!(res.restored.is_empty());
+		assert_eq!(res.not_recovered.len(), 1, "entry with lying owner_nonce must not be silently skipped: {:?}", res.not_recovered);
+		assert!(res.not_recovered[0]["why"].as_str().unwrap_or("").contains("another owner key or nonce"));
+	}
+
+	/// `keep_history` keeps forged `{leaf_id: A, record: B}` in `RESTORE_HISTORY`
+	/// so `restore_history` still refuses it, while excluding held coin `A`'s id
+	/// from `RESTORE_HISTORY_IDS` so catch-up keeps syncing `A`.
+	#[test]
+	fn keep_history_excludes_forged_held_coin_id_from_history_ids() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, id_a, entry_a, _, entry_b) = two_board_fixture();
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		w.take_served(&info, std::slice::from_ref(&entry_a), &[], false, None).unwrap();
+
+		let mut forged = entry_b;
+		forged["leaf_id"] = json!(id_a);
+		let other_id = "cc".repeat(32);
+		let unheld = json!({"leaf_id": other_id, "kind": "batch", "record": ""});
+
+		w.keep_history(&[entry_a.clone(), forged.clone(), unheld]).unwrap();
+		assert_eq!(w.history().unwrap().len(), 2, "forged and unheld entries both stay in RESTORE_HISTORY");
+		let hids = w.history_ids().unwrap();
+		assert!(!hids.contains(&id_a), "RESTORE_HISTORY_IDS must NOT contain held coin A's id: {:?}", hids);
+		assert!(hids.contains(&other_id), "genuine unheld id must stay in RESTORE_HISTORY_IDS");
+
+		w.keep_history(&[entry_a, forged]).unwrap();
+		assert_eq!(w.history().unwrap().len(), 1);
+		assert!(!w.history_ids().unwrap().contains(&id_a));
+	}
+
+	/// `rebuild_participation` with an empty served `leaf_id` records the
+	/// mismatch in `refused` and `notes` while still recovering the verified
+	/// on-chain leaf under its computed `actual` id.
+	#[test]
+	fn rebuild_participation_reports_empty_served_leaf_id_and_recovers_leaf() {
+		let _serial = super::super::chain::gap_serial();
+		use arca_covenant::encode::Encoding;
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap().x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let chain = arca_covenant::Chain::new(genesis);
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w_delay = RelativeTime::from_units(254).unwrap();
+		let expiries = vec![MedianTime::from_consensus(1_800_000_000 + 28 * 86_400).unwrap()];
+
+		let issuance_in = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x46; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x14; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let schedule = arca_covenant::ClockSchedule::new(token, op, w_delay, expiries).unwrap();
+		let preimage_p = [0x58u8; 32];
+		let unlock_hash_p = sha256::Hash::hash(&preimage_p).to_byte_array();
+		let nonce_1 = [0x15u8; 32];
+		let owner_1 = keys.leaf_xonly(&nonce_1).unwrap();
+		let other_owner = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let leaves: Vec<LeafSpec> = (0..4u8).map(|i| LeafSpec {
+			claim: None,
+			template: Template::Vtxo1,
+			owner: if i == 0 { owner_1 } else { other_owner(50 + i) },
+			value: 500_000,
+			owner_nonce: if i == 0 { nonce_1 } else { [0xd0 + i; 32] },
+			operator_nonce: [0xe0 + i; 32],
+			exit_delay: w_delay,
+			unlock_hash: if i == 0 { unlock_hash_p } else { [0xf0 + i; 32] },
+			htlc: None, order: None, landing: None, channel: None,
+		}).collect();
+		let tree = Tree::build(TreeParams {
+			asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+			radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+		}, &leaves).unwrap();
+		let round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let round_txid = round_tx.txid().to_string();
+		let actual_1 = tree.record(0).leaf_id().unwrap().to_string();
+
+		let tree_json = json!({
+			"round_txid": round_txid,
+			"batch_vout": 0,
+			"kind": "tree",
+			"asset": asset.to_string(),
+			"genesis_hash": genesis.to_string(),
+			"schedule": hex(&schedule.encode()),
+			"burn": false,
+			"delegated_reclaim": false,
+			"radix": 4,
+			"reserve": {"fixed": {"node": "1000", "entry": "1000"}},
+			"min_leaf": "1000",
+			"leaves": leaves.iter().enumerate().map(|(i, l)| {
+				let mut v = json!({
+					"template": "vtxo-1",
+					"owner": hex(&l.owner.serialize()),
+					"value": l.value.to_string(),
+					"owner_nonce": hex(&l.owner_nonce),
+					"operator_nonce": hex(&l.operator_nonce),
+					"exit_delay_units": l.exit_delay.units(),
+					"unlock_hash": hex(&l.unlock_hash),
+				});
+				if i == 0 {
+					v["preimage"] = json!(hex(&preimage_p));
+				}
+				v
+			}).collect::<Vec<_>>(),
+		});
+		let status_json = json!({
+			"state": "released",
+			"round": {"txid": round_txid},
+			"outputs": [
+				{"batch_vout": 0, "leaf_index": 0, "leaf_id": ""},
+			],
+		});
+
+		let mut routes = BTreeMap::new();
+		routes.insert("tree".to_string(), tree_json);
+		routes.insert("participation_status".to_string(), status_json);
+		let server = mock_operator_routes(routes);
+		let node = mock_multi_tx_node(vec![round_tx], asset);
+		let mut w = test_wallet(&server, &node, genesis, op);
+
+		let pid = "part-empty-id";
+		let wanted_json = json!([{"nonce": hex(&nonce_1)}]).to_string();
+		w.store.put_participation(pid, &json!({"restored": true}).to_string(), "[]", &wanted_json).unwrap();
+		w.store.set_participation(pid, "forfeiting", None, Some(&round_txid)).unwrap();
+		w.store.put_nonce(&nonce_1, &owner_1.serialize(), "refresh").unwrap();
+
+		let mut trees = BTreeMap::new();
+		let mut restored = vec![];
+		let mut not_recovered = vec![];
+		let notes = w.restore_participations(&mut trees, now, &mut restored, &mut not_recovered).unwrap();
+
+		assert!(not_recovered.is_empty(), "verified leaf must be recovered: {:?}", not_recovered);
+		assert_eq!(w.store.coin(&actual_1).unwrap().unwrap().state, "live");
+		assert!(restored.iter().any(|r| r["leaf_id"] == actual_1), "restored must name actual_1: {:?}", restored);
+		assert!(notes.iter().any(|n| n["served_leaf_id"] == "" && n["note"].as_str().is_some_and(|s| s.contains("<empty>") && s.contains(&actual_1))),
+			"empty leaf_id mismatch must be recorded in notes: {:?}", notes);
+		assert!(w.store.refusals().unwrap().iter().any(|(_, _, r)| r.contains("<empty>") && r.contains(&actual_1)),
+			"empty leaf_id mismatch must be recorded in store refusals");
+	}
+
+	/// When a restored round leaf (`CoinRecord::Leaf`) is stored with freshly
+	/// re-signed `auths` and a later catch-up or `settle_held_history` serves
+	/// the same leaf record with DIFFERENT valid `auths` plus an owner-signed
+	/// transfer in `given`, both paths must match it via `NewRecord` identity
+	/// and mark the coin `spent`, while a DIFFERENT round leaf served under the
+	/// same `leaf_id` still returns `entry_matches_held == false` and is refused.
+	#[test]
+	fn catch_up_and_settle_held_history_match_round_leaf_with_different_auths_and_apply_given() {
+		let _serial = super::super::chain::gap_serial();
+		use arca_covenant::encode::Encoding;
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap().x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let chain = arca_covenant::Chain::new(genesis);
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w_delay = RelativeTime::from_units(254).unwrap();
+		let expiries = vec![MedianTime::from_consensus(1_800_000_000 + 28 * 86_400).unwrap()];
+
+		let issuance_in = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x47; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x15; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let schedule = arca_covenant::ClockSchedule::new(token, op, w_delay, expiries).unwrap();
+		let preimage_0 = [0x61u8; 32];
+		let preimage_1 = [0x62u8; 32];
+		let unlock_0 = sha256::Hash::hash(&preimage_0).to_byte_array();
+		let unlock_1 = sha256::Hash::hash(&preimage_1).to_byte_array();
+		let nonce_0 = [0x21u8; 32];
+		let nonce_1 = [0x22u8; 32];
+		let owner_0 = keys.leaf_xonly(&nonce_0).unwrap();
+		let owner_1 = keys.leaf_xonly(&nonce_1).unwrap();
+		let other_owner = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let leaves = vec![
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: owner_0, value: 500_000,
+				owner_nonce: nonce_0, operator_nonce: [0x71; 32], exit_delay: w_delay,
+				unlock_hash: unlock_0, htlc: None, order: None, landing: None, channel: None,
+			},
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: owner_1, value: 600_000,
+				owner_nonce: nonce_1, operator_nonce: [0x72; 32], exit_delay: w_delay,
+				unlock_hash: unlock_1, htlc: None, order: None, landing: None, channel: None,
+			},
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: other_owner(60), value: 500_000,
+				owner_nonce: [0x73; 32], operator_nonce: [0x83; 32], exit_delay: w_delay,
+				unlock_hash: [0x93; 32], htlc: None, order: None, landing: None, channel: None,
+			},
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: other_owner(61), value: 500_000,
+				owner_nonce: [0x74; 32], operator_nonce: [0x84; 32], exit_delay: w_delay,
+				unlock_hash: [0x94; 32], htlc: None, order: None, landing: None, channel: None,
+			},
+		];
+		let tree = Tree::build(TreeParams {
+			asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+			radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+		}, &leaves).unwrap();
+		let round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let round_txid = round_tx.txid().to_string();
+		let leaf_rec_0 = tree.record(0);
+		let leaf_rec_1 = tree.record(1);
+		let id_0 = leaf_rec_0.leaf_id().unwrap().to_string();
+		let id_1 = leaf_rec_1.leaf_id().unwrap().to_string();
+		assert_ne!(id_0, id_1);
+
+		let policy = arca_covenant::WalletPolicy::new(chain, op, now);
+		let valid_0 = leaf_rec_0.validate(&round_tx, &policy, &owner_0, &nonce_0).unwrap();
+		let valid_1 = leaf_rec_1.validate(&round_tx, &policy, &owner_1, &nonce_1).unwrap();
+		let kp_0 = keys.leaf(&nonce_0).unwrap();
+		let kp_1 = keys.leaf(&nonce_1).unwrap();
+
+		// Operator copy of leaf 0 carries valid auths signed at a DIFFERENT timestamp
+		// than what `restore_coin` (`auth_time`) signs when storing the leaf.
+		let restore_t = auth_time(leaf_rec_0.schedule.expiries()[0].to_consensus_u32(), now).unwrap();
+		let op_t = MedianTime::from_consensus(restore_t.to_consensus_u32() - 600).unwrap();
+		let op_auths_0 = super::super::round::NewValid::Tree(valid_0).sign_auths(&kp_0, op_t);
+		let op_auths_1 = super::super::round::NewValid::Tree(valid_1).sign_auths(&kp_1, op_t);
+		let coin_rec_0_served = CoinRecord::Leaf { record: leaf_rec_0, preimage: preimage_0, auths: op_auths_0 };
+		let coin_rec_1_served = CoinRecord::Leaf { record: leaf_rec_1, preimage: preimage_1, auths: op_auths_1 };
+		let served_bytes_0 = coin_rec_0_served.to_bytes().unwrap();
+		let served_bytes_1 = coin_rec_1_served.to_bytes().unwrap();
+
+		let tree_json = json!({
+			"round_txid": round_txid,
+			"batch_vout": 0,
+			"kind": "tree",
+			"asset": asset.to_string(),
+			"genesis_hash": genesis.to_string(),
+			"schedule": hex(&schedule.encode()),
+			"burn": false,
+			"delegated_reclaim": false,
+			"radix": 4,
+			"reserve": {"fixed": {"node": "1000", "entry": "1000"}},
+			"min_leaf": "1000",
+			"leaves": leaves.iter().enumerate().map(|(i, l)| {
+				let mut v = json!({
+					"template": "vtxo-1",
+					"owner": hex(&l.owner.serialize()),
+					"value": l.value.to_string(),
+					"owner_nonce": hex(&l.owner_nonce),
+					"operator_nonce": hex(&l.operator_nonce),
+					"exit_delay_units": l.exit_delay.units(),
+					"unlock_hash": hex(&l.unlock_hash),
+				});
+				if i == 0 {
+					v["preimage"] = json!(hex(&preimage_0));
+				} else if i == 1 {
+					v["preimage"] = json!(hex(&preimage_1));
+				}
+				v
+			}).collect::<Vec<_>>(),
+		});
+		let mut routes = BTreeMap::new();
+		routes.insert("tree".to_string(), tree_json);
+		let server = mock_operator_routes(routes);
+		let node = mock_multi_tx_node(vec![round_tx], asset);
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+
+		let initial_entry_0 = json!({
+			"leaf_id": id_0,
+			"kind": "batch",
+			"owner": hex(&owner_0.serialize()),
+			"owner_nonce": hex(&nonce_0),
+			"record": hex(&served_bytes_0),
+			"batch": {"round_txid": round_txid, "batch_vout": 0, "leaf_index": 0},
+		});
+
+		// Wallet 1: restore leaf 0 via restore_coin (re-signing auths at restore_t != op_t).
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		let r1 = w1.take_served(&info, std::slice::from_ref(&initial_entry_0), &[], false, None).unwrap();
+		assert_eq!(r1.restored.len(), 1);
+		let held_row_1 = w1.store.coin(&id_0).unwrap().unwrap();
+		assert_eq!(held_row_1.state, "live");
+		assert_ne!(held_row_1.record, served_bytes_0, "restored leaf must carry re-signed auths differing from operator copy");
+
+		// Build a valid owner-signed transfer in `given` spending leaf 0.
+		let coin_0 = w1.held_valid(&held_row_1, now).unwrap();
+		let cpv = coin_0.value - 1_000;
+		let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(coin_0, cpv)], outputs: vec![] };
+		let cp_sig = super::super::wallet::sign(&kp_0, &plan.checkpoint_message(0).unwrap().digest);
+		let mut served_with_given = initial_entry_0.clone();
+		served_with_given["given"] = json!([{
+			"transfer": {
+				"transfer_id": "tx-leaf0-spent",
+				"state": "signed",
+				"checkpoint_value": cpv.to_string(),
+				"checkpoint_sig": hex(cp_sig.as_ref()),
+			}
+		}]);
+
+		// Negative check: a DIFFERENT round leaf (leaf 1) served under id_0 must
+		// NOT match held leaf 0 and must be refused.
+		let forged_other_leaf = json!({
+			"leaf_id": id_0,
+			"kind": "batch",
+			"owner": hex(&owner_1.serialize()),
+			"owner_nonce": hex(&nonce_1),
+			"record": hex(&served_bytes_1),
+			"batch": {"round_txid": round_txid, "batch_vout": 0, "leaf_index": 1},
+			"given": served_with_given["given"].clone(),
+		});
+		assert!(!entry_matches_held(&forged_other_leaf, &held_row_1), "different round leaf under id_0 must not match held leaf 0");
+		let (unheld_forged, _) = w1.settle_held_history(std::slice::from_ref(&forged_other_leaf)).unwrap();
+		assert_eq!(unheld_forged.len(), 1, "different round leaf must remain unheld in settle_held_history");
+		let forged_catch = w1.take_served(&info, std::slice::from_ref(&forged_other_leaf), &[], true, None).unwrap();
+		assert!(forged_catch.given_elsewhere.is_empty(), "different round leaf must not settle held leaf 0");
+		assert_eq!(forged_catch.not_recovered.len(), 1, "different round leaf must be refused: {:?}", forged_catch.not_recovered);
+		let why = forged_catch.not_recovered[0]["why"].as_str().unwrap_or("");
+		assert!(why.contains(&id_0) && why.contains(&id_1), "refusal should name both ids: {}", why);
+		assert_eq!(w1.store.coin(&id_0).unwrap().unwrap().state, "live", "held leaf 0 must stay live after forged entry");
+		assert!(w1.store.coin(&id_1).unwrap().is_none(), "forged leaf 1 must not be stored");
+
+		// Positive check 1: `take_served` (catch-up) matches leaf 0 despite different auths and marks it spent.
+		assert!(entry_matches_held(&served_with_given, &held_row_1), "same round leaf with different auths must match held coin");
+		let catch = w1.take_served(&info, std::slice::from_ref(&served_with_given), &[], true, None).unwrap();
+		assert!(catch.not_recovered.is_empty(), "matching round leaf must not be refused: {:?}", catch.not_recovered);
+		assert_eq!(catch.given_elsewhere.len(), 1, "catch-up must apply given transfer: {:?}", catch.given_elsewhere);
+		assert_eq!(catch.given_elsewhere[0]["leaf_id"], id_0);
+		assert_eq!(catch.given_elsewhere[0]["state"], "spent");
+		assert_eq!(w1.store.coin(&id_0).unwrap().unwrap().state, "spent");
+
+		// Positive check 2: `settle_held_history` matches leaf 0 despite different auths and marks it spent.
+		let mut w2 = test_wallet(&server, &node, genesis, op);
+		w2.take_served(&info, std::slice::from_ref(&initial_entry_0), &[], false, None).unwrap();
+		let held_row_2 = w2.store.coin(&id_0).unwrap().unwrap();
+		assert_eq!(held_row_2.state, "live");
+		assert_ne!(held_row_2.record, served_bytes_0);
+		let (unheld, _notes) = w2.settle_held_history(&[served_with_given]).unwrap();
+		assert!(unheld.is_empty(), "settle_held_history must match held round leaf with different auths");
+		assert_eq!(w2.store.coin(&id_0).unwrap().unwrap().state, "spent");
 	}
 }
