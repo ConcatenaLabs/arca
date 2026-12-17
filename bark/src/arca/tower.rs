@@ -208,13 +208,67 @@ pub const MAX_HINTS: usize = 64;
 /// A sealed deposit's plaintext is padded to a multiple of this many bytes.
 pub const BLOB_PAD: usize = 1_024;
 
-/// The most blocks a pass reads back after a rollback of the last block it
-/// read, or at its first look.
+/// How many blocks back a watchtower scans on its first look, before it has
+/// recorded a scanned block.
 const SCAN_BACK: u64 = 100;
 
 /// The meta key of the last block the watchtower read for sealed deposits:
 /// `height:hash`.
 const SCANNED_META: &str = "tower_scanned";
+
+/// The meta key of the watchtower's compact scanned-block locator: a JSON
+/// array of `[height, hash]` pairs sorted newest-first, used to find a common
+/// ancestor after a deep reorganisation when the node no longer holds the
+/// orphaned headers.
+const SCANNED_LOCATOR_META: &str = "tower_scanned_locator";
+
+/// How many recent scanned heights the locator keeps densely before spacing
+/// older anchors exponentially.
+const LOCATOR_DENSE: usize = 10;
+
+/// The most `(height, hash)` anchors kept in [`SCANNED_LOCATOR_META`].
+const LOCATOR_MAX: usize = 64;
+
+/// Compacts scanned `(height, hash)` anchors into a bounded, descending list:
+/// up to [`LOCATOR_DENSE`] newest heights, then exponentially spaced older
+/// anchors back to the earliest scanned height, bounded to [`LOCATOR_MAX`].
+fn compact_locator(entries: Vec<(u64, String)>) -> Vec<(u64, String)> {
+	let mut by_height: BTreeMap<u64, String> = BTreeMap::new();
+	for (h, hash) in entries {
+		by_height.insert(h, hash);
+	}
+	let desc: Vec<(u64, String)> = by_height.into_iter().rev().collect();
+	if desc.len() <= LOCATOR_DENSE {
+		return desc;
+	}
+	let mut out: Vec<(u64, String)> = Vec::with_capacity(LOCATOR_MAX);
+	let mut step: u64 = 1;
+	let mut next_max_h = desc[0].0;
+	for (i, (h, hash)) in desc.iter().enumerate() {
+		if out.len() + 1 >= LOCATOR_MAX {
+			break;
+		}
+		if i < LOCATOR_DENSE {
+			out.push((*h, hash.clone()));
+			next_max_h = h.saturating_sub(1);
+			continue;
+		}
+		if *h <= next_max_h {
+			out.push((*h, hash.clone()));
+			step = step.saturating_mul(2);
+			next_max_h = h.saturating_sub(step);
+		}
+	}
+	if let Some(earliest) = desc.last() {
+		if out.last().map(|(h, _)| *h) != Some(earliest.0) {
+			if out.len() >= LOCATOR_MAX {
+				out.pop();
+			}
+			out.push(earliest.clone());
+		}
+	}
+	out
+}
 
 fn tagged(tag: &[u8], parts: &[&[u8]]) -> [u8; 32] {
 	let t = sha256::Hash::hash(tag);
@@ -857,36 +911,141 @@ impl Wallet {
 		self.store.tower_put_sealed(&id, &withdraw.to_string(), &sealed.to_string(), &hs)?;
 		if self.store.meta(SCANNED_META)?.is_none() {
 			let tip = self.chain.tip()?;
-			self.store.set_meta(SCANNED_META, &format!("{}:{}", tip.height, tip.hash))?;
+			let locator = compact_locator(vec![(tip.height, tip.hash.to_string())]);
+			self.set_scanned_state(tip.height, &tip.hash, &locator)?;
 		}
 		Ok(json!({"deposit": id, "state": "sealed"}))
 	}
 
+	fn scanned_locator(&self) -> Result<Vec<(u64, String)>, Error> {
+		let Some(raw) = self.store.meta(SCANNED_LOCATOR_META)? else { return Ok(vec![]) };
+		serde_json::from_str::<Vec<(u64, String)>>(&raw).map_err(|e| Error::Store(format!("the watchtower scanned locator: {}", e)))
+	}
+
+	fn set_scanned_state(&self, height: u64, hash: &elements::BlockHash, locator: &[(u64, String)]) -> Result<(), Error> {
+		let loc = serde_json::to_string(locator).map_err(|e| Error::Store(e.to_string()))?;
+		self.store.set_metas(&[(SCANNED_META, format!("{}:{}", height, hash)), (SCANNED_LOCATOR_META, loc)])
+	}
+
 	/// Opens every sealed deposit whose trigger is on the chain: each
 	/// output of the blocks since the last pass read, and of the mempool,
-	/// looked up by the hints of its two possible triggers. An opened
-	/// deposit is checked as a plain one is and held from then on; one that
-	/// does not open or check is kept as `invalid`, with why.
+	/// looked up by the hints of its two possible triggers. After a
+	/// reorganisation of any depth, rewinds to the fork point (via header
+	/// ancestry, falling back to the saved scanned-hash locator or genesis)
+	/// so no replacing block is skipped. Verifies end-to-end chain coherence
+	/// from the selected anchor to a fresh tip before opening any deposit or
+	/// advancing the scanned marker. An opened deposit is checked as a plain
+	/// one is and held from then on; one that does not open or check is kept
+	/// as `invalid`, with why.
 	fn tower_open(&mut self) -> Result<Vec<Value>, Error> {
+		let res = self.tower_open_inner();
+		if res.is_err() {
+			self.chain.drop_view();
+		}
+		res
+	}
+
+	fn tower_open_inner(&mut self) -> Result<Vec<Value>, Error> {
 		let mut out = vec![];
 		if self.store.tower_sealed_count()? == 0 {
 			return Ok(out);
 		}
+		super::chain::gap();
 		let tip = self.chain.tip()?;
-		let from = match self.store.meta(SCANNED_META)?.and_then(|m| m.split_once(':').map(|(h, b)| (h.to_string(), b.to_string()))) {
-			Some((h, b)) => {
-				let h: u64 = h.parse().unwrap_or(tip.height);
-				let same = self.chain.block_hash(h)?.is_some_and(|x| x.to_string() == b);
-				if same { h + 1 } else { h.saturating_sub(SCAN_BACK) }
+		let mut locator = self.scanned_locator()?;
+		let find_locator_anchor = |chain: &super::chain::ChainSource, loc: &[(u64, String)]| -> Result<Option<(u64, elements::BlockHash)>, Error> {
+			for (lh, lhash) in loc {
+				if *lh <= tip.height {
+					if let Ok(parsed_hash) = elements::BlockHash::from_str(lhash) {
+						if chain.block_hash(*lh)? == Some(parsed_hash) {
+							return Ok(Some((*lh, parsed_hash)));
+						}
+					}
+				}
+			}
+			Ok(None)
+		};
+		let (from, expected_anchor, reorged): (u64, Option<(u64, elements::BlockHash)>, bool) = match self.store.meta(SCANNED_META)? {
+			Some(m) => {
+				let parsed = m.split_once(':')
+					.and_then(|(h, b)| Some((h.parse::<u64>().ok()?, elements::BlockHash::from_str(b).ok()?)));
+				match parsed {
+					Some((h, last_hash)) if h <= tip.height && self.chain.block_hash(h)? == Some(last_hash) => {
+						(h.saturating_add(1), Some((h, last_hash)), false)
+					},
+					Some((h, last_hash)) => {
+						let fork = match self.chain.fork_height(&last_hash, Some(h))? {
+							Some((fh, fhash)) if fh <= tip.height && self.chain.block_hash(fh)? == Some(fhash) => Some((fh, fhash)),
+							_ => None,
+						};
+						let anchor = match fork {
+							Some(a) => Some(a),
+							None => find_locator_anchor(&self.chain, &locator)?,
+						};
+						match anchor {
+							Some((ah, ahash)) => (ah.saturating_add(1), Some((ah, ahash)), true),
+							None => (0, None, true),
+						}
+					},
+					None => match find_locator_anchor(&self.chain, &locator)? {
+						Some((ah, ahash)) => (ah.saturating_add(1), Some((ah, ahash)), true),
+						None => (0, None, true),
+					},
+				}
 			},
-			None => tip.height.saturating_sub(SCAN_BACK),
+			None => {
+				let from = tip.height.saturating_sub(SCAN_BACK);
+				let anchor = if from > 0 {
+					self.chain.block_hash(from - 1)?.map(|bh| (from - 1, bh))
+				} else {
+					None
+				};
+				(from, anchor, false)
+			},
 		};
 		let mut seen: Vec<elements::TxOut> = vec![];
-		self.chain.each_block_to(from, tip.height, |_, b| {
+		let mut scanned_blocks: Vec<(u64, elements::BlockHash)> = vec![];
+		let mut first_prev: Option<elements::BlockHash> = None;
+		let mut prev_hash: Option<elements::BlockHash> = None;
+		let mut contiguous = true;
+		self.chain.each_block_to(from, tip.height, |height, b| {
+			let hash = b.block_hash();
+			if first_prev.is_none() {
+				first_prev = Some(b.header.prev_blockhash);
+			}
+			if let Some(prev) = prev_hash {
+				if b.header.prev_blockhash != prev {
+					contiguous = false;
+				}
+			}
+			prev_hash = Some(hash);
+			scanned_blocks.push((height, hash));
 			seen.extend(b.txdata.into_iter().flat_map(|t| t.output));
 			Ok(false)
 		})?;
+		let scan_complete = if from <= tip.height {
+			contiguous
+				&& scanned_blocks.len() as u64 == tip.height - from + 1
+				&& scanned_blocks.first().map(|(h, _)| *h) == Some(from)
+				&& scanned_blocks.last() == Some(&(tip.height, tip.hash))
+				&& match expected_anchor {
+					Some((ah, ahash)) => ah.checked_add(1) == Some(from) && first_prev == Some(ahash),
+					None => from == 0,
+				}
+		} else {
+			expected_anchor == Some((tip.height, tip.hash))
+		};
+		if !scan_complete {
+			self.chain.drop_view();
+			return Ok(vec![]);
+		}
 		seen.extend(self.chain.mempool_txs()?.into_iter().flat_map(|t| t.output));
+		super::chain::gap();
+		self.chain.drop_view();
+		if self.chain.block_hash(tip.height)? != Some(tip.hash) {
+			self.chain.drop_view();
+			return Ok(vec![]);
+		}
 		for o in seen {
 			let mut ts = vec![output_trigger(&o.script_pubkey)];
 			if let Some(a) = o.asset.explicit() {
@@ -917,7 +1076,21 @@ impl Wallet {
 				}
 			}
 		}
-		self.store.set_meta(SCANNED_META, &format!("{}:{}", tip.height, tip.hash))?;
+		locator.retain(|(lh, _)| *lh <= tip.height);
+		if reorged {
+			locator.retain(|(lh, _)| *lh < from);
+		}
+		if locator.is_empty() {
+			if let Some((ah, ahash)) = expected_anchor {
+				locator.push((ah, ahash.to_string()));
+			}
+		}
+		for (height, hash) in scanned_blocks {
+			locator.push((height, hash.to_string()));
+		}
+		locator.push((tip.height, tip.hash.to_string()));
+		let locator = compact_locator(locator);
+		self.set_scanned_state(tip.height, &tip.hash, &locator)?;
 		Ok(out)
 	}
 
@@ -1652,5 +1825,1040 @@ mod tests {
 		let (again, id2) = seal(&c, payload, &ts, &w.x_only_public_key().0, &[10; 32]).unwrap();
 		assert_ne!(id, id2);
 		assert_ne!(again["blob"], sealed["blob"]);
+	}
+
+	const TEST_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+	fn make_block(height: u64, prev: elements::BlockHash, branch: u8, extra_out: Option<elements::TxOut>) -> sequentia_ext::Block {
+		use elements::confidential;
+		let asset = AssetId::from_slice(&[3; 32]).unwrap();
+		let mut outputs = vec![elements::TxOut {
+			asset: confidential::Asset::Explicit(asset),
+			value: confidential::Value::Explicit(1000 + height),
+			nonce: confidential::Nonce::Null,
+			script_pubkey: Script::from([vec![0x6a, 9, branch], height.to_le_bytes().to_vec()].concat()),
+			witness: Default::default(),
+		}];
+		if let Some(o) = extra_out {
+			outputs.push(o);
+		}
+		let tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: outputs,
+		};
+		let merkle_root = elements::TxMerkleNode::from_byte_array(tx.txid().to_byte_array());
+		let header = sequentia_ext::BlockHeader {
+			version: 0x20000000,
+			prev_blockhash: prev,
+			merkle_root,
+			time: 1_800_000_000 + height as u32,
+			height: height as u32,
+			ext: Default::default(),
+			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+		};
+		sequentia_ext::Block { header, txdata: vec![tx] }
+	}
+
+	fn build_branch(start: u64, end: u64, mut prev: elements::BlockHash, branch: u8, trigger: Option<(u64, elements::TxOut)>)
+		-> Vec<(u64, sequentia_ext::Block)>
+	{
+		let mut out = vec![];
+		for h in start..=end {
+			let extra = trigger.as_ref().and_then(|(th, o)| (*th == h).then(|| o.clone()));
+			let b = make_block(h, prev, branch, extra);
+			prev = b.block_hash();
+			out.push((h, b));
+		}
+		out
+	}
+
+	type PendingReorg = (u64, u64, Vec<(u64, sequentia_ext::Block)>);
+
+	#[derive(Default)]
+	struct MockChainState {
+		active: Vec<elements::BlockHash>,
+		blocks: BTreeMap<elements::BlockHash, (u64, Option<elements::BlockHash>, sequentia_ext::Block)>,
+		drop_orphan_headers: bool,
+		header_transient_error: bool,
+		cyclic_headers: bool,
+		stale_conf1_hashes: BTreeSet<elements::BlockHash>,
+		blockhash_once_override: Option<(u64, elements::BlockHash)>,
+		getblock_once_error: Option<(u64, i64, &'static str)>,
+		reorg_on_getblock: Option<PendingReorg>,
+		mempool: BTreeMap<elements::Txid, elements::Transaction>,
+		reorg_on_getrawtransaction: Option<(u64, Vec<(u64, sequentia_ext::Block)>)>,
+		counts: BTreeMap<String, u64>,
+		scanned_heights: Vec<u64>,
+		events: Vec<(String, Option<u64>)>,
+	}
+
+	impl MockChainState {
+		fn add_chain(&mut self, chain: Vec<(u64, sequentia_ext::Block)>, make_active: bool) {
+			if make_active {
+				self.active.clear();
+			}
+			for (h, b) in chain {
+				let hash = b.block_hash();
+				let prev = if h == 0 { None } else { Some(b.header.prev_blockhash) };
+				self.blocks.insert(hash, (h, prev, b));
+				if make_active {
+					self.active.push(hash);
+				}
+			}
+		}
+
+		fn replace_from(&mut self, fork: u64, suffix: Vec<(u64, sequentia_ext::Block)>) {
+			self.active.truncate((fork + 1) as usize);
+			for (h, b) in suffix {
+				let hash = b.block_hash();
+				let prev = Some(b.header.prev_blockhash);
+				self.blocks.insert(hash, (h, prev, b));
+				self.active.push(hash);
+			}
+		}
+
+		fn tip(&self) -> (u64, elements::BlockHash) {
+			let h = (self.active.len() - 1) as u64;
+			(h, self.active[h as usize])
+		}
+	}
+
+	fn mock_reorg_node(state: std::sync::Arc<std::sync::Mutex<MockChainState>>) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let mut answer = |call: &Value| -> Value {
+					let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or("").to_string());
+					let mut st = state.lock().unwrap();
+					*st.counts.entry(method.clone()).or_default() += 1;
+					let result = match method.as_str() {
+						"getblockchaininfo" => {
+							let (h, hash) = st.tip();
+							json!({
+								"chain": "elementsregtest", "blocks": h, "headers": h,
+								"bestblockhash": hash.to_string(), "mediantime": 1_800_000_000u64, "initialblockdownload": false,
+							})
+						},
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getrawmempool" => json!(st.mempool.keys().map(|t| t.to_string()).collect::<Vec<_>>()),
+						"getrawtransaction" => {
+							let txid = call["params"][0].as_str().and_then(|s| elements::Txid::from_str(s).ok());
+							let found = txid.and_then(|t| st.mempool.get(&t).map(|tx| hex(&elements::encode::serialize(tx))));
+							match found {
+								Some(tx_hex) => {
+									if let Some((fork, suffix)) = st.reorg_on_getrawtransaction.take() {
+										st.replace_from(fork, suffix);
+									}
+									json!(tx_hex)
+								},
+								None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
+							}
+						},
+						"getblockhash" => {
+							let h = call["params"][0].as_u64().unwrap_or(u64::MAX);
+							st.events.push(("getblockhash".to_string(), Some(h)));
+							if st.blockhash_once_override.is_some_and(|(oh, _)| oh == h) {
+								let (_, override_hash) = st.blockhash_once_override.take().unwrap();
+								json!(override_hash.to_string())
+							} else {
+								match st.active.get(h as usize) {
+									Some(hash) => json!(hash.to_string()),
+									None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+								}
+							}
+						},
+						"getblock" => {
+							let hash = call["params"][0].as_str().and_then(|s| elements::BlockHash::from_str(s).ok());
+							let found = hash.and_then(|h| st.blocks.get(&h).map(|(height, _, block)| (*height, hex(&elements::encode::serialize(block)))));
+							match found {
+								Some((height, block_hex)) => {
+									if st.getblock_once_error.is_some_and(|(eh, _, _)| eh == height) {
+										let (_, code, msg) = st.getblock_once_error.take().unwrap();
+										return json!({"id": id, "result": null, "error": {"code": code, "message": msg}});
+									}
+									st.scanned_heights.push(height);
+									st.events.push(("getblock".to_string(), Some(height)));
+									if st.reorg_on_getblock.as_ref().is_some_and(|(th, _, _)| *th == height) {
+										let (_, fork, suffix) = st.reorg_on_getblock.take().unwrap();
+										st.replace_from(fork, suffix);
+									}
+									json!(block_hex)
+								},
+								None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}}),
+							}
+						},
+						"getblockheader" => {
+							if st.header_transient_error {
+								return json!({"id": id, "result": null, "error": {"code": -28, "message": "Loading block index..."}});
+							}
+							let hash = call["params"][0].as_str().and_then(|s| elements::BlockHash::from_str(s).ok());
+							let Some(hash) = hash else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+							};
+							let Some((h, prev, _)) = st.blocks.get(&hash).cloned() else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+							};
+							let active = st.active.get(h as usize) == Some(&hash);
+							if !active && st.drop_orphan_headers {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+							}
+							if !active && st.cyclic_headers {
+								// Cycle pointing back to itself with non-decreasing height.
+								return json!({"id": id, "result": {"hash": hash.to_string(), "confirmations": -1, "height": h, "previousblockhash": hash.to_string()}, "error": null});
+							}
+							let confs: i64 = if active {
+								(st.active.len() as i64) - (h as i64)
+							} else if st.stale_conf1_hashes.contains(&hash) {
+								1
+							} else {
+								-1
+							};
+							let mut hdr = json!({"hash": hash.to_string(), "confirmations": confs, "height": h, "mediantime": 1_800_000_000u64});
+							if let Some(p) = prev {
+								hdr["previousblockhash"] = json!(p.to_string());
+							}
+							hdr
+						},
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+					};
+					json!({"id": id, "result": result, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&mut answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		url
+	}
+
+	fn tower_wallet(node_url: &str, genesis: elements::BlockHash, operator: XOnlyPublicKey) -> Wallet {
+		let s = super::super::store::Store::open_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let meta = [
+			("server", "http://127.0.0.1:1".to_string()),
+			("node_url", node_url.to_string()),
+			("node_user", "u".to_string()),
+			("node_cookie", String::new()),
+			("account", "0".to_string()),
+			("exit_delay_units", "254".to_string()),
+			("min_exit_delay_units", "254".to_string()),
+			("max_exit_delay_units", "338".to_string()),
+			("chain_name", "elementsregtest".to_string()),
+			("operator", operator.to_string()),
+			("keepers", json!({"keys": [], "required": 0}).to_string()),
+			("anchor_depth", String::new()),
+			("birthday", "0".to_string()),
+			("tip_height", "1".to_string()),
+			("tip_hash", genesis.to_string()),
+			("genesis", genesis.to_string()),
+			("mailbox_key", keys.mailbox().unwrap().x_only_public_key().0.to_string()),
+		];
+		s.set_metas(&meta).unwrap();
+		Wallet::open_in(s, TEST_MNEMONIC, Some("p".into())).unwrap()
+	}
+
+	/// Builds a valid sealed deposit (a batch leaf) and the on-chain release
+	/// output that triggers it.
+	fn sealed_deposit_fixture(genesis: elements::BlockHash) -> (XOnlyPublicKey, Value, String, elements::TxOut) {
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap().x_only_public_key().0;
+		let owner_kp = Keypair::from_seckey_slice(&secp, &[11; 32]).unwrap();
+		let owner = owner_kp.x_only_public_key().0;
+		let chain = Chain::new(genesis);
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let issuance_in = elements::TxIn {
+			previous_output: OutPoint::new(elements::Txid::from_byte_array([0x44; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x12; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+		let expiries = vec![MedianTime::from_consensus(1_800_000_000 + 28 * 86_400).unwrap()];
+		let schedule = ClockSchedule::new(token, op, w, expiries).unwrap();
+		let preimage = [0x55u8; 32];
+		let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+		let leaves: Vec<LeafSpec> = (0..4u8).map(|i| LeafSpec {
+			claim: None,
+			template: arca_covenant::Template::Vtxo1,
+			owner: if i == 0 { owner } else { Keypair::from_seckey_slice(&secp, &[i + 20; 32]).unwrap().x_only_public_key().0 },
+			value: 1_000_000,
+			owner_nonce: [i + 1; 32],
+			operator_nonce: [i + 101; 32],
+			exit_delay: w,
+			unlock_hash: if i == 0 { unlock_hash } else { [i + 60; 32] },
+			htlc: None,
+			order: None,
+			landing: None,
+			channel: None,
+		}).collect();
+		let params = TreeParams { asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 1, entry: 1 }, min_leaf: 1000 };
+		let tree = Tree::build(params, &leaves).unwrap();
+		let leaf_record = tree.record(0);
+		let round_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let valid_leaf = leaf_record.validate(&round_tx, &WalletPolicy::new(chain, op, now), &owner, &[1; 32]).unwrap();
+		let auth_t = MedianTime::from_consensus(1_800_000_000 + 28 * 86_400 - DEPOSIT_LEAD).unwrap();
+		let auths = NewValid::Tree(valid_leaf).sign_auths(&owner_kp, auth_t);
+		let coin_record = CoinRecord::Leaf { record: leaf_record, preimage, auths };
+		let record_bytes = coin_record.to_bytes().unwrap();
+		let payload = json!({"record": hex(&record_bytes), "bases": [hex(&elements::encode::serialize(&round_tx))]}).to_string();
+		let r_script = schedule.r().script_pubkey();
+		let trigger = release_trigger(&r_script, &token);
+		let salt = [0x33u8; 32];
+		let wkey = withdraw_key(&owner_kp, &salt).unwrap();
+		let (sealed, id) = seal(&chain, payload.as_bytes(), &[trigger], &wkey.x_only_public_key().0, &salt).unwrap();
+		let trigger_out = elements::TxOut {
+			asset: confidential::Asset::Explicit(token),
+			value: confidential::Value::Explicit(1),
+			nonce: confidential::Nonce::Null,
+			script_pubkey: r_script,
+			witness: Default::default(),
+		};
+		(op, json!({"genesis_hash": genesis.to_string(), "sealed": sealed}), hex(&id), trigger_out)
+	}
+
+	/// Deep reorg deeper than SCAN_BACK (marker at 200, fork at 50, trigger at
+	/// 80 on the replacing branch, tip at 210): the watchtower rewinds to the
+	/// fork point, opens the sealed deposit, and advances SCANNED_META to 210.
+	#[test]
+	fn tower_open_rewinds_past_scan_back_to_fork_point() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 50, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[50].1.block_hash();
+		let branch_a = build_branch(51, 200, fork_hash, 1, None);
+		let tip_a = branch_a.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.add_chain(common, true);
+			st.replace_from(50, branch_a);
+		}
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("200:{}", tip_a).as_str()));
+
+		// Reorg from fork 50 to branch B (tip 210), trigger mined at 80 (< 200 - SCAN_BACK).
+		let branch_b = build_branch(51, 210, fork_hash, 2, Some((80, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		state.lock().unwrap().replace_from(50, branch_b);
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "sealed deposit must open on deep reorg: {:?}", opened);
+		assert_eq!(opened[0]["deposit"], dep_id);
+		assert_eq!(opened[0]["state"], "held");
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("210:{}", tip_b).as_str()));
+	}
+
+	/// Deep reorg when the node evicted orphaned headers (`getblockheader`
+	/// returns -5): the watchtower falls back to its saved scanned-hash locator
+	/// and still opens the sealed deposit at height 80.
+	#[test]
+	fn tower_open_recovers_via_locator_when_orphaned_headers_evicted() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 50, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[50].1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.add_chain(common, true);
+		}
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		// Deposit at height 50, then scan forward to 200 on branch A so the
+		// locator records anchors spanning 50..=200.
+		w.tower_deposit(&deposit_body).unwrap();
+		let branch_a = build_branch(51, 200, fork_hash, 1, None);
+		state.lock().unwrap().replace_from(50, branch_a);
+		super::super::chain::gap();
+		w.chain.new_command();
+		assert!(w.tower_open().unwrap().is_empty());
+
+		// Node reorgs from fork 50 to branch B (tip 210, trigger at 80) and
+		// drops all orphaned headers.
+		let branch_b = build_branch(51, 210, fork_hash, 2, Some((80, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(50, branch_b);
+			st.drop_orphan_headers = true;
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "sealed deposit must open via locator fallback: {:?}", opened);
+		assert_eq!(opened[0]["state"], "held");
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("210:{}", tip_b).as_str()));
+	}
+
+	/// Reorg to a shorter chain (marker at 200, fork at 50, trigger at 70, new
+	/// tip at 90): the watchtower rewinds past tip 90 to fork 50 and opens the
+	/// sealed deposit.
+	#[test]
+	fn tower_open_handles_reorg_to_shorter_chain() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 50, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[50].1.block_hash();
+		let branch_a = build_branch(51, 200, fork_hash, 1, None);
+		{
+			let mut st = state.lock().unwrap();
+			st.add_chain(common, true);
+			st.replace_from(50, branch_a);
+		}
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+
+		// Shorter replacing branch: tip at 90, trigger at 70.
+		let branch_b = build_branch(51, 90, fork_hash, 2, Some((70, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		state.lock().unwrap().replace_from(50, branch_b);
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "sealed deposit must open on shorter replacing chain: {:?}", opened);
+		assert_eq!(opened[0]["state"], "held");
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("90:{}", tip_b).as_str()));
+	}
+
+	/// Happy path (`same == true`): zero `getblockheader` calls and only blocks
+	/// `h + 1..=tip.height` are scanned.
+	#[test]
+	fn tower_open_happy_path_skips_getblockheader_and_scans_only_new_blocks() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 50, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let tip50 = common[50].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, _, _) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+
+		let more = build_branch(51, 55, tip50, 0, None);
+		let tip55 = more.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(50, more);
+			st.counts.clear();
+			st.scanned_heights.clear();
+			st.events.clear();
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		assert!(w.tower_open().unwrap().is_empty());
+		let st = state.lock().unwrap();
+		assert_eq!(st.counts.get("getblockheader").copied().unwrap_or(0), 0, "happy path must never call getblockheader");
+		assert_eq!(st.scanned_heights, vec![51, 52, 53, 54, 55], "scans only h + 1..=tip.height");
+		let last_getblock = st.events.iter().rposition(|(m, h)| m == "getblock" && *h == Some(55))
+			.expect("getblock at tip 55 must be recorded");
+		assert!(st.events[last_getblock + 1..].iter().any(|(m, h)| m == "getblockhash" && *h == Some(55)),
+			"getblockhash at tip.height (55) must be called post-scan; post-scan events: {:?}",
+			&st.events[last_getblock + 1..]);
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("55:{}", tip55).as_str()));
+	}
+
+	/// Transient RPC error while walking headers in `fork_height`: propagates
+	/// `Err(Error::Node(_))` and leaves `SCANNED_META` unchanged so the next
+	/// pass retries cleanly.
+	#[test]
+	fn tower_open_propagates_transient_rpc_error_in_fork_height() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 50, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[50].1.block_hash();
+		let branch_a = build_branch(51, 200, fork_hash, 1, None);
+		let tip_a = branch_a.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.add_chain(common, true);
+			st.replace_from(50, branch_a);
+		}
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		let before = w.store.meta(SCANNED_META).unwrap();
+		assert_eq!(before.as_deref(), Some(format!("200:{}", tip_a).as_str()));
+
+		// Reorg to branch B while getblockheader returns a transient RPC error.
+		let branch_b = build_branch(51, 210, fork_hash, 2, Some((80, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(50, branch_b);
+			st.header_transient_error = true;
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let err = w.tower_open().unwrap_err();
+		assert!(matches!(err, Error::Node(_)), "expected Error::Node, got {:?}", err);
+		assert_eq!(w.store.meta(SCANNED_META).unwrap(), before, "SCANNED_META must remain unchanged after error");
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "sealed");
+
+		// Node recovers: next pass retries and opens the deposit.
+		state.lock().unwrap().header_transient_error = false;
+		super::super::chain::gap();
+		w.chain.new_command();
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("210:{}", tip_b).as_str()));
+	}
+
+	/// Malformed / cyclic `previousblockhash` (non-decreasing height):
+	/// terminates cleanly without looping, falls back to the saved locator
+	/// anchor rather than genesis or skipping blocks, and opens the sealed
+	/// deposit.
+	#[test]
+	fn tower_open_terminates_on_cyclic_previousblockhash() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 50, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[50].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		// Deposit at height 50, then scan forward to 200 on branch A so the
+		// saved locator holds the anchor at height 50.
+		w.tower_deposit(&deposit_body).unwrap();
+		let branch_a = build_branch(51, 200, fork_hash, 1, None);
+		state.lock().unwrap().replace_from(50, branch_a);
+		super::super::chain::gap();
+		w.chain.new_command();
+		assert!(w.tower_open().unwrap().is_empty());
+
+		let branch_b = build_branch(51, 210, fork_hash, 2, Some((80, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(50, branch_b);
+			st.cyclic_headers = true;
+			st.scanned_heights.clear();
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "must terminate on cyclic header and fall back cleanly: {:?}", opened);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("210:{}", tip_b).as_str()));
+		let scanned = state.lock().unwrap().scanned_heights.clone();
+		assert_eq!(scanned.first(), Some(&51), "must fall back to locator anchor 50 and start scanning at 51, not genesis or later: {:?}", scanned.first());
+		assert_eq!(scanned.last(), Some(&210));
+		assert_eq!(scanned.len(), 160);
+	}
+
+	/// Dynamic RPC: `fork_height` sees a stale off-chain header transiently
+	/// report `confirmations: 1` while `getblockhash` is already on chain B.
+	/// `tower_open` refuses to trust that false fork point, rewinds to the
+	/// active locator anchor, and opens the trigger at B20.
+	#[test]
+	fn tower_open_rejects_stale_confirmations_one_and_opens_earlier_trigger() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 10, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[10].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		// Deposit at height 10, then scan forward to 50 on branch A.
+		w.tower_deposit(&deposit_body).unwrap();
+		let branch_a = build_branch(11, 50, fork_hash, 1, None);
+		let stale_a40 = branch_a[(40 - 11) as usize].1.block_hash();
+		state.lock().unwrap().replace_from(10, branch_a);
+		super::super::chain::gap();
+		w.chain.new_command();
+		assert!(w.tower_open().unwrap().is_empty());
+
+		// Reorg to branch B (tip 60) with trigger at B20, while A40 lies with confirmations=1.
+		let branch_b = build_branch(11, 60, fork_hash, 2, Some((20, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(10, branch_b);
+			st.stale_conf1_hashes.insert(stale_a40);
+			st.scanned_heights.clear();
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "must not skip B20 on stale confirmations=1: {:?}", opened);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("60:{}", tip_b).as_str()));
+		assert_eq!(state.lock().unwrap().scanned_heights.first(), Some(&11));
+	}
+
+	/// Dynamic RPC: an empty scan (`from > tip.height`) whose anchor does NOT
+	/// match `(tip.height, tip.hash)` (e.g. transient `getblockhash` flip at
+	/// the tip height) must NOT commit `SCANNED_META`.
+	#[test]
+	fn tower_open_empty_scan_mismatch_does_not_commit_scanned_meta() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 20, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[20].1.block_hash();
+		// Set SCANNED_META at 40:tip_a (height > tip 30 on branch B) and inject a
+		// one-shot stale getblockhash(40) == tip_a while getblockhash(30) == tip_b.
+		// Without checking `h <= tip.height` and `expected_anchor == Some((tip.height, tip.hash))`,
+		// `from = 41 > tip.height` runs an empty scan and commits `30:tip_b`,
+		// skipping B25 forever.
+		let branch_a = build_branch(21, 40, fork_hash, 1, None);
+		let tip_a = branch_a.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.add_chain(common, true);
+			st.replace_from(20, branch_a);
+		}
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		let before = w.store.meta(SCANNED_META).unwrap();
+		assert_eq!(before.as_deref(), Some(format!("40:{}", tip_a).as_str()));
+
+		// Switch to shorter branch B (tip 30, trigger at B25), with one-shot stale
+		// getblockhash(40) == tip_a so `from = 41 > tip.height` if accepted.
+		let branch_b = build_branch(21, 30, fork_hash, 2, Some((25, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(20, branch_b);
+			st.blockhash_once_override = Some((40, tip_a));
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "must not accept stale h > tip empty scan and skip B25: {:?}", opened);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("30:{}", tip_b).as_str()));
+	}
+
+	/// Dynamic RPC: an empty scan (`from > tip.height`) at tip height whose
+	/// anchor disagrees with `(tip.height, tip.hash)` (transient `getblockhash`
+	/// returning an alternate hash at `tip.height`) must NOT commit `SCANNED_META`.
+	#[test]
+	fn tower_open_empty_scan_anchor_mismatch_at_tip_height_does_not_commit() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 20, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[20].1.block_hash();
+		let branch_a = build_branch(21, 30, fork_hash, 1, None);
+		let tip_a = branch_a.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.add_chain(common, true);
+			st.replace_from(20, branch_a);
+		}
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		let before = w.store.meta(SCANNED_META).unwrap();
+		assert_eq!(before.as_deref(), Some(format!("30:{}", tip_a).as_str()));
+
+		// Switch to branch B of the same height 30 (trigger at B25), with one-shot
+		// stale getblockhash(30) == tip_a so `from = 31 > 30` with anchor `(30, tip_a) != (30, tip_b)`.
+		let branch_b = build_branch(21, 30, fork_hash, 2, Some((25, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(20, branch_b);
+			st.blockhash_once_override = Some((30, tip_a));
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let opened = w.tower_open().unwrap();
+		assert!(opened.is_empty(), "mismatched empty scan must open nothing");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap(), before, "empty scan with mismatched anchor must NOT advance SCANNED_META");
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "sealed");
+
+		// Clean retry once branch B advances to 31 (dropping the transient view):
+		// rewinds to fork 20 and opens B25.
+		let b31 = build_branch(31, 31, tip_b, 2, None);
+		let tip_b31 = b31[0].1.block_hash();
+		state.lock().unwrap().replace_from(30, b31);
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("31:{}", tip_b31).as_str()));
+	}
+
+	/// Dynamic RPC: after a one-shot stale `getblockhash` at height 30 causes
+	/// `tower_open` to return empty without committing, retrying `tower_open`
+	/// at the same stable height 30 (without mining block 31) misses the
+	/// dropped view cache and opens B25 cleanly.
+	#[test]
+	fn tower_open_same_tip_retry_after_stale_getblockhash_opens_deposit() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 20, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[20].1.block_hash();
+		let branch_a = build_branch(21, 30, fork_hash, 1, None);
+		let tip_a = branch_a.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.add_chain(common, true);
+			st.replace_from(20, branch_a);
+		}
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		let before = w.store.meta(SCANNED_META).unwrap();
+		assert_eq!(before.as_deref(), Some(format!("30:{}", tip_a).as_str()));
+
+		// Switch to branch B of the same height 30 (trigger at B25), with one-shot
+		// stale getblockhash(30) == tip_a.
+		let branch_b = build_branch(21, 30, fork_hash, 2, Some((25, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(20, branch_b);
+			st.blockhash_once_override = Some((30, tip_a));
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let opened = w.tower_open().unwrap();
+		assert!(opened.is_empty(), "mismatched empty scan must open nothing");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap(), before, "SCANNED_META must remain unchanged");
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "sealed");
+
+		// Retry immediately at the SAME height 30 (no block 31 mined): drop_view
+		// cleared the stale getblockhash(30) cache so B25 opens cleanly.
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "same-tip retry must open B25 cleanly: {:?}", opened);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("30:{}", tip_b).as_str()));
+	}
+
+	/// Dynamic RPC: a reorg occurring during the first `getrawtransaction`
+	/// inside `mempool_txs()` invalidates the pass so the sealed deposit stays
+	/// `sealed` and `SCANNED_META` is unchanged; the next pass opens cleanly.
+	#[test]
+	fn tower_open_mempool_reorg_does_not_open_or_advance_then_retries_cleanly() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 10, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[10].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		let before = w.store.meta(SCANNED_META).unwrap();
+		assert_eq!(before.as_deref(), Some(format!("10:{}", fork_hash).as_str()));
+
+		// Branch A (11..=25, trigger at A12) is scanned completely; during the
+		// subsequent mempool_txs() getrawtransaction call, the node reorgs to
+		// branch B (11..=25, trigger at B18).
+		let branch_a = build_branch(11, 25, fork_hash, 1, Some((12, trigger_out.clone())));
+		let branch_b = build_branch(11, 25, fork_hash, 2, Some((18, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		let mp_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![elements::TxOut {
+				asset: elements::confidential::Asset::Explicit(AssetId::from_slice(&[3; 32]).unwrap()),
+				value: elements::confidential::Value::Explicit(500),
+				nonce: elements::confidential::Nonce::Null,
+				script_pubkey: Script::from(vec![0x6a, 1, 0xaa]),
+				witness: Default::default(),
+			}],
+		};
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(10, branch_a);
+			st.mempool.insert(mp_tx.txid(), mp_tx);
+			st.reorg_on_getrawtransaction = Some((10, branch_b));
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let opened = w.tower_open().unwrap();
+		assert!(opened.is_empty(), "mempool-phase reorg must not open sealed deposit: {:?}", opened);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "sealed");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap(), before, "SCANNED_META must remain unchanged");
+
+		// Next pass scans branch B cleanly and opens B18.
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "clean retry on branch B must open deposit: {:?}", opened);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("25:{}", tip_b).as_str()));
+	}
+
+	/// Dynamic RPC: a mid-scan reorg switching the active chain halfway through
+	/// `getblock` calls must neither open a sealed deposit from an orphaned
+	/// block nor advance `SCANNED_META` (defeating `Memo::view`'s 1s cache);
+	/// the next clean pass on the new chain opens the deposit.
+	#[test]
+	fn tower_open_mid_scan_reorg_does_not_open_or_advance_then_retries_cleanly() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 10, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[10].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		let before = w.store.meta(SCANNED_META).unwrap();
+		assert_eq!(before.as_deref(), Some(format!("10:{}", fork_hash).as_str()));
+
+		// Advance to branch A (11..=25) with trigger at A12, and arm a mid-scan
+		// switch to branch B (11..=25, trigger at B18) when getblock reads A15.
+		let branch_a = build_branch(11, 25, fork_hash, 1, Some((12, trigger_out.clone())));
+		let branch_b = build_branch(11, 25, fork_hash, 2, Some((18, trigger_out)));
+		let tip_b = branch_b.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(10, branch_a);
+			st.reorg_on_getblock = Some((15, 10, branch_b));
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		// First pass: mid-scan reorg invalidates the scan; deposit stays sealed
+		// and SCANNED_META stays at 10:fork_hash.
+		let opened = w.tower_open().unwrap();
+		assert!(opened.is_empty(), "mid-scan reorg must not open sealed deposit: {:?}", opened);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "sealed", "deposit must remain sealed after mid-scan reorg");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap(), before, "SCANNED_META must remain unchanged after mid-scan reorg");
+
+		// Second pass (no manual gap needed; tower_open refreshes tip itself):
+		// scans branch B cleanly, opens deposit at B18, advances SCANNED_META.
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "clean retry on branch B must open deposit: {:?}", opened);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("25:{}", tip_b).as_str()));
+	}
+
+	/// Reorg commits prune orphaned branch entries (`>= from` and `> tip.height`)
+	/// from `SCANNED_LOCATOR_META`.
+	#[test]
+	fn tower_open_prunes_orphaned_locator_entries_on_reorg() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 50, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[50].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, _, _) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+
+		// Scan forward to 100 on branch A so locator records branch A heights 51..=100.
+		let branch_a = build_branch(51, 100, fork_hash, 1, None);
+		let orphan_hashes: BTreeSet<String> = branch_a.iter().map(|(_, b)| b.block_hash().to_string()).collect();
+		state.lock().unwrap().replace_from(50, branch_a);
+		assert!(w.tower_open().unwrap().is_empty());
+
+		// Reorg to shorter branch B (51..=70) and verify all orphaned branch A
+		// locator entries are pruned and every remaining entry is on active B.
+		let branch_b = build_branch(51, 70, fork_hash, 2, None);
+		state.lock().unwrap().replace_from(50, branch_b);
+		assert!(w.tower_open().unwrap().is_empty());
+		let loc = w.scanned_locator().unwrap();
+		assert!(!loc.is_empty());
+		let active = state.lock().unwrap().active.clone();
+		for (lh, lhash) in &loc {
+			assert!(*lh <= 70, "locator entry {} exceeds tip 70", lh);
+			assert!(!orphan_hashes.contains(lhash), "orphaned branch A entry at {} was not pruned", lh);
+			assert_eq!(active[*lh as usize].to_string(), *lhash, "locator entry at {} must match active branch B", lh);
+		}
+	}
+
+	/// Corrupt JSON in `SCANNED_LOCATOR_META` returns `Err(Error::Store(_))`
+	/// rather than silently defaulting to an empty locator.
+	#[test]
+	fn tower_open_errors_on_corrupt_scanned_locator_json() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 10, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, _, _) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		w.store.set_meta(SCANNED_LOCATOR_META, "{not-valid-json").unwrap();
+		let err = w.tower_open().unwrap_err();
+		assert!(matches!(err, Error::Store(_)), "expected Error::Store on corrupt locator JSON, got {:?}", err);
+	}
+
+	/// Unparseable `SCANNED_META` is treated as a mismatch without panicking
+	/// and falls back safely.
+	#[test]
+	fn tower_open_handles_unparseable_scanned_meta() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 20, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[20].1.block_hash();
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let rest = build_branch(21, 30, fork_hash, 0, Some((25, trigger_out)));
+		let tip30 = rest.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.add_chain(common, true);
+			st.replace_from(20, rest);
+		}
+		let url = mock_reorg_node(state.clone());
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		w.store.set_meta(SCANNED_META, "not-a-height:not-a-hash").unwrap();
+		w.store.delete_meta(SCANNED_LOCATOR_META).unwrap();
+
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("30:{}", tip30).as_str()));
+	}
+
+	/// `compact_locator` stays bounded to `LOCATOR_MAX`, keeps the newest
+	/// `LOCATOR_DENSE` heights densely, and preserves the earliest anchor.
+	#[test]
+	fn compact_locator_is_bounded_and_preserves_recent_and_earliest() {
+		let mut loc = vec![];
+		for h in 50..=10_050u64 {
+			loc.push((h, format!("{:064x}", h)));
+			if h % 500 == 0 || h == 10_050 {
+				loc = compact_locator(loc);
+				assert!(loc.len() <= LOCATOR_MAX, "locator exceeded bound: {}", loc.len());
+			}
+		}
+		assert!(loc.len() <= LOCATOR_MAX);
+		assert_eq!(loc[0].0, 10_050);
+		for i in 0..LOCATOR_DENSE {
+			assert_eq!(loc[i].0, 10_050 - i as u64);
+		}
+		assert_eq!(loc.last().unwrap().0, 50, "earliest anchor preserved");
+		assert!(loc.windows(2).all(|w| w[0].0 > w[1].0), "strictly descending");
+	}
+
+	/// A recoverable non-busy/`-28` RPC error during `tower_open` (such as
+	/// `-32603` on `getblock`, which `Memo::view` caches) must drop the view on
+	/// `Err` exit so an immediate retry at the same tip fetches fresh data,
+	/// opens the sealed deposit, and advances `SCANNED_META`.
+	#[test]
+	fn tower_open_recoverable_block_error_drops_view_and_succeeds_on_same_tip_retry() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 10, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let fork_hash = common[10].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+		let (op, deposit_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&deposit_body).unwrap();
+		let before = w.store.meta(SCANNED_META).unwrap();
+		assert_eq!(before.as_deref(), Some(format!("10:{}", fork_hash).as_str()));
+
+		// Advance chain to height 25 with trigger at height 18, and arm a
+		// one-shot non-busy RPC error (-32603) on getblock at height 15.
+		let branch = build_branch(11, 25, fork_hash, 1, Some((18, trigger_out)));
+		let tip25 = branch.last().unwrap().1.block_hash();
+		{
+			let mut st = state.lock().unwrap();
+			st.replace_from(10, branch);
+			st.getblock_once_error = Some((15, -32603, "Internal block read error"));
+		}
+		super::super::chain::gap();
+		w.chain.new_command();
+
+		let err = w.tower_open().unwrap_err();
+		assert!(matches!(err, Error::Node(_)), "expected Error::Node on -32603 getblock, got {:?}", err);
+		assert_eq!(w.store.meta(SCANNED_META).unwrap(), before, "SCANNED_META must remain unchanged after error");
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "sealed");
+
+		// Immediate retry at the SAME tip (no new block mined): drop_view must
+		// have evicted the cached -32603 error so the scan succeeds and opens
+		// the deposit.
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "same-tip retry must open deposit cleanly: {:?}", opened);
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("25:{}", tip25).as_str()));
 	}
 }
