@@ -141,10 +141,50 @@ struct Taken {
 	coin: ValidCoin,
 }
 
+/// Why a served coin could not be restored: passing (the chain, node,
+/// operator or keepers may satisfy it on a later try) or permanent (the
+/// record itself is invalid, foreign, mismatched, or reuses an owner key).
+#[derive(Debug, Clone)]
+struct CoinMiss {
+	passing: bool,
+	why: String,
+}
+
+impl CoinMiss {
+	fn passing(why: impl Into<String>) -> Self {
+		Self { passing: true, why: why.into() }
+	}
+
+	fn permanent(why: impl Into<String>) -> Self {
+		Self { passing: false, why: why.into() }
+	}
+
+	fn from_error(e: Error) -> Self {
+		let passing = is_passing_restore_error(&e);
+		Self { passing, why: e.to_string() }
+	}
+}
+
+/// Whether `e` is a transient/passing error for restore or by-id takes
+/// (missing chain data, node/operator unreachable, transient server/store/IO
+/// error), as opposed to a permanent refusal or unreadable record format.
+fn is_passing_restore_error(e: &Error) -> bool {
+	matches!(e, Error::Missing(_) | Error::Node(_) | Error::Unreachable(_) | Error::Store(_) | Error::Io(_) | Error::Server { .. })
+}
+
+/// Whether an error returned by [`Wallet::take_served`] is passing (transient):
+/// includes `keepers_acknowledged` failing while keepers have not acknowledged
+/// the head yet, but excludes `no_foreign_acks`.
+fn is_passing_take_served_error(e: &Error) -> bool {
+	is_passing_restore_error(e)
+		|| matches!(e, Error::Refused(m) if m.contains("comes with their acknowledgements"))
+}
+
 /// What [`Wallet::take_served`] took and found.
 struct TakenServed {
 	restored: Vec<Value>,
 	not_recovered: Vec<Value>,
+	misses: BTreeMap<String, Vec<CoinMiss>>,
 	notes: Vec<Value>,
 	given_elsewhere: Vec<Value>,
 }
@@ -221,6 +261,18 @@ const WHOLE_READ_EVERY: u64 = 86_400;
 /// everything ([`WHOLE_READ_EVERY`]) looks at it again.
 const UNTAKEN_ASKED_FOR: u64 = 86_400;
 
+/// Most untaken leaf ids kept for by-id catch-up retry at one time.
+const UNTAKEN_MAX: usize = 256;
+
+/// Most permanently refused by-id leaf ids remembered to avoid re-asking the
+/// operator or repeating refusal logs while an earlier mailbox message pins
+/// the cursor.
+const REFUSED_IDS_MAX: usize = 256;
+
+/// How many prompt catch-up retries a newly untaken leaf from another store
+/// gets before falling back to [`CATCH_UP_EVERY`].
+const UNTAKEN_FAST_RETRIES: u8 = 3;
+
 /// How far a wallet's catch-up read, kept between catch-ups.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct CatchUpRead {
@@ -235,9 +287,47 @@ struct CatchUpRead {
 	/// it was first read so (Unix seconds).
 	#[serde(default)]
 	untaken: BTreeMap<String, u64>,
+	/// Prompt catch-up retries remaining for newly untaken leaves from by-id
+	/// takes, so passing failures retry on subsequent syncs without waiting
+	/// [`CATCH_UP_EVERY`] while remaining strictly bounded.
+	#[serde(default)]
+	fast_retry: BTreeMap<String, u8>,
+	/// Leaves of other stores permanently refused on a by-id take, with when
+	/// each was refused (Unix seconds), bounded to [`REFUSED_IDS_MAX`], so a
+	/// pinned mailbox cursor does not re-ask the operator or repeat refusals.
+	#[serde(default)]
+	refused: BTreeMap<String, u64>,
 	/// A read under way, cut short by its budget.
 	#[serde(default)]
 	pass: Option<CatchUpPass>,
+}
+
+impl CatchUpRead {
+	/// Drops expired entries from `untaken` and `refused`, and drops any
+	/// `fast_retry` entries no longer in `untaken` or exhausted.
+	fn prune(&mut self, now: u64) {
+		self.untaken.retain(|_, t| now.saturating_sub(*t) < UNTAKEN_ASKED_FOR);
+		self.refused.retain(|_, t| now.saturating_sub(*t) < UNTAKEN_ASKED_FOR);
+		self.fast_retry.retain(|id, left| *left > 0 && self.untaken.contains_key(id));
+	}
+
+	/// Inserts `id` at `now` into a bounded timestamp map if absent (pruning
+	/// expired entries and evicting the oldest if at `max`). Returns `true`
+	/// only when `id` was newly added.
+	fn prune_and_insert(map: &mut BTreeMap<String, u64>, id: String, now: u64, max: usize) -> bool {
+		map.retain(|_, t| now.saturating_sub(*t) < UNTAKEN_ASKED_FOR);
+		if map.contains_key(&id) {
+			return false;
+		}
+		while map.len() >= max {
+			let Some(oldest) = map.iter().min_by(|(ka, ta), (kb, tb)| ta.cmp(tb).then_with(|| ka.cmp(kb))).map(|(k, _)| k.clone()) else {
+				break;
+			};
+			map.remove(&oldest);
+		}
+		map.insert(id, now);
+		true
+	}
 }
 
 /// A catch-up's read under way.
@@ -258,6 +348,10 @@ struct CatchUpPass {
 	held: Vec<String>,
 	#[serde(default)]
 	ids: Vec<String>,
+	/// Untaken leaf ids already asked in this pass, so `fast_retry` decrements
+	/// only for ids this pass actually retried.
+	#[serde(default)]
+	tried_ids: Vec<String>,
 	/// Pages read so far.
 	#[serde(default)]
 	pages: u32,
@@ -530,7 +624,7 @@ impl Wallet {
 		self.no_foreign_acks(&info, &entries)?;
 		let (now_entries, history) = if at_once { (entries.clone(), vec![]) } else { self.split_history(&entries)? };
 		self.keep_history(&history)?;
-		let TakenServed { mut restored, not_recovered, mut notes, given_elsewhere: _ } =
+		let TakenServed { mut restored, not_recovered, mut notes, given_elsewhere: _, misses: _ } =
 			self.take_served(&info, &now_entries, &served_receives, false, Some(&mut steps))?;
 		// A coin taken at once that a coin before it brought in (a refresh
 		// it completed recovered it from the published tree) was held when
@@ -677,15 +771,16 @@ impl Wallet {
 	fn restore_tree_leaf(&mut self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, txid: &str, vout: u32, index: usize, nonce: &[u8; 32],
 		now: MedianTime) -> Result<Value, String>
 	{
-		let (record, _) = self.leaf_from_tree(trees, txid, vout, index, nonce, None, now)?;
+		let (record, _) = self.leaf_from_tree(trees, txid, vout, index, nonce, None, now).map_err(|m| m.why)?;
 		let owner = self.keys.leaf_xonly(nonce).map_err(|e| e.to_string())?;
-		let a = self.checked_as_held(&record, &owner, nonce, now)?;
+		let a = self.checked_as_held(&record, &owner, nonce, now).map_err(|m| m.why)?;
 		let id = a.valid.id.to_string();
 		let out = |state: &str| json!({"leaf_id": id, "asset": a.valid.asset.to_string(), "value": a.valid.value, "state": state,
 			"batch": format!("{}:{}", txid, vout), "leaf_index": index});
 		if let Some(c) = self.store.coin(&id).map_err(|e| e.to_string())? {
 			return Ok(out(&c.state));
 		}
+		self.check_single_use_owner_key(&owner, nonce, &id, &record)?;
 		let (state, note) = if a.all_final() { ("live", String::new()) } else { ("pending", format!("waiting: {}", a.waiting())) };
 		let row = self.row(&record, &a, state, &note).map_err(|e| e.to_string())?;
 		self.store.atomically(|s| {
@@ -696,6 +791,40 @@ impl Wallet {
 			s.use_nonce(nonce, &id)
 		}).map_err(|e| e.to_string())?;
 		Ok(out(state))
+	}
+
+	/// Refuses a second distinct coin under an owner key the store already
+	/// holds (whether under the same or another nonce, and regardless of
+	/// whether the operator enforces `key_reused`), except for the two
+	/// protocol cases that legitimately reuse a key: a resting order resting
+	/// again after a fill (`FillLeaf::Rest` under a `resting order` nonce),
+	/// and a replacement leaf after a prior round coin was marked `lost`.
+	pub(crate) fn check_single_use_owner_key(&self, owner: &XOnlyPublicKey, nonce: &[u8; 32], actual: &str, record: &CoinRecord)
+		-> Result<(), String>
+	{
+		let by_nonce = self.store.nonce(nonce).map_err(|e| e.to_string())?;
+		let by_key = self.store.nonce_by_owner_key(&owner.serialize()).map_err(|e| e.to_string())?;
+		let is_rest = by_nonce.as_ref().is_some_and(|n| n.purpose == "resting order")
+			&& matches!(record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
+		if let Some(n) = &by_key {
+			if n.nonce != *nonce {
+				let held = n.leaf_id.as_deref().map(|l| format!(" (the wallet holds {})", l)).unwrap_or_default();
+				return Err(format!("a second coin for the single-use key {}{}", owner, held));
+			}
+			if !is_rest && n.leaf_id.as_deref().is_some_and(|l| l != actual) {
+				return Err(format!("a second coin for the single-use key {} (the wallet holds {})",
+					owner, n.leaf_id.as_deref().unwrap_or_default()));
+			}
+		}
+		let other = if is_rest {
+			None
+		} else {
+			self.store.other_coin_for_owner_key(&owner.serialize(), actual).map_err(|e| e.to_string())?
+		};
+		if let Some(other) = other {
+			return Err(format!("a second coin for the single-use key {} (the wallet holds {})", owner, other));
+		}
+		Ok(())
 	}
 
 	/// The keeper set the wallet pinned from `info` (when it was created) is
@@ -758,15 +887,15 @@ impl Wallet {
 	/// fetched once, rebuilt from its parts and refused unless it lists what
 	/// they build ([`super::round::rebuild_batch`]).
 	fn published_tree<'a>(&self, trees: &'a mut BTreeMap<(String, u32), (Value, Batch)>, txid: &str, vout: u32)
-		-> Result<&'a (Value, Batch), String>
+		-> Result<&'a (Value, Batch), CoinMiss>
 	{
 		let key = (txid.to_string(), vout);
 		if !trees.contains_key(&key) {
-			let t = self.server.post("tree", &json!({"txid": txid, "vout": vout})).map_err(|e| e.to_string())?;
+			let t = self.server.post("tree", &json!({"txid": txid, "vout": vout})).map_err(CoinMiss::from_error)?;
 			if t["round_txid"].as_str() != Some(txid) || t["batch_vout"].as_u64() != Some(vout as u64) {
-				return Err(format!("the server published the tree of another batch than {}:{}", txid, vout));
+				return Err(CoinMiss::permanent(format!("the server published the tree of another batch than {}:{}", txid, vout)));
 			}
-			let tree = super::round::rebuild_batch(&t).map_err(|e| e.to_string())?;
+			let tree = super::round::rebuild_batch(&t).map_err(|e| CoinMiss::permanent(e.to_string()))?;
 			trees.insert(key.clone(), (t, tree));
 		}
 		Ok(&trees[&key])
@@ -778,34 +907,34 @@ impl Wallet {
 	/// open it) and unroll authorisations the mnemonic signs again: what the
 	/// wallet holds of the leaf, the server's copy of its record not needed.
 	fn leaf_from_tree(&self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, txid: &str, vout: u32, index: usize, nonce: &[u8; 32],
-		preimage: Option<[u8; 32]>, now: MedianTime) -> Result<(CoinRecord, NewRecord), String>
+		preimage: Option<[u8; 32]>, now: MedianTime) -> Result<(CoinRecord, NewRecord), CoinMiss>
 	{
 		let (t, tree) = self.published_tree(trees, txid, vout)?;
 		if index >= tree.len() {
-			return Err(format!("the published tree of {}:{} has no leaf {}", txid, vout, index));
+			return Err(CoinMiss::permanent(format!("the published tree of {}:{} has no leaf {}", txid, vout, index)));
 		}
 		let record = NewRecord::of(tree, index);
 		let published = t["leaves"][index]["preimage"].as_str().and_then(|p| unhex32(p).ok());
-		let preimage = preimage.or(published).ok_or_else(|| format!("its preimage has not gone out: the published tree of {}:{} shows none \
-			for leaf {}, and the server serves no record of it", txid, vout, index))?;
+		let preimage = preimage.or(published).ok_or_else(|| CoinMiss::passing(format!("its preimage has not gone out: the published tree of {}:{} shows none \
+			for leaf {}, and the server serves no record of it", txid, vout, index)))?;
 		if sha256::Hash::hash(&preimage).to_byte_array() != record.unlock_hash() {
-			return Err(format!("the preimage of leaf {} of {}:{} does not open its unlock hash", index, txid, vout));
+			return Err(CoinMiss::permanent(format!("the preimage of leaf {} of {}:{} does not open its unlock hash", index, txid, vout)));
 		}
-		let owner = self.keys.leaf_xonly(nonce).map_err(|e| e.to_string())?;
+		let owner = self.keys.leaf_xonly(nonce).map_err(CoinMiss::from_error)?;
 		if record.owner() != owner || record.owner_nonce() != *nonce {
-			return Err(format!("leaf {} of the published tree of {}:{} is not under the key this wallet derives from owner nonce {}", index, txid,
-				vout, hex(nonce)));
+			return Err(CoinMiss::permanent(format!("leaf {} of the published tree of {}:{} is not under the key this wallet derives from owner nonce {}", index, txid,
+				vout, hex(nonce))));
 		}
-		let round_txid = Txid::from_str(txid).map_err(|e| e.to_string())?;
-		let round = self.chain.transaction(&round_txid).map_err(|e| e.to_string())?
-			.ok_or_else(|| format!("round {} is not on the chain the node holds", txid))?;
+		let round_txid = Txid::from_str(txid).map_err(|e| CoinMiss::permanent(e.to_string()))?;
+		let round = self.chain.transaction(&round_txid).map_err(CoinMiss::from_error)?
+			.ok_or_else(|| CoinMiss::passing(format!("round {} is not on the chain the node holds", txid)))?;
 		let first = record.first_expiry();
 		let valid = record.validate(&round, &self.followed_policy(first, now), &owner, nonce)
-			.map_err(|e| format!("the leaf in round {} fails the wallet's checks: {}", txid, e))?;
-		let key = self.keys.leaf(nonce).map_err(|e| e.to_string())?;
-		let at = auth_time(first, now)?;
+			.map_err(|e| CoinMiss::permanent(format!("the leaf in round {} fails the wallet's checks: {}", txid, e)))?;
+		let key = self.keys.leaf(nonce).map_err(CoinMiss::from_error)?;
+		let at = auth_time(first, now).map_err(CoinMiss::permanent)?;
 		let auths = valid.sign_auths(&key, at);
-		Ok((record.coin(preimage, auths).map_err(|e| e.to_string())?, record))
+		Ok((record.coin(preimage, auths).map_err(CoinMiss::from_error)?, record))
 	}
 
 	/// Restores one coin the server serves (`e`), checked: its record, its
@@ -814,43 +943,50 @@ impl Wallet {
 	/// `pending` as the chain stands; how it was given up is looked at next.
 	/// `None` for a round's leaf served without its record (its participation
 	/// is followed instead); `Err` with the reason it is not taken.
+	#[cfg(test)]
 	fn restore_coin(&mut self, e: &Value, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime)
 		-> Result<Option<(String, ValidCoin)>, String>
 	{
+		self.restore_coin_checked(e, trees, now).map_err(|m| m.why)
+	}
+
+	fn restore_coin_checked(&mut self, e: &Value, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime)
+		-> Result<Option<(String, ValidCoin)>, CoinMiss>
+	{
 		let id = e["leaf_id"].as_str().unwrap_or("").to_string();
 		let kind = e["kind"].as_str().unwrap_or("");
-		let bytes = unhex(e["record"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+		let bytes = unhex(e["record"].as_str().unwrap_or("")).map_err(|e| CoinMiss::permanent(e.to_string()))?;
 		if bytes.is_empty() {
 			return match kind {
 				"batch" => Ok(None),
-				"transfer" if e["state"] == "pending" => Err("the transfer that makes it is recorded at the server and not co-signed: there is no \
-					coin yet, and the wallet restored from its mnemonic holds no request to post again".into()),
-				_ => Err(format!("the server serves this {} without its record: withheld; nothing is credited for it", kind)),
+				"transfer" if e["state"] == "pending" => Err(CoinMiss::passing("the transfer that makes it is recorded at the server and not co-signed: there is no \
+					coin yet, and the wallet restored from its mnemonic holds no request to post again")),
+				_ => Err(CoinMiss::permanent(format!("the server serves this {} without its record: withheld; nothing is credited for it", kind))),
 			};
 		}
-		let served = CoinRecord::from_bytes(&bytes).map_err(|e| format!("the record does not decode: {}", e))?;
+		let served = CoinRecord::from_bytes(&bytes).map_err(|e| CoinMiss::permanent(format!("the record does not decode: {}", e)))?;
 		let (owner, nonce) = owner_of(&served);
 		if e["owner"].as_str().is_some_and(|o| o != hex(&owner.serialize())) || e["owner_nonce"].as_str().is_some_and(|n| n != hex(&nonce)) {
-			return Err("the server names another owner key or nonce than the record does".into());
+			return Err(CoinMiss::permanent("the server names another owner key or nonce than the record does"));
 		}
-		let mine = self.keys.leaf_xonly(&nonce).map_err(|e| e.to_string())?;
+		let mine = self.keys.leaf_xonly(&nonce).map_err(CoinMiss::from_error)?;
 		if mine != owner {
-			return Err(format!("a leaf of another key: the record's owner key {} is not the key this wallet derives from its owner nonce {} ({})",
-				owner, hex(&nonce), mine));
+			return Err(CoinMiss::permanent(format!("a leaf of another key: the record's owner key {} is not the key this wallet derives from its owner nonce {} ({})",
+				owner, hex(&nonce), mine)));
 		}
 		if kind_of(&served) != kind {
-			return Err(format!("the server names it a {}, its record a {}", kind, kind_of(&served)));
+			return Err(CoinMiss::permanent(format!("the server names it a {}, its record a {}", kind, kind_of(&served))));
 		}
 		// A round's leaf: as the published tree builds it, with its
 		// authorisations signed again.
 		let record = match NewRecord::of_coin(&served) {
 			Some((record, preimage, _)) => {
 				let b = &e["batch"];
-				let txid = b["round_txid"].as_str().ok_or("a round's leaf served without its round")?.to_string();
+				let txid = b["round_txid"].as_str().ok_or_else(|| CoinMiss::permanent("a round's leaf served without its round"))?.to_string();
 				let (vout, index) = (b["batch_vout"].as_u64().unwrap_or(u64::MAX) as u32, b["leaf_index"].as_u64().unwrap_or(u64::MAX) as usize);
 				let (coin, built) = self.leaf_from_tree(trees, &txid, vout, index, &nonce, Some(preimage), now)?;
 				if built != record {
-					return Err(format!("the record served is not leaf {} of the published tree of {}:{}", index, txid, vout));
+					return Err(CoinMiss::permanent(format!("the record served is not leaf {} of the published tree of {}:{}", index, txid, vout)));
 				}
 				coin
 			},
@@ -860,7 +996,7 @@ impl Wallet {
 		// head of its signer's record is held outside it.
 		if matches!(record, CoinRecord::Transfer(_)) {
 			if let Err(why) = self.held_outside(&e["made_by"]["signer_record"]) {
-				return Err(format!("{}: the coin is not taken (the mailbox read takes it once its head comes with them)", why));
+				return Err(CoinMiss::passing(format!("{}: the coin is not taken (the mailbox read takes it once its head comes with them)", why)));
 			}
 		}
 		self.take_served_bases(e);
@@ -868,15 +1004,11 @@ impl Wallet {
 		let actual = a.valid.id.to_string();
 		if id != actual {
 			let served_id = if id.is_empty() { "<empty>" } else { &id };
-			return Err(format!("the server names the coin {}, its record makes it {}", served_id, actual));
+			return Err(CoinMiss::permanent(format!("the server names the coin {}, its record makes it {}", served_id, actual)));
 		}
-		if let Some(n) = self.store.nonce(&nonce).map_err(|e| e.to_string())? {
-			if n.leaf_id.as_deref().is_some_and(|l| l != actual) {
-				return Err(format!("a second coin for the single-use key {} (the wallet holds {})", owner, n.leaf_id.unwrap_or_default()));
-			}
-		}
-		if self.store.coin(&actual).map_err(|e| e.to_string())?.is_some() {
-			return Err(format!("coin {} is already held", actual));
+		self.check_single_use_owner_key(&owner, &nonce, &actual, &record).map_err(CoinMiss::permanent)?;
+		if self.store.coin(&actual).map_err(CoinMiss::from_error)?.is_some() {
+			return Err(CoinMiss::permanent(format!("coin {} is already held", actual)));
 		}
 		let (mut state, mut note) = if a.all_final() { ("live", String::new()) } else { ("pending", format!("waiting: {}", a.waiting())) };
 		// A lock served to its payee is held apart from the spendable coins,
@@ -884,14 +1016,14 @@ impl Wallet {
 		if record.is_lock() {
 			state = super::lock::LOCK_IN;
 		}
-		let mut row = self.row(&record, &a, state, &note).map_err(|e| e.to_string())?;
+		let mut row = self.row(&record, &a, state, &note).map_err(CoinMiss::from_error)?;
 		// A board is live once the operator credits it, whatever the chain
 		// reads ([`Wallet::board_waits`]): a restore or another device's
 		// catch-up right after a board holds it pending until then.
 		if let (true, CoinRecord::Board(b)) = (state == "live", &record) {
-			if let Some(waits) = self.board_waits(b, row.bases.first().map(String::as_str), false, "").map_err(|e| e.to_string())? {
+			if let Some(waits) = self.board_waits(b, row.bases.first().map(String::as_str), false, "").map_err(CoinMiss::from_error)? {
 				(state, note) = ("pending", waits);
-				row = self.row(&record, &a, state, &note).map_err(|e| e.to_string())?;
+				row = self.row(&record, &a, state, &note).map_err(CoinMiss::from_error)?;
 			}
 		}
 		let coin = a.valid.clone();
@@ -902,7 +1034,7 @@ impl Wallet {
 			}
 			s.put_coin(&row)?;
 			s.use_nonce(&nonce, &actual)
-		}).map_err(|e| e.to_string())?;
+		}).map_err(CoinMiss::from_error)?;
 		if matches!(record, CoinRecord::Transfer(_)) {
 			if let Err(err) = self.keep_coin_head(&actual, &entry_head) {
 				let _ = self.store.refused(&format!("the head of restored coin {}", actual), &err.to_string());
@@ -986,6 +1118,7 @@ impl Wallet {
 		}
 		let now = self.now()?;
 		let mut not_recovered: Vec<Value> = vec![];
+		let mut misses: BTreeMap<String, Vec<CoinMiss>> = BTreeMap::new();
 		let mut restored: Vec<Value> = vec![];
 		let mut taken: BTreeMap<String, Taken> = BTreeMap::new();
 		let mut trees: BTreeMap<(String, u32), (Value, Batch)> = BTreeMap::new();
@@ -1059,7 +1192,7 @@ impl Wallet {
 			if catching_up && self.drew_nonce_of(e)? {
 				continue;
 			}
-			match self.restore_coin(e, &mut trees, now) {
+			match self.restore_coin_checked(e, &mut trees, now) {
 				Ok(Some((row_state, coin))) => {
 					let actual = coin.id.to_string();
 					restored.push(json!({"leaf_id": actual, "kind": e["kind"], "asset": coin.asset.to_string(), "value": coin.value.to_string(),
@@ -1067,11 +1200,12 @@ impl Wallet {
 					taken.insert(actual, Taken { entry: e.clone(), coin });
 				},
 				Ok(None) => {},
-				Err(why) => {
+				Err(miss) => {
 					if !catching_up {
-						self.store.refused(&format!("restore of coin {}", id), &why)?;
+						self.store.refused(&format!("restore of coin {}", id), &miss.why)?;
 					}
-					not_recovered.push(missed(&id, why));
+					not_recovered.push(missed(&id, miss.why.clone()));
+					misses.entry(id).or_default().push(miss);
 				},
 			}
 		}
@@ -1232,7 +1366,7 @@ impl Wallet {
 		// ones that the server does not serve, from the published tree.
 		notes.extend(self.restore_participations(&mut trees, now, &mut restored, &mut not_recovered)?);
 		if let Some(st) = steps.as_deref_mut() { st.lap(self, "participations"); }
-		Ok(TakenServed { restored, not_recovered, notes, given_elsewhere })
+		Ok(TakenServed { restored, not_recovered, misses, notes, given_elsewhere })
 	}
 
 	/// Whether every output `wanted` names is an offboard and round `rtx` is
@@ -1266,9 +1400,12 @@ impl Wallet {
 		Ok(false)
 	}
 
-	/// Whether this store drew the owner nonce of served coin `e`: derived from
-	/// the decoded `CoinRecord` when `e["record"]` is non-empty, falling back
-	/// to JSON `owner_nonce` only when `e["record"]` is empty.
+	/// Whether this store drew the owner nonce of served coin `e` and is still
+	/// waiting on it (`pending`, no coin held under it yet): derived from the
+	/// decoded `CoinRecord` when `e["record"]` is non-empty, falling back to
+	/// JSON `owner_nonce` only when `e["record"]` is empty. A nonce already
+	/// used by a held coin is not skipped so a second distinct leaf under the
+	/// same owner key reaches [`Self::restore_coin_checked`] and is refused.
 	fn drew_nonce_of(&self, e: &Value) -> Result<bool, Error> {
 		let raw = e["record"].as_str().unwrap_or("");
 		let nonce = if raw.is_empty() {
@@ -1279,7 +1416,7 @@ impl Wallet {
 			let Ok(record) = CoinRecord::from_bytes(&bytes) else { return Ok(false) };
 			owner_of(&record).1
 		};
-		Ok(self.store.nonce(&nonce)?.is_some())
+		Ok(self.store.nonce(&nonce)?.is_some_and(|n| n.state == "pending"))
 	}
 
 	/// A coin the store holds, checked as held, if it still checks.
@@ -1338,11 +1475,6 @@ impl Wallet {
 		self.keep_catch_up_read(&r)
 	}
 
-	/// Whether a catch-up cut short by its budget reads on.
-	pub(crate) fn catch_up_under_way(&self) -> Result<bool, Error> {
-		Ok(self.catch_up_read()?.pass.is_some())
-	}
-
 	/// [`Self::catch_up_served`]; with `budget_ms`, it stops after the page it
 	/// is reading once it has run that long, says `more`, and the next call
 	/// reads on from there: the leaves of each page are taken, and the coins
@@ -1355,6 +1487,7 @@ impl Wallet {
 		let settled = page > 0;
 		let mut read = self.catch_up_read()?;
 		let now = unix_now();
+		read.prune(now);
 		// The epoch of the operator's settled cursors: a cursor of another
 		// (its database restored from a dump meanwhile) reads from the first
 		// leaf.
@@ -1368,12 +1501,11 @@ impl Wallet {
 				let whole = !of_epoch(&read.since) || read.whole_at.map_or(true, |w| now.saturating_sub(w) >= WHOLE_READ_EVERY);
 				let mut held: Vec<String> = self.store.coins_in_states(&["live", "pending"])?.into_iter().map(|c| c.leaf_id).collect();
 				held.sort();
-				let ids: Vec<String> = read.untaken.iter().filter(|(_, t)| now.saturating_sub(**t) < UNTAKEN_ASKED_FOR)
-					.map(|(l, _)| l.clone()).collect();
+				let ids: Vec<String> = read.untaken.keys().cloned().collect();
 				CatchUpPass { since: Some(if whole { "0".into() } else { read.since.clone().unwrap_or_else(|| "0".into()) }), whole, after: None,
-					held, ids, pages: 0, started: now }
+					held, ids, tried_ids: vec![], pages: 0, started: now }
 			},
-			_ => CatchUpPass { since: None, whole: true, after: Some(0), held: vec![], ids: vec![], pages: 0, started: now },
+			_ => CatchUpPass { since: None, whole: true, after: Some(0), held: vec![], ids: vec![], tried_ids: vec![], pages: 0, started: now },
 		};
 		let held_most = (info["leaf_data"]["held"].as_u64().unwrap_or(0) as usize)
 			.min(info["max_request_bytes"].as_u64().map_or(usize::MAX, |b| (b as usize).saturating_sub(4096) / 160)).max(1);
@@ -1404,10 +1536,29 @@ impl Wallet {
 					q.drain(..n).filter_map(|h| unhex32(&h).ok()).collect()
 				};
 				let held = take(&mut pass.held, held_most);
-				let ids = take(&mut pass.ids, ids_most);
+				let n_ids = ids_most.min(pass.ids.len());
+				let ids_hex: Vec<String> = pass.ids.drain(..n_ids).collect();
+				let ids: Vec<[u8; 32]> = ids_hex.iter().filter_map(|h| unhex32(h).ok()).collect();
 				asked_held += held.len();
 				asked_ids += ids.len();
-				let v = self.server.leaf_data_since(&mailbox, &self.genesis, &since, limit, &held, &ids)?;
+				let v = match self.server.leaf_data_since(&mailbox, &self.genesis, &since, limit, &held, &ids) {
+					Ok(v) => {
+						pass.tried_ids.extend(ids_hex);
+						v
+					},
+					Err(e) => {
+						for id in &ids_hex {
+							if let Some(left) = read.fast_retry.get_mut(id) {
+								*left = left.saturating_sub(1);
+								if *left == 0 {
+									read.fast_retry.remove(id);
+								}
+							}
+						}
+						let _ = self.keep_catch_up_read(&read);
+						return Err(e);
+					},
+				};
 				let leaves = v["leaves"].as_array().cloned().unwrap_or_default();
 				let asked = v["asked"].as_array().cloned().unwrap_or_default();
 				for h in v["held"].as_array().into_iter().flatten() {
@@ -1490,15 +1641,28 @@ impl Wallet {
 			not_taken.extend(t.not_recovered);
 			notes.extend(t.notes);
 			given_elsewhere.extend(t.given_elsewhere);
-			if settled {
-				// What it could not take is asked for by id at the next
-				// catch-ups; what it took, no more.
-				for e in &entries {
-					let id = e["leaf_id"].as_str().unwrap_or("").to_string();
+			for e in &entries {
+				let id = e["leaf_id"].as_str().unwrap_or("").to_string();
+				if self.store.coin(&id)?.is_some() {
+					read.untaken.remove(&id);
+					read.fast_retry.remove(&id);
+					read.refused.remove(&id);
+				} else if t.misses.get(&id).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| !m.passing)) {
+					// Permanently refused (invalid, foreign, key reuse): stop
+					// retrying by id.
+					read.untaken.remove(&id);
+					read.fast_retry.remove(&id);
+				} else if settled && !self.drew_nonce_of(e)? {
+					CatchUpRead::prune_and_insert(&mut read.untaken, id, now, UNTAKEN_MAX);
+				}
+			}
+			if !settled {
+				let untaken_ids: Vec<String> = read.untaken.keys().cloned().collect();
+				for id in untaken_ids {
 					if self.store.coin(&id)?.is_some() {
 						read.untaken.remove(&id);
-					} else if !self.drew_nonce_of(e)? {
-						read.untaken.entry(id).or_insert(now);
+						read.fast_retry.remove(&id);
+						read.refused.remove(&id);
 					}
 				}
 			}
@@ -1517,7 +1681,22 @@ impl Wallet {
 					if pass.whole && ended {
 						read.whole_at = Some(unix_now());
 					}
+					for id in &pass.tried_ids {
+						if self.store.coin(id)?.is_some() {
+							read.untaken.remove(id);
+							read.fast_retry.remove(id);
+							read.refused.remove(id);
+						} else if let Some(left) = read.fast_retry.get_mut(id) {
+							*left = left.saturating_sub(1);
+							if *left == 0 {
+								read.fast_retry.remove(id);
+							}
+						}
+					}
+				} else {
+					read.fast_retry.clear();
 				}
+				read.prune(unix_now());
 				read.pass = None;
 				self.keep_catch_up_read(&read)?;
 				self.store.set_meta(CAUGHT_UP, &self.now()?.to_consensus_u32().to_string())?;
@@ -1566,6 +1745,51 @@ impl Wallet {
 		Ok((out, served))
 	}
 
+	/// Leaf ids from `ids` that the wallet already tracks from an earlier
+	/// by-id attempt (still in the catch-up's `untaken` list or permanently
+	/// `refused`, or already held or queued in restore history), so a mailbox
+	/// read whose cursor is held back behind an unacknowledged message does
+	/// not re-ask the operator by id, repeat refusal logs, or reopen the
+	/// catch-up gate on every read.
+	pub(crate) fn by_id_tracked(&self, ids: &[String]) -> Result<BTreeSet<String>, Error> {
+		let mut read = self.catch_up_read()?;
+		read.prune(unix_now());
+		let listed = self.history_ids()?;
+		let mut tracked = BTreeSet::new();
+		for id in ids {
+			if read.untaken.contains_key(id) || read.refused.contains_key(id) || listed.contains(id) || self.store.coin(id)?.is_some() {
+				tracked.insert(id.clone());
+			}
+		}
+		Ok(tracked)
+	}
+
+	/// Records unheld `ids` as untaken for retry, bounded to [`UNTAKEN_MAX`].
+	/// When `open_gate` is true (an operator without reads by id), opens the
+	/// catch-up gate once if any id was newly added; otherwise schedules
+	/// bounded prompt retries (`fast_retry`) for each newly added id.
+	fn record_untaken_for_retry(&self, ids: &[String], open_gate: bool) -> Result<bool, Error> {
+		let now = unix_now();
+		let mut read = self.catch_up_read()?;
+		read.prune(now);
+		let mut newly = false;
+		for id in ids {
+			if self.store.coin(id)?.is_none() && CatchUpRead::prune_and_insert(&mut read.untaken, id.clone(), now, UNTAKEN_MAX) {
+				if !open_gate {
+					read.fast_retry.insert(id.clone(), UNTAKEN_FAST_RETRIES);
+				}
+				newly = true;
+			}
+		}
+		if newly {
+			self.keep_catch_up_read(&read)?;
+			if open_gate {
+				self.store.set_meta(CAUGHT_UP, "0")?;
+			}
+		}
+		Ok(newly)
+	}
+
 	/// The coins `ids`, each one that the mailbox read refused as made under
 	/// an owner nonce this store never drew whose key the mnemonic derives
 	/// from it: a payment to a receive request another store of the
@@ -1576,21 +1800,38 @@ impl Wallet {
 	/// given up, on its owner's own signatures, so a coin the other store
 	/// spent already is taken and given up at once, never counted. Nothing
 	/// waits for [`CATCH_UP_EVERY`]: the read names only these leaves, so it
-	/// costs the operator one `leaf_data` request a mailbox read that
-	/// refused such a coin, and the wallet the checks of those coins alone.
-	/// One key, one coin, as ever: the leaves come in the order the
-	/// operator made them, a second coin under one key is refused as a
-	/// restore refuses it, and the operator refuses a second leaf under a
-	/// receive request's key in the first place. A leaf it could not take
-	/// is asked for by id again at the next catch-ups, as a catch-up's own
-	/// untaken leaves are. `None` from an operator that reads no leaves by
-	/// id (`info.leaf_data` zero): its next `sync` catches up at once
-	/// instead, past the ten minutes.
+	/// costs the operator one `leaf_data` request per id chunk
+	/// (`info.leaf_data.leaf_ids`), and the wallet the checks of those coins
+	/// alone.
+	///
+	/// One key, one coin, enforced locally regardless of whether the operator
+	/// enforces `key_reused`: the wallet refuses any second distinct coin
+	/// under an owner key it already holds (within the same batch or across
+	/// syncs), while the operator's `key_reused` rule prevents a second leaf
+	/// from being issued under one key in the first place.
+	///
+	/// A leaf that cannot be taken for a passing reason (or whose by-id
+	/// `leaf_data` read fails outright) is recorded as untaken and retried
+	/// promptly on subsequent syncs (bounded to [`UNTAKEN_FAST_RETRIES`]
+	/// prompt catch-ups before falling back to [`CATCH_UP_EVERY`]); a
+	/// permanently refused leaf (invalid, foreign, mismatched id, or key
+	/// reuse) is remembered in a bounded refusal set and never re-asked or
+	/// retried. `None` from an operator that reads no leaves by id
+	/// (`info.leaf_data` zero): newly seen ids are recorded as untaken and
+	/// the catch-up gate opens once so the next `sync` catches up at once.
 	pub(crate) fn take_from_other_stores(&mut self, ids: &[String]) -> Result<Option<Value>, Error> {
-		let info = self.server_info()?;
+		let info = match self.server_info() {
+			Ok(info) => info,
+			Err(e) => {
+				if is_passing_restore_error(&e) {
+					let _ = self.record_untaken_for_retry(ids, false);
+				}
+				return Err(e);
+			},
+		};
 		let most = info["leaf_data"]["leaf_ids"].as_u64().unwrap_or(0) as usize;
 		if info["leaf_data"]["page"].as_u64().unwrap_or(0) == 0 || most == 0 {
-			self.store.set_meta(CAUGHT_UP, "0")?;
+			self.record_untaken_for_retry(ids, true)?;
 			return Ok(None);
 		}
 		let epoch = info["leaf_data"]["epoch"].as_str().unwrap_or("").to_string();
@@ -1602,41 +1843,121 @@ impl Wallet {
 			.unwrap_or_else(|| "0".into());
 		let listed = self.history_ids()?;
 		let mailbox = self.keys.mailbox()?;
-		let wanted: Vec<[u8; 32]> = ids.iter().filter(|i| !listed.contains(*i)).filter_map(|i| unhex32(i).ok()).collect();
-		let mut entries: Vec<Value> = vec![];
-		for chunk in wanted.chunks(most) {
-			let v = self.server.leaf_data_since(&mailbox, &self.genesis, &since, 1, &[], chunk)?;
-			for e in v["asked"].as_array().into_iter().flatten() {
-				let id = e["leaf_id"].as_str().unwrap_or("");
-				if ids.iter().any(|i| i == id) && !entries.iter().any(|x| x["leaf_id"] == id) {
-					entries.push(e.clone());
-				}
+		let mut wanted: Vec<(String, [u8; 32])> = vec![];
+		let mut bad_ids: BTreeSet<String> = BTreeSet::new();
+		for i in ids {
+			if listed.contains(i) {
+				continue;
+			}
+			match unhex32(i) {
+				Ok(b) => wanted.push((i.clone(), b)),
+				Err(_) => { bad_ids.insert(i.clone()); },
 			}
 		}
-		let t = self.take_served(&info, &entries, &[], true, None)?;
+		let mut entries: Vec<Value> = vec![];
+		let mut seen_entries: BTreeSet<String> = BTreeSet::new();
+		let mut rpc_failed_ids: BTreeSet<String> = BTreeSet::new();
+		let mut rpc_err: Option<Error> = None;
+		let chunks: Vec<&[(String, [u8; 32])]> = wanted.chunks(most).collect();
+		for (ci, chunk) in chunks.iter().enumerate() {
+			let chunk_bytes: Vec<[u8; 32]> = chunk.iter().map(|(_, b)| *b).collect();
+			match self.server.leaf_data_since(&mailbox, &self.genesis, &since, 1, &[], &chunk_bytes) {
+				Ok(v) => {
+					for e in v["asked"].as_array().into_iter().flatten() {
+						let id = e["leaf_id"].as_str().unwrap_or("");
+						if ids.iter().any(|i| i == id) && seen_entries.insert(canonical_json(e)) {
+							entries.push(e.clone());
+						}
+					}
+				},
+				Err(e) => {
+					for rem in &chunks[ci..] {
+						for (id, _) in *rem {
+							rpc_failed_ids.insert(id.clone());
+						}
+					}
+					rpc_err = Some(e);
+					break;
+				},
+			}
+		}
+		if let (true, Some(e)) = (entries.is_empty(), &rpc_err) {
+			if is_passing_restore_error(e) {
+				let failed: Vec<String> = rpc_failed_ids.into_iter().collect();
+				self.record_untaken_for_retry(&failed, false)?;
+			}
+			return Err(rpc_err.expect("checked"));
+		}
+		let t = match self.take_served(&info, &entries, &[], true, None) {
+			Ok(t) => t,
+			Err(e) => {
+				if is_passing_take_served_error(&e) {
+					let _ = self.record_untaken_for_retry(ids, false);
+				} else {
+					let now = unix_now();
+					let mut read = self.catch_up_read()?;
+					read.prune(now);
+					let mut dirty = false;
+					for id in ids {
+						if self.store.coin(id)?.is_none() {
+							dirty |= read.untaken.remove(id).is_some() | read.fast_retry.remove(id).is_some();
+							dirty |= CatchUpRead::prune_and_insert(&mut read.refused, id.clone(), now, REFUSED_IDS_MAX);
+						}
+					}
+					if dirty {
+						let _ = self.keep_catch_up_read(&read);
+					}
+				}
+				return Err(e);
+			},
+		};
 		let mut restored = t.restored;
 		for v in restored.iter_mut() {
 			if let Some(c) = self.store.coin(v["leaf_id"].as_str().unwrap_or(""))? {
 				v["state"] = json!(c.state);
 			}
 		}
-		// What it could not take, the next catch-ups ask for by id.
+		// Classify each still-unheld id: passing failures (or unserved / RPC-
+		// failed chunks) go into `untaken` with prompt retry; permanent
+		// refusals (invalid, foreign, mismatched id, key reuse) go into
+		// `refused` and do not open catch-up.
 		let now = unix_now();
 		let mut read = self.catch_up_read()?;
+		read.prune(now);
 		let mut untaken = vec![];
+		let mut dirty = false;
 		for id in ids {
-			if self.store.coin(id)?.is_none() {
-				read.untaken.entry(id.clone()).or_insert(now);
+			if self.store.coin(id)?.is_some() {
+				dirty |= read.untaken.remove(id).is_some() | read.fast_retry.remove(id).is_some() | read.refused.remove(id).is_some();
+				continue;
+			}
+			if listed.contains(id) {
+				continue;
+			}
+			let permanent_only = bad_ids.contains(id)
+				|| (!rpc_failed_ids.contains(id)
+					&& t.misses.get(id).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| !m.passing)));
+			if permanent_only {
+				dirty |= read.untaken.remove(id).is_some() | read.fast_retry.remove(id).is_some();
+				dirty |= CatchUpRead::prune_and_insert(&mut read.refused, id.clone(), now, REFUSED_IDS_MAX);
+			} else {
+				if CatchUpRead::prune_and_insert(&mut read.untaken, id.clone(), now, UNTAKEN_MAX) {
+					read.fast_retry.insert(id.clone(), UNTAKEN_FAST_RETRIES);
+					dirty = true;
+				}
 				untaken.push(id.clone());
 			}
 		}
-		if !untaken.is_empty() {
+		if dirty {
 			self.keep_catch_up_read(&read)?;
 		}
 		let mut out = json!({"asked": ids.len(), "served": entries.len(), "restored": restored, "given_elsewhere": t.given_elsewhere,
 			"not_taken": t.not_recovered, "notes": t.notes});
 		if !untaken.is_empty() {
 			out["untaken"] = json!(untaken);
+		}
+		if let Some(e) = rpc_err {
+			out["error"] = json!(e.to_string());
 		}
 		Ok(Some(out))
 	}
@@ -1918,7 +2239,7 @@ impl Wallet {
 			}
 			parts["chain"] = json!(parts["chain"].as_u64().unwrap_or(0) + tc.elapsed().as_millis() as u64);
 			let t = web_time::Instant::now();
-			let TakenServed { restored: r, not_recovered: n, notes: taken_notes, given_elsewhere: _ } =
+			let TakenServed { restored: r, not_recovered: n, notes: taken_notes, given_elsewhere: _, misses: _ } =
 				self.take_served(&info, &batch, &[], false, None)?;
 			// A coin of the batch that a coin before it brought in (a refresh it
 			// completed recovered it from the published tree) was held when its
@@ -2150,10 +2471,18 @@ impl Wallet {
 		Ok(())
 	}
 
-	/// Whether `sync` catches up now ([`CATCH_UP_EVERY`]), or reads on with a
-	/// catch-up cut short.
+	/// Whether `sync` catches up now ([`CATCH_UP_EVERY`]), reads on with a
+	/// catch-up cut short, or has a prompt retry pending for a newly untaken
+	/// leaf from another store.
 	pub(crate) fn catch_up_due(&self) -> Result<bool, Error> {
-		if self.catch_up_under_way()? {
+		let read = self.catch_up_read()?;
+		if read.pass.is_some() {
+			return Ok(true);
+		}
+		let now_u = unix_now();
+		if read.fast_retry.iter().any(|(id, left)| *left > 0
+			&& read.untaken.get(id).is_some_and(|t| now_u.saturating_sub(*t) < UNTAKEN_ASKED_FOR))
+		{
 			return Ok(true);
 		}
 		let now = self.now()?.to_consensus_u32();
@@ -2434,18 +2763,18 @@ impl Wallet {
 	/// has passed, and refused once a sweep that cut its path is final; while
 	/// the chain still holds its path it is the wallet's.
 	fn checked_as_held(&self, record: &CoinRecord, owner: &XOnlyPublicKey, nonce: &[u8; 32], now: MedianTime)
-		-> Result<super::wallet::Assessed, String>
+		-> Result<super::wallet::Assessed, CoinMiss>
 	{
 		let first = super::pay::first_expiry(record).unwrap_or(u32::MAX);
 		let a = match self.assess(record, &self.followed_policy(first, now), Some((owner, nonce))) {
 			Ok(a) => a,
-			Err(Error::Missing(m)) => return Err(format!("not on the chain now: {}", m)),
-			Err(e) => return Err(e.to_string()),
+			Err(Error::Missing(m)) => return Err(CoinMiss::passing(format!("not on the chain now: {}", m))),
+			Err(e) => return Err(CoinMiss::from_error(e)),
 		};
 		if a.valid.expiry < now {
-			if let Some((why, by)) = self.swept(&a.valid).map_err(|e| e.to_string())? {
-				if self.chain.finality(&by).map_err(|e| e.to_string())?.is_final() {
-					return Err(format!("it is past its batch's expiry, and its path is gone: {}; that spend is final", why));
+			if let Some((why, by)) = self.swept(&a.valid).map_err(CoinMiss::from_error)? {
+				if self.chain.finality(&by).map_err(CoinMiss::from_error)?.is_final() {
+					return Err(CoinMiss::permanent(format!("it is past its batch's expiry, and its path is gone: {}; that spend is final", why)));
 				}
 			}
 		}
@@ -2842,9 +3171,9 @@ impl Wallet {
 			let actual = {
 				let (_, tree) = match self.published_tree(trees, &rtx, vout as u32) {
 					Ok(t) => t,
-					Err(why) => {
-						not_recovered.push(missed(&leaf_id, format!("a new leaf of participation {}: {}", pid, why)));
-						notes.push(json!({"participation": pid, "leaf_id": leaf_id, "note": why}));
+					Err(miss) => {
+						not_recovered.push(missed(&leaf_id, format!("a new leaf of participation {}: {}", pid, miss.why)));
+						notes.push(json!({"participation": pid, "leaf_id": leaf_id, "note": miss.why}));
 						continue;
 					},
 				};
@@ -2883,12 +3212,12 @@ impl Wallet {
 			// preimage, when one is in hand, is checked to open it.
 			let built = match self.leaf_from_tree(trees, &rtx, vout as u32, index as usize, &nonce, served_preimage, now) {
 				Ok(b) => Some(b),
-				Err(why) if why.contains("its preimage has not gone out") => None,
-				Err(why) => {
+				Err(miss) if miss.why.contains("its preimage has not gone out") => None,
+				Err(miss) => {
 					if held.is_none() {
-						not_recovered.push(missed(&actual, format!("a new leaf of participation {}: {}", pid, why)));
+						not_recovered.push(missed(&actual, format!("a new leaf of participation {}: {}", pid, miss.why)));
 					}
-					notes.push(json!({"participation": pid, "leaf_id": actual, "note": why}));
+					notes.push(json!({"participation": pid, "leaf_id": actual, "note": miss.why}));
 					continue;
 				},
 			};
@@ -2898,7 +3227,7 @@ impl Wallet {
 					// No preimage anywhere: the leaf as the tree builds it,
 					// validated, its authorisations signed, to be opened
 					// by a preimage the chain or the operator gives later.
-					let (_, tree) = self.published_tree(trees, &rtx, vout as u32).map_err(Error::Refused)?;
+					let (_, tree) = self.published_tree(trees, &rtx, vout as u32).map_err(|m| Error::Refused(m.why))?;
 					if index as usize >= tree.len() {
 						return Err(Error::Refused(format!("the published batch of {}:{} has no leaf {}", rtx, vout, index)));
 					}
@@ -2945,8 +3274,8 @@ impl Wallet {
 				for (leaf_id, held, nonce, record, auths, entry) in &news {
 					if !held {
 						let coin = record.coin(p, auths.clone())?;
-						if let Err(why) = self.checked_as_held(&coin, &record.owner(), nonce, now) {
-							not_recovered.push(missed(leaf_id, format!("a new leaf of participation {}: {}", pid, why)));
+						if let Err(miss) = self.checked_as_held(&coin, &record.owner(), nonce, now) {
+							not_recovered.push(missed(leaf_id, format!("a new leaf of participation {}: {}", pid, miss.why)));
 							withheld.retain(|w| w != leaf_id);
 							continue;
 						}
@@ -4251,5 +4580,673 @@ mod tests {
 		let (unheld, _notes) = w2.settle_held_history(&[served_with_given]).unwrap();
 		assert!(unheld.is_empty(), "settle_held_history must match held round leaf with different auths");
 		assert_eq!(w2.store.coin(&id_0).unwrap().unwrap().state, "spent");
+	}
+
+	/// Dynamic local JSON-RPC node whose known transactions can be updated
+	/// between calls (for testing a base tx arriving after a transient miss).
+	fn mock_dynamic_node(
+		txs: std::sync::Arc<std::sync::Mutex<Vec<elements::Transaction>>>,
+		fee_asset: AssetId,
+	) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		let fee_asset_str = fee_asset.to_string();
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let guard = txs.lock().unwrap();
+				let height = 5u64 + guard.len() as u64;
+				let header = elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: elements::BlockHash::all_zeros(),
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 1_800_000_000 + guard.len() as u32,
+					height: height as u32,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				};
+				let block_hash = header.block_hash().to_string();
+				let header_hex = hex(&elements::encode::serialize(&header));
+				let result = match method {
+					"getblockchaininfo" => json!({
+						"chain": "elementsregtest", "blocks": height, "headers": height,
+						"bestblockhash": block_hash, "mediantime": 1_800_000_000u64, "initialblockdownload": false,
+					}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" | "getsupervisedassets" => json!([]),
+					"getfeeexchangerates" => json!({fee_asset_str.clone(): 100_000_000u64}),
+					"dumpassetlabels" => json!({}),
+					"getmempoolinfo" => json!({"minrelaytxfee": 0.00001}),
+					"getrawtransaction" => {
+						let wanted = call["params"][0].as_str().unwrap_or("");
+						let found = guard.iter().find(|t| t.txid().to_string() == wanted);
+						let Some(tx) = found else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such transaction"}});
+						};
+						let tx_hex = hex(&elements::encode::serialize(tx));
+						if call["params"].get(1) == Some(&json!(true)) {
+							json!({"txid": wanted, "hex": tx_hex, "blockhash": block_hash, "confirmations": 1})
+						} else {
+							json!(tx_hex)
+						}
+					},
+					"getblockheader" => {
+						if call["params"].get(1) == Some(&json!(false)) {
+							json!(header_hex)
+						} else {
+							json!({"hash": block_hash, "confirmations": 1, "height": height, "mediantime": 1_800_000_000u64, "poscertified": true})
+						}
+					},
+					"getblockhash" => json!(block_hash),
+					"getblock" => {
+						let block = elements::Block { header: header.clone(), txdata: guard.clone() };
+						json!(hex(&elements::encode::serialize(&block)))
+					},
+					"gettxout" => json!({"value": 1}),
+					"scantxoutset" => {
+						let mut unspents = vec![];
+						for desc in call["params"][1].as_array().into_iter().flatten() {
+							let s = desc.as_str().unwrap_or("");
+							if let Some(hex_s) = s.strip_prefix("raw(").and_then(|x| x.strip_suffix(')')) {
+								for tx in guard.iter() {
+									for (vout, o) in tx.output.iter().enumerate() {
+										if hex(o.script_pubkey.as_bytes()) == hex_s {
+											unspents.push(json!({"txid": tx.txid().to_string(), "vout": vout, "scriptPubKey": hex_s, "height": height}));
+										}
+									}
+								}
+							}
+						}
+						json!({"success": true, "bestblock": block_hash, "unspents": unspents})
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		url
+	}
+
+	/// Stateful local mock operator that records `leaf_data` calls and allows
+	/// tests to swap responses dynamically.
+	struct MockOpState {
+		info: Value,
+		mailbox_messages: Vec<Value>,
+		leaf_data_status: u16,
+		leaf_data_body: Value,
+		leaf_data_calls: usize,
+		leaf_data_asked_ids: Vec<Vec<String>>,
+	}
+
+	fn mock_dynamic_operator(state: std::sync::Arc<std::sync::Mutex<MockOpState>>) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let (mut length, mut path) = (0usize, String::new());
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if path.is_empty() {
+						path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let call = path.rsplit('/').next().unwrap_or("");
+				let (status, out) = {
+					let mut st = state.lock().unwrap();
+					match call {
+						"info" => (200u16, st.info.to_string()),
+						"challenge" => (200, json!({"challenge": hex(&[0x11u8; 32]), "expires_in_seconds": 60}).to_string()),
+						"board_status" => (200, json!({"state": "credited"}).to_string()),
+						"mailbox_read" => {
+							let after: i64 = req["after"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+							let msgs: Vec<Value> = st.mailbox_messages.iter()
+								.filter(|m| m["cursor"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0) > after)
+								.cloned().collect();
+							(200, json!({"messages": msgs}).to_string())
+						},
+						"leaf_data" => {
+							st.leaf_data_calls += 1;
+							let ids: Vec<String> = req["leaf_ids"].as_array().into_iter().flatten()
+								.filter_map(|v| v.as_str().map(str::to_string)).collect();
+							st.leaf_data_asked_ids.push(ids);
+							(st.leaf_data_status, st.leaf_data_body.to_string())
+						},
+						_ => (200, json!({}).to_string()),
+					}
+				};
+				let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+				let _ = write!(stream, "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, reason, out.len(), out);
+			}
+		});
+		url
+	}
+
+	/// Build a valid on-chain board coin, its transaction, and its served JSON
+	/// entry under the test mnemonic.
+	fn make_board_coin(
+		genesis: elements::BlockHash,
+		op: XOnlyPublicKey,
+		asset: AssetId,
+		nonce: [u8; 32],
+		op_nonce: [u8; 32],
+		value: u64,
+	) -> (String, String, Value, elements::Transaction) {
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		let board = arca_covenant::BoardRecord {
+			template: Template::Board1,
+			owner,
+			owner_nonce: nonce,
+			operator_nonce: op_nonce,
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			asset,
+			value,
+			chain: arca_covenant::Chain::new(genesis),
+			operator: op,
+			landing: None,
+		};
+		let tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![board.output().txout()],
+		};
+		let id = board.leaf_id().to_string();
+		let record_hex = hex(&CoinRecord::Board(board).to_bytes().unwrap());
+		let entry = json!({
+			"leaf_id": id,
+			"kind": "board",
+			"owner": hex(&owner.serialize()),
+			"owner_nonce": hex(&nonce),
+			"record": record_hex,
+			"board": {"txid": tx.txid().to_string()},
+		});
+		(id, record_hex, entry, tx)
+	}
+
+	/// Build a signed keeper acknowledgement over a signer record head.
+	fn signed_head(
+		genesis: elements::BlockHash,
+		op: XOnlyPublicKey,
+		keeper: &Keypair,
+		entry: u64,
+		hash: [u8; 32],
+	) -> Value {
+		let ack_nonce = [0x33u8; 32];
+		let digest = super::super::client::keeper_ack_digest(&arca_covenant::Chain::new(genesis), &op, entry, &hash, &ack_nonce);
+		let sig = super::super::wallet::sign(keeper, &digest);
+		json!({
+			"entry": entry,
+			"hash": hex(&hash),
+			"acks": [{
+				"key": hex(&keeper.x_only_public_key().0.serialize()),
+				"nonce": hex(&ack_nonce),
+				"signature": hex(sig.as_ref()),
+			}],
+		})
+	}
+
+	/// Issue #975: an outright failed by-id `leaf_data` RPC must record the
+	/// affected leaf id as untaken and open prompt retry without waiting 10
+	/// minutes for the next catch-up.
+	#[test]
+	fn by_id_take_failed_rpc_records_untaken_and_retries_promptly() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_a, rec_a, entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x51; 32], [0x61; 32], 100_000);
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_a]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState {
+			info: json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			mailbox_messages: vec![json!({
+				"cursor": "1",
+				"kind": "coin",
+				"leaf_id": id_a,
+				"record": rec_a,
+			})],
+			leaf_data_status: 500,
+			leaf_data_body: json!({"code": "internal", "message": "temporary outage"}),
+			leaf_data_calls: 0,
+			leaf_data_asked_ids: vec![],
+		}));
+		let server = mock_dynamic_operator(op_state.clone());
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		assert!(!w.catch_up_due().unwrap(), "catch-up is not due before the mailbox read");
+
+		let mb = w.mailbox().unwrap();
+		assert_eq!(mb["refused"].as_array().unwrap().len(), 1, "failed by-id read refused once: {}", mb);
+		assert!(w.store.coin(&id_a).unwrap().is_none());
+		assert!(w.catch_up_read().unwrap().untaken.contains_key(&id_a),
+			"failed by-id leaf_data RPC must record leaf id as untaken");
+		assert!(w.catch_up_due().unwrap(),
+			"failed by-id leaf_data RPC must schedule prompt retry without waiting 10 minutes");
+
+		// Operator recovers and serves coin A on the catch-up by-id retry.
+		{
+			let mut st = op_state.lock().unwrap();
+			st.leaf_data_status = 200;
+			st.leaf_data_body = json!({"leaves": [], "asked": [entry_a], "held": [], "next": "ep1:1.1"});
+		}
+		let cu = w.catch_up().unwrap();
+		assert_eq!(cu["restored"].as_array().unwrap().len(), 1, "prompt catch-up must take the coin: {}", cu);
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+		assert!(!w.catch_up_read().unwrap().untaken.contains_key(&id_a), "taken coin removed from untaken");
+		assert!(!w.catch_up_due().unwrap(), "no further prompt retry once taken");
+	}
+
+	/// Issue #975: a transient by-id take failure (e.g., base tx not yet seen on
+	/// chain) records the leaf as untaken and retries promptly on subsequent
+	/// syncs without waiting 10 minutes, even if one immediate catch-up also
+	/// runs while the base is still absent.
+	#[test]
+	fn by_id_take_transient_missing_base_retries_promptly() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_a, rec_a, entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x52; 32], [0x62; 32], 120_000);
+		// Base tx is not on the node yet.
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+		let node = mock_dynamic_node(txs.clone(), asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState {
+			info: json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			mailbox_messages: vec![json!({
+				"cursor": "1",
+				"kind": "coin",
+				"leaf_id": id_a,
+				"record": rec_a,
+			})],
+			leaf_data_status: 200,
+			leaf_data_body: json!({"leaves": [], "asked": [entry_a], "held": [], "next": "ep1:1.1"}),
+			leaf_data_calls: 0,
+			leaf_data_asked_ids: vec![],
+		}));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		assert!(!w.catch_up_due().unwrap());
+
+		let mb = w.mailbox().unwrap();
+		assert!(w.store.coin(&id_a).unwrap().is_none(), "coin not taken while base is missing: {}", mb);
+		assert!(w.catch_up_read().unwrap().untaken.contains_key(&id_a), "missing-base leaf kept in untaken");
+		assert!(w.catch_up_due().unwrap(), "transient missing-base failure must open prompt catch-up retry");
+
+		// Simulate sync #1's catch-up running immediately while base is still missing.
+		let cu1 = w.catch_up().unwrap();
+		assert!(cu1["restored"].as_array().unwrap().is_empty());
+		assert!(w.catch_up_due().unwrap(), "prompt retry must remain available for the next sync");
+
+		// Base arrives before the 10-minute window; next catch-up takes it at once.
+		txs.lock().unwrap().push(tx_a);
+		let cu2 = w.catch_up().unwrap();
+		assert_eq!(cu2["restored"].as_array().unwrap().len(), 1, "coin must be taken once base arrives: {}", cu2);
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+		assert!(!w.catch_up_read().unwrap().untaken.contains_key(&id_a));
+		assert!(!w.catch_up_due().unwrap());
+	}
+
+	/// Issue #975: a permanent refusal on a by-id take (e.g., forged/mismatched
+	/// record served for the leaf id) must NOT add the id to `untaken` or
+	/// reopen catch-up.
+	#[test]
+	fn by_id_take_permanent_refusal_does_not_reopen_catch_up() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_a, rec_a, _entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x53; 32], [0x63; 32], 130_000);
+		let (_id_b, _rec_b, mut forged_as_a, tx_b) = make_board_coin(genesis, op, asset, [0x54; 32], [0x64; 32], 140_000);
+		forged_as_a["leaf_id"] = json!(id_a);
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_a, tx_b]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState {
+			info: json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			mailbox_messages: vec![json!({
+				"cursor": "1",
+				"kind": "coin",
+				"leaf_id": id_a,
+				"record": rec_a,
+			})],
+			leaf_data_status: 200,
+			leaf_data_body: json!({"leaves": [], "asked": [forged_as_a], "held": [], "next": "ep1:1.1"}),
+			leaf_data_calls: 0,
+			leaf_data_asked_ids: vec![],
+		}));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let mb = w.mailbox().unwrap();
+		assert!(w.store.coin(&id_a).unwrap().is_none(), "forged leaf must not be stored: {}", mb);
+		assert!(!w.catch_up_read().unwrap().untaken.contains_key(&id_a),
+			"permanent refusal must not enter untaken");
+		assert!(!w.catch_up_due().unwrap(),
+			"permanent refusal must not reopen catch-up");
+	}
+
+	/// Issue #976: while an earlier mailbox message waits for keepers'
+	/// acknowledgements (pinning the cursor), subsequent mailbox reads must not
+	/// re-request already-untaken or permanently-refused coins by id or repeat
+	/// refusal logs.
+	#[test]
+	fn mailbox_pinned_cursor_skips_already_untaken_and_refused_by_id() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_m0, rec_m0, _e0, tx_m0) = make_board_coin(genesis, op, asset, [0x55; 32], [0x65; 32], 50_000);
+		let (id_a, rec_a, _entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x56; 32], [0x66; 32], 100_000);
+		let (id_b, rec_b, _entry_b, tx_b) = make_board_coin(genesis, op, asset, [0x57; 32], [0x67; 32], 200_000);
+		let (_id_c, _rec_c, mut forged_as_b, tx_c) = make_board_coin(genesis, op, asset, [0x58; 32], [0x68; 32], 300_000);
+		forged_as_b["leaf_id"] = json!(id_b);
+
+		let unacked_head = json!({"entry": 1, "hash": hex(&[0xaa; 32]), "acks": []});
+		let acked_head = signed_head(genesis, op, &keeper_kp, 2, [0xbb; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_m0, tx_a, tx_b, tx_c]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState {
+			info: json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": acked_head,
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			mailbox_messages: vec![
+				// Cursor 1: waiting for keeper acks -> pins mailbox cursor at 0.
+				json!({"cursor": "1", "kind": "coin", "leaf_id": id_m0, "record": rec_m0, "signer_record": unacked_head}),
+				// Cursor 2: another store's coin, not served by leaf_data yet (transient).
+				json!({"cursor": "2", "kind": "coin", "leaf_id": id_a, "record": rec_a, "signer_record": acked_head}),
+				// Cursor 3: another store's coin, served with forged record (permanent).
+				json!({"cursor": "3", "kind": "coin", "leaf_id": id_b, "record": rec_b, "signer_record": acked_head}),
+			],
+			leaf_data_status: 200,
+			leaf_data_body: json!({"leaves": [], "asked": [forged_as_b], "held": [], "next": "ep1:1.1"}),
+			leaf_data_calls: 0,
+			leaf_data_asked_ids: vec![],
+		}));
+		let server = mock_dynamic_operator(op_state.clone());
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		// First mailbox read asks by id once and logs refusals once.
+		let mb1 = w.mailbox().unwrap();
+		assert_eq!(mb1["waiting"].as_array().unwrap().len(), 1, "cursor pinned by M0: {}", mb1);
+		assert_eq!(mb1["refused"].as_array().unwrap().len(), 2, "A and B refused once: {}", mb1);
+		assert_eq!(op_state.lock().unwrap().leaf_data_calls, 1);
+		let refusals_after_1 = w.store.refusals().unwrap().len();
+		assert_eq!(refusals_after_1, 2);
+
+		// Second mailbox read while M0 still waits: must NOT re-ask leaf_data or
+		// repeat refusal logs for A (already untaken) or B (already refused).
+		let mb2 = w.mailbox().unwrap();
+		assert_eq!(mb2["waiting"].as_array().unwrap().len(), 1, "M0 still waits: {}", mb2);
+		assert_eq!(op_state.lock().unwrap().leaf_data_calls, 1,
+			"mailbox must not re-ask operator by id for already-untaken/refused leaves");
+		assert!(mb2["refused"].as_array().unwrap().is_empty(),
+			"mailbox must not repeat refusal entries on subsequent reads: {}", mb2);
+		assert_eq!(w.store.refusals().unwrap().len(), refusals_after_1,
+			"mailbox must not spam refusal log rows on subsequent reads");
+	}
+
+	/// Issue #976: on an operator without reads-by-id (`info.leaf_data` zero),
+	/// while an earlier mailbox message pins the cursor, subsequent mailbox
+	/// reads must NOT repeatedly reopen the catch-up gate or repeat refusals.
+	#[test]
+	fn mailbox_pinned_cursor_no_by_id_operator_reopens_catch_up_once() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_m0, rec_m0, _e0, tx_m0) = make_board_coin(genesis, op, asset, [0x59; 32], [0x69; 32], 50_000);
+		let (id_a, rec_a, _entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x5a; 32], [0x6a; 32], 100_000);
+		let unacked_head = json!({"entry": 1, "hash": hex(&[0xaa; 32]), "acks": []});
+		let acked_head = signed_head(genesis, op, &keeper_kp, 2, [0xbb; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_m0, tx_a]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState {
+			info: json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": acked_head,
+				"leaf_data": {"page": 0, "held": 0, "leaf_ids": 0, "epoch": ""},
+			}),
+			mailbox_messages: vec![
+				json!({"cursor": "1", "kind": "coin", "leaf_id": id_m0, "record": rec_m0, "signer_record": unacked_head}),
+				json!({"cursor": "2", "kind": "coin", "leaf_id": id_a, "record": rec_a, "signer_record": acked_head}),
+			],
+			leaf_data_status: 200,
+			leaf_data_body: json!({"leaves": []}),
+			leaf_data_calls: 0,
+			leaf_data_asked_ids: vec![],
+		}));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		assert!(!w.catch_up_due().unwrap());
+
+		// Read 1 opens the catch-up gate once and logs the refusal once.
+		let mb1 = w.mailbox().unwrap();
+		assert_eq!(mb1["refused"].as_array().unwrap().len(), 1, "{}", mb1);
+		assert!(w.catch_up_due().unwrap(), "first read on no-by-id operator opens catch-up gate");
+		let refusals_after_1 = w.store.refusals().unwrap().len();
+
+		// Catch-up runs (operator still hasn't served A yet) and closes the gate.
+		w.catch_up().unwrap();
+		assert!(!w.catch_up_due().unwrap(), "catch-up gate closed after catch-up ran");
+
+		// Read 2 while M0 still pins cursor: must NOT reopen catch-up gate or
+		// repeat the refusal log.
+		let mb2 = w.mailbox().unwrap();
+		assert!(!w.catch_up_due().unwrap(),
+			"subsequent mailbox read on no-by-id operator must not reopen catch-up gate for already-tracked leaf");
+		assert!(mb2["refused"].as_array().unwrap().is_empty(), "no duplicate refusal: {}", mb2);
+		assert_eq!(w.store.refusals().unwrap().len(), refusals_after_1);
+	}
+
+	/// Issue #979: the wallet must locally refuse a second distinct leaf under
+	/// an already-used owner key even when the operator serves it without
+	/// enforcing `key_reused` — both within a single batch and across syncs —
+	/// without breaking legitimate round-reorg replacement of a `lost` coin.
+	#[test]
+	fn single_use_owner_key_refused_within_batch_and_across_syncs() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let shared_nonce = [0x71; 32];
+		// Two distinct valid on-chain leaves sharing the exact same owner key & nonce.
+		let (id_1, _rec_1, entry_1, tx_1) = make_board_coin(genesis, op, asset, shared_nonce, [0x81; 32], 100_000);
+		let (id_2, _rec_2, entry_2, tx_2) = make_board_coin(genesis, op, asset, shared_nonce, [0x82; 32], 200_000);
+		assert_ne!(id_1, id_2);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_1, tx_2]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState {
+			info: json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			mailbox_messages: vec![],
+			leaf_data_status: 200,
+			leaf_data_body: json!({"leaves": [], "asked": [entry_1.clone(), entry_2.clone()], "held": [], "next": "ep1:1.1"}),
+			leaf_data_calls: 0,
+			leaf_data_asked_ids: vec![],
+		}));
+		let server = mock_dynamic_operator(op_state.clone());
+
+		// Case A: both leaves served in the same by-id batch.
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w1.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		let res = w1.take_from_other_stores(&[id_1.clone(), id_2.clone()]).unwrap().expect("by-id supported");
+		assert_eq!(w1.store.coin(&id_1).unwrap().unwrap().state, "live", "first coin taken: {}", res);
+		assert!(w1.store.coin(&id_2).unwrap().is_none(), "second coin under same owner key must not be stored");
+		let not_taken = res["not_taken"].as_array().unwrap();
+		assert_eq!(not_taken.len(), 1, "second coin must be explicitly refused in not_taken, not silently skipped: {}", res);
+		assert_eq!(not_taken[0]["leaf_id"], id_2);
+		assert!(not_taken[0]["why"].as_str().unwrap_or("").contains("a second coin for the single-use key"),
+			"unexpected refusal reason: {}", not_taken[0]);
+		assert!(!w1.catch_up_read().unwrap().untaken.contains_key(&id_2),
+			"key-reuse refusal is permanent and must not enter untaken");
+		assert!(!w1.catch_up_due().unwrap(), "key-reuse refusal must not reopen catch-up");
+
+		// Case B: across syncs (coin 1 already held, coin 2 served later by id and in catch-up).
+		{
+			let mut st = op_state.lock().unwrap();
+			st.leaf_data_body = json!({"leaves": [], "asked": [entry_2.clone()], "held": [], "next": "ep1:1.2"});
+		}
+		let res2 = w1.take_from_other_stores(std::slice::from_ref(&id_2)).unwrap().expect("by-id supported");
+		assert!(w1.store.coin(&id_2).unwrap().is_none());
+		assert_eq!(res2["not_taken"].as_array().unwrap().len(), 1,
+			"second coin across syncs must be explicitly refused, not silently skipped: {}", res2);
+		assert!(res2["not_taken"][0]["why"].as_str().unwrap_or("").contains("a second coin for the single-use key"),
+			"unexpected refusal reason: {}", res2["not_taken"][0]);
+		assert!(!w1.catch_up_read().unwrap().untaken.contains_key(&id_2),
+			"second coin across syncs must not enter untaken");
+
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let catch_res = w1.take_served(&info, std::slice::from_ref(&entry_2), &[], true, None).unwrap();
+		assert!(w1.store.coin(&id_2).unwrap().is_none());
+		assert_eq!(catch_res.not_recovered.len(), 1,
+			"catch-up take_served must explicitly refuse second coin under used owner key: {:?}", catch_res.not_recovered);
+		assert!(catch_res.not_recovered[0]["why"].as_str().unwrap_or("").contains("a second coin for the single-use key"));
+
+		// Case C: legitimate replacement after coin 1 is marked `lost` and its
+		// nonce reopened (`wait_on_nonce`), as after a round reorg.
+		w1.store.set_coin_state(&id_1, "lost", "round lost").unwrap();
+		w1.store.wait_on_nonce(&shared_nonce).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let mut trees = BTreeMap::new();
+		let (state, coin) = w1.restore_coin(&entry_2, &mut trees, now).unwrap().expect("replacement restored");
+		assert_eq!(state, "live");
+		assert_eq!(coin.id.to_string(), id_2);
+		assert_eq!(w1.store.coin(&id_2).unwrap().unwrap().state, "live");
+	}
+
+	/// Issues #975 & #976: prompt catch-up retries are strictly bounded
+	/// (`UNTAKEN_FAST_RETRIES`) so an indefinitely unavailable leaf stops
+	/// reopening catch-up and falls back to the 10-minute cadence.
+	#[test]
+	fn by_id_take_fast_retries_are_bounded() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_a, rec_a, _entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x73; 32], [0x83; 32], 150_000);
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_a]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState {
+			info: json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			mailbox_messages: vec![json!({
+				"cursor": "1",
+				"kind": "coin",
+				"leaf_id": id_a,
+				"record": rec_a,
+			})],
+			leaf_data_status: 200,
+			leaf_data_body: json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.1"}),
+			leaf_data_calls: 0,
+			leaf_data_asked_ids: vec![],
+		}));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		w.mailbox().unwrap();
+		assert!(w.catch_up_due().unwrap(), "newly untaken coin opens prompt retries");
+		for i in 0..UNTAKEN_FAST_RETRIES {
+			assert!(w.catch_up_due().unwrap(), "prompt retry {} should be due", i);
+			w.catch_up().unwrap();
+		}
+		assert!(!w.catch_up_due().unwrap(),
+			"after {} prompt retries, catch-up must fall back to the 10-minute cadence", UNTAKEN_FAST_RETRIES);
+		assert!(w.catch_up_read().unwrap().untaken.contains_key(&id_a),
+			"coin remains in untaken for normal 10-minute catch-ups");
 	}
 }

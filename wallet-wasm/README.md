@@ -240,8 +240,12 @@ without reads past a settled cursor). A coin paid to a receive request
 another store of the mnemonic handed out (the payment name hands out the
 requests of every store) does not wait for a catch-up: `mailbox`, and the
 mailbox step of `sync`, takes it in the same read, asked of the operator by its
-id and checked as the catch-up checks it, answered in `accepted` with `from`
-`"another store"`. With
+id (one `leaf_data` request per id chunk of `info.leaf_data.leaf_ids`) and
+checked as the catch-up checks it — enforcing single-use owner keys locally
+regardless of operator `key_reused`, retrying passing by-id failures promptly
+on subsequent syncs, and skipping already-tracked untaken or permanently
+refused leaves while an earlier unacknowledged message pins the cursor —
+answered in `accepted` with `from` `"another store"`. With
 `"deposits": false` it leaves out the watchtowers' step too, which the program
 runs next as the command `deposits`: a program that answers others from the
 wallet then finds it free between the two.

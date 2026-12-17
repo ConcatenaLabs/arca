@@ -1878,6 +1878,10 @@ impl Wallet {
 			// A restore takes a coin paid to a key of the mnemonic that the
 			// lost store had drawn; one key, one coin, as ever.
 			None if self.adopting.get() && self.keys.leaf_xonly(&nonce)? == owner => {
+				if let Some(existing) = self.store.nonce_by_owner_key(&owner.serialize())? {
+					let held = existing.leaf_id.as_deref().map(|l| format!(" (the wallet holds {})", l)).unwrap_or_default();
+					return Err(Error::Refused(format!("a second coin for the single-use key {}{}", owner, held)));
+				}
 				self.store.put_nonce(&nonce, &owner.serialize(), "restored")?;
 				self.store.nonce(&nonce)?.ok_or_else(|| Error::Store("a nonce just kept is gone".into()))?
 			},
@@ -1951,6 +1955,7 @@ impl Wallet {
 			return Err(Error::Refused(format!("a second coin for the single-use key {} (it already holds {})",
 				owner, row.leaf_id.unwrap_or_default())));
 		}
+		self.check_single_use_owner_key(&owner, &nonce, &id, &record).map_err(Error::Refused)?;
 		if let Some(c) = self.store.coin_by_salt(&a.valid.leaf.salt)? {
 			return Err(Error::Refused(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
 		}
@@ -2634,11 +2639,14 @@ impl Wallet {
 	/// Whether `bytes` is the record of a coin under an owner nonce this
 	/// store never drew whose owner key the mnemonic derives from it: a
 	/// payment to a receive request another store of the mnemonic handed
-	/// out. A coin of another key altogether is no such coin.
+	/// out. A coin of another key altogether, or under an owner key this
+	/// store already holds, is no such coin.
 	fn another_stores_coin(&self, bytes: &[u8]) -> bool {
 		let Ok(record) = CoinRecord::from_bytes(bytes) else { return false };
 		let (owner, nonce) = owner_of(&record);
-		matches!(self.store.nonce(&nonce), Ok(None)) && self.keys.leaf_xonly(&nonce).is_ok_and(|k| k == owner)
+		matches!(self.store.nonce(&nonce), Ok(None))
+			&& matches!(self.store.nonce_by_owner_key(&owner.serialize()), Ok(None))
+			&& self.keys.leaf_xonly(&nonce).is_ok_and(|k| k == owner)
 	}
 
 	/// The coins of a mailbox read made under a nonce another store of the
@@ -2646,21 +2654,46 @@ impl Wallet {
 	/// checks gave): taken at once, as a catch-up takes them
 	/// ([`Self::take_from_other_stores`]), each one held now and counted
 	/// reported with the coins accepted (`from`: `another store`); each one
-	/// not taken refused with its reason, and asked for again by the next
-	/// catch-ups. What the take did, for the read's answer.
+	/// not taken refused with its reason once, with passing failures retried
+	/// promptly by catch-up. Leaf ids already tracked in the catch-up's
+	/// untaken list or already permanently refused are skipped so a mailbox
+	/// cursor pinned behind an unacknowledged message does not re-ask the
+	/// operator, repeat refusal logs, or reopen the catch-up gate on every
+	/// read. What the take did, for the read's answer.
 	fn take_elsewhere(&mut self, elsewhere: Vec<(String, String)>, accepted: &mut Vec<Value>, refused: &mut Vec<Value>,
 		notes: &mut Vec<String>) -> Result<Option<Value>, Error>
 	{
 		if elsewhere.is_empty() {
 			return Ok(None);
 		}
-		let ids: Vec<String> = elsewhere.iter().map(|(l, _)| l.clone()).collect();
+		let mut dedup: Vec<(String, String)> = vec![];
+		let mut seen: BTreeSet<String> = BTreeSet::new();
+		for (leaf, reason) in elsewhere {
+			if seen.insert(leaf.clone()) {
+				dedup.push((leaf, reason));
+			}
+		}
+		let all_ids: Vec<String> = dedup.iter().map(|(l, _)| l.clone()).collect();
+		let tracked = self.by_id_tracked(&all_ids)?;
+		let fresh: Vec<(String, String)> = dedup.into_iter().filter(|(l, _)| !tracked.contains(l)).collect();
+		if fresh.is_empty() {
+			return Ok(None);
+		}
+		let ids: Vec<String> = fresh.iter().map(|(l, _)| l.clone()).collect();
 		let (taken, why) = match self.take_from_other_stores(&ids) {
 			Ok(Some(v)) => (v, None),
 			Ok(None) => (Value::Null, Some("the operator reads no leaves by id: the next sync catches up at once".to_string())),
-			Err(e) => (json!({"error": e.to_string()}), Some(format!("asking the operator for it failed ({}): the next catch-up asks again", e))),
+			Err(e) => (json!({"error": e.to_string()}), Some(format!("asking the operator for it failed ({}): the next sync retries", e))),
 		};
-		for (leaf, reason) in elsewhere {
+		let untaken_set: BTreeSet<&str> = taken["untaken"].as_array().into_iter().flatten()
+			.filter_map(|v| v.as_str()).collect();
+		let mut not_taken_why: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+		for nt in taken["not_taken"].as_array().into_iter().flatten() {
+			if let (Some(id), Some(w)) = (nt["leaf_id"].as_str(), nt["why"].as_str()) {
+				not_taken_why.entry(id).or_insert(w);
+			}
+		}
+		for (leaf, reason) in fresh {
 			match self.store.coin(&leaf)? {
 				Some(c) if matches!(c.state.as_str(), "live" | "pending") || c.state == super::lock::LOCK_IN => {
 					accepted.push(json!({"leaf_id": leaf, "kind": c.kind, "asset": c.asset, "value": c.value.to_string(), "state": c.state,
@@ -2672,8 +2705,15 @@ impl Wallet {
 				None => {
 					let reason = match &why {
 						Some(w) => format!("{}; {}", reason, w),
-						None => format!("{}; another store of the mnemonic drew it, and the operator serves no coin of it this store can take \
-							yet: the next catch-up asks again", reason),
+						None if !untaken_set.contains(leaf.as_str()) => match not_taken_why.get(leaf.as_str()) {
+							Some(perm) => format!("{}; {}", reason, perm),
+							None => format!("{}; another store of the mnemonic drew it, and the coin was refused", reason),
+						},
+						None => match not_taken_why.get(leaf.as_str()) {
+							Some(pass) => format!("{}; {}; retried at the next sync", reason, pass),
+							None => format!("{}; another store of the mnemonic drew it, and the operator serves no coin of it this store can take \
+								yet: the next sync retries", reason),
+						},
 					};
 					self.store.refused(&format!("mailbox coin {}", leaf), &reason)?;
 					refused.push(json!({"leaf_id": leaf, "reason": reason}));

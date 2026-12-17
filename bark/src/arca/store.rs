@@ -718,6 +718,24 @@ impl Store {
 		t.map(Self::to_nonce).transpose()
 	}
 
+	/// The nonce row owning `owner_key`, if the store holds one.
+	pub fn nonce_by_owner_key(&self, owner_key: &[u8; 32]) -> Result<Option<NonceRow>, Error> {
+		let t = self.conn.query_row("SELECT nonce, owner_key, purpose, state, leaf_id FROM nonce WHERE owner_key = ?1",
+			params![&owner_key[..]], Self::nonce_row).optional().map_err(db)?;
+		t.map(Self::to_nonce).transpose()
+	}
+
+	/// A non-`lost` coin the store already holds under `owner_key`, apart from
+	/// `leaf_id`, if any.
+	pub fn other_coin_for_owner_key(&self, owner_key: &[u8; 32], leaf_id: &str) -> Result<Option<String>, Error> {
+		self.conn.query_row(
+			"SELECT c.leaf_id FROM coin c JOIN nonce n ON c.owner_nonce = n.nonce \
+			 WHERE n.owner_key = ?1 AND c.leaf_id != ?2 AND c.state != 'lost' LIMIT 1",
+			params![&owner_key[..], leaf_id],
+			|r| r.get::<_, String>(0),
+		).optional().map_err(db)
+	}
+
 	/// When nonce `nonce` was stored, in seconds since the epoch.
 	pub fn nonce_created_at(&self, nonce: &[u8; 32]) -> Result<Option<i64>, Error> {
 		self.conn.query_row("SELECT created_at FROM nonce WHERE nonce = ?1", params![&nonce[..]], |r| r.get::<_, i64>(0))
