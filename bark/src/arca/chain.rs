@@ -194,6 +194,8 @@ pub struct ChainSource {
 	/// node's route refuses a scan of that many, then [`SCAN_MOST`]
 	/// ([`ChainSource::coins_at`]).
 	scan_most: Arc<AtomicU64>,
+	#[cfg(test)]
+	busy_patience: std::time::Duration,
 }
 
 /// How long a view stands, at most, before the source looks at the node again.
@@ -417,6 +419,10 @@ pub(crate) struct BlockSeen {
 /// lowest heights are dropped first ([`ChainSource::seen_to_keep`]); a search
 /// below them reads them again.
 pub const SEEN_MOST: usize = 100_000;
+
+/// The most off-chain headers [`ChainSource::fork_height`] walks before
+/// giving up so a corrupt RPC reporting huge heights cannot spin forever.
+pub const FORK_WALK_MAX: usize = SEEN_MOST;
 
 /// The merkle root of `block`'s transactions, by their txids, as a header
 /// commits to it (an odd last node paired with itself); `None` for a block
@@ -671,8 +677,8 @@ pub const BUSY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(12
 fn kept_of(r: Result<Value, RpcError>) -> Result<Kept, RpcError> {
 	match r {
 		Ok(v) => Ok(Ok(v)),
-		// Busy is no answer of the view: never kept.
-		Err(RpcError::Rpc { code, message }) if busy(code, &message) => Err(RpcError::Rpc { code, message }),
+		// Busy or warming up (-28) is no answer of the view: never kept.
+		Err(RpcError::Rpc { code, message }) if busy(code, &message) || code == -28 => Err(RpcError::Rpc { code, message }),
 		Err(RpcError::Rpc { code, message }) => Ok(Err((code, message))),
 		Err(e) => Err(e),
 	}
@@ -692,7 +698,11 @@ fn node(e: RpcError) -> Error {
 }
 
 fn not_found(e: &RpcError) -> bool {
-	matches!(e, RpcError::Rpc { code: -5, .. } | RpcError::Rpc { code: -8, .. })
+	match e {
+		RpcError::Rpc { code, message } if busy(*code, message) => false,
+		RpcError::Rpc { code: -5 | -8, .. } => true,
+		_ => false,
+	}
 }
 
 /// The anchor depth the wallet counts for an operator that publishes
@@ -716,7 +726,22 @@ impl ChainSource {
 			client: Client::new(url, auth).with_timeout(60), memo: Arc::new(Mutex::new(Memo::default())),
 			anchor_depth: Arc::new(AtomicU64::new(ANCHOR_DEPTH)),
 			scan_most: Arc::new(AtomicU64::new(SCAN_WHOLE as u64)),
+			#[cfg(test)]
+			busy_patience: BUSY_PATIENCE,
 		}
+	}
+
+	fn busy_patience(&self) -> std::time::Duration {
+		#[cfg(test)]
+		{ self.busy_patience }
+		#[cfg(not(test))]
+		{ BUSY_PATIENCE }
+	}
+
+	#[cfg(test)]
+	fn with_busy_patience(mut self, patience: std::time::Duration) -> Self {
+		self.busy_patience = patience;
+		self
 	}
 
 	/// The Bitcoin blocks that must bury a certified block's anchor for the
@@ -766,6 +791,24 @@ impl ChainSource {
 		}
 	}
 
+
+	/// Drops all view-scoped answers cached in [`Memo`] (`view`, `pool`,
+	/// `gone`, `scanned`, `scanned_at`, `carried`, `key`, `looked`) without
+	/// disturbing immutable entries (`named`, `certified`, `headers`, `seen`).
+	/// The next read looks at the node again and fetches fresh answers even
+	/// when the tip hash has not changed.
+	pub fn drop_view(&self) {
+		let mut m = self.memo.lock().expect("the chain memo");
+		m.key = None;
+		m.looked = None;
+		m.view.clear();
+		m.pool.clear();
+		m.gone.clear();
+		m.scanned.clear();
+		m.scanned_at.clear();
+		m.carried = None;
+		m.view_drops += 1;
+	}
 
 	/// The requests this source made of the node (a batch is one), and the
 	/// reads it answered from what it kept for the view, since it was made.
@@ -1078,10 +1121,11 @@ impl ChainSource {
 	/// for [`BUSY_PATIENCE`] at most, as [`Self::ask`] does for one call.
 	fn batch_patiently(&self, calls: &[(String, Vec<Value>)]) -> Result<Vec<Result<Value, RpcError>>, RpcError> {
 		let start = web_time::Instant::now();
+		let patience = self.busy_patience();
 		let mut pause = std::time::Duration::from_millis(250);
 		loop {
 			match self.client.batch(calls) {
-				Err(e) if batch_busy(&e) && start.elapsed() < BUSY_PATIENCE => {
+				Err(e) if batch_busy(&e) && start.elapsed() < patience => {
 					sequentia_ext::platform::sleep(pause);
 					pause = (pause * 2).min(std::time::Duration::from_secs(2));
 				},
@@ -1096,10 +1140,11 @@ impl ChainSource {
 	/// commands of one wallet, share a node.
 	fn ask(&self, method: &str, params: &[Value]) -> Result<Value, RpcError> {
 		let start = web_time::Instant::now();
+		let patience = self.busy_patience();
 		let mut pause = std::time::Duration::from_millis(50);
 		loop {
 			match self.client.call::<Value>(method, params) {
-				Err(RpcError::Rpc { code, message }) if busy(code, &message) && start.elapsed() < BUSY_PATIENCE => {
+				Err(RpcError::Rpc { code, message }) if busy(code, &message) && start.elapsed() < patience => {
 					sequentia_ext::platform::sleep(pause);
 					pause = (pause * 2).min(std::time::Duration::from_secs(1));
 				},
@@ -1325,6 +1370,57 @@ impl ChainSource {
 			Err(e) if not_found(&e) => Ok(None),
 			Err(e) => Err(node(e)),
 		}
+	}
+
+	/// The height and hash of the highest ancestor of `hash` (or `hash` itself)
+	/// in the active chain, walking back through `previousblockhash`; `None`
+	/// when the node no longer holds an off-chain header along the way, when a
+	/// header disagrees with the active chain or exceeds `max_height`, or when
+	/// the header chain ends, exceeds [`FORK_WALK_MAX`] steps, or is malformed
+	/// before reaching the active chain.
+	pub fn fork_height(&self, hash: &BlockHash, max_height: Option<u64>) -> Result<Option<(u64, BlockHash)>, Error> {
+		self.fork_height_bounded(hash, max_height, FORK_WALK_MAX)
+	}
+
+	fn fork_height_bounded(&self, hash: &BlockHash, max_height: Option<u64>, max_steps: usize) -> Result<Option<(u64, BlockHash)>, Error> {
+		let mut cur = *hash;
+		let mut last_height: Option<u64> = None;
+		for _ in 0..max_steps {
+			let v: Value = match self.call("getblockheader", &[json!(cur.to_string()), json!(true)]) {
+				Ok(v) => v,
+				Err(RpcError::Rpc { code, message }) if busy(code, &message) => return Err(node(RpcError::Rpc { code, message })),
+				Err(e) if not_found(&e) => return Ok(None),
+				Err(e) => return Err(node(e)),
+			};
+			if v["hash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) != Some(cur) {
+				return Ok(None);
+			}
+			let Some(height) = v["height"].as_u64() else {
+				return Ok(None);
+			};
+			if max_height.is_some_and(|max| height > max) {
+				return Ok(None);
+			}
+			if last_height.is_some_and(|prev| height >= prev) {
+				return Ok(None);
+			}
+			if self.block_hash(height)?.as_ref() == Some(&cur) {
+				return Ok(Some((height, cur)));
+			}
+			if v["confirmations"].as_i64().is_some_and(|c| c >= 1) {
+				// Header view disagrees with active chain (mid-reorg or corrupt RPC): do not trust.
+				return Ok(None);
+			}
+			if height == 0 {
+				return Ok(None);
+			}
+			last_height = Some(height);
+			let Some(parent) = v["previousblockhash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) else {
+				return Ok(None);
+			};
+			cur = parent;
+		}
+		Ok(None)
 	}
 
 	/// A transaction from the chain or the mempool, if the node has it.
@@ -2360,6 +2456,11 @@ pub fn unhex32(s: &str) -> Result<[u8; 32], Error> {
 }
 
 #[cfg(test)]
+pub(crate) fn gap_serial() -> std::sync::MutexGuard<'static, ()> {
+	test::serial()
+}
+
+#[cfg(test)]
 mod test {
 	use super::*;
 
@@ -2367,7 +2468,7 @@ mod test {
 	/// source's requests, or call for a gap, run one at a time.
 	static GAPS_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-	fn serial() -> std::sync::MutexGuard<'static, ()> {
+	pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
 		GAPS_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 	}
 
@@ -2384,6 +2485,214 @@ mod test {
 		assert_eq!(other.anchor_depth(), 3, "every clone follows it");
 		assert_eq!(chain.follow_anchor_depth(Some(0)), 0, "no floor: an operator's 0 is followed after a deeper one");
 		assert_eq!(chain.follow_anchor_depth(None), 0);
+	}
+
+	/// `fork_height` walks off-chain headers back to the active fork point,
+	/// returns `Ok(None)` when headers are missing, cyclic, malformed, or
+	/// exceed height/step bounds, and propagates transient `-28` RPC errors
+	/// without caching them in `Memo::view`.
+	#[test]
+	fn fork_height_walks_to_active_ancestor_and_handles_edge_cases() {
+		let _serial = gap_serial();
+		use elements::hashes::Hash;
+		use std::io::{BufRead, BufReader, Read, Write};
+		let h = |b: u8| BlockHash::from_byte_array([b; 32]);
+		let (fork, a1, a2, missing, cyc1, cyc2, no_prev, transient) = (h(1), h(2), h(3), h(4), h(5), h(6), h(7), h(8));
+		let bogus_start = h(9);
+		let transient_calls = Arc::new(AtomicU64::new(0));
+		let transient_calls_srv = transient_calls.clone();
+		let bogus_calls = Arc::new(AtomicU64::new(0));
+		let bogus_calls_srv = bogus_calls.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => json!({"bestblockhash": fork.to_string(), "blocks": 50}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => json!([]),
+					"getblockhash" => match call["params"][0].as_u64() {
+						Some(50) => json!(fork.to_string()),
+						_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+					},
+					"getblockheader" => {
+						let q = call["params"][0].as_str().unwrap_or("");
+						if q == fork.to_string() {
+							json!({"hash": fork.to_string(), "confirmations": 1, "height": 50})
+						} else if q == a1.to_string() {
+							json!({"hash": a1.to_string(), "confirmations": -1, "height": 51, "previousblockhash": fork.to_string()})
+						} else if q == a2.to_string() {
+							json!({"hash": a2.to_string(), "confirmations": -1, "height": 52, "previousblockhash": a1.to_string()})
+						} else if q == cyc1.to_string() {
+							json!({"hash": cyc1.to_string(), "confirmations": -1, "height": 100, "previousblockhash": cyc2.to_string()})
+						} else if q == cyc2.to_string() {
+							json!({"hash": cyc2.to_string(), "confirmations": -1, "height": 100, "previousblockhash": cyc1.to_string()})
+						} else if q == no_prev.to_string() {
+							json!({"hash": no_prev.to_string(), "confirmations": -1, "height": 10})
+						} else if q == transient.to_string() {
+							let n = transient_calls_srv.fetch_add(1, Ordering::SeqCst);
+							if n == 0 {
+								return json!({"id": id, "result": null, "error": {"code": -28, "message": "Loading block index..."}});
+							}
+							json!({"hash": transient.to_string(), "confirmations": -1, "height": 51, "previousblockhash": fork.to_string()})
+						} else if let Some(cur) = BlockHash::from_str(q).ok().filter(|bh| bh.to_byte_array()[0] == 9) {
+							let step = bogus_calls_srv.fetch_add(1, Ordering::SeqCst);
+							let mut next_bytes = [0u8; 32];
+							next_bytes[0] = 9;
+							next_bytes[1..9].copy_from_slice(&(step + 1).to_le_bytes());
+							let next = BlockHash::from_byte_array(next_bytes);
+							json!({"hash": cur.to_string(), "confirmations": -1, "height": u64::MAX - step, "previousblockhash": next.to_string()})
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+						}
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		assert_eq!(chain.fork_height(&a2, Some(52)).unwrap(), Some((50, fork)));
+		assert_eq!(chain.fork_height(&a2, Some(51)).unwrap(), None, "header height exceeding max_height must return None");
+		assert_eq!(chain.fork_height(&fork, Some(50)).unwrap(), Some((50, fork)));
+		assert_eq!(chain.fork_height(&missing, None).unwrap(), None);
+		assert_eq!(chain.fork_height(&cyc1, None).unwrap(), None);
+		assert_eq!(chain.fork_height(&no_prev, None).unwrap(), None);
+		assert!(matches!(chain.fork_height(&transient, None), Err(Error::Node(_))));
+		assert_eq!(transient_calls.load(Ordering::SeqCst), 1);
+		// Second call in the same view must hit the node again (proving -28 was not cached in Memo::view).
+		assert_eq!(chain.fork_height(&transient, None).unwrap(), Some((50, fork)));
+		assert_eq!(transient_calls.load(Ordering::SeqCst), 2, "-28 warmup error must not be cached in Memo::view");
+		// Bogus u64::MAX height is rejected immediately when max_height is given,
+		// and terminates cleanly at the step bound when max_height is None.
+		assert_eq!(chain.fork_height(&bogus_start, Some(50)).unwrap(), None);
+		assert_eq!(bogus_calls.load(Ordering::SeqCst), 1, "max_height must reject bogus u64::MAX on first header");
+		chain.drop_view();
+		bogus_calls.store(0, Ordering::SeqCst);
+		assert_eq!(chain.fork_height_bounded(&bogus_start, None, 8).unwrap(), None);
+		assert_eq!(bogus_calls.load(Ordering::SeqCst), 8, "standalone walk must stop cleanly at step bound");
+		// drop_view clears view-scoped entries while preserving named and certified.
+		{
+			let mut m = chain.memo.lock().unwrap();
+			m.named.insert("getrawtransaction [\"abc\"]".into(), json!("deadbeef"));
+			m.certified.insert(fork);
+			m.view.insert("getblockhash [50]".into(), Ok(json!(fork.to_string())));
+		}
+		chain.drop_view();
+		{
+			let m = chain.memo.lock().unwrap();
+			assert!(m.view.is_empty() && m.pool.is_empty() && m.key.is_none() && m.looked.is_none(), "drop_view must clear view state");
+			assert!(m.named.contains_key("getrawtransaction [\"abc\"]"), "drop_view must preserve named");
+			assert!(m.certified.contains(&fork), "drop_view must preserve certified");
+		}
+	}
+
+	/// `fork_height` validates the returned header `"hash"`, proves active-chain
+	/// membership via `getblockhash` (rejecting stale `confirmations: 1` and
+	/// handling `confirmations: 0` on both active and off-chain blocks), and
+	/// never treats `-8` busy errors as not-found.
+	#[test]
+	fn fork_height_verifies_hash_active_chain_confirmations_and_busy_errors() {
+		let _serial = gap_serial();
+		use elements::hashes::Hash;
+		use std::io::{BufRead, BufReader, Read, Write};
+		let h = |b: u8| BlockHash::from_byte_array([b; 32]);
+		let (fork, other, wrong_hash, stale_conf1, active_conf0, offchain_conf0, parent_unused, busy_hdr) =
+			(h(10), h(11), h(12), h(13), h(14), h(15), h(16), h(17));
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => json!({"bestblockhash": fork.to_string(), "blocks": 50}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => json!([]),
+					"getblockhash" => match call["params"][0].as_u64() {
+						Some(50) => json!(fork.to_string()),
+						Some(49) => json!(active_conf0.to_string()),
+						_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+					},
+					"getblockheader" => {
+						let q = call["params"][0].as_str().unwrap_or("");
+						if q == fork.to_string() {
+							json!({"hash": fork.to_string(), "confirmations": 1, "height": 50})
+						} else if q == wrong_hash.to_string() {
+							json!({"hash": other.to_string(), "confirmations": 1, "height": 50})
+						} else if q == stale_conf1.to_string() {
+							json!({"hash": stale_conf1.to_string(), "confirmations": 1, "height": 50, "previousblockhash": active_conf0.to_string()})
+						} else if q == active_conf0.to_string() {
+							json!({"hash": active_conf0.to_string(), "confirmations": 0, "height": 49, "previousblockhash": parent_unused.to_string()})
+						} else if q == offchain_conf0.to_string() {
+							json!({"hash": offchain_conf0.to_string(), "confirmations": 0, "height": 51, "previousblockhash": fork.to_string()})
+						} else if q == busy_hdr.to_string() {
+							return json!({"id": id, "result": null, "error": {"code": -8, "message": "Scan already in progress, use action \"abort\" or \"status\""}});
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+						}
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).with_busy_patience(std::time::Duration::ZERO);
+		assert_eq!(chain.fork_height(&wrong_hash, None).unwrap(), None, "header hash mismatch must return None");
+		assert_eq!(chain.fork_height(&stale_conf1, None).unwrap(), None, "stale confirmations=1 disagreeing with getblockhash must return None");
+		assert_eq!(chain.fork_height(&active_conf0, None).unwrap(), Some((49, active_conf0)), "active block with confirmations=0 must match via getblockhash");
+		assert_eq!(chain.fork_height(&offchain_conf0, None).unwrap(), Some((50, fork)), "off-chain block with confirmations=0 must keep walking to fork");
+		assert!(matches!(chain.fork_height(&busy_hdr, None), Err(Error::Node(_))), "-8 busy error must return Err(Error::Node(_)), not Ok(None)");
 	}
 
 	/// A command that shares the view answers from another's look made within
@@ -2492,6 +2801,8 @@ mod test {
 		assert!(matches!(answer_of(&Err((-8, "out of range".into()))), Err(RpcError::Rpc { code: -8, .. })));
 		let busy = RpcError::Rpc { code: -8, message: "Scan already in progress, use action \"abort\" or \"status\"".into() };
 		assert!(kept_of(Err(busy)).is_err(), "a node busy with another scan gave no answer of the view");
+		let warmup = RpcError::Rpc { code: -28, message: "Loading block index...".into() };
+		assert!(kept_of(Err(warmup)).is_err(), "a node warming up gave no answer of the view");
 	}
 
 	/// A node on a local port that answers the view's three reads the same
