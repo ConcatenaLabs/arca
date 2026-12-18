@@ -728,7 +728,7 @@ impl Wallet {
 	/// the participation's unlock hash and the reclaim delay the status names,
 	/// and found in `round` exactly once, at the index the status names,
 	/// holding at least the destination's value.
-	fn offboard_shown(&self, j: usize, o: &Value, w: &Value, unlock_hash: &[u8; 32], round: &Transaction)
+	pub(crate) fn offboard_shown(&self, j: usize, o: &Value, w: &Value, unlock_hash: &[u8; 32], round: &Transaction)
 		-> Result<(OffboardPolicy, u32), Error>
 	{
 		if o["kind"].as_str() != Some("offboard") || o["asset"] != w["asset"] || o["value"] != w["value"] {
@@ -2424,7 +2424,13 @@ impl Wallet {
 				from a claim of it, and takes the refund when its delay passes with no claim"}));
 		};
 		let preimage = unhex32(pre)?;
-		let kept = self.finish(pid, preimage, "settled")?;
+		let kept = match self.finish(pid, preimage, "settled")? {
+			Finish::Settled(kept) => kept,
+			Finish::Deferred { round, finality } => {
+				return Ok(json!({"participation": pid, "state": "forfeiting", "round": round,
+					"note": format!("the round is {}; the wallet waits for finality before settling", finality)}));
+			},
+		};
 		// The release of each old batch leaf's lowest node, now that the
 		// preimage is in hand, the new leaves validated and their round final.
 		let released = self.send_releases(pid)?.unwrap_or(Value::Array(vec![]));
@@ -2436,32 +2442,49 @@ impl Wallet {
 	}
 
 	/// Participation `pid`, which the server answers `released` (status
-	/// `st`), when the wallet already signed and recorded the forfeit of every
-	/// coin it gave up (`given`) and the new leaves it validated before
-	/// signing them: the server released it on those forfeits, so the wallet
-	/// signs nothing for it again, and the checks it makes before signing,
-	/// dated now, are not made again (they guard a forfeit about to leave the
-	/// wallet, and these left it long ago). It takes the preimage from the
-	/// published tree of the round it recorded, and completes the new leaves
-	/// it validated then ([`Self::finish`], which checks the preimage opens
-	/// them). `None` when the wallet holds no such forfeits, the server says
-	/// it was released in another round, or the server publishes no
-	/// preimage there: the participation is then completed as one not yet
-	/// released.
+	/// `st`), when `given` is empty or the wallet already signed and recorded
+	/// the forfeit of at least one coin it gave up (`given`) for the recorded
+	/// round, together with the new leaves it validated before signing: the
+	/// server released it on those forfeits, so the wallet signs nothing for
+	/// it again, and the checks it makes before signing, dated now, are not
+	/// made again (they guard a forfeit about to leave the wallet, and these
+	/// left it long ago). It takes the preimage from the published tree of
+	/// the round it recorded, and completes the new leaves it validated then
+	/// ([`Self::finish`], which checks the preimage opens them and settles
+	/// each coin in `given` independently as `spent` with its own verified
+	/// forfeit or `handed` without one). `None` when `given` is non-empty and
+	/// the wallet holds no forfeit for any coin in `given` for that round,
+	/// the server says it was released in another round, or the server
+	/// publishes no preimage there: the participation is then completed as
+	/// one not yet released.
 	fn take_released(&mut self, pid: &str, st: &Value, given: &[String]) -> Result<Option<Value>, Error> {
 		let Some(news) = self.store.participation_news(pid)? else { return Ok(None) };
 		let news: Value = serde_json::from_str(&news).map_err(|e| Error::Store(e.to_string()))?;
 		let round = news["round"].as_str().unwrap_or("").to_string();
-		for l in given {
-			if !self.store.forfeits_of(l)?.iter().any(|f| f.participation == pid && f.round == round) {
-				return Ok(None);
-			}
+		if !given.is_empty() && !given.iter().any(|l| {
+			self.store.forfeits_of(l).ok().is_some_and(|fs| fs.iter().any(|f| f.participation == pid && f.round == round))
+		}) {
+			return Ok(None);
 		}
 		// Released in another round than the one the wallet signed for: the
 		// participation is completed as one not yet released, every check
 		// made.
 		if st["round"]["txid"].as_str() != Some(round.as_str()) {
 			return Ok(None);
+		}
+		// A restored participation settles only once its round is final in the
+		// chain: provisional or rolled-back `participation_news` must not settle
+		// given coins while new leaves would still be `pending`.
+		let is_restored = self.store.participation(pid)?
+			.and_then(|p| serde_json::from_str::<Value>(&p.1).ok())
+			.is_some_and(|b| b["restored"] == json!(true));
+		if is_restored {
+			let rtx = Txid::from_str(&round).map_err(|e| Error::Store(e.to_string()))?;
+			let finality = self.chain.finality(&rtx)?;
+			if !finality.is_final() {
+				return Ok(Some(json!({"participation": pid, "state": "forfeiting", "round": round,
+					"note": format!("the round is {}; the wallet waits for finality before settling", finality.word())})));
+			}
 		}
 		// The unlock hash the wallet's new leaves carry, as it validated them
 		// (a distribution's claim leaves, for a distribution).
@@ -2491,7 +2514,13 @@ impl Wallet {
 			}
 		}
 		let Some(preimage) = preimage else { return Ok(None) };
-		let kept = self.finish(pid, preimage, "settled")?;
+		let kept = match self.finish(pid, preimage, "settled")? {
+			Finish::Settled(kept) => kept,
+			Finish::Deferred { round, finality } => {
+				return Ok(Some(json!({"participation": pid, "state": "forfeiting", "round": round,
+					"note": format!("the round is {}; the wallet waits for finality before settling", finality)})));
+			},
+		};
 		let released = self.send_releases(pid)?.unwrap_or(Value::Array(vec![]));
 		Ok(Some(json!({"participation": pid, "state": "released", "round": round, "new_leaves": kept, "released": released,
 			"note": "released by the server on the forfeits the wallet handed over before: the preimage taken from the published tree, \
@@ -2551,76 +2580,37 @@ impl Wallet {
 
 	/// Completes participation `pid` with `preimage`: its new leaves, as the
 	/// wallet validated them before signing its forfeits, opened and kept;
-	/// the coins it gave up spent; its forfeits `how` (`settled` with the
-	/// server's answer, `claimed` from a claim on the chain).
-	pub(crate) fn finish(&mut self, pid: &str, preimage: [u8; 32], how: &str) -> Result<Vec<Value>, Error> {
-		self.finish_with(pid, preimage, how, false)
-	}
-
-	/// Participation `pid`, given up in a round final at the wallet's node,
-	/// whose new leaves the wallet takes without signing anything for them:
-	/// some of their reserves fall short of the bound it signs a forfeit
-	/// under (`short`, each a refusal it would make), and in a final round a
-	/// leaf that pays the wallet's key is the wallet's money whatever its
-	/// reserves. Taken only once the operator has released them, by the
-	/// preimage its published tree carries (`preimages`), which must open
-	/// them ([`Self::finish`] checks it). Without it the refusal stands, and
-	/// the round is declined ([`Self::refused_round`]); so it is for an
-	/// offboard or a distribution's claim leaf, which this does not take.
+	/// each coin it gave up of which the wallet holds its own verified forfeit
+	/// for this round and unlock hash marked `spent` (its forfeit `how`:
+	/// `settled` with the server's answer, `claimed` from a claim on the
+	/// chain), and any other given coin held as `handed` (counted nowhere,
+	/// still exitable).
 	///
-	/// Nothing is signed: no forfeit, no release. A coin given up for it of
-	/// which the wallet holds its own forfeit for this round is spent, as
-	/// [`Self::take_released`] spends it. Any other is held as given,
-	/// `handed`: the operator's history says it went into this round, which
-	/// the wallet does not take as spending it. It counts in no balance and
-	/// pays nothing, and it can still be exited (D41). Should the round be
-	/// lost, it is given up to the participation's next run again, as every
-	/// coin of it is (`round_lost`), and given back or brought
-	/// home as they are.
-	#[allow(clippy::too_many_arguments)]
-	fn take_unsigned(&mut self, pid: &str, round_txid: &Txid, round: &Transaction, news: &[(NewValid, NewRecord, [u8; 32])], claim_leaf: &[bool],
-		preimages: &[[u8; 32]], unlock_hash: &[u8; 32], offboards: &[(OffboardPolicy, u32)], short: &[String], now: MedianTime)
-		-> Result<Value, Error>
-	{
-		let refusal = || Error::Refused(format!("{}{} fails the wallet's checks: {}", LEAF_REFUSED, round_txid, short[0]));
-		if !offboards.is_empty() || claim_leaf.iter().any(|c| *c) {
-			return Err(refusal());
-		}
-		let Some(preimage) = preimages.iter().copied().find(|p| sha256::Hash::hash(p).to_byte_array() == *unlock_hash) else {
-			return Err(refusal());
-		};
-		// Unroll authorisations of the new leaves, as a completed round's.
-		let t = MedianTime::from_consensus(now.to_consensus_u32().saturating_sub(3600)).map_err(|e| Error::Node(e.to_string()))?;
-		let mut leaves = vec![];
-		for (valid, record, nonce) in news {
-			let auths = valid.sign_auths(&self.keys.leaf(nonce)?, t);
-			leaves.push(json!({"record": hex(&record.to_bytes()?), "nonce": hex(nonce),
-				"auths": auths.iter().map(|(s, t)| json!({"signature": hex(s.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()}));
-		}
-		self.store.put_tx(&round_txid.to_string(), &elements::encode::serialize(round), "round")?;
-		self.store.set_participation_news(pid, &json!({"round": round_txid.to_string(), "leaves": leaves, "unsigned": true}).to_string())?;
-		let kept = self.finish_with(pid, preimage, "settled", true)?;
-		Ok(json!({"participation": pid, "state": "released", "round": round_txid.to_string(), "new_leaves": kept, "unsigned": short,
-			"note": "taken without signing anything: the round is final at the wallet's node and the operator released the new leaves, whose \
-				reserves are short of what the wallet signs a forfeit for; a coin given up for them of which the wallet holds no forfeit of its \
-				own is held as given (handed): counted nowhere, and exitable"}))
-	}
-
-	/// [`Self::finish`]; with `unsigned` ([`Self::take_unsigned`]), a coin
-	/// given up of which the wallet holds no forfeit of its own for this
-	/// round is `handed`, not spent.
-	fn finish_with(&mut self, pid: &str, preimage: [u8; 32], how: &str, unsigned: bool) -> Result<Vec<Value>, Error> {
+	/// A restored participation settles only once its round is final in the
+	/// chain: while the round is not final, nothing is written and
+	/// [`Finish::Deferred`] is returned.
+	pub(crate) fn finish(&mut self, pid: &str, preimage: [u8; 32], how: &str) -> Result<Finish, Error> {
 		let news: Value = serde_json::from_str(&self.store.participation_news(pid)?
 			.ok_or_else(|| Error::Store(format!("participation {} has no new leaves recorded", pid)))?)
 			.map_err(|e| Error::Store(e.to_string()))?;
-		let (given, round) = self.store.participation(pid)?
-			.map(|p| (p.2, news["round"].as_str().unwrap_or("").to_string()))
+		let (body, given, round) = self.store.participation(pid)?
+			.map(|p| (p.1, p.2, news["round"].as_str().unwrap_or("").to_string()))
 			.ok_or_else(|| Error::Store(format!("no participation {}", pid)))?;
+		let is_restored = serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true));
+		if is_restored {
+			let rtx = Txid::from_str(&round).map_err(|e| Error::Store(e.to_string()))?;
+			let finality = self.chain.finality(&rtx)?;
+			if !finality.is_final() {
+				return Ok(Finish::Deferred { round, finality: finality.word().to_string() });
+			}
+		}
 		let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
 		let now = self.now()?;
+		let unlock_bytes = sha256::Hash::hash(&preimage).to_byte_array();
+		let unlock = hex(&unlock_bytes);
 		for n in news["claims"].as_array().cloned().unwrap_or_default() {
 			let record = NewRecord::from_bytes(&unhex(n["record"].as_str().unwrap_or(""))?).map_err(Error::Store)?;
-			if sha256::Hash::hash(&preimage).to_byte_array() != record.unlock_hash() {
+			if unlock_bytes != record.unlock_hash() {
 				return Err(Error::Refused("the preimage does not open the distribution's claim leaves".into()));
 			}
 		}
@@ -2631,7 +2621,7 @@ impl Wallet {
 		for n in news["leaves"].as_array().cloned().unwrap_or_default() {
 			let record = NewRecord::from_bytes(&unhex(n["record"].as_str().unwrap_or(""))?).map_err(Error::Store)?;
 			let nonce = unhex32(n["nonce"].as_str().unwrap_or(""))?;
-			if sha256::Hash::hash(&preimage).to_byte_array() != record.unlock_hash() {
+			if unlock_bytes != record.unlock_hash() {
 				return Err(Error::Refused("the preimage does not open the new leaves".into()));
 			}
 			let mut auths = vec![];
@@ -2678,25 +2668,82 @@ impl Wallet {
 		}
 		let mut own = BTreeSet::new();
 		for l in &given {
-			if self.store.forfeits_of(l)?.iter().any(|f| f.participation == pid && f.round == round) {
+			if self.store.forfeits_of(l)?.iter().any(|f| f.participation == pid && f.round == round && f.unlock_hash == unlock) {
 				own.insert(l.clone());
 			}
 		}
 		self.store.atomically(|s| {
 			for l in &given {
-				if unsigned && !own.contains(l) {
-					if s.coin(l)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "exited" | "lost")) {
+				if !own.contains(l) {
+					if !s.is_coin_superseded(l)? && s.coin(l)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "exited" | "lost")) {
 						s.set_coin_state(l, HANDED, &format!("participation {}: its new leaves in round {} were taken without a forfeit of the \
 							wallet's own of this coin; held as given, and exitable", pid, round))?;
 					}
 					continue;
 				}
-				s.set_coin_spent(l, &format!("participation {}", pid))?;
+				if !s.is_coin_superseded(l)? && s.coin(l)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "exited" | "lost")) {
+					s.set_coin_spent(l, &format!("participation {}", pid))?;
+				}
 				s.set_forfeit_state(l, &round, how, "")?;
 			}
 			s.set_participation(pid, "released", Some(&hex(&preimage)), Some(&round))
 		})?;
-		Ok(kept)
+		Ok(Finish::Settled(kept))
+	}
+
+	/// Participation `pid`, given up in a round final at the wallet's node,
+	/// whose new leaves the wallet takes without signing anything for them:
+	/// some of their reserves fall short of the bound it signs a forfeit
+	/// under (`short`, each a refusal it would make), and in a final round a
+	/// leaf that pays the wallet's key is the wallet's money whatever its
+	/// reserves. Taken only once the operator has released them, by the
+	/// preimage its published tree carries (`preimages`), which must open
+	/// them ([`Self::finish`] checks it). Without it the refusal stands, and
+	/// the round is declined ([`Self::refused_round`]); so it is for an
+	/// offboard or a distribution's claim leaf, which this does not take.
+	///
+	/// Nothing is signed: no forfeit, no release. A coin given up for it of
+	/// which the wallet holds its own forfeit for this round is spent, as
+	/// [`Self::take_released`] spends it. Any other is held as given,
+	/// `handed`: the operator's history says it went into this round, which
+	/// the wallet does not take as spending it. It counts in no balance and
+	/// pays nothing, and it can still be exited (D41). Should the round be
+	/// lost, it is given up to the participation's next run again, as every
+	/// coin of it is (`round_lost`), and given back or brought
+	/// home as they are.
+	#[allow(clippy::too_many_arguments)]
+	fn take_unsigned(&mut self, pid: &str, round_txid: &Txid, round: &Transaction, news: &[(NewValid, NewRecord, [u8; 32])], claim_leaf: &[bool],
+		preimages: &[[u8; 32]], unlock_hash: &[u8; 32], offboards: &[(OffboardPolicy, u32)], short: &[String], now: MedianTime)
+		-> Result<Value, Error>
+	{
+		let refusal = || Error::Refused(format!("{}{} fails the wallet's checks: {}", LEAF_REFUSED, round_txid, short[0]));
+		if !offboards.is_empty() || claim_leaf.iter().any(|c| *c) {
+			return Err(refusal());
+		}
+		let Some(preimage) = preimages.iter().copied().find(|p| sha256::Hash::hash(p).to_byte_array() == *unlock_hash) else {
+			return Err(refusal());
+		};
+		// Unroll authorisations of the new leaves, as a completed round's.
+		let t = MedianTime::from_consensus(now.to_consensus_u32().saturating_sub(3600)).map_err(|e| Error::Node(e.to_string()))?;
+		let mut leaves = vec![];
+		for (valid, record, nonce) in news {
+			let auths = valid.sign_auths(&self.keys.leaf(nonce)?, t);
+			leaves.push(json!({"record": hex(&record.to_bytes()?), "nonce": hex(nonce),
+				"auths": auths.iter().map(|(s, t)| json!({"signature": hex(s.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()}));
+		}
+		self.store.put_tx(&round_txid.to_string(), &elements::encode::serialize(round), "round")?;
+		self.store.set_participation_news(pid, &json!({"round": round_txid.to_string(), "leaves": leaves, "unsigned": true}).to_string())?;
+		let kept = match self.finish(pid, preimage, "settled")? {
+			Finish::Settled(kept) => kept,
+			Finish::Deferred { round, finality } => {
+				return Ok(json!({"participation": pid, "state": "forfeiting", "round": round,
+					"note": format!("the round is {}; the wallet waits for finality before settling", finality)}));
+			},
+		};
+		Ok(json!({"participation": pid, "state": "released", "round": round_txid.to_string(), "new_leaves": kept, "unsigned": short,
+			"note": "taken without signing anything: the round is final at the wallet's node and the operator released the new leaves, whose \
+				reserves are short of what the wallet signs a forfeit for; a coin given up for them of which the wallet holds no forfeit of its \
+				own is held as given (handed): counted nowhere, and exitable"}))
 	}
 }
 
@@ -2909,17 +2956,45 @@ impl Wallet {
 				let preimage = spender.input.iter().filter(|i| i.previous_output == at)
 					.find_map(|i| arca_covenant::witness::find_preimage(&i.witness.script_witness, &unlock));
 				if let Some(pre) = preimage {
+					// A restored participation settles only once its round is
+					// final in the chain: while the round is not final, keep
+					// the forfeit followed in `claiming` without storing
+					// `pending` leaves or settling given coins.
+					let is_restored = self.store.participation(&f.participation)?
+						.and_then(|p| serde_json::from_str::<Value>(&p.1).ok())
+						.is_some_and(|b| b["restored"] == json!(true));
+					if is_restored {
+						let rtx = Txid::from_str(&f.round).map_err(|e| Error::Store(e.to_string()))?;
+						let rfin = self.chain.finality(&rtx)?;
+						if !rfin.is_final() {
+							self.store.set_forfeit_state(&f.leaf_id, &f.round, "claiming", &spent_by.to_string())?;
+							return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": "claiming",
+								"claim": spent_by.to_string(), "finality": finality.word(), "round_finality": rfin.word(),
+								"note": format!("the operator claimed the forfeit on the chain, and round {} is {}: the wallet waits \
+									for the round to be final before settling", f.round, rfin.word())})));
+						}
+					}
 					// The preimage is the wallet's from the moment it is seen,
 					// whatever becomes of the claim: the new leaves are kept.
 					let state = if finality.is_final() { "claimed" } else { "claiming" };
-					let kept = self.finish(&f.participation, pre, state)?;
-					// The claim is what decided this forfeit: followed while its
-					// new leaves' batch lives.
-					self.store.set_forfeit_state(&f.leaf_id, &f.round, state, &spent_by.to_string())?;
-					return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": state, "claim": spent_by.to_string(),
-						"finality": finality.word(),
-						"note": "the operator claimed the forfeit on the chain, which publishes the preimage: the new leaves are the wallet's",
-						"new_leaves": kept})));
+					match self.finish(&f.participation, pre, state)? {
+						Finish::Settled(kept) => {
+							// The claim is what decided this forfeit: followed while its
+							// new leaves' batch lives.
+							self.store.set_forfeit_state(&f.leaf_id, &f.round, state, &spent_by.to_string())?;
+							return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": state, "claim": spent_by.to_string(),
+								"finality": finality.word(),
+								"note": "the operator claimed the forfeit on the chain, which publishes the preimage: the new leaves are the wallet's",
+								"new_leaves": kept})));
+						},
+						Finish::Deferred { round, finality: rfin } => {
+							self.store.set_forfeit_state(&f.leaf_id, &f.round, "claiming", &spent_by.to_string())?;
+							return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": "claiming",
+								"claim": spent_by.to_string(), "finality": finality.word(), "round_finality": rfin,
+								"note": format!("the operator claimed the forfeit on the chain, and round {} is {}: the wallet waits \
+									for the round to be final before settling", round, rfin)})));
+						},
+					}
 				}
 				if finality.is_final() {
 					self.store.atomically(|s| {
@@ -3031,10 +3106,11 @@ impl Wallet {
 		}
 		let opened = |round: &str, h: &str| -> Vec<usize> { opening.get(&(round, h.to_string())).cloned().unwrap_or_default() };
 		let state_of: std::collections::HashMap<&str, &str> = coins.iter().map(|c| (c.leaf_id.as_str(), c.state.as_str())).collect();
-		for (pid, _, given, _, state, _, pround) in self.store.participations_not_in(&["submitting", "withdrawn", "refused"])? {
+		for (pid, body, given, _, state, _, pround) in self.store.participations_not_in(&["submitting", "withdrawn", "refused"])? {
 			if matches!(state.as_str(), "submitting" | "withdrawn" | "refused") {
 				continue;
 			}
+			let is_restored = serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true));
 			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
 			// Its rounds, each with the unlock hash its forfeits name.
 			let mut rounds: BTreeMap<String, String> = BTreeMap::new();
@@ -3079,6 +3155,13 @@ impl Wallet {
 					continue;
 				}
 			}
+			if !already && is_restored {
+				// Restored participations settle only through paths that verify
+				// every wanted leaf and offboard and apply per-coin `spent` /
+				// `handed` rules (`try_complete_from_held_leaves`,
+				// `rebuild_participation`).
+				continue;
+			}
 			let Some((_, preimage, _)) = NewRecord::of_coin(&Self::record_of(leaves[0])?) else { continue };
 			let other_round_leaves: BTreeSet<String> = rounds.iter().filter(|(j, _)| *j != k)
 				.flat_map(|(j, h)| opened(j, h).into_iter().map(|i| coins[i].leaf_id.clone()))
@@ -3094,13 +3177,20 @@ impl Wallet {
 				let why = format!("round {} of participation {} is final in the chain: the participation stands in it, and its leaves of \
 					any other round it was in are out of the chain", k, pid);
 				let given = given.clone();
+				let unlock = hex(&sha256::Hash::hash(&preimage).to_byte_array());
 				let leaves_ids: Vec<(String, [u8; 32])> = leaves.iter().map(|c| (c.leaf_id.clone(), c.owner_nonce)).collect();
 				self.store.atomically(|s| {
 					s.set_participation_news(&pid, &news.to_string())?;
 					s.set_participation(&pid, "released", Some(&hex(&preimage)), Some(k))?;
 					for l in &given {
-						if s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
-							s.set_coin_spent(l, &format!("participation {}", pid))?;
+						let own = s.forfeits_of(l)?.iter().any(|f| f.participation == pid && &f.round == k && f.unlock_hash == unlock);
+						if !s.is_coin_superseded(l)? && s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
+							if own {
+								s.set_coin_spent(l, &format!("participation {}", pid))?;
+							} else {
+								s.set_coin_state(l, HANDED, &format!("participation {}: its new leaves in round {} stand without a forfeit of the \
+									wallet's own of this coin; held as given, and exitable", pid, k))?;
+							}
 						}
 						for f in s.forfeits_of(l)? {
 							if f.participation == pid && &f.round == k && f.state == "void" {
@@ -3304,6 +3394,14 @@ impl Wallet {
 		}
 		Ok(v)
 	}
+}
+
+/// Outcome of [`Wallet::finish`].
+pub(crate) enum Finish {
+	/// Participation settled; holds the kept new leaf summaries.
+	Settled(Vec<Value>),
+	/// Restored participation deferred because its round is not yet final.
+	Deferred { round: String, finality: String },
 }
 
 /// The states of a forfeit whose output's fate is not decided yet, which the
