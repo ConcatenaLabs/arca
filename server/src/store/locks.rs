@@ -1,6 +1,8 @@
 //! The `htlc-2` locks the operator co-signed, and how each ended
 //! ([`crate::cosign`]).
 
+use tokio_postgres::GenericClient;
+
 use super::{array32, Store, StoreError};
 
 /// How a lock stands.
@@ -84,15 +86,7 @@ impl Store {
 	/// it is, so a repeated request keeps nothing twice.
 	pub async fn insert_locks(&self, made_by: &[u8; 32], locks: &[NewLock]) -> Result<(), StoreError> {
 		let conn = self.conn().await?;
-		for l in locks {
-			conn.execute(
-				"INSERT INTO swap_lock (leaf_id, payment_hash, payee, payer, payer_mailbox, timeout, made_by)
-				 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (leaf_id) DO NOTHING",
-				&[&&l.leaf_id[..], &&l.payment_hash[..], &&l.payee[..], &&l.payer[..], &&l.payer_mailbox[..], &(l.timeout as i64),
-					&&made_by[..]],
-			).await?;
-		}
-		Ok(())
+		insert_locks_on(&**conn, made_by, locks).await
 	}
 
 	/// The lock whose leaf is `leaf_id`.
@@ -146,4 +140,26 @@ impl Store {
 		).await?;
 		Ok(r.get(0))
 	}
+}
+
+/// Keeps `locks` made by `made_by` on `conn`: a connection, or an open
+/// transaction ([`Store::record_transfer`]).
+pub(crate) async fn insert_locks_on(conn: &(impl GenericClient + Sync), made_by: &[u8; 32], locks: &[NewLock]) -> Result<(), StoreError> {
+	for l in locks {
+		conn.execute(
+			"INSERT INTO swap_lock (leaf_id, payment_hash, payee, payer, payer_mailbox, timeout, made_by)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT (leaf_id) DO NOTHING",
+			&[&&l.leaf_id[..], &&l.payment_hash[..], &&l.payee[..], &&l.payer[..], &&l.payer_mailbox[..], &(l.timeout as i64),
+				&&made_by[..]],
+		).await?;
+	}
+	Ok(())
+}
+
+/// Whether `leaf_id` is an open `htlc-2` lock recorded in `swap_lock`
+/// (including a pending `'recorded'` transfer output whose coin record is
+/// still empty).
+pub(crate) async fn is_open_lock_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<bool, StoreError> {
+	let r = conn.query_one("SELECT EXISTS (SELECT 1 FROM swap_lock WHERE leaf_id = $1 AND state = 'open')", &[&&leaf_id[..]]).await?;
+	Ok(r.get(0))
 }

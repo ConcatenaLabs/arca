@@ -84,10 +84,16 @@ pub use channels::{Begun, ChannelNoteRow, ChannelSeen, ChannelStateRow, NewChann
 pub use chain::{BlockRow, Scan, ScannedOutput};
 pub use connections::{ConnError, PoolSettings, CHECK_WITHIN};
 pub use coins::{LeafKind, LeafRow, LeafState, NewCoin, NewScript, ScriptKind};
+pub(crate) use coins::leaf_on;
 pub use delegations::{CoinReads, DelegationRow, HolderReleaseRow, SpentBy};
+pub(crate) use delegations::{
+	delegation_on, holder_releases_on, paid_send_releases_on, refresh_open_on, spent_by_for_steps_on, ReclaimStepCheck,
+};
 pub use distributions::{ClaimRow, DistributionRow, NewDistribution, ReturnRow};
 pub use lightning::{NewReceive, ReceiveRow, ReceiveState, SendRow, SendState};
+pub(crate) use lightning::send_of_leaf_on;
 pub use locks::{LockRow, LockState, NewLock};
+pub(crate) use locks::is_open_lock_on;
 pub use mailbox::MailboxMessage;
 pub use pool::{InFlightSlot, PoolFlow};
 pub use plans::{NewPlan, NewPlanStep, PlanRow, PlanState, PlanStepRow, StepState};
@@ -103,6 +109,7 @@ pub use rounds::{
 	BatchLeafRow, BatchRow, MintRow, NewBatch, NewBatchLeaf, NewOffboard, NewRerun, NewRound, NewRoundFill, OffboardRow, Placement,
 	RoundRow, RoundState, StoredReserve,
 };
+pub(crate) use rounds::{batch_leaves_under_on, batches_on, rounds_on};
 pub use supervision::HoldRow;
 pub use transfers::{NewReassignment, NewTransferInput, NewTransferOutput, RecordHeadRow, StoredInput, TransferRow};
 pub use wallet::{WalletCoin, WalletRefusal};
@@ -226,6 +233,9 @@ pub enum StoreError {
 	/// The merge rule refused a reassignment.
 	#[error("{0}")]
 	Mergeable(String),
+	/// Co-signing would push a completable RECLAIM-D lowest node past `RECLAIM_STEPS`.
+	#[error("lowest node {} would need {steps} RECLAIM-D consent steps; the limit is {limit}", crate::signer::hex(node))]
+	ReclaimSteps { node: [u8; 32], steps: usize, limit: usize },
 	#[error("a participation with this id is already recorded")]
 	ParticipationExists,
 	/// A channel's state or note waits for the signer, or moved since it was

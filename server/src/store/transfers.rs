@@ -146,23 +146,38 @@ impl Store {
 	}
 
 	/// Records a transfer before it is signed: see the [module
-	/// documentation](self). First `admit` is given every reassignment
+	/// documentation](self). First acquires the two-argument RECLAIM-D node
+	/// advisory locks and runs the final in-transaction step-bound check when
+	/// `steps.check` is set. Then `admit` is given every reassignment
 	/// already recorded with the same output 0 (`(inputs, outputs)` as
 	/// encoded), under a lock on that output, and refuses the transfer when
 	/// one transaction could satisfy it and one of them. Then refuses an input
 	/// that is not live or is spent already, a nonce not issued or taken, a
 	/// key or script already known. `messages`, the ones the signer is to
-	/// sign for it, are recorded with it, and each output's notice is posted
-	/// to its mailbox as pending.
+	/// sign for it, `delegations`, and `locks` are recorded atomically in the
+	/// same transaction, and each output's notice is posted to its mailbox as
+	/// pending.
 	#[allow(clippy::too_many_arguments)]
-	pub async fn record_transfer<F>(&self, transfer_id: &[u8; 32], reassignment: &NewReassignment, admit: F,
-		inputs: &[NewTransferInput], outputs: &[NewTransferOutput], messages: &[super::SignerMessage]) -> Result<(), StoreError>
+	pub(crate) async fn record_transfer<F>(&self, transfer_id: &[u8; 32], reassignment: &NewReassignment, admit: F,
+		inputs: &[NewTransferInput], outputs: &[NewTransferOutput], messages: &[super::SignerMessage],
+		delegations: &[([u8; 32], [u8; 64])], locks: &[super::NewLock], steps: &super::ReclaimStepCheck<'_>)
+		-> Result<(), StoreError>
 	where
 		F: FnOnce(&[(Vec<u8>, Vec<u8>)]) -> Result<(), String>,
 	{
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		super::delegations::lock_reclaim_nodes(&t, steps.lock_nodes).await?;
+		if let Some((coins, cost)) = steps.check {
+			if !coins.is_empty() {
+				if let Some(v) = crate::delegations::check_reclaim_steps_on(&t, coins, cost).await? {
+					return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+				}
+			}
+		}
 		record_transfer_in(&t, transfer_id, reassignment, admit, inputs, outputs, messages).await?;
+		super::delegations::insert_delegations_in(&t, transfer_id, delegations).await?;
+		super::locks::insert_locks_on(&t, transfer_id, locks).await?;
 		t.commit().await?;
 		Ok(())
 	}

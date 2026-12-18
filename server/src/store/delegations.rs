@@ -16,6 +16,19 @@ pub struct DelegationRow {
 	pub signature: [u8; 64],
 }
 
+/// RECLAIM-D step-bound check and node advisory locks to apply at the start of
+/// a transfer or fill recording transaction.
+pub(crate) struct ReclaimStepCheck<'a> {
+	/// RECLAIM-D lowest-node hashes to lock via two-argument
+	/// `pg_advisory_xact_lock` at the start of the transaction (always
+	/// acquired, even when `check` is `None` for a pure lock ending).
+	pub(crate) lock_nodes: &'a [[u8; 32]],
+	/// When `Some((coins, cost))`, verify that co-signing `coins` at `cost`
+	/// keeps every currently completable RECLAIM-D lowest node within
+	/// `RECLAIM_STEPS`.
+	pub(crate) check: Option<(&'a [&'a arca_covenant::ValidCoin], usize)>,
+}
+
 /// A holder's release of one lowest node, as stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HolderReleaseRow {
@@ -269,8 +282,7 @@ impl Store {
 	/// The delegation recorded for `leaf_id`, if any.
 	pub async fn delegation(&self, leaf_id: &[u8; 32]) -> Result<Option<DelegationRow>, StoreError> {
 		let conn = self.conn().await?;
-		let r = conn.query_opt("SELECT transfer_id, signature FROM delegation WHERE leaf_id = $1", &[&&leaf_id[..]]).await?;
-		r.as_ref().map(delegation_row).transpose()
+		delegation_on(&**conn, leaf_id).await
 	}
 
 	/// What spent `leaf_id`: a signed reassignment that took it as an input
@@ -301,47 +313,11 @@ impl Store {
 		})
 	}
 
-	/// Like [`Store::spent_by`], for bounding RECLAIM-D consent steps while
-	/// co-signing: follows recorded (not yet signed) transfers and fills as
-	/// well as signed ones, and reports whether the coin is the order leaf of
-	/// an `order_fill` so the step walk counts its outputs before the offline
-	/// maker posts its delegation.
-	pub(crate) async fn spent_by_for_steps(&self, leaf_id: &[u8; 32]) -> Result<(SpentBy, bool), StoreError> {
-		let conn = self.conn().await?;
-		let t = conn.query_opt(
-			"SELECT transfer_id, bool_or(order_leaf) FROM (
-			   SELECT ti.transfer_id, FALSE AS order_leaf FROM transfer_input ti JOIN transfer t USING (transfer_id)
-			   WHERE ti.leaf_id = $1 AND t.state IN ('recorded', 'signed')
-			   UNION ALL
-			   SELECT f.transfer_id, TRUE AS order_leaf FROM order_fill f WHERE f.order_leaf = $1
-			 ) s GROUP BY transfer_id",
-			&[&&leaf_id[..]]).await?;
-		if let Some(t) = t {
-			let transfer_id = array32(t.get(0), "transfer id")?;
-			let is_order_fill: bool = t.get(1);
-			let rows = conn.query(
-				"SELECT o.leaf_id, l.owner_key FROM transfer_output o JOIN leaf l USING (leaf_id) WHERE o.transfer_id = $1 ORDER BY o.idx",
-				&[&&transfer_id[..]]).await?;
-			let outputs = rows.iter().map(|r| Ok((array32(r.get(0), "leaf id")?, array32(r.get(1), "owner key")?)))
-				.collect::<Result<Vec<_>, StoreError>>()?;
-			return Ok((SpentBy::Reassignment { transfer_id, outputs }, is_order_fill));
-		}
-		let r = conn.query_opt("SELECT state::TEXT FROM leaf WHERE leaf_id = $1", &[&&leaf_id[..]]).await?;
-		Ok((match r.map(|r| r.get::<_, String>(0)) {
-			Some(s) if s == "spent" => SpentBy::Other,
-			_ => SpentBy::Nothing,
-		}, false))
-	}
-
 	/// The releases `leaf_id`'s holder signed of the lowest node whose
 	/// children hash is `node_hash`, but those retired with a lost round.
 	pub async fn holder_releases(&self, leaf_id: &[u8; 32], node_hash: &[u8; 32]) -> Result<Vec<HolderReleaseRow>, StoreError> {
 		let conn = self.conn().await?;
-		let rows = conn.query(
-			"SELECT round_id, connector_asset, signature FROM node_release
-			 WHERE leaf_id = $1 AND node_hash = $2 AND NOT retired ORDER BY round_id",
-			&[&&leaf_id[..], &&node_hash[..]]).await?;
-		rows.iter().map(release_row).collect()
+		holder_releases_on(&**conn, leaf_id, node_hash).await
 	}
 
 	/// Records the release by the sender of a paid Lightning payment of the
@@ -368,12 +344,7 @@ impl Store {
 	/// of no use until the round is final again.
 	pub async fn paid_send_releases(&self, leaf_id: &[u8; 32], node_hash: &[u8; 32]) -> Result<Vec<HolderReleaseRow>, StoreError> {
 		let conn = self.conn().await?;
-		let rows = conn.query(
-			"SELECT nr.round_id, nr.connector_asset, nr.signature FROM node_release nr JOIN round r USING (round_id)
-			 WHERE nr.leaf_id = $1 AND nr.node_hash = $2 AND nr.participation_id IS NULL AND r.state = 'final'
-			 ORDER BY nr.round_id",
-			&[&&leaf_id[..], &&node_hash[..]]).await?;
-		rows.iter().map(release_row).collect()
+		paid_send_releases_on(&**conn, leaf_id, node_hash).await
 	}
 
 	/// Whether `leaf_id` is given up in a participation that has not
@@ -381,11 +352,7 @@ impl Store {
 	/// its holder's release can still come once it completes.
 	pub async fn refresh_open(&self, leaf_id: &[u8; 32]) -> Result<bool, StoreError> {
 		let conn = self.conn().await?;
-		let r = conn.query_one(
-			"SELECT EXISTS (SELECT 1 FROM participation_input pi JOIN participation p USING (participation_id)
-			 WHERE pi.leaf_id = $1 AND pi.active AND p.state IN ('pending', 'issued'))",
-			&[&&leaf_id[..]]).await?;
-		Ok(r.get(0))
+		refresh_open_on(&**conn, leaf_id).await
 	}
 
 	/// The latest round that is final, by id: the one a paid payment's
@@ -417,4 +384,164 @@ impl Store {
 		}
 		Ok(())
 	}
+
+	/// Unlocked RECLAIM-D step pre-check on one pooled connection; does zero
+	/// database queries when no coin rests on a RECLAIM-D lowest node.
+	pub(crate) async fn check_reclaim_steps(&self, coins: &[&arca_covenant::ValidCoin], proposed_cost: usize)
+		-> Result<Option<crate::delegations::StepViolation>, StoreError>
+	{
+		if !crate::delegations::has_delegated_nodes(coins) {
+			return Ok(None);
+		}
+		let conn = self.conn().await?;
+		crate::delegations::check_reclaim_steps_on(&**conn, coins, proposed_cost).await
+	}
+
+	/// Simulated post-reassignment RECLAIM-D step count across `slots` of
+	/// `node_hash`, reading from one pooled connection.
+	pub(crate) async fn reclaim_steps_after(&self, slots: &[[u8; 32]], node_hash: [u8; 32],
+		proposed_inputs: &HashSet<[u8; 32]>, proposed_cost: usize) -> Result<Option<usize>, StoreError>
+	{
+		let conn = self.conn().await?;
+		crate::delegations::reclaim_steps_after_on(&**conn, slots, node_hash, proposed_inputs, proposed_cost).await
+	}
+
+	/// Records any delegations supplied on an unsigned replay of `transfer_id`
+	/// that are not already stored, inside an advisory-locked transaction that
+	/// refuses with [`StoreError::ReclaimSteps`] if adding them would push a
+	/// completable RECLAIM-D lowest node past `RECLAIM_STEPS`. Delegations
+	/// already stored are an idempotent no-op.
+	pub(crate) async fn record_replay_delegations(&self, transfer_id: &[u8; 32], lock_nodes: &[[u8; 32]],
+		coins: &[&arca_covenant::ValidCoin], delegations: &[([u8; 32], [u8; 64])]) -> Result<(), StoreError>
+	{
+		if delegations.is_empty() {
+			return Ok(());
+		}
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		lock_reclaim_nodes(&t, lock_nodes).await?;
+		let state = t.query_opt("SELECT state FROM transfer WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
+		if state.as_ref().map(|r| r.get::<_, &str>(0)) != Some("recorded") {
+			t.commit().await?;
+			return Ok(());
+		}
+		let mut missing: Vec<([u8; 32], [u8; 64])> = vec![];
+		for &(leaf_id, sig) in delegations {
+			if delegation_on(&t, &leaf_id).await?.is_none() {
+				missing.push((leaf_id, sig));
+			}
+		}
+		if missing.is_empty() {
+			t.commit().await?;
+			return Ok(());
+		}
+		let newly_delegated: HashSet<[u8; 32]> = missing.iter().map(|(id, _)| *id).collect();
+		let missing_coins: Vec<&arca_covenant::ValidCoin> = coins.iter()
+			.copied()
+			.filter(|c| newly_delegated.contains(&c.id.0))
+			.collect();
+		if !missing_coins.is_empty() {
+			if let Some(v) = crate::delegations::check_replay_delegations_on(&t, &missing_coins, *transfer_id, &newly_delegated).await? {
+				return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+			}
+		}
+		insert_delegations_in(&t, transfer_id, &missing).await?;
+		t.commit().await?;
+		Ok(())
+	}
+}
+
+/// Acquires two-argument PostgreSQL transaction advisory locks in strictly
+/// ascending key order under [`crate::delegations::RECLAIM_LOCK_NS`] so
+/// concurrent co-signing processes on the same lowest node serialize before
+/// taking any row or single-argument advisory lock.
+pub(crate) async fn lock_reclaim_nodes(t: &tokio_postgres::Transaction<'_>, nodes: &[[u8; 32]]) -> Result<(), StoreError> {
+	for key in crate::delegations::reclaim_advisory_keys(nodes) {
+		t.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&crate::delegations::RECLAIM_LOCK_NS, &key]).await?;
+	}
+	Ok(())
+}
+
+/// Records `delegations` into `transfer_id` inside transaction `t`; any
+/// delegation already recorded for a coin stays as it was.
+pub(crate) async fn insert_delegations_in(t: &tokio_postgres::Transaction<'_>, transfer_id: &[u8; 32],
+	delegations: &[([u8; 32], [u8; 64])]) -> Result<(), StoreError>
+{
+	for (leaf_id, signature) in delegations {
+		t.execute(
+			"INSERT INTO delegation (leaf_id, transfer_id, signature) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+			&[&&leaf_id[..], &&transfer_id[..], &&signature[..]],
+		).await?;
+	}
+	Ok(())
+}
+
+/// [`Store::delegation`] on `conn`: a connection, or an open transaction.
+pub(crate) async fn delegation_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<Option<DelegationRow>, StoreError> {
+	let r = conn.query_opt("SELECT transfer_id, signature FROM delegation WHERE leaf_id = $1", &[&&leaf_id[..]]).await?;
+	r.as_ref().map(delegation_row).transpose()
+}
+
+/// Like [`Store::spent_by`] on `conn` (a connection or an open transaction),
+/// for bounding RECLAIM-D consent steps while co-signing: follows recorded
+/// (not yet signed) transfers and fills as well as signed ones, and reports
+/// whether the coin is the order leaf of an `order_fill` so the step walk
+/// counts its outputs before the offline maker posts its delegation.
+pub(crate) async fn spent_by_for_steps_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<(SpentBy, bool), StoreError> {
+	let t = conn.query_opt(
+		"SELECT transfer_id, bool_or(order_leaf) FROM (
+		   SELECT ti.transfer_id, FALSE AS order_leaf FROM transfer_input ti JOIN transfer t USING (transfer_id)
+		   WHERE ti.leaf_id = $1 AND t.state IN ('recorded', 'signed')
+		   UNION ALL
+		   SELECT f.transfer_id, TRUE AS order_leaf FROM order_fill f WHERE f.order_leaf = $1
+		 ) s GROUP BY transfer_id",
+		&[&&leaf_id[..]]).await?;
+	if let Some(t) = t {
+		let transfer_id = array32(t.get(0), "transfer id")?;
+		let is_order_fill: bool = t.get(1);
+		let rows = conn.query(
+			"SELECT o.leaf_id, l.owner_key FROM transfer_output o JOIN leaf l USING (leaf_id) WHERE o.transfer_id = $1 ORDER BY o.idx",
+			&[&&transfer_id[..]]).await?;
+		let outputs = rows.iter().map(|r| Ok((array32(r.get(0), "leaf id")?, array32(r.get(1), "owner key")?)))
+			.collect::<Result<Vec<_>, StoreError>>()?;
+		return Ok((SpentBy::Reassignment { transfer_id, outputs }, is_order_fill));
+	}
+	let r = conn.query_opt("SELECT state::TEXT FROM leaf WHERE leaf_id = $1", &[&&leaf_id[..]]).await?;
+	Ok((match r.map(|r| r.get::<_, String>(0)) {
+		Some(s) if s == "spent" => SpentBy::Other,
+		_ => SpentBy::Nothing,
+	}, false))
+}
+
+/// [`Store::holder_releases`] on `conn`: a connection, or an open transaction.
+pub(crate) async fn holder_releases_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32], node_hash: &[u8; 32])
+	-> Result<Vec<HolderReleaseRow>, StoreError>
+{
+	let rows = conn.query(
+		"SELECT round_id, connector_asset, signature FROM node_release
+		 WHERE leaf_id = $1 AND node_hash = $2 AND NOT retired ORDER BY round_id",
+		&[&&leaf_id[..], &&node_hash[..]]).await?;
+	rows.iter().map(release_row).collect()
+}
+
+/// [`Store::paid_send_releases`] on `conn`: a connection, or an open
+/// transaction.
+pub(crate) async fn paid_send_releases_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32], node_hash: &[u8; 32])
+	-> Result<Vec<HolderReleaseRow>, StoreError>
+{
+	let rows = conn.query(
+		"SELECT nr.round_id, nr.connector_asset, nr.signature FROM node_release nr JOIN round r USING (round_id)
+		 WHERE nr.leaf_id = $1 AND nr.node_hash = $2 AND nr.participation_id IS NULL AND r.state = 'final'
+		 ORDER BY nr.round_id",
+		&[&&leaf_id[..], &&node_hash[..]]).await?;
+	rows.iter().map(release_row).collect()
+}
+
+/// [`Store::refresh_open`] on `conn`: a connection, or an open transaction.
+pub(crate) async fn refresh_open_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<bool, StoreError> {
+	let r = conn.query_one(
+		"SELECT EXISTS (SELECT 1 FROM participation_input pi JOIN participation p USING (participation_id)
+		 WHERE pi.leaf_id = $1 AND pi.active AND p.state IN ('pending', 'issued'))",
+		&[&&leaf_id[..]]).await?;
+	Ok(r.get(0))
 }

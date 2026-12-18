@@ -922,7 +922,13 @@ impl Orders {
 		// `seq` counts every fill of the order; its current lineage (since
 		// the latest refresh) began after `fills_before` of them, and its
 		// coin's credit keys are counted from there.
-		let seq = match self.store.order_fill_by_transfer(&transfer).await? {
+		let known = self.store.order_fill_by_transfer(&transfer).await?;
+		if let Some(f) = &known {
+			if f.signature.is_some() {
+				return self.answer(&transfer, f).await;
+			}
+		}
+		let seq = match &known {
 			Some(f) => f.seq,
 			None => self.store.order_fills(&order.order_id).await?.len() as u32,
 		};
@@ -940,32 +946,32 @@ impl Orders {
 		// RECLAIM_STEPS (32), counting both the order coin (whose maker
 		// delegates asynchronously via `Orders::delegate`) and any delegating
 		// taker inputs.
-		let step_coins: Vec<&ValidCoin> = if !recorded {
-			let mut coins = vec![];
-			if !oc.coin.is_rest() && !oc.coin.release_nodes().is_empty() {
-				coins.push(&oc.coin);
-			}
-			for (c, i) in checked.iter().zip(&req.inputs) {
-				if i.delegation_sig.is_some() && !c.coin.is_rest() && !c.coin.release_nodes().is_empty() {
-					coins.push(&c.coin);
-				}
-			}
-			coins
-		} else {
-			vec![]
-		};
+		let taker_delegating_coins: Vec<&ValidCoin> = checked.iter().zip(&req.inputs)
+			.filter(|(c, i)| i.delegation_sig.is_some() && !c.coin.is_rest() && !c.coin.release_nodes().is_empty())
+			.map(|(c, _)| &c.coin)
+			.collect();
+		let mut step_coins: Vec<&ValidCoin> = vec![];
+		if !oc.coin.is_rest() && !oc.coin.release_nodes().is_empty() {
+			step_coins.push(&oc.coin);
+		}
+		step_coins.extend(taker_delegating_coins.iter().copied());
+		let lock_coins: Vec<&ValidCoin> = std::iter::once(&oc.coin)
+			.chain(checked.iter().map(|c| &c.coin))
+			.filter(|c| !c.is_rest() && !c.release_nodes().is_empty())
+			.collect();
+		let del_rows: Vec<([u8; 32], [u8; 64])> = delegations.iter().map(|(id, d)| (id.0, cosign::sig_bytes(d))).collect();
 		let step_cost = 1 + outputs.len();
 
 		// A new fill is first asked of the signer, with nothing recorded or
 		// signed: whether it would sign each of its messages. One it refuses
 		// for what it asks is refused here and recorded nowhere.
-		if !recorded && !step_coins.is_empty() {
-			if let Some(v) = crate::delegations::check_reclaim_steps(&self.store, &step_coins, step_cost).await? {
+		if known.is_none() && !step_coins.is_empty() {
+			if let Some(v) = self.store.check_reclaim_steps(&step_coins, step_cost).await? {
 				return Err(OrderError::Cosign(CosignError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit }));
 			}
 		}
 		let mut asked_first = false;
-		if !recorded {
+		if known.is_none() {
 			match self.check_fill(&checked, req, &tplan, &oc, &op, plan.rest.is_some(), &outputs).await {
 				Ok(()) => asked_first = true,
 				Err(e) if matches!(e, SignerError::Declined(_) | SignerError::Frozen(_)) => {
@@ -976,88 +982,90 @@ impl Orders {
 				Err(_) => {},
 			}
 		}
-		if !recorded {
-			let _step_guards = if !step_coins.is_empty() {
-				let nodes = crate::delegations::delegated_node_hashes(&step_coins);
-				let guards = self.store.node_step_locks().lock_all(&nodes).await;
-				if let Some(v) = crate::delegations::check_reclaim_steps(&self.store, &step_coins, step_cost).await? {
-					return Err(OrderError::Cosign(CosignError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit }));
+		match known {
+			Some(f) if f.signature.is_some() => return self.answer(&transfer, &f).await,
+			Some(_) => {
+				// New taker delegations supplied on replay are step-checked
+				// under the node locks before insertion; already-stored ones
+				// are no-ops.
+				if !del_rows.is_empty() {
+					let nodes = crate::delegations::delegated_node_hashes(&taker_delegating_coins);
+					let _step_guards = self.store.node_step_locks().lock_all(&nodes).await;
+					self.store.record_replay_delegations(&transfer, &nodes, &taker_delegating_coins, &del_rows).await?;
 				}
-				guards
-			} else {
-				vec![]
-			};
-			let ins: Vec<NewTransferInput> = req.inputs.iter().enumerate().map(|(k, i)| NewTransferInput {
-				leaf_id: i.leaf_id.0, checkpoint_value: i.checkpoint_value, checkpoint_owner_sig: cosign::sig_bytes(&i.checkpoint_sig),
-				reassignment_owner_sig: cosign::sig_bytes(&i.reassignment_sig), checkpoint_script: tplan.checkpoint(k).script_pubkey().to_bytes(),
-			}).collect();
-			let until = std::iter::once(&oc).chain(&checked).filter_map(|c| cosign::first_expiry(&c.record)).min();
-			let mut outs = Vec::with_capacity(m);
-			for (j, (out, id)) in outputs.iter().zip(&new_ids).enumerate() {
-				let (owner, nonce, mailbox, salt, rest) = match j {
-					0 => (credit_leaf.owner, order.credit_nonces[k as usize], order.mailbox_key, credit_leaf.salt, true),
-					1 if plan.rest.is_some() => (op.owner, maker_nonce, order.mailbox_key, rest_leaf.salt, true),
-					_ => {
-						let o = &req.outputs[j + req.outputs.len() - m];
-						(o.leaf.owner, o.leaf.owner_nonce, o.mailbox.unwrap_or(o.leaf.owner).serialize(), o.leaf.salt(), false)
-					},
+			},
+			None => {
+				let lock_nodes = crate::delegations::delegated_node_hashes(&lock_coins);
+				let _step_guards = if !lock_nodes.is_empty() {
+					self.store.node_step_locks().lock_all(&lock_nodes).await
+				} else {
+					vec![]
 				};
-				outs.push(NewTransferOutput {
-					coin: NewCoin {
-						leaf_id: id.0, kind: LeafKind::Transfer, asset: out.asset.into_inner().to_byte_array(), value: out.value,
-						owner_key: owner.serialize(), script_pubkey: out.script_pubkey.to_bytes(), hops: hops as u16, record: vec![],
-						state: LeafState::Pending, salt, promised_to: None, operator_nonce: None,
-						scripts: vec![NewScript { script_pubkey: out.script_pubkey.to_bytes(), kind: ScriptKind::Leaf }],
-						maker_coin: rest,
-					},
-					mailbox_key: mailbox,
-					notice: serde_json::to_vec(&crate::api::MailboxNotice {
-						transfer_id: hex(&transfer), leaf_id: id.to_string(), asset: Some(out.asset.to_string()),
-						value: Some(out.value.to_string()), owner: Some(hex(&owner.serialize())), owner_nonce: Some(hex(&nonce)), until,
-						reason: None,
-					}).expect("a notice"),
-				});
-			}
-			let spent: Vec<(LeafId, u64)> = tplan.inputs.iter().map(|(c, v)| (c.id, *v)).collect();
-			let reassignment = NewReassignment {
-				first_output: arca_covenant::script::sha256(&outputs[0].record()),
-				inputs: cosign::encode_inputs(&spent),
-				outputs: cosign::encode_outputs(&outputs),
-			};
-			let admit = |seen: &[(Vec<u8>, Vec<u8>)]| -> Result<(), String> {
-				let mut known = SeenReassignments::new();
-				for (i, o) in seen {
-					known.admit(&cosign::decode_inputs(i)?, &cosign::decode_outputs(o)?).map_err(|e| e.to_string())?;
+				let ins: Vec<NewTransferInput> = req.inputs.iter().enumerate().map(|(k, i)| NewTransferInput {
+					leaf_id: i.leaf_id.0, checkpoint_value: i.checkpoint_value, checkpoint_owner_sig: cosign::sig_bytes(&i.checkpoint_sig),
+					reassignment_owner_sig: cosign::sig_bytes(&i.reassignment_sig), checkpoint_script: tplan.checkpoint(k).script_pubkey().to_bytes(),
+				}).collect();
+				let until = std::iter::once(&oc).chain(&checked).filter_map(|c| cosign::first_expiry(&c.record)).min();
+				let mut outs = Vec::with_capacity(m);
+				for (j, (out, id)) in outputs.iter().zip(&new_ids).enumerate() {
+					let (owner, nonce, mailbox, salt, rest) = match j {
+						0 => (credit_leaf.owner, order.credit_nonces[k as usize], order.mailbox_key, credit_leaf.salt, true),
+						1 if plan.rest.is_some() => (op.owner, maker_nonce, order.mailbox_key, rest_leaf.salt, true),
+						_ => {
+							let o = &req.outputs[j + req.outputs.len() - m];
+							(o.leaf.owner, o.leaf.owner_nonce, o.mailbox.unwrap_or(o.leaf.owner).serialize(), o.leaf.salt(), false)
+						},
+					};
+					outs.push(NewTransferOutput {
+						coin: NewCoin {
+							leaf_id: id.0, kind: LeafKind::Transfer, asset: out.asset.into_inner().to_byte_array(), value: out.value,
+							owner_key: owner.serialize(), script_pubkey: out.script_pubkey.to_bytes(), hops: hops as u16, record: vec![],
+							state: LeafState::Pending, salt, promised_to: None, operator_nonce: None,
+							scripts: vec![NewScript { script_pubkey: out.script_pubkey.to_bytes(), kind: ScriptKind::Leaf }],
+							maker_coin: rest,
+						},
+						mailbox_key: mailbox,
+						notice: serde_json::to_vec(&crate::api::MailboxNotice {
+							transfer_id: hex(&transfer), leaf_id: id.to_string(), asset: Some(out.asset.to_string()),
+							value: Some(out.value.to_string()), owner: Some(hex(&owner.serialize())), owner_nonce: Some(hex(&nonce)), until,
+							reason: None,
+						}).expect("a notice"),
+					});
 				}
-				tplan.admit(&mut known).map_err(|e| e.to_string())
-			};
-			let mut signer_messages = vec![SignerMessage { owner: op.owner.serialize(), salt: op.salt, digest: fill_digest, forfeit: false }];
-			for (k, c) in checked.iter().enumerate() {
-				let cp = tplan.checkpoint(k);
-				signer_messages.push(SignerMessage { owner: c.coin.leaf.owner.serialize(), salt: c.coin.leaf.salt, digest: messages[k].0,
-					forfeit: false });
-				signer_messages.push(SignerMessage { owner: cp.owner.serialize(), salt: cp.salt, digest: messages[k].1, forfeit: false });
-			}
-			let new_fill = NewOrderFill {
-				order_id: order.order_id, order_leaf: req.coin.0, seq, filled: req.filled, credited: price, partial: plan.rest.is_some(),
-				m: m as u8, request: req.to_bytes(),
-			};
-			self.store.record_order_fill(&transfer, &reassignment, admit, &ins, &outs, &signer_messages, &new_fill).await
-				.map_err(|e| match e {
-					StoreError::LeafSpent(id) => OrderError::Cosign(CosignError::DoubleSpend(id.parse().unwrap_or(req.coin))),
-					other => other.into(),
-				})?;
-			// Keep taker delegations before releasing the node step locks so a
-			// concurrent request on the same node sees them immediately.
-			for (id, d) in &delegations {
-				self.store.insert_delegation(&id.0, &transfer, &cosign::sig_bytes(d)).await?;
-			}
-		} else {
-			// The taker's delegations, kept with the fill recorded; one given
-			// again with a repeated request stays as it was.
-			for (id, d) in &delegations {
-				self.store.insert_delegation(&id.0, &transfer, &cosign::sig_bytes(d)).await?;
-			}
+				let spent: Vec<(LeafId, u64)> = tplan.inputs.iter().map(|(c, v)| (c.id, *v)).collect();
+				let reassignment = NewReassignment {
+					first_output: arca_covenant::script::sha256(&outputs[0].record()),
+					inputs: cosign::encode_inputs(&spent),
+					outputs: cosign::encode_outputs(&outputs),
+				};
+				let admit = |seen: &[(Vec<u8>, Vec<u8>)]| -> Result<(), String> {
+					let mut known = SeenReassignments::new();
+					for (i, o) in seen {
+						known.admit(&cosign::decode_inputs(i)?, &cosign::decode_outputs(o)?).map_err(|e| e.to_string())?;
+					}
+					tplan.admit(&mut known).map_err(|e| e.to_string())
+				};
+				let mut signer_messages = vec![SignerMessage { owner: op.owner.serialize(), salt: op.salt, digest: fill_digest, forfeit: false }];
+				for (k, c) in checked.iter().enumerate() {
+					let cp = tplan.checkpoint(k);
+					signer_messages.push(SignerMessage { owner: c.coin.leaf.owner.serialize(), salt: c.coin.leaf.salt, digest: messages[k].0,
+						forfeit: false });
+					signer_messages.push(SignerMessage { owner: cp.owner.serialize(), salt: cp.salt, digest: messages[k].1, forfeit: false });
+				}
+				let new_fill = NewOrderFill {
+					order_id: order.order_id, order_leaf: req.coin.0, seq, filled: req.filled, credited: price, partial: plan.rest.is_some(),
+					m: m as u8, request: req.to_bytes(),
+				};
+				let step_check = crate::store::ReclaimStepCheck {
+					lock_nodes: &lock_nodes,
+					check: Some((step_coins.as_slice(), step_cost)),
+				};
+				self.store.record_order_fill(&transfer, &reassignment, admit, &ins, &outs, &signer_messages, &new_fill, &del_rows, &step_check).await
+					.map_err(|e| match e {
+						StoreError::LeafSpent(id) => OrderError::Cosign(CosignError::DoubleSpend(id.parse().unwrap_or(req.coin))),
+						other => other.into(),
+					})?;
+			},
 		}
 
 		// Nothing is signed while the signer holds anything else under the

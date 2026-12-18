@@ -1044,7 +1044,7 @@ async fn lineage_in<C: tokio_postgres::GenericClient>(c: &C, ids: &[[u8; 32]]) -
 
 /// [`Store::rounds`] on `conn`: a connection, or a transaction whose snapshot
 /// every read of it sees ([`super::Snapshot`]).
-pub(super) async fn rounds_on(conn: &(impl GenericClient + Sync), round_ids: &[i64]) -> Result<Vec<RoundRow>, StoreError> {
+pub(crate) async fn rounds_on(conn: &(impl GenericClient + Sync), round_ids: &[i64]) -> Result<Vec<RoundRow>, StoreError> {
 	if round_ids.is_empty() {
 		return Ok(vec![]);
 	}
@@ -1056,7 +1056,7 @@ pub(super) async fn rounds_on(conn: &(impl GenericClient + Sync), round_ids: &[i
 
 /// [`Store::batches_of`] on `conn`: a connection, or a transaction whose
 /// snapshot every read of it sees ([`super::Snapshot`]).
-pub(super) async fn batches_on(conn: &(impl GenericClient + Sync), outputs: &[(i64, u32)])
+pub(crate) async fn batches_on(conn: &(impl GenericClient + Sync), outputs: &[(i64, u32)])
 	-> Result<Vec<(BatchRow, Vec<BatchLeafRow>)>, StoreError>
 {
 	if outputs.is_empty() {
@@ -1085,7 +1085,7 @@ pub(super) async fn batches_on(conn: &(impl GenericClient + Sync), outputs: &[(i
 
 /// [`Store::batch_leaves_under`] on `conn`: a connection, or a transaction
 /// whose snapshot every read of it sees ([`super::Snapshot`]).
-pub(super) async fn batch_leaves_under_on(conn: &(impl GenericClient + Sync), ids: &[[u8; 32]])
+pub(crate) async fn batch_leaves_under_on(conn: &(impl GenericClient + Sync), ids: &[[u8; 32]])
 	-> Result<Vec<([u8; 32], BatchLeafRow)>, StoreError>
 {
 	use std::collections::{BTreeMap, BTreeSet};

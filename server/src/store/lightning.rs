@@ -1,5 +1,7 @@
 //! Payments over Lightning (`schema/V18__lightning_send.sql`).
 
+use tokio_postgres::GenericClient;
+
 use super::{array32, Store, StoreError};
 
 /// Where a payment out of the tree stands.
@@ -89,8 +91,7 @@ impl Store {
 	/// The payment whose htlc-1 coin is `leaf_id`.
 	pub async fn send_of_leaf(&self, leaf_id: &[u8; 32]) -> Result<Option<SendRow>, StoreError> {
 		let conn = self.conn().await?;
-		let r = conn.query_opt(&format!("SELECT {} FROM lightning_send WHERE htlc_leaf_id = $1", COLUMNS), &[&&leaf_id[..]]).await?;
-		r.as_ref().map(row_of).transpose()
+		send_of_leaf_on(&**conn, leaf_id).await
 	}
 
 	/// Every payment still `paying`.
@@ -387,4 +388,10 @@ impl Store {
 			&[&&payment_hash[..]]).await?;
 		Ok(())
 	}
+}
+
+/// [`Store::send_of_leaf`] on `conn`: a connection, or an open transaction.
+pub(crate) async fn send_of_leaf_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<Option<SendRow>, StoreError> {
+	let r = conn.query_opt(&format!("SELECT {} FROM lightning_send WHERE htlc_leaf_id = $1", COLUMNS), &[&&leaf_id[..]]).await?;
+	r.as_ref().map(row_of).transpose()
 }

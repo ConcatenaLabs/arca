@@ -286,6 +286,7 @@ impl From<StoreError> for CosignError {
 			StoreError::ScriptReused => CosignError::ScriptReused,
 			StoreError::SaltReused(h) => CosignError::SaltReused(h),
 			StoreError::Mergeable(m) => CosignError::Mergeable(m),
+			StoreError::ReclaimSteps { node, steps, limit } => CosignError::ReclaimSteps { node, steps, limit },
 			other => CosignError::Store(other),
 		}
 	}
@@ -659,33 +660,41 @@ impl Cosigner {
 		}
 
 		// Bound each completable RECLAIM-D lowest node's consent tree to
-		// RECLAIM_STEPS (32). Lock endings are exempt so an HTLC claim or
-		// refund is never blocked; each new lock output reserves +1 extra step
-		// so its later ending fits.
-		let step_cost = reclaim_step_cost(req, outputs.len(), recorded);
-		let step_coins: Vec<&arca_covenant::ValidCoin> = if step_cost.is_some() {
-			checked.iter().zip(&req.inputs)
-				.filter(|(c, i)| i.delegation_sig.is_some() && !c.coin.is_rest() && !c.coin.release_nodes().is_empty())
-				.map(|(c, _)| &c.coin)
-				.collect()
-		} else {
-			vec![]
-		};
+		// RECLAIM_STEPS (32). Pure 1-output lock endings with no new lock
+		// output are exempt from the step check (while still acquiring the
+		// node locks so they cannot race with ordinary transfers); each new
+		// lock output reserves +1 extra step so its later ending fits.
+		let step_cost = reclaim_step_cost(req, outputs.len());
+		let delegating_coins: Vec<&arca_covenant::ValidCoin> = checked.iter().zip(&req.inputs)
+			.filter(|(c, i)| i.delegation_sig.is_some() && !c.coin.is_rest() && !c.coin.release_nodes().is_empty())
+			.map(|(c, _)| &c.coin)
+			.collect();
+		let lock_coins: Vec<&arca_covenant::ValidCoin> = checked.iter()
+			.filter(|c| !c.coin.is_rest() && !c.coin.release_nodes().is_empty())
+			.map(|c| &c.coin)
+			.collect();
+		let del_rows: Vec<([u8; 32], [u8; 64])> = delegations.iter().map(|(id, d)| (id.0, sig_bytes(d))).collect();
 
 		// The new coins' ids, from the reassignment.
 		let parts: Vec<(LeafId, [u8; 32])> = checked.iter().enumerate()
 			.map(|(k, c)| (c.coin.id, plan.checkpoint(k).taproot().program())).collect();
 		let new_ids: Vec<LeafId> = req.outputs.iter().enumerate()
 			.map(|(j, o)| transfer_id(&parts, &outputs, j as u8, &o.leaf.policy(s, chain).program())).collect();
+		let made: Vec<crate::store::NewLock> = req.outputs.iter().zip(&new_ids).filter_map(|(o, id)| o.leaf.lock.map(|t| crate::store::NewLock {
+			leaf_id: id.0, payment_hash: t.payment_hash, payee: o.leaf.owner.serialize(), payer: t.refunder.serialize(),
+			payer_mailbox: o.payer_mailbox.unwrap_or(t.refunder).serialize(),
+			timeout: t.timeout.to_consensus_u32(),
+		})).collect();
 
 		// A new transfer is first asked of the signer, with nothing recorded
 		// or signed: whether it would sign each message. One it refuses for
 		// what it asks is refused here and recorded nowhere, and the same
 		// request again gets the same answer.
 		let known = self.store.transfer(&transfer).await?;
+		let was_recorded = known.is_some();
 		if let (None, Some(cost)) = (&known, step_cost) {
-			if !step_coins.is_empty() {
-				if let Some(v) = crate::delegations::check_reclaim_steps(&self.store, &step_coins, cost).await? {
+			if !delegating_coins.is_empty() {
+				if let Some(v) = self.store.check_reclaim_steps(&delegating_coins, cost).await? {
 					return Err(CosignError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
 				}
 			}
@@ -708,19 +717,22 @@ impl Cosigner {
 		match known {
 			Some(t) if t.signed => return self.answer(&transfer).await,
 			// Recorded, not yet signed: the signer was not reached last time.
+			// New delegations supplied on replay are step-checked under the
+			// node locks before insertion; already-stored ones are no-ops.
 			Some(_) => {
-				for (id, d) in &delegations {
-					self.store.insert_delegation(&id.0, &transfer, &sig_bytes(d)).await?;
+				if !made.is_empty() {
+					self.store.insert_locks(&transfer, &made).await?;
+				}
+				if !del_rows.is_empty() {
+					let nodes = crate::delegations::delegated_node_hashes(&delegating_coins);
+					let _step_guards = self.store.node_step_locks().lock_all(&nodes).await;
+					self.store.record_replay_delegations(&transfer, &nodes, &delegating_coins, &del_rows).await?;
 				}
 			},
 			None => {
-				let _step_guards = if let Some(cost) = step_cost.filter(|_| !step_coins.is_empty()) {
-					let nodes = crate::delegations::delegated_node_hashes(&step_coins);
-					let guards = self.store.node_step_locks().lock_all(&nodes).await;
-					if let Some(v) = crate::delegations::check_reclaim_steps(&self.store, &step_coins, cost).await? {
-						return Err(CosignError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
-					}
-					guards
+				let lock_nodes = crate::delegations::delegated_node_hashes(&lock_coins);
+				let _step_guards = if !lock_nodes.is_empty() {
+					self.store.node_step_locks().lock_all(&lock_nodes).await
 				} else {
 					vec![]
 				};
@@ -783,29 +795,21 @@ impl Cosigner {
 						SignerMessage { owner: cp.owner.serialize(), salt: cp.salt, digest: messages[k].1, forfeit: false },
 					]
 				}).collect();
-				self.store.record_transfer(&transfer, &reassignment, admit, &ins, &outs, &signer_messages).await.map_err(|e| match e {
-					StoreError::LeafSpent(id) => CosignError::DoubleSpend(id.parse().unwrap_or(req.inputs[0].leaf_id)),
-					StoreError::LeafNotLive(id, state) => CosignError::NotLive(id.parse().unwrap_or(req.inputs[0].leaf_id), state),
-					other => other.into(),
-				})?;
-				// Keep delegations before releasing the node step locks so a
-				// concurrent request on the same node sees them immediately.
-				for (id, d) in &delegations {
-					self.store.insert_delegation(&id.0, &transfer, &sig_bytes(d)).await?;
-				}
+				let step_check = crate::store::ReclaimStepCheck {
+					lock_nodes: &lock_nodes,
+					check: step_cost.map(|c| (delegating_coins.as_slice(), c)),
+				};
+				self.store.record_transfer(&transfer, &reassignment, admit, &ins, &outs, &signer_messages, &del_rows, &made, &step_check)
+					.await.map_err(|e| match e {
+						StoreError::LeafSpent(id) => CosignError::DoubleSpend(id.parse().unwrap_or(req.inputs[0].leaf_id)),
+						StoreError::LeafNotLive(id, state) => CosignError::NotLive(id.parse().unwrap_or(req.inputs[0].leaf_id), state),
+						other => other.into(),
+					})?;
 			},
 		}
 
-		// The locks it makes are kept, and those it ends marked ended by it,
-		// before anything is signed; a repeated request changes neither.
-		let made: Vec<crate::store::NewLock> = req.outputs.iter().zip(&new_ids).filter_map(|(o, id)| o.leaf.lock.map(|t| crate::store::NewLock {
-			leaf_id: id.0, payment_hash: t.payment_hash, payee: o.leaf.owner.serialize(), payer: t.refunder.serialize(),
-			payer_mailbox: o.payer_mailbox.unwrap_or(t.refunder).serialize(),
-			timeout: t.timeout.to_consensus_u32(),
-		})).collect();
-		if !made.is_empty() {
-			self.store.insert_locks(&transfer, &made).await?;
-		}
+		// The locks it ends are marked ended by it before anything is signed;
+		// a repeated request changes nothing.
 		for (c, i) in checked.iter().zip(&req.inputs) {
 			let Some(spend) = i.lock else { continue };
 			let (state, preimage) = crate::locks::ending(spend);
@@ -876,7 +880,7 @@ impl Cosigner {
 		// passed a batch's exit deadline since, and only the expiry refuses.
 		let mut bases: Vec<Transaction> = checked.iter().flat_map(|c| c.bases.clone()).collect();
 		bases.dedup_by_key(|t| t.txid());
-		let policy = if recorded { WalletPolicy { horizon: 0, ..self.params.policy(now) } } else { self.params.policy(now) };
+		let policy = if was_recorded { WalletPolicy { horizon: 0, ..self.params.policy(now) } } else { self.params.policy(now) };
 		let mut records = Vec::with_capacity(m);
 		for (j, o) in req.outputs.iter().enumerate() {
 			let record = CoinRecord::Transfer(Box::new(Transfer {
@@ -1338,10 +1342,14 @@ fn named_for(plan: &TransferPlan, k: usize, n: usize) -> Option<WireNamed> {
 
 /// The RECLAIM-D step cost for a proposed transfer (`1 + outputs_len +
 /// lock_outputs_count`), or `None` when the transfer is exempt from the
-/// step bound: already recorded (idempotent replay) or ending an `htlc-2` lock
-/// (an HTLC claim or refund is never refused).
-fn reclaim_step_cost(req: &TransferRequest, outputs_len: usize, recorded: bool) -> Option<usize> {
-	if recorded || req.inputs.iter().any(|i| i.lock.is_some()) {
+/// step bound: a pure 1-output ending of `htlc-2` lock(s) with no new lock
+/// output (an HTLC claim or refund is never blocked).
+fn reclaim_step_cost(req: &TransferRequest, outputs_len: usize) -> Option<usize> {
+	let pure_lock_ending = !req.inputs.is_empty()
+		&& req.inputs.iter().all(|i| i.lock.is_some())
+		&& outputs_len == 1
+		&& req.outputs.iter().all(|o| o.leaf.lock.is_none());
+	if pure_lock_ending {
 		return None;
 	}
 	let lock_reserve = req.outputs.iter().filter(|o| o.leaf.lock.is_some()).count();
@@ -1462,7 +1470,7 @@ mod test {
 	}
 
 	#[test]
-	fn reclaim_step_cost_reserves_for_lock_outputs_and_exempts_lock_endings_and_replays() {
+	fn reclaim_step_cost_reserves_for_lock_outputs_and_narrowly_exempts_pure_lock_endings() {
 		let input = InputRequest {
 			lock: None,
 			leaf_id: LeafId([1; 32]),
@@ -1472,6 +1480,7 @@ mod test {
 			delegation_sig: None,
 		};
 		let plain_out = output(4, None);
+		let plain_out2 = output(8, None);
 		let mut lock_out = output(5, None);
 		let refunder = Keypair::from_seckey_slice(&Secp256k1::new(), &[6; 32]).unwrap().x_only_public_key().0;
 		lock_out.leaf.lock = Some(arca_covenant::LockTerms {
@@ -1482,28 +1491,41 @@ mod test {
 		});
 
 		// Ordinary 2-output transfer: 1 delegation + 2 outputs = 3.
-		let normal = TransferRequest { inputs: vec![input.clone()], outputs: vec![plain_out.clone(), output(8, None)], checkpoint_exit: false };
-		assert_eq!(reclaim_step_cost(&normal, 2, false), Some(3));
-		// Already-recorded replay: exempt.
-		assert_eq!(reclaim_step_cost(&normal, 2, true), None);
+		let normal = TransferRequest { inputs: vec![input.clone()], outputs: vec![plain_out.clone(), plain_out2.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&normal, 2), Some(3));
 
 		// Creating 1 lock + 1 change: 1 delegation + 2 outputs + 1 lock reserve = 4.
 		let one_lock = TransferRequest { inputs: vec![input.clone()], outputs: vec![lock_out.clone(), plain_out.clone()], checkpoint_exit: false };
-		assert_eq!(reclaim_step_cost(&one_lock, 2, false), Some(4));
+		assert_eq!(reclaim_step_cost(&one_lock, 2), Some(4));
 
 		// Creating 2 locks: 1 delegation + 2 outputs + 2 lock reserves = 5.
-		let two_locks = TransferRequest { inputs: vec![input.clone()], outputs: vec![lock_out.clone(), lock_out], checkpoint_exit: false };
-		assert_eq!(reclaim_step_cost(&two_locks, 2, false), Some(5));
+		let two_locks = TransferRequest { inputs: vec![input.clone()], outputs: vec![lock_out.clone(), lock_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&two_locks, 2), Some(5));
 
-		// Ending a lock (claim or refund): exempt even if unrecorded.
+		// (a) Pure 1-output lock endings (all lock inputs, 1 output, no new lock): exempt.
 		let mut claim_in = input.clone();
 		claim_in.lock = Some(arca_covenant::LockSpend::Claim { preimage: [9; 32] });
-		let claim_req = TransferRequest { inputs: vec![claim_in], outputs: vec![plain_out.clone()], checkpoint_exit: false };
-		assert_eq!(reclaim_step_cost(&claim_req, 1, false), None);
+		let claim_req = TransferRequest { inputs: vec![claim_in.clone()], outputs: vec![plain_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&claim_req, 1), None);
 
-		let mut refund_in = input;
+		let mut refund_in = input.clone();
 		refund_in.lock = Some(arca_covenant::LockSpend::Refund);
-		let refund_req = TransferRequest { inputs: vec![refund_in], outputs: vec![plain_out], checkpoint_exit: false };
-		assert_eq!(reclaim_step_cost(&refund_req, 1, false), None);
+		let refund_req = TransferRequest { inputs: vec![refund_in.clone()], outputs: vec![plain_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&refund_req, 1), None);
+
+		let two_lock_ins = TransferRequest { inputs: vec![claim_in.clone(), refund_in], outputs: vec![plain_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&two_lock_ins, 1), None);
+
+		// (b) Multi-input mixing 1 lock + 1 non-lock input: NOT exempt.
+		let mixed = TransferRequest { inputs: vec![claim_in.clone(), input], outputs: vec![plain_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&mixed, 1), Some(2));
+
+		// (c) Lock ending with 2+ outputs: NOT exempt.
+		let multi_out = TransferRequest { inputs: vec![claim_in.clone()], outputs: vec![plain_out, plain_out2], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&multi_out, 2), Some(3));
+
+		// (d) Lock ending creating a new lock output: NOT exempt (1 + 1 + 1 = 3).
+		let new_lock = TransferRequest { inputs: vec![claim_in], outputs: vec![lock_out], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&new_lock, 1), Some(3));
 	}
 }

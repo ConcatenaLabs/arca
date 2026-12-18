@@ -32,6 +32,7 @@ use std::pin::Pin;
 use elements::secp256k1_zkp::schnorr::Signature;
 use elements::secp256k1_zkp::XOnlyPublicKey;
 use elements::{AssetId, TxOut};
+use tokio_postgres::GenericClient;
 
 use arca_covenant::message::Chain;
 use arca_covenant::node::{connector_index, ReleaseTree, RECLAIM_STEPS};
@@ -69,6 +70,23 @@ pub(crate) fn lowest_of(record: &[u8]) -> Option<[u8; 32]> {
 /// The most records whose lowest node [`lowest_of`] keeps: some 10 MB,
 /// more than twice the batch leaves of the testnet's operator.
 const LOWEST_KEPT: usize = 1 << 17;
+
+/// Namespace key (`"RCLM"`) for two-argument PostgreSQL transaction advisory
+/// locks serialising RECLAIM-D step checks across processes without colliding
+/// with single-argument `pg_advisory_xact_lock(bigint)` locks.
+pub(crate) const RECLAIM_LOCK_NS: i32 = 0x5243_4C4D;
+
+/// Derives strictly ascending unique `i32` advisory lock keys from `nodes`
+/// (`node_hash[..4]` little-endian) so concurrent transactions locking
+/// overlapping node sets never deadlock.
+pub(crate) fn reclaim_advisory_keys(nodes: &[[u8; 32]]) -> Vec<i32> {
+	let mut keys: Vec<i32> = nodes.iter()
+		.map(|h| i32::from_le_bytes([h[0], h[1], h[2], h[3]]))
+		.collect();
+	keys.sort_unstable();
+	keys.dedup();
+	keys
+}
 
 /// Striped async locks serialising RECLAIM-D step-bound checks with transfer
 /// and fill recording for the same lowest node, so concurrent requests
@@ -385,8 +403,9 @@ pub async fn can_complete_with(reads: Reads<'_>, slots: &[[u8; 32]], node_hash: 
 	can_complete_walk(reads, slots, node_hash).await
 }
 
-/// Abstract read source for [`reach`] so pure unit tests exercise the exact
-/// same step-counting walk as [`Reads`] against PostgreSQL.
+/// Abstract read source for [`reach_steps`] so pure unit tests exercise the
+/// exact same step-counting walk as [`Reads`] and [`StepReads`] against
+/// PostgreSQL.
 trait WalkReads: Copy + Send + Sync {
 	fn spent_by_step(&self, leaf: &[u8; 32]) -> Pin<Box<dyn Future<Output = Result<(SpentBy, bool), StoreError>> + Send + '_>>;
 	fn delegation(&self, leaf: &[u8; 32]) -> Pin<Box<dyn Future<Output = Result<Option<DelegationRow>, StoreError>> + Send + '_>>;
@@ -397,6 +416,13 @@ trait WalkReads: Copy + Send + Sync {
 		-> Pin<Box<dyn Future<Output = Result<Vec<HolderReleaseRow>, StoreError>> + Send + '_>>;
 	fn refresh_open(&self, leaf: &[u8; 32]) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>>;
 	fn send_of_leaf(&self, leaf: &[u8; 32]) -> Pin<Box<dyn Future<Output = Result<Option<SendRow>, StoreError>> + Send + '_>>;
+	fn is_open_lock(&self, leaf: &[u8; 32], record: &[u8]) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>>;
+}
+
+/// Whether `record` parses as an `htlc-2` lock coin created by a transfer.
+fn is_lock_record(record: &[u8]) -> bool {
+	matches!(arca_covenant::CoinRecord::from_bytes(record),
+		Ok(arca_covenant::CoinRecord::Transfer(t)) if t.leaf.lock.is_some() && t.leaf.htlc.is_none())
 }
 
 impl WalkReads for Reads<'_> {
@@ -438,56 +464,76 @@ impl WalkReads for Reads<'_> {
 		let leaf = *leaf;
 		Box::pin(async move { self.send_of_leaf(&leaf).await })
 	}
+
+	fn is_open_lock(&self, _leaf: &[u8; 32], _record: &[u8]) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
+		Box::pin(async { Ok(false) })
+	}
 }
 
-/// Reads for step-bound checking while co-signing: follows recorded (not yet
-/// signed) transfers and fills as well as signed ones, and treats a non-rest
-/// order coin spent by an `order_fill` as delegating into that fill so
-/// concurrent or back-to-back moves cannot race past [`RECLAIM_STEPS`] before
-/// the offline maker delegates.
-#[derive(Clone, Copy)]
-struct StepReads<'a> {
-	store: &'a Store,
+/// Reads for step-bound checking while co-signing (on a pooled connection or
+/// inside an open PostgreSQL transaction): follows recorded (not yet signed)
+/// transfers and fills as well as signed ones, treats a non-rest order coin
+/// spent by an `order_fill` as delegating into that fill so concurrent or
+/// back-to-back moves cannot race past [`RECLAIM_STEPS`] before the offline
+/// maker delegates, and reserves +1 step for every unspent open `htlc-2` lock
+/// leaf so its later claim or refund fits.
+struct StepReads<'a, C: GenericClient + Sync> {
+	client: &'a C,
 }
 
-impl WalkReads for StepReads<'_> {
+impl<C: GenericClient + Sync> Clone for StepReads<'_, C> {
+	fn clone(&self) -> Self { *self }
+}
+
+impl<C: GenericClient + Sync> Copy for StepReads<'_, C> {}
+
+impl<C: GenericClient + Sync> WalkReads for StepReads<'_, C> {
 	fn spent_by_step(&self, leaf: &[u8; 32]) -> Pin<Box<dyn Future<Output = Result<(SpentBy, bool), StoreError>> + Send + '_>> {
 		let leaf = *leaf;
-		Box::pin(async move { self.store.spent_by_for_steps(&leaf).await })
+		Box::pin(async move { crate::store::spent_by_for_steps_on(self.client, &leaf).await })
 	}
 
 	fn delegation(&self, leaf: &[u8; 32]) -> Pin<Box<dyn Future<Output = Result<Option<DelegationRow>, StoreError>> + Send + '_>> {
 		let leaf = *leaf;
-		Box::pin(async move { self.store.delegation(&leaf).await })
+		Box::pin(async move { crate::store::delegation_on(self.client, &leaf).await })
 	}
 
 	fn leaf(&self, leaf: &[u8; 32]) -> Pin<Box<dyn Future<Output = Result<Option<LeafRow>, StoreError>> + Send + '_>> {
 		let leaf = *leaf;
-		Box::pin(async move { self.store.leaf(&leaf).await })
+		Box::pin(async move { crate::store::leaf_on(self.client, &leaf).await })
 	}
 
 	fn holder_releases(&self, leaf: &[u8; 32], node_hash: &[u8; 32])
 		-> Pin<Box<dyn Future<Output = Result<Vec<HolderReleaseRow>, StoreError>> + Send + '_>>
 	{
 		let (leaf, node_hash) = (*leaf, *node_hash);
-		Box::pin(async move { self.store.holder_releases(&leaf, &node_hash).await })
+		Box::pin(async move { crate::store::holder_releases_on(self.client, &leaf, &node_hash).await })
 	}
 
 	fn paid_send_releases(&self, leaf: &[u8; 32], node_hash: &[u8; 32])
 		-> Pin<Box<dyn Future<Output = Result<Vec<HolderReleaseRow>, StoreError>> + Send + '_>>
 	{
 		let (leaf, node_hash) = (*leaf, *node_hash);
-		Box::pin(async move { self.store.paid_send_releases(&leaf, &node_hash).await })
+		Box::pin(async move { crate::store::paid_send_releases_on(self.client, &leaf, &node_hash).await })
 	}
 
 	fn refresh_open(&self, leaf: &[u8; 32]) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
 		let leaf = *leaf;
-		Box::pin(async move { self.store.refresh_open(&leaf).await })
+		Box::pin(async move { crate::store::refresh_open_on(self.client, &leaf).await })
 	}
 
 	fn send_of_leaf(&self, leaf: &[u8; 32]) -> Pin<Box<dyn Future<Output = Result<Option<SendRow>, StoreError>> + Send + '_>> {
 		let leaf = *leaf;
-		Box::pin(async move { self.store.send_of_leaf(&leaf).await })
+		Box::pin(async move { crate::store::send_of_leaf_on(self.client, &leaf).await })
+	}
+
+	fn is_open_lock(&self, leaf: &[u8; 32], record: &[u8]) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
+		if !record.is_empty() {
+			let open = is_lock_record(record);
+			return Box::pin(async move { Ok(open) });
+		}
+		let leaf = *leaf;
+		Box::pin(async move { crate::store::is_open_lock_on(self.client, &leaf).await })
 	}
 }
 
@@ -497,7 +543,7 @@ async fn is_rest_walk<R: WalkReads>(reads: R, leaf: &[u8; 32]) -> Result<Option<
 
 async fn can_complete_walk<R: WalkReads>(reads: R, slots: &[[u8; 32]], node_hash: [u8; 32]) -> Result<bool, StoreError> {
 	let empty = HashSet::new();
-	Ok(reclaim_steps_after_walk(reads, slots, node_hash, &empty, 1).await?.is_some())
+	Ok(reclaim_steps_after_walk(reads, slots, node_hash, &empty, 1, None).await?.is_some())
 }
 
 /// The simulated RECLAIM-D step count across `slots` of lowest node
@@ -508,17 +554,28 @@ async fn can_complete_walk<R: WalkReads>(reads: R, slots: &[[u8; 32]], node_hash
 pub async fn reclaim_steps_after(store: &Store, slots: &[[u8; 32]], node_hash: [u8; 32],
 	proposed_inputs: &HashSet<[u8; 32]>, proposed_cost: usize) -> Result<Option<usize>, StoreError>
 {
-	reclaim_steps_after_walk(StepReads { store }, slots, node_hash, proposed_inputs, proposed_cost).await
+	store.reclaim_steps_after(slots, node_hash, proposed_inputs, proposed_cost).await
 }
 
-/// [`reclaim_steps_after`], reading by `reads`.
-async fn reclaim_steps_after_walk<R: WalkReads>(reads: R, slots: &[[u8; 32]], node_hash: [u8; 32],
+/// [`reclaim_steps_after`] on an open PostgreSQL client or transaction.
+pub(crate) async fn reclaim_steps_after_on(client: &(impl GenericClient + Sync), slots: &[[u8; 32]], node_hash: [u8; 32],
 	proposed_inputs: &HashSet<[u8; 32]>, proposed_cost: usize) -> Result<Option<usize>, StoreError>
+{
+	reclaim_steps_after_walk(StepReads { client }, slots, node_hash, proposed_inputs, proposed_cost, None).await
+}
+
+/// [`reclaim_steps_after`], reading by `reads`. When `replay` is
+/// `Some((transfer_id, newly_delegated))`, simulates adding delegations for
+/// `newly_delegated` into the already-recorded unsigned reassignment
+/// `transfer_id`.
+async fn reclaim_steps_after_walk<R: WalkReads>(reads: R, slots: &[[u8; 32]], node_hash: [u8; 32],
+	proposed_inputs: &HashSet<[u8; 32]>, proposed_cost: usize,
+	replay: Option<([u8; 32], &HashSet<[u8; 32]>)>) -> Result<Option<usize>, StoreError>
 {
 	let mut left = RECLAIM_STEPS;
 	let mut after = 0usize;
 	for leaf in slots {
-		match reach_steps(reads, *leaf, node_hash, left, proposed_inputs, proposed_cost).await? {
+		match reach_steps(reads, *leaf, node_hash, left, proposed_inputs, proposed_cost, replay).await? {
 			Some((cur, sim)) if cur <= left => {
 				left -= cur;
 				after += sim;
@@ -534,9 +591,13 @@ async fn reclaim_steps_after_walk<R: WalkReads>(reads: R, slots: &[[u8; 32]], no
 /// `leaf` cannot currently complete within `budget`. When an unspent leaf is in
 /// `proposed_inputs`, its simulated subtree cost becomes `proposed_cost`
 /// instead of `1`, naturally double-counting merged DAG leaves reached through
-/// multiple slots.
+/// multiple slots. An unspent open `htlc-2` lock leaf not in `proposed_inputs`
+/// returns `(cur = 1, after = 2)` so its reserved ending step cannot be
+/// consumed by a subsequent transfer on the same node without changing
+/// `can_complete` equivalence.
 fn reach_steps<'a, R: WalkReads + 'a>(reads: R, leaf: [u8; 32], node_hash: [u8; 32], budget: usize,
-	proposed_inputs: &'a HashSet<[u8; 32]>, proposed_cost: usize)
+	proposed_inputs: &'a HashSet<[u8; 32]>, proposed_cost: usize,
+	replay: Option<([u8; 32], &'a HashSet<[u8; 32]>)>)
 	-> Pin<Box<dyn Future<Output = Result<Option<(usize, usize)>, StoreError>> + Send + 'a>>
 {
 	Box::pin(async move {
@@ -548,6 +609,8 @@ fn reach_steps<'a, R: WalkReads + 'a>(reads: R, leaf: [u8; 32], node_hash: [u8; 
 				if is_rest_walk(reads, &leaf).await? != Some(false) {
 					return Ok(None);
 				}
+				let is_replay_tx = replay.is_some_and(|(tid, _)| tid == transfer_id);
+				let replay_adds = replay.is_some_and(|(tid, leaves)| tid == transfer_id && leaves.contains(&leaf));
 				if pending_order_delegation {
 					if outputs.is_empty() {
 						return Ok(None);
@@ -555,18 +618,31 @@ fn reach_steps<'a, R: WalkReads + 'a>(reads: R, leaf: [u8; 32], node_hash: [u8; 
 				} else {
 					match reads.delegation(&leaf).await? {
 						Some(d) if d.transfer_id == transfer_id && !outputs.is_empty() => {},
+						None if replay_adds && !outputs.is_empty() => {},
 						_ => return Ok(None),
 					}
 				}
 				let mut cur_used = 1usize;
 				let mut after_used = 1usize;
 				for (out, _) in outputs {
-					match reach_steps(reads, out, node_hash, budget.saturating_sub(cur_used), proposed_inputs, proposed_cost).await? {
-						Some((c, a)) => {
-							cur_used += c;
-							after_used += a;
-						},
-						None => return Ok(None),
+					if is_replay_tx {
+						// Inputs of the unsigned transfer being replayed with
+						// new delegation(s) counted as 1 step before it was
+						// recorded; walk their pending outputs with full
+						// `RECLAIM_STEPS` budget so `after_used` is never
+						// truncated as uncompletable.
+						match reach_steps(reads, out, node_hash, RECLAIM_STEPS, proposed_inputs, proposed_cost, replay).await? {
+							Some((_, a)) => after_used += a,
+							None => return Ok(None),
+						}
+					} else {
+						match reach_steps(reads, out, node_hash, budget.saturating_sub(cur_used), proposed_inputs, proposed_cost, replay).await? {
+							Some((c, a)) => {
+								cur_used += c;
+								after_used += a;
+							},
+							None => return Ok(None),
+						}
 					}
 				}
 				Ok((cur_used <= budget).then_some((cur_used, after_used)))
@@ -594,7 +670,13 @@ fn reach_steps<'a, R: WalkReads + 'a>(reads: R, leaf: [u8; 32], node_hash: [u8; 
 				if !held {
 					return Ok(None);
 				}
-				let after = if proposed_inputs.contains(&leaf) { proposed_cost } else { 1 };
+				let after = if proposed_inputs.contains(&leaf) {
+					proposed_cost
+				} else if reads.is_open_lock(&leaf, &row.record).await? {
+					2
+				} else {
+					1
+				};
 				Ok(Some((1, after)))
 			},
 		}
@@ -643,14 +725,38 @@ pub(crate) fn delegated_node_hashes(coins: &[&ValidCoin]) -> Vec<[u8; 32]> {
 	out
 }
 
+/// Whether any non-rest coin in `coins` rests on a RECLAIM-D lowest node.
+pub(crate) fn has_delegated_nodes(coins: &[&ValidCoin]) -> bool {
+	coins.iter().any(|c| !c.is_rest() && !c.release_nodes().is_empty())
+}
+
 /// Checks whether co-signing a reassignment spending `coins` (the non-rest
 /// inputs that will delegate into it) at `proposed_cost` (`1 + outputs_len +
 /// lock_reserve`) would push any currently completable RECLAIM-D lowest node
-/// past [`RECLAIM_STEPS`]. Returns the first violation found, or `None` when
-/// every affected completable node stays within the limit (or when no coin
-/// rests on a RECLAIM-D lowest node, doing zero database queries).
-pub(crate) async fn check_reclaim_steps(store: &Store, coins: &[&ValidCoin], proposed_cost: usize)
+/// past [`RECLAIM_STEPS`]. Runs on `client` (either a pooled connection for an
+/// unlocked pre-check or an open advisory-locked transaction). Returns the
+/// first violation found, or `None` when every affected completable node stays
+/// within the limit (or when no coin rests on a RECLAIM-D lowest node, doing
+/// zero database queries).
+pub(crate) async fn check_reclaim_steps_on(client: &(impl GenericClient + Sync), coins: &[&ValidCoin], proposed_cost: usize)
 	-> Result<Option<StepViolation>, StoreError>
+{
+	let proposed_inputs: HashSet<[u8; 32]> = coins.iter().filter(|c| !c.is_rest()).map(|c| c.id.0).collect();
+	check_steps_on(client, coins, &proposed_inputs, proposed_cost, None).await
+}
+
+/// Checks whether adding `newly_delegated` delegations on an unsigned replay
+/// of `transfer_id` would push any currently completable RECLAIM-D lowest node
+/// under `coins` past [`RECLAIM_STEPS`].
+pub(crate) async fn check_replay_delegations_on(client: &(impl GenericClient + Sync), coins: &[&ValidCoin], transfer_id: [u8; 32],
+	newly_delegated: &HashSet<[u8; 32]>) -> Result<Option<StepViolation>, StoreError>
+{
+	let empty = HashSet::new();
+	check_steps_on(client, coins, &empty, 1, Some((transfer_id, newly_delegated))).await
+}
+
+async fn check_steps_on(client: &(impl GenericClient + Sync), coins: &[&ValidCoin], proposed_inputs: &HashSet<[u8; 32]>,
+	proposed_cost: usize, replay: Option<([u8; 32], &HashSet<[u8; 32]>)>) -> Result<Option<StepViolation>, StoreError>
 {
 	let mut bl_nodes: Vec<([u8; 32], [u8; 32])> = vec![];
 	for c in coins {
@@ -661,15 +767,14 @@ pub(crate) async fn check_reclaim_steps(store: &Store, coins: &[&ValidCoin], pro
 	if bl_nodes.is_empty() {
 		return Ok(None);
 	}
-	let proposed_inputs: HashSet<[u8; 32]> = coins.iter().filter(|c| !c.is_rest()).map(|c| c.id.0).collect();
 	let bl_ids: Vec<[u8; 32]> = bl_nodes.iter().map(|(id, _)| *id).collect::<BTreeSet<_>>().into_iter().collect();
-	let under = store.batch_leaves_under(&bl_ids).await?;
+	let under = crate::store::batch_leaves_under_on(client, &bl_ids).await?;
 	let bl_by_id: HashMap<[u8; 32], &BatchLeafRow> = under.iter().map(|(_, bl)| (bl.leaf_id, bl)).collect();
 	let round_ids: Vec<i64> = under.iter().map(|(_, bl)| bl.round_id).collect::<BTreeSet<_>>().into_iter().collect();
 	if round_ids.is_empty() {
 		return Ok(None);
 	}
-	let rounds: HashMap<i64, RoundRow> = store.rounds(&round_ids).await?.into_iter().map(|r| (r.round_id, r)).collect();
+	let rounds: HashMap<i64, RoundRow> = crate::store::rounds_on(client, &round_ids).await?.into_iter().map(|r| (r.round_id, r)).collect();
 	let outputs: Vec<(i64, u32)> = under.iter()
 		.filter(|(_, bl)| rounds.get(&bl.round_id).is_some_and(|r| matches!(r.state, RoundState::Broadcast | RoundState::Final)))
 		.map(|(_, bl)| (bl.round_id, bl.vout))
@@ -678,10 +783,10 @@ pub(crate) async fn check_reclaim_steps(store: &Store, coins: &[&ValidCoin], pro
 		return Ok(None);
 	}
 	let batches: HashMap<(i64, u32), (BatchRow, Vec<BatchLeafRow>)> =
-		store.batches_of(&outputs).await?.into_iter().map(|(b, l)| ((b.round_id, b.vout), (b, l))).collect();
+		crate::store::batches_on(client, &outputs).await?.into_iter().map(|(b, l)| ((b.round_id, b.vout), (b, l))).collect();
 
 	let mut checked_nodes: HashSet<((i64, u32), [u8; 32])> = HashSet::new();
-	let reads = StepReads { store };
+	let reads = StepReads { client };
 	for (bl_id, node_hash) in &bl_nodes {
 		let Some(bl) = bl_by_id.get(bl_id) else { continue };
 		let key = ((bl.round_id, bl.vout), *node_hash);
@@ -699,7 +804,7 @@ pub(crate) async fn check_reclaim_steps(store: &Store, coins: &[&ValidCoin], pro
 		if slots.is_empty() {
 			continue;
 		}
-		if let Some(after) = reclaim_steps_after_walk(reads, &slots, *node_hash, &proposed_inputs, proposed_cost).await? {
+		if let Some(after) = reclaim_steps_after_walk(reads, &slots, *node_hash, proposed_inputs, proposed_cost, replay).await? {
 			if after > RECLAIM_STEPS {
 				return Ok(Some(StepViolation { node: *node_hash, steps: after, limit: RECLAIM_STEPS }));
 			}
@@ -775,6 +880,7 @@ mod tests {
 		paid_releases: HashMap<([u8; 32], [u8; 32]), Vec<HolderReleaseRow>>,
 		refresh_open: HashSet<[u8; 32]>,
 		sends: HashMap<[u8; 32], SendRow>,
+		open_locks: HashSet<[u8; 32]>,
 		next_id: u32,
 	}
 
@@ -807,7 +913,9 @@ mod tests {
 			id
 		}
 
-		fn reassign_as(&mut self, inputs: &[[u8; 32]], outputs_len: usize, delegate: bool, pending_order_delegation: bool) -> Vec<[u8; 32]> {
+		fn reassign_with_tid(&mut self, inputs: &[[u8; 32]], outputs_len: usize, delegate: bool, pending_order_delegation: bool)
+			-> ([u8; 32], Vec<[u8; 32]>)
+		{
 			self.next_id += 1;
 			let tid = Self::id(self.next_id);
 			let mut outs = Vec::with_capacity(outputs_len);
@@ -823,11 +931,66 @@ mod tests {
 					self.delegations.insert(inp, DelegationRow { transfer_id: tid, signature: [3; 64] });
 				}
 			}
-			outs
+			(tid, outs)
+		}
+
+		fn reassign_as(&mut self, inputs: &[[u8; 32]], outputs_len: usize, delegate: bool, pending_order_delegation: bool) -> Vec<[u8; 32]> {
+			self.reassign_with_tid(inputs, outputs_len, delegate, pending_order_delegation).1
 		}
 
 		fn reassign(&mut self, inputs: &[[u8; 32]], outputs_len: usize, delegate: bool) -> Vec<[u8; 32]> {
 			self.reassign_as(inputs, outputs_len, delegate, false)
+		}
+
+		fn htlc2_lock_record() -> Vec<u8> {
+			let secp = elements::secp256k1_zkp::Secp256k1::new();
+			let key = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[2; 32]).unwrap().x_only_public_key().0;
+			let refunder = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[6; 32]).unwrap().x_only_public_key().0;
+			let asset = AssetId::from_slice(&[3; 32]).unwrap();
+			let board = arca_covenant::BoardRecord {
+				template: arca_covenant::Template::Board1,
+				owner: key,
+				owner_nonce: [4; 32],
+				operator_nonce: [5; 32],
+				exit_delay: arca_covenant::RelativeTime::from_units(254).unwrap(),
+				asset,
+				value: 1_000_000,
+				chain: arca_covenant::Chain::new(elements::BlockHash::all_zeros()),
+				operator: key,
+				landing: None,
+			};
+			let sig = Signature::from_slice(&[1; 64]).unwrap();
+			let pair = arca_covenant::Pair { operator: sig, owner: sig };
+			let out = ExplicitOutput::new(asset, 500_000, elements::Script::new());
+			let bytes = arca_covenant::CoinRecord::Transfer(Box::new(arca_covenant::transfer::Transfer {
+				inputs: vec![arca_covenant::transfer::TransferInput {
+					coin: arca_covenant::CoinRecord::Board(board),
+					checkpoint_value: 999_000,
+					checkpoint: pair,
+					reassignment: pair,
+					exit: false,
+					lock: None,
+				}],
+				outputs: vec![out],
+				index: 0,
+				leaf: arca_covenant::NewLeaf {
+					owner: key,
+					owner_nonce: [7; 32],
+					creator_nonce: [8; 32],
+					exit_delay: arca_covenant::RelativeTime::from_units(254).unwrap(),
+					htlc: None,
+					landing: None,
+					v2: false,
+					lock: Some(arca_covenant::LockTerms {
+						payment_hash: [9; 32],
+						timeout: arca_covenant::MedianTime::from_consensus(1_800_000_000).unwrap(),
+						refunder,
+						refund_delay: arca_covenant::RelativeTime::from_units(270).unwrap(),
+					}),
+				},
+			})).to_bytes().unwrap();
+			assert!(is_lock_record(&bytes), "htlc2_lock_record must decode as an htlc-2 Transfer leaf");
+			bytes
 		}
 
 		fn fill_rest_record() -> Vec<u8> {
@@ -910,6 +1073,15 @@ mod tests {
 			let res = self.sends.get(leaf).cloned();
 			Box::pin(async move { Ok(res) })
 		}
+
+		fn is_open_lock(&self, leaf: &[u8; 32], record: &[u8]) -> Pin<Box<dyn Future<Output = Result<bool, StoreError>> + Send + '_>> {
+			let res = if !record.is_empty() {
+				is_lock_record(record)
+			} else {
+				self.open_locks.contains(leaf)
+			};
+			Box::pin(async move { Ok(res) })
+		}
 	}
 
 	/// Exact boundary: 32 steps is allowed and keeps `can_complete == true`;
@@ -931,7 +1103,7 @@ mod tests {
 		// One more 4-output swap (proposed_cost = 1 + 4 = 5) brings total to 28 - 1 + 5 = 32: allowed!
 		let next = live.remove(0);
 		let proposed = HashSet::from([next]);
-		let after_32 = reclaim_steps_after_walk(&m, &slots, node, &proposed, 5).await.unwrap();
+		let after_32 = reclaim_steps_after_walk(&m, &slots, node, &proposed, 5, None).await.unwrap();
 		assert_eq!(after_32, Some(RECLAIM_STEPS), "exact 32-step boundary is allowed");
 		let outs = m.reassign(&[next], 4, true);
 		live.extend(outs);
@@ -940,7 +1112,7 @@ mod tests {
 		// Any further 1-output reassignment (proposed_cost = 1 + 1 = 2) would bring total to 33 > 32: refused!
 		let over = live.remove(0);
 		let proposed_over = HashSet::from([over]);
-		let after_33 = reclaim_steps_after_walk(&m, &slots, node, &proposed_over, 2).await.unwrap();
+		let after_33 = reclaim_steps_after_walk(&m, &slots, node, &proposed_over, 2, None).await.unwrap();
 		assert_eq!(after_33, Some(RECLAIM_STEPS + 1), "33 steps exceeds RECLAIM_STEPS");
 		assert!(after_33.unwrap() > RECLAIM_STEPS);
 		// Refusing leaves the node completable at 32 steps.
@@ -967,7 +1139,7 @@ mod tests {
 			live.extend(m.reassign(&[c], 1, true));
 			assert!(!can_complete_walk(&m, &slots, node).await.unwrap());
 			let proposed = HashSet::from([live[0]]);
-			assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 5).await.unwrap(), None);
+			assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 5, None).await.unwrap(), None);
 		}
 
 		// 2. Sibling slot moved without a delegation.
@@ -977,7 +1149,7 @@ mod tests {
 			let _ = m.reassign(&[slots[0]], 2, false);
 			assert!(!can_complete_walk(&m, &slots, node).await.unwrap());
 			let proposed = HashSet::from([slots[1]]);
-			assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 50).await.unwrap(), None);
+			assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 50, None).await.unwrap(), None);
 		}
 
 		// 3. Sibling slot completed a refresh with no release.
@@ -987,7 +1159,7 @@ mod tests {
 			m.spent.insert(slots[0], (SpentBy::Other, false));
 			assert!(!can_complete_walk(&m, &slots, node).await.unwrap());
 			let proposed = HashSet::from([slots[1]]);
-			assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 50).await.unwrap(), None);
+			assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 50, None).await.unwrap(), None);
 		}
 
 		// 4. Sibling slot is a spent FillLeaf::Rest coin.
@@ -999,7 +1171,7 @@ mod tests {
 			let _ = m.reassign(&[outs[1]], 1, true);
 			assert!(!can_complete_walk(&m, &slots, node).await.unwrap());
 			let proposed = HashSet::from([slots[1]]);
-			assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 50).await.unwrap(), None);
+			assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 50, None).await.unwrap(), None);
 		}
 	}
 
@@ -1016,15 +1188,15 @@ mod tests {
 		let mut m = MockReads::default();
 		let slots = [m.new_leaf(), m.new_leaf(), m.new_leaf(), m.new_leaf()];
 		let proposed = HashSet::from([slots[0], slots[1]]);
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 5).await.unwrap(), Some(12));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &proposed, 5, None).await.unwrap(), Some(12));
 
 		// DAG merge: slots 0 and 1 merge into one coin C (1 output).
 		// Current steps: slot0 -> C (2) + slot1 -> C (2) + slot2 (1) + slot3 (1) = 6.
 		let merged = m.reassign(&[slots[0], slots[1]], 1, true)[0];
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1).await.unwrap(), Some(6));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, None).await.unwrap(), Some(6));
 		// Spending C into 4 outputs (proposed_cost = 5) costs 1 + 5 = 6 under
 		// slot 0 AND 1 + 5 = 6 under slot 1, plus 1 + 1 = 14 total!
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([merged]), 5).await.unwrap(), Some(14));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([merged]), 5, None).await.unwrap(), Some(14));
 
 		// Push the merged DAG to 26 steps so spending C (+4 per slot = +8 -> 34 > 32)
 		// is refused even though +4 alone would look like 30 <= 32.
@@ -1034,11 +1206,11 @@ mod tests {
 			live.extend(m.reassign(&[c], 4, true));
 		}
 		// Now: 6 + 5*4 = 26 steps.
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1).await.unwrap(), Some(26));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, None).await.unwrap(), Some(26));
 		// Spending `merged` with 3 outputs (cost = 4, net +3 per slot = +6 -> 32): allowed.
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([merged]), 4).await.unwrap(), Some(32));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([merged]), 4, None).await.unwrap(), Some(32));
 		// Spending `merged` with 4 outputs (cost = 5, net +4 per slot = +8 -> 34): refused!
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([merged]), 5).await.unwrap(), Some(34));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([merged]), 5, None).await.unwrap(), Some(34));
 	}
 
 	/// Lock-output `+1` reserve ensures a lock's subsequent 1-in -> 1-out
@@ -1056,20 +1228,198 @@ mod tests {
 		}
 		let c = live.remove(0);
 		live.extend(m.reassign(&[c], 1, true));
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1).await.unwrap(), Some(29));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, None).await.unwrap(), Some(29));
 
 		// Creating 1 lock + 1 change (outputs = 2, lock_reserve = 1 -> cost = 4):
 		// 29 - 1 + 4 = 32 <= 32: allowed!
 		let target = live[0];
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([target]), 4).await.unwrap(), Some(32));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([target]), 4, None).await.unwrap(), Some(32));
 
 		// Add 1 more step (total 30): now creating 1 lock + 1 change (cost = 4)
 		// projects 30 - 1 + 4 = 33 > 32: refused, whereas a plain 2-output
 		// transfer (cost = 3) projects 30 - 1 + 3 = 32: allowed!
 		let c2 = live.remove(1);
 		live.extend(m.reassign(&[c2], 1, true));
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([target]), 3).await.unwrap(), Some(32));
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([target]), 4).await.unwrap(), Some(33));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([target]), 3, None).await.unwrap(), Some(32));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([target]), 4, None).await.unwrap(), Some(33));
+	}
+
+	/// Persistent open `htlc-2` lock `+1` reserve in `reach_steps`: once a lock
+	/// is created on a 29-step node (actual 31, effective 32 via open lock's
+	/// `after = 2`), a subsequent 1-output transfer on a sibling coin projects
+	/// 33 > 32 and is refused (both while the lock is pending with empty
+	/// record in `swap_lock` and once signed with an `htlc-2` `CoinRecord`).
+	/// Once the lock is claimed (1-in -> 1-out), actual steps = 32 and
+	/// `can_complete` remains true.
+	#[tokio::test]
+	async fn open_htlc2_lock_persists_reserve_across_subsequent_sibling_transfers() {
+		let node = [0xd1; 32];
+		let mut m = MockReads::default();
+		let slots = [m.new_leaf(), m.new_leaf(), m.new_leaf(), m.new_leaf()];
+		// Reach 29 steps: 4 + 6*4 + 1 = 29.
+		let mut live = slots.to_vec();
+		for _ in 0..6 {
+			let c = live.remove(0);
+			live.extend(m.reassign(&[c], 4, true));
+		}
+		let c = live.remove(0);
+		live.extend(m.reassign(&[c], 1, true));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, None).await.unwrap(), Some(29));
+
+		// Create 1 lock + 1 change (actual steps become 31).
+		let target = live.remove(0);
+		let sibling = live[0];
+		let outs = m.reassign(&[target], 2, true);
+		let lock_leaf = outs[0];
+		// Case 1: pending ('recorded') lock — record is empty, tracked via swap_lock.
+		m.open_locks.insert(lock_leaf);
+		assert!(can_complete_walk(&m, &slots, node).await.unwrap(), "node is completable at 31 actual steps");
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, None).await.unwrap(), Some(32),
+			"pending open lock reserves +1 in after (31 actual -> 32 effective)");
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([sibling]), 2, None).await.unwrap(), Some(33),
+			"sibling 1-output transfer cannot steal pending open lock's reserved step (33 > 32)");
+
+		// Case 2: signed lock — leaf.record carries CoinRecord::Transfer with lock.is_some().
+		m.open_locks.clear();
+		m.leaves.get_mut(&lock_leaf).unwrap().record = MockReads::htlc2_lock_record();
+		assert!(can_complete_walk(&m, &slots, node).await.unwrap());
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, None).await.unwrap(), Some(32),
+			"signed open lock reserves +1 in after (31 actual -> 32 effective)");
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([sibling]), 2, None).await.unwrap(), Some(33),
+			"sibling 1-output transfer cannot steal signed open lock's reserved step (33 > 32)");
+		// Non-pure lock ending (2 plain outputs, cost = 3) is also refused (31 - 1 + 3 = 33 > 32).
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([lock_leaf]), 3, None).await.unwrap(), Some(33));
+
+		// Claim the lock (1-in -> 1-out plain): actual steps = 32, can_complete == true!
+		let _claimed = m.reassign(&[lock_leaf], 1, true);
+		assert!(can_complete_walk(&m, &slots, node).await.unwrap(), "claimed lock lands cleanly at 32 steps");
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, None).await.unwrap(), Some(32));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([sibling]), 2, None).await.unwrap(), Some(33));
+	}
+
+	/// Adding a new delegation on replay of an unsigned transfer is checked
+	/// against `RECLAIM_STEPS`: refusing when it would push a completable node
+	/// past 32 steps (including open-lock reserve and multi-input staggered
+	/// replays), allowing when it stays <= 32, and treating an already-stored
+	/// delegation as an idempotent no-op.
+	#[tokio::test]
+	async fn replay_adding_delegation_is_bounded_and_stored_replay_is_idempotent() {
+		let node = [0xd2; 32];
+
+		// 1. Single-input unsigned transfer recorded WITHOUT delegation on a
+		// 30-step node into 4 outputs: replay adding delegation projects 34 > 32.
+		{
+			let mut m = MockReads::default();
+			let slots = [m.new_leaf(), m.new_leaf(), m.new_leaf(), m.new_leaf()];
+			let mut live = slots.to_vec();
+			for _ in 0..6 {
+				let c = live.remove(0);
+				live.extend(m.reassign(&[c], 4, true));
+			}
+			for _ in 0..2 {
+				let c = live.remove(0);
+				live.extend(m.reassign(&[c], 1, true));
+			}
+			// Now 30 steps. Record unsigned 4-output transfer WITHOUT delegation.
+			let x = live.remove(0);
+			let (tid, _outs) = m.reassign_with_tid(&[x], 4, false, false);
+			assert!(!can_complete_walk(&m, &slots, node).await.unwrap(), "un-delegated spend looks uncompletable");
+			let newly = HashSet::from([x]);
+			let after = reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, Some((tid, &newly))).await.unwrap();
+			assert_eq!(after, Some(34), "replay adding delegation must be caught as 34 > 32");
+		}
+
+		// 2. Unsigned transfer recorded WITHOUT delegation creating 1 lock + 1
+		// change on a 30-step node: replay adding delegation projects 33 > 32.
+		{
+			let mut m = MockReads::default();
+			let slots = [m.new_leaf(), m.new_leaf(), m.new_leaf(), m.new_leaf()];
+			let mut live = slots.to_vec();
+			for _ in 0..6 {
+				let c = live.remove(0);
+				live.extend(m.reassign(&[c], 4, true));
+			}
+			for _ in 0..2 {
+				let c = live.remove(0);
+				live.extend(m.reassign(&[c], 1, true));
+			}
+			let x = live.remove(0);
+			let (tid, outs) = m.reassign_with_tid(&[x], 2, false, false);
+			m.open_locks.insert(outs[0]);
+			let newly = HashSet::from([x]);
+			let after = reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, Some((tid, &newly))).await.unwrap();
+			assert_eq!(after, Some(33), "replay adding delegation includes open lock reserve (33 > 32)");
+		}
+
+		// 3. Staggered 2-input unsigned transfer on a 30-step node: input A
+		// already has a delegation stored while input B is added on a later
+		// replay -> total projects 30 - 2 + 4 + 4 = 36 > 32, NOT skipped as
+		// uncompletable!
+		{
+			let mut m = MockReads::default();
+			let slots = [m.new_leaf(), m.new_leaf(), m.new_leaf(), m.new_leaf()];
+			let mut live = slots.to_vec();
+			for _ in 0..6 {
+				let c = live.remove(0);
+				live.extend(m.reassign(&[c], 4, true));
+			}
+			for _ in 0..2 {
+				let c = live.remove(0);
+				live.extend(m.reassign(&[c], 1, true));
+			}
+			let a = live.remove(0);
+			let b = live.remove(0);
+			let (tid, _outs) = m.reassign_with_tid(&[a, b], 3, false, false);
+			// Input A's delegation already stored; now replay supplies B's.
+			m.delegations.insert(a, DelegationRow { transfer_id: tid, signature: [3; 64] });
+			let newly = HashSet::from([b]);
+			let after = reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, Some((tid, &newly))).await.unwrap();
+			assert_eq!(after, Some(36), "staggered 2-input replay must not bypass step check (36 > 32)");
+		}
+
+		// 4. Unsigned transfer on a 28-step node into 4 outputs: replay adding
+		// delegation reaches 32 <= 32 (allowed), and once stored, replaying is
+		// an idempotent no-op with `can_complete == true`.
+		{
+			let mut m = MockReads::default();
+			let slots = [m.new_leaf(), m.new_leaf(), m.new_leaf(), m.new_leaf()];
+			let mut live = slots.to_vec();
+			for _ in 0..6 {
+				let c = live.remove(0);
+				live.extend(m.reassign(&[c], 4, true));
+			}
+			let x = live.remove(0);
+			let (tid, _outs) = m.reassign_with_tid(&[x], 4, false, false);
+			let newly = HashSet::from([x]);
+			let after = reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, Some((tid, &newly))).await.unwrap();
+			assert_eq!(after, Some(32), "replay staying within 32 steps is allowed");
+			// Store the delegation: now already recorded -> idempotent no-op.
+			m.delegations.insert(x, DelegationRow { transfer_id: tid, signature: [3; 64] });
+			assert!(can_complete_walk(&m, &slots, node).await.unwrap());
+			let empty = HashSet::new();
+			assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, Some((tid, &empty))).await.unwrap(), Some(32));
+		}
+	}
+
+	/// Two-argument PostgreSQL advisory lock key derivation sorts and
+	/// deduplicates `i32` keys in strictly ascending order (including negative
+	/// keys from high-bit hashes) under the dedicated `RECLAIM_LOCK_NS`.
+	#[test]
+	fn reclaim_advisory_keys_are_strictly_ascending_and_unique() {
+		assert_eq!(RECLAIM_LOCK_NS, 0x5243_4C4D);
+		let mut hi = [0u8; 32];
+		hi[..4].copy_from_slice(&(-5_i32).to_le_bytes());
+		let mut zero = [0u8; 32];
+		zero[..4].copy_from_slice(&0_i32.to_le_bytes());
+		let mut pos = [0u8; 32];
+		pos[..4].copy_from_slice(&42_i32.to_le_bytes());
+		let mut same_prefix = [0xffu8; 32];
+		same_prefix[..4].copy_from_slice(&42_i32.to_le_bytes());
+
+		let keys = reclaim_advisory_keys(&[pos, zero, hi, same_prefix, zero, hi]);
+		assert_eq!(keys, vec![-5, 0, 42]);
+		assert!(keys.windows(2).all(|w| w[0] < w[1]), "keys must be strictly ascending");
+		assert_eq!(reclaim_advisory_keys(&[]), Vec::<i32>::new());
 	}
 
 	/// An order coin filled via `Orders::fill` whose maker has not yet called
@@ -1089,9 +1439,9 @@ mod tests {
 			let c = live.remove(0);
 			live.extend(m.reassign(&[c], 4, true));
 		}
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1).await.unwrap(), Some(31));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::new(), 1, None).await.unwrap(), Some(31));
 		// Another 2-output move (+2 net -> 33 > 32) is caught even before the maker delegates!
-		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([live[0]]), 3).await.unwrap(), Some(33));
+		assert_eq!(reclaim_steps_after_walk(&m, &slots, node, &HashSet::from([live[0]]), 3, None).await.unwrap(), Some(33));
 	}
 
 	/// `NodeStepLocks` acquires stripes in sorted ascending deduplicated order

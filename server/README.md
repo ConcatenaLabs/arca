@@ -1000,12 +1000,14 @@ is the same transfer. Without one, the node the coin rests on comes back only
 at its batch's expiry. Every output is named, so no co-receiver (the payer's
 change, a swap's other side) can release the node alone (see Reclaim, under
 The watcher). For every currently completable RECLAIM-D lowest node that a
-delegating input rests on, the server checks that co-signing the transfer
-keeps the node's consent tree within `RECLAIM_STEPS` (32) steps across all of
-its slots, reserving one extra step for each `htlc-2` lock output so its claim
+delegating input rests on, the server checks (under node-scoped locks and in
+the recording transaction) that co-signing the transfer keeps the node's
+consent tree within `RECLAIM_STEPS` (32) steps across all of its slots,
+reserving one extra step for each open or created `htlc-2` lock so its claim
 or refund fits, and refuses with `depth_limit` (422) when it would exceed the
-limit; transfers that end an `htlc-2` lock and already-recorded replays are
-exempt.
+limit; a pure one-output ending of `htlc-2` lock(s) that creates no lock output
+is exempt from the step check, and a delegation added on an unsigned replay is
+checked against the same limit while already-recorded delegations are no-ops.
 
 The transfer is then recorded, inputs spent, before the operator key signs
 anything, so the server never signs a spend it has not durably recorded and

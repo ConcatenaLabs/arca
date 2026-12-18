@@ -282,19 +282,30 @@ impl Store {
 		r.map(|r| fill_row(&r)).transpose()
 	}
 
-	/// Records a fill before anything of it is signed: its transfer (as
-	/// [`Store::record_transfer`] records one), the order coin spent by it,
-	/// and its row, all or nothing. Refuses an order coin that is not live
-	/// or already spent, by this fill or another.
+	/// Records a fill before anything of it is signed: first acquires the
+	/// two-argument RECLAIM-D node advisory locks and runs the final
+	/// in-transaction step-bound check when `steps.check` is set, then records
+	/// its transfer (as [`Store::record_transfer`] records one), the order
+	/// coin spent by it, its row, and its taker delegations, all or nothing.
+	/// Refuses an order coin that is not live or already spent, by this fill
+	/// or another.
 	#[allow(clippy::too_many_arguments)]
-	pub async fn record_order_fill<F>(&self, transfer_id: &[u8; 32], reassignment: &NewReassignment, admit: F,
-		inputs: &[NewTransferInput], outputs: &[NewTransferOutput], messages: &[super::SignerMessage], fill: &NewOrderFill)
-		-> Result<(), StoreError>
+	pub(crate) async fn record_order_fill<F>(&self, transfer_id: &[u8; 32], reassignment: &NewReassignment, admit: F,
+		inputs: &[NewTransferInput], outputs: &[NewTransferOutput], messages: &[super::SignerMessage], fill: &NewOrderFill,
+		delegations: &[([u8; 32], [u8; 64])], steps: &super::ReclaimStepCheck<'_>) -> Result<(), StoreError>
 	where
 		F: FnOnce(&[(Vec<u8>, Vec<u8>)]) -> Result<(), String>,
 	{
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		super::delegations::lock_reclaim_nodes(&t, steps.lock_nodes).await?;
+		if let Some((coins, cost)) = steps.check {
+			if !coins.is_empty() {
+				if let Some(v) = crate::delegations::check_reclaim_steps_on(&t, coins, cost).await? {
+					return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+				}
+			}
+		}
 		let spent = t.execute("UPDATE leaf SET state = 'spent', spent_by = $2, updated_at = now() WHERE leaf_id = $1 AND state = 'live'",
 			&[&&fill.order_leaf[..], &&transfer_id[..]]).await?;
 		if spent != 1 {
@@ -313,6 +324,7 @@ impl Store {
 			}
 			return Err(e.into());
 		}
+		super::delegations::insert_delegations_in(&t, transfer_id, delegations).await?;
 		t.commit().await?;
 		Ok(())
 	}
