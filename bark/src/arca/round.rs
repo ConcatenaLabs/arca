@@ -2466,6 +2466,20 @@ impl Wallet {
 		if st["round"]["txid"].as_str() != Some(round.as_str()) {
 			return Ok(None);
 		}
+		// A restored participation settles only once its round is final in the
+		// chain: provisional or rolled-back `participation_news` must not settle
+		// given coins while new leaves would still be `pending`.
+		let is_restored = self.store.participation(pid)?
+			.and_then(|p| serde_json::from_str::<Value>(&p.1).ok())
+			.is_some_and(|b| b["restored"] == json!(true));
+		if is_restored {
+			let rtx = Txid::from_str(&round).map_err(|e| Error::Store(e.to_string()))?;
+			let finality = self.chain.finality(&rtx)?;
+			if !finality.is_final() {
+				return Ok(Some(json!({"participation": pid, "state": "forfeiting", "round": round,
+					"note": format!("the round is {}; the wallet waits for finality before settling", finality.word())})));
+			}
+		}
 		// The unlock hash the wallet's new leaves carry, as it validated them
 		// (a distribution's claim leaves, for a distribution).
 		let mut unlock = None;
@@ -3034,10 +3048,11 @@ impl Wallet {
 		}
 		let opened = |round: &str, h: &str| -> Vec<usize> { opening.get(&(round, h.to_string())).cloned().unwrap_or_default() };
 		let state_of: std::collections::HashMap<&str, &str> = coins.iter().map(|c| (c.leaf_id.as_str(), c.state.as_str())).collect();
-		for (pid, _, given, _, state, _, pround) in self.store.participations_not_in(&["submitting", "withdrawn", "refused"])? {
+		for (pid, body, given, _, state, _, pround) in self.store.participations_not_in(&["submitting", "withdrawn", "refused"])? {
 			if matches!(state.as_str(), "submitting" | "withdrawn" | "refused") {
 				continue;
 			}
+			let is_restored = serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true));
 			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
 			// Its rounds, each with the unlock hash its forfeits name.
 			let mut rounds: BTreeMap<String, String> = BTreeMap::new();
@@ -3082,6 +3097,13 @@ impl Wallet {
 					continue;
 				}
 			}
+			if !already && is_restored {
+				// Restored participations settle only through paths that verify
+				// every wanted leaf and offboard and apply per-coin `spent` /
+				// `handed` rules (`try_complete_from_held_leaves`,
+				// `rebuild_participation`).
+				continue;
+			}
 			let Some((_, preimage, _)) = NewRecord::of_coin(&Self::record_of(leaves[0])?) else { continue };
 			let other_round_leaves: BTreeSet<String> = rounds.iter().filter(|(j, _)| *j != k)
 				.flat_map(|(j, h)| opened(j, h).into_iter().map(|i| coins[i].leaf_id.clone()))
@@ -3097,13 +3119,20 @@ impl Wallet {
 				let why = format!("round {} of participation {} is final in the chain: the participation stands in it, and its leaves of \
 					any other round it was in are out of the chain", k, pid);
 				let given = given.clone();
+				let unlock = hex(&sha256::Hash::hash(&preimage).to_byte_array());
 				let leaves_ids: Vec<(String, [u8; 32])> = leaves.iter().map(|c| (c.leaf_id.clone(), c.owner_nonce)).collect();
 				self.store.atomically(|s| {
 					s.set_participation_news(&pid, &news.to_string())?;
 					s.set_participation(&pid, "released", Some(&hex(&preimage)), Some(k))?;
 					for l in &given {
-						if s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
-							s.set_coin_spent(l, &format!("participation {}", pid))?;
+						let own = s.forfeits_of(l)?.iter().any(|f| f.participation == pid && &f.round == k && f.unlock_hash == unlock);
+						if !s.is_coin_superseded(l)? && s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
+							if own {
+								s.set_coin_spent(l, &format!("participation {}", pid))?;
+							} else {
+								s.set_coin_state(l, HANDED, &format!("participation {}: its new leaves in round {} stand without a forfeit of the \
+									wallet's own of this coin; held as given, and exitable", pid, k))?;
+							}
 						}
 						for f in s.forfeits_of(l)? {
 							if f.participation == pid && &f.round == k && f.state == "void" {
