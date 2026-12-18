@@ -39,8 +39,9 @@ challenge_ttl_seconds = 120
 # library. Changed only by a restart.
 holding_back_unauthenticated = false
 
-# How often a round is built while participations wait, in seconds. 0 builds
-# none on a timer.
+# Least time between automatic rounds, in seconds. Rounds build right after a
+# new block becomes final, with a timer fallback when no block arrives; 0
+# disables automatic rounds.
 round_interval_seconds = 60
 
 # Whether swaps and fills may move each owner's coin into a checkpoint that

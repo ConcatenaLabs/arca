@@ -305,10 +305,11 @@ pub struct Params {
 	/// before it is broadcast; a take whose forfeits do not come is voided,
 	/// and the round built again without it.
 	pub fill_forfeit_window_seconds: u32,
-	/// The seconds between the runner's rounds while participations wait
-	/// (`round_interval_seconds`), published so a wallet with a take
-	/// pending wakes before its round is built; 0 when the runner builds
-	/// rounds only when it is asked to.
+	/// The minimum spacing in seconds between block-triggered rounds while
+	/// participations wait (`round_interval_seconds`), with a bounded
+	/// fallback grace when no block becomes final, published so a wallet with
+	/// a take pending wakes before its round is built; 0 when the runner
+	/// builds rounds only when it is asked to.
 	pub round_interval_seconds: u64,
 	/// The credit window of every `channel-1` leaf the operator makes: how
 	/// long, after a channel settles on the chain, its owner has to claim a
