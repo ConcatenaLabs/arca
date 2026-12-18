@@ -355,6 +355,28 @@ impl Store {
 		Ok(r.get::<_, Option<i64>>(0).map(|h| h.max(0) as u64))
 	}
 
+	/// The highest block at `max_height` or below, and with `anchor_height` at
+	/// `max_anchor` or below when given: `(height, hash)`.
+	pub async fn highest_block_within(&self, max_height: u64, max_anchor: Option<u64>)
+		-> Result<Option<(u64, [u8; 32])>, StoreError>
+	{
+		let conn = self.conn().await?;
+		let row = match max_anchor {
+			Some(a) => conn.query_opt(
+				"SELECT height, hash FROM block WHERE height <= $1 AND anchor_height <= $2 ORDER BY height DESC LIMIT 1",
+				&[&i64_of(max_height), &i64_of(a)],
+			).await?,
+			None => conn.query_opt(
+				"SELECT height, hash FROM block WHERE height <= $1 ORDER BY height DESC LIMIT 1",
+				&[&i64_of(max_height)],
+			).await?,
+		};
+		match row {
+			Some(r) => Ok(Some((r.get::<_, i64>(0) as u64, array32(r.get(1), "block hash")?))),
+			None => Ok(None),
+		}
+	}
+
 	/// Watches `txid` for `kind`. Watching it again changes nothing.
 	pub async fn watch_tx(&self, txid: &[u8; 32], kind: &str) -> Result<(), StoreError> {
 		let conn = self.conn().await?;

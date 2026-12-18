@@ -69,8 +69,10 @@ pub struct Config {
 	/// its own wallets and services are still on such a library.
 	#[serde(default)]
 	pub holding_back_unauthenticated: bool,
-	/// How often a round is built when participations wait, in seconds; 0
-	/// builds none on a timer (a round is then built by `Rounds::run_round`).
+	/// Least time between automatic rounds, in seconds; rounds build right
+	/// after a new block becomes final, with a timer fallback when no block
+	/// arrives. 0 disables automatic rounds (a round is then built by
+	/// `Rounds::run_round`).
 	#[serde(default = "default_round_interval")]
 	pub round_interval_seconds: u64,
 	pub node: NodeConfig,
