@@ -37,11 +37,14 @@
 //! parent ([`BlockSeen`]). Each block's bytes are checked against the hash
 //! asked before anything of it is kept. The wallet keeps the summaries in its
 //! store too (`chain_seen`), so a new session (a page reloaded, a command of
-//! its own process) reads only the blocks it has not seen. Which blocks are in
-//! the active chain is read in each view, from the hash at the top of the
-//! chain down through each block's parent, so a summary of a block a
-//! reorganisation took out, of any depth, is never used. At most
-//! [`SEEN_MOST`] are kept, the lowest heights dropped first.
+//! its own process) reads only the blocks it has not seen. When every block
+//! up to the view's tip is already in memory, a search walks that chain from
+//! the tip down through each block's parent with no extra RPCs; otherwise it
+//! advances from the start height in [`BATCH_MOST`]-block windows, verifying
+//! parent-hash continuity across windows and stopping as soon as it is
+//! answered, so a summary of a block a reorganisation took out, of any depth,
+//! is never used. At most [`SEEN_MOST`] are kept, the lowest heights dropped
+//! first.
 //!
 //! **The view.** Every answer the wallet reads of the chain is fixed by three
 //! things: the tip of the active chain (`bestblockhash`), the node's view of
@@ -710,6 +713,28 @@ fn not_found(e: &RpcError) -> bool {
 /// publishes none ([`ChainSource::follow_anchor_depth`]).
 pub fn anchor_depth_of(published: Option<u64>) -> u64 {
 	published.unwrap_or(ANCHOR_DEPTH)
+}
+
+/// Maximum windowed walk attempts before falling back to a single
+/// [`ChainSource::seen_range`] call when consecutive windows encounter
+/// mid-search reorganisations.
+const WINDOW_ATTEMPTS: usize = 2;
+
+/// Control flow returned by a [`ChainSource::walk_seen_windows`] visitor.
+enum WalkStep {
+	Continue,
+	Done,
+}
+
+/// Outcome of an anchored windowed walk ([`ChainSource::walk_seen_windows_anchored`]).
+enum AnchoredWalk<S> {
+	/// Every visited block belongs to one unbroken chain hanging from the
+	/// required anchor (when one is given).
+	Complete(S, Option<(u64, BlockHash)>),
+	/// No block was present at or above `from` (the chain shortened mid-view).
+	Empty,
+	/// The first block at `from` did not hang from the required anchor.
+	AnchorMismatch,
 }
 
 impl ChainSource {
@@ -2027,29 +2052,37 @@ impl ChainSource {
 
 	/// Which of `scripts` an output of the active chain from `from_height` up,
 	/// or of the mempool, pays: the index of the chain the lineage check asks.
+	/// Stops as soon as every requested script has been seen, and checks the
+	/// mempool only when some scripts remain unseen on-chain.
 	pub fn scripts_seen(&self, scripts: &BTreeSet<Script>, from_height: u64) -> Result<BTreeSet<Script>, Error> {
-		let mut seen = BTreeSet::new();
 		if scripts.is_empty() {
-			return Ok(seen);
+			return Ok(BTreeSet::new());
 		}
-		let tip = self.tip()?.height;
-		let digests: BTreeSet<u64> = scripts.iter().map(script_digest).collect();
-		for (_, hash, b) in self.seen_range(from_height, tip)? {
-			if !digests.iter().any(|d| b.may_pay(*d)) {
-				continue;
-			}
-			for tx in self.raw_block(&hash).map_err(node)?.txdata {
-				for o in tx.output {
-					if scripts.contains(&o.script_pubkey) {
-						seen.insert(o.script_pubkey);
+		let digests: Vec<(u64, &Script)> = scripts.iter().map(|s| (script_digest(s), s)).collect();
+		let (mut seen, _) = self.walk_seen_windows(from_height, BTreeSet::new, |seen, window| {
+			for (_, hash, b) in window {
+				if !digests.iter().any(|(d, s)| !seen.contains(*s) && b.may_pay(*d)) {
+					continue;
+				}
+				for tx in self.raw_block(hash).map_err(node)?.txdata {
+					for o in tx.output {
+						if scripts.contains(&o.script_pubkey) {
+							seen.insert(o.script_pubkey);
+						}
 					}
 				}
+				if seen.len() == scripts.len() {
+					return Ok(WalkStep::Done);
+				}
 			}
-		}
-		for tx in self.mempool_txs()? {
-			for o in &tx.output {
-				if scripts.contains(&o.script_pubkey) {
-					seen.insert(o.script_pubkey.clone());
+			Ok(WalkStep::Continue)
+		})?;
+		if seen.len() < scripts.len() {
+			for tx in self.mempool_txs()? {
+				for o in &tx.output {
+					if scripts.contains(&o.script_pubkey) {
+						seen.insert(o.script_pubkey.clone());
+					}
 				}
 			}
 		}
@@ -2065,15 +2098,18 @@ impl ChainSource {
 
 	/// [`Self::find_payment`] of each of `wanted` (an output, and the height
 	/// it is looked for from), in one pass over the blocks: from the lowest
-	/// of those heights to the tip, each block read and decoded once for all
-	/// of them, ending as soon as every one is found. Each answer is the one
-	/// [`Self::find_payment`] gives for it alone: the first transaction from
-	/// its own height up that pays it.
+	/// of those heights up in [`BATCH_MOST`]-block windows, each block read
+	/// and decoded once for all of them, ending as soon as every one is found.
+	/// Each answer is the one [`Self::find_payment`] gives for it alone: the
+	/// first transaction from its own height up that pays it.
 	pub fn find_payments(&self, wanted: &[(TxOut, u64)]) -> Result<Vec<Option<(Transaction, u64)>>, Error> {
-		let mut found = vec![None; wanted.len()];
-		let Some(from) = wanted.iter().map(|(_, h)| *h).min() else { return Ok(found) };
-		let tip = self.tip()?.height;
-		self.payments_in(wanted, self.seen_range(from, tip)?, &mut found)?;
+		let Some(from) = wanted.iter().map(|(_, h)| *h).min() else { return Ok(vec![]) };
+		let (by_script, by_digest) = Self::index_wanted(wanted);
+		let ((found, _), _) = self.walk_seen_windows(
+			from,
+			|| (vec![None; wanted.len()], wanted.len()),
+			|(found, left), window| self.payments_in_indexed(wanted, &by_script, &by_digest, window, found.as_mut_slice(), left),
+		)?;
 		Ok(found)
 	}
 
@@ -2111,60 +2147,87 @@ impl ChainSource {
 		-> Result<(Option<(Transaction, u64)>, Option<(u64, BlockHash)>), Error>
 	{
 		let wanted = [(output.clone(), from_height)];
-		let mut found = vec![None];
-		let tip = self.tip()?.height;
+		let (by_script, by_digest) = Self::index_wanted(&wanted);
+		let tip = self.tip()?;
 		if let Some((h, hash)) = after.filter(|(h, _)| *h >= from_height) {
-			let range = self.seen_range(h + 1, tip)?;
-			match range.first() {
+			if h >= tip.height {
 				// Nothing above it: the block itself must still stand.
-				None if self.block_hash(h)? == Some(hash) => return Ok((None, Some((h, hash)))),
-				Some((lo, _, b)) if *lo == h + 1 && b.prev == hash => {
-					let top = range.last().map(|(h, hash, _)| (*h, *hash));
-					self.payments_in(&wanted, range, &mut found)?;
-					return Ok((found.pop().flatten(), top));
-				},
-				_ => {},
+				if self.block_hash(h)? == Some(hash) {
+					return Ok((None, Some((h, hash))));
+				}
+			} else {
+				let res = self.walk_seen_windows_anchored(
+					h + 1,
+					Some((h, hash)),
+					|| (vec![None], 1usize),
+					|(found, left), window| self.payments_in_indexed(&wanted, &by_script, &by_digest, window, found.as_mut_slice(), left),
+				)?;
+				match res {
+					AnchoredWalk::Complete((mut found, _), top) => return Ok((found.pop().flatten(), top)),
+					AnchoredWalk::Empty if self.block_hash(h)? == Some(hash) => return Ok((None, Some((h, hash)))),
+					AnchoredWalk::Empty | AnchoredWalk::AnchorMismatch => {},
+				}
 			}
 		}
-		let range = self.seen_range(from_height, tip)?;
-		let top = range.last().map(|(h, hash, _)| (*h, *hash));
-		self.payments_in(&wanted, range, &mut found)?;
+		let ((mut found, _), top) = self.walk_seen_windows(
+			from_height,
+			|| (vec![None], 1usize),
+			|(found, left), window| self.payments_in_indexed(&wanted, &by_script, &by_digest, window, found.as_mut_slice(), left),
+		)?;
 		Ok((found.pop().flatten(), top))
 	}
 
-	/// The first payment of each of `wanted` in the blocks of `range` (lowest
-	/// first), into `found`.
-	fn payments_in(&self, wanted: &[(TxOut, u64)], range: Vec<(u64, BlockHash, Arc<BlockSeen>)>, found: &mut [Option<(Transaction, u64)>]) -> Result<(), Error> {
+	/// Groups `wanted` indices by script and by script digest for fast lookup
+	/// across every window of a payment search.
+	fn index_wanted(wanted: &[(TxOut, u64)]) -> (HashMap<&Script, Vec<usize>>, HashMap<u64, Vec<usize>>) {
 		let mut by_script: HashMap<&Script, Vec<usize>> = HashMap::new();
 		let mut by_digest: HashMap<u64, Vec<usize>> = HashMap::new();
 		for (i, (o, _)) in wanted.iter().enumerate() {
 			by_script.entry(&o.script_pubkey).or_default().push(i);
 			by_digest.entry(script_digest(&o.script_pubkey)).or_default().push(i);
 		}
-		let mut left = found.iter().filter(|f| f.is_none()).count();
+		(by_script, by_digest)
+	}
+
+	/// The first payment of each of `wanted` in the blocks of `range` (lowest
+	/// first), into `found`, returning [`WalkStep::Done`] once every wanted
+	/// output has been found (`*left == 0`).
+	fn payments_in_indexed(
+		&self,
+		wanted: &[(TxOut, u64)],
+		by_script: &HashMap<&Script, Vec<usize>>,
+		by_digest: &HashMap<u64, Vec<usize>>,
+		range: &[(u64, BlockHash, Arc<BlockSeen>)],
+		found: &mut [Option<(Transaction, u64)>],
+		left: &mut usize,
+	) -> Result<WalkStep, Error> {
+		if *left == 0 {
+			return Ok(WalkStep::Done);
+		}
 		for (h, hash, b) in range {
+			let h = *h;
 			// A script that one of them pays is in this block: the block is
 			// decoded and its outputs compared in full, in order.
 			if !by_digest.iter().any(|(d, ix)| ix.iter().any(|&i| found[i].is_none() && h >= wanted[i].1) && b.may_pay(*d)) {
 				continue;
 			}
-			let block = self.raw_block(&hash).map_err(node)?;
+			let block = self.raw_block(hash).map_err(node)?;
 			for tx in &block.txdata {
 				for o in &tx.output {
 					let Some(ix) = by_script.get(&o.script_pubkey) else { continue };
 					for &i in ix {
 						if found[i].is_none() && h >= wanted[i].1 && *o == wanted[i].0 {
 							found[i] = Some((tx.clone(), h));
-							left -= 1;
+							*left -= 1;
 						}
 					}
 				}
 			}
-			if left == 0 {
-				break;
+			if *left == 0 {
+				return Ok(WalkStep::Done);
 			}
 		}
-		Ok(())
+		Ok(WalkStep::Continue)
 	}
 
 	/// The transaction that spends `outpoint`, in the mempool or in a block
@@ -2184,18 +2247,158 @@ impl ChainSource {
 			Some((_, h)) => from_height.max(h),
 			None => from_height,
 		};
-		let tip = self.tip()?.height;
 		let wanted = outpoint_digest(outpoint);
-		for (h, hash, b) in self.seen_range(from, tip)? {
-			if !b.may_spend(wanted) {
-				continue;
+		let (found, _) = self.walk_seen_windows(from, || None, |found, window| {
+			for (h, hash, b) in window {
+				if !b.may_spend(wanted) {
+					continue;
+				}
+				// A digest that matched by chance: the block holds no such spend.
+				if let Some(tx) = self.raw_block(hash).map_err(node)?.txdata.into_iter().find(|tx| spends(tx)) {
+					*found = Some((tx, Some(*h)));
+					return Ok(WalkStep::Done);
+				}
 			}
-			// A digest that matched by chance: the block holds no such spend.
-			if let Some(tx) = self.raw_block(&hash).map_err(node)?.txdata.into_iter().find(|tx| spends(tx)) {
-				return Ok(Some((tx, Some(h))));
+			Ok(WalkStep::Continue)
+		})?;
+		Ok(found)
+	}
+
+	/// Returns the verified chain `from..=top_height` ending at `top_hash`
+	/// directly from [`Memo::seen`] when every block in the stretch is already
+	/// cached in memory, making zero RPCs and zero block decodes.
+	fn cached_seen_range(&self, from: u64, top_height: u64, top_hash: BlockHash) -> Option<Vec<(u64, BlockHash, Arc<BlockSeen>)>> {
+		if from > top_height {
+			return Some(vec![]);
+		}
+		let m = self.memo.lock().expect("the chain memo");
+		let Some(need) = (top_height - from).checked_add(1) else {
+			return None;
+		};
+		if (m.seen.len() as u64) < need {
+			return None;
+		}
+		let mut out = Vec::with_capacity(need as usize);
+		let mut h = top_height;
+		let mut hash = top_hash;
+		loop {
+			let b = m.seen.get(&hash)?.clone();
+			let prev = b.prev;
+			out.push((h, hash, b));
+			if h == from {
+				break;
+			}
+			hash = prev;
+			h -= 1;
+		}
+		out.reverse();
+		Some(out)
+	}
+
+	/// Walks the active chain from `from` up to the tip in bottom-up windows
+	/// of at most [`BATCH_MOST`] blocks, stopping as soon as `visit` returns
+	/// [`WalkStep::Done`]. Reuses [`Memo::seen`] directly with zero extra RPCs
+	/// when `from..=tip` is already cached; otherwise verifies parent-hash
+	/// continuity across window boundaries and restarts cleanly on a mid-search
+	/// reorganisation (bounded by [`WINDOW_ATTEMPTS`] before falling back to a
+	/// single [`Self::seen_range`] call).
+	fn walk_seen_windows<S>(
+		&self,
+		from: u64,
+		make_state: impl Fn() -> S,
+		visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
+	) -> Result<(S, Option<(u64, BlockHash)>), Error> {
+		match self.walk_seen_windows_anchored(from, None, make_state, visit)? {
+			AnchoredWalk::Complete(state, top) => Ok((state, top)),
+			AnchoredWalk::Empty | AnchoredWalk::AnchorMismatch => unreachable!("unanchored walk always completes"),
+		}
+	}
+
+	fn walk_seen_windows_anchored<S>(
+		&self,
+		from: u64,
+		anchor: Option<(u64, BlockHash)>,
+		make_state: impl Fn() -> S,
+		mut visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
+	) -> Result<AnchoredWalk<S>, Error> {
+		for _ in 0..WINDOW_ATTEMPTS {
+			let mut state = make_state();
+			let tip = self.tip()?;
+			if from > tip.height {
+				return Ok(if anchor.is_some() { AnchoredWalk::Empty } else { AnchoredWalk::Complete(state, None) });
+			}
+			if let Some(range) = self.cached_seen_range(from, tip.height, tip.hash) {
+				if let Some((ah, ahash)) = anchor {
+					match range.first() {
+						None => return Ok(AnchoredWalk::Empty),
+						Some((first_h, _, first_b)) if *first_h == ah + 1 && first_b.prev == ahash => {},
+						Some(_) => return Ok(AnchoredWalk::AnchorMismatch),
+					}
+				}
+				let top = range.last().map(|(h, hash, _)| (*h, *hash));
+				if !range.is_empty() {
+					let _ = visit(&mut state, &range)?;
+				}
+				return Ok(AnchoredWalk::Complete(state, top));
+			}
+			let mut lo = from;
+			let mut prev_top: Option<(u64, BlockHash)> = None;
+			let mut broke = false;
+			while lo <= tip.height {
+				let hi = lo.saturating_add(BATCH_MOST as u64 - 1).min(tip.height);
+				let window = self.seen_range(lo, hi)?;
+				let Some((first_h, _, first_b)) = window.first() else {
+					if prev_top.is_none() && anchor.is_some() {
+						return Ok(AnchoredWalk::Empty);
+					}
+					break;
+				};
+				if let Some((prev_h, prev_hash)) = prev_top {
+					if *first_h != prev_h + 1 || first_b.prev != prev_hash {
+						broke = true;
+						break;
+					}
+				} else if let Some((ah, ahash)) = anchor {
+					if *first_h != ah + 1 || first_b.prev != ahash {
+						if hi == tip.height && window.last().is_some_and(|(wh, whash, _)| *wh == tip.height && *whash != tip.hash) {
+							self.drop_view();
+						}
+						return Ok(AnchoredWalk::AnchorMismatch);
+					}
+				} else if *first_h != lo {
+					broke = true;
+					break;
+				}
+				let win_top = window.last().map(|(h, hash, _)| (*h, *hash));
+				prev_top = win_top;
+				if matches!(visit(&mut state, &window)?, WalkStep::Done) {
+					return Ok(AnchoredWalk::Complete(state, prev_top));
+				}
+				if win_top.is_none_or(|(h, _)| h < hi) || hi == tip.height {
+					break;
+				}
+				lo = hi + 1;
+			}
+			if !broke {
+				return Ok(AnchoredWalk::Complete(state, prev_top));
+			}
+			self.drop_view();
+		}
+		let mut state = make_state();
+		let tip = self.tip()?;
+		let range = self.seen_range(from, tip.height)?;
+		if let Some((ah, ahash)) = anchor {
+			match range.first() {
+				None => return Ok(AnchoredWalk::Empty),
+				Some((first_h, _, first_b)) if *first_h == ah + 1 && first_b.prev == ahash => {},
+				Some(_) => return Ok(AnchoredWalk::AnchorMismatch),
 			}
 		}
-		Ok(None)
+		let top = range.last().map(|(h, hash, _)| (*h, *hash));
+		if !range.is_empty() {
+			let _ = visit(&mut state, &range)?;
+		}
+		Ok(AnchoredWalk::Complete(state, top))
 	}
 
 	/// The blocks of the active chain from `from` to `to` (the tip at most),
@@ -2207,9 +2410,15 @@ impl ChainSource {
 	/// [`BATCH_MOST`] at a time, where the node takes a batch.
 	pub(crate) fn seen_range(&self, from: u64, to: u64) -> Result<Vec<(u64, BlockHash, Arc<BlockSeen>)>, Error> {
 		let mut out = vec![];
-		let to = to.min(self.tip()?.height);
+		let tip = self.tip()?;
+		let to = to.min(tip.height);
 		if from > to {
 			return Ok(out);
+		}
+		if to == tip.height {
+			if let Some(cached) = self.cached_seen_range(from, tip.height, tip.hash) {
+				return Ok(cached);
+			}
 		}
 		// The node's chain may be shorter than the view's tip (a
 		// reorganisation since the look): start at the highest height it
@@ -4530,9 +4739,14 @@ mod test {
 		let points = vec![("fan:0", OutPoint::new(fan.txid(), 0)), ("fan:1", OutPoint::new(fan.txid(), 1))];
 		assert!(first.spender(&OutPoint::new(fan.txid(), 0), 0).unwrap().is_some());
 		assert!(first.find_payment(&paid, 0).unwrap().is_some());
-		let (rows, below) = first.seen_to_keep();
 		let tip = first.tip().unwrap().height;
-		println!("kept: {} blocks of a chain of {}", rows.len(), tip + 1);
+		let early_seen = first.memo.lock().unwrap().seen.len();
+		assert!(early_seen <= BATCH_MOST + 1, "early spender and find_payment stop in the first window: saw {} of {}", early_seen, tip + 1);
+		// Searching an absent output walks the remaining windows to tip so the
+		// kept index covers the full chain before persisting to the store.
+		assert!(first.find_payment(&outs[1].1, 0).unwrap().is_none());
+		let (rows, below) = first.seen_to_keep();
+		println!("kept: {} blocks of a chain of {} (first window saw {})", rows.len(), tip + 1, early_seen);
 		assert_eq!(rows.len() as u64, tip + 1, "every block the searches read, once");
 		assert!(below.is_none());
 		assert!(first.seen_to_keep().0.is_empty(), "each block is handed over once");
@@ -5243,5 +5457,487 @@ mod test {
 			println!("session {}: resumed search {:?}; block-by-block from height {} {:?}", n, resumed, from_height, whole);
 			assert_eq!(resumed, whole, "session {}: the resumed search must find the claim's payment the whole search finds", n);
 		}
+	}
+
+	/// Build a valid synthetic Sequentia chain of `len` blocks (heights
+	/// `start_height..start_height + len`) hanging from `prev`, with optional
+	/// extra transactions at given heights and `salt` in the header time to
+	/// distinguish forks.
+	fn make_synthetic_chain(
+		start_height: u64,
+		len: u64,
+		mut prev: BlockHash,
+		salt: u32,
+		extra_txs: &HashMap<u64, Vec<Transaction>>,
+	) -> Vec<(u64, BlockHash, String)> {
+		use elements::hashes::Hash;
+		let mut out = Vec::with_capacity(len as usize);
+		for i in 0..len {
+			let h = start_height + i;
+			let mut coinbase_script = vec![0x01, (salt & 0xff) as u8];
+			coinbase_script.extend_from_slice(&h.to_le_bytes());
+			let coinbase = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::null(),
+					script_sig: Script::from(coinbase_script),
+					sequence: elements::Sequence::MAX,
+					..Default::default()
+				}],
+				output: vec![TxOut::default()],
+			};
+			let mut txdata = vec![coinbase];
+			if let Some(txs) = extra_txs.get(&h) {
+				txdata.extend(txs.iter().cloned());
+			}
+			let mut block = Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: salt.wrapping_mul(100_000).wrapping_add(h as u32),
+					height: h as u32,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+				},
+				txdata,
+			};
+			block.header.merkle_root = merkle_root(&block).expect("coinbase present");
+			let hash = block.block_hash();
+			let hex = elements::encode::serialize_hex(&block);
+			out.push((h, hash, hex));
+			prev = hash;
+		}
+		out
+	}
+
+	/// Bottom-up 64-block windowed chain searches stop in the first window
+	/// containing the spend, payment, or scripts, and reuse a warm `seen`
+	/// cache with zero extra `getblockhash` RPCs and zero block decodes.
+	#[test]
+	fn windowed_search_stops_early_and_warm_cache_uses_zero_extra_rpcs() {
+		let _serial = serial();
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1", "-par=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		let open = || {
+			gap();
+			let c = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+			c.new_command();
+			c
+		};
+		let node = r.node.client();
+		let op_true = Script::from(vec![0x51]);
+		let setup = open();
+		let genesis = setup.genesis().unwrap();
+		let block = setup.raw_block(&genesis).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 100_000_000)).expect("free coins");
+		let (asset, value) = (coin.asset.explicit().unwrap(), coin.value.explicit().unwrap());
+		let mine = |n: u64| for _ in 0..n { r.produce_block().unwrap(); };
+		const V: u64 = 1_000_000;
+		let fee = 10_000;
+		let fan = spending_tx(&[(free, u32::MAX)], vec![
+			explicit_out(asset, V, test_script(0x71)),
+			explicit_out(asset, V, test_script(0x72)),
+			explicit_out(asset, V, test_script(0x73)),
+			explicit_out(asset, V, test_script(0x74)),
+			explicit_out(asset, V, test_script(0x75)),
+			explicit_out(asset, value - 5 * V - fee, op_true.clone()),
+			TxOut::new_fee(fee, asset),
+		]);
+		node.send_raw_transaction(&fan).unwrap();
+		mine(1);
+		let h_fan = node.block_count().unwrap();
+		mine(3);
+		// Early spend/payment (~4 blocks above h_fan): sits in window 1.
+		let out1 = explicit_out(asset, V - fee, test_script(0x76));
+		let pay1 = spending_tx(&[(OutPoint::new(fan.txid(), 0), u32::MAX)], vec![out1.clone(), TxOut::new_fee(fee, asset)]);
+		// Also pay out2 early (below its own from_height later) to prove per-output from_height filtering.
+		let out2 = explicit_out(asset, V - fee, test_script(0x77));
+		let pay2_early = spending_tx(&[(OutPoint::new(fan.txid(), 1), u32::MAX)], vec![out2.clone(), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&pay1).unwrap();
+		node.send_raw_transaction(&pay2_early).unwrap();
+		mine(1);
+		let h_pay1 = node.block_count().unwrap();
+		assert_eq!(h_pay1, h_fan + 4);
+
+		// Mine past window 1, then confirm pay2 in window 2.
+		mine(BATCH_MOST as u64 + 10);
+		let h_after = node.block_count().unwrap();
+		let hash_after = node.block_hash(h_after).unwrap();
+		mine(4);
+		let pay2 = spending_tx(&[(OutPoint::new(fan.txid(), 2), u32::MAX)], vec![out2.clone(), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&pay2).unwrap();
+		mine(1);
+		let h_pay2 = node.block_count().unwrap();
+		assert_eq!(h_pay2, h_after + 5);
+
+		// Mine >= 200 blocks on top so tip is far above both pay1 and pay2.
+		mine(210);
+		let tip_h = node.block_count().unwrap();
+		let tip_hash = node.block_hash(tip_h).unwrap();
+		assert!(tip_h >= h_pay2 + 200);
+
+		let mut bound_failures: Vec<String> = vec![];
+		let mut check_bound = |cond: bool, msg: String| {
+			if !cond {
+				bound_failures.push(msg);
+			}
+		};
+
+		// 1. Fresh process early stop: spender.
+		let s_sp = open();
+		let sp = s_sp.spender(&OutPoint::new(fan.txid(), 0), h_fan).unwrap();
+		let (sp_calls, _) = s_sp.calls();
+		let sp_decoded = s_sp.blocks_decoded();
+		println!("fresh spender (pay1 at {}, tip {}): decoded={}, rpc_calls={}", h_pay1, tip_h, sp_decoded, sp_calls);
+		assert_eq!(sp.map(|(t, h)| (t.txid(), h)), Some((pay1.txid(), Some(h_pay1))));
+		check_bound(sp_decoded <= BATCH_MOST as u64 + 1, format!("spender should stop in window 1, decoded {} (tip {})", sp_decoded, tip_h));
+
+		// 2. Fresh process early stop: find_payment.
+		let s_fp = open();
+		let fp = s_fp.find_payment(&out1, h_fan).unwrap();
+		let (fp_calls, _) = s_fp.calls();
+		let fp_decoded = s_fp.blocks_decoded();
+		println!("fresh find_payment (pay1 at {}, tip {}): decoded={}, rpc_calls={}", h_pay1, tip_h, fp_decoded, fp_calls);
+		assert_eq!(fp.map(|(t, h)| (t.txid(), h)), Some((pay1.txid(), h_pay1)));
+		check_bound(fp_decoded <= BATCH_MOST as u64 + 1, format!("find_payment should stop in window 1, decoded {} (tip {})", fp_decoded, tip_h));
+
+		// 3. Multi-output find_payments with different from_heights stops once all found.
+		let s_fps = open();
+		let wanted = [(out1.clone(), h_fan), (out2.clone(), h_after)];
+		let fps = s_fps.find_payments(&wanted).unwrap();
+		let (fps_calls, _) = s_fps.calls();
+		let fps_decoded = s_fps.blocks_decoded();
+		println!("fresh find_payments (pay1 at {}, pay2 at {}, tip {}): decoded={}, rpc_calls={}", h_pay1, h_pay2, tip_h, fps_decoded, fps_calls);
+		assert_eq!(fps[0].as_ref().map(|(t, h)| (t.txid(), *h)), Some((pay1.txid(), h_pay1)));
+		assert_eq!(fps[1].as_ref().map(|(t, h)| (t.txid(), *h)), Some((pay2.txid(), h_pay2)), "out2 must match at >= h_after, not pay2_early");
+		check_bound(fps_decoded <= 2 * BATCH_MOST as u64 + 2, format!("find_payments should stop in window 2, decoded {} (tip {})", fps_decoded, tip_h));
+
+		// 4. scripts_seen stops early once every script is found.
+		let s_ss = open();
+		let early_scripts: BTreeSet<Script> = [test_script(0x76)].into();
+		let got_ss = s_ss.scripts_seen(&early_scripts, h_fan).unwrap();
+		let (ss_calls, _) = s_ss.calls();
+		let ss_decoded = s_ss.blocks_decoded();
+		println!("fresh scripts_seen (1 script at {}, tip {}): decoded={}, rpc_calls={}", h_pay1, tip_h, ss_decoded, ss_calls);
+		assert_eq!(got_ss, early_scripts);
+		check_bound(ss_decoded <= BATCH_MOST as u64 + 1, format!("scripts_seen should stop in window 1, decoded {} (tip {})", ss_decoded, tip_h));
+
+		// 5a. find_payment_after early stop when payment is in window 1 above after.
+		let s_fpa = open();
+		let (got_fpa, top_fpa) = s_fpa.find_payment_after(&out2, h_fan, Some((h_after, hash_after))).unwrap();
+		let (fpa_calls, _) = s_fpa.calls();
+		let fpa_decoded = s_fpa.blocks_decoded();
+		println!("fresh find_payment_after (after {}, pay2 at {}, tip {}): decoded={}, rpc_calls={}, top={:?}",
+			h_after, h_pay2, tip_h, fpa_decoded, fpa_calls, top_fpa.map(|(h, _)| h));
+		assert_eq!(got_fpa.map(|(t, h)| (t.txid(), h)), Some((pay2.txid(), h_pay2)));
+		let expected_win_top_h = (h_after + BATCH_MOST as u64).min(tip_h);
+		check_bound(top_fpa == Some((expected_win_top_h, node.block_hash(expected_win_top_h).unwrap())),
+			format!("find_payment_after top {:?} != expected window top {}", top_fpa.map(|(h, _)| h), expected_win_top_h));
+		check_bound(fpa_decoded <= BATCH_MOST as u64 + 1,
+			format!("find_payment_after should stop in window 1 above after, decoded {} (tip {})", fpa_decoded, tip_h));
+
+		// 5b. find_payment_after empty search returns exact top at tip and next call resumes cleanly.
+		let absent = explicit_out(asset, 1, test_script(0x7f));
+		let s_empty = open();
+		let (none_empty, top_empty) = s_empty.find_payment_after(&absent, h_fan, Some((h_after, hash_after))).unwrap();
+		assert!(none_empty.is_none());
+		assert_eq!(top_empty, Some((tip_h, tip_hash)));
+		let s_resume = open();
+		let d0 = s_resume.blocks_decoded();
+		assert_eq!(s_resume.find_payment_after(&absent, h_fan, top_empty).unwrap(), (None, Some((tip_h, tip_hash))));
+		assert_eq!(s_resume.blocks_decoded() - d0, 0);
+
+		// 6. Warm-cache fast path: after drop_view() + tip(), m.view holds no getblockhash,
+		//    yet m.seen covers 0..=tip; searches must do 0 extra RPCs and 0 block decodes.
+		let warm = open();
+		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
+		warm.drop_view();
+		assert_eq!(warm.tip().unwrap().hash, tip_hash);
+		let (calls_before, _) = warm.calls();
+		let hashes_before = warm.asked_by_method().get("getblockhash").copied().unwrap_or(0);
+		let dec_before = warm.blocks_decoded();
+		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
+		assert_eq!(warm.find_payments(&[(absent.clone(), 0), (absent.clone(), h_after)]).unwrap(), vec![None, None]);
+		assert_eq!(warm.find_payment_after(&absent, 0, Some((h_after, hash_after))).unwrap(), (None, Some((tip_h, tip_hash))));
+		assert!(warm.scripts_seen(&[test_script(0x7f)].into(), 0).unwrap().is_empty());
+		let (calls_after, _) = warm.calls();
+		let hashes_after = warm.asked_by_method().get("getblockhash").copied().unwrap_or(0);
+		let dec_after = warm.blocks_decoded();
+		println!("warm cache (0..={}): extra_rpc_calls={}, extra_getblockhash={}, extra_decoded={}",
+			tip_h, calls_after - calls_before, hashes_after - hashes_before, dec_after - dec_before);
+		check_bound(hashes_after == hashes_before, format!("warm cache made {} extra getblockhash RPCs", hashes_after - hashes_before));
+		check_bound(calls_after == calls_before, format!("warm cache made {} extra RPCs", calls_after - calls_before));
+		check_bound(dec_after == dec_before, format!("warm cache decoded {} blocks", dec_after - dec_before));
+
+		// Mempool script still found when not all scripts are seen on-chain.
+		let mp_script = test_script(0x78);
+		let mp_tx = spending_tx(&[(OutPoint::new(fan.txid(), 3), u32::MAX)], vec![explicit_out(asset, V - fee, mp_script.clone()), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&mp_tx).unwrap();
+		let s_mp = open();
+		let both_scripts: BTreeSet<Script> = [test_script(0x76), mp_script.clone()].into();
+		assert_eq!(s_mp.scripts_seen(&both_scripts, h_fan).unwrap(), both_scripts, "mempool script must still be seen when unseen on-chain");
+
+		// 5c. find_payment_after reorg below `after`: detected on window 1 above `after`,
+		//     immediately falls back to from_height without decoding higher windows.
+		let cut_h = h_fan + 8;
+		let cut = node.block_hash(cut_h).unwrap();
+		let _: Value = node.call("invalidateblock", &[json!(cut.to_string())]).unwrap();
+		let out_reorg = explicit_out(asset, V - fee, test_script(0x79));
+		let pay_reorg = spending_tx(&[(OutPoint::new(fan.txid(), 4), u32::MAX)], vec![out_reorg.clone(), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&pay_reorg).unwrap();
+		mine(220);
+		let tip_reorg = node.block_count().unwrap();
+		assert!(tip_reorg > h_after + 2 * BATCH_MOST as u64, "tip {} must be > 2 windows above old h_after {}", tip_reorg, h_after);
+		let s_reorg = open();
+		let (got_r, top_r) = s_reorg.find_payment_after(&out_reorg, h_fan, Some((h_after, hash_after))).unwrap();
+		let (reorg_calls, _) = s_reorg.calls();
+		let reorg_decoded = s_reorg.blocks_decoded();
+		let h_reorg = s_reorg.tx_block(&pay_reorg.txid()).unwrap().unwrap().1;
+		println!("find_payment_after reorg below after (old after {}, pay_reorg at {}, tip {}): decoded={}, rpc_calls={}, top={:?}",
+			h_after, h_reorg, tip_reorg, reorg_decoded, reorg_calls, top_r.map(|(h, _)| h));
+		assert_eq!(got_r.map(|(t, h)| (t.txid(), h)), Some((pay_reorg.txid(), h_reorg)));
+		let expected_fallback_top_h = h_fan + BATCH_MOST as u64 - 1;
+		check_bound(top_r == Some((expected_fallback_top_h, node.block_hash(expected_fallback_top_h).unwrap())),
+			format!("reorg fallback top {:?} != expected {}", top_r.map(|(h, _)| h), expected_fallback_top_h));
+		// At most 1 failed window above `after` (64) + 1 fallback window from `h_fan` (64) + 1 matching block = 129.
+		check_bound(reorg_decoded <= 2 * BATCH_MOST as u64 + 1,
+			format!("reorg below after decoded {} (tip {})", reorg_decoded, tip_reorg));
+
+		assert!(bound_failures.is_empty(), "windowed search bounds failed:\n{}", bound_failures.join("\n"));
+	}
+
+	/// Mid-search reorg between window 1 and window 2 (mock HTTP JSON-RPC server):
+	/// - detects parent-hash discontinuity on window 2,
+	/// - resets caller state and retries cleanly on the new fork,
+	/// - finds a payment that moved into window 1 on the new fork,
+	/// - never stitches outputs from two forks together,
+	/// - never returns a dishonest `top` for `find_payment_after`,
+	/// - terminates cleanly via bounded retry + fallback under repeated reorgs,
+	/// - stops cleanly without looping into missing heights when the chain shortens mid-search.
+	#[test]
+	fn windowed_search_handles_mid_search_reorg_and_shortening_safely() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		use std::io::{BufRead, BufReader, Read, Write};
+		let asset = AssetId::from_slice(&[0x11; 32]).unwrap();
+		let out_a = explicit_out(asset, 50_000, test_script(0xa1));
+		let out_1 = explicit_out(asset, 60_000, test_script(0xa2));
+		let out_2 = explicit_out(asset, 70_000, test_script(0xa3));
+		let out_c = explicit_out(asset, 80_000, test_script(0xa4));
+		let absent = explicit_out(asset, 90_000, test_script(0xaf));
+
+		let mk_tx = |tag: u8, out: TxOut| spending_tx(&[(OutPoint::new(Txid::from_byte_array([tag; 32]), 0), u32::MAX)], vec![out]);
+		let tx_a_out1 = mk_tx(1, out_1.clone());
+		let tx_b_out_a = mk_tx(2, out_a.clone());
+		let tx_b_out2 = mk_tx(3, out_2.clone());
+		let tx_c_out_c = mk_tx(4, out_c.clone());
+
+		// Shared prefix 0..=10, then three diverging forks 11..=150.
+		let prefix = make_synthetic_chain(0, 11, BlockHash::all_zeros(), 1, &HashMap::new());
+		let fork_prev = prefix.last().unwrap().1;
+
+		let mut extra_a: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra_a.insert(20, vec![tx_a_out1.clone()]);
+		let mut fork_a = prefix.clone();
+		fork_a.extend(make_synthetic_chain(11, 140, fork_prev, 2, &extra_a));
+
+		let mut extra_b: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra_b.insert(20, vec![tx_b_out_a.clone()]);
+		extra_b.insert(80, vec![tx_b_out2.clone()]);
+		let mut fork_b = prefix.clone();
+		fork_b.extend(make_synthetic_chain(11, 140, fork_prev, 3, &extra_b));
+
+		let mut extra_c: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra_c.insert(30, vec![tx_c_out_c.clone()]);
+		let mut fork_c = prefix.clone();
+		fork_c.extend(make_synthetic_chain(11, 140, fork_prev, 4, &extra_c));
+
+		// Shared block map by hash (all forks serve honest block bytes for any hash).
+		let mut all_blocks: HashMap<String, String> = HashMap::new();
+		for chain in [&fork_a, &fork_b, &fork_c] {
+			for (_, hash, hex) in chain {
+				all_blocks.insert(hash.to_string(), hex.clone());
+			}
+		}
+
+		#[derive(Clone)]
+		enum Mode {
+			/// Serve `chains[idx]`; whenever `getblockhash(h)` with `h >= trigger` is asked
+			/// and `idx + 1 < chains.len()`, advance `idx` before answering.
+			SwitchOnHigh { chains: Vec<Vec<(u64, BlockHash, String)>>, trigger: u64, idx: usize },
+			/// Serve `chain`, reporting tip `reported_tip`, then once `getblockhash(h >= trigger)`
+			/// is asked, shorten active chain to `short_tip` (heights above `short_tip` return -8).
+			ShortenOnHigh { chain: Vec<(u64, BlockHash, String)>, trigger: u64, short_tip: u64, shortened: bool },
+		}
+
+		let state = Arc::new(Mutex::new(Mode::SwitchOnHigh {
+			chains: vec![fork_a.clone(), fork_b.clone()],
+			trigger: BATCH_MOST as u64,
+			idx: 0,
+		}));
+		let state_srv = state.clone();
+		let blocks_srv = Arc::new(all_blocks);
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => {
+						let st = state_srv.lock().unwrap();
+						let (tip_h, tip_hash) = match &*st {
+							Mode::SwitchOnHigh { chains, idx, .. } => {
+								let last = chains[*idx].last().unwrap();
+								(last.0, last.1)
+							},
+							Mode::ShortenOnHigh { chain, short_tip, shortened, .. } => {
+								let top = if *shortened { *short_tip as usize } else { chain.len() - 1 };
+								(chain[top].0, chain[top].1)
+							},
+						};
+						json!({
+							"chain": "elementsregtest",
+							"blocks": tip_h,
+							"headers": tip_h,
+							"bestblockhash": tip_hash.to_string(),
+							"mediantime": 1_700_000_000u64,
+							"initialblockdownload": false,
+						})
+					},
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => json!([]),
+					"getblockhash" => {
+						let h = call["params"][0].as_u64().unwrap_or(u64::MAX);
+						let mut st = state_srv.lock().unwrap();
+						match &mut *st {
+							Mode::SwitchOnHigh { chains, trigger, idx } => {
+								if h >= *trigger && *idx + 1 < chains.len() {
+									*idx += 1;
+								}
+								match chains[*idx].get(h as usize) {
+									Some((_, hash, _)) => json!(hash.to_string()),
+									None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+								}
+							},
+							Mode::ShortenOnHigh { chain, trigger, short_tip, shortened } => {
+								if h >= *trigger {
+									*shortened = true;
+								}
+								if *shortened && h > *short_tip {
+									return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}});
+								}
+								match chain.get(h as usize) {
+									Some((_, hash, _)) => json!(hash.to_string()),
+									None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+								}
+							},
+						}
+					},
+					"getblock" => {
+						let hash = call["params"][0].as_str().unwrap_or("");
+						match blocks_srv.get(hash) {
+							Some(hex) => json!(hex),
+							None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}}),
+						}
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		let fresh = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// Case 1: Mid-search reorg Fork A -> Fork B between window 1 and window 2.
+		// `out_a` is absent on Fork A, sits at height 20 (window 1) on Fork B.
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c1 = fresh();
+		let res1 = c1.find_payment(&out_a, 0).unwrap();
+		assert_eq!(res1.map(|(t, h)| (t.txid(), h)), Some((tx_b_out_a.txid(), 20)),
+			"mid-search reorg between windows must retry on Fork B and find out_a at height 20");
+
+		// Case 2: No fork stitching in find_payments.
+		// Fork A has out_1 at height 20 (window 1) and no out_2;
+		// Fork B has NO out_1 and has out_2 at height 80 (window 2).
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c2 = fresh();
+		let res2 = c2.find_payments(&[(out_1.clone(), 0), (out_2.clone(), 0)]).unwrap();
+		assert_eq!(res2[0].as_ref().map(|(t, h)| (t.txid(), *h)), None,
+			"stale out_1 from Fork A must be discarded on mid-search reorg retry");
+		assert_eq!(res2[1].as_ref().map(|(t, h)| (t.txid(), *h)), Some((tx_b_out2.txid(), 80)),
+			"out_2 from Fork B must be found cleanly");
+
+		// Case 3: find_payment_after never returns a dishonest `top` after mid-search reorg.
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c3 = fresh();
+		let (found3, top3) = c3.find_payment_after(&out_a, 0, None).unwrap();
+		assert_eq!(found3.map(|(t, h)| (t.txid(), h)), Some((tx_b_out_a.txid(), 20)));
+		assert_eq!(top3, Some((63, fork_b[63].1)), "top must be Fork B's window-1 top, never Fork A's");
+
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c3b = fresh();
+		let (found3b, top3b) = c3b.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found3b.is_none());
+		assert_eq!(top3b, Some((150, fork_b[150].1)), "empty search top must be Fork B's tip");
+
+		// Case 4: Repeated reorgs exhaust bounded retries and fall back to single seen_range cleanly.
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone(), fork_c.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c4 = fresh();
+		let res4 = c4.find_payment(&out_c, 0).unwrap();
+		assert_eq!(res4.map(|(t, h)| (t.txid(), h)), Some((tx_c_out_c.txid(), 30)),
+			"bounded retries must fall back to single seen_range and find out_c on Fork C");
+
+		// Case 5a: Chain shortens mid-search below window 2 (empty window 2).
+		*state.lock().unwrap() = Mode::ShortenOnHigh { chain: fork_a.clone(), trigger: BATCH_MOST as u64, short_tip: 63, shortened: false };
+		let c5a = fresh();
+		let (found5a, top5a) = c5a.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found5a.is_none());
+		assert_eq!(top5a, Some((63, fork_a[63].1)), "shortening to 63 must stop cleanly at 63");
+
+		// Case 5b: Chain shortens mid-search inside window 2 (ends below hi=127 at 90).
+		*state.lock().unwrap() = Mode::ShortenOnHigh { chain: fork_a.clone(), trigger: BATCH_MOST as u64, short_tip: 90, shortened: false };
+		let c5b = fresh();
+		let (found5b, top5b) = c5b.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found5b.is_none());
+		assert_eq!(top5b, Some((90, fork_a[90].1)), "shortening to 90 must stop cleanly at 90");
 	}
 }
