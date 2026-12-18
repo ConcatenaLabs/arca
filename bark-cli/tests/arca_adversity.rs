@@ -1822,14 +1822,19 @@ async fn a_restored_wallet_takes_a_released_leaf_of_a_final_round_signing_nothin
 	assert_eq!(d1.ok(&["balance"])["held"], lost["held"], "restored whole after the floor rose");
 	assert_eq!(coin_of(&d1, &boards[0])["state"], "spent", "given up under the wallet's own forfeit, served and kept");
 	assert_eq!(honest.count("/v1/forfeit_leaves") + honest.count("/v1/decline_participation"), 0, "nothing signed");
-	// Restored through an operator that serves no forfeit with the coin.
+	// Restored through an operator that serves neither the forfeit nor the
+	// released batch leaf in `leaf_data` (so the leaf must be taken from the
+	// published tree on sync).
 	let proxy = Proxy::start(&r.url());
 	proxy.rewrite(Some(Arc::new(|path: &str, _: &Value, status: u16, v: &mut Value| {
 		if path == "/v1/leaf_data" && status == 200 {
-			for l in v["leaves"].as_array_mut().into_iter().flatten() {
-				for g in l["given"].as_array_mut().into_iter().flatten() {
-					if g["participation"].is_object() {
-						g["participation"]["forfeits"] = json!([]);
+			if let Some(leaves) = v["leaves"].as_array_mut() {
+				leaves.retain(|l| l["kind"].as_str() != Some("batch"));
+				for l in leaves.iter_mut() {
+					for g in l["given"].as_array_mut().into_iter().flatten() {
+						if g["participation"].is_object() {
+							g["participation"]["forfeits"] = json!([]);
+						}
 					}
 				}
 			}
@@ -1895,10 +1900,13 @@ async fn a_released_leaf_is_taken_unsigned_from_an_operator_without_declines() {
 			}
 		}
 		if path == "/v1/leaf_data" && status == 200 {
-			for l in v["leaves"].as_array_mut().into_iter().flatten() {
-				for g in l["given"].as_array_mut().into_iter().flatten() {
-					if g["participation"].is_object() {
-						g["participation"]["forfeits"] = json!([]);
+			if let Some(leaves) = v["leaves"].as_array_mut() {
+				leaves.retain(|l| l["kind"].as_str() != Some("batch"));
+				for l in leaves.iter_mut() {
+					for g in l["given"].as_array_mut().into_iter().flatten() {
+						if g["participation"].is_object() {
+							g["participation"]["forfeits"] = json!([]);
+						}
 					}
 				}
 			}

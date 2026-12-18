@@ -2090,7 +2090,6 @@ async fn a_chained_history_read_a_coin_a_step_counts_no_spent_coin() {
 /// spent on the operator's word, and the balance is the lost wallet's
 /// (arca #886).
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "arca #886: one coin's forfeit withheld at restore re-runs the forfeit step, or marks that coin spent"]
 async fn one_coins_forfeit_withheld_at_restore_is_neither_forfeited_again_nor_spent() {
 	let mut r = Running::start().await;
 	let x = r.x;
