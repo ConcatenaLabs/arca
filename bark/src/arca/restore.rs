@@ -4989,25 +4989,57 @@ impl Wallet {
 				Some(p) => {
 					// Every new leaf the wallet does not already hold as a
 					// validated non-`lost`, non-`pending` leaf of this final
-					// round is checked as any restored coin is before settling:
-					// if any wanted leaf fails, the participation stays
-					// unsettled so no given coin is marked `spent` or `handed`.
+					// round is checked as any restored coin is before settling.
+					// A leaf whose record validates against the round but whose
+					// path was cut by a final sweep on the chain is accounted
+					// for as a swept historical output (excluded from
+					// `kept_news` so it is not re-inserted as live, while still
+					// settling the participation); any other failure leaves the
+					// participation unsettled so no given coin is marked
+					// `spent` or `handed`.
 					let mut all_kept = true;
-					for (leaf_id, held, nonce, record, auths, _) in &news {
+					let mut kept_news = vec![];
+					for (leaf_id, held, nonce, record, auths, entry) in &news {
 						if !held {
 							let coin = record.coin(p, auths.clone())?;
-							if let Err(miss) = self.checked_as_held(&coin, &record.owner(), nonce, now) {
-								not_recovered.push(missed(leaf_id, format!("a new leaf of participation {}: {}", pid, miss.why)));
-								withheld.retain(|w| w != leaf_id);
-								all_kept = false;
+							let first = super::pay::first_expiry(&coin).unwrap_or(u32::MAX);
+							match self.assess(&coin, &self.followed_policy(first, now), Some((&record.owner(), nonce))) {
+								Ok(a) => {
+									let swept_final = if a.valid.expiry < now {
+										match self.swept(&a.valid)? {
+											Some((why, by)) if self.chain.finality(&by)?.is_final() => Some(why),
+											_ => None,
+										}
+									} else {
+										None
+									};
+									if let Some(why) = swept_final {
+										let why = format!("it is past its batch's expiry, and its path is gone: {}; that spend is final", why);
+										not_recovered.push(missed(leaf_id, format!("a new leaf of participation {}: {}", pid, why)));
+										withheld.retain(|w| w != leaf_id);
+										continue;
+									}
+								},
+								Err(e) => {
+									let miss = match e {
+										Error::Missing(m) => CoinMiss::passing(format!("not on the chain now: {}", m)),
+										other => CoinMiss::from_error(other),
+									};
+									not_recovered.push(missed(leaf_id, format!("a new leaf of participation {}: {}", pid, miss.why)));
+									withheld.retain(|w| w != leaf_id);
+									all_kept = false;
+									continue;
+								},
 							}
 						}
+						kept_news.push(entry.clone());
 					}
 					if !all_kept {
 						notes.push(json!({"participation": pid, "state": "forfeiting", "round": rtx,
 							"note": "one or more wanted leaves failed verification; leaving participation unsettled"}));
 						return Ok(());
 					}
+					news_obj["leaves"] = json!(kept_news);
 					self.store.set_participation_news(pid, &news_obj.to_string())?;
 					let kept = match self.finish(pid, p, "settled")? {
 						super::round::Finish::Settled(kept) => kept,
