@@ -646,7 +646,7 @@ impl Wallet {
 		let (_, a) = self.held(&row)?;
 		let coin = a.valid;
 		let asset = coin.asset;
-		let m = super::pay::Margins::of(&info, asset)?;
+		let m = self.margins(&info, asset)?;
 		let cp = self.checkpoint_margin_of(&coin, &m)?;
 		let own = self.own_leaf_for("returned")?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
@@ -864,7 +864,7 @@ impl Wallet {
 		let sweep = Some(Sweep { token: asset, r_program: [0; 32], operator: self.operator, notice: None, burn: false });
 		let coin = ValidCoin { id: LeafId([0; 32]), leaf, asset, value, sweep, expiry: timeout, hops: 0,
 			origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 } };
-		let m = super::pay::Margins::of(info, asset)?;
+		let m = self.margins(info, asset)?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let own = Out { payer_mailbox: None, asset, value: 1, leaf: probe_leaf(None)?, mailbox, until: None };
 		Ok(self.checkpoint_margin_of(&coin, &m)? + self.reassignment_margin_of(&coin, &own, &m)?)
@@ -1346,7 +1346,7 @@ impl Wallet {
 			return Err(Error::Store("the preimage does not open the hash".into()));
 		}
 		let asset = coin.asset;
-		let m = super::pay::Margins::of(&info, asset)?;
+		let m = self.margins(&info, asset)?;
 		let cp = self.checkpoint_margin_of(&coin, &m)?;
 		let own = self.own_leaf_for("received")?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;

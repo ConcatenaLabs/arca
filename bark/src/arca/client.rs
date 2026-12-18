@@ -575,12 +575,17 @@ impl ServerClient {
 		*self.info.lock().expect("the info memo") = None;
 	}
 
+	/// The memoized `info` if it is still within [`INFO_FOR`], without
+	/// contacting the server.
+	pub fn cached_info(&self) -> Option<Value> {
+		let guard = self.info.lock().expect("the info memo");
+		guard.as_ref().and_then(|(at, v)| (at.elapsed() < INFO_FOR).then(|| v.clone()))
+	}
+
 	/// The server's `info`, read again once [`INFO_FOR`] has passed.
 	pub fn info(&self) -> Result<Value, Error> {
-		if let Some((at, v)) = self.info.lock().expect("the info memo").as_ref() {
-			if at.elapsed() < INFO_FOR {
-				return Ok(v.clone());
-			}
+		if let Some(v) = self.cached_info() {
+			return Ok(v);
 		}
 		let v = self.get("info")?;
 		*self.info.lock().expect("the info memo") = Some((web_time::Instant::now(), v.clone()));

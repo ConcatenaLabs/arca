@@ -272,6 +272,9 @@ pub struct Wallet {
 	/// or let expire, with the last such participation (`pid state`), as read
 	/// at the store's count of such writes ([`Wallet::refused_refreshes`]).
 	pub(crate) refused_cache: std::cell::RefCell<Option<(i64, std::collections::HashMap<String, String>)>>,
+	/// When [`Wallet::margins`] last checked for a live fee floor after
+	/// reading `floor_per_kvb: null` for an asset, bounding refresh rate.
+	pub(crate) floor_rechecked: std::cell::RefCell<BTreeMap<AssetId, web_time::Instant>>,
 }
 
 /// How many reassignments a coin's record has made since a round, board or
@@ -1032,7 +1035,7 @@ impl Wallet {
 		Ok(Wallet { datadir, store, keys, chain, server, genesis, operator, cfg, secp: Secp256k1::new(),
 			witnessed: std::cell::RefCell::new(None), witness_patience: WITNESS_PATIENCE, pass: Default::default(), change_in_flight: Default::default(),
 			spelling: Spelling::default(), adopting: std::cell::Cell::new(false), locking: std::cell::Cell::new(false), quoting: Default::default(), quote_frees: Default::default(), pay_from: Default::default(), lock_until: Default::default(), exit_watch: Default::default(),
-			exits_done: Default::default(), slice: Default::default(), statuses_read: Default::default(), resolved: Default::default(), rechecked_at: Default::default(), refused_cache: Default::default(), base_index: Default::default(), roots_cache: Default::default(),
+			exits_done: Default::default(), slice: Default::default(), statuses_read: Default::default(), resolved: Default::default(), rechecked_at: Default::default(), refused_cache: Default::default(), floor_rechecked: Default::default(), base_index: Default::default(), roots_cache: Default::default(),
 			unlock_cache: Default::default(), expiry_cache: Default::default(), towers_one_at_a_time: Default::default() })
 	}
 
