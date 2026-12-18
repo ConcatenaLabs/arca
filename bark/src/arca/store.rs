@@ -725,15 +725,16 @@ impl Store {
 		t.map(Self::to_nonce).transpose()
 	}
 
-	/// A non-`lost` coin the store already holds under `owner_key`, apart from
-	/// `leaf_id`, if any.
-	pub fn other_coin_for_owner_key(&self, owner_key: &[u8; 32], leaf_id: &str) -> Result<Option<String>, Error> {
-		self.conn.query_row(
-			"SELECT c.leaf_id FROM coin c JOIN nonce n ON c.owner_nonce = n.nonce \
-			 WHERE n.owner_key = ?1 AND c.leaf_id != ?2 AND c.state != 'lost' LIMIT 1",
-			params![&owner_key[..], leaf_id],
-			|r| r.get::<_, String>(0),
-		).optional().map_err(db)
+	/// `(leaf_id, state)` of every coin the store already holds under
+	/// `owner_key`, apart from `leaf_id`.
+	pub fn other_coins_for_owner_key(&self, owner_key: &[u8; 32], leaf_id: &str) -> Result<Vec<(String, String)>, Error> {
+		let mut st = self.conn.prepare(
+			"SELECT c.leaf_id, c.state FROM coin c JOIN nonce n ON c.owner_nonce = n.nonce \
+			 WHERE n.owner_key = ?1 AND c.leaf_id != ?2 ORDER BY c.created_at",
+		).map_err(db)?;
+		let rows = st.query_map(params![&owner_key[..], leaf_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+			.map_err(db)?.collect::<Result<Vec<_>, _>>().map_err(db)?;
+		Ok(rows)
 	}
 
 	/// When nonce `nonce` was stored, in seconds since the epoch.
@@ -758,13 +759,14 @@ impl Store {
 		Ok(())
 	}
 
-	/// The coin a resting order's nonce names now: the order resting again
-	/// after a fill, under the order's own key.
+	/// Retargets a used nonce to `leaf_id`: a resting order resting again
+	/// after a fill (`FillLeaf::Rest`), under the order's own key, once the
+	/// caller has verified the fill spends its predecessor coin.
 	pub fn move_nonce(&self, nonce: &[u8; 32], leaf_id: &str) -> Result<(), Error> {
-		let n = self.conn.execute("UPDATE nonce SET leaf_id = ?2 WHERE nonce = ?1 AND state = 'used' AND purpose = 'resting order'",
+		let n = self.conn.execute("UPDATE nonce SET leaf_id = ?2 WHERE nonce = ?1 AND state = 'used'",
 			params![&nonce[..], leaf_id]).map_err(db)?;
 		if n != 1 {
-			return Err(Error::Refused(format!("the owner nonce {} is no resting order's", super::chain::hex(nonce))));
+			return Err(Error::Refused(format!("the owner nonce {} is not in use", super::chain::hex(nonce))));
 		}
 		Ok(())
 	}

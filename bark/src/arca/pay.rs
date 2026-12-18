@@ -1947,15 +1947,12 @@ impl Wallet {
 		if history.contains(&id) {
 			return Ok(json!({"leaf_id": id, "already_held": "history", "note": "left to the restore's history"}));
 		}
-		// A resting order, resting again after a fill, is under its order's
-		// own key and nonce: every coin of its lineage is.
-		let rest = row.purpose == "resting order"
-			&& matches!(&record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
-		if row.state != "pending" && !rest {
-			return Err(Error::Refused(format!("a second coin for the single-use key {} (it already holds {})",
-				owner, row.leaf_id.unwrap_or_default())));
-		}
-		self.check_single_use_owner_key(&owner, &nonce, &id, &record).map_err(Error::Refused)?;
+		// A resting order, resting again after a fill (`FillLeaf::Rest`), is
+		// under its order's own key and nonce regardless of local nonce
+		// purpose; single-use and predecessor-spend checks enforce at most one
+		// spendable coin per owner key.
+		let rest = matches!(&record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
+		self.check_single_use_owner_key(&owner, &nonce, &id, &record, &a.valid).map_err(Error::Refused)?;
 		if let Some(c) = self.store.coin_by_salt(&a.valid.leaf.salt)? {
 			return Err(Error::Refused(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
 		}
@@ -2070,12 +2067,14 @@ impl Wallet {
 			}).collect(),
 			_ => vec![],
 		};
-		// A fill's coin: the order's coin it spent (the maker's) and the
-		// taker's coins, by their ids, which the record gives.
-		if let arca_covenant::ValidOrigin::Fill { order, inputs, .. } = &a.valid.origin {
-			for id in std::iter::once(order.id).chain(inputs.iter().map(|i| i.coin.id)) {
-				if self.store.coin(&id.to_string())?.is_some() {
-					spent.push(id.to_string());
+		// A fill's coin: every predecessor order coin in its fill lineage (the
+		// maker's) and the taker's coins, by their ids, which the record gives.
+		if let arca_covenant::ValidOrigin::Fill { inputs, .. } = &a.valid.origin {
+			for spent_id in super::restore::rest_spent_order_ids(&a.valid).into_iter()
+				.chain(inputs.iter().map(|i| i.coin.id.to_string()))
+			{
+				if self.store.coin(&spent_id)?.is_some() && !spent.contains(&spent_id) {
+					spent.push(spent_id);
 				}
 			}
 		}

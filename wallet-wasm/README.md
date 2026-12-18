@@ -242,9 +242,13 @@ requests of every store) does not wait for a catch-up: `mailbox`, and the
 mailbox step of `sync`, takes it in the same read, asked of the operator by its
 id (one `leaf_data` request per id chunk of `info.leaf_data.leaf_ids`) and
 checked as the catch-up checks it — enforcing single-use owner keys locally
-regardless of operator `key_reused`, retrying passing by-id failures promptly
-on subsequent syncs, and skipping already-tracked untaken or permanently
-refused leaves while an earlier unacknowledged message pins the cursor —
+regardless of operator `key_reused` (allowing only `FillLeaf::Rest` remainders
+that explicitly spend their live predecessor and reopened-nonce replacements
+whose prior coins are non-spendable), retrying passing by-id failures promptly
+on subsequent syncs within a bounded 24-hour `untaken` set that never evicts
+active prompt retries, isolating per-entry foreign keeper acknowledgements from
+honest batch peers, and skipping already-tracked `untaken` or 24-hour `refused`
+leaves while an earlier unacknowledged message pins the cursor —
 answered in `accepted` with `from` `"another store"`. With
 `"deposits": false` it leaves out the watchtowers' step too, which the program
 runs next as the command `deposits`: a program that answers others from the
