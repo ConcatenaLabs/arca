@@ -215,12 +215,12 @@ impl Wallet {
 	/// The refusal of a payment of `asset` that the coins it may spend leave
 	/// `short` atoms short of: [`Error::Planned`] naming the fewest current
 	/// coins of open or stopped plans of the wallet's, live in `asset` and
-	/// largest first, whose values make up `short`, when they do; `refused`
-	/// as it is when they do not. A released coin comes back as a new leaf
-	/// less its refresh fee (none in its free window) and its own margins,
-	/// so a payment asked again after the release can still fall short by
-	/// those, and is refused again naming the next coin.
-	pub(crate) fn short_of(&self, asset: AssetId, short: u64, refused: String) -> Result<Error, Error> {
+	/// largest first, whose values make up `short`, when they do; `None` when
+	/// they do not. A released coin comes back as a new leaf less its refresh
+	/// fee (none in its free window) and its own margins, so a payment asked
+	/// again after the release can still fall short by those, and is refused
+	/// again naming the next coin.
+	pub(crate) fn short_of_plans(&self, asset: AssetId, short: u64, refused: &str) -> Result<Option<Error>, Error> {
 		let mut current: HashSet<String> = HashSet::new();
 		for (_, coin, body, state, _) in self.plan_rows()? {
 			if state == "open" || state == "stopped" {
@@ -233,7 +233,7 @@ impl Wallet {
 		held.sort_by_key(|(id, v)| (std::cmp::Reverse(*v), id.clone()));
 		let total: u64 = held.iter().map(|(_, v)| v).sum();
 		if total == 0 || total < short {
-			return self.in_channel(asset, short, refused);
+			return Ok(None);
 		}
 		let (mut release, mut sum) = (vec![], 0u64);
 		for (id, v) in held {
@@ -246,7 +246,16 @@ impl Wallet {
 		let message = format!("{}; {} more is in coins an offline-refresh plan names, which carry refund halves the wallet signed and are \
 			paid out of round only once given up in a round for a leaf no plan names ({}, which ends the coin's plan): releasing {} of them \
 			covers it", refused, total, self.spelling.say("{plan_release}"), release.len());
-		Ok(Error::Planned { asset: asset.to_string(), release, message })
+		Ok(Some(Error::Planned { asset: asset.to_string(), release, message }))
+	}
+
+	/// [`Self::short_of_plans`], falling back to [`Self::in_channel`] when
+	/// plans cannot make up `short`.
+	pub(crate) fn short_of(&self, asset: AssetId, short: u64, refused: String) -> Result<Error, Error> {
+		if let Some(e) = self.short_of_plans(asset, short, &refused)? {
+			return Ok(e);
+		}
+		self.in_channel(asset, short, refused)
 	}
 
 	/// The refusal of a payment of `asset` its spendable coins fall `short`
