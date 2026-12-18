@@ -429,11 +429,13 @@ impl FinalityService {
 		}
 
 		// Disconnect, tip first, every stored block above the fork.
+		let was_ok = self.anchor_ok.load(Ordering::SeqCst);
 		let keep = fork.as_ref().map(|f| f.height);
 		while let Some(top) = self.store.tip_block().await? {
 			if keep.is_some_and(|k| top.height <= k) {
 				break;
 			}
+			self.anchor_ok.store(false, Ordering::SeqCst);
 			let held = self.store.disconnect_block(&top.hash).await?;
 			let watched = held.into_iter().map(|(t, k)| (Txid::from_byte_array(t), k)).collect::<Vec<_>>();
 			log::info!("disconnected block {} at height {}; it held {} watched transaction(s)",
@@ -451,6 +453,7 @@ impl FinalityService {
 			for tx in &txs {
 				scan.add_tx(tx);
 			}
+			self.anchor_ok.store(false, Ordering::SeqCst);
 			self.store.connect_block(&Self::row(&h), &scan).await?;
 			let _ = self.events.send(ChainEvent::Connected { height: h.height, hash: h.hash });
 		}
@@ -467,7 +470,6 @@ impl FinalityService {
 		}
 
 		let anchor = self.call(|c| c.anchor_status()).await?;
-		let was_ok = self.anchor_ok.load(Ordering::SeqCst);
 		if !anchor.ok() && was_ok {
 			log::warn!("the node reports its tip's anchor as {:?}; nothing becomes final until it is ok", anchor.status);
 		} else if anchor.ok() && !was_ok {
@@ -548,6 +550,7 @@ impl FinalityService {
 	/// its anchor buried, the tip's anchor checked. `None` when the followed
 	/// chain does not hold it.
 	pub async fn block_final(&self, hash: &[u8; 32]) -> Result<Option<bool>, FinalityError> {
+		let _pass = self.pass.lock().await;
 		let block = match self.store.block_by_hash(hash).await? {
 			Some(b) => b,
 			None => return Ok(None),
@@ -600,6 +603,7 @@ impl FinalityService {
 	/// reads the finality of thousands of coins at once (the wallet's coin
 	/// selection) asks here.
 	pub async fn statuses(&self, txids: &[Txid]) -> Result<std::collections::HashMap<Txid, Finality>, FinalityError> {
+		let _pass = self.pass.lock().await;
 		let ids: Vec<[u8; 32]> = txids.iter().map(|t| t.to_byte_array()).collect();
 		let located = self.store.tx_locations(&ids).await?;
 		let mut out = std::collections::HashMap::with_capacity(txids.len());
@@ -643,6 +647,7 @@ impl FinalityService {
 	/// Where the watched transaction `txid` stands. A transaction never
 	/// watched is reported as not in the chain.
 	pub async fn status(&self, txid: &Txid) -> Result<Finality, FinalityError> {
+		let _pass = self.pass.lock().await;
 		let block = match self.store.tx_location(&txid.to_byte_array()).await? {
 			Some(b) => b,
 			None => return Ok(Finality::NotInChain),
