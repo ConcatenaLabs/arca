@@ -1074,26 +1074,19 @@ async fn a_refreshed_order_partially_filled_before_its_round_is_lost_reports_los
 	m1.terms.landed.terms.rate_num = 1;
 	let mut m2 = maker(&r, "RL2");
 	m2.terms.landed.terms.rate_num = 1;
-	// Three taker coins of Y (one for M1's fill, two for M2's two chained fills).
-	let (t1, t2, t3) = (keypair("RLT1"), keypair("RLT2"), keypair("RLT3"));
+	// Board and place the two makers' orders in the first round.
 	let mut boards = vec![];
-	for (label, asset) in [("RL1 board", x), ("RL2 board", x), ("RLT1 board", y), ("RLT2 board", y), ("RLT3 board", y)] {
-		let (held, tx) = credited_board(&mut r, &keypair(label), asset).await;
+	for label in ["RL1 board", "RL2 board"] {
+		let (held, tx) = credited_board(&mut r, &keypair(label), x).await;
 		boards.push(Coin { held, bases: vec![tx] });
 	}
 	let (wm1, nm1) = want_order(&m1, VALUE, x);
 	let (wm2, nm2) = want_order(&m2, VALUE, x);
-	let (wt1, nt1) = want_leaf(&t1, y, VALUE);
-	let (wt2, nt2) = want_leaf(&t2, y, VALUE);
-	let (wt3, nt3) = want_leaf(&t3, y, VALUE);
 	let initial = one_round(&mut r, &[
 		(&boards[0], &m1.key, wm1, nm1),
 		(&boards[1], &m2.key, wm2, nm2),
-		(&boards[2], &t1, wt1, nt1),
-		(&boards[3], &t2, wt2, nt2),
-		(&boards[4], &t3, wt3, nt3),
 	]).await;
-	let (o1_orig, o2_orig, c1, c2, c3) = (&initial[0], &initial[1], &initial[2], &initial[3], &initial[4]);
+	let (o1_orig, o2_orig) = (&initial[0], &initial[1]);
 	assert_eq!(r.http.post("order_publish", &publish_body(&r, &m1, o1_orig, &m1.key)).ok()["state"], "resting");
 	assert_eq!(r.http.post("order_publish", &publish_body(&r, &m2, o2_orig, &m2.key)).ok()["state"], "resting");
 
@@ -1123,6 +1116,23 @@ async fn a_refreshed_order_partially_filled_before_its_round_is_lost_reports_los
 	let o2_new = Coin { held: held_by(&r, &f2.key, wants[1].1, v2.leaf_id), bases: bases.clone() };
 	assert_eq!(publish_as(&r, &f1, &o1_new).0, o1_orig.held.id.to_string());
 	assert_eq!(publish_as(&r, &f2, &o2_new).0, o2_orig.held.id.to_string());
+
+	// Three taker coins of Y minted after the refresh so they expire no earlier than the refreshed orders.
+	let (t1, t2, t3) = (keypair("RLT1"), keypair("RLT2"), keypair("RLT3"));
+	let mut taker_boards = vec![];
+	for label in ["RLT1 board", "RLT2 board", "RLT3 board"] {
+		let (held, tx) = credited_board(&mut r, &keypair(label), y).await;
+		taker_boards.push(Coin { held, bases: vec![tx] });
+	}
+	let (wt1, nt1) = want_leaf(&t1, y, VALUE);
+	let (wt2, nt2) = want_leaf(&t2, y, VALUE);
+	let (wt3, nt3) = want_leaf(&t3, y, VALUE);
+	let takers = one_round(&mut r, &[
+		(&taker_boards[0], &t1, wt1, nt1),
+		(&taker_boards[1], &t2, wt2, nt2),
+		(&taker_boards[2], &t3, wt3, nt3),
+	]).await;
+	let (c1, c2, c3) = (&takers[0], &takers[1], &takers[2]);
 
 	// Order 1: 1 partial fill at its refreshed coin (C_new -> R1).
 	let st1 = order_state(&r, &[o1_orig.held.id])[0].clone();
@@ -1197,25 +1207,20 @@ async fn a_refreshed_order_filled_cancelled_or_filling_before_its_round_is_lost_
 		m.terms.landed.terms.rate_num = 1;
 		m.terms.landed.terms.rate_den = 2;
 	}
-	let (t1, t2) = (keypair("RLST1"), keypair("RLST2"));
 	let mut boards = vec![];
-	for (label, asset) in [("RLS1 board", x), ("RLS2 board", x), ("RLS3 board", x), ("RLST1 board", y), ("RLST2 board", y)] {
-		let (held, tx) = credited_board(&mut r, &keypair(label), asset).await;
+	for label in ["RLS1 board", "RLS2 board", "RLS3 board"] {
+		let (held, tx) = credited_board(&mut r, &keypair(label), x).await;
 		boards.push(Coin { held, bases: vec![tx] });
 	}
 	let (wm1, nm1) = want_order(&m1, VALUE, x);
 	let (wm2, nm2) = want_order(&m2, VALUE, x);
 	let (wm3, nm3) = want_order(&m3, VALUE, x);
-	let (wt1, nt1) = want_leaf(&t1, y, VALUE);
-	let (wt2, nt2) = want_leaf(&t2, y, VALUE);
 	let initial = one_round(&mut r, &[
 		(&boards[0], &m1.key, wm1, nm1),
 		(&boards[1], &m2.key, wm2, nm2),
 		(&boards[2], &m3.key, wm3, nm3),
-		(&boards[3], &t1, wt1, nt1),
-		(&boards[4], &t2, wt2, nt2),
 	]).await;
-	let (o1_orig, o2_orig, o3_orig, c1, c2) = (&initial[0], &initial[1], &initial[2], &initial[3], &initial[4]);
+	let (o1_orig, o2_orig, o3_orig) = (&initial[0], &initial[1], &initial[2]);
 	assert_eq!(r.http.post("order_publish", &publish_body(&r, &m1, o1_orig, &m1.key)).ok()["state"], "resting");
 	assert_eq!(r.http.post("order_publish", &publish_body(&r, &m2, o2_orig, &m2.key)).ok()["state"], "resting");
 	assert_eq!(r.http.post("order_publish", &publish_body(&r, &m3, o3_orig, &m3.key)).ok()["state"], "resting");
@@ -1262,6 +1267,21 @@ async fn a_refreshed_order_filled_cancelled_or_filling_before_its_round_is_lost_
 	assert_eq!(publish_as(&r, &f1, &o1_new).0, o1_orig.held.id.to_string());
 	assert_eq!(publish_as(&r, &f2, &o2_new).0, o2_orig.held.id.to_string());
 	assert_eq!(publish_as(&r, &f3, &o3_new).0, o3_orig.held.id.to_string());
+
+	// Taker coins of Y minted after the refresh so they expire no earlier than the refreshed orders.
+	let (t1, t2) = (keypair("RLST1"), keypair("RLST2"));
+	let mut taker_boards = vec![];
+	for label in ["RLST1 board", "RLST2 board"] {
+		let (held, tx) = credited_board(&mut r, &keypair(label), y).await;
+		taker_boards.push(Coin { held, bases: vec![tx] });
+	}
+	let (wt1, nt1) = want_leaf(&t1, y, VALUE);
+	let (wt2, nt2) = want_leaf(&t2, y, VALUE);
+	let takers = one_round(&mut r, &[
+		(&taker_boards[0], &t1, wt1, nt1),
+		(&taker_boards[1], &t2, wt2, nt2),
+	]).await;
+	let (c1, c2) = (&takers[0], &takers[1]);
 
 	// Order 1: whole fill at its refreshed coin.
 	let st1 = order_state(&r, &[o1_orig.held.id])[0].clone();
