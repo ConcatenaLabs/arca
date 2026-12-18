@@ -141,12 +141,111 @@ struct Taken {
 	coin: ValidCoin,
 }
 
+/// Why a served coin could not be restored: passing (the chain, node,
+/// operator or keepers may satisfy it on a later try) or permanent (the
+/// record itself is invalid, foreign, mismatched, or reuses an owner key).
+#[derive(Debug, Clone)]
+struct CoinMiss {
+	passing: bool,
+	why: String,
+}
+
+impl CoinMiss {
+	fn passing(why: impl Into<String>) -> Self {
+		Self { passing: true, why: why.into() }
+	}
+
+	fn permanent(why: impl Into<String>) -> Self {
+		Self { passing: false, why: why.into() }
+	}
+
+	fn from_error(e: Error) -> Self {
+		let passing = is_passing_restore_error(&e);
+		Self { passing, why: e.to_string() }
+	}
+}
+
+/// Whether `msg` describes a deterministic SQLite constraint or schema error
+/// that will not recover on retry (e.g. unique salt/nonce violation), as
+/// opposed to a transient lock, busy, or disk I/O error.
+fn is_deterministic_store_error(msg: &str) -> bool {
+	let lower = msg.to_ascii_lowercase();
+	lower.contains("constraint failed")
+		|| lower.contains("already holds")
+		|| lower.contains("unique constraint")
+		|| lower.contains("foreign key")
+		|| lower.contains("not null")
+		|| lower.contains("check constraint")
+		|| lower.contains("another length")
+}
+
+/// Whether `e` is a transient/passing error for restore or by-id takes
+/// (missing chain data, node/operator unreachable, newer unread record format,
+/// transient server/store/IO error), as opposed to a permanent refusal or
+/// deterministic constraint error.
+fn is_passing_restore_error(e: &Error) -> bool {
+	match e {
+		Error::Missing(_) | Error::Node(_) | Error::Unreachable(_) | Error::Io(_) | Error::Server { .. } | Error::Unread(_) => true,
+		Error::Store(m) => !is_deterministic_store_error(m),
+		_ => false,
+	}
+}
+
+/// Typed batch-level failure from [`Wallet::take_served_typed`], distinguishing
+/// transient unacknowledged keeper heads from foreign-keeper `info` heads and
+/// general errors without substring matching on error messages.
+enum TakeServedError {
+	KeepersUnacknowledged(Error),
+	ForeignInfoAck(Error),
+	Other(Error),
+}
+
+impl From<Error> for TakeServedError {
+	fn from(e: Error) -> Self {
+		Self::Other(e)
+	}
+}
+
+impl TakeServedError {
+	fn into_error(self) -> Error {
+		match self {
+			Self::KeepersUnacknowledged(e) | Self::ForeignInfoAck(e) | Self::Other(e) => e,
+		}
+	}
+}
+
+/// A served coin validated and ready to commit once same-owner-key sibling
+/// candidates in the batch have been resolved.
+struct PreparedCoin {
+	entry: Value,
+	actual: String,
+	owner: XOnlyPublicKey,
+	nonce: [u8; 32],
+	record: CoinRecord,
+	coin: ValidCoin,
+	is_rest: bool,
+	rest_spent: BTreeSet<String>,
+	row: super::store::CoinRow,
+	fill_spent: Vec<String>,
+}
+
+/// What [`Wallet::restore_coin_checked`] stored for one served coin.
+struct RestoredCoin {
+	state: String,
+	coin: ValidCoin,
+	spent_prior: Vec<(String, String, u64)>,
+}
+
 /// What [`Wallet::take_served`] took and found.
 struct TakenServed {
 	restored: Vec<Value>,
 	not_recovered: Vec<Value>,
+	misses: BTreeMap<String, Vec<CoinMiss>>,
+	batch_stubs: BTreeSet<String>,
 	notes: Vec<Value>,
 	given_elsewhere: Vec<Value>,
+	conflicts_recorded: BTreeMap<String, BTreeSet<String>>,
+	conflicts_resolved: BTreeSet<String>,
 }
 
 /// Where the wallet keeps the coins of a restore's history still to be
@@ -221,6 +320,29 @@ const WHOLE_READ_EVERY: u64 = 86_400;
 /// everything ([`WHOLE_READ_EVERY`]) looks at it again.
 const UNTAKEN_ASKED_FOR: u64 = 86_400;
 
+/// Most untaken leaf ids kept for by-id catch-up retry at one time.
+const UNTAKEN_MAX: usize = 256;
+
+/// Most evicted untaken leaf ids remembered to suppress immediate re-asking
+/// behind a pinned mailbox cursor.
+const EVICTED_UNTAKEN_MAX: usize = 256;
+
+/// Most unresolved same-owner-key resting-order conflict groups remembered
+/// across catch-up pages.
+const CONFLICT_GROUPS_MAX: usize = 256;
+
+/// Most conflicting leaf ids kept per owner key in `CatchUpRead::conflicts`.
+const CONFLICT_IDS_PER_KEY_MAX: usize = 32;
+
+/// Most permanently refused by-id leaf ids remembered to avoid re-asking the
+/// operator or repeating refusal logs while an earlier mailbox message pins
+/// the cursor.
+const REFUSED_IDS_MAX: usize = 256;
+
+/// How many prompt catch-up retries a newly untaken leaf from another store
+/// gets before falling back to [`CATCH_UP_EVERY`].
+const UNTAKEN_FAST_RETRIES: u8 = 3;
+
 /// How far a wallet's catch-up read, kept between catch-ups.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 struct CatchUpRead {
@@ -235,9 +357,167 @@ struct CatchUpRead {
 	/// it was first read so (Unix seconds).
 	#[serde(default)]
 	untaken: BTreeMap<String, u64>,
+	/// Leaf ids evicted from a full `untaken` queue, remembered for
+	/// [`UNTAKEN_ASKED_FOR`] (bounded to [`EVICTED_UNTAKEN_MAX`]) so a pinned
+	/// mailbox cursor does not immediately re-ask an evicted id and thrash the
+	/// queue with fresh `fast_retry` allowances.
+	#[serde(default)]
+	evicted_untaken: BTreeMap<String, u64>,
+	/// Prompt catch-up retries remaining for newly untaken leaves from by-id
+	/// takes, so passing failures retry on subsequent syncs without waiting
+	/// [`CATCH_UP_EVERY`] while remaining strictly bounded.
+	#[serde(default)]
+	fast_retry: BTreeMap<String, u8>,
+	/// Leaves of other stores permanently refused on a by-id take, with when
+	/// each was refused (Unix seconds), bounded to [`REFUSED_IDS_MAX`], so a
+	/// pinned mailbox cursor does not re-ask the operator or repeat refusals.
+	#[serde(default)]
+	refused: BTreeMap<String, u64>,
+	/// Unresolved same-owner-key resting-order conflict groups remembered
+	/// across catch-up pages: `owner_key_hex -> (first_seen_unix, leaf_ids)`,
+	/// bounded to [`CONFLICT_GROUPS_MAX`] and pruned with [`UNTAKEN_ASKED_FOR`].
+	#[serde(default)]
+	conflicts: BTreeMap<String, (u64, BTreeSet<String>)>,
 	/// A read under way, cut short by its budget.
 	#[serde(default)]
 	pass: Option<CatchUpPass>,
+	/// Earliest Unix timestamp at which catch-up may resume after an RPC or
+	/// validation failure without a fresh `fast_retry` id or `open_gate`.
+	#[serde(default)]
+	pass_retry_after: Option<u64>,
+}
+
+impl CatchUpRead {
+	/// Whether any non-expired `untaken` id still has prompt retries left.
+	fn has_fast_retry(&self, now: u64) -> bool {
+		self.fast_retry.iter().any(|(id, left)| *left > 0
+			&& self.untaken.get(id).is_some_and(|t| now.saturating_sub(*t) < UNTAKEN_ASKED_FOR))
+	}
+
+	/// Drops expired entries from `untaken`, `evicted_untaken`, `refused`, and
+	/// `conflicts`, and drops any `fast_retry` entries no longer in `untaken`
+	/// or exhausted.
+	fn prune(&mut self, now: u64) {
+		self.untaken.retain(|_, t| now.saturating_sub(*t) < UNTAKEN_ASKED_FOR);
+		self.evicted_untaken.retain(|_, t| now.saturating_sub(*t) < UNTAKEN_ASKED_FOR);
+		self.refused.retain(|_, t| now.saturating_sub(*t) < UNTAKEN_ASKED_FOR);
+		self.fast_retry.retain(|id, left| *left > 0 && self.untaken.contains_key(id));
+		self.conflicts.retain(|_, (t, ids)| now.saturating_sub(*t) < UNTAKEN_ASKED_FOR && !ids.is_empty());
+	}
+
+	/// Inserts `id` at `now` into `untaken` if absent, respecting `UNTAKEN_MAX`.
+	/// Low-priority catch-up inserts (`fast == false`) never evict active
+	/// `fast_retry` entries; when `fast == true` and every slot already holds an
+	/// active `fast_retry` entry, evicts the oldest entry with the fewest
+	/// retries remaining (lowest `(retries_left, timestamp, id)`). Whenever an
+	/// entry is evicted from `untaken`, its `fast_retry` entry is removed and
+	/// the evicted id is recorded in `evicted_untaken` so a pinned mailbox
+	/// cursor cannot immediately re-ask it. When `fast` is true, schedules
+	/// `UNTAKEN_FAST_RETRIES` prompt retries for a newly inserted entry.
+	/// Returns `true` only when `id` was newly added.
+	fn insert_untaken(&mut self, id: String, now: u64, fast: bool) -> bool {
+		self.prune(now);
+		if self.untaken.contains_key(&id) {
+			return false;
+		}
+		while self.untaken.len() >= UNTAKEN_MAX {
+			let evict = self.untaken.iter()
+				.filter(|(k, _)| self.fast_retry.get(*k).copied().unwrap_or(0) == 0)
+				.min_by(|(ka, ta), (kb, tb)| ta.cmp(tb).then_with(|| ka.cmp(kb)))
+				.map(|(k, _)| k.clone())
+				.or_else(|| if fast {
+					self.untaken.iter()
+						.min_by(|(ka, ta), (kb, tb)| {
+							let ra = self.fast_retry.get(*ka).copied().unwrap_or(0);
+							let rb = self.fast_retry.get(*kb).copied().unwrap_or(0);
+							ra.cmp(&rb).then_with(|| ta.cmp(tb)).then_with(|| ka.cmp(kb))
+						})
+						.map(|(k, _)| k.clone())
+				} else {
+					None
+				});
+			let Some(oldest) = evict else {
+				// Low-priority catch-up insert when all slots hold active
+				// `fast_retry` entries: drop overflow rather than evicting an
+				// active prompt-retry leaf.
+				return false;
+			};
+			self.untaken.remove(&oldest);
+			self.fast_retry.remove(&oldest);
+			Self::prune_and_insert(&mut self.evicted_untaken, oldest, now, EVICTED_UNTAKEN_MAX);
+		}
+		self.evicted_untaken.remove(&id);
+		self.untaken.insert(id.clone(), now);
+		if fast {
+			self.fast_retry.insert(id, UNTAKEN_FAST_RETRIES);
+			self.pass_retry_after = None;
+		}
+		true
+	}
+
+	/// Records or extends an unresolved same-owner-key resting-order conflict
+	/// group bounded to `CONFLICT_GROUPS_MAX` and `CONFLICT_IDS_PER_KEY_MAX`.
+	fn record_conflict(&mut self, owner_hex: String, ids: impl IntoIterator<Item = String>, now: u64) {
+		self.prune(now);
+		if let Some((_, existing)) = self.conflicts.get_mut(&owner_hex) {
+			for id in ids {
+				if existing.len() >= CONFLICT_IDS_PER_KEY_MAX {
+					break;
+				}
+				existing.insert(id);
+			}
+			return;
+		}
+		let mut set = BTreeSet::new();
+		for id in ids {
+			if set.len() >= CONFLICT_IDS_PER_KEY_MAX {
+				break;
+			}
+			set.insert(id);
+		}
+		if set.is_empty() {
+			return;
+		}
+		while self.conflicts.len() >= CONFLICT_GROUPS_MAX {
+			let Some(oldest) = self.conflicts.iter()
+				.min_by(|(ka, (ta, _)), (kb, (tb, _))| ta.cmp(tb).then_with(|| ka.cmp(kb)))
+				.map(|(k, _)| k.clone()) else {
+				break;
+			};
+			self.conflicts.remove(&oldest);
+		}
+		self.conflicts.insert(owner_hex, (now, set));
+	}
+
+	/// Clears any remembered conflict group for `owner_hex` once resolved.
+	fn clear_conflict(&mut self, owner_hex: &str) -> bool {
+		self.conflicts.remove(owner_hex).is_some()
+	}
+
+	/// Inserts `id` at `now` into the bounded 24-hour `refused` set if absent
+	/// (pruning expired entries and evicting the oldest if at `REFUSED_IDS_MAX`).
+	/// Returns `true` only when `id` was newly added.
+	fn insert_refused(&mut self, id: String, now: u64) -> bool {
+		Self::prune_and_insert(&mut self.refused, id, now, REFUSED_IDS_MAX)
+	}
+
+	/// Inserts `id` at `now` into a bounded timestamp map if absent (pruning
+	/// expired entries and evicting the oldest if at `max`). Returns `true`
+	/// only when `id` was newly added.
+	fn prune_and_insert(map: &mut BTreeMap<String, u64>, id: String, now: u64, max: usize) -> bool {
+		map.retain(|_, t| now.saturating_sub(*t) < UNTAKEN_ASKED_FOR);
+		if map.contains_key(&id) {
+			return false;
+		}
+		while map.len() >= max {
+			let Some(oldest) = map.iter().min_by(|(ka, ta), (kb, tb)| ta.cmp(tb).then_with(|| ka.cmp(kb))).map(|(k, _)| k.clone()) else {
+				break;
+			};
+			map.remove(&oldest);
+		}
+		map.insert(id, now);
+		true
+	}
 }
 
 /// A catch-up's read under way.
@@ -258,6 +538,10 @@ struct CatchUpPass {
 	held: Vec<String>,
 	#[serde(default)]
 	ids: Vec<String>,
+	/// Untaken leaf ids already asked in this pass, so `fast_retry` decrements
+	/// only for ids this pass actually retried.
+	#[serde(default)]
+	tried_ids: Vec<String>,
 	/// Pages read so far.
 	#[serde(default)]
 	pages: u32,
@@ -383,6 +667,21 @@ fn canonical_json(v: &Value) -> String {
 	}
 }
 
+/// Whether two served leaf JSON entries are identical apart from their `given`
+/// arrays, so merging `given` never lets a malformed envelope (wrong owner,
+/// nonce, kind, or signer head) shadow a valid entry for the same
+/// `(leaf_id, record)`.
+fn same_entry_ignoring_given(a: &Value, b: &Value) -> bool {
+	if a == b {
+		return true;
+	}
+	let (Some(ma), Some(mb)) = (a.as_object(), b.as_object()) else {
+		return false;
+	};
+	ma.iter().filter(|(k, _)| k.as_str() != "given").all(|(k, v)| mb.get(k) == Some(v))
+		&& mb.iter().filter(|(k, _)| k.as_str() != "given").all(|(k, v)| ma.get(k) == Some(v))
+}
+
 /// Appends `other["given"]` items onto `base["given"]`, so `restore_given`
 /// processes all distinct entries for one held coin in a single call
 /// (participations before transfers).
@@ -398,6 +697,76 @@ fn merge_given(base: &mut Value, other: &Value) {
 		arr.extend(more.iter().cloned());
 	}
 }
+
+/// Every predecessor order coin id explicitly spent in the verified fill
+/// lineage of `valid`.
+pub(crate) fn rest_spent_order_ids(valid: &ValidCoin) -> BTreeSet<String> {
+	let mut ids = BTreeSet::new();
+	let mut cur = valid;
+	while let ValidOrigin::Fill { order, .. } = &cur.origin {
+		ids.insert(order.id.to_string());
+		cur = order;
+	}
+	ids
+}
+
+/// Every coin id spent across every ancestor `ValidOrigin::Fill` in `valid`'s
+/// verified lineage: every ancestor predecessor `order.id` and every ancestor
+/// fill's taker `inputs` ids (including nested fills in taker inputs),
+/// deduplicated.
+pub(crate) fn fill_spent_ids(valid: &ValidCoin) -> BTreeSet<String> {
+	let mut ids = BTreeSet::new();
+	let mut stack = vec![valid];
+	while let Some(cur) = stack.pop() {
+		if let ValidOrigin::Fill { order, inputs, .. } = &cur.origin {
+			ids.insert(order.id.to_string());
+			stack.push(order);
+			for i in inputs {
+				ids.insert(i.coin.id.to_string());
+				stack.push(&i.coin);
+			}
+		}
+	}
+	ids
+}
+
+/// Owner nonces of every coin record spent by `record` (direct inputs for a
+/// transfer; every ancestor `order` and taker `inputs` recursively for a fill),
+/// used as a fast pre-filter before full validation.
+fn record_spent_nonces(record: &CoinRecord) -> Vec<[u8; 32]> {
+	let mut out = vec![];
+	match record {
+		CoinRecord::Transfer(t) => {
+			for i in &t.inputs {
+				out.push(owner_of(&i.coin).1);
+			}
+		},
+		CoinRecord::Fill(_) => {
+			let mut stack = vec![record];
+			while let Some(cur) = stack.pop() {
+				if let CoinRecord::Fill(f) = cur {
+					out.push(owner_of(&f.fill.order).1);
+					stack.push(&f.fill.order);
+					for i in &f.fill.inputs {
+						out.push(owner_of(&i.coin).1);
+						stack.push(&i.coin);
+					}
+				}
+			}
+		},
+		_ => {},
+	}
+	out
+}
+
+/// Whether a stored coin state is non-spendable (`lost`, `spent`, `given`,
+/// `forfeited`, `exited`), as opposed to a live, pending, lock, or in-flight
+/// spendable state.
+fn is_non_spendable_state(state: &str) -> bool {
+	matches!(state, "lost" | "spent" | "given" | "forfeited" | "exited")
+}
+
+type ChainCommitErr = (String, CoinMiss, Vec<PreparedCoin>);
 
 impl Wallet {
 	/// After the operator refused a spend of this store's because coin
@@ -530,7 +899,7 @@ impl Wallet {
 		self.no_foreign_acks(&info, &entries)?;
 		let (now_entries, history) = if at_once { (entries.clone(), vec![]) } else { self.split_history(&entries)? };
 		self.keep_history(&history)?;
-		let TakenServed { mut restored, not_recovered, mut notes, given_elsewhere: _ } =
+		let TakenServed { mut restored, not_recovered, mut notes, given_elsewhere: _, misses: _, batch_stubs: _, .. } =
 			self.take_served(&info, &now_entries, &served_receives, false, Some(&mut steps))?;
 		// A coin taken at once that a coin before it brought in (a refresh
 		// it completed recovered it from the published tree) was held when
@@ -673,49 +1042,183 @@ impl Wallet {
 
 	/// Takes leaf `index` of the published tree of `txid:vout` (in `trees`),
 	/// the wallet's under its key of `nonce`: checked against the chain as a
-	/// held coin is, and kept `live` or `pending` as the chain stands.
+	/// held coin is, and kept `live` or `pending` as the chain stands (or
+	/// `spent` if a held fill already spent it).
 	fn restore_tree_leaf(&mut self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, txid: &str, vout: u32, index: usize, nonce: &[u8; 32],
 		now: MedianTime) -> Result<Value, String>
 	{
-		let (record, _) = self.leaf_from_tree(trees, txid, vout, index, nonce, None, now)?;
+		let (record, _) = self.leaf_from_tree(trees, txid, vout, index, nonce, None, now).map_err(|m| m.why)?;
 		let owner = self.keys.leaf_xonly(nonce).map_err(|e| e.to_string())?;
-		let a = self.checked_as_held(&record, &owner, nonce, now)?;
+		let a = self.checked_as_held(&record, &owner, nonce, now).map_err(|m| m.why)?;
 		let id = a.valid.id.to_string();
 		let out = |state: &str| json!({"leaf_id": id, "asset": a.valid.asset.to_string(), "value": a.valid.value, "state": state,
 			"batch": format!("{}:{}", txid, vout), "leaf_index": index});
 		if let Some(c) = self.store.coin(&id).map_err(|e| e.to_string())? {
 			return Ok(out(&c.state));
 		}
+		let state = self.commit_tree_record(&owner, nonce, &record, &a, now)?;
+		Ok(out(&state))
+	}
+
+	/// Atomically commits a validated coin record for `restore_tree_leaf`
+	/// (enforcing single-use owner key, salt uniqueness, `move_nonce` on an
+	/// already-`used` nonce for `FillLeaf::Rest`, `fill_spent_ids` recording
+	/// and marking, checking whether an already-held fill spent this coin, and
+	/// superseding reopened-nonce predecessors).
+	fn commit_tree_record(&mut self, owner: &XOnlyPublicKey, nonce: &[u8; 32], record: &CoinRecord, a: &super::wallet::Assessed,
+		now: MedianTime) -> Result<String, String>
+	{
+		let id = a.valid.id.to_string();
+		self.check_single_use_owner_key(owner, nonce, &id, record, &a.valid)?;
+		if let Some(c) = self.store.coin_by_salt(&a.valid.leaf.salt).map_err(|e| e.to_string())? {
+			return Err(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id));
+		}
 		let (state, note) = if a.all_final() { ("live", String::new()) } else { ("pending", format!("waiting: {}", a.waiting())) };
-		let row = self.row(&record, &a, state, &note).map_err(|e| e.to_string())?;
+		let mut row = self.row(record, a, state, &note).map_err(|e| e.to_string())?;
+		let fill_spent: Vec<String> = fill_spent_ids(&a.valid).into_iter().collect();
+		let prior_fill_spender = self.held_fill_spender(&id, nonce, now).map_err(|e| e.to_string())?;
 		self.store.atomically(|s| {
-			if s.nonce(nonce)?.is_none() {
+			let existing = s.nonce(nonce)?;
+			if existing.is_none() {
 				s.put_nonce(nonce, &owner.serialize(), "restored")?;
 			}
+			if let Some(by_fill) = prior_fill_spender.clone().or(s.fill_spent_by(&id)?) {
+				row.state = "spent".to_string();
+				row.spent_by = Some(format!("fill creating {}", by_fill));
+				row.note.clear();
+			}
 			s.put_coin(&row)?;
-			s.use_nonce(nonce, &id)
+			if existing.as_ref().is_some_and(|n| n.state != "pending") {
+				s.move_nonce(nonce, &id)?;
+			} else {
+				s.use_nonce(nonce, &id)?;
+			}
+			s.record_fill_spends(&fill_spent, &id)?;
+			for l in &fill_spent {
+				if s.coin(l)?.is_some_and(|c| c.state != "spent") {
+					s.set_coin_spent(l, &format!("fill creating {}", id))?;
+				}
+			}
+			s.supersede_reopened_nonce_coins(&owner.serialize(), &id)?;
+			Ok(())
 		}).map_err(|e| e.to_string())?;
-		Ok(out(state))
+		Ok(row.state)
+	}
+
+	/// Returns the leaf id of an already-held fill coin whose verified fill
+	/// lineage spends `leaf_id`, consulting the persisted `fill_spent` index
+	/// first and falling back to scanning held `CoinRecord::Fill` coins for
+	/// stores upgraded before the index existed. When a held fill coin
+	/// references `owner_nonce` and cannot currently be revalidated against
+	/// the chain, propagates a passing error instead of returning `Ok(None)`
+	/// so an incoming ancestor input never silently lands `live`.
+	pub(crate) fn held_fill_spender(&mut self, leaf_id: &str, owner_nonce: &[u8; 32], now: MedianTime) -> Result<Option<String>, Error> {
+		if let Some(by) = self.store.fill_spent_by(leaf_id)? {
+			if self.store.coin(leaf_id)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "lost" | "exited")) {
+				self.store.set_coin_spent(leaf_id, &format!("fill creating {}", by))?;
+			}
+			return Ok(Some(by));
+		}
+		for c in self.store.coins()? {
+			let Ok(record) = Self::record_of(&c) else { continue };
+			if !matches!(record, CoinRecord::Fill(_)) || !record_spent_nonces(&record).contains(owner_nonce) {
+				continue;
+			}
+			if self.store.has_fill_spends_by(&c.leaf_id)? {
+				continue;
+			}
+			let bases = self.accepted_bases(&record)
+				.map_err(|e| Error::Missing(format!("cannot load bases for held fill coin {} for fill-spend check: {}", c.leaf_id, e)))?;
+			let valid = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now))
+				.map_err(|e| Error::Missing(format!("cannot verify held fill coin {} for fill-spend check: {}", c.leaf_id, e)))?;
+			let spent = fill_spent_ids(&valid);
+			let spent_vec: Vec<String> = spent.iter().cloned().collect();
+			let spender_id = c.leaf_id.clone();
+			self.store.atomically(|s| {
+				s.record_fill_spends(&spent_vec, &spender_id)?;
+				for sid in &spent_vec {
+					if s.coin(sid)?.is_some_and(|x| !matches!(x.state.as_str(), "spent" | "lost" | "exited")) {
+						s.set_coin_spent(sid, &format!("fill creating {}", spender_id))?;
+					}
+				}
+				Ok(())
+			})?;
+			if spent.contains(leaf_id) {
+				return Ok(Some(c.leaf_id));
+			}
+		}
+		Ok(None)
+	}
+
+	/// Refuses a second distinct coin under an owner key the store already
+	/// holds (whether under the same or another nonce, and regardless of
+	/// whether the operator enforces `key_reused`), except for the two
+	/// protocol cases that legitimately reuse a key without creating two
+	/// simultaneously spendable coins:
+	///
+	/// 1. A verified `FillLeaf::Rest` remainder under its order's key (across
+	///    devices regardless of local nonce `purpose`), ONLY when every
+	///    existing spendable coin under that owner key (and the nonce's
+	///    current `leaf_id` when the nonce is `used`) is explicitly spent by
+	///    the fill's verified origin lineage.
+	/// 2. A replacement leaf under a reopened `pending` nonce (`leaf_id IS
+	///    NULL`, as after `wait_on_nonce`), ONLY when every existing coin
+	///    under that owner key is non-spendable (`lost`, `spent`, `given`,
+	///    `forfeited`, `exited`).
+	pub(crate) fn check_single_use_owner_key(&self, owner: &XOnlyPublicKey, nonce: &[u8; 32], actual: &str, record: &CoinRecord,
+		valid: &ValidCoin) -> Result<(), String>
+	{
+		let by_key = self.store.nonce_by_owner_key(&owner.serialize()).map_err(|e| e.to_string())?;
+		let is_rest = matches!(record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
+		let rest_spent = if is_rest { rest_spent_order_ids(valid) } else { BTreeSet::new() };
+		let other_coins = self.store.other_coins_for_owner_key(&owner.serialize(), actual).map_err(|e| e.to_string())?;
+		let active_others: Vec<&str> = other_coins.iter()
+			.filter(|(_, state)| !is_non_spendable_state(state))
+			.map(|(id, _)| id.as_str())
+			.collect();
+		if let Some(n) = &by_key {
+			if n.nonce != *nonce {
+				let held = n.leaf_id.as_deref().map(|l| format!(" (the wallet holds {})", l)).unwrap_or_default();
+				return Err(format!("a second coin for the single-use key {}{}", owner, held));
+			}
+			let nonce_in_use = n.state != "pending" || n.leaf_id.is_some();
+			if nonce_in_use {
+				if !is_rest {
+					let held = n.leaf_id.as_deref().map(|l| format!(" (the wallet holds {})", l)).unwrap_or_default();
+					return Err(format!("a second coin for the single-use key {}{}", owner, held));
+				}
+				if let Some(prev) = n.leaf_id.as_deref().filter(|prev| *prev != actual && !rest_spent.contains(*prev)) {
+					return Err(format!("a second coin for the single-use key {} (the wallet holds {})", owner, prev));
+				}
+			}
+		}
+		for other in active_others {
+			if !(is_rest && rest_spent.contains(other)) {
+				return Err(format!("a second coin for the single-use key {} (the wallet holds {})", owner, other));
+			}
+		}
+		Ok(())
 	}
 
 	/// The keeper set the wallet pinned from `info` (when it was created) is
 	/// acknowledged: a head of the operator's signer's record it shows (its
 	/// latest, in `info`, or one a coin it serves rests on) comes with the
-	/// acknowledgements of as many of them as must hold it. Refuses
-	/// otherwise, and the wallet restores nothing: it pins no keeper set on the
-	/// operator's word.
+	/// acknowledgements of as many of them as must hold it, and carries no
+	/// acknowledgement by a key outside that set. Refuses otherwise, and the
+	/// wallet restores nothing: it pins no keeper set on the operator's word.
 	fn keepers_acknowledged(&self, info: &Value, entries: &[Value]) -> Result<(), Error> {
 		let (keys, required) = self.keepers()?;
 		if keys.is_empty() {
 			return Ok(());
 		}
 		let latest = match self.held_outside(&info["signer_record"]) {
-			Ok(()) => return Ok(()),
+			Ok(()) if self.check_head_no_foreign_acks(&keys, &info["signer_record"]).is_ok() => return Ok(()),
+			Ok(()) => "head carries a foreign keeper acknowledgement".to_string(),
 			Err(why) => why,
 		};
 		for e in entries {
 			for h in [&e["made_by"]["signer_record"], &e["batch"]["signer_record"]] {
-				if !h.is_null() && self.held_outside(h).is_ok() {
+				if !h.is_null() && self.held_outside(h).is_ok() && self.check_head_no_foreign_acks(&keys, h).is_ok() {
 					return Ok(());
 				}
 			}
@@ -725,31 +1228,40 @@ impl Wallet {
 			latest)))
 	}
 
+	/// Verifies that a single signer-record head `h` carries no valid
+	/// acknowledgement signed by a key outside `keys`.
+	fn check_head_no_foreign_acks(&self, keys: &[XOnlyPublicKey], h: &Value) -> Result<(), String> {
+		if h.is_null() {
+			return Ok(());
+		}
+		let (Some(entry), Some(hash)) = (h["entry"].as_u64(), h["hash"].as_str().and_then(|x| unhex32(x).ok())) else {
+			return Ok(());
+		};
+		for a in h["acks"].as_array().cloned().unwrap_or_default() {
+			let Some(k) = a["key"].as_str().and_then(|k| XOnlyPublicKey::from_str(k).ok()) else { continue };
+			if keys.contains(&k) {
+				continue;
+			}
+			let (Some(n), Some(s)) = (a["nonce"].as_str().and_then(|n| unhex32(n).ok()), signature(&a["signature"])) else { continue };
+			if arca_covenant::sign::verify_digest(&s, &super::client::keeper_ack_digest(&self.genesis, &self.operator, entry, &hash, &n), &k) {
+				return Err(format!("entry {} of the operator's signer's record is acknowledged by keeper {}, which the operator \
+					does not name among its keepers ({} named): the keeper set it shows is not its own, so the wallet pins none and restores \
+					nothing", entry, k, keys.len()));
+			}
+		}
+		Ok(())
+	}
+
 	/// No head the operator shows is acknowledged by a key outside the keeper
 	/// set the wallet pinned: a keeper's acknowledgement over a head of this
 	/// operator's record, by a key the operator does not name, shows the set
 	/// it names is not its own. Refuses, and restores nothing.
 	fn no_foreign_acks(&self, info: &Value, entries: &[Value]) -> Result<(), Error> {
 		let (keys, _) = self.keepers()?;
-		let mut heads = vec![info["signer_record"].clone()];
+		self.check_head_no_foreign_acks(&keys, &info["signer_record"]).map_err(Error::Refused)?;
 		for e in entries {
-			heads.push(e["batch"]["signer_record"].clone());
-			heads.push(e["made_by"]["signer_record"].clone());
-		}
-		for h in heads.iter().filter(|h| !h.is_null()) {
-			let (Some(entry), Some(hash)) = (h["entry"].as_u64(), h["hash"].as_str().and_then(|x| unhex32(x).ok())) else { continue };
-			for a in h["acks"].as_array().cloned().unwrap_or_default() {
-				let Some(k) = a["key"].as_str().and_then(|k| XOnlyPublicKey::from_str(k).ok()) else { continue };
-				if keys.contains(&k) {
-					continue;
-				}
-				let (Some(n), Some(s)) = (a["nonce"].as_str().and_then(|n| unhex32(n).ok()), signature(&a["signature"])) else { continue };
-				if arca_covenant::sign::verify_digest(&s, &super::client::keeper_ack_digest(&self.genesis, &self.operator, entry, &hash, &n), &k) {
-					return Err(Error::Refused(format!("entry {} of the operator's signer's record is acknowledged by keeper {}, which the operator \
-						does not name among its keepers ({} named): the keeper set it shows is not its own, so the wallet pins none and restores \
-						nothing", entry, k, keys.len())));
-				}
-			}
+			self.check_head_no_foreign_acks(&keys, &e["batch"]["signer_record"]).map_err(Error::Refused)?;
+			self.check_head_no_foreign_acks(&keys, &e["made_by"]["signer_record"]).map_err(Error::Refused)?;
 		}
 		Ok(())
 	}
@@ -758,15 +1270,15 @@ impl Wallet {
 	/// fetched once, rebuilt from its parts and refused unless it lists what
 	/// they build ([`super::round::rebuild_batch`]).
 	fn published_tree<'a>(&self, trees: &'a mut BTreeMap<(String, u32), (Value, Batch)>, txid: &str, vout: u32)
-		-> Result<&'a (Value, Batch), String>
+		-> Result<&'a (Value, Batch), CoinMiss>
 	{
 		let key = (txid.to_string(), vout);
 		if !trees.contains_key(&key) {
-			let t = self.server.post("tree", &json!({"txid": txid, "vout": vout})).map_err(|e| e.to_string())?;
+			let t = self.server.post("tree", &json!({"txid": txid, "vout": vout})).map_err(CoinMiss::from_error)?;
 			if t["round_txid"].as_str() != Some(txid) || t["batch_vout"].as_u64() != Some(vout as u64) {
-				return Err(format!("the server published the tree of another batch than {}:{}", txid, vout));
+				return Err(CoinMiss::passing(format!("the server published the tree of another batch than {}:{}", txid, vout)));
 			}
-			let tree = super::round::rebuild_batch(&t).map_err(|e| e.to_string())?;
+			let tree = super::round::rebuild_batch(&t).map_err(|e| CoinMiss::passing(e.to_string()))?;
 			trees.insert(key.clone(), (t, tree));
 		}
 		Ok(&trees[&key])
@@ -778,34 +1290,34 @@ impl Wallet {
 	/// open it) and unroll authorisations the mnemonic signs again: what the
 	/// wallet holds of the leaf, the server's copy of its record not needed.
 	fn leaf_from_tree(&self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, txid: &str, vout: u32, index: usize, nonce: &[u8; 32],
-		preimage: Option<[u8; 32]>, now: MedianTime) -> Result<(CoinRecord, NewRecord), String>
+		preimage: Option<[u8; 32]>, now: MedianTime) -> Result<(CoinRecord, NewRecord), CoinMiss>
 	{
 		let (t, tree) = self.published_tree(trees, txid, vout)?;
 		if index >= tree.len() {
-			return Err(format!("the published tree of {}:{} has no leaf {}", txid, vout, index));
+			return Err(CoinMiss::passing(format!("the published tree of {}:{} has no leaf {}", txid, vout, index)));
 		}
 		let record = NewRecord::of(tree, index);
 		let published = t["leaves"][index]["preimage"].as_str().and_then(|p| unhex32(p).ok());
-		let preimage = preimage.or(published).ok_or_else(|| format!("its preimage has not gone out: the published tree of {}:{} shows none \
-			for leaf {}, and the server serves no record of it", txid, vout, index))?;
+		let preimage = preimage.or(published).ok_or_else(|| CoinMiss::passing(format!("its preimage has not gone out: the published tree of {}:{} shows none \
+			for leaf {}, and the server serves no record of it", txid, vout, index)))?;
 		if sha256::Hash::hash(&preimage).to_byte_array() != record.unlock_hash() {
-			return Err(format!("the preimage of leaf {} of {}:{} does not open its unlock hash", index, txid, vout));
+			return Err(CoinMiss::permanent(format!("the preimage of leaf {} of {}:{} does not open its unlock hash", index, txid, vout)));
 		}
-		let owner = self.keys.leaf_xonly(nonce).map_err(|e| e.to_string())?;
+		let owner = self.keys.leaf_xonly(nonce).map_err(CoinMiss::from_error)?;
 		if record.owner() != owner || record.owner_nonce() != *nonce {
-			return Err(format!("leaf {} of the published tree of {}:{} is not under the key this wallet derives from owner nonce {}", index, txid,
-				vout, hex(nonce)));
+			return Err(CoinMiss::permanent(format!("leaf {} of the published tree of {}:{} is not under the key this wallet derives from owner nonce {}", index, txid,
+				vout, hex(nonce))));
 		}
-		let round_txid = Txid::from_str(txid).map_err(|e| e.to_string())?;
-		let round = self.chain.transaction(&round_txid).map_err(|e| e.to_string())?
-			.ok_or_else(|| format!("round {} is not on the chain the node holds", txid))?;
+		let round_txid = Txid::from_str(txid).map_err(|e| CoinMiss::permanent(e.to_string()))?;
+		let round = self.chain.transaction(&round_txid).map_err(CoinMiss::from_error)?
+			.ok_or_else(|| CoinMiss::passing(format!("round {} is not on the chain the node holds", txid)))?;
 		let first = record.first_expiry();
 		let valid = record.validate(&round, &self.followed_policy(first, now), &owner, nonce)
-			.map_err(|e| format!("the leaf in round {} fails the wallet's checks: {}", txid, e))?;
-		let key = self.keys.leaf(nonce).map_err(|e| e.to_string())?;
-		let at = auth_time(first, now)?;
+			.map_err(|e| CoinMiss::passing(format!("the leaf in round {} fails the wallet's checks: {}", txid, e)))?;
+		let key = self.keys.leaf(nonce).map_err(CoinMiss::from_error)?;
+		let at = auth_time(first, now).map_err(CoinMiss::passing)?;
 		let auths = valid.sign_auths(&key, at);
-		Ok((record.coin(preimage, auths).map_err(|e| e.to_string())?, record))
+		Ok((record.coin(preimage, auths).map_err(CoinMiss::from_error)?, record))
 	}
 
 	/// Restores one coin the server serves (`e`), checked: its record, its
@@ -814,43 +1326,66 @@ impl Wallet {
 	/// `pending` as the chain stands; how it was given up is looked at next.
 	/// `None` for a round's leaf served without its record (its participation
 	/// is followed instead); `Err` with the reason it is not taken.
+	#[cfg(test)]
 	fn restore_coin(&mut self, e: &Value, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime)
 		-> Result<Option<(String, ValidCoin)>, String>
 	{
+		self.restore_coin_checked(e, trees, now).map(|o| o.map(|r| (r.state, r.coin))).map_err(|m| m.why)
+	}
+
+	#[cfg(test)]
+	fn restore_coin_checked(&mut self, e: &Value, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime)
+		-> Result<Option<RestoredCoin>, CoinMiss>
+	{
+		match self.prepare_restore_coin(e, trees, now)? {
+			Some(prepared) => self.commit_prepared_coin(prepared, now).map(Some),
+			None => Ok(None),
+		}
+	}
+
+	/// Validates served coin `e` up to the single-use owner-key check and DB
+	/// commit, returning `None` for record-less batch stubs (`kind: "batch"`).
+	fn prepare_restore_coin(&mut self, e: &Value, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime)
+		-> Result<Option<PreparedCoin>, CoinMiss>
+	{
 		let id = e["leaf_id"].as_str().unwrap_or("").to_string();
 		let kind = e["kind"].as_str().unwrap_or("");
-		let bytes = unhex(e["record"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+		let bytes = unhex(e["record"].as_str().unwrap_or("")).map_err(|e| CoinMiss::permanent(e.to_string()))?;
 		if bytes.is_empty() {
 			return match kind {
 				"batch" => Ok(None),
-				"transfer" if e["state"] == "pending" => Err("the transfer that makes it is recorded at the server and not co-signed: there is no \
-					coin yet, and the wallet restored from its mnemonic holds no request to post again".into()),
-				_ => Err(format!("the server serves this {} without its record: withheld; nothing is credited for it", kind)),
+				"transfer" if e["state"] == "pending" => Err(CoinMiss::passing("the transfer that makes it is recorded at the server and not co-signed: there is no \
+					coin yet, and the wallet restored from its mnemonic holds no request to post again")),
+				_ => Err(CoinMiss::passing(format!("the server serves this {} without its record: withheld; nothing is credited for it", kind))),
 			};
 		}
-		let served = CoinRecord::from_bytes(&bytes).map_err(|e| format!("the record does not decode: {}", e))?;
+		let served = CoinRecord::from_bytes(&bytes).map_err(|e| if e.is_unknown_format() {
+			CoinMiss::passing(Error::Unread(e.to_string()).to_string())
+		} else {
+			CoinMiss::permanent(format!("the record does not decode: {}", e))
+		})?;
 		let (owner, nonce) = owner_of(&served);
 		if e["owner"].as_str().is_some_and(|o| o != hex(&owner.serialize())) || e["owner_nonce"].as_str().is_some_and(|n| n != hex(&nonce)) {
-			return Err("the server names another owner key or nonce than the record does".into());
+			return Err(CoinMiss::permanent("the server names another owner key or nonce than the record does"));
 		}
-		let mine = self.keys.leaf_xonly(&nonce).map_err(|e| e.to_string())?;
+		let mine = self.keys.leaf_xonly(&nonce).map_err(CoinMiss::from_error)?;
 		if mine != owner {
-			return Err(format!("a leaf of another key: the record's owner key {} is not the key this wallet derives from its owner nonce {} ({})",
-				owner, hex(&nonce), mine));
+			return Err(CoinMiss::permanent(format!("a leaf of another key: the record's owner key {} is not the key this wallet derives from its owner nonce {} ({})",
+				owner, hex(&nonce), mine)));
 		}
 		if kind_of(&served) != kind {
-			return Err(format!("the server names it a {}, its record a {}", kind, kind_of(&served)));
+			return Err(CoinMiss::permanent(format!("the server names it a {}, its record a {}", kind, kind_of(&served))));
 		}
 		// A round's leaf: as the published tree builds it, with its
 		// authorisations signed again.
 		let record = match NewRecord::of_coin(&served) {
 			Some((record, preimage, _)) => {
 				let b = &e["batch"];
-				let txid = b["round_txid"].as_str().ok_or("a round's leaf served without its round")?.to_string();
+				let txid = b["round_txid"].as_str().ok_or_else(|| CoinMiss::passing("a round's leaf served without its round"))?.to_string();
 				let (vout, index) = (b["batch_vout"].as_u64().unwrap_or(u64::MAX) as u32, b["leaf_index"].as_u64().unwrap_or(u64::MAX) as usize);
 				let (coin, built) = self.leaf_from_tree(trees, &txid, vout, index, &nonce, Some(preimage), now)?;
 				if built != record {
-					return Err(format!("the record served is not leaf {} of the published tree of {}:{}", index, txid, vout));
+					return Err(CoinMiss::passing(format!("the record served is not leaf {} of the published tree of {}:{}", index, txid, vout)));
 				}
 				coin
 			},
@@ -860,7 +1395,7 @@ impl Wallet {
 		// head of its signer's record is held outside it.
 		if matches!(record, CoinRecord::Transfer(_)) {
 			if let Err(why) = self.held_outside(&e["made_by"]["signer_record"]) {
-				return Err(format!("{}: the coin is not taken (the mailbox read takes it once its head comes with them)", why));
+				return Err(CoinMiss::passing(format!("{}: the coin is not taken (the mailbox read takes it once its head comes with them)", why)));
 			}
 		}
 		self.take_served_bases(e);
@@ -868,15 +1403,13 @@ impl Wallet {
 		let actual = a.valid.id.to_string();
 		if id != actual {
 			let served_id = if id.is_empty() { "<empty>" } else { &id };
-			return Err(format!("the server names the coin {}, its record makes it {}", served_id, actual));
+			return Err(CoinMiss::permanent(format!("the server names the coin {}, its record makes it {}", served_id, actual)));
 		}
-		if let Some(n) = self.store.nonce(&nonce).map_err(|e| e.to_string())? {
-			if n.leaf_id.as_deref().is_some_and(|l| l != actual) {
-				return Err(format!("a second coin for the single-use key {} (the wallet holds {})", owner, n.leaf_id.unwrap_or_default()));
-			}
+		if self.store.coin(&actual).map_err(CoinMiss::from_error)?.is_some() {
+			return Err(CoinMiss::permanent(format!("coin {} is already held", actual)));
 		}
-		if self.store.coin(&actual).map_err(|e| e.to_string())?.is_some() {
-			return Err(format!("coin {} is already held", actual));
+		if let Some(c) = self.store.coin_by_salt(&a.valid.leaf.salt).map_err(CoinMiss::from_error)? {
+			return Err(CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
 		}
 		let (mut state, mut note) = if a.all_final() { ("live", String::new()) } else { ("pending", format!("waiting: {}", a.waiting())) };
 		// A lock served to its payee is held apart from the spendable coins,
@@ -884,33 +1417,289 @@ impl Wallet {
 		if record.is_lock() {
 			state = super::lock::LOCK_IN;
 		}
-		let mut row = self.row(&record, &a, state, &note).map_err(|e| e.to_string())?;
+		let mut row = self.row(&record, &a, state, &note).map_err(CoinMiss::from_error)?;
 		// A board is live once the operator credits it, whatever the chain
 		// reads ([`Wallet::board_waits`]): a restore or another device's
 		// catch-up right after a board holds it pending until then.
 		if let (true, CoinRecord::Board(b)) = (state == "live", &record) {
-			if let Some(waits) = self.board_waits(b, row.bases.first().map(String::as_str), false, "").map_err(|e| e.to_string())? {
+			if let Some(waits) = self.board_waits(b, row.bases.first().map(String::as_str), false, "").map_err(CoinMiss::from_error)? {
 				(state, note) = ("pending", waits);
-				row = self.row(&record, &a, state, &note).map_err(|e| e.to_string())?;
+				row = self.row(&record, &a, state, &note).map_err(CoinMiss::from_error)?;
 			}
 		}
-		let coin = a.valid.clone();
-		let entry_head = e["made_by"]["signer_record"].clone();
-		self.store.atomically(|s| {
-			if s.nonce(&nonce)?.is_none() {
+		let is_rest = matches!(&record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
+		let rest_spent = if is_rest { rest_spent_order_ids(&a.valid) } else { BTreeSet::new() };
+		let fill_spent: Vec<String> = fill_spent_ids(&a.valid).into_iter().collect();
+		Ok(Some(PreparedCoin {
+			entry: e.clone(),
+			actual,
+			owner,
+			nonce,
+			record,
+			coin: a.valid,
+			is_rest,
+			rest_spent,
+			row,
+			fill_spent,
+		}))
+	}
+
+	/// Enforces single-use owner-key and salt checks against the live store and
+	/// atomically commits a validated [`PreparedCoin`], storing it `spent` if a
+	/// held fill already spent it, recording and marking all ancestor fill
+	/// spends `spent`, and marking any superseded `given`/`forfeited`
+	/// predecessor under the same owner key `lost`.
+	fn commit_prepared_coin(&mut self, p: PreparedCoin, now: MedianTime) -> Result<RestoredCoin, CoinMiss> {
+		self.check_single_use_owner_key(&p.owner, &p.nonce, &p.actual, &p.record, &p.coin).map_err(CoinMiss::permanent)?;
+		if self.store.coin(&p.actual).map_err(CoinMiss::from_error)?.is_some() {
+			return Err(CoinMiss::permanent(format!("coin {} is already held", p.actual)));
+		}
+		if let Some(c) = self.store.coin_by_salt(&p.coin.leaf.salt).map_err(CoinMiss::from_error)? {
+			return Err(CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
+		}
+		let entry_head = p.entry["made_by"]["signer_record"].clone();
+		let batch_head = p.entry["batch"]["signer_record"].clone();
+		let actual = p.actual;
+		let owner = p.owner;
+		let nonce = p.nonce;
+		let mut row = p.row;
+		let fill_spent = p.fill_spent;
+		let prior_fill_spender = self.held_fill_spender(&actual, &nonce, now).map_err(CoinMiss::from_error)?;
+		let spent_prior = self.store.atomically(|s| {
+			let existing = s.nonce(&nonce)?;
+			if existing.is_none() {
 				s.put_nonce(&nonce, &owner.serialize(), "restored")?;
 			}
+			if let Some(by_fill) = prior_fill_spender.clone().or(s.fill_spent_by(&actual)?) {
+				row.state = "spent".to_string();
+				row.spent_by = Some(format!("fill creating {}", by_fill));
+				row.note.clear();
+			}
 			s.put_coin(&row)?;
-			s.use_nonce(&nonce, &actual)
-		}).map_err(|e| e.to_string())?;
-		if matches!(record, CoinRecord::Transfer(_)) {
+			if existing.as_ref().is_some_and(|n| n.state != "pending") {
+				s.move_nonce(&nonce, &actual)?;
+			} else {
+				s.use_nonce(&nonce, &actual)?;
+			}
+			s.record_fill_spends(&fill_spent, &actual)?;
+			let mut spent_now = vec![];
+			for l in &fill_spent {
+				if let Some(c) = s.coin(l)?.filter(|c| c.state != "spent") {
+					s.set_coin_spent(l, &format!("fill creating {}", actual))?;
+					spent_now.push((c.leaf_id, c.asset, c.value));
+				}
+			}
+			s.supersede_reopened_nonce_coins(&owner.serialize(), &actual)?;
+			Ok(spent_now)
+		}).map_err(CoinMiss::from_error)?;
+		if matches!(p.record, CoinRecord::Transfer(_)) {
 			if let Err(err) = self.keep_coin_head(&actual, &entry_head) {
 				let _ = self.store.refused(&format!("the head of restored coin {}", actual), &err.to_string());
 			}
-		} else if !e["batch"]["signer_record"].is_null() {
-			let _ = self.witness_record(&e["batch"]["signer_record"], false);
+		} else if !batch_head.is_null() {
+			let _ = self.witness_record(&batch_head, false);
 		}
-		Ok(Some((state.to_string(), coin)))
+		Ok(RestoredCoin { state: row.state, coin: p.coin, spent_prior })
+	}
+
+	/// Atomically commits a validated linear same-owner-key resting-order chain
+	/// (sorted ancestor-first, ending at its unique maximum) in a single
+	/// database transaction so no superseded intermediate coin is ever visible
+	/// as `live`. On failure, returns the specific `leaf_id` that caused the
+	/// error along with the remaining `chain` so callers can drop permanently
+	/// failing predecessors without blocking the valid maximum.
+	fn commit_prepared_chain(&mut self, chain: Vec<PreparedCoin>, now: MedianTime)
+		-> Result<Vec<(Value, RestoredCoin)>, ChainCommitErr>
+	{
+		if chain.is_empty() {
+			return Ok(vec![]);
+		}
+		let mut seen_salts: BTreeSet<[u8; 32]> = BTreeSet::new();
+		let mut prior_spenders: Vec<Option<String>> = Vec::with_capacity(chain.len());
+		let mut pre_err: Option<(String, CoinMiss)> = None;
+		for p in &chain {
+			match self.store.coin(&p.actual) {
+				Ok(Some(_)) => {
+					pre_err = Some((p.actual.clone(), CoinMiss::permanent(format!("coin {} is already held", p.actual))));
+					break;
+				},
+				Ok(None) => {},
+				Err(e) => {
+					pre_err = Some((p.actual.clone(), CoinMiss::from_error(e)));
+					break;
+				},
+			}
+			if !seen_salts.insert(p.coin.leaf.salt) {
+				pre_err = Some((p.actual.clone(), CoinMiss::permanent(format!("duplicate salt within same-key chain for {}", p.actual))));
+				break;
+			}
+			match self.store.coin_by_salt(&p.coin.leaf.salt) {
+				Ok(Some(c)) => {
+					pre_err = Some((
+						p.actual.clone(),
+						CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)),
+					));
+					break;
+				},
+				Ok(None) => {},
+				Err(e) => {
+					pre_err = Some((p.actual.clone(), CoinMiss::from_error(e)));
+					break;
+				},
+			}
+			match self.held_fill_spender(&p.actual, &p.nonce, now) {
+				Ok(spender) => prior_spenders.push(spender),
+				Err(e) => {
+					pre_err = Some((p.actual.clone(), CoinMiss::from_error(e)));
+					break;
+				},
+			}
+		}
+		if let Some((failing_id, miss)) = pre_err {
+			return Err((failing_id, miss, chain));
+		}
+		let chain_ids: BTreeSet<String> = chain.iter().map(|p| p.actual.clone()).collect();
+		let max_id = chain.last().expect("non-empty").actual.clone();
+		let mut rows: Vec<super::store::CoinRow> = chain.iter().map(|p| p.row.clone()).collect();
+		let mut failing_id = max_id.clone();
+		let spent_per_step = match self.store.atomically(|s| {
+			let mut all_spent: Vec<Vec<(String, String, u64)>> = Vec::with_capacity(chain.len());
+			for (idx, p) in chain.iter().enumerate() {
+				failing_id = p.actual.clone();
+				let existing = s.nonce(&p.nonce)?;
+				if existing.is_none() {
+					s.put_nonce(&p.nonce, &p.owner.serialize(), "restored")?;
+				}
+				let row = &mut rows[idx];
+				if let Some(by_fill) = prior_spenders[idx].clone().or(s.fill_spent_by(&p.actual)?) {
+					row.state = "spent".to_string();
+					row.spent_by = Some(format!("fill creating {}", by_fill));
+					row.note.clear();
+				} else if idx + 1 < chain.len() {
+					row.state = "spent".to_string();
+					row.spent_by = Some(format!("fill creating {}", max_id));
+					row.note.clear();
+				}
+				s.put_coin(row)?;
+				if existing.as_ref().is_some_and(|n| n.state != "pending") {
+					s.move_nonce(&p.nonce, &p.actual)?;
+				} else {
+					s.use_nonce(&p.nonce, &p.actual)?;
+				}
+				s.record_fill_spends(&p.fill_spent, &p.actual)?;
+				let mut spent_now = vec![];
+				for l in &p.fill_spent {
+					if let Some(c) = s.coin(l)?.filter(|c| c.state != "spent") {
+						s.set_coin_spent(l, &format!("fill creating {}", p.actual))?;
+						if !chain_ids.contains(&c.leaf_id) {
+							spent_now.push((c.leaf_id, c.asset, c.value));
+						}
+					}
+				}
+				s.supersede_reopened_nonce_coins(&p.owner.serialize(), &p.actual)?;
+				all_spent.push(spent_now);
+			}
+			Ok(all_spent)
+		}) {
+			Ok(v) => v,
+			Err(e) => return Err((failing_id, CoinMiss::from_error(e), chain)),
+		};
+		let mut out = Vec::with_capacity(chain.len());
+		for ((p, row), spent_prior) in chain.into_iter().zip(rows).zip(spent_per_step) {
+			let entry_head = p.entry["made_by"]["signer_record"].clone();
+			let batch_head = p.entry["batch"]["signer_record"].clone();
+			if matches!(p.record, CoinRecord::Transfer(_)) {
+				if let Err(err) = self.keep_coin_head(&p.actual, &entry_head) {
+					let _ = self.store.refused(&format!("the head of restored coin {}", p.actual), &err.to_string());
+				}
+			} else if !batch_head.is_null() {
+				let _ = self.witness_record(&batch_head, false);
+			}
+			out.push((p.entry, RestoredCoin { state: row.state, coin: p.coin, spent_prior }));
+		}
+		Ok(out)
+	}
+
+	/// Commits a linear same-owner-key resting-order chain (sorted ancestor-first,
+	/// ending at its unique maximum). When a predecessor fails permanently inside
+	/// [`Self::commit_prepared_chain`], records the refusal and miss for that
+	/// predecessor, drops it from the chain, and retries so the valid maximum
+	/// still commits (with its `fill_spent` marking the predecessor spent).
+	/// Returns `true` when the chain committed.
+	#[allow(clippy::too_many_arguments)]
+	fn commit_prepared_chain_group(
+		&mut self,
+		mut group: Vec<PreparedCoin>,
+		now: MedianTime,
+		catching_up: bool,
+		restored: &mut Vec<Value>,
+		not_recovered: &mut Vec<Value>,
+		misses: &mut BTreeMap<String, Vec<CoinMiss>>,
+		fill_spent_prior: &mut Vec<(String, String, u64)>,
+		taken: &mut BTreeMap<String, Taken>,
+	) -> Result<bool, Error> {
+		group.sort_by_key(|p| p.rest_spent.len());
+		let Some(max_id) = group.last().map(|p| p.actual.clone()) else {
+			return Ok(false);
+		};
+		loop {
+			let group_ids: Vec<String> = group.iter().map(|p| p.actual.clone()).collect();
+			match self.commit_prepared_chain(group, now) {
+				Ok(committed) => {
+					for (entry, RestoredCoin { state: row_state, coin, spent_prior }) in committed {
+						let actual = coin.id.to_string();
+						restored.push(json!({"leaf_id": actual, "kind": entry["kind"], "asset": coin.asset.to_string(), "value": coin.value.to_string(),
+							"state": row_state}));
+						for (lid, asset, value) in spent_prior {
+							if !taken.contains_key(&lid) {
+								fill_spent_prior.push((lid, asset, value));
+							}
+						}
+						taken.insert(actual, Taken { entry, coin });
+					}
+					return Ok(true);
+				},
+				Err((failing_id, miss, mut remaining_group)) => {
+					if failing_id != max_id && !miss.passing {
+						let why = miss.why.clone();
+						if !catching_up {
+							self.store.refused(&format!("restore of coin {}", failing_id), &why)?;
+						}
+						not_recovered.push(missed(&failing_id, why.clone()));
+						misses.entry(failing_id.clone()).or_default().push(miss);
+						let before = remaining_group.len();
+						remaining_group.retain(|p| p.actual != failing_id);
+						if remaining_group.len() < before && !remaining_group.is_empty() {
+							group = remaining_group;
+							continue;
+						}
+						debug_assert!(false, "max_id {} is never dropped, so remaining_group must remain non-empty", max_id);
+						let other_why = format!("holding sibling coin while chain commit failed for {}: {}", failing_id, why);
+						for id in group_ids {
+							if id != failing_id {
+								not_recovered.push(missed(&id, other_why.clone()));
+								misses.entry(id).or_default().push(CoinMiss::passing(other_why.clone()));
+							}
+						}
+						return Ok(false);
+					}
+					let other_why = format!("holding sibling coin while chain commit failed for {}: {}", failing_id, miss.why);
+					for id in group_ids {
+						if id == failing_id {
+							if !catching_up {
+								self.store.refused(&format!("restore of coin {}", id), &miss.why)?;
+							}
+							not_recovered.push(missed(&id, miss.why.clone()));
+							misses.entry(id).or_default().push(miss.clone());
+						} else {
+							not_recovered.push(missed(&id, other_why.clone()));
+							misses.entry(id).or_default().push(CoinMiss::passing(other_why.clone()));
+						}
+					}
+					return Ok(false);
+				},
+			}
+		}
 	}
 
 	/// Every leaf the server serves to the mailbox key, a page at a time, and
@@ -976,18 +1765,36 @@ impl Wallet {
 	/// recorded as refused again, since it is looked at again next time; and
 	/// a coin under a nonce this store drew is left to its mailbox read.
 	fn take_served(&mut self, info: &Value, entries: &[Value], served_receives: &[Value], catching_up: bool,
-		mut steps: Option<&mut super::exit::Steps>) -> Result<TakenServed, Error>
+		steps: Option<&mut super::exit::Steps>) -> Result<TakenServed, Error>
+	{
+		self.take_served_typed(info, entries, served_receives, catching_up, steps).map_err(TakeServedError::into_error)
+	}
+
+	fn take_served_typed(&mut self, info: &Value, entries: &[Value], served_receives: &[Value], catching_up: bool,
+		mut steps: Option<&mut super::exit::Steps>) -> Result<TakenServed, TakeServedError>
 	{
 		// A restore checks the keepers over everything served before it splits
 		// it, and its history's steps take what that restore checked.
-		if catching_up {
-			self.keepers_acknowledged(info, entries)?;
-			self.no_foreign_acks(info, entries)?;
-		}
+		// During catch-up / by-id takes, `info.signer_record` is checked at
+		// batch level while entry-level heads are checked per entry so one
+		// poisoned entry never condemns honest peers in the same batch.
+		let keeper_keys = if catching_up {
+			let (keys, _) = self.keepers()?;
+			self.check_head_no_foreign_acks(&keys, &info["signer_record"])
+				.map_err(|why| TakeServedError::ForeignInfoAck(Error::Refused(why)))?;
+			self.keepers_acknowledged(info, entries)
+				.map_err(TakeServedError::KeepersUnacknowledged)?;
+			keys
+		} else {
+			vec![]
+		};
 		let now = self.now()?;
 		let mut not_recovered: Vec<Value> = vec![];
+		let mut misses: BTreeMap<String, Vec<CoinMiss>> = BTreeMap::new();
+		let mut batch_stubs: BTreeSet<String> = BTreeSet::new();
 		let mut restored: Vec<Value> = vec![];
 		let mut taken: BTreeMap<String, Taken> = BTreeMap::new();
+		let mut fill_spent_prior: Vec<(String, String, u64)> = vec![];
 		let mut trees: BTreeMap<(String, u32), (Value, Batch)> = BTreeMap::new();
 
 		// The transactions the server names for every coin to be checked,
@@ -1032,19 +1839,33 @@ impl Wallet {
 		let mut held_matching: BTreeMap<String, (Value, super::store::CoinRow)> = BTreeMap::new();
 		// Coins this store holds that another store of the mnemonic gave up.
 		let mut elsewhere: BTreeMap<String, Taken> = BTreeMap::new();
+		// Validated candidate coins grouped by owner key before committing, so
+		// incomparable sibling `FillLeaf::Rest` candidates cannot race to
+		// displace a live order coin or install an equivocated branch.
+		let mut prepared: Vec<PreparedCoin> = vec![];
+		let mut prepared_by_id: BTreeMap<String, usize> = BTreeMap::new();
 		for e in entries {
 			let id = e["leaf_id"].as_str().unwrap_or("").to_string();
 			if !seen.insert(canonical_json(e)) {
 				not_recovered.push(missed(&id, "the server serves this leaf twice: the wallet looked at its first copy alone"));
 				continue;
 			}
+			if catching_up {
+				let mut foreign_err = None;
+				for h in [&e["batch"]["signer_record"], &e["made_by"]["signer_record"]] {
+					if let Err(why) = self.check_head_no_foreign_acks(&keeper_keys, h) {
+						foreign_err = Some(why);
+						break;
+					}
+				}
+				if let Some(why) = foreign_err {
+					not_recovered.push(missed(&id, why.clone()));
+					misses.entry(id).or_default().push(CoinMiss::permanent(why));
+					continue;
+				}
+			}
 			if let Some(c) = self.store.coin(&id)? {
 				if entry_matches_held(e, &c) {
-					if let Some(t) = taken.get_mut(&id) {
-						merge_given(&mut t.entry, e);
-						not_recovered.push(missed(&id, "the server serves this leaf twice: the wallet looked at its first copy alone"));
-						continue;
-					}
 					if catching_up && matches!(c.state.as_str(), "live" | "pending") {
 						match held_matching.get_mut(&id) {
 							Some((combined, _)) => merge_given(combined, e),
@@ -1059,21 +1880,211 @@ impl Wallet {
 			if catching_up && self.drew_nonce_of(e)? {
 				continue;
 			}
-			match self.restore_coin(e, &mut trees, now) {
-				Ok(Some((row_state, coin))) => {
-					let actual = coin.id.to_string();
-					restored.push(json!({"leaf_id": actual, "kind": e["kind"], "asset": coin.asset.to_string(), "value": coin.value.to_string(),
-						"state": row_state}));
-					taken.insert(actual, Taken { entry: e.clone(), coin });
-				},
-				Ok(None) => {},
-				Err(why) => {
-					if !catching_up {
-						self.store.refused(&format!("restore of coin {}", id), &why)?;
+			match self.prepare_restore_coin(e, &mut trees, now) {
+				Ok(Some(p)) => {
+					if let Some(&idx) = prepared_by_id.get(&p.actual) {
+						merge_given(&mut prepared[idx].entry, e);
+						not_recovered.push(missed(&id, "the server serves this leaf twice: the wallet looked at its first copy alone"));
+					} else {
+						let idx = prepared.len();
+						prepared_by_id.insert(p.actual.clone(), idx);
+						prepared.push(p);
 					}
-					not_recovered.push(missed(&id, why));
+				},
+				Ok(None) => {
+					if !id.is_empty() {
+						batch_stubs.insert(id);
+					}
+				},
+				Err(miss) => {
+					if !catching_up {
+						self.store.refused(&format!("restore of coin {}", id), &miss.why)?;
+					}
+					not_recovered.push(missed(&id, miss.why.clone()));
+					misses.entry(id).or_default().push(miss);
 				},
 			}
+		}
+
+		// Group validated candidates by owner key, preserving batch order of
+		// first appearance. Order groups topologically so any group containing
+		// a fill coin that spends a coin in another group commits first (so
+		// cross-group fill-spent coins land `spent` atomically rather than
+		// transiently `live`).
+		let mut by_owner_idx: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+		let mut owner_groups: Vec<(XOnlyPublicKey, Vec<PreparedCoin>)> = vec![];
+		for p in prepared {
+			let key = p.owner.serialize();
+			if let Some(&idx) = by_owner_idx.get(&key) {
+				owner_groups[idx].1.push(p);
+			} else {
+				let idx = owner_groups.len();
+				by_owner_idx.insert(key, idx);
+				owner_groups.push((p.owner, vec![p]));
+			}
+		}
+		let group_order: Vec<usize> = {
+			let n = owner_groups.len();
+			let mut coin_to_group: BTreeMap<String, usize> = BTreeMap::new();
+			for (gi, (_, grp)) in owner_groups.iter().enumerate() {
+				for p in grp {
+					coin_to_group.insert(p.actual.clone(), gi);
+				}
+			}
+			let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+			let mut indeg: Vec<usize> = vec![0; n];
+			for (gi, (_, grp)) in owner_groups.iter().enumerate() {
+				for p in grp {
+					for sid in &p.fill_spent {
+						if let Some(&target) = coin_to_group.get(sid)
+							&& target != gi && adj[gi].insert(target)
+						{
+							indeg[target] += 1;
+						}
+					}
+				}
+			}
+			let mut ready: BTreeSet<usize> = (0..n).filter(|&i| indeg[i] == 0).collect();
+			let mut order = Vec::with_capacity(n);
+			while let Some(u) = ready.pop_first() {
+				order.push(u);
+				for &v in &adj[u] {
+					indeg[v] -= 1;
+					if indeg[v] == 0 {
+						ready.insert(v);
+					}
+				}
+			}
+			for i in 0..n {
+				if !order.contains(&i) {
+					order.push(i);
+				}
+			}
+			order
+		};
+		let mut owner_slots: Vec<Option<(XOnlyPublicKey, Vec<PreparedCoin>)>> = owner_groups.into_iter().map(Some).collect();
+		let unix_ts = unix_now();
+		let mut persisted_read = self.catch_up_read()?;
+		persisted_read.prune(unix_ts);
+		let known_conflicts: BTreeMap<String, BTreeSet<String>> = persisted_read.conflicts.iter()
+			.map(|(k, (_, ids))| (k.clone(), ids.clone()))
+			.collect();
+		let mut conflicts_recorded: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+		let mut conflicts_resolved: BTreeSet<String> = BTreeSet::new();
+
+		for gi in group_order {
+			let (owner, group) = owner_slots[gi].take().expect("each group visited once");
+			let owner_hex = hex(&owner.serialize());
+			let prior_conflict = known_conflicts.get(&owner_hex).cloned().unwrap_or_default();
+			if (group.len() >= 2 && group.iter().any(|p| p.is_rest)) || !prior_conflict.is_empty() {
+				let maxima: Vec<usize> = (0..group.len()).filter(|&i| {
+					let cand = &group[i];
+					cand.is_rest
+						&& group.iter().enumerate().all(|(j, other)| {
+							i == j || (other.nonce == cand.nonce && cand.rest_spent.contains(&other.actual))
+						})
+						&& prior_conflict.iter().all(|cid| cid == &cand.actual || cand.rest_spent.contains(cid))
+				}).collect();
+				if maxima.len() != 1 {
+					let rest_ids: BTreeSet<String> = group.iter().filter(|p| p.is_rest).map(|p| p.actual.clone()).collect();
+					if rest_ids.len() >= 2 || !prior_conflict.is_empty() {
+						let mut merged = prior_conflict;
+						merged.extend(rest_ids);
+						conflicts_recorded.insert(owner_hex, merged);
+					}
+					let rest_why = format!("conflicting resting-order candidates under single-use key {}: refusing all until uniquely resolved", owner);
+					let non_rest_why = format!("non-rest coin under single-use key {} conflicts with resting-order candidates without being an ancestor of a unique maximum", owner);
+					for p in group {
+						if !p.is_rest {
+							if !catching_up {
+								self.store.refused(&format!("restore of coin {}", p.actual), &non_rest_why)?;
+							}
+							not_recovered.push(missed(&p.actual, non_rest_why.clone()));
+							misses.entry(p.actual).or_default().push(CoinMiss::permanent(non_rest_why.clone()));
+						} else {
+							if !catching_up {
+								self.store.refused(&format!("restore of coin {}", p.actual), &rest_why)?;
+							}
+							not_recovered.push(missed(&p.actual, rest_why.clone()));
+							misses.entry(p.actual).or_default().push(CoinMiss::passing(rest_why.clone()));
+						}
+					}
+					continue;
+				}
+				let max_idx = maxima[0];
+				let max_p = &group[max_idx];
+				if let Err(why) = self.check_single_use_owner_key(&max_p.owner, &max_p.nonce, &max_p.actual, &max_p.record, &max_p.coin) {
+					let max_id = max_p.actual.clone();
+					if !catching_up {
+						self.store.refused(&format!("restore of coin {}", max_id), &why)?;
+					}
+					not_recovered.push(missed(&max_id, why.clone()));
+					misses.entry(max_id).or_default().push(CoinMiss::permanent(why.clone()));
+					let anc_why = format!("holding ancestor coin while unique maximum under key {} failed single-use check", owner);
+					for (idx, p) in group.into_iter().enumerate() {
+						if idx != max_idx {
+							not_recovered.push(missed(&p.actual, anc_why.clone()));
+							misses.entry(p.actual).or_default().push(CoinMiss::passing(anc_why.clone()));
+						}
+					}
+					continue;
+				}
+				// Linear chain with a unique maximum: commit ancestors and
+				// successors in a single atomic transaction so out-of-order
+				// batches `[rest_2, rest_1]` and forward chains
+				// `[order_0, rest_1, rest_2]` land cleanly without exposing
+				// superseded predecessors as live, dropping permanently failing
+				// predecessors so the valid maximum still commits.
+				if self.commit_prepared_chain_group(
+					group,
+					now,
+					catching_up,
+					&mut restored,
+					&mut not_recovered,
+					&mut misses,
+					&mut fill_spent_prior,
+					&mut taken,
+				)? && !prior_conflict.is_empty()
+				{
+					conflicts_resolved.insert(owner_hex);
+				}
+				continue;
+			}
+			for p in group {
+				let id = p.actual.clone();
+				let entry = p.entry.clone();
+				match self.commit_prepared_coin(p, now) {
+					Ok(RestoredCoin { state: row_state, coin, spent_prior }) => {
+						let actual = coin.id.to_string();
+						restored.push(json!({"leaf_id": actual, "kind": entry["kind"], "asset": coin.asset.to_string(), "value": coin.value.to_string(),
+							"state": row_state}));
+						for (lid, asset, value) in spent_prior {
+							if !taken.contains_key(&lid) {
+								fill_spent_prior.push((lid, asset, value));
+							}
+						}
+						taken.insert(actual, Taken { entry, coin });
+					},
+					Err(miss) => {
+						if !catching_up {
+							self.store.refused(&format!("restore of coin {}", id), &miss.why)?;
+						}
+						not_recovered.push(missed(&id, miss.why.clone()));
+						misses.entry(id).or_default().push(miss);
+					},
+				}
+			}
+		}
+		if !conflicts_recorded.is_empty() || !conflicts_resolved.is_empty() {
+			let mut r = self.catch_up_read()?;
+			r.prune(unix_ts);
+			for key in &conflicts_resolved {
+				r.clear_conflict(key);
+			}
+			for (key, ids) in &conflicts_recorded {
+				r.record_conflict(key.clone(), ids.iter().cloned(), unix_ts);
+			}
+			self.keep_catch_up_read(&r)?;
 		}
 		for (id, (merged, c)) in held_matching {
 			if self.given_elsewhere(&merged)? {
@@ -1089,11 +2100,19 @@ impl Wallet {
 		// the claim made, checked.
 		let mut spent_by_held: BTreeMap<String, Option<String>> = BTreeMap::new();
 		for t in taken.values() {
-			if let ValidOrigin::Transfer { inputs, .. } = &t.coin.origin {
-				let tid = t.entry["made_by"]["transfer_id"].as_str().unwrap_or("").to_string();
-				for i in inputs {
-					spent_by_held.insert(i.coin.id.to_string(), Some(tid.clone()));
-				}
+			match &t.coin.origin {
+				ValidOrigin::Transfer { inputs, .. } => {
+					let tid = t.entry["made_by"]["transfer_id"].as_str().unwrap_or("").to_string();
+					for i in inputs {
+						spent_by_held.insert(i.coin.id.to_string(), Some(tid.clone()));
+					}
+				},
+				ValidOrigin::Fill { .. } => {
+					for sid in fill_spent_ids(&t.coin) {
+						spent_by_held.entry(sid).or_insert(None);
+					}
+				},
+				_ => {},
 			}
 		}
 		// And by a coin held before, which a restore's history step finds
@@ -1116,6 +2135,11 @@ impl Wallet {
 			notes.extend(self.restore_given(id, &t.entry, &t.coin, now, &spent_by_held)?);
 		}
 		let mut given_elsewhere: Vec<Value> = vec![];
+		if catching_up {
+			for (lid, asset, value) in fill_spent_prior {
+				given_elsewhere.push(json!({"leaf_id": lid, "asset": asset, "value": value.to_string(), "state": "spent"}));
+			}
+		}
 		for (id, t) in &elsewhere {
 			notes.extend(self.restore_given(id, &t.entry, &t.coin, now, &spent_by_held)?);
 			if let Some(c) = self.store.coin(id)? {
@@ -1206,23 +2230,41 @@ impl Wallet {
 		// coins they rest on: every coin a held coin's record spends was
 		// spent by the transfer that made it, which the operator co-signed.
 		for t in taken.values() {
-			let ValidOrigin::Transfer { inputs, .. } = &t.coin.origin else { continue };
-			let tid = t.entry["made_by"]["transfer_id"].as_str().unwrap_or("").to_string();
-			for i in inputs {
-				let Some(c) = self.store.coin(&i.coin.id.to_string())? else { continue };
-				if c.state == "spent" {
-					continue;
-				}
-				let why = format!("the server serves coin {} as {}, an old copy: the record of coin {}, which the operator co-signed, shows it \
-					spent by transfer {}", c.leaf_id, if c.state == "live" { "unspent" } else { &c.state }, t.coin.id, tid);
-				self.store.set_coin_spent(&c.leaf_id, &format!("transfer {}", tid))?;
-				if catching_up {
-					// Held here, given up by another store of the mnemonic.
-					given_elsewhere.push(json!({"leaf_id": c.leaf_id, "asset": c.asset, "value": c.value.to_string(), "state": "spent"}));
-				} else {
-					self.store.refused(&format!("restore of coin {}", c.leaf_id), &why)?;
-				}
-				notes.push(json!({"leaf_id": c.leaf_id, "note": why}));
+			match &t.coin.origin {
+				ValidOrigin::Transfer { inputs, .. } => {
+					let tid = t.entry["made_by"]["transfer_id"].as_str().unwrap_or("").to_string();
+					for i in inputs {
+						let Some(c) = self.store.coin(&i.coin.id.to_string())? else { continue };
+						if c.state == "spent" {
+							continue;
+						}
+						let why = format!("the server serves coin {} as {}, an old copy: the record of coin {}, which the operator co-signed, shows it \
+							spent by transfer {}", c.leaf_id, if c.state == "live" { "unspent" } else { &c.state }, t.coin.id, tid);
+						self.store.set_coin_spent(&c.leaf_id, &format!("transfer {}", tid))?;
+						if catching_up {
+							// Held here, given up by another store of the mnemonic.
+							given_elsewhere.push(json!({"leaf_id": c.leaf_id, "asset": c.asset, "value": c.value.to_string(), "state": "spent"}));
+						} else {
+							self.store.refused(&format!("restore of coin {}", c.leaf_id), &why)?;
+						}
+						notes.push(json!({"leaf_id": c.leaf_id, "note": why}));
+					}
+				},
+				ValidOrigin::Fill { .. } => {
+					for sid in fill_spent_ids(&t.coin) {
+						let Some(c) = self.store.coin(&sid)? else { continue };
+						if c.state == "spent" {
+							continue;
+						}
+						let why = format!("the record of fill coin {} shows coin {} spent in its fill lineage", t.coin.id, c.leaf_id);
+						self.store.set_coin_spent(&c.leaf_id, &format!("fill creating {}", t.coin.id))?;
+						if catching_up && !taken.contains_key(&c.leaf_id) {
+							given_elsewhere.push(json!({"leaf_id": c.leaf_id, "asset": c.asset, "value": c.value.to_string(), "state": "spent"}));
+						}
+						notes.push(json!({"leaf_id": c.leaf_id, "note": why}));
+					}
+				},
+				_ => {},
 			}
 		}
 
@@ -1232,7 +2274,7 @@ impl Wallet {
 		// ones that the server does not serve, from the published tree.
 		notes.extend(self.restore_participations(&mut trees, now, &mut restored, &mut not_recovered)?);
 		if let Some(st) = steps.as_deref_mut() { st.lap(self, "participations"); }
-		Ok(TakenServed { restored, not_recovered, notes, given_elsewhere })
+		Ok(TakenServed { restored, not_recovered, misses, batch_stubs, notes, given_elsewhere, conflicts_recorded, conflicts_resolved })
 	}
 
 	/// Whether every output `wanted` names is an offboard and round `rtx` is
@@ -1266,9 +2308,12 @@ impl Wallet {
 		Ok(false)
 	}
 
-	/// Whether this store drew the owner nonce of served coin `e`: derived from
-	/// the decoded `CoinRecord` when `e["record"]` is non-empty, falling back
-	/// to JSON `owner_nonce` only when `e["record"]` is empty.
+	/// Whether this store drew the owner nonce of served coin `e` and is still
+	/// waiting on it (`pending`, no coin held under it yet): derived from the
+	/// decoded `CoinRecord` when `e["record"]` is non-empty, falling back to
+	/// JSON `owner_nonce` only when `e["record"]` is empty. A nonce already
+	/// used by a held coin is not skipped so a second distinct leaf under the
+	/// same owner key reaches [`Self::restore_coin_checked`] and is refused.
 	fn drew_nonce_of(&self, e: &Value) -> Result<bool, Error> {
 		let raw = e["record"].as_str().unwrap_or("");
 		let nonce = if raw.is_empty() {
@@ -1279,7 +2324,21 @@ impl Wallet {
 			let Ok(record) = CoinRecord::from_bytes(&bytes) else { return Ok(false) };
 			owner_of(&record).1
 		};
-		Ok(self.store.nonce(&nonce)?.is_some())
+		Ok(self.store.nonce(&nonce)?.is_some_and(|n| n.state == "pending"))
+	}
+
+	/// Whether a record-less `batch` entry carries a valid `owner_nonce` and
+	/// `owner` key derived from this wallet's mnemonic (an un-released round
+	/// leaf made by another store of the same mnemonic, rather than an unowned
+	/// or forged batch stub).
+	fn is_owned_batch_stub(&self, e: &Value) -> bool {
+		if e["kind"].as_str() != Some("batch") || !e["record"].as_str().unwrap_or("").is_empty() {
+			return false;
+		}
+		let Ok(nonce) = unhex32(e["owner_nonce"].as_str().unwrap_or("")) else { return false };
+		let Ok(owner_bytes) = unhex32(e["owner"].as_str().unwrap_or("")) else { return false };
+		let Ok(owner) = XOnlyPublicKey::from_slice(&owner_bytes) else { return false };
+		self.keys.leaf_xonly(&nonce).is_ok_and(|mine| mine == owner)
 	}
 
 	/// A coin the store holds, checked as held, if it still checks.
@@ -1334,13 +2393,11 @@ impl Wallet {
 	/// what it left untaken is looked at again).
 	pub(crate) fn catch_up_from_the_start(&self) -> Result<(), Error> {
 		let mut r = self.catch_up_read()?;
+		r.prune(unix_now());
 		r.whole_at = None;
+		r.pass = None;
+		r.pass_retry_after = None;
 		self.keep_catch_up_read(&r)
-	}
-
-	/// Whether a catch-up cut short by its budget reads on.
-	pub(crate) fn catch_up_under_way(&self) -> Result<bool, Error> {
-		Ok(self.catch_up_read()?.pass.is_some())
 	}
 
 	/// [`Self::catch_up_served`]; with `budget_ms`, it stops after the page it
@@ -1355,11 +2412,13 @@ impl Wallet {
 		let settled = page > 0;
 		let mut read = self.catch_up_read()?;
 		let now = unix_now();
+		read.prune(now);
 		// The epoch of the operator's settled cursors: a cursor of another
 		// (its database restored from a dump meanwhile) reads from the first
 		// leaf.
 		let epoch = info["leaf_data"]["epoch"].as_str().unwrap_or("").to_string();
 		let of_epoch = |c: &Option<String>| c.as_deref().is_some_and(|c| c == "0" || c.split(':').next() == Some(epoch.as_str()));
+		let had_pass = read.pass.is_some();
 		let mut pass = match read.pass.take() {
 			// A read started in the other way (the operator moved meanwhile),
 			// or past a cursor of another epoch, starts again.
@@ -1368,12 +2427,11 @@ impl Wallet {
 				let whole = !of_epoch(&read.since) || read.whole_at.map_or(true, |w| now.saturating_sub(w) >= WHOLE_READ_EVERY);
 				let mut held: Vec<String> = self.store.coins_in_states(&["live", "pending"])?.into_iter().map(|c| c.leaf_id).collect();
 				held.sort();
-				let ids: Vec<String> = read.untaken.iter().filter(|(_, t)| now.saturating_sub(**t) < UNTAKEN_ASKED_FOR)
-					.map(|(l, _)| l.clone()).collect();
+				let ids: Vec<String> = read.untaken.keys().cloned().collect();
 				CatchUpPass { since: Some(if whole { "0".into() } else { read.since.clone().unwrap_or_else(|| "0".into()) }), whole, after: None,
-					held, ids, pages: 0, started: now }
+					held, ids, tried_ids: vec![], pages: 0, started: now }
 			},
-			_ => CatchUpPass { since: None, whole: true, after: Some(0), held: vec![], ids: vec![], pages: 0, started: now },
+			_ => CatchUpPass { since: None, whole: true, after: Some(0), held: vec![], ids: vec![], tried_ids: vec![], pages: 0, started: now },
 		};
 		let held_most = (info["leaf_data"]["held"].as_u64().unwrap_or(0) as usize)
 			.min(info["max_request_bytes"].as_u64().map_or(usize::MAX, |b| (b as usize).saturating_sub(4096) / 160)).max(1);
@@ -1396,26 +2454,80 @@ impl Wallet {
 				None => LEAF_PAGE,
 			};
 			let t_page = web_time::Instant::now();
-			let (entries, receives, done) = if settled {
+			let page_prev_since = pass.since.clone();
+			let page_prev_after = pass.after;
+			let page_prev_tried_len = pass.tried_ids.len();
+			let (entries, receives, done, page_held_hex, page_ids_hex) = if settled {
 				let since = pass.since.clone().unwrap_or_else(|| "0".into());
 				let limit = limit.min(page);
-				let take = |q: &mut Vec<String>, n: usize| -> Vec<[u8; 32]> {
-					let n = n.min(q.len());
-					q.drain(..n).filter_map(|h| unhex32(&h).ok()).collect()
-				};
-				let held = take(&mut pass.held, held_most);
-				let ids = take(&mut pass.ids, ids_most);
+				let n_held = held_most.min(pass.held.len());
+				let held_hex: Vec<String> = pass.held.drain(..n_held).collect();
+				let held: Vec<[u8; 32]> = held_hex.iter().filter_map(|h| unhex32(h).ok()).collect();
+				let n_ids = ids_most.min(pass.ids.len());
+				let ids_hex: Vec<String> = pass.ids.drain(..n_ids).collect();
+				let ids: Vec<[u8; 32]> = ids_hex.iter().filter_map(|h| unhex32(h).ok()).collect();
 				asked_held += held.len();
 				asked_ids += ids.len();
-				let v = self.server.leaf_data_since(&mailbox, &self.genesis, &since, limit, &held, &ids)?;
+				let v = match self.server.leaf_data_since(&mailbox, &self.genesis, &since, limit, &held, &ids) {
+					Ok(v) => {
+						pass.tried_ids.extend(ids_hex.iter().cloned());
+						v
+					},
+					Err(e) => {
+						// Decrement `fast_retry` ONLY for the failed chunk's
+						// ids (not unexamined ids still queued in `pass.ids`).
+						for id in &ids_hex {
+							if let Some(left) = read.fast_retry.get_mut(id) {
+								*left = left.saturating_sub(1);
+								if *left == 0 {
+									read.fast_retry.remove(id);
+								}
+							}
+						}
+						let err_now = unix_now();
+						let chunk_has_fast_retry = ids_hex.iter().any(|id| {
+							read.fast_retry.get(id).copied().unwrap_or(0) > 0
+								&& read.untaken.get(id).is_some_and(|t| err_now.saturating_sub(*t) < UNTAKEN_ASKED_FOR)
+						});
+						// Restore the failed chunk's held & ids back to the
+						// front of `pass` without advancing `pass.since`,
+						// preserve persisted conflict groups, and back off
+						// once the attempted chunk has no active `fast_retry`.
+						pass.held.splice(0..0, held_hex);
+						pass.ids.splice(0..0, ids_hex);
+						if let Ok(latest) = self.catch_up_read() {
+							read.conflicts = latest.conflicts;
+						}
+						read.prune(err_now);
+						if had_pass || pass.pages > 0 {
+							read.pass = Some(pass);
+						}
+						read.pass_retry_after = if chunk_has_fast_retry {
+							None
+						} else {
+							Some(err_now.saturating_add(CATCH_UP_EVERY as u64))
+						};
+						self.keep_catch_up_read(&read)?;
+						return Err(e);
+					},
+				};
 				let leaves = v["leaves"].as_array().cloned().unwrap_or_default();
 				let asked = v["asked"].as_array().cloned().unwrap_or_default();
 				for h in v["held"].as_array().into_iter().flatten() {
 					served.push(json!({"leaf_id": h["leaf_id"], "state": h["state"]}));
 				}
+				// Merge `asked` into `leaves` without letting a record-less
+				// batch stub or a malformed envelope (wrong owner, nonce, kind,
+				// or signer head) in `leaves` shadow a valid entry in `asked`:
+				// deduplicate only identical envelopes (merging `given` only
+				// when every non-`given` field matches).
 				let mut entries = leaves.clone();
 				for a in asked {
-					if !entries.iter().any(|e| e["leaf_id"] == a["leaf_id"]) {
+					if let Some(existing) = entries.iter_mut().find(|e| same_entry_ignoring_given(e, &a)) {
+						if existing["given"] != a["given"] {
+							merge_given(existing, &a);
+						}
+					} else {
 						entries.push(a);
 					}
 				}
@@ -1447,10 +2559,25 @@ impl Wallet {
 				let done = stop || (!whole_on && (leaves.len() < limit as usize || v["next"].as_str().is_none()) && pass.held.is_empty()
 					&& pass.ids.is_empty());
 				let receives = if pass.pages == 0 { v["receives"].as_array().cloned().unwrap_or_default() } else { vec![] };
-				(entries, receives, done)
+				(entries, receives, done, held_hex, ids_hex)
 			} else {
 				let after = pass.after.unwrap_or(0);
-				let v = self.server.leaf_data(&mailbox, &self.genesis, after, limit)?;
+				let v = match self.server.leaf_data(&mailbox, &self.genesis, after, limit) {
+					Ok(v) => v,
+					Err(e) => {
+						let err_now = unix_now();
+						if let Ok(latest) = self.catch_up_read() {
+							read.conflicts = latest.conflicts;
+						}
+						read.prune(err_now);
+						if had_pass || pass.pages > 0 {
+							read.pass = Some(pass);
+						}
+						read.pass_retry_after = Some(err_now.saturating_add(CATCH_UP_EVERY as u64));
+						self.keep_catch_up_read(&read)?;
+						return Err(e);
+					},
+				};
 				let receives = if after == 0 { v["receives"].as_array().cloned().unwrap_or_default() } else { vec![] };
 				let leaves = v["leaves"].as_array().cloned().unwrap_or_default();
 				let cursors: Vec<i64> = leaves.iter().filter_map(|l| l["cursor"].as_str().and_then(|c| c.parse::<i64>().ok())).collect();
@@ -1477,7 +2604,7 @@ impl Wallet {
 					done = true;
 				}
 				served.extend(leaves.iter().cloned());
-				(if read_note.is_some() && cursors.iter().any(|c| *c <= after) { vec![] } else { leaves }, receives, done)
+				(if read_note.is_some() && cursors.iter().any(|c| *c <= after) { vec![] } else { leaves }, receives, done, vec![], vec![])
 			};
 			pass.pages += 1;
 			pages_now += 1;
@@ -1485,20 +2612,100 @@ impl Wallet {
 			// catch-up would otherwise check them all at once.
 			let entries: Vec<Value> = entries.into_iter().filter(|e| !listed.contains(e["leaf_id"].as_str().unwrap_or(""))).collect();
 			served_count += entries.len();
-			let t = self.take_served(&info, &entries, &receives, true, None)?;
+			let t = match self.take_served(&info, &entries, &receives, true, None) {
+				Ok(t) => t,
+				Err(e) => {
+					// Match the RPC error branches on validation-stage errors
+					// (e.g., `ForeignInfoAck` or `KeepersUnacknowledged`):
+					// for settled reads, decrement `fast_retry` ONLY for the
+					// attempted chunk's ids and back off once that chunk has no
+					// active `fast_retry`; for non-settled reads, preserve
+					// unrelated `fast_retry` entries and back off cleanly.
+					let err_now = unix_now();
+					let chunk_has_fast_retry = if settled {
+						for id in &page_ids_hex {
+							if let Some(left) = read.fast_retry.get_mut(id) {
+								*left = left.saturating_sub(1);
+								if *left == 0 {
+									read.fast_retry.remove(id);
+								}
+							}
+						}
+						let active = page_ids_hex.iter().any(|id| {
+							read.fast_retry.get(id).copied().unwrap_or(0) > 0
+								&& read.untaken.get(id).is_some_and(|t| err_now.saturating_sub(*t) < UNTAKEN_ASKED_FOR)
+						});
+						pass.since = page_prev_since;
+						pass.held.splice(0..0, page_held_hex);
+						pass.ids.splice(0..0, page_ids_hex);
+						pass.tried_ids.truncate(page_prev_tried_len);
+						active
+					} else {
+						pass.after = page_prev_after;
+						false
+					};
+					pass.pages = pass.pages.saturating_sub(1);
+					if let Ok(latest) = self.catch_up_read() {
+						read.conflicts = latest.conflicts;
+					}
+					read.prune(err_now);
+					if had_pass || pass.pages > 0 {
+						read.pass = Some(pass);
+					}
+					read.pass_retry_after = if chunk_has_fast_retry {
+						None
+					} else {
+						Some(err_now.saturating_add(CATCH_UP_EVERY as u64))
+					};
+					self.keep_catch_up_read(&read)?;
+					return Err(e);
+				},
+			};
+			for key in &t.conflicts_resolved {
+				read.clear_conflict(key);
+			}
+			for (key, ids) in &t.conflicts_recorded {
+				read.record_conflict(key.clone(), ids.iter().cloned(), now);
+			}
 			restored.extend(t.restored);
 			not_taken.extend(t.not_recovered);
 			notes.extend(t.notes);
 			given_elsewhere.extend(t.given_elsewhere);
-			if settled {
-				// What it could not take is asked for by id at the next
-				// catch-ups; what it took, no more.
-				for e in &entries {
-					let id = e["leaf_id"].as_str().unwrap_or("").to_string();
+			for e in &entries {
+				let id = e["leaf_id"].as_str().unwrap_or("").to_string();
+				if self.store.coin(&id)?.is_some() {
+					read.untaken.remove(&id);
+					read.evicted_untaken.remove(&id);
+					read.fast_retry.remove(&id);
+					read.refused.remove(&id);
+				} else if t.misses.get(&id).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| !m.passing)) {
+					// Permanently refused (invalid, foreign, key reuse): stop
+					// retrying by id and remember in bounded `refused` so
+					// operators without by-id reads do not repeatedly reopen
+					// catch-up while a mailbox cursor is pinned.
+					read.untaken.remove(&id);
+					read.evicted_untaken.remove(&id);
+					read.fast_retry.remove(&id);
+					if !id.is_empty() {
+						read.insert_refused(id, now);
+					}
+				} else if settled
+					&& !id.is_empty()
+					&& (t.misses.get(&id).is_some_and(|ms| ms.iter().any(|m| m.passing))
+						|| (t.batch_stubs.contains(&id) && self.is_owned_batch_stub(e)))
+					&& !self.drew_nonce_of(e)?
+				{
+					read.insert_untaken(id, now, false);
+				}
+			}
+			if !settled {
+				let untaken_ids: Vec<String> = read.untaken.keys().cloned().collect();
+				for id in untaken_ids {
 					if self.store.coin(&id)?.is_some() {
 						read.untaken.remove(&id);
-					} else if !self.drew_nonce_of(e)? {
-						read.untaken.entry(id).or_insert(now);
+						read.evicted_untaken.remove(&id);
+						read.fast_retry.remove(&id);
+						read.refused.remove(&id);
 					}
 				}
 			}
@@ -1517,19 +2724,40 @@ impl Wallet {
 					if pass.whole && ended {
 						read.whole_at = Some(unix_now());
 					}
+					for id in &pass.tried_ids {
+						if self.store.coin(id)?.is_some() {
+							read.untaken.remove(id);
+							read.evicted_untaken.remove(id);
+							read.fast_retry.remove(id);
+							read.refused.remove(id);
+						} else if let Some(left) = read.fast_retry.get_mut(id) {
+							*left = left.saturating_sub(1);
+							if *left == 0 {
+								read.fast_retry.remove(id);
+							}
+						}
+					}
+				} else {
+					read.fast_retry.clear();
 				}
+				read.prune(unix_now());
 				read.pass = None;
+				read.pass_retry_after = None;
 				self.keep_catch_up_read(&read)?;
 				self.store.set_meta(CAUGHT_UP, &self.now()?.to_consensus_u32().to_string())?;
 				break;
 			}
 			if budget_ms.is_some_and(|b| started.elapsed().as_millis() as u64 >= b) {
+				read.prune(unix_now());
 				read.pass = Some(pass.clone());
+				read.pass_retry_after = None;
 				self.keep_catch_up_read(&read)?;
 				more = true;
 				break;
 			}
+			read.prune(unix_now());
 			read.pass = Some(pass.clone());
+			read.pass_retry_after = None;
 			self.keep_catch_up_read(&read)?;
 		}
 		if new_pace != pace {
@@ -1566,6 +2794,64 @@ impl Wallet {
 		Ok((out, served))
 	}
 
+	/// Leaf ids from `ids` that the wallet already tracks from an earlier
+	/// by-id attempt (still in the catch-up's `untaken` list, recently evicted
+	/// from a full `untaken` queue in `evicted_untaken`, permanently `refused`,
+	/// or already held or queued in restore history), so a mailbox read whose
+	/// cursor is held back behind an unacknowledged message does not re-ask
+	/// the operator by id, repeat refusal logs, churn the queue, or reopen the
+	/// catch-up gate on every read.
+	pub(crate) fn by_id_tracked(&self, ids: &[String]) -> Result<BTreeSet<String>, Error> {
+		let mut read = self.catch_up_read()?;
+		read.prune(unix_now());
+		let listed = self.history_ids()?;
+		let mut tracked = BTreeSet::new();
+		for id in ids {
+			if read.untaken.contains_key(id)
+				|| read.evicted_untaken.contains_key(id)
+				|| read.refused.contains_key(id)
+				|| listed.contains(id)
+				|| self.store.coin(id)?.is_some()
+			{
+				tracked.insert(id.clone());
+			}
+		}
+		Ok(tracked)
+	}
+
+	/// Records unheld, non-refused `ids` as untaken for retry, bounded to
+	/// [`UNTAKEN_MAX`]. When `open_gate` is true (an operator without reads by
+	/// id), opens the catch-up gate once if any id was newly added; when
+	/// `fast` is true, schedules bounded prompt retries (`fast_retry`) for
+	/// each newly added id; when both are false (e.g., `ForeignInfoAck`),
+	/// queues ids for the regular [`CATCH_UP_EVERY`] cadence without arming a
+	/// prompt retry spin-loop.
+	fn record_untaken_for_retry(&self, ids: &[String], open_gate: bool, fast: bool) -> Result<bool, Error> {
+		let now = unix_now();
+		let mut read = self.catch_up_read()?;
+		read.prune(now);
+		let mut newly = false;
+		for id in ids {
+			if read.refused.contains_key(id) || self.store.coin(id)?.is_some() {
+				continue;
+			}
+			if read.insert_untaken(id.clone(), now, fast) {
+				newly = true;
+			}
+		}
+		if newly {
+			if open_gate {
+				read.pass_retry_after = None;
+			}
+			read.prune(now);
+			self.keep_catch_up_read(&read)?;
+			if open_gate {
+				self.store.set_meta(CAUGHT_UP, "0")?;
+			}
+		}
+		Ok(newly)
+	}
+
 	/// The coins `ids`, each one that the mailbox read refused as made under
 	/// an owner nonce this store never drew whose key the mnemonic derives
 	/// from it: a payment to a receive request another store of the
@@ -1576,21 +2862,44 @@ impl Wallet {
 	/// given up, on its owner's own signatures, so a coin the other store
 	/// spent already is taken and given up at once, never counted. Nothing
 	/// waits for [`CATCH_UP_EVERY`]: the read names only these leaves, so it
-	/// costs the operator one `leaf_data` request a mailbox read that
-	/// refused such a coin, and the wallet the checks of those coins alone.
-	/// One key, one coin, as ever: the leaves come in the order the
-	/// operator made them, a second coin under one key is refused as a
-	/// restore refuses it, and the operator refuses a second leaf under a
-	/// receive request's key in the first place. A leaf it could not take
-	/// is asked for by id again at the next catch-ups, as a catch-up's own
-	/// untaken leaves are. `None` from an operator that reads no leaves by
-	/// id (`info.leaf_data` zero): its next `sync` catches up at once
-	/// instead, past the ten minutes.
+	/// costs the operator one `leaf_data` request per id chunk
+	/// (`info.leaf_data.leaf_ids`), and the wallet the checks of those coins
+	/// alone.
+	///
+	/// One key, one coin, enforced locally regardless of whether the operator
+	/// enforces `key_reused`: the wallet refuses any second distinct coin
+	/// under an owner key it already holds (within the same batch or across
+	/// syncs), except a verified `FillLeaf::Rest` that explicitly spends its
+	/// live predecessor or a replacement under a reopened `pending` nonce whose
+	/// prior coins are all non-spendable (`lost`, `given`, `forfeited`,
+	/// `spent`, `exited`), while the operator's `key_reused` rule prevents a
+	/// second leaf from being issued under one key in the first place.
+	///
+	/// A leaf that cannot be taken for a passing reason (or whose by-id
+	/// `leaf_data` read fails outright) is recorded in the bounded 24-hour
+	/// `untaken` set and retried promptly on subsequent syncs (bounded to
+	/// [`UNTAKEN_FAST_RETRIES`] prompt catch-ups before falling back to
+	/// [`CATCH_UP_EVERY`]); a permanently refused leaf (decode failure, wrong
+	/// owner, mismatched id, bad preimage, final sweep past expiry, key reuse,
+	/// or a per-entry foreign keeper acknowledgement) is remembered in the
+	/// bounded 24-hour `refused` set without condemning honest batch peers and
+	/// never re-asked or retried. `None` from an operator that reads no leaves
+	/// by id (`info.leaf_data` zero): newly seen non-refused ids are recorded
+	/// as untaken and the catch-up gate opens once so the next `sync` catches
+	/// up at once.
 	pub(crate) fn take_from_other_stores(&mut self, ids: &[String]) -> Result<Option<Value>, Error> {
-		let info = self.server_info()?;
+		let info = match self.server_info() {
+			Ok(info) => info,
+			Err(e) => {
+				if is_passing_restore_error(&e) {
+					self.record_untaken_for_retry(ids, false, true)?;
+				}
+				return Err(e);
+			},
+		};
 		let most = info["leaf_data"]["leaf_ids"].as_u64().unwrap_or(0) as usize;
 		if info["leaf_data"]["page"].as_u64().unwrap_or(0) == 0 || most == 0 {
-			self.store.set_meta(CAUGHT_UP, "0")?;
+			self.record_untaken_for_retry(ids, true, false)?;
 			return Ok(None);
 		}
 		let epoch = info["leaf_data"]["epoch"].as_str().unwrap_or("").to_string();
@@ -1602,41 +2911,132 @@ impl Wallet {
 			.unwrap_or_else(|| "0".into());
 		let listed = self.history_ids()?;
 		let mailbox = self.keys.mailbox()?;
-		let wanted: Vec<[u8; 32]> = ids.iter().filter(|i| !listed.contains(*i)).filter_map(|i| unhex32(i).ok()).collect();
-		let mut entries: Vec<Value> = vec![];
-		for chunk in wanted.chunks(most) {
-			let v = self.server.leaf_data_since(&mailbox, &self.genesis, &since, 1, &[], chunk)?;
-			for e in v["asked"].as_array().into_iter().flatten() {
-				let id = e["leaf_id"].as_str().unwrap_or("");
-				if ids.iter().any(|i| i == id) && !entries.iter().any(|x| x["leaf_id"] == id) {
-					entries.push(e.clone());
-				}
+		let mut wanted: Vec<(String, [u8; 32])> = vec![];
+		let mut bad_ids: BTreeSet<String> = BTreeSet::new();
+		for i in ids {
+			if listed.contains(i) {
+				continue;
+			}
+			match unhex32(i) {
+				Ok(b) => wanted.push((i.clone(), b)),
+				Err(_) => { bad_ids.insert(i.clone()); },
 			}
 		}
-		let t = self.take_served(&info, &entries, &[], true, None)?;
+		let mut entries: Vec<Value> = vec![];
+		let mut seen_entries: BTreeSet<String> = BTreeSet::new();
+		let mut rpc_failed_ids: BTreeSet<String> = BTreeSet::new();
+		let mut rpc_err: Option<Error> = None;
+		let chunks: Vec<&[(String, [u8; 32])]> = wanted.chunks(most).collect();
+		for (ci, chunk) in chunks.iter().enumerate() {
+			let chunk_bytes: Vec<[u8; 32]> = chunk.iter().map(|(_, b)| *b).collect();
+			match self.server.leaf_data_since(&mailbox, &self.genesis, &since, 1, &[], &chunk_bytes) {
+				Ok(v) => {
+					for e in v["asked"].as_array().into_iter().flatten() {
+						let id = e["leaf_id"].as_str().unwrap_or("");
+						if ids.iter().any(|i| i == id) && seen_entries.insert(canonical_json(e)) {
+							entries.push(e.clone());
+						}
+					}
+				},
+				Err(e) => {
+					for rem in &chunks[ci..] {
+						for (id, _) in *rem {
+							rpc_failed_ids.insert(id.clone());
+						}
+					}
+					rpc_err = Some(e);
+					break;
+				},
+			}
+		}
+		if let (true, Some(e)) = (entries.is_empty(), &rpc_err) {
+			if is_passing_restore_error(e) {
+				let failed: Vec<String> = rpc_failed_ids.into_iter().collect();
+				self.record_untaken_for_retry(&failed, false, true)?;
+			}
+			return Err(rpc_err.expect("checked"));
+		}
+		let t = match self.take_served_typed(&info, &entries, &[], true, None) {
+			Ok(t) => t,
+			Err(TakeServedError::KeepersUnacknowledged(e)) => {
+				self.record_untaken_for_retry(ids, false, true)?;
+				return Err(e);
+			},
+			Err(TakeServedError::ForeignInfoAck(e)) => {
+				// Queue innocent batch ids in `untaken` on the regular
+				// `CATCH_UP_EVERY` cadence (`fast = false`, never into
+				// `refused`) so they are not stranded behind the advanced
+				// mailbox cursor and do not spin prompt retries on a
+				// batch-level `info.signer_record` foreign-keeper refusal.
+				self.record_untaken_for_retry(ids, false, false)?;
+				return Err(e);
+			},
+			Err(TakeServedError::Other(e)) => {
+				if is_passing_restore_error(&e) {
+					self.record_untaken_for_retry(ids, false, true)?;
+				}
+				return Err(e);
+			},
+		};
 		let mut restored = t.restored;
 		for v in restored.iter_mut() {
 			if let Some(c) = self.store.coin(v["leaf_id"].as_str().unwrap_or(""))? {
 				v["state"] = json!(c.state);
 			}
 		}
-		// What it could not take, the next catch-ups ask for by id.
+		// Classify each still-unheld id: passing failures (or unserved / RPC-
+		// failed chunks) go into `untaken` with prompt retry; permanent
+		// refusals (invalid, foreign, mismatched id, key reuse) go into
+		// `refused` and do not open catch-up; record-less batch stubs are not
+		// inserted into `untaken`.
 		let now = unix_now();
 		let mut read = self.catch_up_read()?;
+		read.prune(now);
 		let mut untaken = vec![];
+		let mut dirty = false;
 		for id in ids {
-			if self.store.coin(id)?.is_none() {
-				read.untaken.entry(id.clone()).or_insert(now);
-				untaken.push(id.clone());
+			if self.store.coin(id)?.is_some() {
+				dirty |= read.untaken.remove(id).is_some()
+					| read.evicted_untaken.remove(id).is_some()
+					| read.fast_retry.remove(id).is_some()
+					| read.refused.remove(id).is_some();
+				continue;
+			}
+			if listed.contains(id) {
+				continue;
+			}
+			if t.batch_stubs.contains(id) && !t.misses.contains_key(id) && !rpc_failed_ids.contains(id) {
+				continue;
+			}
+			let permanent_only = bad_ids.contains(id)
+				|| (!rpc_failed_ids.contains(id)
+					&& t.misses.get(id).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| !m.passing)));
+			if permanent_only {
+				dirty |= read.untaken.remove(id).is_some()
+					| read.evicted_untaken.remove(id).is_some()
+					| read.fast_retry.remove(id).is_some();
+				dirty |= read.insert_refused(id.clone(), now);
+			} else {
+				if read.insert_untaken(id.clone(), now, true) {
+					dirty = true;
+				}
+				if read.untaken.contains_key(id) {
+					untaken.push(id.clone());
+				}
 			}
 		}
-		if !untaken.is_empty() {
+		untaken.retain(|id| read.untaken.contains_key(id));
+		if dirty {
+			read.prune(now);
 			self.keep_catch_up_read(&read)?;
 		}
 		let mut out = json!({"asked": ids.len(), "served": entries.len(), "restored": restored, "given_elsewhere": t.given_elsewhere,
 			"not_taken": t.not_recovered, "notes": t.notes});
 		if !untaken.is_empty() {
 			out["untaken"] = json!(untaken);
+		}
+		if let Some(e) = rpc_err {
+			out["error"] = json!(e.to_string());
 		}
 		Ok(Some(out))
 	}
@@ -1844,6 +3244,7 @@ impl Wallet {
 	/// [`SYNC_HISTORY_MS`].
 	pub fn restore_history_within(&mut self, budget_ms: Option<u64>) -> Result<Option<Value>, Error> {
 		let started = web_time::Instant::now();
+		self.backfill_unindexed_fills()?;
 		let all = self.history()?;
 		if all.is_empty() {
 			return Ok(None);
@@ -1918,7 +3319,7 @@ impl Wallet {
 			}
 			parts["chain"] = json!(parts["chain"].as_u64().unwrap_or(0) + tc.elapsed().as_millis() as u64);
 			let t = web_time::Instant::now();
-			let TakenServed { restored: r, not_recovered: n, notes: taken_notes, given_elsewhere: _ } =
+			let TakenServed { restored: r, not_recovered: n, notes: taken_notes, given_elsewhere: _, misses: _, batch_stubs: _, .. } =
 				self.take_served(&info, &batch, &[], false, None)?;
 			// A coin of the batch that a coin before it brought in (a refresh it
 			// completed recovered it from the published tree) was held when its
@@ -1992,9 +3393,9 @@ impl Wallet {
 		Ok(false)
 	}
 
-	/// The coins that held coins' records spend in a transfer, among those
-	/// of the owner nonces `wanted` (the held coins in `skip` aside): each
-	/// record checked when its coin was taken, read as it stands now. Its
+	/// The coins that held coins' records spend in a transfer or fill, among
+	/// those of the owner nonces `wanted` (the held coins in `skip` aside):
+	/// each record checked when its coin was taken, read as it stands now. Its
 	/// record, which the operator co-signed, spends the coin whatever the
 	/// server names the transfer (`None`).
 	fn held_spenders(&self, wanted: &BTreeSet<[u8; 32]>, skip: &BTreeSet<String>, now: MedianTime)
@@ -2006,13 +3407,24 @@ impl Wallet {
 				continue;
 			}
 			let Ok(record) = Self::record_of(&c) else { continue };
-			if !matches!(record, CoinRecord::Transfer(_)) || !record.parents().iter().any(|p| wanted.contains(&owner_of(p).1)) {
+			if !matches!(record, CoinRecord::Transfer(_) | CoinRecord::Fill(_))
+				|| !record_spent_nonces(&record).iter().any(|n| wanted.contains(n))
+			{
 				continue;
 			}
 			let Some(valid) = self.held_valid(&c, now) else { continue };
-			let ValidOrigin::Transfer { inputs, .. } = &valid.origin else { continue };
-			for i in inputs {
-				out.entry(i.coin.id.to_string()).or_insert(None);
+			match &valid.origin {
+				ValidOrigin::Transfer { inputs, .. } => {
+					for i in inputs {
+						out.entry(i.coin.id.to_string()).or_insert(None);
+					}
+				},
+				ValidOrigin::Fill { .. } => {
+					for sid in fill_spent_ids(&valid) {
+						out.entry(sid).or_insert(None);
+					}
+				},
+				_ => {},
 			}
 		}
 		Ok(out)
@@ -2079,6 +3491,46 @@ impl Wallet {
 		}
 	}
 
+	/// Repairs held coins already recorded in `fill_spent` that are still in a
+	/// spendable state (leaving `spent`, `lost`, and `exited` coins untouched),
+	/// then backfills `fill_spent` for any held `CoinRecord::Fill` not yet
+	/// indexed. Performs zero RPCs when every held `CoinRecord::Fill` is already
+	/// indexed, and continues cleanly on non-store errors during backfill.
+	fn backfill_unindexed_fills(&mut self) -> Result<(), Error> {
+		let coins = self.store.coins()?;
+		let mut to_mark: Vec<(String, String)> = vec![];
+		for c in &coins {
+			if !matches!(c.state.as_str(), "spent" | "lost" | "exited")
+				&& let Some(by) = self.store.fill_spent_by(&c.leaf_id)?
+			{
+				to_mark.push((c.leaf_id.clone(), by));
+			}
+		}
+		if !to_mark.is_empty() {
+			self.store.atomically(|s| {
+				for (leaf_id, by) in &to_mark {
+					if s.coin(leaf_id)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "lost" | "exited")) {
+						s.set_coin_spent(leaf_id, &format!("fill creating {}", by))?;
+					}
+				}
+				Ok(())
+			})?;
+		}
+		for c in &coins {
+			if Self::record_of(c).is_ok_and(|r| matches!(r, CoinRecord::Fill(_)))
+				&& !self.store.has_fill_spends_by(&c.leaf_id)?
+			{
+				match self.held_records_spend(None) {
+					Ok(_) => {},
+					Err(Error::Store(e)) => return Err(Error::Store(e)),
+					Err(_) => {},
+				}
+				break;
+			}
+		}
+		Ok(())
+	}
+
 	/// What the records of every coin the store holds say of the coins they
 	/// spend, whatever the server says of those: each coin a held coin's
 	/// record spends in a transfer, which the operator co-signed, is spent.
@@ -2098,21 +3550,52 @@ impl Wallet {
 		for c in &coins {
 			let Ok(record) = Self::record_of(c) else { continue };
 			let spends = if new.is_none_or(|n| n.contains(&c.leaf_id)) { &open } else { &new_open };
-			if !matches!(record, CoinRecord::Transfer(_)) || !record.parents().iter().any(|p| spends.contains(&owner_of(p).1)) {
+			let needs_fill_backfill = matches!(record, CoinRecord::Fill(_))
+				&& !self.store.has_fill_spends_by(&c.leaf_id)?;
+			if !matches!(record, CoinRecord::Transfer(_) | CoinRecord::Fill(_))
+				|| (!needs_fill_backfill && !record_spent_nonces(&record).iter().any(|n| spends.contains(n)))
+			{
 				continue;
 			}
 			let Some(valid) = self.held_valid(c, now) else { continue };
-			let ValidOrigin::Transfer { inputs, .. } = &valid.origin else { continue };
-			for i in inputs {
-				let Some(x) = self.store.coin(&i.coin.id.to_string())? else { continue };
-				if x.state == "spent" {
-					continue;
-				}
-				let why = format!("the server serves coin {} as {}, an old copy: the record of coin {}, which the operator co-signed, shows it \
-					spent by the transfer that made it", x.leaf_id, if x.state == "live" { "unspent" } else { &x.state }, c.leaf_id);
-				self.store.set_coin_spent(&x.leaf_id, &format!("the transfer that made coin {}", c.leaf_id))?;
-				self.store.refused(&format!("restore of coin {}", x.leaf_id), &why)?;
-				notes.push(json!({"leaf_id": x.leaf_id, "note": why}));
+			match &valid.origin {
+				ValidOrigin::Transfer { inputs, .. } => {
+					for i in inputs {
+						let Some(x) = self.store.coin(&i.coin.id.to_string())? else { continue };
+						if x.state == "spent" {
+							continue;
+						}
+						let why = format!("the server serves coin {} as {}, an old copy: the record of coin {}, which the operator co-signed, shows it \
+							spent by the transfer that made it", x.leaf_id, if x.state == "live" { "unspent" } else { &x.state }, c.leaf_id);
+						self.store.set_coin_spent(&x.leaf_id, &format!("the transfer that made coin {}", c.leaf_id))?;
+						self.store.refused(&format!("restore of coin {}", x.leaf_id), &why)?;
+						notes.push(json!({"leaf_id": x.leaf_id, "note": why}));
+					}
+				},
+				ValidOrigin::Fill { .. } => {
+					let spent_ids: Vec<String> = fill_spent_ids(&valid).into_iter().collect();
+					let spender_id = c.leaf_id.clone();
+					let newly_spent = self.store.atomically(|s| {
+						s.record_fill_spends(&spent_ids, &spender_id)?;
+						let mut marked = vec![];
+						for sid in &spent_ids {
+							let Some(x) = s.coin(sid)? else { continue };
+							if matches!(x.state.as_str(), "spent" | "lost" | "exited") {
+								continue;
+							}
+							let why = format!("the server serves coin {} as {}, an old copy: the record of fill coin {} shows it \
+								spent in its fill lineage", x.leaf_id, if x.state == "live" { "unspent" } else { &x.state }, spender_id);
+							s.set_coin_spent(&x.leaf_id, &format!("fill creating {}", spender_id))?;
+							s.refused(&format!("restore of coin {}", x.leaf_id), &why)?;
+							marked.push((x.leaf_id, why));
+						}
+						Ok(marked)
+					})?;
+					for (leaf_id, why) in newly_spent {
+						notes.push(json!({"leaf_id": leaf_id, "note": why}));
+					}
+				},
+				_ => {},
 			}
 		}
 		Ok(notes)
@@ -2150,10 +3633,19 @@ impl Wallet {
 		Ok(())
 	}
 
-	/// Whether `sync` catches up now ([`CATCH_UP_EVERY`]), or reads on with a
-	/// catch-up cut short.
+	/// Whether `sync` catches up now ([`CATCH_UP_EVERY`]), reads on with a
+	/// catch-up cut short (unless backing off after a failure), or has a
+	/// prompt retry pending for a newly untaken leaf from another store.
 	pub(crate) fn catch_up_due(&self) -> Result<bool, Error> {
-		if self.catch_up_under_way()? {
+		let read = self.catch_up_read()?;
+		let now_u = unix_now();
+		if read.pass_retry_after.is_some_and(|t| now_u < t && t.saturating_sub(now_u) <= CATCH_UP_EVERY as u64) {
+			return Ok(false);
+		}
+		if read.has_fast_retry(now_u) {
+			return Ok(true);
+		}
+		if read.pass.is_some() {
 			return Ok(true);
 		}
 		let now = self.now()?.to_consensus_u32();
@@ -2434,18 +3926,18 @@ impl Wallet {
 	/// has passed, and refused once a sweep that cut its path is final; while
 	/// the chain still holds its path it is the wallet's.
 	fn checked_as_held(&self, record: &CoinRecord, owner: &XOnlyPublicKey, nonce: &[u8; 32], now: MedianTime)
-		-> Result<super::wallet::Assessed, String>
+		-> Result<super::wallet::Assessed, CoinMiss>
 	{
 		let first = super::pay::first_expiry(record).unwrap_or(u32::MAX);
 		let a = match self.assess(record, &self.followed_policy(first, now), Some((owner, nonce))) {
 			Ok(a) => a,
-			Err(Error::Missing(m)) => return Err(format!("not on the chain now: {}", m)),
-			Err(e) => return Err(e.to_string()),
+			Err(Error::Missing(m)) => return Err(CoinMiss::passing(format!("not on the chain now: {}", m))),
+			Err(e) => return Err(CoinMiss::from_error(e)),
 		};
 		if a.valid.expiry < now {
-			if let Some((why, by)) = self.swept(&a.valid).map_err(|e| e.to_string())? {
-				if self.chain.finality(&by).map_err(|e| e.to_string())?.is_final() {
-					return Err(format!("it is past its batch's expiry, and its path is gone: {}; that spend is final", why));
+			if let Some((why, by)) = self.swept(&a.valid).map_err(CoinMiss::from_error)? {
+				if self.chain.finality(&by).map_err(CoinMiss::from_error)?.is_final() {
+					return Err(CoinMiss::permanent(format!("it is past its batch's expiry, and its path is gone: {}; that spend is final", why)));
 				}
 			}
 		}
@@ -2495,13 +3987,27 @@ impl Wallet {
 					notes.push(json!({"leaf_id": id, "note": why}));
 					continue;
 				}
+				let fill_by = self.store.fill_spent_by(id)?;
+				if let Some(by) = &fill_by
+					&& self.store.coin(id)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "lost" | "exited"))
+				{
+					self.store.set_coin_spent(id, &format!("fill creating {}", by))?;
+				}
+				let coin_row = self.store.coin(id)?;
+				let dead_terminal = self.store.is_coin_superseded(id)?
+					|| fill_by.is_some()
+					|| coin_row.as_ref().is_some_and(|c| matches!(c.state.as_str(), "spent" | "exited"));
+				if dead_terminal {
+					continue;
+				}
+				let is_lost = coin_row.as_ref().is_some_and(|c| c.state == "lost");
 				let received = coin.leaf.htlc.is_some_and(|h| h.direction == arca_covenant::HtlcDirection::Receive);
 				if received {
 					// D68: a received leaf's claim, held as handed over unless a
 					// coin it made is held.
 					if t["state"] == "signed" && spent_by_held.get(id).is_some_and(|h| h.as_deref().is_none_or(|h| h == tid)) {
 						self.store.set_coin_spent(id, &format!("transfer {}", tid))?;
-					} else {
+					} else if !is_lost {
 						let why = if t["state"] == "signed" {
 							format!("the server says the claim of received leaf {} (transfer {}) is co-signed, and serves no coin it made that \
 								the wallet can check: the leaf is held as not spent, and taken home by its claim unless a claim of it is \
@@ -2517,7 +4023,7 @@ impl Wallet {
 				}
 				if t["state"] == "signed" {
 					self.store.set_coin_spent(id, &format!("transfer {}", tid))?;
-				} else {
+				} else if !is_lost {
 					self.store.set_coin_state(id, "sending", &format!("given up in transfer {}, which the operator recorded and has not co-signed: \
 						the wallet restored from its mnemonic holds no request to post again; sync takes the coin home from home_from unless the \
 						operator completes the transfer", tid))?;
@@ -2541,7 +4047,7 @@ impl Wallet {
 	/// recomputed from its parts, the coin's attestation over it, and each
 	/// forfeit of the coin checked as its owner's; then the participation
 	/// kept as the wallet kept it, and the coin's state set from it.
-	fn restore_participation(&mut self, id: &str, coin: &ValidCoin, p: &Value, now: MedianTime) -> Result<Option<Value>, String> {
+	fn restore_participation(&mut self, id: &str, coin: &ValidCoin, p: &Value, _now: MedianTime) -> Result<Option<Value>, String> {
 		let pid = p["participation_id"].as_str().unwrap_or("").to_string();
 		let mut inputs = vec![];
 		for i in p["inputs"].as_array().cloned().unwrap_or_default() {
@@ -2681,81 +4187,107 @@ impl Wallet {
 				body["share"] = json!(true);
 			}
 		}
-		let s = &self.store;
-		let held = s.participations().map_err(|e| e.to_string())?.into_iter().any(|q| q.0 == pid);
-		if !held {
-			s.put_participation(&pid, &body.to_string(), &serde_json::to_string(&given).expect("strings"), &Value::Array(wanted_json).to_string())
-				.map_err(|e| e.to_string())?;
-			// The nonces of the leaves it wants, under the wallet's keys,
-			// waited on until the leaves are held.
-			for (n, o, _, _) in &nonces {
-				if s.nonce(n).map_err(|e| e.to_string())?.is_none() && self.keys.leaf_xonly(n).map_err(|e| e.to_string())? == *o {
-					s.put_nonce(n, &o.serialize(), "refresh").map_err(|e| e.to_string())?;
+		let keys = &self.keys;
+		self.store.atomically(|s| {
+			let fill_by = s.fill_spent_by(id)?;
+			if let Some(by) = &fill_by
+				&& s.coin(id)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "lost" | "exited"))
+			{
+				s.set_coin_spent(id, &format!("fill creating {}", by))?;
+			}
+			let coin_row = s.coin(id)?;
+			// A coin already in a terminal state (`spent`, `exited`), durably
+			// superseded under a reopened nonce, or recorded in `fill_spent`
+			// must not create a participation, output nonce, or forfeit row.
+			let dead_terminal = s.is_coin_superseded(id)?
+				|| fill_by.is_some()
+				|| coin_row.as_ref().is_some_and(|c| matches!(c.state.as_str(), "spent" | "exited"));
+			if dead_terminal {
+				return Ok(Ok(None));
+			}
+			// A non-superseded, non-fill-spent `lost` coin may later revive if
+			// its round returns on chain: keep its verified signed forfeits
+			// without creating a `forfeiting` participation or changing state.
+			let is_lost = coin_row.as_ref().is_some_and(|c| c.state == "lost");
+			if is_lost {
+				for (f, _) in &forfeits {
+					s.put_forfeit(f)?;
+				}
+				return Ok(Ok(None));
+			}
+			if !matches!(state, "pending" | "issued" | "released" | "void" | "expired") {
+				return Ok(Err(format!("participation {} is {} at the server: not a state the wallet follows", pid, state)));
+			}
+			let held = s.participations()?.into_iter().any(|q| q.0 == pid);
+			if !held {
+				s.put_participation(&pid, &body.to_string(), &serde_json::to_string(&given).expect("strings"), &Value::Array(wanted_json).to_string())?;
+				// The nonces of the leaves it wants, under the wallet's keys,
+				// waited on until the leaves are held.
+				for (n, o, _, _) in &nonces {
+					if s.nonce(n)?.is_none() && keys.leaf_xonly(n)? == *o {
+						s.put_nonce(n, &o.serialize(), "refresh")?;
+					}
 				}
 			}
-		}
-		for (f, _) in &forfeits {
-			s.put_forfeit(f).map_err(|e| e.to_string())?;
-		}
-		let round = current.first().map(|(f, _)| f.round.clone());
-		let note = |what: &str| json!({"leaf_id": id, "participation": pid, "state": what});
-		// A participation the wallet completed already (a coin of it taken
-		// before this one, its new leaves opened by their preimage) stays
-		// completed: this coin, given up in it under the wallet's own forfeit
-		// for that round, is spent with the others, never put back in a
-		// forfeit step whose new leaves would count as still to come.
-		if let Some((_, _, _, _, held_state, Some(_), Some(held_round))) = s.participation(&pid).map_err(|e| e.to_string())? {
-			if held_state == "released" && state == "released" && round.as_deref() == Some(held_round.as_str()) {
-				s.set_coin_spent(id, &format!("participation {}", pid)).map_err(|e| e.to_string())?;
-				s.set_forfeit_state(id, &held_round, "settled", "").map_err(|e| e.to_string())?;
-				return Ok(Some(note("released")));
+			for (f, _) in &forfeits {
+				s.put_forfeit(f)?;
 			}
-		}
-		Ok(Some(match state {
-			"pending" => {
-				s.set_participation(&pid, "pending", None, None).map_err(|e| e.to_string())?;
-				s.set_coin_state(id, "given", &format!("participation {}", pid)).map_err(|e| e.to_string())?;
-				note("pending")
-			},
-			// Its forfeit signed: given up under it, followed on the chain,
-			// until the preimage of the new leaves is in hand (a released
-			// participation's is looked for next, [`Self::restore_participations`]).
-			"issued" | "released" if !current.is_empty() => {
-				s.set_participation(&pid, "forfeiting", None, round.as_deref()).map_err(|e| e.to_string())?;
-				s.set_coin_state(id, "forfeited", &format!("participation {}: its forfeit for round {} is signed", pid, round.unwrap_or_default()))
-					.map_err(|e| e.to_string())?;
-				note(state)
-			},
-			"issued" | "released" => {
-				s.set_participation(&pid, "issued", None, None).map_err(|e| e.to_string())?;
-				s.set_coin_state(id, "given", &format!("participation {}", pid)).map_err(|e| e.to_string())?;
-				note(state)
-			},
-			"void" | "expired" => {
-				s.set_participation(&pid, state, None, None).map_err(|e| e.to_string())?;
-				let returned = p["returned"] == json!(true);
-				if !forfeits.is_empty() {
-					// A coin whose forfeit its owner signed is never live: the
-					// forfeit may be claimed, and is followed on the chain.
-					let why = if returned {
-						format!("the server says participation {} gave coin {} back, and serves the owner's own forfeit of it: an old copy; the \
-							coin stays held under its forfeit, followed on the chain until its refund or the coin's exit", pid, id)
-					} else {
-						format!("the server will not run participation {}; the coin is held under its forfeit, and is the wallet's on the chain, \
-							by that forfeit's refund or its exit", pid)
-					};
-					s.set_coin_state(id, "forfeited", &why).map_err(|e| e.to_string())?;
-					json!({"leaf_id": id, "participation": pid, "state": state, "note": why})
-				} else {
-					s.set_coin_state(id, "live", "").map_err(|e| e.to_string())?;
+			let round = current.first().map(|(f, _)| f.round.clone());
+			let note = |what: &str| json!({"leaf_id": id, "participation": pid, "state": what});
+			// A participation the wallet completed already (a coin of it taken
+			// before this one, its new leaves opened by their preimage) stays
+			// completed: this coin, given up in it under the wallet's own forfeit
+			// for that round, is spent with the others, never put back in a
+			// forfeit step whose new leaves would count as still to come.
+			if let Some((_, _, _, _, held_state, Some(_), Some(held_round))) = s.participation(&pid)? {
+				if held_state == "released" && state == "released" && round.as_deref() == Some(held_round.as_str()) {
+					s.set_coin_spent(id, &format!("participation {}", pid))?;
+					s.set_forfeit_state(id, &held_round, "settled", "")?;
+					return Ok(Ok(Some(note("released"))));
+				}
+			}
+			Ok(Ok(Some(match state {
+				"pending" => {
+					s.set_participation(&pid, "pending", None, None)?;
+					s.set_coin_state(id, "given", &format!("participation {}", pid))?;
+					note("pending")
+				},
+				// Its forfeit signed: given up under it, followed on the chain,
+				// until the preimage of the new leaves is in hand (a released
+				// participation's is looked for next, [`Self::restore_participations`]).
+				"issued" | "released" if !current.is_empty() => {
+					s.set_participation(&pid, "forfeiting", None, round.as_deref())?;
+					s.set_coin_state(id, "forfeited", &format!("participation {}: its forfeit for round {} is signed", pid, round.unwrap_or_default()))?;
 					note(state)
-				}
-			},
-			other => {
-				let _ = now;
-				return Err(format!("participation {} is {} at the server: not a state the wallet follows", pid, other));
-			},
-		}))
+				},
+				"issued" | "released" => {
+					s.set_participation(&pid, "issued", None, None)?;
+					s.set_coin_state(id, "given", &format!("participation {}", pid))?;
+					note(state)
+				},
+				"void" | "expired" => {
+					s.set_participation(&pid, state, None, None)?;
+					let returned = p["returned"] == json!(true);
+					if !forfeits.is_empty() {
+						// A coin whose forfeit its owner signed is never live: the
+						// forfeit may be claimed, and is followed on the chain.
+						let why = if returned {
+							format!("the server says participation {} gave coin {} back, and serves the owner's own forfeit of it: an old copy; the \
+								coin stays held under its forfeit, followed on the chain until its refund or the coin's exit", pid, id)
+						} else {
+							format!("the server will not run participation {}; the coin is held under its forfeit, and is the wallet's on the chain, \
+								by that forfeit's refund or its exit", pid)
+						};
+						s.set_coin_state(id, "forfeited", &why)?;
+						json!({"leaf_id": id, "participation": pid, "state": state, "note": why})
+					} else {
+						s.set_coin_state(id, "live", "")?;
+						note(state)
+					}
+				},
+				_ => unreachable!("state validated above"),
+			})))
+		}).map_err(|e| e.to_string())?
 	}
 
 	/// Every participation restored in its forfeit step gets the new leaves
@@ -2842,9 +4374,9 @@ impl Wallet {
 			let actual = {
 				let (_, tree) = match self.published_tree(trees, &rtx, vout as u32) {
 					Ok(t) => t,
-					Err(why) => {
-						not_recovered.push(missed(&leaf_id, format!("a new leaf of participation {}: {}", pid, why)));
-						notes.push(json!({"participation": pid, "leaf_id": leaf_id, "note": why}));
+					Err(miss) => {
+						not_recovered.push(missed(&leaf_id, format!("a new leaf of participation {}: {}", pid, miss.why)));
+						notes.push(json!({"participation": pid, "leaf_id": leaf_id, "note": miss.why}));
 						continue;
 					},
 				};
@@ -2883,12 +4415,12 @@ impl Wallet {
 			// preimage, when one is in hand, is checked to open it.
 			let built = match self.leaf_from_tree(trees, &rtx, vout as u32, index as usize, &nonce, served_preimage, now) {
 				Ok(b) => Some(b),
-				Err(why) if why.contains("its preimage has not gone out") => None,
-				Err(why) => {
+				Err(miss) if miss.why.contains("its preimage has not gone out") => None,
+				Err(miss) => {
 					if held.is_none() {
-						not_recovered.push(missed(&actual, format!("a new leaf of participation {}: {}", pid, why)));
+						not_recovered.push(missed(&actual, format!("a new leaf of participation {}: {}", pid, miss.why)));
 					}
-					notes.push(json!({"participation": pid, "leaf_id": actual, "note": why}));
+					notes.push(json!({"participation": pid, "leaf_id": actual, "note": miss.why}));
 					continue;
 				},
 			};
@@ -2898,7 +4430,7 @@ impl Wallet {
 					// No preimage anywhere: the leaf as the tree builds it,
 					// validated, its authorisations signed, to be opened
 					// by a preimage the chain or the operator gives later.
-					let (_, tree) = self.published_tree(trees, &rtx, vout as u32).map_err(Error::Refused)?;
+					let (_, tree) = self.published_tree(trees, &rtx, vout as u32).map_err(|m| Error::Refused(m.why))?;
 					if index as usize >= tree.len() {
 						return Err(Error::Refused(format!("the published batch of {}:{} has no leaf {}", rtx, vout, index)));
 					}
@@ -2945,8 +4477,8 @@ impl Wallet {
 				for (leaf_id, held, nonce, record, auths, entry) in &news {
 					if !held {
 						let coin = record.coin(p, auths.clone())?;
-						if let Err(why) = self.checked_as_held(&coin, &record.owner(), nonce, now) {
-							not_recovered.push(missed(leaf_id, format!("a new leaf of participation {}: {}", pid, why)));
+						if let Err(miss) = self.checked_as_held(&coin, &record.owner(), nonce, now) {
+							not_recovered.push(missed(leaf_id, format!("a new leaf of participation {}: {}", pid, miss.why)));
 							withheld.retain(|w| w != leaf_id);
 							continue;
 						}
@@ -2974,7 +4506,11 @@ impl Wallet {
 				let given: Vec<String> = serde_json::from_str(&given_json).map_err(|e| Error::Store(e.to_string()))?;
 				self.store.atomically(|s| {
 					for l in &given {
-						s.set_coin_spent(l, &format!("participation {}", pid))?;
+						if !s.is_coin_superseded(l)?
+							&& !s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "spent" | "lost" | "exited"))
+						{
+							s.set_coin_spent(l, &format!("participation {}", pid))?;
+						}
 						s.set_forfeit_state(l, &rtx, "settled", "")?;
 					}
 					s.set_participation(pid, "released", None, Some(&rtx))
@@ -4251,6 +5787,4491 @@ mod tests {
 		let (unheld, _notes) = w2.settle_held_history(&[served_with_given]).unwrap();
 		assert!(unheld.is_empty(), "settle_held_history must match held round leaf with different auths");
 		assert_eq!(w2.store.coin(&id_0).unwrap().unwrap().state, "spent");
+	}
+
+	/// Mode for `gettxout` in [`mock_dynamic_node_with_gettxout`].
+	#[derive(Clone, Copy)]
+	enum GetTxOutMode {
+		Unspent,
+		Null,
+		Error,
+	}
+
+	/// Dynamic local JSON-RPC node whose known transactions can be updated
+	/// between calls (for testing a base tx arriving after a transient miss).
+	fn mock_dynamic_node(
+		txs: std::sync::Arc<std::sync::Mutex<Vec<elements::Transaction>>>,
+		fee_asset: AssetId,
+	) -> String {
+		mock_dynamic_node_with_gettxout(
+			txs,
+			fee_asset,
+			std::sync::Arc::new(std::sync::Mutex::new(GetTxOutMode::Unspent)),
+		)
+	}
+
+	fn mock_dynamic_node_with_gettxout(
+		txs: std::sync::Arc<std::sync::Mutex<Vec<elements::Transaction>>>,
+		fee_asset: AssetId,
+		gettxout_mode: std::sync::Arc<std::sync::Mutex<GetTxOutMode>>,
+	) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		let fee_asset_str = fee_asset.to_string();
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let guard = txs.lock().unwrap();
+				let height = 5u64 + guard.len() as u64;
+				let compute_merkle = |txlist: &[elements::Transaction]| -> elements::TxMerkleNode {
+					use elements::hashes::sha256d;
+					let mut level: Vec<[u8; 32]> = txlist.iter().map(|t| t.txid().to_byte_array()).collect();
+					if level.is_empty() {
+						return elements::TxMerkleNode::all_zeros();
+					}
+					while level.len() > 1 {
+						if level.len() % 2 == 1 {
+							level.push(*level.last().expect("non-empty"));
+						}
+						level = level.chunks(2).map(|p| {
+							let mut b = [0u8; 64];
+							b[..32].copy_from_slice(&p[0]);
+							b[32..].copy_from_slice(&p[1]);
+							sha256d::Hash::hash(&b).to_byte_array()
+						}).collect();
+					}
+					elements::TxMerkleNode::from_byte_array(level[0])
+				};
+				let mut blocks: Vec<elements::Block> = Vec::with_capacity(height as usize + 1);
+				let mut prev = elements::BlockHash::all_zeros();
+				for h in 0..=height {
+					let txdata = if h == height && !guard.is_empty() {
+						guard.clone()
+					} else {
+						vec![elements::Transaction {
+							version: 2,
+							lock_time: elements::LockTime::from_consensus(h as u32),
+							input: vec![],
+							output: vec![],
+						}]
+					};
+					let hdr = elements::BlockHeader {
+						version: 0x20000000,
+						prev_blockhash: prev,
+						merkle_root: compute_merkle(&txdata),
+						time: 1_800_000_000 + h as u32,
+						height: h as u32,
+						ext: Default::default(),
+						bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+					};
+					prev = hdr.block_hash();
+					blocks.push(elements::Block { header: hdr, txdata });
+				}
+				let tip = blocks.last().expect("non-empty");
+				let block_hash = tip.header.block_hash().to_string();
+				let result = match method {
+					"getblockchaininfo" => json!({
+						"chain": "elementsregtest", "blocks": height, "headers": height,
+						"bestblockhash": block_hash, "mediantime": 1_800_000_000u64, "initialblockdownload": false,
+					}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" | "getsupervisedassets" => json!([]),
+					"getfeeexchangerates" => json!({fee_asset_str.clone(): 100_000_000u64}),
+					"dumpassetlabels" => json!({}),
+					"getmempoolinfo" => json!({"minrelaytxfee": 0.00001}),
+					"getrawtransaction" => {
+						let wanted = call["params"][0].as_str().unwrap_or("");
+						let found = guard.iter().find(|t| t.txid().to_string() == wanted);
+						let Some(tx) = found else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such transaction"}});
+						};
+						let tx_hex = hex(&elements::encode::serialize(tx));
+						if call["params"].get(1) == Some(&json!(true)) {
+							json!({"txid": wanted, "hex": tx_hex, "blockhash": block_hash, "confirmations": 1})
+						} else {
+							json!(tx_hex)
+						}
+					},
+					"getblockheader" => {
+						let req_hash = call["params"][0].as_str().unwrap_or("");
+						let blk = blocks.iter().find(|b| b.header.block_hash().to_string() == req_hash).unwrap_or(tip);
+						let h_hex = hex(&elements::encode::serialize(&blk.header));
+						if call["params"].get(1) == Some(&json!(false)) {
+							json!(h_hex)
+						} else {
+							json!({"hash": blk.header.block_hash().to_string(), "confirmations": 1, "height": blk.header.height, "mediantime": 1_800_000_000u64, "poscertified": true})
+						}
+					},
+					"getblockhash" => {
+						let h = call["params"][0].as_u64().unwrap_or(height) as usize;
+						let blk = blocks.get(h).unwrap_or(tip);
+						json!(blk.header.block_hash().to_string())
+					},
+					"getblock" => {
+						let req_hash = call["params"][0].as_str().unwrap_or("");
+						let blk = blocks.iter().find(|b| b.header.block_hash().to_string() == req_hash).unwrap_or(tip);
+						json!(hex(&elements::encode::serialize(blk)))
+					},
+					"gettxout" => match *gettxout_mode.lock().unwrap() {
+						GetTxOutMode::Unspent => json!({"value": 1}),
+						GetTxOutMode::Null => Value::Null,
+						GetTxOutMode::Error => return json!({"id": id, "result": null, "error": {"code": -1, "message": "injected gettxout failure"}}),
+					},
+					"scantxoutset" => {
+						let mut unspents = vec![];
+						for desc in call["params"][1].as_array().into_iter().flatten() {
+							let s = desc.as_str().unwrap_or("");
+							if let Some(hex_s) = s.strip_prefix("raw(").and_then(|x| x.strip_suffix(')')) {
+								for tx in guard.iter() {
+									for (vout, o) in tx.output.iter().enumerate() {
+										if hex(o.script_pubkey.as_bytes()) == hex_s {
+											unspents.push(json!({"txid": tx.txid().to_string(), "vout": vout, "scriptPubKey": hex_s, "height": height}));
+										}
+									}
+								}
+							}
+						}
+						json!({"success": true, "bestblock": block_hash, "unspents": unspents})
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		url
+	}
+
+	/// Stateful local mock operator that records `leaf_data` calls and allows
+	/// tests to swap responses dynamically.
+	struct MockOpState {
+		info: Value,
+		mailbox_messages: Vec<Value>,
+		leaf_data_status: u16,
+		leaf_data_body: Value,
+		leaf_data_queue: std::collections::VecDeque<(u16, Value)>,
+		tree_response: Option<(u16, Value)>,
+		leaf_data_calls: usize,
+		leaf_data_asked_ids: Vec<Vec<String>>,
+	}
+
+	impl MockOpState {
+		fn new(info: Value, mailbox_messages: Vec<Value>, leaf_data_status: u16, leaf_data_body: Value) -> Self {
+			Self {
+				info,
+				mailbox_messages,
+				leaf_data_status,
+				leaf_data_body,
+				leaf_data_queue: std::collections::VecDeque::new(),
+				tree_response: None,
+				leaf_data_calls: 0,
+				leaf_data_asked_ids: vec![],
+			}
+		}
+	}
+
+	fn mock_dynamic_operator(state: std::sync::Arc<std::sync::Mutex<MockOpState>>) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let (mut length, mut path) = (0usize, String::new());
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if path.is_empty() {
+						path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let call = path.rsplit('/').next().unwrap_or("");
+				let (status, out) = {
+					let mut st = state.lock().unwrap();
+					match call {
+						"info" => (200u16, st.info.to_string()),
+						"challenge" => (200, json!({"challenge": hex(&[0x11u8; 32]), "expires_in_seconds": 60}).to_string()),
+						"board_status" => (200, json!({"state": "credited"}).to_string()),
+						"mailbox_read" => {
+							let after: i64 = req["after"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+							let msgs: Vec<Value> = st.mailbox_messages.iter()
+								.filter(|m| m["cursor"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0) > after)
+								.cloned().collect();
+							(200, json!({"messages": msgs}).to_string())
+						},
+						"leaf_data" => {
+							st.leaf_data_calls += 1;
+							let ids: Vec<String> = req["leaf_ids"].as_array().into_iter().flatten()
+								.filter_map(|v| v.as_str().map(str::to_string)).collect();
+							st.leaf_data_asked_ids.push(ids);
+							if let Some((status, body)) = st.leaf_data_queue.pop_front() {
+								(status, body.to_string())
+							} else {
+								(st.leaf_data_status, st.leaf_data_body.to_string())
+							}
+						},
+						"tree" => {
+							if let Some((status, body)) = &st.tree_response {
+								(*status, body.to_string())
+							} else {
+								(200, json!({}).to_string())
+							}
+						},
+						_ => (200, json!({}).to_string()),
+					}
+				};
+				let reason = if status == 200 { "OK" } else { "Internal Server Error" };
+				let _ = write!(stream, "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, reason, out.len(), out);
+			}
+		});
+		url
+	}
+
+	/// Build a valid on-chain board coin, its transaction, and its served JSON
+	/// entry under the test mnemonic.
+	fn make_board_coin(
+		genesis: elements::BlockHash,
+		op: XOnlyPublicKey,
+		asset: AssetId,
+		nonce: [u8; 32],
+		op_nonce: [u8; 32],
+		value: u64,
+	) -> (String, String, Value, elements::Transaction) {
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		let board = arca_covenant::BoardRecord {
+			template: Template::Board1,
+			owner,
+			owner_nonce: nonce,
+			operator_nonce: op_nonce,
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			asset,
+			value,
+			chain: arca_covenant::Chain::new(genesis),
+			operator: op,
+			landing: None,
+		};
+		let tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![board.output().txout()],
+		};
+		let id = board.leaf_id().to_string();
+		let record_hex = hex(&CoinRecord::Board(board).to_bytes().unwrap());
+		let entry = json!({
+			"leaf_id": id,
+			"kind": "board",
+			"owner": hex(&owner.serialize()),
+			"owner_nonce": hex(&nonce),
+			"record": record_hex,
+			"board": {"txid": tx.txid().to_string()},
+		});
+		(id, record_hex, entry, tx)
+	}
+
+	/// Build a signed keeper acknowledgement over a signer record head.
+	fn signed_head(
+		genesis: elements::BlockHash,
+		op: XOnlyPublicKey,
+		keeper: &Keypair,
+		entry: u64,
+		hash: [u8; 32],
+	) -> Value {
+		let ack_nonce = [0x33u8; 32];
+		let digest = super::super::client::keeper_ack_digest(&arca_covenant::Chain::new(genesis), &op, entry, &hash, &ack_nonce);
+		let sig = super::super::wallet::sign(keeper, &digest);
+		json!({
+			"entry": entry,
+			"hash": hex(&hash),
+			"acks": [{
+				"key": hex(&keeper.x_only_public_key().0.serialize()),
+				"nonce": hex(&ack_nonce),
+				"signature": hex(sig.as_ref()),
+			}],
+		})
+	}
+
+	/// Issue #975: an outright failed by-id `leaf_data` RPC must record the
+	/// affected leaf id as untaken and open prompt retry without waiting 10
+	/// minutes for the next catch-up.
+	#[test]
+	fn by_id_take_failed_rpc_records_untaken_and_retries_promptly() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_a, rec_a, entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x51; 32], [0x61; 32], 100_000);
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_a]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![json!({
+				"cursor": "1",
+				"kind": "coin",
+				"leaf_id": id_a,
+				"record": rec_a,
+			})],
+			500,
+			json!({"code": "internal", "message": "temporary outage"}),
+		)));
+		let server = mock_dynamic_operator(op_state.clone());
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		assert!(!w.catch_up_due().unwrap(), "catch-up is not due before the mailbox read");
+
+		let mb = w.mailbox().unwrap();
+		assert_eq!(mb["refused"].as_array().unwrap().len(), 1, "failed by-id read refused once: {}", mb);
+		assert!(w.store.coin(&id_a).unwrap().is_none());
+		assert!(w.catch_up_read().unwrap().untaken.contains_key(&id_a),
+			"failed by-id leaf_data RPC must record leaf id as untaken");
+		assert!(w.catch_up_due().unwrap(),
+			"failed by-id leaf_data RPC must schedule prompt retry without waiting 10 minutes");
+
+		// Operator recovers and serves coin A on the catch-up by-id retry.
+		{
+			let mut st = op_state.lock().unwrap();
+			st.leaf_data_status = 200;
+			st.leaf_data_body = json!({"leaves": [], "asked": [entry_a], "held": [], "next": "ep1:1.1"});
+		}
+		let cu = w.catch_up().unwrap();
+		assert_eq!(cu["restored"].as_array().unwrap().len(), 1, "prompt catch-up must take the coin: {}", cu);
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+		assert!(!w.catch_up_read().unwrap().untaken.contains_key(&id_a), "taken coin removed from untaken");
+		assert!(!w.catch_up_due().unwrap(), "no further prompt retry once taken");
+	}
+
+	/// Issue #975: a transient by-id take failure (e.g., base tx not yet seen on
+	/// chain) records the leaf as untaken and retries promptly on subsequent
+	/// syncs without waiting 10 minutes, even if one immediate catch-up also
+	/// runs while the base is still absent.
+	#[test]
+	fn by_id_take_transient_missing_base_retries_promptly() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_a, rec_a, entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x52; 32], [0x62; 32], 120_000);
+		// Base tx is not on the node yet.
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+		let node = mock_dynamic_node(txs.clone(), asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![json!({
+				"cursor": "1",
+				"kind": "coin",
+				"leaf_id": id_a,
+				"record": rec_a,
+			})],
+			200,
+			json!({"leaves": [], "asked": [entry_a], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		assert!(!w.catch_up_due().unwrap());
+
+		let mb = w.mailbox().unwrap();
+		assert!(w.store.coin(&id_a).unwrap().is_none(), "coin not taken while base is missing: {}", mb);
+		assert!(w.catch_up_read().unwrap().untaken.contains_key(&id_a), "missing-base leaf kept in untaken");
+		assert!(w.catch_up_due().unwrap(), "transient missing-base failure must open prompt catch-up retry");
+
+		// Simulate sync #1's catch-up running immediately while base is still missing.
+		let cu1 = w.catch_up().unwrap();
+		assert!(cu1["restored"].as_array().unwrap().is_empty());
+		assert!(w.catch_up_due().unwrap(), "prompt retry must remain available for the next sync");
+
+		// Base arrives before the 10-minute window; next catch-up takes it at once.
+		txs.lock().unwrap().push(tx_a);
+		let cu2 = w.catch_up().unwrap();
+		assert_eq!(cu2["restored"].as_array().unwrap().len(), 1, "coin must be taken once base arrives: {}", cu2);
+		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "live");
+		assert!(!w.catch_up_read().unwrap().untaken.contains_key(&id_a));
+		assert!(!w.catch_up_due().unwrap());
+	}
+
+	/// Issue #975: a permanent refusal on a by-id take (e.g., forged/mismatched
+	/// record served for the leaf id) must NOT add the id to `untaken` or
+	/// reopen catch-up.
+	#[test]
+	fn by_id_take_permanent_refusal_does_not_reopen_catch_up() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_a, rec_a, _entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x53; 32], [0x63; 32], 130_000);
+		let (_id_b, _rec_b, mut forged_as_a, tx_b) = make_board_coin(genesis, op, asset, [0x54; 32], [0x64; 32], 140_000);
+		forged_as_a["leaf_id"] = json!(id_a);
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_a, tx_b]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![json!({
+				"cursor": "1",
+				"kind": "coin",
+				"leaf_id": id_a,
+				"record": rec_a,
+			})],
+			200,
+			json!({"leaves": [], "asked": [forged_as_a], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let mb = w.mailbox().unwrap();
+		assert!(w.store.coin(&id_a).unwrap().is_none(), "forged leaf must not be stored: {}", mb);
+		assert!(!w.catch_up_read().unwrap().untaken.contains_key(&id_a),
+			"permanent refusal must not enter untaken");
+		assert!(!w.catch_up_due().unwrap(),
+			"permanent refusal must not reopen catch-up");
+	}
+
+	/// Issue #976: while an earlier mailbox message waits for keepers'
+	/// acknowledgements (pinning the cursor), subsequent mailbox reads must not
+	/// re-request already-untaken or permanently-refused coins by id or repeat
+	/// refusal logs.
+	#[test]
+	fn mailbox_pinned_cursor_skips_already_untaken_and_refused_by_id() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_m0, rec_m0, _e0, tx_m0) = make_board_coin(genesis, op, asset, [0x55; 32], [0x65; 32], 50_000);
+		let (id_a, rec_a, _entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x56; 32], [0x66; 32], 100_000);
+		let (id_b, rec_b, _entry_b, tx_b) = make_board_coin(genesis, op, asset, [0x57; 32], [0x67; 32], 200_000);
+		let (_id_c, _rec_c, mut forged_as_b, tx_c) = make_board_coin(genesis, op, asset, [0x58; 32], [0x68; 32], 300_000);
+		forged_as_b["leaf_id"] = json!(id_b);
+
+		let unacked_head = json!({"entry": 1, "hash": hex(&[0xaa; 32]), "acks": []});
+		let acked_head = signed_head(genesis, op, &keeper_kp, 2, [0xbb; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_m0, tx_a, tx_b, tx_c]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": acked_head,
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![
+				// Cursor 1: waiting for keeper acks -> pins mailbox cursor at 0.
+				json!({"cursor": "1", "kind": "coin", "leaf_id": id_m0, "record": rec_m0, "signer_record": unacked_head}),
+				// Cursor 2: another store's coin, not served by leaf_data yet (transient).
+				json!({"cursor": "2", "kind": "coin", "leaf_id": id_a, "record": rec_a, "signer_record": acked_head}),
+				// Cursor 3: another store's coin, served with forged record (permanent).
+				json!({"cursor": "3", "kind": "coin", "leaf_id": id_b, "record": rec_b, "signer_record": acked_head}),
+			],
+			200,
+			json!({"leaves": [], "asked": [forged_as_b], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state.clone());
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		// First mailbox read asks by id once and logs refusals once.
+		let mb1 = w.mailbox().unwrap();
+		assert_eq!(mb1["waiting"].as_array().unwrap().len(), 1, "cursor pinned by M0: {}", mb1);
+		assert_eq!(mb1["refused"].as_array().unwrap().len(), 2, "A and B refused once: {}", mb1);
+		assert_eq!(op_state.lock().unwrap().leaf_data_calls, 1);
+		let refusals_after_1 = w.store.refusals().unwrap().len();
+		assert_eq!(refusals_after_1, 2);
+
+		// Second mailbox read while M0 still waits: must NOT re-ask leaf_data or
+		// repeat refusal logs for A (already untaken) or B (already refused).
+		let mb2 = w.mailbox().unwrap();
+		assert_eq!(mb2["waiting"].as_array().unwrap().len(), 1, "M0 still waits: {}", mb2);
+		assert_eq!(op_state.lock().unwrap().leaf_data_calls, 1,
+			"mailbox must not re-ask operator by id for already-untaken/refused leaves");
+		assert!(mb2["refused"].as_array().unwrap().is_empty(),
+			"mailbox must not repeat refusal entries on subsequent reads: {}", mb2);
+		assert_eq!(w.store.refusals().unwrap().len(), refusals_after_1,
+			"mailbox must not spam refusal log rows on subsequent reads");
+	}
+
+	/// Issue #976: on an operator without reads-by-id (`info.leaf_data` zero),
+	/// while an earlier mailbox message pins the cursor, subsequent mailbox
+	/// reads must NOT repeatedly reopen the catch-up gate or repeat refusals.
+	#[test]
+	fn mailbox_pinned_cursor_no_by_id_operator_reopens_catch_up_once() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_m0, rec_m0, _e0, tx_m0) = make_board_coin(genesis, op, asset, [0x59; 32], [0x69; 32], 50_000);
+		let (id_a, rec_a, _entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x5a; 32], [0x6a; 32], 100_000);
+		let unacked_head = json!({"entry": 1, "hash": hex(&[0xaa; 32]), "acks": []});
+		let acked_head = signed_head(genesis, op, &keeper_kp, 2, [0xbb; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_m0, tx_a]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": acked_head,
+				"leaf_data": {"page": 0, "held": 0, "leaf_ids": 0, "epoch": ""},
+			}),
+			vec![
+				json!({"cursor": "1", "kind": "coin", "leaf_id": id_m0, "record": rec_m0, "signer_record": unacked_head}),
+				json!({"cursor": "2", "kind": "coin", "leaf_id": id_a, "record": rec_a, "signer_record": acked_head}),
+			],
+			200,
+			json!({"leaves": []}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		assert!(!w.catch_up_due().unwrap());
+
+		// Read 1 opens the catch-up gate once and logs the refusal once.
+		let mb1 = w.mailbox().unwrap();
+		assert_eq!(mb1["refused"].as_array().unwrap().len(), 1, "{}", mb1);
+		assert!(w.catch_up_due().unwrap(), "first read on no-by-id operator opens catch-up gate");
+		let refusals_after_1 = w.store.refusals().unwrap().len();
+
+		// Catch-up runs (operator still hasn't served A yet) and closes the gate.
+		w.catch_up().unwrap();
+		assert!(!w.catch_up_due().unwrap(), "catch-up gate closed after catch-up ran");
+
+		// Read 2 while M0 still pins cursor: must NOT reopen catch-up gate or
+		// repeat the refusal log.
+		let mb2 = w.mailbox().unwrap();
+		assert!(!w.catch_up_due().unwrap(),
+			"subsequent mailbox read on no-by-id operator must not reopen catch-up gate for already-tracked leaf");
+		assert!(mb2["refused"].as_array().unwrap().is_empty(), "no duplicate refusal: {}", mb2);
+		assert_eq!(w.store.refusals().unwrap().len(), refusals_after_1);
+	}
+
+	/// Issue #979: the wallet must locally refuse a second distinct leaf under
+	/// an already-used owner key even when the operator serves it without
+	/// enforcing `key_reused` — both within a single batch and across syncs —
+	/// without breaking legitimate round-reorg replacement of a `lost` coin.
+	#[test]
+	fn single_use_owner_key_refused_within_batch_and_across_syncs() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let shared_nonce = [0x71; 32];
+		// Two distinct valid on-chain leaves sharing the exact same owner key & nonce.
+		let (id_1, _rec_1, entry_1, tx_1) = make_board_coin(genesis, op, asset, shared_nonce, [0x81; 32], 100_000);
+		let (id_2, _rec_2, entry_2, tx_2) = make_board_coin(genesis, op, asset, shared_nonce, [0x82; 32], 200_000);
+		assert_ne!(id_1, id_2);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_1, tx_2]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [entry_1.clone(), entry_2.clone()], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state.clone());
+
+		// Case A: both leaves served in the same by-id batch.
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w1.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		let res = w1.take_from_other_stores(&[id_1.clone(), id_2.clone()]).unwrap().expect("by-id supported");
+		assert_eq!(w1.store.coin(&id_1).unwrap().unwrap().state, "live", "first coin taken: {}", res);
+		assert!(w1.store.coin(&id_2).unwrap().is_none(), "second coin under same owner key must not be stored");
+		let not_taken = res["not_taken"].as_array().unwrap();
+		assert_eq!(not_taken.len(), 1, "second coin must be explicitly refused in not_taken, not silently skipped: {}", res);
+		assert_eq!(not_taken[0]["leaf_id"], id_2);
+		assert!(not_taken[0]["why"].as_str().unwrap_or("").contains("a second coin for the single-use key"),
+			"unexpected refusal reason: {}", not_taken[0]);
+		assert!(!w1.catch_up_read().unwrap().untaken.contains_key(&id_2),
+			"key-reuse refusal is permanent and must not enter untaken");
+		assert!(!w1.catch_up_due().unwrap(), "key-reuse refusal must not reopen catch-up");
+
+		// Case B: across syncs (coin 1 already held, coin 2 served later by id and in catch-up).
+		{
+			let mut st = op_state.lock().unwrap();
+			st.leaf_data_body = json!({"leaves": [], "asked": [entry_2.clone()], "held": [], "next": "ep1:1.2"});
+		}
+		let res2 = w1.take_from_other_stores(std::slice::from_ref(&id_2)).unwrap().expect("by-id supported");
+		assert!(w1.store.coin(&id_2).unwrap().is_none());
+		assert_eq!(res2["not_taken"].as_array().unwrap().len(), 1,
+			"second coin across syncs must be explicitly refused, not silently skipped: {}", res2);
+		assert!(res2["not_taken"][0]["why"].as_str().unwrap_or("").contains("a second coin for the single-use key"),
+			"unexpected refusal reason: {}", res2["not_taken"][0]);
+		assert!(!w1.catch_up_read().unwrap().untaken.contains_key(&id_2),
+			"second coin across syncs must not enter untaken");
+
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let catch_res = w1.take_served(&info, std::slice::from_ref(&entry_2), &[], true, None).unwrap();
+		assert!(w1.store.coin(&id_2).unwrap().is_none());
+		assert_eq!(catch_res.not_recovered.len(), 1,
+			"catch-up take_served must explicitly refuse second coin under used owner key: {:?}", catch_res.not_recovered);
+		assert!(catch_res.not_recovered[0]["why"].as_str().unwrap_or("").contains("a second coin for the single-use key"));
+
+		// Case C: legitimate replacement after coin 1 is marked `lost` and its
+		// nonce reopened (`wait_on_nonce`), as after a round reorg.
+		w1.store.set_coin_state(&id_1, "lost", "round lost").unwrap();
+		w1.store.wait_on_nonce(&shared_nonce).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let mut trees = BTreeMap::new();
+		let (state, coin) = w1.restore_coin(&entry_2, &mut trees, now).unwrap().expect("replacement restored");
+		assert_eq!(state, "live");
+		assert_eq!(coin.id.to_string(), id_2);
+		assert_eq!(w1.store.coin(&id_2).unwrap().unwrap().state, "live");
+	}
+
+	/// Issues #975 & #976: prompt catch-up retries are strictly bounded
+	/// (`UNTAKEN_FAST_RETRIES`) so an indefinitely unavailable leaf stops
+	/// reopening catch-up and falls back to the 10-minute cadence.
+	#[test]
+	fn by_id_take_fast_retries_are_bounded() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_a, rec_a, _entry_a, tx_a) = make_board_coin(genesis, op, asset, [0x73; 32], [0x83; 32], 150_000);
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_a]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![json!({
+				"cursor": "1",
+				"kind": "coin",
+				"leaf_id": id_a,
+				"record": rec_a,
+			})],
+			200,
+			json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		w.mailbox().unwrap();
+		assert!(w.catch_up_due().unwrap(), "newly untaken coin opens prompt retries");
+		for i in 0..UNTAKEN_FAST_RETRIES {
+			assert!(w.catch_up_due().unwrap(), "prompt retry {} should be due", i);
+			w.catch_up().unwrap();
+		}
+		assert!(!w.catch_up_due().unwrap(),
+			"after {} prompt retries, catch-up must fall back to the 10-minute cadence", UNTAKEN_FAST_RETRIES);
+		assert!(w.catch_up_read().unwrap().untaken.contains_key(&id_a),
+			"coin remains in untaken for normal 10-minute catch-ups");
+	}
+
+	/// Test fixture for a resting order (`order-3` leaf `order_0`), two
+	/// sequential partial fills (`rest_1` spending `order_0`, `rest_2` spending
+	/// `rest_1`), and a conflicting partial fill (`rest_evil` also spending
+	/// `order_0`, NOT `rest_1`).
+	struct OrderFillFixture {
+		order_nonce: [u8; 32],
+		round_txid: String,
+		unlock_hash: [u8; 32],
+		txs: Vec<elements::Transaction>,
+		tree_json: Value,
+		evil_tree_json: Value,
+		order_0_id: String,
+		order_0_entry: Value,
+		evil_order_id: String,
+		evil_order_entry: Value,
+		taker_1_id: String,
+		taker_1_nonce: [u8; 32],
+		taker_1_bytes: Vec<u8>,
+		taker_1_entry: Value,
+		rest_1_id: String,
+		rest_1_bytes: Vec<u8>,
+		rest_1_entry: Value,
+		rest_1_alt_id: String,
+		rest_1_alt_entry: Value,
+		rest_2_id: String,
+		rest_2_bytes: Vec<u8>,
+		rest_2_entry: Value,
+		rest_evil_id: String,
+		rest_evil_bytes: Vec<u8>,
+		rest_evil_entry: Value,
+	}
+
+	fn make_order_and_fills(
+		genesis: elements::BlockHash,
+		op_kp: &Keypair,
+		asset_x: AssetId,
+		asset_y: AssetId,
+		order_nonce: [u8; 32],
+	) -> OrderFillFixture {
+		use arca_covenant::encode::Encoding;
+		use arca_covenant::order::{OrderLeafTerms, OrderTerms, SeqdexOrder, SeqdexVersion};
+		use arca_covenant::spend::Pair;
+		use arca_covenant::transfer::{FillCoin, FillLeaf, NewLeaf, OrderFill, TransferInput};
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use arca_covenant::ExplicitOutput;
+		use elements::confidential;
+
+		let secp = Secp256k1::new();
+		let op = op_kp.x_only_public_key().0;
+		let chain = arca_covenant::Chain::new(genesis);
+		let now_u32 = 1_800_000_000u32;
+		let now = MedianTime::from_consensus(now_u32).unwrap();
+		let delay = RelativeTime::from_units(254).unwrap();
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let maker_kp = keys.leaf(&order_nonce).unwrap();
+		let maker_pk = maker_kp.x_only_public_key().0;
+		let credit_nonces = [[0x91u8; 32], [0x92u8; 32], [0x93u8; 32], [0x94u8; 32]];
+		let credits = credit_nonces.map(|n| keys.leaf_xonly(&n).unwrap().serialize());
+		let refund_pk = keys.leaf_xonly(&[0x95u8; 32]).unwrap();
+		let refund_spk = elements::script::Builder::new().push_int(1).push_slice(&refund_pk.serialize()).into_script();
+		let terms = OrderLeafTerms {
+			landed: SeqdexOrder {
+				terms: OrderTerms { asset_a: asset_x, asset_b: asset_y, rate_num: 2, rate_den: 1, min_lot: 1_000_000 },
+				maker: arca_covenant::script::sha256(refund_spk.as_bytes()),
+				expiry: now_u32 + 30 * 86_400,
+				refund_key: refund_pk,
+				version: SeqdexVersion::V2,
+			},
+			credits,
+		};
+
+		let issuance_in = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x41; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x21; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let schedule = arca_covenant::ClockSchedule::new(
+			token,
+			op,
+			delay,
+			vec![MedianTime::from_consensus(now_u32 + 29 * 86_400).unwrap()],
+		).unwrap();
+		let preimage = [0x44u8; 32];
+		let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+		let other_owner = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let leaves = vec![
+			LeafSpec {
+				claim: None,
+				template: Template::Order3,
+				owner: maker_pk,
+				value: 10_000_000,
+				owner_nonce: order_nonce,
+				operator_nonce: [0x31; 32],
+				exit_delay: delay,
+				unlock_hash,
+				htlc: None,
+				order: Some(terms),
+				landing: None,
+				channel: None,
+			},
+			LeafSpec {
+				claim: None,
+				template: Template::Vtxo1,
+				owner: other_owner(32),
+				value: 500_000,
+				owner_nonce: [0x32; 32],
+				operator_nonce: [0x33; 32],
+				exit_delay: delay,
+				unlock_hash: [0x34; 32],
+				htlc: None,
+				order: None,
+				landing: None,
+				channel: None,
+			},
+		];
+		let tree = Tree::build(
+			TreeParams {
+				asset: asset_x,
+				chain,
+				schedule: schedule.clone(),
+				burn: false,
+				delegated_reclaim: false,
+				radix: 4,
+				reserve: ReserveRule::Fixed { node: 1000, entry: 1000 },
+				min_leaf: 1000,
+			},
+			&leaves,
+		).unwrap();
+		let round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let round_txid = round_tx.txid().to_string();
+		let policy = arca_covenant::WalletPolicy::new(chain, op, now);
+		let order_leaf_rec = tree.record(0);
+		let order_valid_leaf = order_leaf_rec.validate(&round_tx, &policy, &maker_pk, &order_nonce).unwrap();
+		let order_auths = super::super::round::NewValid::Tree(order_valid_leaf)
+			.sign_auths(&maker_kp, auth_time(order_leaf_rec.schedule.expiries()[0].to_consensus_u32(), now).unwrap());
+		let order_0_rec = CoinRecord::Leaf { record: order_leaf_rec, preimage, auths: order_auths };
+		let order_0_valid = order_0_rec.validate(std::slice::from_ref(&round_tx), &policy, &maker_pk, &order_nonce).unwrap();
+		let order_0_id = order_0_valid.id.to_string();
+		let order_0_hex = hex(&order_0_rec.to_bytes().unwrap());
+		let tree_json = json!({
+			"round_txid": round_txid,
+			"batch_vout": 0,
+			"kind": "tree",
+			"asset": asset_x.to_string(),
+			"genesis_hash": genesis.to_string(),
+			"schedule": hex(&schedule.encode()),
+			"burn": false,
+			"delegated_reclaim": false,
+			"radix": 4,
+			"reserve": {"fixed": {"node": "1000", "entry": "1000"}},
+			"min_leaf": "1000",
+			"leaves": leaves.iter().enumerate().map(|(i, l)| {
+				let mut v = json!({
+					"template": if i == 0 { "order-3" } else { "vtxo-1" },
+					"owner": hex(&l.owner.serialize()),
+					"value": l.value.to_string(),
+					"owner_nonce": hex(&l.owner_nonce),
+					"operator_nonce": hex(&l.operator_nonce),
+					"exit_delay_units": l.exit_delay.units(),
+					"unlock_hash": hex(&l.unlock_hash),
+				});
+				if let Some(o) = &l.order {
+					v["order"] = arca_covenant::record_json::order_terms_json(o);
+				}
+				if i == 0 {
+					v["preimage"] = json!(hex(&preimage));
+				}
+				v
+			}).collect::<Vec<_>>(),
+		});
+		let order_0_entry = json!({
+			"leaf_id": order_0_id,
+			"kind": "batch",
+			"owner": hex(&maker_pk.serialize()),
+			"owner_nonce": hex(&order_nonce),
+			"record": order_0_hex,
+			"batch": {"round_txid": round_txid, "batch_vout": 0, "leaf_index": 0},
+			"bases": [{"txid": round_txid}],
+		});
+
+		let make_taker_board = |tag: u8| -> (Keypair, CoinRecord, ValidCoin, elements::Transaction, Value) {
+			let bnonce = [tag.wrapping_add(10); 32];
+			let kp = keys.leaf(&bnonce).unwrap();
+			let pk = kp.x_only_public_key().0;
+			let board = arca_covenant::BoardRecord {
+				template: Template::Board1,
+				owner: pk,
+				owner_nonce: bnonce,
+				operator_nonce: [tag.wrapping_add(20); 32],
+				exit_delay: delay,
+				asset: asset_y,
+				value: 30_000_000,
+				chain,
+				operator: op,
+				landing: None,
+			};
+			let tx = elements::Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn::default()],
+				output: vec![board.output().txout()],
+			};
+			let rec = CoinRecord::Board(board);
+			let valid = rec.validate(std::slice::from_ref(&tx), &policy, &pk, &bnonce).unwrap();
+			let entry = json!({
+				"leaf_id": valid.id.to_string(),
+				"kind": "board",
+				"owner": hex(&pk.serialize()),
+				"owner_nonce": hex(&bnonce),
+				"record": hex(&rec.to_bytes().unwrap()),
+				"board": {"txid": tx.txid().to_string()},
+				"bases": [{"txid": tx.txid().to_string()}],
+			});
+			(kp, rec, valid, tx, entry)
+		};
+
+		let build_rest = |pred_rec: &CoinRecord, pred_valid: &ValidCoin, tag: u8, filled: u64, rounds: &[elements::Transaction]| {
+			let (tkp, trec, tvalid, ttx, tentry) = make_taker_board(tag);
+			let op_pol = pred_valid.leaf.order_policy().unwrap();
+			let plan = op_pol.plan(pred_valid.value, filled).unwrap();
+			let price = plan.credit.value;
+			let t_out_leaf = NewLeaf {
+				lock: None,
+				owner: tkp.x_only_public_key().0,
+				owner_nonce: [tag.wrapping_add(30); 32],
+				creator_nonce: [tag.wrapping_add(40); 32],
+				exit_delay: delay,
+				htlc: None,
+				landing: None,
+				v2: false,
+			};
+			let t_chg_leaf = NewLeaf {
+				lock: None,
+				owner: tkp.x_only_public_key().0,
+				owner_nonce: [tag.wrapping_add(50); 32],
+				creator_nonce: [tag.wrapping_add(60); 32],
+				exit_delay: delay,
+				htlc: None,
+				landing: None,
+				v2: false,
+			};
+			let outputs = vec![
+				plan.credit.clone(),
+				plan.rest.clone().expect("partial fill"),
+				ExplicitOutput::new(asset_x, filled, t_out_leaf.policy(op, chain).script_pubkey()),
+				ExplicitOutput::new(asset_y, tvalid.value - price - 2_000, t_chg_leaf.policy(op, chain).script_pubkey()),
+			];
+			let txouts: Vec<_> = outputs.iter().map(|o| o.txout()).collect();
+			let digest = op_pol.fill_digest(pred_valid.value, &txouts).unwrap();
+			let cp = tvalid.checkpoint();
+			let cp_out = ExplicitOutput::new(tvalid.asset, tvalid.value, cp.script_pubkey());
+			let m_cp = tvalid.leaf.collab_message(tvalid.asset, tvalid.value, std::slice::from_ref(&cp_out)).unwrap();
+			let m_f = cp.collab_message(tvalid.asset, tvalid.value, &outputs).unwrap();
+			let fill = OrderFill {
+				order: pred_rec.clone(),
+				signature: super::super::wallet::sign(op_kp, &digest),
+				partial: true,
+				inputs: vec![TransferInput {
+					lock: None,
+					exit: false,
+					coin: trec,
+					checkpoint_value: tvalid.value,
+					checkpoint: Pair {
+						operator: super::super::wallet::sign(op_kp, &m_cp.digest),
+						owner: super::super::wallet::sign(&tkp, &m_cp.digest),
+					},
+					reassignment: Pair {
+						operator: super::super::wallet::sign(op_kp, &m_f.digest),
+						owner: super::super::wallet::sign(&tkp, &m_f.digest),
+					},
+				}],
+				outputs,
+			};
+			let rest_rec = CoinRecord::Fill(Box::new(FillCoin {
+				fill,
+				index: 1,
+				leaf: FillLeaf::Rest { owner_nonce: order_nonce },
+			}));
+			let mut all_rounds = rounds.to_vec();
+			all_rounds.push(ttx.clone());
+			let rest_valid = rest_rec.validate(&all_rounds, &policy, &maker_pk, &order_nonce).unwrap();
+			let rest_id = rest_valid.id.to_string();
+			let rest_bytes = rest_rec.to_bytes().unwrap();
+			let bases: Vec<Value> = all_rounds.iter().map(|tx| json!({"txid": tx.txid().to_string()})).collect();
+			let entry = json!({
+				"leaf_id": rest_id,
+				"kind": "fill",
+				"owner": hex(&maker_pk.serialize()),
+				"owner_nonce": hex(&order_nonce),
+				"record": hex(&rest_bytes),
+				"bases": bases,
+			});
+			(rest_rec, rest_valid, rest_id, rest_bytes, entry, ttx, tvalid.id.to_string(), tentry)
+		};
+
+		// Build a second `order-3` leaf (`order_0_evil`) under the SAME owner key
+		// and `order_nonce` (as a rogue operator without `key_reused` could issue),
+		// with a distinct `operator_nonce` (and thus distinct salt), and partially
+		// fill it into `rest_evil`: valid `FillLeaf::Rest` with a fresh salt that
+		// does NOT spend `order_0` or `rest_1`.
+		let evil_issuance_in = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x49; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x29; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let evil_token = evil_issuance_in.issuance_ids().0;
+		let evil_schedule = arca_covenant::ClockSchedule::new(
+			evil_token,
+			op,
+			delay,
+			vec![MedianTime::from_consensus(now_u32 + 29 * 86_400).unwrap()],
+		).unwrap();
+		let evil_preimage = [0x45u8; 32];
+		let evil_unlock_hash = sha256::Hash::hash(&evil_preimage).to_byte_array();
+		let evil_leaves = vec![
+			LeafSpec {
+				claim: None,
+				template: Template::Order3,
+				owner: maker_pk,
+				value: 10_000_000,
+				owner_nonce: order_nonce,
+				operator_nonce: [0x39; 32],
+				exit_delay: delay,
+				unlock_hash: evil_unlock_hash,
+				htlc: None,
+				order: Some(terms),
+				landing: None,
+				channel: None,
+			},
+			LeafSpec {
+				claim: None,
+				template: Template::Vtxo1,
+				owner: other_owner(33),
+				value: 500_000,
+				owner_nonce: [0x3a; 32],
+				operator_nonce: [0x3b; 32],
+				exit_delay: delay,
+				unlock_hash: [0x3c; 32],
+				htlc: None,
+				order: None,
+				landing: None,
+				channel: None,
+			},
+		];
+		let evil_tree = Tree::build(
+			TreeParams {
+				asset: asset_x,
+				chain,
+				schedule: evil_schedule.clone(),
+				burn: false,
+				delegated_reclaim: false,
+				radix: 4,
+				reserve: ReserveRule::Fixed { node: 1000, entry: 1000 },
+				min_leaf: 1000,
+			},
+			&evil_leaves,
+		).unwrap();
+		let evil_round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![evil_issuance_in],
+			output: vec![
+				evil_tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(evil_token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: evil_schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let evil_order_leaf_rec = evil_tree.record(0);
+		let evil_order_valid_leaf = evil_order_leaf_rec.validate(&evil_round_tx, &policy, &maker_pk, &order_nonce).unwrap();
+		let evil_order_auths = super::super::round::NewValid::Tree(evil_order_valid_leaf)
+			.sign_auths(&maker_kp, auth_time(evil_order_leaf_rec.schedule.expiries()[0].to_consensus_u32(), now).unwrap());
+		let evil_order_rec = CoinRecord::Leaf { record: evil_order_leaf_rec, preimage: evil_preimage, auths: evil_order_auths };
+		let evil_order_valid = evil_order_rec.validate(std::slice::from_ref(&evil_round_tx), &policy, &maker_pk, &order_nonce).unwrap();
+		let evil_order_id = evil_order_valid.id.to_string();
+		let evil_round_txid = evil_round_tx.txid().to_string();
+		let evil_tree_json = json!({
+			"round_txid": evil_round_txid,
+			"batch_vout": 0,
+			"kind": "tree",
+			"asset": asset_x.to_string(),
+			"genesis_hash": genesis.to_string(),
+			"schedule": hex(&evil_schedule.encode()),
+			"burn": false,
+			"delegated_reclaim": false,
+			"radix": 4,
+			"reserve": {"fixed": {"node": "1000", "entry": "1000"}},
+			"min_leaf": "1000",
+			"leaves": evil_leaves.iter().enumerate().map(|(i, l)| {
+				let mut v = json!({
+					"template": if i == 0 { "order-3" } else { "vtxo-1" },
+					"owner": hex(&l.owner.serialize()),
+					"value": l.value.to_string(),
+					"owner_nonce": hex(&l.owner_nonce),
+					"operator_nonce": hex(&l.operator_nonce),
+					"exit_delay_units": l.exit_delay.units(),
+					"unlock_hash": hex(&l.unlock_hash),
+				});
+				if let Some(o) = &l.order {
+					v["order"] = arca_covenant::record_json::order_terms_json(o);
+				}
+				if i == 0 {
+					v["preimage"] = json!(hex(&evil_preimage));
+				}
+				v
+			}).collect::<Vec<_>>(),
+		});
+		let evil_order_entry = json!({
+			"leaf_id": evil_order_id,
+			"kind": "batch",
+			"owner": hex(&maker_pk.serialize()),
+			"owner_nonce": hex(&order_nonce),
+			"record": hex(&evil_order_rec.to_bytes().unwrap()),
+			"batch": {"round_txid": evil_round_txid, "batch_vout": 0, "leaf_index": 0},
+			"bases": [{"txid": evil_round_txid}],
+		});
+
+		let (rest_1_rec, rest_1_valid, rest_1_id, rest_1_bytes, rest_1_entry, tx_t1, taker_1_id, taker_1_entry) =
+			build_rest(&order_0_rec, &order_0_valid, 0x51, 4_000_000, std::slice::from_ref(&round_tx));
+		let taker_1_nonce = unhex32(taker_1_entry["owner_nonce"].as_str().unwrap()).unwrap();
+		let taker_1_bytes = unhex(taker_1_entry["record"].as_str().unwrap()).unwrap();
+		let (_rest_1_alt_rec, _rest_1_alt_valid, rest_1_alt_id, _rest_1_alt_bytes, rest_1_alt_entry, tx_t1_alt, _, _) =
+			build_rest(&order_0_rec, &order_0_valid, 0x55, 3_500_000, std::slice::from_ref(&round_tx));
+		let (_rest_2_rec, _rest_2_valid, rest_2_id, rest_2_bytes, rest_2_entry, tx_t2, _, _) =
+			build_rest(&rest_1_rec, &rest_1_valid, 0x61, 3_000_000, &[round_tx.clone(), tx_t1.clone()]);
+		let (_rest_evil_rec, _rest_evil_valid, rest_evil_id, rest_evil_bytes, rest_evil_entry, tx_evil, _, _) =
+			build_rest(&evil_order_rec, &evil_order_valid, 0x71, 2_000_000, std::slice::from_ref(&evil_round_tx));
+
+		OrderFillFixture {
+			order_nonce,
+			round_txid,
+			unlock_hash,
+			txs: vec![round_tx, evil_round_tx, tx_t1, tx_t1_alt, tx_t2, tx_evil],
+			tree_json,
+			evil_tree_json,
+			order_0_id,
+			order_0_entry,
+			evil_order_id,
+			evil_order_entry,
+			taker_1_id,
+			taker_1_nonce,
+			taker_1_bytes,
+			taker_1_entry,
+			rest_1_id,
+			rest_1_bytes,
+			rest_1_entry,
+			rest_1_alt_id,
+			rest_1_alt_entry,
+			rest_2_id,
+			rest_2_bytes,
+			rest_2_entry,
+			rest_evil_id,
+			rest_evil_bytes,
+			rest_evil_entry,
+		}
+	}
+
+	/// Multi-device resting order: Store B restores initial order / `FillLeaf::Rest`
+	/// with `purpose = "restored"` and then receives subsequent post-fill
+	/// `FillLeaf::Rest` remainders both across syncs and within a single
+	/// `take_served` batch (and via mailbox `accept_coin_as`). Store B must
+	/// accept each remainder, retarget the nonce, and mark each predecessor spent.
+	#[test]
+	fn resting_order_rest_accepted_across_devices_and_within_batch() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x42; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone()));
+		let node = mock_dynamic_node(txs, asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.1"}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(st));
+		let server = mock_dynamic_operator(op_state.clone());
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+
+		// Subcase A: Store B restores order_0 (`purpose = "restored"`), then
+		// receives rest_1 and rest_2 across separate syncs.
+		let mut wb = test_wallet(&server, &node, genesis, op);
+		*wb.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let t0 = wb.take_served(&info, std::slice::from_ref(&fx.order_0_entry), &[], true, None).unwrap();
+		assert_eq!(t0.restored.len(), 1, "order_0 restored: {:?}", t0.not_recovered);
+		assert_eq!(wb.store.nonce(&fx.order_nonce).unwrap().unwrap().purpose, "restored");
+		assert_eq!(wb.store.coin(&fx.order_0_id).unwrap().unwrap().state, "live");
+
+		let t1 = wb.take_served(&info, std::slice::from_ref(&fx.rest_1_entry), &[], true, None).unwrap();
+		assert_eq!(t1.restored.len(), 1, "Store B must accept post-fill rest_1 across syncs: {:?}", t1.not_recovered);
+		assert_eq!(wb.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "live");
+		assert_eq!(wb.store.coin(&fx.order_0_id).unwrap().unwrap().state, "spent", "predecessor order_0 marked spent");
+		assert_eq!(wb.store.nonce(&fx.order_nonce).unwrap().unwrap().leaf_id.as_deref(), Some(fx.rest_1_id.as_str()));
+
+		let t2 = wb.take_served(&info, std::slice::from_ref(&fx.rest_2_entry), &[], true, None).unwrap();
+		assert_eq!(t2.restored.len(), 1, "Store B must accept second post-fill rest_2 across syncs: {:?}", t2.not_recovered);
+		assert_eq!(wb.store.coin(&fx.rest_2_id).unwrap().unwrap().state, "live");
+		assert_eq!(wb.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "spent", "predecessor rest_1 marked spent");
+		assert_eq!(wb.store.nonce(&fx.order_nonce).unwrap().unwrap().leaf_id.as_deref(), Some(fx.rest_2_id.as_str()));
+
+		// Subcase B: Store B2 receives order_0, rest_1, and rest_2 in the SAME
+		// `take_served` batch.
+		let mut wb2 = test_wallet(&server, &node, genesis, op);
+		*wb2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let tb = wb2.take_served(
+			&info,
+			&[fx.order_0_entry.clone(), fx.rest_1_entry.clone(), fx.rest_2_entry.clone()],
+			&[],
+			true,
+			None,
+		).unwrap();
+		assert_eq!(tb.restored.len(), 3, "same-batch resting order progression must accept all remainders: {:?}", tb.not_recovered);
+		assert!(tb.not_recovered.is_empty(), "no spurious refusals: {:?}", tb.not_recovered);
+		assert_eq!(wb2.store.coin(&fx.order_0_id).unwrap().unwrap().state, "spent");
+		assert_eq!(wb2.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "spent");
+		assert_eq!(wb2.store.coin(&fx.rest_2_id).unwrap().unwrap().state, "live");
+		assert_eq!(wb2.store.nonce(&fx.order_nonce).unwrap().unwrap().leaf_id.as_deref(), Some(fx.rest_2_id.as_str()));
+
+		// Subcase C: Store B3 restores rest_1 (`purpose = "restored"`), then
+		// accepts rest_2 directly through `accept_coin_as` (mailbox path).
+		let mut wb3 = test_wallet(&server, &node, genesis, op);
+		*wb3.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let tr = wb3.take_served(&info, std::slice::from_ref(&fx.rest_1_entry), &[], true, None).unwrap();
+		assert_eq!(tr.restored.len(), 1, "rest_1 restored: {:?}", tr.not_recovered);
+		let acc = wb3.accept_coin(&fx.rest_2_bytes, &fx.rest_2_id, "mailbox").unwrap();
+		assert_eq!(acc["leaf_id"], fx.rest_2_id);
+		assert_eq!(wb3.store.coin(&fx.rest_2_id).unwrap().unwrap().state, "live");
+		assert_eq!(wb3.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "spent");
+		assert_eq!(wb3.store.nonce(&fx.order_nonce).unwrap().unwrap().leaf_id.as_deref(), Some(fx.rest_2_id.as_str()));
+	}
+
+	/// Rogue operator double-rest: an operator serves a second `FillLeaf::Rest`
+	/// under the order nonce whose fill origin does NOT spend the existing live
+	/// order leaf. Must be refused locally on both Store A (`purpose = "resting order"`)
+	/// and Store B (`purpose = "restored"`) so two live coins never coexist under one key.
+	#[test]
+	fn rogue_operator_double_rest_without_predecessor_spend_refused() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x43; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone()));
+		let node = mock_dynamic_node(txs, asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.1"}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(st));
+		let server = mock_dynamic_operator(op_state);
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+
+		// Store A: local nonce has `purpose = "resting order"`, holds `rest_1` live.
+		let mut wa = test_wallet(&server, &node, genesis, op);
+		*wa.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let owner_pk = wa.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		wa.store.put_nonce(&fx.order_nonce, &owner_pk.serialize(), "resting order").unwrap();
+		wa.accept_coin(&fx.rest_1_bytes, &fx.rest_1_id, "mailbox").unwrap();
+		assert_eq!(wa.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "live");
+
+		// Rogue operator serves conflicting `rest_evil` (spends order_0, NOT live rest_1):
+		// refused via `accept_coin` AND via `take_served`.
+		let err = wa.accept_coin(&fx.rest_evil_bytes, &fx.rest_evil_id, "mailbox").unwrap_err();
+		assert!(err.to_string().contains("a second coin for the single-use key"), "unexpected error: {}", err);
+		assert!(wa.store.coin(&fx.rest_evil_id).unwrap().is_none(), "conflicting rest_evil must never be stored");
+		assert_eq!(wa.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "live");
+
+		let ts = wa.take_served(&info, std::slice::from_ref(&fx.rest_evil_entry), &[], true, None).unwrap();
+		assert!(ts.restored.is_empty());
+		assert_eq!(ts.not_recovered.len(), 1);
+		assert!(ts.not_recovered[0]["why"].as_str().unwrap_or("").contains("a second coin for the single-use key"),
+			"unexpected refusal: {:?}", ts.not_recovered);
+		assert!(wa.store.coin(&fx.rest_evil_id).unwrap().is_none());
+
+		// Store B: restored `rest_1` (`purpose = "restored"`), also refuses `rest_evil`.
+		let mut wb = test_wallet(&server, &node, genesis, op);
+		*wb.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let t1 = wb.take_served(&info, std::slice::from_ref(&fx.rest_1_entry), &[], true, None).unwrap();
+		assert_eq!(t1.restored.len(), 1);
+		let t_evil = wb.take_served(&info, std::slice::from_ref(&fx.rest_evil_entry), &[], true, None).unwrap();
+		assert!(t_evil.restored.is_empty());
+		assert!(wb.store.coin(&fx.rest_evil_id).unwrap().is_none());
+		assert_eq!(wb.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "live");
+	}
+
+	/// A by-id batch containing 1 honest payment and 1 entry carrying a foreign
+	/// keeper acknowledgement must take the honest payment and ONLY refuse the
+	/// poisoned entry — never condemning innocent batch ids into `refused`.
+	#[test]
+	fn foreign_keeper_ack_poisoned_entry_does_not_condemn_honest_batch_peer() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let foreign_kp = Keypair::from_seckey_slice(&secp, &[19; 32]).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_honest, _rec_h, mut entry_honest, tx_h) = make_board_coin(genesis, op, asset, [0x45; 32], [0x55; 32], 110_000);
+		let (id_poison, _rec_p, mut entry_poison, tx_p) = make_board_coin(genesis, op, asset, [0x46; 32], [0x56; 32], 120_000);
+		let acked_head = signed_head(genesis, op, &keeper_kp, 2, [0xbb; 32]);
+		let foreign_head = signed_head(genesis, op, &foreign_kp, 3, [0xcc; 32]);
+		entry_honest["made_by"] = json!({"signer_record": acked_head});
+		entry_poison["made_by"] = json!({"signer_record": foreign_head});
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_h, tx_p]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": acked_head,
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [entry_honest, entry_poison], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let res = w.take_from_other_stores(&[id_honest.clone(), id_poison.clone()]).unwrap().expect("by-id supported");
+		assert_eq!(w.store.coin(&id_honest).unwrap().expect("honest peer must be taken").state, "live", "{}", res);
+		assert!(w.store.coin(&id_poison).unwrap().is_none(), "poisoned entry must be refused");
+		let read = w.catch_up_read().unwrap();
+		assert!(!read.refused.contains_key(&id_honest), "honest peer must NOT be in refused");
+		assert!(read.refused.contains_key(&id_poison), "only poisoned entry recorded in refused");
+		assert!(!read.untaken.contains_key(&id_poison), "poisoned entry must not enter untaken");
+	}
+
+	/// Record-less batch stubs (`Ok(None)`) and 256+ low-priority catch-up
+	/// untaken ids must NOT fill `untaken` or evict an active mailbox by-id
+	/// `fast_retry` coin, and `fast_retry` must never persist orphaned ids.
+	#[test]
+	fn untaken_capacity_and_batch_stubs_do_not_evict_fast_retry() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_honest, rec_honest, _entry_h, tx_h) = make_board_coin(genesis, op, asset, [0x47; 32], [0x57; 32], 150_000);
+		// Build 260 record-less batch stubs (`kind: "batch", record: ""`).
+		let stubs: Vec<Value> = (0..(UNTAKEN_MAX + 4)).map(|i| {
+			let mut b = [0u8; 32];
+			b[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+			json!({"leaf_id": hex(&b), "kind": "batch", "record": ""})
+		}).collect();
+		// Build 260 distinct low-priority passing-miss entries (missing base on node).
+		let mut passing_entries = Vec::with_capacity(UNTAKEN_MAX + 4);
+		for i in 0..(UNTAKEN_MAX + 4) {
+			let mut n = [0x80u8; 32];
+			n[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+			let mut on = [0x90u8; 32];
+			on[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+			let (_id, _rec, entry, _tx) = make_board_coin(genesis, op, asset, n, on, 10_000 + i as u64);
+			passing_entries.push(entry);
+		}
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_h]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 500, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![json!({"cursor": "1", "kind": "coin", "leaf_id": id_honest, "record": rec_honest})],
+			200,
+			json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state.clone());
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		// Record active mailbox by-id `fast_retry` coin `id_honest`.
+		w.mailbox().unwrap();
+		assert!(w.catch_up_read().unwrap().untaken.contains_key(&id_honest));
+		assert_eq!(w.catch_up_read().unwrap().fast_retry.get(&id_honest).copied(), Some(UNTAKEN_FAST_RETRIES));
+
+		// Subcase A: catch-up receives 260 unowned record-less batch stubs PLUS
+		// 1 mnemonic-owned record-less batch stub (an un-released round leaf
+		// made by another store of the same phrase). Unowned stubs must NOT
+		// enter `untaken` or evict `id_honest`; the owned stub IS queued with
+		// low priority (`fast = false`, no `fast_retry`) so a later catch-up
+		// asks for it by id once its round is final.
+		let owned_stub_nonce = [0x49u8; 32];
+		let owned_stub_owner = w.keys.leaf_xonly(&owned_stub_nonce).unwrap();
+		let owned_stub_id = hex(&[0x4au8; 32]);
+		let mut mixed_stubs = stubs;
+		mixed_stubs.push(json!({
+			"leaf_id": owned_stub_id,
+			"kind": "batch",
+			"record": "",
+			"owner": hex(&owned_stub_owner.serialize()),
+			"owner_nonce": hex(&owned_stub_nonce),
+		}));
+		{
+			let mut st = op_state.lock().unwrap();
+			st.leaf_data_body = json!({"leaves": mixed_stubs, "asked": [], "held": [], "next": "ep1:1.2"});
+		}
+		w.catch_up().unwrap();
+		let r1 = w.catch_up_read().unwrap();
+		assert_eq!(r1.untaken.len(), 2, "only id_honest and the owned batch stub should be in untaken: len={}", r1.untaken.len());
+		assert!(r1.untaken.contains_key(&id_honest));
+		assert!(r1.fast_retry.get(&id_honest).copied().unwrap_or(0) > 0);
+		assert!(r1.untaken.contains_key(&owned_stub_id), "owned un-released batch stub must be queued in untaken for by-id retry");
+		assert!(!r1.fast_retry.contains_key(&owned_stub_id), "owned batch stub must use low-priority untaken without fast_retry");
+
+		// Subcase B: catch-up receives 260 low-priority passing-miss entries ->
+		// MUST NOT evict active `fast_retry` coin `id_honest`, and no orphaned
+		// keys may remain in `fast_retry`.
+		{
+			let mut st = op_state.lock().unwrap();
+			st.leaf_data_body = json!({"leaves": passing_entries, "asked": [], "held": [], "next": "ep1:1.3"});
+		}
+		w.catch_up().unwrap();
+		let r2 = w.catch_up_read().unwrap();
+		assert!(r2.untaken.len() <= UNTAKEN_MAX);
+		assert!(r2.untaken.contains_key(&id_honest), "low-priority catch-up misses must not evict active fast_retry id");
+		assert!(r2.fast_retry.get(&id_honest).copied().unwrap_or(0) > 0, "honest id must keep remaining fast_retry");
+		assert!(r2.fast_retry.keys().all(|k| r2.untaken.contains_key(k)), "fast_retry must never hold orphaned ids");
+	}
+
+	/// `wait_on_nonce` replacements (e.g., `follow_lost_participations`) must be
+	/// allowed when every existing coin under the key is non-spendable (`given`,
+	/// `forfeited`, `spent`, `exited`, `lost`), while a second `live` coin under
+	/// the same key must still be refused.
+	#[test]
+	fn wait_on_nonce_allows_non_spendable_replacement_and_blocks_live() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let shared_nonce = [0x48; 32];
+		let (id_1, _r1, entry_1, tx_1) = make_board_coin(genesis, op, asset, shared_nonce, [0x11; 32], 100_000);
+		let (id_2, _r2, entry_2, tx_2) = make_board_coin(genesis, op, asset, shared_nonce, [0x12; 32], 101_000);
+		let (id_3, _r3, entry_3, tx_3) = make_board_coin(genesis, op, asset, shared_nonce, [0x13; 32], 102_000);
+		let (id_4, _r4, entry_4, tx_4) = make_board_coin(genesis, op, asset, shared_nonce, [0x14; 32], 103_000);
+		let (id_5, _r5, entry_5, tx_5) = make_board_coin(genesis, op, asset, shared_nonce, [0x15; 32], 104_000);
+		let (id_6, _r6, entry_6, tx_6) = make_board_coin(genesis, op, asset, shared_nonce, [0x16; 32], 105_000);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_1, tx_2, tx_3, tx_4, tx_5.clone(), tx_6]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![],
+			200,
+			json!({}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let mut trees = BTreeMap::new();
+
+		// Initial coin 1 taken.
+		w.restore_coin(&entry_1, &mut trees, now).unwrap().expect("coin 1");
+		assert_eq!(w.store.coin(&id_1).unwrap().unwrap().state, "live");
+
+		// Each non-spendable state (`given`, `forfeited`, `spent`, `exited`) +
+		// `wait_on_nonce` allows replacement cleanly; superseded `given` and
+		// `forfeited` predecessors must be atomically marked `lost` so void/exit
+		// can never revive a second live coin under the same key.
+		for (prev_id, prev_state, next_entry, next_id, expect_after) in [
+			(&id_1, "given", &entry_2, &id_2, "lost"),
+			(&id_2, "forfeited", &entry_3, &id_3, "lost"),
+			(&id_3, "spent", &entry_4, &id_4, "spent"),
+			(&id_4, "exited", &entry_5, &id_5, "exited"),
+		] {
+			w.store.set_coin_state(prev_id, prev_state, "non-spendable").unwrap();
+			w.store.wait_on_nonce(&shared_nonce).unwrap();
+			let (st, coin) = w.restore_coin(next_entry, &mut trees, now)
+				.unwrap_or_else(|e| panic!("replacement after {} + wait_on_nonce must succeed: {}", prev_state, e))
+				.expect("replacement restored");
+			assert_eq!(st, "live");
+			assert_eq!(coin.id.to_string(), *next_id);
+			assert_eq!(w.store.coin(prev_id).unwrap().unwrap().state, expect_after,
+				"superseded {} coin must become {} atomically when replacement lands", prev_state, expect_after);
+		}
+
+		// Also verify `accept_coin` (mailbox path) atomically marks a superseded
+		// `given`/`forfeited` predecessor `lost` under a reopened nonce.
+		let (id_7, rec_7, _entry_7, tx_7) = make_board_coin(genesis, op, asset, shared_nonce, [0x17; 32], 106_000);
+		{
+			let mut w2 = test_wallet(&server, &mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![tx_5.clone(), tx_7])), asset), genesis, op);
+			*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+			let mut trees2 = BTreeMap::new();
+			w2.restore_coin(&entry_5, &mut trees2, now).unwrap().expect("coin 5");
+			w2.store.set_coin_state(&id_5, "given", "participation").unwrap();
+			w2.store.wait_on_nonce(&shared_nonce).unwrap();
+			let acc = w2.accept_coin(&unhex(&rec_7).unwrap(), &id_7, "mailbox").unwrap();
+			assert_eq!(acc["leaf_id"], id_7);
+			assert_eq!(w2.store.coin(&id_7).unwrap().unwrap().state, "live");
+			assert_eq!(w2.store.coin(&id_5).unwrap().unwrap().state, "lost",
+				"accept_coin must atomically mark superseded given coin lost");
+		}
+
+		// With `id_5` still in any spendable state (`live`, `pending`, `lock_in`),
+		// even if `wait_on_nonce` is called, a second coin `id_6` under the same
+		// key MUST still be refused.
+		for spendable in ["live", "pending", super::super::lock::LOCK_IN] {
+			w.store.set_coin_state(&id_5, spendable, "spendable").unwrap();
+			w.store.wait_on_nonce(&shared_nonce).unwrap();
+			let err = w.restore_coin(&entry_6, &mut trees, now).unwrap_err();
+			assert!(err.contains("a second coin for the single-use key"),
+				"spendable state {} must still block replacement: {}", spendable, err);
+			assert!(w.store.coin(&id_6).unwrap().is_none());
+		}
+	}
+
+	/// An interrupted multi-page catch-up (where `leaf_data_since` errors on a
+	/// later page) must preserve `read.pass` and `pass.since`, restore the
+	/// failed chunk's ids, and decrement `fast_retry` ONLY for the failed
+	/// chunk's ids (not unexamined ids).
+	#[test]
+	fn failed_leaf_data_since_page_preserves_pass_since_and_unexamined_fast_retry() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_1, _, _, tx_1) = make_board_coin(genesis, op, asset, [0x49; 32], [0x59; 32], 100_000);
+		let (id_2, _, _, tx_2) = make_board_coin(genesis, op, asset, [0x4a; 32], [0x5a; 32], 100_001);
+		let (id_3, _, _, tx_3) = make_board_coin(genesis, op, asset, [0x4b; 32], [0x5b; 32], 100_002);
+		let mut sorted_ids = vec![id_1, id_2, id_3];
+		sorted_ids.sort();
+		let (first_id, second_id, third_id) = (sorted_ids[0].clone(), sorted_ids[1].clone(), sorted_ids[2].clone());
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_1, tx_2, tx_3]));
+		let node = mock_dynamic_node(txs, asset);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 10, "held": 50, "leaf_ids": 1, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.9"}),
+		);
+		// Page 1 succeeds and advances `pass.since` to `"ep1:1.10"`; Page 2 fails.
+		st.leaf_data_queue.push_back((200, json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.10"})));
+		st.leaf_data_queue.push_back((500, json!({"code": "internal", "message": "page 2 outage"})));
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(st));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let now = unix_now();
+		let mut initial = CatchUpRead { whole_at: Some(now), since: Some("ep1:1.0".into()), ..Default::default() };
+		for id in [&first_id, &second_id, &third_id] {
+			initial.untaken.insert(id.clone(), now);
+			initial.fast_retry.insert(id.clone(), UNTAKEN_FAST_RETRIES);
+		}
+		w.keep_catch_up_read(&initial).unwrap();
+
+		// Call 1 with budget_ms = Some(0) completes page 1 (`pass.since = "ep1:1.10"`)
+		// and pauses with `read.pass = Some(pass)` for the next sync.
+		let (p1, _) = w.catch_up_within(Some(0)).unwrap();
+		assert_eq!(p1["more"], true, "page 1 must pause with more=true: {}", p1);
+		assert_eq!(w.catch_up_read().unwrap().pass.as_ref().and_then(|p| p.since.as_deref()), Some("ep1:1.10"));
+
+		// Call 2 resumes from `read.pass`, hits HTTP 500 on page 2 -> must NOT
+		// wipe `read.pass` or `pass.since`, and must restore `second_id` while
+		// decrementing `fast_retry` ONLY for `second_id` (not unexamined `third_id`).
+		assert!(w.catch_up_within(None).is_err(), "page 2 failure must return Err");
+		let after = w.catch_up_read().unwrap();
+		let pass = after.pass.expect("failed page 2 must NOT wipe in-progress read.pass");
+		assert_eq!(pass.since.as_deref(), Some("ep1:1.10"), "pass.since must stay at page 1's cursor");
+		assert!(pass.ids.contains(&second_id), "failed chunk id must be restored to pass.ids");
+		assert!(pass.ids.contains(&third_id), "unexamined id must remain in pass.ids");
+		assert_eq!(after.fast_retry.get(&second_id).copied(), Some(UNTAKEN_FAST_RETRIES - 1),
+			"failed chunk id's fast_retry must decrement by 1");
+		assert_eq!(after.fast_retry.get(&third_id).copied(), Some(UNTAKEN_FAST_RETRIES),
+			"unexamined id's fast_retry must NOT be burned");
+	}
+
+	/// On an operator without by-id reads (`info.leaf_data` zero), once catch-up
+	/// permanently refuses a leaf, subsequent mailbox reads while an earlier
+	/// message pins the cursor must NOT repeatedly reopen `CAUGHT_UP = "0"`.
+	#[test]
+	fn no_by_id_operator_permanent_refusal_does_not_reopen_catch_up() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_m0, rec_m0, _e0, tx_m0) = make_board_coin(genesis, op, asset, [0x4c; 32], [0x5c; 32], 50_000);
+		let (id_b, rec_b, _eb, tx_b) = make_board_coin(genesis, op, asset, [0x4d; 32], [0x5d; 32], 100_000);
+		let (_id_c, _rc, mut forged_as_b, tx_c) = make_board_coin(genesis, op, asset, [0x4e; 32], [0x5e; 32], 200_000);
+		forged_as_b["leaf_id"] = json!(id_b);
+		forged_as_b["cursor"] = json!("1");
+
+		let unacked_head = json!({"entry": 1, "hash": hex(&[0xaa; 32]), "acks": []});
+		let acked_head = signed_head(genesis, op, &keeper_kp, 2, [0xbb; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_m0, tx_b, tx_c]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": acked_head,
+				"leaf_data": {"page": 0, "held": 0, "leaf_ids": 0, "epoch": ""},
+			}),
+			vec![
+				json!({"cursor": "1", "kind": "coin", "leaf_id": id_m0, "record": rec_m0, "signer_record": unacked_head}),
+				json!({"cursor": "2", "kind": "coin", "leaf_id": id_b, "record": rec_b, "signer_record": acked_head}),
+			],
+			200,
+			json!({"leaves": [forged_as_b]}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		// Sync 1: mailbox sees B, opens catch-up gate once; catch-up permanently refuses B.
+		w.mailbox().unwrap();
+		assert!(w.catch_up_due().unwrap());
+		w.catch_up().unwrap();
+		assert!(!w.catch_up_due().unwrap());
+		let r1 = w.catch_up_read().unwrap();
+		assert!(r1.refused.contains_key(&id_b), "catch-up must record permanent refusal in refused");
+		assert!(!r1.untaken.contains_key(&id_b));
+
+		// Sync 2: mailbox cursor is still pinned by M0 -> MUST NOT reopen catch-up gate!
+		w.mailbox().unwrap();
+		assert!(!w.catch_up_due().unwrap(),
+			"no-by-id operator must NOT repeatedly reopen catch-up for permanently refused leaf");
+		assert!(!w.record_untaken_for_retry(std::slice::from_ref(&id_b), true, false).unwrap(),
+			"record_untaken_for_retry must skip ids already in refused");
+		assert!(!w.catch_up_due().unwrap());
+	}
+
+	/// Passing vs permanent miss classification:
+	/// - Non-batch empty record ("served without its record"), `Error::Unread`
+	///   (newer record format), and tree mismatch / `rebuild_batch` failure must
+	///   be classified as PASSING (entering `untaken`, never bricked in `refused`).
+	/// - Deterministic SQLite constraint errors must NOT be classified as passing,
+	///   while transient DB lock/busy errors remain passing.
+	#[test]
+	fn passing_vs_permanent_miss_classification() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+
+		// Error-level classification: Unread is passing; deterministic Store
+		// constraint is NOT passing; transient Store lock/busy IS passing.
+		assert!(is_passing_restore_error(&Error::Unread("version 99".into())),
+			"Error::Unread (newer record format) must be passing");
+		assert!(!is_passing_restore_error(&Error::Store("cannot keep coin x: UNIQUE constraint failed: coin.salt".into())),
+			"deterministic SQLite constraint error must NOT be passing");
+		assert!(is_passing_restore_error(&Error::Store("database is locked".into())),
+			"transient SQLite lock error must remain passing");
+
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x4f; 32]);
+		let (id_empty, _re, _, tx_e) = make_board_coin(genesis, op, asset_x, [0x50; 32], [0x60; 32], 50_000);
+		let (id_unread, _ru, _, tx_u) = make_board_coin(genesis, op, asset_x, [0x51; 32], [0x61; 32], 51_000);
+		let entry_empty = json!({"leaf_id": id_empty, "kind": "board", "record": ""});
+		// Version byte 0xff triggers `TransferError::UnknownFormat` (`is_unknown_format() == true`).
+		let entry_unread = json!({"leaf_id": id_unread, "kind": "transfer", "record": "ff000102"});
+
+		let mut all_txs = fx.txs.clone();
+		all_txs.push(tx_e);
+		all_txs.push(tx_u);
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(all_txs));
+		let node = mock_dynamic_node(txs, asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({
+				"leaves": [],
+				"asked": [entry_empty, entry_unread, fx.order_0_entry.clone()],
+				"held": [],
+				"next": "ep1:1.1",
+			}),
+		);
+		// Serve a broken/mismatched tree for `order_0` so `rebuild_batch` / tree check fails.
+		st.tree_response = Some((200, json!({"round_txid": "0000", "batch_vout": 99})));
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(st));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let ids = vec![id_empty.clone(), id_unread.clone(), fx.order_0_id.clone()];
+		w.take_from_other_stores(&ids).unwrap().expect("by-id supported");
+		let read = w.catch_up_read().unwrap();
+		for (label, id) in [
+			("non-batch empty record", &id_empty),
+			("newer unread record format", &id_unread),
+			("tree mismatch / rebuild_batch failure", &fx.order_0_id),
+		] {
+			assert!(read.untaken.contains_key(id), "{} must be classified passing (in untaken)", label);
+			assert!(!read.refused.contains_key(id), "{} must NOT be bricked in refused", label);
+		}
+	}
+
+	/// Incomparable sibling `FillLeaf::Rest` candidates in one batch must accept
+	/// NEITHER, leave any held order coin live, and record the conflict as
+	/// passing (in `untaken`, NOT in `refused`), while an out-of-order linear
+	/// chain `[rest_2, rest_1]` with a unique maximum commits cleanly.
+	#[test]
+	fn incomparable_sibling_rest_candidates_passing_and_out_of_order_chain_commits() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x74; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone()));
+		let node = mock_dynamic_node(txs, asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [fx.rest_1_alt_entry.clone(), fx.rest_1_entry.clone()], "held": [], "next": "ep1:1.1"}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(st));
+		let server = mock_dynamic_operator(op_state.clone());
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+
+		// Subcase A: wallet holds `order_0`; operator serves incomparable siblings
+		// `[rest_1_alt, rest_1]` in one batch -> NEITHER committed, `order_0`
+		// stays live, both recorded as passing (in `untaken`, NOT in `refused`).
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w1.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		let t0 = w1.take_served(&info, std::slice::from_ref(&fx.order_0_entry), &[], true, None).unwrap();
+		assert_eq!(t0.restored.len(), 1);
+		assert_eq!(w1.store.coin(&fx.order_0_id).unwrap().unwrap().state, "live");
+
+		w1.take_from_other_stores(&[fx.rest_1_alt_id.clone(), fx.rest_1_id.clone()]).unwrap().expect("by-id");
+		assert!(w1.store.coin(&fx.rest_1_alt_id).unwrap().is_none(), "incomparable sibling rest_bad must not commit");
+		assert!(w1.store.coin(&fx.rest_1_id).unwrap().is_none(), "incomparable sibling rest_honest must not commit");
+		assert_eq!(w1.store.coin(&fx.order_0_id).unwrap().unwrap().state, "live", "held order_0 must remain live");
+		assert_eq!(w1.store.nonce(&fx.order_nonce).unwrap().unwrap().leaf_id.as_deref(), Some(fx.order_0_id.as_str()));
+		let r1 = w1.catch_up_read().unwrap();
+		assert!(r1.untaken.contains_key(&fx.rest_1_alt_id), "conflict must be recorded as passing (untaken)");
+		assert!(r1.untaken.contains_key(&fx.rest_1_id), "conflict must be recorded as passing (untaken)");
+		assert!(!r1.refused.contains_key(&fx.rest_1_alt_id), "conflict must NOT enter permanent refused");
+		assert!(!r1.refused.contains_key(&fx.rest_1_id), "conflict must NOT enter permanent refused");
+
+		// Subcase B: empty restoring store; operator serves incomparable
+		// `[rest_evil, rest_1]` -> NEITHER committed, passing conflict.
+		{
+			let mut s = op_state.lock().unwrap();
+			s.leaf_data_body = json!({"leaves": [], "asked": [fx.rest_evil_entry.clone(), fx.rest_1_entry.clone()], "held": [], "next": "ep1:1.2"});
+		}
+		let mut w2 = test_wallet(&server, &node, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w2.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		w2.take_from_other_stores(&[fx.rest_evil_id.clone(), fx.rest_1_id.clone()]).unwrap().expect("by-id");
+		assert!(w2.store.coin(&fx.rest_evil_id).unwrap().is_none(), "incomparable rest_evil must not commit on empty store");
+		assert!(w2.store.coin(&fx.rest_1_id).unwrap().is_none(), "incomparable rest_honest must not commit on empty store");
+		assert!(w2.store.nonce(&fx.order_nonce).unwrap().is_none(), "nonce must not be installed on conflict");
+		let r2 = w2.catch_up_read().unwrap();
+		assert!(r2.untaken.contains_key(&fx.rest_evil_id));
+		assert!(r2.untaken.contains_key(&fx.rest_1_id));
+		assert!(!r2.refused.contains_key(&fx.rest_evil_id));
+		assert!(!r2.refused.contains_key(&fx.rest_1_id));
+
+		// Subcase C: linear chain `[rest_2, rest_1]` served out of order ->
+		// unique maximum `rest_2` commits cleanly!
+		let mut w3 = test_wallet(&server, &node, genesis, op);
+		*w3.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let tc = w3.take_served(&info, &[fx.rest_2_entry.clone(), fx.rest_1_entry.clone()], &[], true, None).unwrap();
+		assert!(tc.not_recovered.is_empty(), "out-of-order linear chain must commit without refusals: {:?}", tc.not_recovered);
+		assert_eq!(w3.store.coin(&fx.rest_2_id).unwrap().expect("unique maximum rest_2 must commit").state, "live");
+		assert_eq!(w3.store.nonce(&fx.order_nonce).unwrap().unwrap().leaf_id.as_deref(), Some(fx.rest_2_id.as_str()));
+	}
+
+	/// When the wallet holds `rest_1`'s taker coin and receives `rest_2`
+	/// directly without applying `rest_1` first (via both `take_served` and
+	/// `accept_coin`), `rest_1`'s taker coin must be marked `spent` atomically.
+	#[test]
+	fn ancestor_fill_taker_input_marked_spent_when_later_rest_accepted_first() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x75; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone()));
+		let node = mock_dynamic_node(txs, asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+
+		// Path A: `take_served` / `restore_coin_checked`.
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let t_taker = w1.take_served(&info, std::slice::from_ref(&fx.taker_1_entry), &[], true, None).unwrap();
+		assert_eq!(t_taker.restored.len(), 1);
+		assert_eq!(w1.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "live");
+
+		let t_r2 = w1.take_served(&info, std::slice::from_ref(&fx.rest_2_entry), &[], true, None).unwrap();
+		assert_eq!(t_r2.restored.len(), 1, "rest_2 restored: {:?}", t_r2.not_recovered);
+		assert_eq!(w1.store.coin(&fx.rest_2_id).unwrap().unwrap().state, "live");
+		assert_eq!(w1.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent",
+			"ancestor fill taker coin must be marked spent atomically on restore_coin_checked");
+
+		// Path B: `accept_coin` / `accept_coin_as`.
+		let mut w2 = test_wallet(&server, &node, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let t_taker2 = w2.take_served(&info, std::slice::from_ref(&fx.taker_1_entry), &[], true, None).unwrap();
+		assert_eq!(t_taker2.restored.len(), 1);
+		assert_eq!(w2.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "live");
+		let order_pk = w2.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		w2.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		let acc = w2.accept_coin(&fx.rest_2_bytes, &fx.rest_2_id, "mailbox").unwrap();
+		assert_eq!(acc["leaf_id"], fx.rest_2_id);
+		assert_eq!(w2.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent",
+			"ancestor fill taker coin must be marked spent atomically on accept_coin_as");
+	}
+
+	/// With 256 active `fast_retry > 0` entries in `untaken` (some with 1 retry
+	/// left), inserting a new mailbox by-id passing failure must evict the oldest
+	/// entry with the fewest retries remaining, store the new id in `untaken`,
+	/// and return it in `untaken` (while low-priority `fast == false` inserts
+	/// still never evict active `fast_retry` entries).
+	#[test]
+	fn full_fast_retry_untaken_evicts_lowest_retries_oldest_for_new_mailbox_id() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_new, _rec_new, _entry_new, tx_new) = make_board_coin(genesis, op, asset, [0x76; 32], [0x86; 32], 125_000);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_new]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			// Operator does not serve `id_new` yet -> passing miss in by-id take.
+			json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let now = unix_now();
+		let mut initial = CatchUpRead { whole_at: Some(now), since: Some("ep1:1.0".into()), ..Default::default() };
+		let mut victim_id = String::new();
+		let mut low_newer_id = String::new();
+		let mut high_oldest_id = String::new();
+		for i in 0..UNTAKEN_MAX {
+			let mut b = [0u8; 32];
+			b[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+			let id = hex(&b);
+			let (ts, retries) = match i {
+				// Very old, but 3 retries left -> must NOT be evicted before a 1-retry entry.
+				0 => { high_oldest_id = id.clone(); (now.saturating_sub(5000), UNTAKEN_FAST_RETRIES) },
+				// 1 retry left, older -> EXPECTED VICTIM.
+				10 => { victim_id = id.clone(); (now.saturating_sub(3000), 1) },
+				// 1 retry left, newer -> must survive.
+				20 => { low_newer_id = id.clone(); (now.saturating_sub(1000), 1) },
+				_ => (now.saturating_sub(2000), UNTAKEN_FAST_RETRIES),
+			};
+			initial.untaken.insert(id.clone(), ts);
+			initial.fast_retry.insert(id, retries);
+		}
+		// Low-priority catch-up insert (`fast == false`) must still drop overflow
+		// and protect every active `fast_retry` slot.
+		assert!(!initial.insert_untaken(hex(&[0xee; 32]), now, false));
+		assert!(initial.untaken.contains_key(&victim_id));
+		w.keep_catch_up_read(&initial).unwrap();
+
+		let res = w.take_from_other_stores(std::slice::from_ref(&id_new)).unwrap().expect("by-id supported");
+		let after = w.catch_up_read().unwrap();
+		assert_eq!(after.untaken.len(), UNTAKEN_MAX);
+		assert!(after.untaken.contains_key(&id_new), "new mailbox id must be stored in untaken");
+		assert_eq!(after.fast_retry.get(&id_new).copied(), Some(UNTAKEN_FAST_RETRIES));
+		assert!(!after.untaken.contains_key(&victim_id), "oldest lowest-retries-left entry must be evicted");
+		assert!(!after.fast_retry.contains_key(&victim_id), "evicted entry's fast_retry must be removed");
+		assert!(after.untaken.contains_key(&high_oldest_id), "higher-retries-left entry must survive");
+		assert!(after.untaken.contains_key(&low_newer_id), "newer 1-retry entry must survive");
+		let returned_untaken: Vec<&str> = res["untaken"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+		assert!(returned_untaken.contains(&id_new.as_str()), "new id must be returned in untaken: {}", res);
+	}
+
+	/// A catch-up page containing BOTH an empty `kind: "batch"` stub and a
+	/// passing-miss record for the same `leaf_id` must still record that id in
+	/// `untaken` (matching `take_from_other_stores`).
+	#[test]
+	fn catch_up_batch_stub_does_not_suppress_passing_miss_for_same_id() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x77; 32]);
+
+		let stub = json!({"leaf_id": fx.order_0_id, "kind": "batch", "record": ""});
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone()));
+		let node = mock_dynamic_node(txs, asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [stub, fx.order_0_entry.clone()], "asked": [], "held": [], "next": "ep1:1.1"}),
+		);
+		// Broken tree triggers a passing miss on `fx.order_0_entry`.
+		st.tree_response = Some((200, json!({"round_txid": "0000", "batch_vout": 99})));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+
+		w.catch_up().unwrap();
+		let read = w.catch_up_read().unwrap();
+		assert!(read.untaken.contains_key(&fx.order_0_id),
+			"empty batch stub must not suppress passing miss on same leaf_id in catch-up");
+		assert!(!read.refused.contains_key(&fx.order_0_id));
+	}
+
+	/// When `take_from_other_stores` encounters `TakeServedError::ForeignInfoAck`,
+	/// it must queue innocent requested ids in `untaken` for prompt retry without
+	/// writing them to `refused`.
+	#[test]
+	fn foreign_info_ack_queues_innocent_ids_in_untaken_without_refusing() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let foreign_kp = Keypair::from_seckey_slice(&secp, &[19; 32]).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_honest, _rec_h, entry_honest, tx_h) = make_board_coin(genesis, op, asset, [0x78; 32], [0x88; 32], 140_000);
+		let foreign_info_head = signed_head(genesis, op, &foreign_kp, 5, [0xdd; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_h]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": foreign_info_head,
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [entry_honest], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let err = w.take_from_other_stores(std::slice::from_ref(&id_honest)).unwrap_err();
+		assert!(err.to_string().contains("acknowledged by keeper"), "expected ForeignInfoAck error: {}", err);
+		let read = w.catch_up_read().unwrap();
+		assert!(read.untaken.contains_key(&id_honest), "ForeignInfoAck must queue innocent id in untaken");
+		assert_eq!(read.fast_retry.get(&id_honest).copied(), None, "ForeignInfoAck must not arm prompt fast_retry spin");
+		assert!(!read.refused.contains_key(&id_honest), "ForeignInfoAck must NOT add innocent id to refused");
+	}
+
+	/// `catch_up_from_the_start` must clear `r.pass` in addition to `r.whole_at`
+	/// so resetting catch-up takes effect immediately instead of resuming a stale
+	/// saved pass.
+	#[test]
+	fn catch_up_from_the_start_clears_saved_pass() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![])), asset);
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![],
+			200,
+			json!({}),
+		))));
+		let w = test_wallet(&server, &node, genesis, op);
+		let now = unix_now();
+		let initial = CatchUpRead {
+			since: Some("ep1:1.10".into()),
+			whole_at: Some(now),
+			pass: Some(CatchUpPass {
+				since: Some("ep1:1.10".into()),
+				whole: false,
+				after: None,
+				held: vec![],
+				ids: vec![],
+				tried_ids: vec![],
+				pages: 2,
+				started: now,
+			}),
+			..Default::default()
+		};
+		w.keep_catch_up_read(&initial).unwrap();
+		assert!(w.catch_up_read().unwrap().pass.is_some());
+
+		w.catch_up_from_the_start().unwrap();
+		let after = w.catch_up_read().unwrap();
+		assert!(after.whole_at.is_none());
+		assert!(after.pass.is_none(), "catch_up_from_the_start must clear r.pass");
+	}
+
+	/// `follow_standing_rounds` must NEVER revive a superseded coin (neither
+	/// `transfer` nor `batch`) beside its replacement under a reopened nonce.
+	#[test]
+	fn follow_standing_rounds_never_revives_superseded_transfer_or_batch_coin() {
+		use arca_covenant::spend::Pair;
+		use arca_covenant::transfer::{NewLeaf, Transfer, TransferInput};
+		use arca_covenant::ExplicitOutput;
+
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let chain = arca_covenant::Chain::new(genesis);
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let delay = RelativeTime::from_units(254).unwrap();
+		let policy = arca_covenant::WalletPolicy::new(chain, op, now);
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+
+		// Subcase A: transfer coin -> `given` -> `wait_on_nonce` -> replacement
+		// accepted -> `follow_standing_rounds` must NOT revive the transfer coin.
+		let src_nonce = [0x81; 32];
+		let src_kp = keys.leaf(&src_nonce).unwrap();
+		let src_pk = src_kp.x_only_public_key().0;
+		let board = arca_covenant::BoardRecord {
+			template: Template::Board1,
+			owner: src_pk,
+			owner_nonce: src_nonce,
+			operator_nonce: [0x82; 32],
+			exit_delay: delay,
+			asset: asset_x,
+			value: 150_000,
+			chain,
+			operator: op,
+			landing: None,
+		};
+		let board_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![board.output().txout()],
+		};
+		let board_rec = CoinRecord::Board(board);
+		let board_valid = board_rec.validate(std::slice::from_ref(&board_tx), &policy, &src_pk, &src_nonce).unwrap();
+
+		let xfer_nonce = [0x83; 32];
+		let xfer_pk = keys.leaf_xonly(&xfer_nonce).unwrap();
+		let xfer_leaf = NewLeaf {
+			lock: None,
+			owner: xfer_pk,
+			owner_nonce: xfer_nonce,
+			creator_nonce: [0x84; 32],
+			exit_delay: delay,
+			htlc: None,
+			landing: None,
+			v2: false,
+		};
+		let outputs = vec![ExplicitOutput::new(asset_x, 149_000, xfer_leaf.policy(op, chain).script_pubkey())];
+		let cp = board_valid.checkpoint();
+		let cp_out = ExplicitOutput::new(board_valid.asset, board_valid.value, cp.script_pubkey());
+		let m_cp = board_valid.leaf.collab_message(board_valid.asset, board_valid.value, std::slice::from_ref(&cp_out)).unwrap();
+		let m_tr = cp.collab_message(board_valid.asset, board_valid.value, &outputs).unwrap();
+		let xfer_rec = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: board_rec,
+				checkpoint_value: board_valid.value,
+				checkpoint: Pair {
+					operator: super::super::wallet::sign(&op_kp, &m_cp.digest),
+					owner: super::super::wallet::sign(&src_kp, &m_cp.digest),
+				},
+				reassignment: Pair {
+					operator: super::super::wallet::sign(&op_kp, &m_tr.digest),
+					owner: super::super::wallet::sign(&src_kp, &m_tr.digest),
+				},
+				exit: false,
+				lock: None,
+			}],
+			outputs,
+			index: 0,
+			leaf: xfer_leaf,
+		}));
+		let xfer_valid = xfer_rec.validate(std::slice::from_ref(&board_tx), &policy, &xfer_pk, &xfer_nonce).unwrap();
+		let xfer_id = xfer_valid.id.to_string();
+		let xfer_bytes = xfer_rec.to_bytes().unwrap();
+
+		let (repl_t_id, repl_t_hex, _repl_t_entry, repl_t_tx) = make_board_coin(genesis, op, asset_x, xfer_nonce, [0x85; 32], 148_000);
+
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x86; 32]);
+		let (repl_b_id, repl_b_hex, _repl_b_entry, repl_b_tx) = make_board_coin(genesis, op, asset_x, fx.order_nonce, [0x87; 32], 147_000);
+
+		let mut all_txs = fx.txs.clone();
+		all_txs.push(board_tx);
+		all_txs.push(repl_t_tx);
+		all_txs.push(repl_b_tx);
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(all_txs)), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![],
+			200,
+			json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+
+		// Accept transfer coin under `xfer_nonce`, mark `given`, reopen nonce,
+		// accept replacement `repl_t_id`.
+		w.store.put_nonce(&xfer_nonce, &xfer_pk.serialize(), "receive").unwrap();
+		w.accept_coin(&xfer_bytes, &xfer_id, "mailbox").unwrap();
+		assert_eq!(w.store.coin(&xfer_id).unwrap().unwrap().state, "live");
+		w.store.set_coin_state(&xfer_id, "given", "participation").unwrap();
+		w.store.wait_on_nonce(&xfer_nonce).unwrap();
+		w.accept_coin(&unhex(&repl_t_hex).unwrap(), &repl_t_id, "mailbox").unwrap();
+		assert_eq!(w.store.coin(&repl_t_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.coin(&xfer_id).unwrap().unwrap().state, "lost");
+
+		// Subcase B: batch leaf `fx.order_0` of final round `fx.round_txid` ->
+		// participation released in `fx.round_txid` -> mark `given` ->
+		// `wait_on_nonce` -> replacement `repl_b_id` accepted.
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		w.take_served(&info, std::slice::from_ref(&fx.order_0_entry), &[], true, None).unwrap();
+		assert_eq!(w.store.coin(&fx.order_0_id).unwrap().unwrap().state, "live");
+		let given_id = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+		w.store.put_participation("part-batch", "{}", &json!([given_id]).to_string(), "[]").unwrap();
+		w.store.set_participation("part-batch", "released", Some(&hex(&[0x44; 32])), Some(&fx.round_txid)).unwrap();
+		w.store.put_forfeit(&super::super::store::ForfeitRow {
+			leaf_id: given_id.into(),
+			participation: "part-batch".into(),
+			round: fx.round_txid.clone(),
+			connector_vout: 0,
+			unlock_hash: hex(&fx.unlock_hash),
+			refund_units: 254,
+			margin: 100,
+			from_height: 1,
+			state: "settled".into(),
+			note: String::new(),
+		}).unwrap();
+		w.store.set_coin_state(&fx.order_0_id, "given", "participation").unwrap();
+		w.store.wait_on_nonce(&fx.order_nonce).unwrap();
+		w.accept_coin(&unhex(&repl_b_hex).unwrap(), &repl_b_id, "mailbox").unwrap();
+		assert_eq!(w.store.coin(&repl_b_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.coin(&fx.order_0_id).unwrap().unwrap().state, "lost");
+
+		// Running `follow_standing_rounds` must NOT revive either superseded coin!
+		w.follow_standing_rounds().unwrap();
+		assert_eq!(w.store.coin(&xfer_id).unwrap().unwrap().state, "lost",
+			"superseded transfer coin must NEVER be revived by follow_standing_rounds");
+		assert_eq!(w.store.coin(&repl_t_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.coin(&fx.order_0_id).unwrap().unwrap().state, "lost",
+			"superseded batch coin must NEVER be revived by follow_standing_rounds");
+		assert_eq!(w.store.coin(&repl_b_id).unwrap().unwrap().state, "live");
+	}
+
+	/// Accepting a later `FillLeaf::Rest` BEFORE its ancestor taker input
+	/// arrives must cause the later-arriving taker input to land `spent`
+	/// (never `live`) across both `take_served` and `accept_coin`, and
+	/// `held_spenders` + `held_records_spend` must walk `ValidOrigin::Fill`.
+	#[test]
+	fn later_arriving_fill_taker_input_lands_spent_and_held_records_spend_covers_fills() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x88; 32]);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![],
+			200,
+			json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+
+		// Path A: `take_served` receives `rest_2` FIRST, then `taker_1` on a later call.
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let t1 = w1.take_served(&info, std::slice::from_ref(&fx.rest_2_entry), &[], true, None).unwrap();
+		assert_eq!(t1.restored.len(), 1);
+		let t2 = w1.take_served(&info, std::slice::from_ref(&fx.taker_1_entry), &[], true, None).unwrap();
+		assert_eq!(t2.restored.len(), 1);
+		assert_eq!(t2.restored[0]["state"], "spent", "later-arriving taker input must report spent");
+		assert_eq!(w1.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent",
+			"later-arriving taker input must land spent, never live");
+
+		// Path B: `accept_coin` receives `rest_2` FIRST, then `taker_1` via mailbox.
+		let mut w2 = test_wallet(&server, &node, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let order_pk = w2.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		w2.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w2.accept_coin(&fx.rest_2_bytes, &fx.rest_2_id, "mailbox").unwrap();
+		let taker_pk = w2.keys.leaf_xonly(&fx.taker_1_nonce).unwrap();
+		w2.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "board").unwrap();
+		let acc = w2.accept_coin(&fx.taker_1_bytes, &fx.taker_1_id, "mailbox").unwrap();
+		assert_eq!(acc["state"], "spent", "accept_coin on fill-spent taker input must return spent");
+		assert_eq!(w2.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent",
+			"accept_coin on fill-spent taker input must land spent");
+
+		// Path C: `held_spenders` and `held_records_spend` must walk `ValidOrigin::Fill`
+		// even when `taker_1` is already sitting `live` beside `rest_2` in the store.
+		let mut w3 = test_wallet(&server, &node, genesis, op);
+		*w3.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w3.take_served(&info, std::slice::from_ref(&fx.rest_2_entry), &[], true, None).unwrap();
+		// Put `taker_1` directly as `live` to exercise `held_spenders` & `held_records_spend`.
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let taker_rec = CoinRecord::from_bytes(&fx.taker_1_bytes).unwrap();
+		let taker_a = w3.checked_as_held(&taker_rec, &taker_pk, &fx.taker_1_nonce, now).unwrap();
+		let taker_row = w3.row(&taker_rec, &taker_a, "live", "").unwrap();
+		w3.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "restored").unwrap();
+		w3.store.put_coin(&taker_row).unwrap();
+		w3.store.use_nonce(&fx.taker_1_nonce, &fx.taker_1_id).unwrap();
+
+		let wanted: BTreeSet<[u8; 32]> = [fx.taker_1_nonce].into_iter().collect();
+		let spenders = w3.held_spenders(&wanted, &BTreeSet::new(), now).unwrap();
+		assert!(spenders.contains_key(&fx.taker_1_id), "held_spenders must detect ancestor fill taker input");
+		w3.held_records_spend(None).unwrap();
+		assert_eq!(w3.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent",
+			"held_records_spend must mark ancestor fill taker input spent");
+
+		// Path D: Same-batch cross-group `[taker_1, rest_2]` (taker listed
+		// BEFORE the fill spending it under a different owner key): topological
+		// group ordering commits `rest_2` first so `taker_1` lands `spent`
+		// directly inside its own transaction (never transiently `live`).
+		let mut w4 = test_wallet(&server, &node, genesis, op);
+		*w4.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let t4 = w4.take_served(&info, &[fx.taker_1_entry.clone(), fx.rest_2_entry.clone()], &[], true, None).unwrap();
+		assert_eq!(t4.restored.len(), 2);
+		let taker_restored = t4.restored.iter().find(|v| v["leaf_id"] == fx.taker_1_id).expect("taker_1 in restored");
+		assert_eq!(taker_restored["state"], "spent", "same-batch cross-group taker input must land spent directly");
+		assert_eq!(w4.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent");
+		assert_eq!(w4.store.coin(&fx.rest_2_id).unwrap().unwrap().state, "live");
+	}
+
+	/// `restore_from_trees` restoring a batch leaf already spent as a taker
+	/// input of a held fill must store it as `spent`, never `live`.
+	#[test]
+	fn restore_from_trees_marks_fill_spent_batch_leaf_spent() {
+		use arca_covenant::encode::Encoding;
+		use arca_covenant::order::{OrderLeafTerms, OrderTerms, SeqdexOrder, SeqdexVersion};
+		use arca_covenant::spend::Pair;
+		use arca_covenant::transfer::{FillCoin, FillLeaf, NewLeaf, OrderFill, TransferInput};
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use arca_covenant::ExplicitOutput;
+		use elements::confidential;
+
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let chain = arca_covenant::Chain::new(genesis);
+		let now_u32 = 1_800_000_000u32;
+		let now = MedianTime::from_consensus(now_u32).unwrap();
+		let delay = RelativeTime::from_units(254).unwrap();
+		let policy = arca_covenant::WalletPolicy::new(chain, op, now);
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+
+		// Build a published batch tree with a batch leaf owned by this wallet (asset_y)
+		// that serves as the taker input of a fill of `order_0`.
+		let taker_nonce = [0x9a; 32];
+		let taker_kp = keys.leaf(&taker_nonce).unwrap();
+		let taker_pk = taker_kp.x_only_public_key().0;
+		let taker_preimage = [0x9b; 32];
+		let taker_unlock = sha256::Hash::hash(&taker_preimage).to_byte_array();
+		let t_issuance = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x9c; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x9d; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let t_token = t_issuance.issuance_ids().0;
+		let t_schedule = arca_covenant::ClockSchedule::new(
+			t_token, op, delay, vec![MedianTime::from_consensus(now_u32 + 29 * 86_400).unwrap()],
+		).unwrap();
+		let other_pk = Keypair::from_seckey_slice(&secp, &[44; 32]).unwrap().x_only_public_key().0;
+		let t_leaves = vec![
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: taker_pk, value: 30_000_000,
+				owner_nonce: taker_nonce, operator_nonce: [0x9e; 32], exit_delay: delay,
+				unlock_hash: taker_unlock, htlc: None, order: None, landing: None, channel: None,
+			},
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: other_pk, value: 500_000,
+				owner_nonce: [0x9f; 32], operator_nonce: [0xa0; 32], exit_delay: delay,
+				unlock_hash: [0xa1; 32], htlc: None, order: None, landing: None, channel: None,
+			},
+		];
+		let t_tree = Tree::build(
+			TreeParams {
+				asset: asset_y, chain, schedule: t_schedule.clone(), burn: false, delegated_reclaim: false,
+				radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+			},
+			&t_leaves,
+		).unwrap();
+		let t_round_tx = elements::Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![t_issuance],
+			output: vec![
+				t_tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(t_token), value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null, script_pubkey: t_schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let t_leaf_rec = t_tree.record(0);
+		let t_valid_leaf = t_leaf_rec.validate(&t_round_tx, &policy, &taker_pk, &taker_nonce).unwrap();
+		let t_auths = super::super::round::NewValid::Tree(t_valid_leaf)
+			.sign_auths(&taker_kp, auth_time(t_leaf_rec.schedule.expiries()[0].to_consensus_u32(), now).unwrap());
+		let taker_rec = CoinRecord::Leaf { record: t_leaf_rec, preimage: taker_preimage, auths: t_auths };
+		let taker_valid = taker_rec.validate(std::slice::from_ref(&t_round_tx), &policy, &taker_pk, &taker_nonce).unwrap();
+		let taker_leaf_id = taker_valid.id.to_string();
+		let taker_tree_json = json!({
+			"round_txid": t_round_tx.txid().to_string(),
+			"batch_vout": 0,
+			"kind": "tree",
+			"asset": asset_y.to_string(),
+			"genesis_hash": genesis.to_string(),
+			"schedule": hex(&t_schedule.encode()),
+			"burn": false, "delegated_reclaim": false, "radix": 4,
+			"reserve": {"fixed": {"node": "1000", "entry": "1000"}},
+			"min_leaf": "1000",
+			"leaves": t_leaves.iter().enumerate().map(|(i, l)| {
+				let mut v = json!({
+					"template": "vtxo-1", "owner": hex(&l.owner.serialize()), "value": l.value.to_string(),
+					"owner_nonce": hex(&l.owner_nonce), "operator_nonce": hex(&l.operator_nonce),
+					"exit_delay_units": l.exit_delay.units(), "unlock_hash": hex(&l.unlock_hash),
+				});
+				if i == 0 { v["preimage"] = json!(hex(&taker_preimage)); }
+				v
+			}).collect::<Vec<_>>(),
+		});
+
+		// Build an order leaf and a partial fill spending `taker_rec`.
+		let order_nonce = [0xa2; 32];
+		let maker_kp = keys.leaf(&order_nonce).unwrap();
+		let maker_pk = maker_kp.x_only_public_key().0;
+		let credit_nonces = [[0xa3u8; 32], [0xa4u8; 32], [0xa5u8; 32], [0xa6u8; 32]];
+		let credits = credit_nonces.map(|n| keys.leaf_xonly(&n).unwrap().serialize());
+		let refund_pk = keys.leaf_xonly(&[0xa7; 32]).unwrap();
+		let refund_spk = elements::script::Builder::new().push_int(1).push_slice(&refund_pk.serialize()).into_script();
+		let terms = OrderLeafTerms {
+			landed: SeqdexOrder {
+				terms: OrderTerms { asset_a: asset_x, asset_b: asset_y, rate_num: 2, rate_den: 1, min_lot: 1_000_000 },
+				maker: arca_covenant::script::sha256(refund_spk.as_bytes()),
+				expiry: now_u32 + 30 * 86_400, refund_key: refund_pk, version: SeqdexVersion::V2,
+			},
+			credits,
+		};
+		let o_issuance = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xa8; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK, asset_entropy: [0xa9; 32],
+				amount: confidential::Value::Explicit(1), inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let o_token = o_issuance.issuance_ids().0;
+		let o_schedule = arca_covenant::ClockSchedule::new(
+			o_token, op, delay, vec![MedianTime::from_consensus(now_u32 + 29 * 86_400).unwrap()],
+		).unwrap();
+		let o_preimage = [0xaa; 32];
+		let o_leaves = vec![
+			LeafSpec {
+				claim: None, template: Template::Order3, owner: maker_pk, value: 10_000_000,
+				owner_nonce: order_nonce, operator_nonce: [0xab; 32], exit_delay: delay,
+				unlock_hash: sha256::Hash::hash(&o_preimage).to_byte_array(),
+				htlc: None, order: Some(terms), landing: None, channel: None,
+			},
+			LeafSpec {
+				claim: None, template: Template::Vtxo1, owner: other_pk, value: 500_000,
+				owner_nonce: [0xac; 32], operator_nonce: [0xad; 32], exit_delay: delay,
+				unlock_hash: [0xae; 32], htlc: None, order: None, landing: None, channel: None,
+			},
+		];
+		let o_tree = Tree::build(
+			TreeParams {
+				asset: asset_x, chain, schedule: o_schedule.clone(), burn: false, delegated_reclaim: false,
+				radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+			},
+			&o_leaves,
+		).unwrap();
+		let o_round_tx = elements::Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![o_issuance],
+			output: vec![
+				o_tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(o_token), value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null, script_pubkey: o_schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let o_leaf_rec = o_tree.record(0);
+		let o_valid_leaf = o_leaf_rec.validate(&o_round_tx, &policy, &maker_pk, &order_nonce).unwrap();
+		let o_auths = super::super::round::NewValid::Tree(o_valid_leaf)
+			.sign_auths(&maker_kp, auth_time(o_leaf_rec.schedule.expiries()[0].to_consensus_u32(), now).unwrap());
+		let o_rec = CoinRecord::Leaf { record: o_leaf_rec, preimage: o_preimage, auths: o_auths };
+		let o_valid = o_rec.validate(std::slice::from_ref(&o_round_tx), &policy, &maker_pk, &order_nonce).unwrap();
+		let op_pol = o_valid.leaf.order_policy().unwrap();
+		let plan = op_pol.plan(o_valid.value, 4_000_000).unwrap();
+		let t_out_leaf = NewLeaf {
+			lock: None, owner: taker_pk, owner_nonce: [0xb1; 32], creator_nonce: [0xb2; 32],
+			exit_delay: delay, htlc: None, landing: None, v2: false,
+		};
+		let t_chg_leaf = NewLeaf {
+			lock: None, owner: taker_pk, owner_nonce: [0xb3; 32], creator_nonce: [0xb4; 32],
+			exit_delay: delay, htlc: None, landing: None, v2: false,
+		};
+		let outputs = vec![
+			plan.credit.clone(),
+			plan.rest.clone().expect("partial fill"),
+			ExplicitOutput::new(asset_x, 4_000_000, t_out_leaf.policy(op, chain).script_pubkey()),
+			ExplicitOutput::new(asset_y, taker_valid.value - plan.credit.value - 2_000, t_chg_leaf.policy(op, chain).script_pubkey()),
+		];
+		let txouts: Vec<_> = outputs.iter().map(|o| o.txout()).collect();
+		let digest = op_pol.fill_digest(o_valid.value, &txouts).unwrap();
+		let cp = taker_valid.checkpoint();
+		let cp_out = ExplicitOutput::new(taker_valid.asset, taker_valid.value, cp.script_pubkey());
+		let m_cp = taker_valid.leaf.collab_message(taker_valid.asset, taker_valid.value, std::slice::from_ref(&cp_out)).unwrap();
+		let m_f = cp.collab_message(taker_valid.asset, taker_valid.value, &outputs).unwrap();
+		let rest_rec = CoinRecord::Fill(Box::new(FillCoin {
+			fill: OrderFill {
+				order: o_rec,
+				signature: super::super::wallet::sign(&op_kp, &digest),
+				partial: true,
+				inputs: vec![TransferInput {
+					lock: None, exit: false, coin: taker_rec, checkpoint_value: taker_valid.value,
+					checkpoint: Pair { operator: super::super::wallet::sign(&op_kp, &m_cp.digest), owner: super::super::wallet::sign(&taker_kp, &m_cp.digest) },
+					reassignment: Pair { operator: super::super::wallet::sign(&op_kp, &m_f.digest), owner: super::super::wallet::sign(&taker_kp, &m_f.digest) },
+				}],
+				outputs,
+			},
+			index: 1,
+			leaf: FillLeaf::Rest { owner_nonce: order_nonce },
+		}));
+		let rest_valid = rest_rec.validate(&[o_round_tx.clone(), t_round_tx.clone()], &policy, &maker_pk, &order_nonce).unwrap();
+		let rest_id = rest_valid.id.to_string();
+		let rest_bytes = rest_rec.to_bytes().unwrap();
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![o_round_tx, t_round_tx])), asset_x);
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		))));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.put_nonce(&order_nonce, &maker_pk.serialize(), "resting order").unwrap();
+		w.accept_coin(&rest_bytes, &rest_id, "mailbox").unwrap();
+
+		let out = w.restore_from_trees(&[taker_tree_json], true).unwrap();
+		assert_eq!(out["restored"].as_array().unwrap().len(), 1, "tree restore output: {}", out);
+		assert_eq!(out["restored"][0]["state"], "spent", "fill-spent batch leaf must restore as spent");
+		assert_eq!(w.store.coin(&taker_leaf_id).unwrap().unwrap().state, "spent",
+			"restore_from_trees must land fill-spent batch leaf spent, never live");
+	}
+
+	/// `commit_tree_record` (used by `restore_tree_leaf`) must handle
+	/// `FillLeaf::Rest` on an already-`used` nonce via `move_nonce` (not
+	/// `use_nonce`), mark both the predecessor order leaf and taker inputs
+	/// `spent`, and supersede reopened-nonce predecessors atomically.
+	#[test]
+	fn restore_tree_leaf_commit_handles_fill_rest_move_nonce_and_spends() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x79; 32]);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+
+		// 1. Restore ancestor `order_0` from published tree via `restore_from_trees`
+		//    and also restore `taker_1` via `commit_tree_record`.
+		let out = w.restore_from_trees(&[fx.tree_json], true).unwrap();
+		assert_eq!(out["restored"].as_array().unwrap().len(), 1);
+		assert_eq!(w.store.coin(&fx.order_0_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.nonce(&fx.order_nonce).unwrap().unwrap().state, "used");
+
+		let taker_rec = CoinRecord::from_bytes(&fx.taker_1_bytes).unwrap();
+		let taker_pk = w.keys.leaf_xonly(&fx.taker_1_nonce).unwrap();
+		let taker_a = w.checked_as_held(&taker_rec, &taker_pk, &fx.taker_1_nonce, now).unwrap();
+		let taker_state = w.commit_tree_record(&taker_pk, &fx.taker_1_nonce, &taker_rec, &taker_a, now).unwrap();
+		assert_eq!(taker_state, "live");
+
+		// 2. Commit `FillLeaf::Rest` (`rest_1`) through `commit_tree_record`:
+		//    must retarget the `used` nonce via `move_nonce` and mark both
+		//    `order_0` and `taker_1` `spent` atomically.
+		let rest_rec = CoinRecord::from_bytes(&fx.rest_1_bytes).unwrap();
+		let order_pk = w.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		let rest_a = w.checked_as_held(&rest_rec, &order_pk, &fx.order_nonce, now).unwrap();
+		let rest_state = w.commit_tree_record(&order_pk, &fx.order_nonce, &rest_rec, &rest_a, now).unwrap();
+		assert_eq!(rest_state, "live");
+		assert_eq!(w.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.nonce(&fx.order_nonce).unwrap().unwrap().leaf_id.as_deref(), Some(fx.rest_1_id.as_str()));
+		assert_eq!(w.store.coin(&fx.order_0_id).unwrap().unwrap().state, "spent");
+		assert_eq!(w.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent");
+	}
+
+	/// (a) Two incomparable rests rejected in batch 1, then served one per page
+	/// in batch 2 -> STILL held in conflict (neither arbitrarily committed);
+	/// (b) mixed `[forged_board, rest]` -> `forged_board` permanently refused
+	/// while `rest` stays passing;
+	/// (c) unique max failing `check_single_use_owner_key` -> ONLY the failing
+	/// maximum is permanently refused (ancestors are not bricked for 24h).
+	#[test]
+	fn persisted_sibling_conflicts_mixed_group_and_unique_max_refusal() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x89; 32]);
+		let (forged_id, _forged_rec, forged_entry, forged_tx) = make_board_coin(genesis, op, asset_x, fx.order_nonce, [0x8a; 32], 123_000);
+
+		let mut txs = fx.txs.clone();
+		txs.push(forged_tx);
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(txs)), asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [fx.rest_1_alt_entry.clone(), fx.rest_1_entry.clone()], "held": [], "next": "ep1:1.1"}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(st));
+		let server = mock_dynamic_operator(op_state.clone());
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+
+		// (a) Cross-page conflict persistence: Batch 1 rejects `[rest_1_alt, rest_1]`,
+		// Batch 2 serves `rest_1` alone on page 1 and `rest_1_alt` alone on page 2 ->
+		// NEITHER may commit!
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w1.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		w1.take_from_other_stores(&[fx.rest_1_alt_id.clone(), fx.rest_1_id.clone()]).unwrap().expect("by-id");
+		assert!(w1.store.coin(&fx.rest_1_id).unwrap().is_none());
+		assert!(w1.store.coin(&fx.rest_1_alt_id).unwrap().is_none());
+
+		{
+			let mut s = op_state.lock().unwrap();
+			s.leaf_data_queue.push_back((200, json!({"leaves": [fx.rest_1_entry.clone()], "asked": [], "held": [], "next": "ep1:1.2"})));
+			s.leaf_data_queue.push_back((200, json!({"leaves": [fx.rest_1_alt_entry.clone()], "asked": [], "held": [], "next": "ep1:1.3"})));
+		}
+		w1.catch_up_within(None).unwrap();
+		assert!(w1.store.coin(&fx.rest_1_id).unwrap().is_none(),
+			"rest_1 served alone on a later page must remain held in conflict");
+		assert!(w1.store.coin(&fx.rest_1_alt_id).unwrap().is_none(),
+			"rest_1_alt served alone on a later page must remain held in conflict");
+
+		// (b) Mixed `[forged_board, rest_1]`: `forged_board` must be permanently
+		// refused (in `refused`, NOT `untaken`), while `rest_1` stays passing.
+		{
+			let mut s = op_state.lock().unwrap();
+			s.leaf_data_queue.clear();
+			s.leaf_data_body = json!({"leaves": [], "asked": [forged_entry.clone(), fx.rest_1_entry.clone()], "held": [], "next": "ep1:1.4"});
+		}
+		let mut w2 = test_wallet(&server, &node, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w2.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		w2.take_from_other_stores(&[forged_id.clone(), fx.rest_1_id.clone()]).unwrap().expect("by-id");
+		let r2 = w2.catch_up_read().unwrap();
+		assert!(r2.refused.contains_key(&forged_id), "non-rest candidate in mixed conflict must be permanently refused");
+		assert!(!r2.untaken.contains_key(&forged_id), "permanently refused non-rest must not enter untaken");
+		assert!(r2.untaken.contains_key(&fx.rest_1_id), "rest candidate stays passing");
+		assert!(!r2.refused.contains_key(&fx.rest_1_id), "rest candidate must not be permanently refused");
+
+		// (c) Unique max failing `check_single_use_owner_key`: wallet holds
+		// `order_0` live; batch serves `[evil_order, rest_evil]` where `rest_evil`
+		// is unique maximum -> ONLY `rest_evil` permanently refused (do not brick
+		// `evil_order` in `refused`).
+		let mut w3 = test_wallet(&server, &node, genesis, op);
+		*w3.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w3.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		w3.take_served(&info, std::slice::from_ref(&fx.order_0_entry), &[], true, None).unwrap();
+		{
+			let mut s = op_state.lock().unwrap();
+			s.tree_response = Some((200, fx.evil_tree_json.clone()));
+			s.leaf_data_body = json!({"leaves": [], "asked": [fx.evil_order_entry.clone(), fx.rest_evil_entry.clone()], "held": [], "next": "ep1:1.5"});
+		}
+		w3.take_from_other_stores(&[fx.evil_order_id.clone(), fx.rest_evil_id.clone()]).unwrap().expect("by-id");
+		let r3 = w3.catch_up_read().unwrap();
+		assert!(r3.refused.contains_key(&fx.rest_evil_id), "failing unique max must be permanently refused");
+		assert!(!r3.refused.contains_key(&fx.evil_order_id), "ancestor must NOT be bricked in refused when unique max fails single-use check");
+	}
+
+	/// `restore_participation` `"void" | "expired"` must preserve BOTH `spent`
+	/// and `lost` coins (never reviving either back to `live`).
+	#[test]
+	fn restore_participation_void_or_expired_preserves_spent_and_lost() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x8b; 32]);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+
+		// Accept `order_0` and `rest_1` so `order_0` is marked `spent` by the fill.
+		w.take_served(&info, &[fx.order_0_entry.clone(), fx.rest_1_entry.clone()], &[], true, None).unwrap();
+		assert_eq!(w.store.coin(&fx.order_0_id).unwrap().unwrap().state, "spent");
+
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let order_rec = Wallet::record_of(&w.store.coin(&fx.order_0_id).unwrap().unwrap()).unwrap();
+		let order_kp = w.keys.leaf(&fx.order_nonce).unwrap();
+		let order_pk = order_kp.x_only_public_key().0;
+		let order_valid = w.checked_as_held(&order_rec, &order_pk, &fx.order_nonce, now).unwrap().valid;
+
+		for (idx, pstate) in ["void", "expired"].iter().enumerate() {
+			let nb = MedianTime::from_consensus(1_800_000_000 + idx as u32).unwrap();
+			let pid_bytes = participation_id(&w.genesis, &op, &[order_valid.id], &[], &[], Some(nb));
+			let att = super::super::wallet::sign(&order_kp, &pid_bytes);
+			let p = json!({
+				"participation_id": hex(&pid_bytes),
+				"inputs": [fx.order_0_id],
+				"outputs": [],
+				"fees": [],
+				"not_before": nb.to_consensus_u32(),
+				"attestation": hex(att.as_ref()),
+				"state": pstate,
+				"returned": true,
+				"forfeits": [],
+			});
+			w.restore_participation(&fx.order_0_id, &order_valid, &p, now).unwrap();
+			assert_eq!(w.store.coin(&fx.order_0_id).unwrap().unwrap().state, "spent",
+				"restore_participation({}) must preserve spent coin", pstate);
+		}
+	}
+
+	/// When `leaves` has a record-less batch stub for `id` and `asked` has the
+	/// full record for `id`, catch-up must NOT drop the record-bearing `asked`
+	/// entry.
+	#[test]
+	fn catch_up_merge_keeps_record_bearing_asked_over_leaves_batch_stub() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x8c; 32]);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let stub = json!({
+			"leaf_id": fx.order_0_id,
+			"kind": "batch",
+			"owner": fx.order_0_entry["owner"],
+			"owner_nonce": fx.order_0_entry["owner_nonce"],
+			"record": "",
+		});
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [stub], "asked": [fx.order_0_entry.clone()], "held": [], "next": "ep1:1.1"}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let now = unix_now();
+		let mut read = CatchUpRead { whole_at: Some(now), since: Some("ep1:1.0".into()), ..Default::default() };
+		read.insert_untaken(fx.order_0_id.clone(), now, true);
+		w.keep_catch_up_read(&read).unwrap();
+
+		w.catch_up_within(None).unwrap();
+		assert_eq!(w.store.coin(&fx.order_0_id).unwrap().expect("full record in asked must not be dropped by batch stub in leaves").state, "live");
+	}
+
+	/// `TakeServedError::ForeignInfoAck` must queue ids in `untaken` with
+	/// `fast = false` (no `fast_retry` spin-loop, zero writes to `refused`),
+	/// and a validation-stage `take_served` error inside `catch_up_within` must
+	/// decrement `fast_retry` for the attempted chunk's ids and persist
+	/// `read.pass = Some(pass)` without advancing `pass.since`.
+	#[test]
+	fn foreign_info_ack_no_fast_retry_and_catch_up_validation_error_decrements_fast_retry() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let foreign_kp = Keypair::from_seckey_slice(&secp, &[19; 32]).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_1, _r1, entry_1, tx_1) = make_board_coin(genesis, op, asset, [0x8d; 32], [0x8e; 32], 140_000);
+		let (id_2, _r2, _entry_2, tx_2) = make_board_coin(genesis, op, asset, [0x8f; 32], [0x90; 32], 141_000);
+		let foreign_info_head = signed_head(genesis, op, &foreign_kp, 5, [0xde; 32]);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![tx_1, tx_2])), asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": foreign_info_head,
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 1, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [entry_1], "held": [], "next": "ep1:1.20"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		// Part A: `take_from_other_stores` on `ForeignInfoAck` queues in `untaken`
+		// with `fast = false` (no `fast_retry`) and zero writes to `refused`.
+		let err = w.take_from_other_stores(std::slice::from_ref(&id_1)).unwrap_err();
+		assert!(err.to_string().contains("acknowledged by keeper"));
+		let r1 = w.catch_up_read().unwrap();
+		assert!(r1.untaken.contains_key(&id_1));
+		assert_eq!(r1.fast_retry.get(&id_1).copied(), None, "ForeignInfoAck must NOT arm fast_retry spin");
+		assert!(!r1.refused.contains_key(&id_1));
+
+		// Part B: `catch_up_within` validation-stage `take_served` error decrements
+		// `fast_retry` for the attempted chunk's ids only and persists `read.pass`
+		// without advancing `pass.since`.
+		let now = unix_now();
+		let mut seeded = CatchUpRead {
+			since: Some("ep1:1.0".into()),
+			whole_at: Some(now),
+			pass: Some(CatchUpPass {
+				since: Some("ep1:1.10".into()),
+				whole: false,
+				after: None,
+				held: vec![],
+				ids: vec![id_1.clone(), id_2.clone()],
+				tried_ids: vec![],
+				pages: 1,
+				started: now,
+			}),
+			..Default::default()
+		};
+		seeded.insert_untaken(id_1.clone(), now, true);
+		seeded.insert_untaken(id_2.clone(), now, true);
+		w.keep_catch_up_read(&seeded).unwrap();
+
+		let err2 = w.catch_up_within(None).unwrap_err();
+		assert!(err2.to_string().contains("acknowledged by keeper"));
+		let r2 = w.catch_up_read().unwrap();
+		assert_eq!(r2.fast_retry.get(&id_1).copied(), Some(UNTAKEN_FAST_RETRIES - 1),
+			"attempted chunk id must decrement fast_retry on take_served error");
+		assert_eq!(r2.fast_retry.get(&id_2).copied(), Some(UNTAKEN_FAST_RETRIES),
+			"unexamined queued id must NOT decrement fast_retry");
+		let saved_pass = r2.pass.as_ref().expect("in-progress pass must be persisted on take_served error");
+		assert_eq!(saved_pass.since.as_deref(), Some("ep1:1.10"),
+			"pass.since must NOT advance past failed validation page");
+		assert_eq!(saved_pass.ids, vec![id_1, id_2]);
+	}
+
+	/// Evicting an id from full `untaken` behind a pinned cursor must keep it
+	/// suppressed in `by_id_tracked` so the next mailbox read does not re-ask
+	/// it and churn the queue with fresh `fast_retry` allowances.
+	#[test]
+	fn evicted_untaken_id_stays_suppressed_in_by_id_tracked() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_new, _r, _e, tx_new) = make_board_coin(genesis, op, asset, [0x91; 32], [0x92; 32], 125_000);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![tx_new])), asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let now = unix_now();
+		let mut initial = CatchUpRead { whole_at: Some(now), since: Some("ep1:1.0".into()), ..Default::default() };
+		let mut victim_id = String::new();
+		for i in 0..UNTAKEN_MAX {
+			let mut b = [0u8; 32];
+			b[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+			let id = hex(&b);
+			let (ts, retries) = if i == 10 {
+				victim_id = id.clone();
+				(now.saturating_sub(3000), 1)
+			} else {
+				(now.saturating_sub(1000), UNTAKEN_FAST_RETRIES)
+			};
+			initial.untaken.insert(id.clone(), ts);
+			initial.fast_retry.insert(id, retries);
+		}
+		w.keep_catch_up_read(&initial).unwrap();
+
+		w.take_from_other_stores(std::slice::from_ref(&id_new)).unwrap().expect("by-id");
+		let after = w.catch_up_read().unwrap();
+		assert!(!after.untaken.contains_key(&victim_id), "victim must be evicted from untaken");
+		assert!(after.untaken.contains_key(&id_new));
+
+		let tracked = w.by_id_tracked(&[victim_id.clone(), id_new.clone()]).unwrap();
+		assert!(tracked.contains(&victim_id),
+			"evicted untaken id must stay suppressed in by_id_tracked so pinned cursor does not re-ask and thrash queue");
+		assert!(tracked.contains(&id_new));
+	}
+
+	/// Every branch of `restore_participation` (`pending`, `issued`/`released`
+	/// with or without forfeit, and `void`/`expired` with non-empty forfeit list)
+	/// must preserve terminal (`spent`, `lost`, `exited`), superseded, and
+	/// `fill_spent` coins unchanged and NEVER insert a `FOLLOWED` forfeit.
+	#[test]
+	fn restore_participation_preserves_terminal_and_fill_spent_without_followed_forfeit() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xd1; 32]);
+
+		// Second coin (board coin) that will be superseded under a reopened nonce.
+		let sup_nonce = [0xd2; 32];
+		let (sup_id, sup_rec, _sup_entry, sup_tx) = make_board_coin(genesis, op, asset_x, sup_nonce, [0xd3; 32], 150_000);
+		let (repl_id, repl_rec, _repl_entry, repl_tx) = make_board_coin(genesis, op, asset_x, sup_nonce, [0xd4; 32], 151_000);
+		let mut txs = fx.txs.clone();
+		txs.push(sup_tx);
+		txs.push(repl_tx);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(txs)), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+
+		// 1. Coin A (`order_0`): fill-spent (`spent` + `fill_spent_by` populated).
+		w.take_served(&info, &[fx.order_0_entry.clone(), fx.rest_1_entry.clone()], &[], true, None).unwrap();
+		assert_eq!(w.store.coin(&fx.order_0_id).unwrap().unwrap().state, "spent");
+		assert!(w.store.fill_spent_by(&fx.order_0_id).unwrap().is_some());
+
+		// 2. Coin B (`sup_id`): given -> wait_on_nonce -> replacement accepted (`lost` + superseded).
+		let sup_kp = w.keys.leaf(&sup_nonce).unwrap();
+		let sup_pk = sup_kp.x_only_public_key().0;
+		w.store.put_nonce(&sup_nonce, &sup_pk.serialize(), "board").unwrap();
+		let sup_bytes = unhex(&sup_rec).unwrap();
+		let repl_bytes = unhex(&repl_rec).unwrap();
+		w.accept_coin(&sup_bytes, &sup_id, "mailbox").unwrap();
+		w.store.set_coin_state(&sup_id, "given", "participation").unwrap();
+		w.store.wait_on_nonce(&sup_nonce).unwrap();
+		w.accept_coin(&repl_bytes, &repl_id, "mailbox").unwrap();
+		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost");
+		assert!(w.store.is_coin_superseded(&sup_id).unwrap());
+
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let order_rec = Wallet::record_of(&w.store.coin(&fx.order_0_id).unwrap().unwrap()).unwrap();
+		let order_kp = w.keys.leaf(&fx.order_nonce).unwrap();
+		let order_pk = order_kp.x_only_public_key().0;
+		let order_valid = w.checked_as_held(&order_rec, &order_pk, &fx.order_nonce, now).unwrap().valid;
+		let sup_coin_rec = CoinRecord::from_bytes(&sup_bytes).unwrap();
+		let sup_valid = w.checked_as_held(&sup_coin_rec, &sup_pk, &sup_nonce, now).unwrap().valid;
+
+		let w_genesis = w.genesis;
+		let make_signed_participation = |coin_id: &str, valid: &ValidCoin, kp: &Keypair, pstate: &str, with_forfeit: bool, salt_idx: u8| -> Value {
+			let nb = MedianTime::from_consensus(1_800_000_000 + salt_idx as u32).unwrap();
+			let pid_bytes = participation_id(&w_genesis, &op, &[valid.id], &[], &[], Some(nb));
+			let att = super::super::wallet::sign(kp, &pid_bytes);
+			let unlock = [0x50u8.wrapping_add(salt_idx); 32];
+			let rtx = elements::Txid::from_byte_array([0x60u8.wrapping_add(salt_idx); 32]);
+			let mut forfeits = vec![];
+			if with_forfeit {
+				let refund = RelativeTime::from_units(254).unwrap();
+				let ff = Forfeit::new(valid.leaf, (valid.asset, valid.value), valid.id, unlock, connector_asset(rtx, 0), refund, 100).unwrap();
+				let sig = super::super::wallet::sign(kp, &ff.message().digest);
+				forfeits.push(json!({
+					"round_txid": rtx.to_string(),
+					"connector_vout": 0,
+					"unlock_hash": hex(&unlock),
+					"refund_delay_units": 254,
+					"margin": "100",
+					"owner_sig": hex(sig.as_ref()),
+					"cosigned": false,
+				}));
+			}
+			json!({
+				"participation_id": hex(&pid_bytes),
+				"inputs": [coin_id],
+				"outputs": [],
+				"fees": [],
+				"not_before": nb.to_consensus_u32(),
+				"attestation": hex(att.as_ref()),
+				"state": pstate,
+				"unlock_hash": hex(&unlock),
+				"returned": true,
+				"forfeits": forfeits,
+			})
+		};
+
+		let cases = [
+			("pending", false),
+			("issued", true),
+			("released", true),
+			("issued", false),
+			("void", true),
+			("expired", true),
+		];
+		for (idx, (pstate, with_forfeit)) in cases.iter().enumerate() {
+			let p_a = make_signed_participation(&fx.order_0_id, &order_valid, &order_kp, pstate, *with_forfeit, idx as u8 + 1);
+			w.restore_participation(&fx.order_0_id, &order_valid, &p_a, now).unwrap();
+			assert_eq!(w.store.coin(&fx.order_0_id).unwrap().unwrap().state, "spent",
+				"fill-spent coin must remain spent on participation state {} (forfeit={})", pstate, with_forfeit);
+			let followed_a: Vec<_> = w.store.forfeits_of(&fx.order_0_id).unwrap().into_iter()
+				.filter(|f| super::super::round::FOLLOWED.contains(&f.state.as_str())).collect();
+			assert!(followed_a.is_empty(),
+				"fill-spent coin must have zero FOLLOWED forfeits after participation state {} (forfeit={})", pstate, with_forfeit);
+
+			let p_b = make_signed_participation(&sup_id, &sup_valid, &sup_kp, pstate, *with_forfeit, idx as u8 + 20);
+			w.restore_participation(&sup_id, &sup_valid, &p_b, now).unwrap();
+			assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost",
+				"superseded coin must remain lost on participation state {} (forfeit={})", pstate, with_forfeit);
+			let followed_b: Vec<_> = w.store.forfeits_of(&sup_id).unwrap().into_iter()
+				.filter(|f| super::super::round::FOLLOWED.contains(&f.state.as_str())).collect();
+			assert!(followed_b.is_empty(),
+				"superseded coin must have zero FOLLOWED forfeits after participation state {} (forfeit={})", pstate, with_forfeit);
+		}
+	}
+
+	/// An upgraded DB holding a fill coin with an empty `fill_spent` table must
+	/// NOT silently store an incoming ancestor input `live` when chain
+	/// revalidation of the held fill coin is transiently unavailable, and
+	/// `held_records_spend` must backfill `fill_spent`.
+	#[test]
+	fn upgraded_db_fill_spent_backfill_and_non_silent_held_fill_spender() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xd5; 32]);
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+
+		// Build a valid CoinRow for `rest_2` using an online helper wallet.
+		let full_node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let w_build = test_wallet(&server, &full_node, genesis, op);
+		let order_pk = w_build.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		let rest_2_rec = CoinRecord::from_bytes(&fx.rest_2_bytes).unwrap();
+		let rest_2_a = w_build.checked_as_held(&rest_2_rec, &order_pk, &fx.order_nonce, now).unwrap();
+		let rest_2_row = w_build.row(&rest_2_rec, &rest_2_a, "live", "").unwrap();
+
+		// Find `taker_1`'s board tx alone so `taker_1` validates on the node
+		// while `rest_2`'s order round tx is transiently missing from the node.
+		let taker_1_txid = fx.taker_1_entry["board"]["txid"].as_str().unwrap().to_string();
+		let taker_1_tx = fx.txs.iter().find(|t| t.txid().to_string() == taker_1_txid).unwrap().clone();
+		let partial_txs = std::sync::Arc::new(std::sync::Mutex::new(vec![taker_1_tx]));
+		let partial_node = mock_dynamic_node(partial_txs.clone(), asset_x);
+
+		// Simulate an upgraded DB: `rest_2` is held, `fill_spent` is empty, and
+		// no base txs for `rest_2` are cached in `tx`.
+		let mut w = test_wallet(&server, &partial_node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w.store.put_coin(&rest_2_row).unwrap();
+		w.store.use_nonce(&fx.order_nonce, &fx.rest_2_id).unwrap();
+		assert!(w.store.fill_spent_by(&fx.taker_1_id).unwrap().is_none());
+
+		// 1. Direct `held_fill_spender` must return a passing error, NOT `Ok(None)`.
+		let err = w.held_fill_spender(&fx.taker_1_id, &fx.taker_1_nonce, now)
+			.expect_err("held_fill_spender must NOT swallow transient chain error as Ok(None)");
+		assert!(is_passing_restore_error(&err), "error must be classified passing, got: {}", err);
+
+		// 2. `take_served` for `taker_1` must NOT silently store `taker_1` live
+		//    and must record a passing miss (never permanent refusal).
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let t = w.take_served(&info, std::slice::from_ref(&fx.taker_1_entry), &[], true, None).unwrap();
+		assert!(w.store.coin(&fx.taker_1_id).unwrap().is_none(),
+			"incoming ancestor input must NEVER land live when held fill spender cannot be revalidated");
+		assert!(t.misses.get(&fx.taker_1_id).is_some_and(|ms| ms.iter().all(|m| m.passing)),
+			"miss must be passing so taker_1 retries once chain revalidation recovers");
+
+		// 3. `accept_coin` for `taker_1` must also refuse to land it `live`.
+		let taker_pk = w.keys.leaf_xonly(&fx.taker_1_nonce).unwrap();
+		w.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "board").unwrap();
+		assert!(w.accept_coin(&fx.taker_1_bytes, &fx.taker_1_id, "mailbox").is_err(),
+			"accept_coin must not store ancestor input live when held fill revalidation fails");
+		assert!(w.store.coin(&fx.taker_1_id).unwrap().is_none());
+
+		// 4. Once the chain txs become available, `held_records_spend(None)` must
+		//    backfill `fill_spent` for the upgraded DB even before `taker_1` is held.
+		*partial_txs.lock().unwrap() = fx.txs.clone();
+		w.held_records_spend(None).unwrap();
+		assert_eq!(w.store.fill_spent_by(&fx.taker_1_id).unwrap().as_deref(), Some(fx.rest_2_id.as_str()),
+			"held_records_spend must backfill fill_spent for upgraded databases");
+	}
+
+	/// A saved catch-up pass whose subsequent page repeatedly fails `take_served`
+	/// must back off once `fast_retry` reaches 0 (preserving `read.pass` intact)
+	/// instead of looping on every sync, and must resume immediately when a new
+	/// `fast_retry` id is added.
+	#[test]
+	fn saved_catch_up_pass_backs_off_after_fast_retry_exhausted() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let foreign_kp = Keypair::from_seckey_slice(&secp, &[19; 32]).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_1, _r1, entry_1, tx_1) = make_board_coin(genesis, op, asset, [0xd6; 32], [0xd7; 32], 142_000);
+		let (id_2, _r2, _entry_2, tx_2) = make_board_coin(genesis, op, asset, [0xd8; 32], [0xd9; 32], 143_000);
+		let foreign_info_head = signed_head(genesis, op, &foreign_kp, 6, [0xdf; 32]);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![tx_1, tx_2])), asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": foreign_info_head,
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [entry_1], "held": [], "next": "ep1:1.20"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		// Even with an old/unset CAUGHT_UP (as during an ongoing pass), backoff must hold.
+		w.store.set_meta(CAUGHT_UP, "0").unwrap();
+
+		let now = unix_now();
+		let mut seeded = CatchUpRead {
+			since: Some("ep1:1.0".into()),
+			whole_at: Some(now),
+			pass: Some(CatchUpPass {
+				since: Some("ep1:1.10".into()),
+				whole: false,
+				after: None,
+				held: vec![],
+				ids: vec![id_1.clone()],
+				tried_ids: vec![],
+				pages: 1,
+				started: now,
+			}),
+			..Default::default()
+		};
+		seeded.insert_untaken(id_1.clone(), now, true);
+		w.keep_catch_up_read(&seeded).unwrap();
+
+		for attempt in 0..UNTAKEN_FAST_RETRIES {
+			assert!(w.catch_up_due().unwrap(), "prompt attempt {} should still be due", attempt);
+			assert!(w.catch_up_within(None).is_err());
+		}
+		let r_after = w.catch_up_read().unwrap();
+		assert!(r_after.pass.is_some(), "saved pass must remain intact during backoff");
+		assert!(r_after.fast_retry.is_empty(), "fast_retry must be exhausted");
+		assert!(r_after.pass_retry_after.is_some_and(|t| t > unix_now()),
+			"pass_retry_after must be scheduled into the future");
+		assert!(!w.catch_up_due().unwrap(),
+			"failed saved catch-up pass must back off once fast_retry reaches 0 instead of looping on every sync");
+
+		// Adding a fresh fast_retry id clears the backoff and makes catch-up due again.
+		assert!(w.record_untaken_for_retry(std::slice::from_ref(&id_2), false, true).unwrap());
+		assert!(w.catch_up_read().unwrap().pass_retry_after.is_none(), "adding a fast_retry id must clear pass_retry_after");
+		assert!(w.catch_up_due().unwrap(), "adding a new fast_retry id must clear pass backoff");
+
+		// Because `pass.ids` still holds only the exhausted `[id_1]` (and not `id_2`),
+		// the next failing `catch_up_within` must immediately re-arm `pass_retry_after`,
+		// make `catch_up_due() == false`, and leave `id_2`'s `fast_retry` untouched.
+		assert!(w.catch_up_within(None).is_err());
+		let r_rearmed = w.catch_up_read().unwrap();
+		assert!(r_rearmed.pass_retry_after.is_some_and(|t| t > unix_now()),
+			"failing chunk with exhausted fast_retry must re-arm pass_retry_after even when another fast_retry id exists");
+		assert!(!w.catch_up_due().unwrap(),
+			"pass_retry_after must suppress catch_up_due even when another fast_retry id exists");
+		assert_eq!(r_rearmed.fast_retry.get(&id_2).copied(), Some(UNTAKEN_FAST_RETRIES),
+			"unrelated fast_retry id must not be decremented when an exhausted chunk fails");
+	}
+
+	/// When `leaves` contains a malformed envelope (wrong owner) for `(id, record)`
+	/// and `asked` contains the valid envelope for the same `(id, record)`,
+	/// catch-up must NOT let the malformed `leaves` entry shadow the valid `asked` entry.
+	#[test]
+	fn catch_up_merge_preserves_valid_asked_over_malformed_leaves_envelope() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let wrong_owner = Keypair::from_seckey_slice(&secp, &[23; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id, _rec, valid_entry, tx) = make_board_coin(genesis, op, asset, [0xda; 32], [0xdb; 32], 144_000);
+		let mut malformed_entry = valid_entry.clone();
+		malformed_entry["owner"] = json!(hex(&wrong_owner.serialize()));
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![tx])), asset);
+		let st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [malformed_entry], "asked": [valid_entry], "held": [], "next": "ep1:1.1"}),
+		);
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let now = unix_now();
+		let mut read = CatchUpRead { whole_at: Some(now), since: Some("ep1:1.0".into()), ..Default::default() };
+		read.insert_untaken(id.clone(), now, true);
+		w.keep_catch_up_read(&read).unwrap();
+
+		w.catch_up_within(None).unwrap();
+		assert_eq!(
+			w.store.coin(&id).unwrap().expect("valid asked entry must survive malformed leaves envelope").state,
+			"live"
+		);
+	}
+
+	/// (a) A `take_served` error occurring after `take_served_typed` persists
+	/// `conflicts` must NOT be clobbered by `catch_up_within`'s error path;
+	/// (b) an ancestor salt collision inside `commit_prepared_chain` must
+	/// permanently refuse ONLY the colliding coin, leaving the valid unique
+	/// maximum as a passing miss (not in `refused`).
+	#[test]
+	fn catch_up_error_preserves_persisted_conflicts_and_chain_commit_blames_only_failing_coin() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xdc; 32]);
+		let (ok_id, _ok_rec, ok_entry, ok_tx) = make_board_coin(genesis, op, asset_x, [0xdd; 32], [0xde; 32], 145_000);
+
+		let mut txs = fx.txs.clone();
+		txs.push(ok_tx);
+		let gettxout_mode = std::sync::Arc::new(std::sync::Mutex::new(GetTxOutMode::Error));
+		let node_err = mock_dynamic_node_with_gettxout(std::sync::Arc::new(std::sync::Mutex::new(txs.clone())), asset_x, gettxout_mode);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [fx.rest_1_alt_entry.clone(), fx.rest_1_entry.clone(), ok_entry], "asked": [], "held": [], "next": "ep1:1.1"}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(st));
+		let server = mock_dynamic_operator(op_state.clone());
+
+		// Part (a): `take_served_typed` persists the conflict for `order_nonce`,
+		// commits `ok_id`, then fails in `self.chain.unspent_of` (`gettxout` error).
+		// `catch_up_within`'s error handler must reload `conflicts` before saving `read`.
+		let mut w1 = test_wallet(&server, &node_err, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let now = unix_now();
+		let read0 = CatchUpRead { whole_at: Some(now), since: Some("ep1:1.0".into()), ..Default::default() };
+		w1.keep_catch_up_read(&read0).unwrap();
+		assert!(w1.catch_up_within(None).is_err(), "injected gettxout error must fail catch_up_within");
+		assert!(w1.store.coin(&ok_id).unwrap().is_some(), "ok_id was committed before gettxout error");
+		let order_owner_hex = hex(&w1.keys.leaf_xonly(&fx.order_nonce).unwrap().serialize());
+		let r1 = w1.catch_up_read().unwrap();
+		let persisted = r1.conflicts.get(&order_owner_hex)
+			.expect("conflicts persisted by take_served_typed must NOT be clobbered by catch_up_within error path");
+		assert!(persisted.1.contains(&fx.rest_1_id));
+		assert!(persisted.1.contains(&fx.rest_1_alt_id));
+
+		// Part (b): ancestor `order_0` collides on salt with an unrelated already-held
+		// coin while `rest_1` is the valid unique maximum of `[order_0, rest_1]`.
+		// Prepare both coins before inserting the colliding salt so the collision
+		// triggers directly inside `commit_prepared_chain`, proving it returns ONLY
+		// `order_0` as the failing coin (never blaming `rest_1`), and also verify
+		// end-to-end `take_from_other_stores` refuses only `order_0` without
+		// bricking `rest_1`.
+		let node_ok = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(txs)), asset_x);
+		{
+			let mut s = op_state.lock().unwrap();
+			s.leaf_data_body = json!({"leaves": [], "asked": [fx.order_0_entry.clone(), fx.rest_1_entry.clone()], "held": [], "next": "ep1:1.2"});
+		}
+		let mut w2 = test_wallet(&server, &node_ok, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w2.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let now_mt = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let mut trees = BTreeMap::new();
+		let p_order_0 = w2.prepare_restore_coin(&fx.order_0_entry, &mut trees, now_mt).unwrap().expect("order_0 prepared");
+		let p_rest_1 = w2.prepare_restore_coin(&fx.rest_1_entry, &mut trees, now_mt).unwrap().expect("rest_1 prepared");
+
+		// Insert an unrelated coin whose `salt` equals `order_0`'s salt under a different key.
+		let other_nonce = [0xdf; 32];
+		let other_pk = w2.keys.leaf_xonly(&other_nonce).unwrap();
+		let mut decoy_row = p_order_0.row.clone();
+		decoy_row.leaf_id = hex(&[0xab; 32]);
+		decoy_row.owner_nonce = other_nonce;
+		w2.store.put_nonce(&other_nonce, &other_pk.serialize(), "board").unwrap();
+		w2.store.put_coin(&decoy_row).unwrap();
+		w2.store.use_nonce(&other_nonce, &decoy_row.leaf_id).unwrap();
+
+		let (failing_id, miss, _) = match w2.commit_prepared_chain(vec![p_order_0, p_rest_1], now_mt) {
+			Err(e) => e,
+			Ok(_) => panic!("ancestor salt collision inside commit_prepared_chain must fail"),
+		};
+		assert_eq!(failing_id, fx.order_0_id,
+			"commit_prepared_chain must identify ONLY the colliding ancestor as failing_id");
+		assert!(!miss.passing, "salt collision miss must be permanent");
+		assert!(w2.store.coin(&fx.order_0_id).unwrap().is_none());
+		assert!(w2.store.coin(&fx.rest_1_id).unwrap().is_none());
+
+		w2.take_from_other_stores(&[fx.order_0_id.clone(), fx.rest_1_id.clone()]).unwrap().expect("by-id");
+		let r2 = w2.catch_up_read().unwrap();
+		assert!(r2.refused.contains_key(&fx.order_0_id),
+			"colliding ancestor coin must be permanently refused");
+		assert!(!r2.refused.contains_key(&fx.rest_1_id),
+			"valid unique maximum must NOT be permanently refused due to ancestor salt collision");
+		assert_eq!(w2.store.coin(&fx.rest_1_id).unwrap().expect("valid unique maximum survives").state, "live");
+	}
+
+	/// Low-polish checks:
+	/// (a) `accept_coin_as` guards ALL automatic-exit branches (`answer`, `due`, `late`,
+	///     `home`) with `coin.state != "spent"`;
+	/// (b) `accept_coin_as` records `"fill creating {}"` as `spent_by` for fill lineage
+	///     spends and never marks a taker swap `"done"` from a fill ancestor;
+	/// (c) `supersede_reopened_nonce_coins` writes `superseded_coin_<leaf_id>` for EVERY
+	///     other coin under `owner_key` (including already-`lost` coins).
+	#[test]
+	fn low_polish_spent_exit_guards_fill_spent_by_and_supersede_all_owner_coins() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xe1; 32]);
+
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		))));
+
+		// (a) `gettxout` returns `null` so `boards_spent` triggers `answer = true`
+		//     (`pay.rs:2143`). Because `taker_1` is already fill-spent, `accept_coin`
+		//     must land it `spent` and NEVER enter `self.exit`.
+		let node_null = mock_dynamic_node_with_gettxout(
+			std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())),
+			asset_x,
+			std::sync::Arc::new(std::sync::Mutex::new(GetTxOutMode::Null)),
+		);
+		let mut w1 = test_wallet(&server, &node_null, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w1.store.record_fill_spends(std::slice::from_ref(&fx.taker_1_id), &fx.rest_2_id).unwrap();
+		let taker_pk = w1.keys.leaf_xonly(&fx.taker_1_nonce).unwrap();
+		w1.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "board").unwrap();
+		let out_a = w1.accept_coin(&fx.taker_1_bytes, &fx.taker_1_id, "mailbox").unwrap();
+		assert_eq!(out_a["state"], "spent");
+		assert!(out_a.get("exit").is_none(), "spent coin must NOT trigger automatic exit on answer branch: {}", out_a);
+		assert_eq!(w1.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent");
+
+		// (b) Accepting `rest_1` when `taker_1` is held in `offered` state for an
+		//     `accepted` taker swap must record `spent_by = "fill creating <rest_1>"`
+		//     (NOT `"transfer creating ..."`) and must NOT mark the swap `"done"`.
+		let node_ok = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let mut w2 = test_wallet(&server, &node_ok, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w2.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "board").unwrap();
+		w2.accept_coin(&fx.taker_1_bytes, &fx.taker_1_id, "mailbox").unwrap();
+		w2.store.put_swap("swap-fill-check", "taker", "{}").unwrap();
+		w2.store.set_swap("swap-fill-check", "accepted", Some("{}")).unwrap();
+		w2.store.set_coin_state(&fx.taker_1_id, "offered", "swap swap-fill-check").unwrap();
+
+		let order_pk = w2.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		w2.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w2.accept_coin(&fx.rest_1_bytes, &fx.rest_1_id, "mailbox").unwrap();
+
+		let taker_after = w2.store.coin(&fx.taker_1_id).unwrap().unwrap();
+		assert_eq!(taker_after.state, "spent");
+		assert_eq!(taker_after.spent_by.as_deref(), Some(format!("fill creating {}", fx.rest_1_id).as_str()),
+			"fill spend must record 'fill creating <id>' as spent_by");
+		let swap_after = w2.store.swap("swap-fill-check").unwrap().unwrap();
+		assert_eq!(swap_after.3, "accepted",
+			"fill lineage spend must NOT mark an accepted taker swap done");
+
+		// (c) `supersede_reopened_nonce_coins` must record `superseded_coin_<id>`
+		//     even when the earlier coin under `owner_key` is already `lost`.
+		let s_nonce = [0xe2; 32];
+		let (lost_id, lost_rec, _le, lost_tx) = make_board_coin(genesis, op, asset_x, s_nonce, [0xe3; 32], 146_000);
+		let (new_id, new_rec, _ne, new_tx) = make_board_coin(genesis, op, asset_x, s_nonce, [0xe4; 32], 147_000);
+		let node_s = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![lost_tx, new_tx])), asset_x);
+		let mut w3 = test_wallet(&server, &node_s, genesis, op);
+		*w3.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let s_pk = w3.keys.leaf_xonly(&s_nonce).unwrap();
+		w3.store.put_nonce(&s_nonce, &s_pk.serialize(), "board").unwrap();
+		w3.accept_coin(&unhex(&lost_rec).unwrap(), &lost_id, "mailbox").unwrap();
+		w3.store.set_coin_state(&lost_id, "lost", "dropped round").unwrap();
+		w3.store.wait_on_nonce(&s_nonce).unwrap();
+		w3.accept_coin(&unhex(&new_rec).unwrap(), &new_id, "mailbox").unwrap();
+		assert!(w3.store.is_coin_superseded(&lost_id).unwrap(),
+			"supersede_reopened_nonce_coins must mark already-lost predecessor superseded");
+	}
+
+	/// `restore_given` (`participation` + unsigned `transfer`), `restore_participations`,
+	/// and offboard-only `rebuild_participation` must fully protect `fill_spent` (even
+	/// if still `live` before `restore_given`), `superseded`, `spent`, `exited`, and
+	/// non-superseded `lost` coins.
+	#[test]
+	fn restore_given_and_participations_protect_terminal_superseded_fill_spent_and_lost() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xe5; 32]);
+
+		let (sup_id, sup_rec, _se, sup_tx) = make_board_coin(genesis, op, asset_x, [0xe6; 32], [0xe7; 32], 120_000);
+		let (repl_id, repl_rec, _re, repl_tx) = make_board_coin(genesis, op, asset_x, [0xe6; 32], [0xe8; 32], 121_000);
+		let (spent_id, spent_rec, _spe, spent_tx) = make_board_coin(genesis, op, asset_x, [0xe9; 32], [0xea; 32], 122_000);
+		let (exited_id, exited_rec, _exe, exited_tx) = make_board_coin(genesis, op, asset_x, [0xeb; 32], [0xec; 32], 123_000);
+		let (lost_id, lost_rec, _le, lost_tx) = make_board_coin(genesis, op, asset_x, [0xed; 32], [0xee; 32], 124_000);
+
+		let mut txs = fx.txs.clone();
+		txs.extend([sup_tx, repl_tx, spent_tx, exited_tx, lost_tx.clone()]);
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(txs)), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+
+		let accept_board = |w: &mut Wallet, nonce: [u8; 32], rec_hex: &str, id: &str| {
+			let pk = w.keys.leaf_xonly(&nonce).unwrap();
+			w.store.put_nonce(&nonce, &pk.serialize(), "board").unwrap();
+			w.accept_coin(&unhex(rec_hex).unwrap(), id, "mailbox").unwrap();
+		};
+
+		// 1. `fill_spent` coin initially still `live` before `restore_given`.
+		let taker_pk = w.keys.leaf_xonly(&fx.taker_1_nonce).unwrap();
+		w.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "board").unwrap();
+		w.accept_coin(&fx.taker_1_bytes, &fx.taker_1_id, "mailbox").unwrap();
+		w.store.record_fill_spends(std::slice::from_ref(&fx.taker_1_id), &fx.rest_1_id).unwrap();
+		assert_eq!(w.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "live");
+
+		// 2. `superseded` coin (`lost` + `is_coin_superseded`).
+		accept_board(&mut w, [0xe6; 32], &sup_rec, &sup_id);
+		w.store.set_coin_state(&sup_id, "given", "participation").unwrap();
+		w.store.wait_on_nonce(&[0xe6; 32]).unwrap();
+		w.accept_coin(&unhex(&repl_rec).unwrap(), &repl_id, "mailbox").unwrap();
+		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost");
+		assert!(w.store.is_coin_superseded(&sup_id).unwrap());
+
+		// 3. `spent` coin.
+		accept_board(&mut w, [0xe9; 32], &spent_rec, &spent_id);
+		w.store.set_coin_spent(&spent_id, "prior transfer").unwrap();
+
+		// 4. `exited` coin.
+		accept_board(&mut w, [0xeb; 32], &exited_rec, &exited_id);
+		w.store.set_coin_state(&exited_id, "exited", "unrolled").unwrap();
+
+		// 5. Non-superseded, non-fill-spent `lost` coin.
+		accept_board(&mut w, [0xed; 32], &lost_rec, &lost_id);
+		w.store.set_coin_state(&lost_id, "lost", "dropped round").unwrap();
+
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w_genesis = w.genesis;
+		let build_given_entry = |w: &Wallet, coin_id: &str, nonce: [u8; 32], tag: u8| -> (ValidCoin, Value, String, String, [u8; 32], [u8; 32]) {
+			let kp = w.keys.leaf(&nonce).unwrap();
+			let pk = kp.x_only_public_key().0;
+			let row = w.store.coin(coin_id).unwrap().unwrap();
+			let rec = Wallet::record_of(&row).unwrap();
+			let valid = w.checked_as_held(&rec, &pk, &nonce, now).unwrap().valid;
+
+			let make_part = |pstate: &str, out_nonce: [u8; 32], subtag: u8| -> (String, Value) {
+				let out_pk = w.keys.leaf_xonly(&out_nonce).unwrap();
+				let nb = MedianTime::from_consensus(1_800_000_000 + (tag as u32) * 10 + subtag as u32).unwrap();
+				let delay = RelativeTime::from_units(254).unwrap();
+				let wanted = vec![Wanted::Leaf {
+					asset: valid.asset,
+					value: valid.value - 1_000,
+					template: Template::Vtxo1,
+					owner: out_pk,
+					owner_nonce: out_nonce,
+					exit_delay: delay,
+					order: None,
+					landing: None,
+					channel: None,
+				}];
+				let pid_bytes = participation_id(&w_genesis, &op, &[valid.id], &wanted, &[], Some(nb));
+				let att = super::super::wallet::sign(&kp, &pid_bytes);
+				let unlock = [0x40u8.wrapping_add(tag).wrapping_add(subtag); 32];
+				let rtx = elements::Txid::from_byte_array([0x70u8.wrapping_add(tag).wrapping_add(subtag); 32]);
+				let ff = Forfeit::new(valid.leaf, (valid.asset, valid.value), valid.id, unlock, connector_asset(rtx, 0), delay, 100).unwrap();
+				let sig = super::super::wallet::sign(&kp, &ff.message().digest);
+				let pid_hex = hex(&pid_bytes);
+				let pjson = json!({
+					"participation_id": pid_hex,
+					"inputs": [coin_id],
+					"outputs": [{
+						"leaf": {
+							"asset": valid.asset.to_string(),
+							"value": (valid.value - 1_000).to_string(),
+							"template": "vtxo-1",
+							"owner": hex(&out_pk.serialize()),
+							"owner_nonce": hex(&out_nonce),
+							"exit_delay_units": 254,
+						}
+					}],
+					"fees": [],
+					"not_before": nb.to_consensus_u32(),
+					"attestation": hex(att.as_ref()),
+					"state": pstate,
+					"unlock_hash": hex(&unlock),
+					"returned": false,
+					"forfeits": [{
+						"round_txid": rtx.to_string(),
+						"connector_vout": 0,
+						"unlock_hash": hex(&unlock),
+						"refund_delay_units": 254,
+						"margin": "100",
+						"owner_sig": hex(sig.as_ref()),
+						"cosigned": false,
+					}],
+				});
+				(pid_hex, pjson)
+			};
+
+			let out_nonce_iss = [0xf0u8.wrapping_add(tag); 32];
+			let out_nonce_rel = [0xf8u8.wrapping_add(tag); 32];
+			let (pid_iss, p_iss) = make_part("issued", out_nonce_iss, 1);
+			let (pid_rel, p_rel) = make_part("released", out_nonce_rel, 2);
+
+			// Owner-signed, operator-unsigned transfer (`state: "pending"`).
+			let cpv = valid.value;
+			let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(valid.clone(), cpv)], outputs: vec![] };
+			let msg = plan.checkpoint_message(0).unwrap();
+			let cp_sig = super::super::wallet::sign(&kp, &msg.digest);
+			let transfer = json!({
+				"transfer_id": format!("unsigned-tr-{}", tag),
+				"checkpoint_value": cpv.to_string(),
+				"checkpoint_sig": hex(cp_sig.as_ref()),
+				"state": "pending",
+			});
+
+			let entry = json!({
+				"leaf_id": coin_id,
+				"given": [
+					{"participation": p_iss},
+					{"participation": p_rel},
+					{"transfer": transfer},
+				],
+			});
+			(valid, entry, pid_iss, pid_rel, out_nonce_iss, out_nonce_rel)
+		};
+
+		let empty_spenders = BTreeMap::new();
+		let dead_cases = [
+			(fx.taker_1_id.clone(), fx.taker_1_nonce, "spent", 1u8),
+			(sup_id.clone(), [0xe6; 32], "lost", 2u8),
+			(spent_id.clone(), [0xe9; 32], "spent", 3u8),
+			(exited_id.clone(), [0xeb; 32], "exited", 4u8),
+		];
+		for (cid, nonce, expected_state, tag) in &dead_cases {
+			let (valid, entry, pid_iss, pid_rel, on_iss, on_rel) = build_given_entry(&w, cid, *nonce, *tag);
+			w.restore_given(cid, &entry, &valid, now, &empty_spenders).unwrap();
+
+			assert!(w.store.participation(&pid_iss).unwrap().is_none(),
+				"dead terminal coin {} must not create issued participation row", cid);
+			assert!(w.store.participation(&pid_rel).unwrap().is_none(),
+				"dead terminal coin {} must not create released participation row", cid);
+			assert!(w.store.nonce(&on_iss).unwrap().is_none(),
+				"dead terminal coin {} must not record issued output nonce", cid);
+			assert!(w.store.nonce(&on_rel).unwrap().is_none(),
+				"dead terminal coin {} must not record released output nonce", cid);
+			assert!(w.store.forfeits_of(cid).unwrap().is_empty(),
+				"dead terminal coin {} must not record FOLLOWED forfeits", cid);
+			let c_after = w.store.coin(cid).unwrap().unwrap();
+			assert_eq!(c_after.state, *expected_state,
+				"dead terminal coin {} must be in state {} (never sending)", cid, expected_state);
+		}
+		assert_eq!(
+			w.store.coin(&fx.taker_1_id).unwrap().unwrap().spent_by.as_deref(),
+			Some(format!("fill creating {}", fx.rest_1_id).as_str()),
+			"fill_spent coin initially live must transition to spent with fill spender"
+		);
+
+		// Non-superseded, non-fill-spent `lost` coin: records verified signed forfeits
+		// without creating a `forfeiting` participation, output nonce, or changing state.
+		let (lost_valid, lost_entry, lost_pid_iss, lost_pid_rel, lost_on_iss, lost_on_rel) =
+			build_given_entry(&w, &lost_id, [0xed; 32], 5u8);
+		w.restore_given(&lost_id, &lost_entry, &lost_valid, now, &empty_spenders).unwrap();
+		assert!(!w.store.forfeits_of(&lost_id).unwrap().is_empty(),
+			"revivable lost coin must record its verified signed forfeits");
+		assert!(w.store.participation(&lost_pid_iss).unwrap().is_none(),
+			"revivable lost coin must not create forfeiting participation");
+		assert!(w.store.participation(&lost_pid_rel).unwrap().is_none(),
+			"revivable lost coin must not create forfeiting participation");
+		assert!(w.store.nonce(&lost_on_iss).unwrap().is_none(),
+			"revivable lost coin must not record output nonce");
+		assert!(w.store.nonce(&lost_on_rel).unwrap().is_none(),
+			"revivable lost coin must not record output nonce");
+		assert_eq!(w.store.coin(&lost_id).unwrap().unwrap().state, "lost",
+			"revivable lost coin must keep lost state (never sending or forfeited)");
+
+		// `restore_participations` must credit zero outputs.
+		let mut trees = BTreeMap::new();
+		let (mut restored, mut not_recovered) = (vec![], vec![]);
+		w.restore_participations(&mut trees, now, &mut restored, &mut not_recovered).unwrap();
+		assert!(restored.is_empty(), "restore_participations must credit zero outputs");
+
+		// Offboard-only `rebuild_participation` must NOT overwrite `lost`, `exited`, or superseded coins.
+		let rtx = lost_tx.txid().to_string();
+		let off_pid = "offboard-only-pid";
+		let given_json = serde_json::to_string(&vec![sup_id.clone(), exited_id.clone(), lost_id.clone()]).unwrap();
+		let wanted_json = json!([{"offboard": {"asset": asset_x.to_string(), "value": "100000", "script": "00"}}]).to_string();
+		w.store.put_participation(off_pid, &json!({"restored": true}).to_string(), &given_json, &wanted_json).unwrap();
+		w.store.set_participation(off_pid, "forfeiting", None, Some(&rtx)).unwrap();
+		let st_rel = json!({"state": "released", "round": {"txid": rtx}, "outputs": []});
+		let mut notes = vec![];
+		w.rebuild_participation(&mut trees, now, &mut restored, &mut not_recovered, &mut notes, off_pid, &given_json, &wanted_json, Some(rtx), &st_rel).unwrap();
+		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost", "offboard rebuild must not overwrite superseded coin");
+		assert_eq!(w.store.coin(&exited_id).unwrap().unwrap().state, "exited", "offboard rebuild must not overwrite exited coin");
+		assert_eq!(w.store.coin(&lost_id).unwrap().unwrap().state, "lost", "offboard rebuild must not overwrite lost coin");
+	}
+
+	/// (a) When a held fill under `order_nonce` is already indexed in `fill_spent`
+	/// and its chain base tx is subsequently unavailable, `held_fill_spender` must
+	/// skip it (via `has_fill_spends_by`) so a later valid remainder `rest_2` is
+	/// accepted cleanly;
+	/// (b) an upgraded store with empty `history`, empty `fill_spent`, a held
+	/// `CoinRecord::Fill`, and its input still `live` must mark the input `spent`
+	/// and populate `fill_spent` on `restore_history_within`, and `held_fill_spender`
+	/// must also mark held lineage inputs `spent` atomically on resolve.
+	#[test]
+	fn held_fill_spender_skips_indexed_fills_and_upgraded_store_backfills_on_empty_history() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xef; 32]);
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+
+		let full_node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+
+		// Build valid rows for `rest_1`, `rest_2`, and `rest_evil` using an online helper wallet.
+		let w_build = test_wallet(&server, &full_node, genesis, op);
+		let order_pk = w_build.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		let taker_pk = w_build.keys.leaf_xonly(&fx.taker_1_nonce).unwrap();
+		let rest_1_rec = CoinRecord::from_bytes(&fx.rest_1_bytes).unwrap();
+		let rest_1_row = w_build.row(&rest_1_rec, &w_build.checked_as_held(&rest_1_rec, &order_pk, &fx.order_nonce, now).unwrap(), "live", "").unwrap();
+		let rest_2_rec = CoinRecord::from_bytes(&fx.rest_2_bytes).unwrap();
+		let rest_2_row = w_build.row(&rest_2_rec, &w_build.checked_as_held(&rest_2_rec, &order_pk, &fx.order_nonce, now).unwrap(), "live", "").unwrap();
+		let rest_evil_rec = CoinRecord::from_bytes(&fx.rest_evil_bytes).unwrap();
+		let mut rest_evil_row = w_build.row(&rest_evil_rec, &w_build.checked_as_held(&rest_evil_rec, &order_pk, &fx.order_nonce, now).unwrap(), "spent", "").unwrap();
+		rest_evil_row.spent_by = Some("swept".into());
+		let taker_1_rec = CoinRecord::from_bytes(&fx.taker_1_bytes).unwrap();
+		let taker_1_row = w_build.row(&taker_1_rec, &w_build.checked_as_held(&taker_1_rec, &taker_pk, &fx.taker_1_nonce, now).unwrap(), "live", "").unwrap();
+
+		// Part (a1): `rest_1` is already indexed in `fill_spent` and its chain base txs
+		// are subsequently unavailable on the node -> `held_fill_spender` must skip `rest_1`.
+		let empty_node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![])), asset_x);
+		let mut w_skip = test_wallet(&server, &empty_node, genesis, op);
+		w_skip.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w_skip.store.put_coin(&rest_1_row).unwrap();
+		w_skip.store.use_nonce(&fx.order_nonce, &fx.rest_1_id).unwrap();
+		w_skip.store.record_fill_spends(&[fx.order_0_id.clone(), fx.taker_1_id.clone()], &fx.rest_1_id).unwrap();
+		assert_eq!(
+			w_skip.held_fill_spender(&fx.rest_2_id, &fx.order_nonce, now).unwrap(),
+			None,
+			"already-indexed fill must be skipped by held_fill_spender even when its base txs are unavailable"
+		);
+
+		// Part (a2): End-to-end acceptance of `rest_2` succeeds even when an earlier
+		// already-indexed fill (`rest_evil`) under the same `order_nonce` has its base
+		// tx unavailable on the node.
+		let evil_bases: BTreeSet<String> = fx.rest_evil_entry["bases"].as_array().unwrap().iter()
+			.filter_map(|b| b["txid"].as_str().map(str::to_string)).collect();
+		let rest_2_bases: BTreeSet<String> = fx.rest_2_entry["bases"].as_array().unwrap().iter()
+			.filter_map(|b| b["txid"].as_str().map(str::to_string)).collect();
+		let txs_without_evil: Vec<_> = fx.txs.iter()
+			.filter(|tx| rest_2_bases.contains(&tx.txid().to_string()) || !evil_bases.contains(&tx.txid().to_string()))
+			.cloned().collect();
+		let node_no_evil = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(txs_without_evil)), asset_x);
+		let mut w_accept = test_wallet(&server, &node_no_evil, genesis, op);
+		*w_accept.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w_accept.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w_accept.store.put_coin(&rest_evil_row).unwrap();
+		w_accept.store.record_fill_spends(std::slice::from_ref(&fx.evil_order_id), &fx.rest_evil_id).unwrap();
+		w_accept.store.put_coin(&rest_1_row).unwrap();
+		w_accept.store.use_nonce(&fx.order_nonce, &fx.rest_1_id).unwrap();
+		w_accept.store.record_fill_spends(&[fx.order_0_id.clone(), fx.taker_1_id.clone()], &fx.rest_1_id).unwrap();
+
+		w_accept.accept_coin(&fx.rest_2_bytes, &fx.rest_2_id, "mailbox").unwrap();
+		assert_eq!(w_accept.store.coin(&fx.rest_2_id).unwrap().unwrap().state, "live");
+		assert_eq!(w_accept.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "spent");
+
+		// Part (b1): Upgraded store with empty `history`, empty `fill_spent`, held
+		// `rest_2` (`CoinRecord::Fill`), and its input `taker_1` still `live` ->
+		// `restore_history_within` must populate `fill_spent` and mark `taker_1` `spent`.
+		let mut w_up = test_wallet(&server, &full_node, genesis, op);
+		*w_up.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w_up.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w_up.store.put_coin(&rest_2_row).unwrap();
+		w_up.store.use_nonce(&fx.order_nonce, &fx.rest_2_id).unwrap();
+		w_up.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "board").unwrap();
+		w_up.store.put_coin(&taker_1_row).unwrap();
+		w_up.store.use_nonce(&fx.taker_1_nonce, &fx.taker_1_id).unwrap();
+		assert!(w_up.history().unwrap().is_empty());
+		assert!(w_up.store.fill_spent_by(&fx.taker_1_id).unwrap().is_none());
+		assert_eq!(w_up.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "live");
+
+		assert!(w_up.restore_history_within(None).unwrap().is_none());
+		assert_eq!(w_up.store.fill_spent_by(&fx.taker_1_id).unwrap().as_deref(), Some(fx.rest_2_id.as_str()),
+			"restore_history_within must backfill fill_spent even when history is empty");
+		assert_eq!(w_up.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent",
+			"restore_history_within must mark still-live fill inputs spent on upgraded stores");
+
+		// Part (b2): `held_fill_spender` resolving an unindexed fill must also atomically
+		// mark all held lineage inputs `spent`.
+		let mut w_hfs = test_wallet(&server, &full_node, genesis, op);
+		w_hfs.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w_hfs.store.put_coin(&rest_2_row).unwrap();
+		w_hfs.store.use_nonce(&fx.order_nonce, &fx.rest_2_id).unwrap();
+		w_hfs.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "board").unwrap();
+		w_hfs.store.put_coin(&taker_1_row).unwrap();
+		w_hfs.store.use_nonce(&fx.taker_1_nonce, &fx.taker_1_id).unwrap();
+		assert_eq!(w_hfs.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "live");
+
+		let spender = w_hfs.held_fill_spender(&fx.order_0_id, &fx.order_nonce, now).unwrap();
+		assert_eq!(spender.as_deref(), Some(fx.rest_2_id.as_str()));
+		assert_eq!(w_hfs.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent",
+			"held_fill_spender must atomically mark held lineage inputs spent when indexing a fill");
+		assert_eq!(w_hfs.store.fill_spent_by(&fx.taker_1_id).unwrap().as_deref(), Some(fx.rest_2_id.as_str()));
+	}
+
+	/// (a) When `open_gate` sets `CAUGHT_UP = "0"` and page 0 fails (`had_pass == false`,
+	/// `pass.pages == 0`), `catch_up_within` must schedule `pass_retry_after` so
+	/// `catch_up_due() == false` instead of looping on `CAUGHT_UP == "0"`;
+	/// (b) when a non-settled `leaf_data` call fails while a `fast_retry` id exists,
+	/// `fast_retry` must NOT be decremented and `catch_up_due()` must be `false`.
+	#[test]
+	fn catch_up_first_page_open_gate_and_non_settled_failures_backoff_cleanly() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_1, _r1, _e1, tx_1) = make_board_coin(genesis, op, asset, [0xf1; 32], [0xf2; 32], 130_000);
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![tx_1])), asset);
+
+		// Part (a): settled operator returning HTTP 500 on page 0 after `open_gate`.
+		let op_settled_err = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			500,
+			json!({"error": "temporary failure"}),
+		))));
+		let mut w1 = test_wallet(&op_settled_err, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w1.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		assert!(w1.record_untaken_for_retry(std::slice::from_ref(&id_1), true, false).unwrap());
+		assert_eq!(w1.store.meta(CAUGHT_UP).unwrap().as_deref(), Some("0"));
+		assert!(w1.catch_up_due().unwrap());
+
+		assert!(w1.catch_up_within(None).is_err());
+		let r1 = w1.catch_up_read().unwrap();
+		assert!(r1.pass.is_none(), "page 0 failure with had_pass==false leaves pass None");
+		assert!(r1.pass_retry_after.is_some_and(|t| t > unix_now()),
+			"first-page failure after open_gate must schedule pass_retry_after");
+		assert!(!w1.catch_up_due().unwrap(),
+			"catch_up_due must return false during backoff even when CAUGHT_UP == 0");
+
+		// Part (b): non-settled operator (`leaf_data` absent in `info`) returning HTTP 500
+		// while a `fast_retry` id exists.
+		let op_legacy_err = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+			}),
+			vec![],
+			500,
+			json!({"error": "temporary failure"}),
+		))));
+		let mut w2 = test_wallet(&op_legacy_err, &node, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w2.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		assert!(w2.record_untaken_for_retry(std::slice::from_ref(&id_1), false, true).unwrap());
+		assert_eq!(w2.catch_up_read().unwrap().fast_retry.get(&id_1).copied(), Some(UNTAKEN_FAST_RETRIES));
+		assert!(w2.catch_up_due().unwrap());
+
+		assert!(w2.catch_up_within(None).is_err());
+		let r2 = w2.catch_up_read().unwrap();
+		assert_eq!(r2.fast_retry.get(&id_1).copied(), Some(UNTAKEN_FAST_RETRIES),
+			"non-settled leaf_data error must NOT decrement unrelated fast_retry allowances");
+		assert!(r2.pass_retry_after.is_some_and(|t| t > unix_now()),
+			"non-settled failure must schedule pass_retry_after");
+		assert!(!w2.catch_up_due().unwrap(),
+			"non-settled failure must back off even while a fast_retry id exists");
+	}
+
+	/// In a linear chain `[order_0, rest_1]`, a permanent failure on ancestor
+	/// `order_0` inside `commit_prepared_chain` (salt collision or already held)
+	/// must refuse `order_0` while still committing the valid maximum `rest_1`
+	/// (and recording `fill_spent` for `order_0`). By contrast, a permanent
+	/// failure on `rest_1` itself must keep existing behavior (refusing `rest_1`
+	/// and leaving `order_0` as a passing sibling miss).
+	#[test]
+	fn permanently_failing_chain_ancestor_does_not_block_valid_maximum() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xf3; 32]);
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+
+		// Case (a): ancestor `order_0` collides on salt inside `commit_prepared_chain`.
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let mut trees = BTreeMap::new();
+		let p_order_0 = w1.prepare_restore_coin(&fx.order_0_entry, &mut trees, now).unwrap().expect("order_0");
+		let p_rest_1 = w1.prepare_restore_coin(&fx.rest_1_entry, &mut trees, now).unwrap().expect("rest_1");
+
+		let decoy_nonce = [0xf4; 32];
+		let decoy_pk = w1.keys.leaf_xonly(&decoy_nonce).unwrap();
+		let mut decoy_row = p_order_0.row.clone();
+		decoy_row.leaf_id = hex(&[0xac; 32]);
+		decoy_row.owner_nonce = decoy_nonce;
+		w1.store.put_nonce(&decoy_nonce, &decoy_pk.serialize(), "board").unwrap();
+		w1.store.put_coin(&decoy_row).unwrap();
+		w1.store.use_nonce(&decoy_nonce, &decoy_row.leaf_id).unwrap();
+
+		let (mut restored, mut not_recovered) = (vec![], vec![]);
+		let mut misses = BTreeMap::new();
+		let mut fill_spent_prior = vec![];
+		let mut taken = BTreeMap::new();
+		let committed = w1.commit_prepared_chain_group(
+			vec![p_order_0, p_rest_1],
+			now,
+			false,
+			&mut restored,
+			&mut not_recovered,
+			&mut misses,
+			&mut fill_spent_prior,
+			&mut taken,
+		).unwrap();
+		assert!(committed, "valid maximum must commit after dropping permanently failing ancestor");
+		assert!(misses.get(&fx.order_0_id).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| !m.passing)),
+			"colliding ancestor must be permanently refused");
+		assert!(!misses.contains_key(&fx.rest_1_id), "valid maximum must have no miss");
+		assert!(w1.store.coin(&fx.order_0_id).unwrap().is_none());
+		assert_eq!(w1.store.coin(&fx.rest_1_id).unwrap().expect("valid maximum committed").state, "live");
+		assert_eq!(w1.store.fill_spent_by(&fx.order_0_id).unwrap().as_deref(), Some(fx.rest_1_id.as_str()),
+			"valid maximum must record fill_spent for dropped ancestor");
+		assert!(taken.contains_key(&fx.rest_1_id));
+
+		// Case (b): ancestor `order_0` is already held inside `commit_prepared_chain`.
+		let mut w2 = test_wallet(&server, &node, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let mut trees2 = BTreeMap::new();
+		let p_order_0_b = w2.prepare_restore_coin(&fx.order_0_entry, &mut trees2, now).unwrap().expect("order_0");
+		let p_rest_1_b = w2.prepare_restore_coin(&fx.rest_1_entry, &mut trees2, now).unwrap().expect("rest_1");
+		let order_pk = w2.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		w2.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w2.store.put_coin(&p_order_0_b.row).unwrap();
+		w2.store.use_nonce(&fx.order_nonce, &fx.order_0_id).unwrap();
+
+		let (mut restored2, mut not_recovered2) = (vec![], vec![]);
+		let mut misses2 = BTreeMap::new();
+		let mut fill_spent_prior2 = vec![];
+		let mut taken2 = BTreeMap::new();
+		let committed2 = w2.commit_prepared_chain_group(
+			vec![p_order_0_b, p_rest_1_b],
+			now,
+			false,
+			&mut restored2,
+			&mut not_recovered2,
+			&mut misses2,
+			&mut fill_spent_prior2,
+			&mut taken2,
+		).unwrap();
+		assert!(committed2, "valid maximum must commit when ancestor is already held");
+		assert!(misses2.get(&fx.order_0_id).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| !m.passing)));
+		assert_eq!(w2.store.coin(&fx.rest_1_id).unwrap().expect("valid maximum committed").state, "live");
+		assert_eq!(w2.store.coin(&fx.order_0_id).unwrap().unwrap().state, "spent",
+			"valid maximum fill_spent must mark already-held ancestor spent");
+
+		// Case (c): maximum `rest_1` itself collides on salt -> neither commits,
+		// `rest_1` gets a permanent miss and `order_0` gets a passing sibling miss.
+		let mut w3 = test_wallet(&server, &node, genesis, op);
+		*w3.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let mut trees3 = BTreeMap::new();
+		let p_order_0_c = w3.prepare_restore_coin(&fx.order_0_entry, &mut trees3, now).unwrap().expect("order_0");
+		let p_rest_1_c = w3.prepare_restore_coin(&fx.rest_1_entry, &mut trees3, now).unwrap().expect("rest_1");
+		let decoy_nonce3 = [0xf5; 32];
+		let decoy_pk3 = w3.keys.leaf_xonly(&decoy_nonce3).unwrap();
+		let mut decoy_row3 = p_rest_1_c.row.clone();
+		decoy_row3.leaf_id = hex(&[0xad; 32]);
+		decoy_row3.owner_nonce = decoy_nonce3;
+		w3.store.put_nonce(&decoy_nonce3, &decoy_pk3.serialize(), "board").unwrap();
+		w3.store.put_coin(&decoy_row3).unwrap();
+		w3.store.use_nonce(&decoy_nonce3, &decoy_row3.leaf_id).unwrap();
+
+		let (mut restored3, mut not_recovered3) = (vec![], vec![]);
+		let mut misses3 = BTreeMap::new();
+		let mut fill_spent_prior3 = vec![];
+		let mut taken3 = BTreeMap::new();
+		let committed3 = w3.commit_prepared_chain_group(
+			vec![p_order_0_c, p_rest_1_c],
+			now,
+			false,
+			&mut restored3,
+			&mut not_recovered3,
+			&mut misses3,
+			&mut fill_spent_prior3,
+			&mut taken3,
+		).unwrap();
+		assert!(!committed3);
+		assert!(misses3.get(&fx.rest_1_id).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| !m.passing)));
+		assert!(misses3.get(&fx.order_0_id).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| m.passing)));
+		assert!(w3.store.coin(&fx.order_0_id).unwrap().is_none());
+		assert!(w3.store.coin(&fx.rest_1_id).unwrap().is_none());
+	}
+
+	/// Two outputs of the same partial fill (e.g. `FillLeaf::Rest` and
+	/// `FillLeaf::Credit`) share identical `fill_spent_ids`. Both must remain
+	/// indexed (`has_fill_spends_by == true`), `restore_history_within` with
+	/// empty history must make zero chain RPCs, and `held_fill_spender` must
+	/// skip the second output even when its base transactions are unavailable so
+	/// a later remainder `rest_2` is accepted cleanly.
+	#[test]
+	fn two_outputs_of_same_fill_stay_indexed_and_avoid_backfill_rpcs() {
+		use arca_covenant::transfer::{FillCoin, FillLeaf};
+
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xf6; 32]);
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let credit_nonce = [0x91u8; 32];
+
+		let full_node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+
+		let w_build = test_wallet(&server, &full_node, genesis, op);
+		let order_pk = w_build.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		let credit_pk = w_build.keys.leaf_xonly(&credit_nonce).unwrap();
+
+		let rest_1_rec = CoinRecord::from_bytes(&fx.rest_1_bytes).unwrap();
+		let CoinRecord::Fill(rest_1_fc) = &rest_1_rec else { panic!("expected fill") };
+		let credit_1_rec = CoinRecord::Fill(Box::new(FillCoin {
+			fill: rest_1_fc.fill.clone(),
+			index: 0,
+			leaf: FillLeaf::Credit { owner_nonce: credit_nonce },
+		}));
+		let rest_1_chk = w_build.checked_as_held(&rest_1_rec, &order_pk, &fx.order_nonce, now).unwrap();
+		let credit_1_chk = w_build.checked_as_held(&credit_1_rec, &credit_pk, &credit_nonce, now).unwrap();
+		let rest_1_row = w_build.row(&rest_1_rec, &rest_1_chk, "live", "").unwrap();
+		let credit_1_row = w_build.row(&credit_1_rec, &credit_1_chk, "live", "").unwrap();
+		let credit_1_id = credit_1_row.leaf_id.clone();
+		let spent_1: Vec<String> = fill_spent_ids(&rest_1_chk.valid).into_iter().collect();
+		assert_eq!(
+			fill_spent_ids(&credit_1_chk.valid),
+			fill_spent_ids(&rest_1_chk.valid),
+			"both outputs of the same fill must share identical fill_spent_ids"
+		);
+
+		let rest_evil_rec = CoinRecord::from_bytes(&fx.rest_evil_bytes).unwrap();
+		let CoinRecord::Fill(rest_evil_fc) = &rest_evil_rec else { panic!("expected evil fill") };
+		let credit_evil_rec = CoinRecord::Fill(Box::new(FillCoin {
+			fill: rest_evil_fc.fill.clone(),
+			index: 0,
+			leaf: FillLeaf::Credit { owner_nonce: credit_nonce },
+		}));
+		let rest_evil_chk = w_build.checked_as_held(&rest_evil_rec, &order_pk, &fx.order_nonce, now).unwrap();
+		let credit_evil_chk = w_build.checked_as_held(&credit_evil_rec, &credit_pk, &credit_nonce, now).unwrap();
+		let mut rest_evil_row = w_build.row(&rest_evil_rec, &rest_evil_chk, "spent", "").unwrap();
+		rest_evil_row.spent_by = Some("swept".into());
+		let credit_evil_row = w_build.row(&credit_evil_rec, &credit_evil_chk, "live", "").unwrap();
+		let credit_evil_id = credit_evil_row.leaf_id.clone();
+		let spent_evil: Vec<String> = fill_spent_ids(&rest_evil_chk.valid).into_iter().collect();
+
+		// Part (a): Store holds both outputs of the same fill (`rest_1` + `credit_1`)
+		// recorded with identical `spent_ids`. Both must report `has_fill_spends_by == true`,
+		// `restore_history_within` with empty history must make ZERO chain RPCs, and
+		// `held_fill_spender` must skip both even when the node has no base txs.
+		let empty_node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![])), asset_x);
+		let mut w = test_wallet(&server, &empty_node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w.store.put_coin(&rest_1_row).unwrap();
+		w.store.use_nonce(&fx.order_nonce, &fx.rest_1_id).unwrap();
+		w.store.put_nonce(&credit_nonce, &credit_pk.serialize(), "credit").unwrap();
+		w.store.put_coin(&credit_1_row).unwrap();
+		w.store.use_nonce(&credit_nonce, &credit_1_id).unwrap();
+
+		w.store.record_fill_spends(&spent_1, &fx.rest_1_id).unwrap();
+		w.store.record_fill_spends(&spent_1, &credit_1_id).unwrap();
+		assert!(w.store.has_fill_spends_by(&fx.rest_1_id).unwrap(),
+			"first fill output must report has_fill_spends_by == true");
+		assert!(w.store.has_fill_spends_by(&credit_1_id).unwrap(),
+			"second fill output sharing spent_ids must also report has_fill_spends_by == true");
+
+		let calls_before = w.chain.calls().0;
+		assert!(w.restore_history_within(None).unwrap().is_none());
+		assert_eq!(w.chain.calls().0, calls_before,
+			"backfill_unindexed_fills must make zero chain RPCs when both fill outputs are indexed");
+
+		assert_eq!(
+			w.held_fill_spender(&fx.rest_2_id, &fx.order_nonce, now).unwrap(),
+			None,
+			"held_fill_spender must skip second output of an indexed fill even when base txs are unavailable"
+		);
+
+		// Part (b): End-to-end acceptance of `rest_2` succeeds when holding both outputs
+		// (`rest_evil` + `credit_evil`) of an earlier indexed fill whose base txs are
+		// unavailable on the node.
+		let evil_bases: BTreeSet<String> = fx.rest_evil_entry["bases"].as_array().unwrap().iter()
+			.filter_map(|b| b["txid"].as_str().map(str::to_string)).collect();
+		let rest_2_bases: BTreeSet<String> = fx.rest_2_entry["bases"].as_array().unwrap().iter()
+			.filter_map(|b| b["txid"].as_str().map(str::to_string)).collect();
+		let txs_without_evil: Vec<_> = fx.txs.iter()
+			.filter(|tx| rest_2_bases.contains(&tx.txid().to_string()) || !evil_bases.contains(&tx.txid().to_string()))
+			.cloned().collect();
+		let node_no_evil = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(txs_without_evil)), asset_x);
+		let mut w2 = test_wallet(&server, &node_no_evil, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w2.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w2.store.put_coin(&rest_evil_row).unwrap();
+		w2.store.record_fill_spends(&spent_evil, &fx.rest_evil_id).unwrap();
+		w2.store.put_nonce(&credit_nonce, &credit_pk.serialize(), "credit").unwrap();
+		w2.store.put_coin(&credit_evil_row).unwrap();
+		w2.store.use_nonce(&credit_nonce, &credit_evil_id).unwrap();
+		w2.store.record_fill_spends(&spent_evil, &credit_evil_id).unwrap();
+		w2.store.put_coin(&rest_1_row).unwrap();
+		w2.store.use_nonce(&fx.order_nonce, &fx.rest_1_id).unwrap();
+		w2.store.record_fill_spends(&spent_1, &fx.rest_1_id).unwrap();
+
+		w2.accept_coin(&fx.rest_2_bytes, &fx.rest_2_id, "mailbox").unwrap();
+		assert_eq!(w2.store.coin(&fx.rest_2_id).unwrap().unwrap().state, "live");
+		assert_eq!(w2.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "spent");
+	}
+
+	/// Already-indexed `fill_spent` coins that are still `live` are repaired to
+	/// `spent` with zero RPCs on `restore_history_within`, while `exited` and
+	/// `lost` coins are preserved across `restore_history_within`,
+	/// `held_fill_spender`, `restore_given`, and `restore_participation`. An
+	/// unreachable node during unindexed fill backfill must not fail
+	/// `restore_history_within`.
+	#[test]
+	fn already_indexed_fill_spent_repairs_live_preserves_exited_and_backfill_ignores_node_error() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xf7; 32]);
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+
+		let (ex_id, ex_rec, _ee, ex_tx) = make_board_coin(genesis, op, asset_x, [0xf8; 32], [0xf9; 32], 140_000);
+		let (lost_id, lost_rec, _le, lost_tx) = make_board_coin(genesis, op, asset_x, [0xfa; 32], [0xfb; 32], 141_000);
+		let mut all_txs = fx.txs.clone();
+		all_txs.extend([ex_tx, lost_tx]);
+		let full_node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(all_txs)), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+
+		// Part (a): Seed `fill_spent` pointing at a `live` input (`taker_1`), an
+		// `exited` input (`ex_id`), and a `lost` input (`lost_id`) with empty history.
+		let mut w = test_wallet(&server, &full_node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let taker_pk = w.keys.leaf_xonly(&fx.taker_1_nonce).unwrap();
+		w.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "board").unwrap();
+		w.accept_coin(&fx.taker_1_bytes, &fx.taker_1_id, "mailbox").unwrap();
+		let ex_pk = w.keys.leaf_xonly(&[0xf8; 32]).unwrap();
+		w.store.put_nonce(&[0xf8; 32], &ex_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&ex_rec).unwrap(), &ex_id, "mailbox").unwrap();
+		w.store.set_coin_state(&ex_id, "exited", "unrolled").unwrap();
+		let lost_pk = w.keys.leaf_xonly(&[0xfa; 32]).unwrap();
+		w.store.put_nonce(&[0xfa; 32], &lost_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&lost_rec).unwrap(), &lost_id, "mailbox").unwrap();
+		w.store.set_coin_state(&lost_id, "lost", "dropped round").unwrap();
+
+		w.store.record_fill_spends(&[fx.taker_1_id.clone(), ex_id.clone(), lost_id.clone()], &fx.rest_1_id).unwrap();
+
+		let calls_before = w.chain.calls().0;
+		assert!(w.restore_history_within(None).unwrap().is_none());
+		assert_eq!(w.chain.calls().0, calls_before,
+			"repairing already-indexed fill_spent coins must make zero chain RPCs");
+		let taker_after = w.store.coin(&fx.taker_1_id).unwrap().unwrap();
+		assert_eq!(taker_after.state, "spent", "already-indexed fill_spent live coin must be repaired to spent");
+		assert_eq!(taker_after.spent_by.as_deref(), Some(format!("fill creating {}", fx.rest_1_id).as_str()));
+		assert_eq!(w.store.coin(&ex_id).unwrap().unwrap().state, "exited",
+			"already-indexed fill_spent exited coin must remain exited");
+		assert_eq!(w.store.coin(&lost_id).unwrap().unwrap().state, "lost",
+			"already-indexed fill_spent lost coin must remain lost");
+
+		// Part (b): `restore_given` and `restore_participation` must also keep an
+		// `exited` fill-spent coin `exited` (never rewriting it to `spent`).
+		let ex_kp = w.keys.leaf(&[0xf8; 32]).unwrap();
+		let ex_row = w.store.coin(&ex_id).unwrap().unwrap();
+		let ex_valid = w.checked_as_held(&Wallet::record_of(&ex_row).unwrap(), &ex_pk, &[0xf8; 32], now).unwrap().valid;
+		let cpv = ex_valid.value;
+		let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(ex_valid.clone(), cpv)], outputs: vec![] };
+		let cp_sig = super::super::wallet::sign(&ex_kp, &plan.checkpoint_message(0).unwrap().digest);
+		let delay = RelativeTime::from_units(254).unwrap();
+		let out_nonce = [0xfc; 32];
+		let out_pk = w.keys.leaf_xonly(&out_nonce).unwrap();
+		let nb = MedianTime::from_consensus(1_800_000_050).unwrap();
+		let wanted = vec![Wanted::Leaf {
+			asset: ex_valid.asset,
+			value: ex_valid.value - 1_000,
+			template: Template::Vtxo1,
+			owner: out_pk,
+			owner_nonce: out_nonce,
+			exit_delay: delay,
+			order: None,
+			landing: None,
+			channel: None,
+		}];
+		let pid_bytes = participation_id(&w.genesis, &op, &[ex_valid.id], &wanted, &[], Some(nb));
+		let att = super::super::wallet::sign(&ex_kp, &pid_bytes);
+		let pjson = json!({
+			"participation_id": hex(&pid_bytes),
+			"inputs": [ex_id],
+			"outputs": [{
+				"leaf": {
+					"asset": ex_valid.asset.to_string(),
+					"value": (ex_valid.value - 1_000).to_string(),
+					"template": "vtxo-1",
+					"owner": hex(&out_pk.serialize()),
+					"owner_nonce": hex(&out_nonce),
+					"exit_delay_units": 254,
+				}
+			}],
+			"fees": [],
+			"not_before": nb.to_consensus_u32(),
+			"attestation": hex(att.as_ref()),
+			"state": "released",
+			"unlock_hash": hex(&[0x55; 32]),
+			"returned": false,
+			"forfeits": [],
+		});
+		let entry = json!({
+			"leaf_id": ex_id,
+			"given": [
+				{"participation": pjson},
+				{"transfer": {
+					"transfer_id": "tr-exited-fill",
+					"checkpoint_value": cpv.to_string(),
+					"checkpoint_sig": hex(cp_sig.as_ref()),
+					"state": "signed",
+				}},
+			],
+		});
+		w.restore_given(&ex_id, &entry, &ex_valid, now, &BTreeMap::new()).unwrap();
+		assert_eq!(w.store.coin(&ex_id).unwrap().unwrap().state, "exited",
+			"restore_given and restore_participation must preserve exited state on fill_spent coins");
+
+		// Part (c): `held_fill_spender` early hit repairs a `live` coin while
+		// preserving `exited`.
+		w.store.set_coin_state(&fx.taker_1_id, "live", "").unwrap();
+		assert_eq!(w.held_fill_spender(&fx.taker_1_id, &fx.taker_1_nonce, now).unwrap().as_deref(), Some(fx.rest_1_id.as_str()));
+		assert_eq!(w.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent");
+		assert_eq!(w.held_fill_spender(&ex_id, &[0xf8; 32], now).unwrap().as_deref(), Some(fx.rest_1_id.as_str()));
+		assert_eq!(w.store.coin(&ex_id).unwrap().unwrap().state, "exited");
+
+		// Part (d): Unreachable node during unindexed fill backfill must NOT fail
+		// `restore_history_within`.
+		let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let dead_node_url = format!("http://{}/", closed_listener.local_addr().unwrap());
+		drop(closed_listener);
+		let order_pk = w.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		let rest_2_rec = CoinRecord::from_bytes(&fx.rest_2_bytes).unwrap();
+		let rest_2_row = w.row(&rest_2_rec, &w.checked_as_held(&rest_2_rec, &order_pk, &fx.order_nonce, now).unwrap(), "live", "").unwrap();
+
+		let mut w_dead = test_wallet(&server, &dead_node_url, genesis, op);
+		*w_dead.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w_dead.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w_dead.store.put_coin(&rest_2_row).unwrap();
+		w_dead.store.use_nonce(&fx.order_nonce, &fx.rest_2_id).unwrap();
+		assert!(!w_dead.store.has_fill_spends_by(&fx.rest_2_id).unwrap());
+		assert!(w_dead.restore_history_within(None).unwrap().is_none(),
+			"node error during unindexed fill backfill must not fail restore_history_within");
+	}
+
+	/// A non-superseded `lost` coin in `restore_given` served with an unsigned
+	/// transfer must stay `lost` (never `sending`), whereas a valid owner-signed
+	/// `"signed"` transfer must mark it `spent` so `can_revive_lost_coin` can no
+	/// longer revive it. Also verifies `catch_up_due` ignores a `pass_retry_after`
+	/// further in the future than `CATCH_UP_EVERY` (backwards clock jump).
+	#[test]
+	fn restore_given_marks_revivable_lost_spent_on_signed_transfer_and_clamps_pass_retry_after() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+
+		let lost_nonce = [0x61; 32];
+		let (lost_id, lost_rec, _le, lost_tx) = make_board_coin(genesis, op, asset, lost_nonce, [0x62; 32], 150_000);
+		let sup_nonce = [0x63; 32];
+		let (sup_id, sup_rec, _se, sup_tx) = make_board_coin(genesis, op, asset, sup_nonce, [0x64; 32], 151_000);
+		let (repl_id, repl_rec, _re, repl_tx) = make_board_coin(genesis, op, asset, sup_nonce, [0x65; 32], 152_000);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![lost_tx, sup_tx, repl_tx])), asset);
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		))));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+
+		// Set up a revivable (non-superseded) `lost` coin.
+		let lost_pk = w.keys.leaf_xonly(&lost_nonce).unwrap();
+		w.store.put_nonce(&lost_nonce, &lost_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&lost_rec).unwrap(), &lost_id, "mailbox").unwrap();
+		w.store.set_coin_state(&lost_id, "lost", "dropped round").unwrap();
+		assert!(w.store.can_revive_lost_coin(&w.store.coin(&lost_id).unwrap().unwrap()).unwrap());
+
+		// Set up a superseded `lost` coin.
+		let sup_pk = w.keys.leaf_xonly(&sup_nonce).unwrap();
+		w.store.put_nonce(&sup_nonce, &sup_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&sup_rec).unwrap(), &sup_id, "mailbox").unwrap();
+		w.store.set_coin_state(&sup_id, "given", "participation").unwrap();
+		w.store.wait_on_nonce(&sup_nonce).unwrap();
+		w.accept_coin(&unhex(&repl_rec).unwrap(), &repl_id, "mailbox").unwrap();
+		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost");
+		assert!(w.store.is_coin_superseded(&sup_id).unwrap());
+
+		let build_transfer_entry = |w: &Wallet, cid: &str, nonce: [u8; 32], tid: &str, tstate: &str| -> (ValidCoin, Value) {
+			let kp = w.keys.leaf(&nonce).unwrap();
+			let pk = kp.x_only_public_key().0;
+			let row = w.store.coin(cid).unwrap().unwrap();
+			let valid = w.checked_as_held(&Wallet::record_of(&row).unwrap(), &pk, &nonce, now).unwrap().valid;
+			let cpv = valid.value;
+			let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(valid.clone(), cpv)], outputs: vec![] };
+			let cp_sig = super::super::wallet::sign(&kp, &plan.checkpoint_message(0).unwrap().digest);
+			let entry = json!({
+				"leaf_id": cid,
+				"given": [{
+					"transfer": {
+						"transfer_id": tid,
+						"checkpoint_value": cpv.to_string(),
+						"checkpoint_sig": hex(cp_sig.as_ref()),
+						"state": tstate,
+					}
+				}],
+			});
+			(valid, entry)
+		};
+
+		// 1. Unsigned (`pending`) transfer on revivable `lost` coin leaves it `lost`.
+		let (lost_valid, unsigned_entry) = build_transfer_entry(&w, &lost_id, lost_nonce, "tr-lost-unsigned", "pending");
+		w.restore_given(&lost_id, &unsigned_entry, &lost_valid, now, &BTreeMap::new()).unwrap();
+		assert_eq!(w.store.coin(&lost_id).unwrap().unwrap().state, "lost",
+			"unsigned transfer must not turn a lost coin into sending");
+		assert!(w.store.can_revive_lost_coin(&w.store.coin(&lost_id).unwrap().unwrap()).unwrap());
+
+		// 2. Co-signed (`signed`) transfer on revivable `lost` coin marks it `spent`,
+		//    so `can_revive_lost_coin` can no longer revive it.
+		let (_, signed_entry) = build_transfer_entry(&w, &lost_id, lost_nonce, "tr-lost-signed", "signed");
+		w.restore_given(&lost_id, &signed_entry, &lost_valid, now, &BTreeMap::new()).unwrap();
+		let lost_after = w.store.coin(&lost_id).unwrap().unwrap();
+		assert_eq!(lost_after.state, "spent",
+			"co-signed transfer on a revivable lost coin must mark it spent");
+		assert_eq!(lost_after.spent_by.as_deref(), Some("transfer tr-lost-signed"));
+		assert!(!w.store.can_revive_lost_coin(&lost_after).unwrap(),
+			"spent coin must not be revivable by can_revive_lost_coin");
+
+		// 3. Co-signed transfer on a superseded `lost` coin leaves it untouched (`lost`).
+		let (sup_valid, sup_signed_entry) = build_transfer_entry(&w, &sup_id, sup_nonce, "tr-sup-signed", "signed");
+		w.restore_given(&sup_id, &sup_signed_entry, &sup_valid, now, &BTreeMap::new()).unwrap();
+		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost",
+			"superseded dead terminal coin must skip co-signed transfer arm");
+
+		// 4. `catch_up_due` ignores a `pass_retry_after` further in the future than
+		//    `CATCH_UP_EVERY` (simulating a backwards wall-clock jump), while still
+		//    honoring a `pass_retry_after` within `CATCH_UP_EVERY`.
+		w.store.set_meta(CAUGHT_UP, "0").unwrap();
+		let now_u = unix_now();
+		let mut read = w.catch_up_read().unwrap();
+		read.pass_retry_after = Some(now_u.saturating_add(CATCH_UP_EVERY as u64 + 3_600));
+		w.keep_catch_up_read(&read).unwrap();
+		assert!(w.catch_up_due().unwrap(),
+			"catch_up_due must ignore pass_retry_after further ahead than CATCH_UP_EVERY");
+
+		read.pass_retry_after = Some(now_u.saturating_add(60));
+		w.keep_catch_up_read(&read).unwrap();
+		assert!(!w.catch_up_due().unwrap(),
+			"catch_up_due must honor pass_retry_after within CATCH_UP_EVERY");
 	}
 
 	/// Encode a minimal valid SeqLN BOLT11 invoice readable by `parse_invoice`.

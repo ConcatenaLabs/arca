@@ -154,29 +154,78 @@ store still draws its own nonces, and the payment name hands out the receive
 requests of every store, so a coin paid to another store's request reaches
 this store's mailbox under a nonce it never drew. When the key the mnemonic
 derives from that nonce is the coin's owner key, the mailbox read takes it at
-once, without waiting for the ten minutes: it asks the operator for that leaf
-by its id (`leaf_data` with `leaf_ids`, past the catch-up's settled cursor)
-and takes it as the catch-up does, every check a restore makes and how it was
+once, without waiting for the ten minutes: it asks the operator for those leaves
+by their ids (`leaf_data` with `leaf_ids`, past the catch-up's settled cursor —
+one `leaf_data` request per id chunk of `info.leaf_data.leaf_ids`)
+and takes them as the catch-up does, every check a restore makes and how each was
 given up included, so a coin the other store spent already is taken and given
-up in the same read, counted nowhere. The change of a payment another store
-made reaches the mailbox key the same way, so the read that takes it also
-gives up the coin that payment spent, which the change's record names. Such a coin is answered with the coins
-accepted, `from` `another store`, and what the read did is under
-`from_other_stores`. A coin the operator does not serve to the mailbox key yet
-is refused ("a coin for owner nonce …, which this wallet never drew") and
-asked for by id again at the next catch-ups; from an operator that reads no
-leaves by id (`info.leaf_data` zero) it is refused the same way and the next
-`sync` catches up at once. A coin of another mnemonic, whose owner key the
-nonce does not give, is refused as ever. A restore that stops at an error keeps what it took
-before it and says so; `restore` takes the rest once the cause is gone. A
-take whose round is held for its takes' forfeits is restored from the round
-the take's status serves, as `sync` reads it, and its forfeits handed over
-by the restored wallet. It reads
-every leaf the server serves to the mailbox key (`leaf_data`, a page at a
-time, each page past the cursor it asked from and naming a next cursor past
-every leaf it holds, at most a thousand pages, `LEAF_DATA_PAGES`: a server
-that serves pages without end is read no further, and the restore says so in
-`note`) and takes the operator's word for nothing it can check:
+up in the same read, counted nowhere. One key, one coin is enforced locally in
+the wallet regardless of whether the operator enforces `key_reused`: any second
+distinct coin under an owner key the store already holds (within a batch or
+across syncs) is refused, with two strict protocol exceptions that never leave
+two spendable coins under one key — a resting order resting again after a fill
+(`FillLeaf::Rest`, accepted across devices regardless of local nonce purpose
+only when it is the unique maximum among valid same-key candidates in the batch
+and any persisted 24-hour conflict group for that key, and its verified fill
+lineage explicitly spends every other candidate, every spendable coin already
+held under that key, and the nonce's current `leaf_id`, retargeting the nonce
+and atomically recording and marking every spent ancestor order and ancestor
+fill input `spent` so later-arriving ancestor inputs also land `spent`;
+incomparable sibling remainders leave any held coin untouched and are recorded
+as passing conflicts persisted across catch-up pages, while non-rest coins in a
+mixed conflict group are permanently refused and a single-use refusal on a
+unique maximum is recorded only on that maximum), and a replacement leaf under a
+reopened `pending` nonce (`wait_on_nonce`, accepted only when every existing
+coin under that key is non-spendable: `lost`, `given`, `forfeited`, `spent`, or
+`exited`, atomically marking every predecessor under that key durably superseded
+and any `given` or `forfeited` predecessor `lost` so standing-round or
+participation recovery never revives it or inserts a followed forfeit) — while
+the operator's `key_reused` check prevents a second leaf under one key from
+being issued in the first place. The change of a payment another store made
+reaches the mailbox key the same way, so the read that takes it also gives up
+the coin that payment spent, which the change's record names. Such a coin is
+answered with the coins accepted, `from` `another store`, and what the read did
+is under `from_other_stores`. A coin the operator does not serve to the mailbox
+key yet, or whose by-id take or `leaf_data` read fails for a passing reason
+(node or operator unreachable, base not yet seen, head not yet acknowledged,
+newer record format this build does not read, published tree mismatch or rebuild
+failure, leaf-validation or authorisation-time error, non-batch leaf served
+without its record, incomparable sibling resting-order conflict, batch-level
+foreign keeper acknowledgement in `info`, or transient operator error), is
+refused once, recorded in the bounded 24-hour `untaken` set (up to 256 ids,
+where low-priority catch-up entries never evict active prompt-retry entries, a
+new mailbox by-id retry evicts the oldest active prompt-retry entry with the
+fewest retries remaining if all slots hold active prompt retries while retaining
+evicted ids in a bounded 24-hour suppression set, and unowned record-less batch
+stubs without a passing miss on the same id are not inserted), and retried
+promptly on subsequent syncs (for a bounded number of prompt retries before
+the ten-minute catch-up, with batch-level foreign keeper acknowledgements in
+`info` queued directly on the ten-minute cadence without prompt retries); a
+permanently refused leaf (decode failure, wrong owner, mismatched `leaf_id`, bad
+preimage, final sweep past expiry, key reuse, non-rest coin in a mixed
+resting-order conflict, or an entry carrying a foreign keeper acknowledgement,
+evaluated per entry without condemning honest peers in the same batch) is
+remembered in the bounded 24-hour `refused` set (up to 256 ids) and neither
+retried nor re-opened for catch-up. While an earlier mailbox message waits for
+its keepers' acknowledgements and pins the mailbox cursor, later coins of
+another store already recorded in `untaken`, evicted from `untaken`, or in
+`refused` (each held for 24 hours) are skipped on subsequent mailbox reads
+without re-asking the operator, repeating refusal logs, churning the queue, or
+reopening the catch-up gate. From an operator that reads no leaves by id
+(`info.leaf_data` zero), a newly seen coin of another store is refused once,
+recorded as untaken, and opens the catch-up gate once so the next `sync` catches
+up at once; once catch-up permanently refuses a leaf, it is recorded in
+`refused` and subsequent mailbox reads do not reopen catch-up. A coin of another
+mnemonic, whose owner key the nonce does not give, is refused as ever. A restore
+that stops at an error keeps what it took before it and says so; `restore` takes
+the rest once the cause is gone. A take whose round is held for its takes'
+forfeits is restored from the round the take's status serves, as `sync` reads
+it, and its forfeits handed over by the restored wallet. It reads every leaf the
+server serves to the mailbox key (`leaf_data`, a page at a time, each page past
+the cursor it asked from and naming a next cursor past every leaf it holds, at
+most a thousand pages, `LEAF_DATA_PAGES`: a server that serves pages without end
+is read no further, and the restore says so in `note`) and takes the operator's
+word for nothing it can check:
 
 - the keeper set the operator names is pinned only when a head of its
   signer's record that it shows comes with the acknowledgements of as many of
@@ -2487,7 +2536,7 @@ registry for both commands.
 | `receive [--asset A] [--amount N]` | A single-use receive request (`arca:…`): a fresh key and owner nonce, the wallet's mailbox, the exit delay asked for, the template it asks for when it is `vtxo-2` (`leaf-template`), the coin record formats the wallet reads (`reads`; a sender pays a request without it only from coins of format 1), the wallet's channels that can be paid now (`channels`, by asset; in the asset named, when one is), and the median time it lapses at (`until`, 27 days on). A request naming an asset the operator does not serve is refused |
 | `forget-request OWNER` | Stops waiting for a payment to the unpaid receive request of key `OWNER` (as `sync`'s `schedule.receive_requests` lists it): it lapses now and no longer holds the schedule; a coin paid to it is still read by any later `sync`. `forget-request restored` ends the hold a restore puts on the schedule for requests handed out before it |
 | `send REQUEST [--amount N] [--asset A] [--route any\|channel\|leaf]` | Pays a receive request or a channel code: over the wallet's channel into the receiver's when the text names one in the asset and the wallet's can pay it (see Channel leaves); otherwise a receive request out of round, unless it has lapsed: the coins of the asset (those furthest from their exit date first), each into a checkpoint, and the reassignment into the receiver's leaf and the change. For a coin resting on a lowest node with RECLAIM-D the wallet also signs the delegation of its release to every output's owner key, so the operator can reclaim that node once the coins' holders refresh; never for an order resting again after a fill, whose key is the order's and has delegated. The server co-signs and posts the coins to the mailboxes. `route` in the answer says which |
-| `mailbox` | Reads the mailbox and validates every coin in it: the mailbox of the wallet's mailbox key and of the key of every receive request still waiting, all together, so from an operator that publishes `mailbox_reads` in its `info` a read costs a challenge and a request for each 200 keys however many requests wait, and from one that does not, each key is read alone (`mailbox_read`); each is kept or refused with its reason, and one refused for a passing reason (what it rests on not on the chain now, during a rollback, or the node not answering) is kept aside as `waiting` and checked again on every read; so is one whose record is of a format, template or template version this build does not read (`unread`), whose bytes are kept so that a later version of the wallet takes it. Once for each set of record formats the wallet reads, and so on its first sync after an update that reads a new one, the wallet reads every mailbox again from its start up to where it had read, at most ten pages a sync and the rest at the next, with the read's own cursor left where it was: it takes each coin an earlier version could not read, passes over every coin it holds or held and every notice, and says so in `note`, so a coin paid while the wallet was too old to read it shows without a `restore`. A coin read again that the wallet holds already is shown apart (`already_held`), never as taken, and when its record is the very one the wallet holds it is answered from the store without reading the chain again (every re-check reads a held coin against the chain); the read's cursor never moves back (a message at or before what was read is not read again, a page with nothing past it ends the read, and one read takes at most a hundred pages of a key, `MAILBOX_PAGES`, the rest left to the next, each said in `note`); a second record of such a coin, whose checks all pass, with other checkpoint values (the operator co-signed two checkpoint values for one coin) is kept with the wallet's refusals as evidence and reported, the coin held as it was. A coin paid to a receive request another store of the mnemonic handed out is taken in the same read, asked of the operator by its id and checked as the catch-up checks it (`from`: `another store`, the read's take under `from_other_stores`; see the stores of one mnemonic above) |
+| `mailbox` | Reads the mailbox and validates every coin in it: the mailbox of the wallet's mailbox key and of the key of every receive request still waiting, all together, so from an operator that publishes `mailbox_reads` in its `info` a read costs a challenge and a request for each 200 keys however many requests wait, and from one that does not, each key is read alone (`mailbox_read`); each is kept or refused with its reason, and one refused for a passing reason (what it rests on not on the chain now, during a rollback, or the node not answering) is kept aside as `waiting` and checked again on every read; so is one whose record is of a format, template or template version this build does not read (`unread`), whose bytes are kept so that a later version of the wallet takes it. Once for each set of record formats the wallet reads, and so on its first sync after an update that reads a new one, the wallet reads every mailbox again from its start up to where it had read, at most ten pages a sync and the rest at the next, with the read's own cursor left where it was: it takes each coin an earlier version could not read, passes over every coin it holds or held and every notice, and says so in `note`, so a coin paid while the wallet was too old to read it shows without a `restore`. A coin read again that the wallet holds already is shown apart (`already_held`), never as taken, and when its record is the very one the wallet holds it is answered from the store without reading the chain again (every re-check reads a held coin against the chain); the read's cursor never moves back (a message at or before what was read is not read again, a page with nothing past it ends the read, and one read takes at most a hundred pages of a key, `MAILBOX_PAGES`, the rest left to the next, each said in `note`); a second record of such a coin, whose checks all pass, with other checkpoint values (the operator co-signed two checkpoint values for one coin) is kept with the wallet's refusals as evidence and reported, the coin held as it was. A coin paid to a receive request another store of the mnemonic handed out is taken in the same read, asked of the operator by its id (one `leaf_data` request per id chunk of `info.leaf_data.leaf_ids`) and checked as the catch-up checks it (`from`: `another store`, the read's take under `from_other_stores`; single-use owner keys are enforced locally regardless of operator `key_reused` with strict `FillLeaf::Rest` predecessor-spend and reopened-nonce non-spendable replacement rules, passing by-id failures are retried promptly on subsequent syncs in a bounded 24-hour `untaken` set that protects active prompt retries, foreign keeper acknowledgements are refused per entry without condemning honest batch peers, and leaves already tracked in `untaken` or the 24-hour `refused` set are skipped while an earlier unacknowledged message holds the cursor back; see the stores of one mnemonic above) |
 | `lightning pay INVOICE [--asset A] [--max-fee-ppm N] [--timeout T] [--wait S] [--leaf L ...]` | Pays a BOLT11 invoice out of the wallet's coins in its asset (see Paying and receiving over Lightning), or out of the coins `--leaf` names alone, each one the wallet can pay from now or the payment is refused before anything is signed: the coins given up, the margins, the change, the transfer, and the payment as it stands after `--wait` seconds (`paid` with its preimage, `returned`, or `paying`, followed by `sync`) |
 | `lightning payments` | Every payment over Lightning the wallet made, by payment hash: the invoice, asset, amount, fee, the `htlc-1` leaf, its state and its preimage or reason |
 | `lightning receive ASSET AMOUNT [--description D] [--max-fee-ppm N] [--hash H]` | An invoice for `AMOUNT` of `ASSET` paid into a leaf of the wallet's own (see Paying and receiving over Lightning): the invoice, its payment hash, the fee and what the leaf will hold; `sync` claims the leaf once the wallet holds it. With `--hash`, under a hash the wallet did not make, the leaf claimed once its preimage reaches the wallet (`hash_given`). `btc` for native BTC: an invoice for `AMOUNT` satoshis on the Bitcoin ark wallet, which `lightning claim` then claims (see The Bitcoin side) |

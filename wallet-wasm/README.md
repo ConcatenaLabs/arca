@@ -240,7 +240,32 @@ without reads past a settled cursor). A coin paid to a receive request
 another store of the mnemonic handed out (the payment name hands out the
 requests of every store) does not wait for a catch-up: `mailbox`, and the
 mailbox step of `sync`, takes it in the same read, asked of the operator by its
-id and checked as the catch-up checks it, answered in `accepted` with `from`
+id (one `leaf_data` request per id chunk of `info.leaf_data.leaf_ids`) and
+checked as the catch-up checks it — enforcing single-use owner keys locally
+regardless of operator `key_reused` (allowing only a `FillLeaf::Rest` remainder
+that is the unique maximum among valid same-key candidates in the batch and any
+persisted 24-hour conflict group for that key, explicitly spending every other
+candidate, every spendable coin already held under that key, and the nonce's
+current `leaf_id` while atomically recording and marking every spent ancestor
+order and ancestor fill input `spent` so later-arriving ancestor inputs also
+land `spent`, treating incomparable sibling remainders as passing conflicts
+persisted across pages while permanently refusing non-rest coins in a mixed
+conflict group and recording a single-use refusal only on a failing unique
+maximum; and reopened-nonce replacements whose prior coins are non-spendable,
+atomically marking every predecessor under that key durably superseded and any
+`given` or `forfeited` predecessor `lost` so standing-round or participation
+recovery never revives it or inserts a followed forfeit),
+retrying passing by-id failures promptly on subsequent syncs within a bounded
+24-hour `untaken` set where low-priority catch-up entries never evict active
+prompt retries and a new mailbox by-id retry evicts the oldest active
+prompt-retry entry with the fewest retries remaining when all slots hold active
+prompt retries (remembering evicted ids in a bounded 24-hour suppression set so
+a pinned mailbox cursor does not re-ask and churn the queue), isolating
+per-entry foreign keeper acknowledgements from honest batch peers (and queuing
+innocent ids in `untaken` on the regular catch-up cadence without prompt retry
+spin on a batch-level foreign keeper acknowledgement in `info`), and skipping
+already-tracked `untaken`, evicted, or 24-hour `refused` leaves while an earlier
+unacknowledged message pins the cursor — answered in `accepted` with `from`
 `"another store"`. With
 `"deposits": false` it leaves out the watchtowers' step too, which the program
 runs next as the command `deposits`: a program that answers others from the

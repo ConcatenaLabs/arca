@@ -130,6 +130,8 @@ CREATE TABLE IF NOT EXISTS forfeit (
 CREATE TABLE IF NOT EXISTS refusal (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, what TEXT NOT NULL, reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS signer_seen (entry INTEGER PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS coin_entry (leaf_id TEXT PRIMARY KEY, entry INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS fill_spent (spent_leaf_id TEXT PRIMARY KEY, by_leaf_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS fill_indexed (by_leaf_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS plan (
 	id TEXT PRIMARY KEY,
 	coin TEXT NOT NULL,
@@ -718,6 +720,110 @@ impl Store {
 		t.map(Self::to_nonce).transpose()
 	}
 
+	/// The nonce row owning `owner_key`, if the store holds one.
+	pub fn nonce_by_owner_key(&self, owner_key: &[u8; 32]) -> Result<Option<NonceRow>, Error> {
+		let t = self.conn.query_row("SELECT nonce, owner_key, purpose, state, leaf_id FROM nonce WHERE owner_key = ?1",
+			params![&owner_key[..]], Self::nonce_row).optional().map_err(db)?;
+		t.map(Self::to_nonce).transpose()
+	}
+
+	/// `(leaf_id, state)` of every coin the store already holds under
+	/// `owner_key`, apart from `leaf_id`.
+	pub fn other_coins_for_owner_key(&self, owner_key: &[u8; 32], leaf_id: &str) -> Result<Vec<(String, String)>, Error> {
+		let mut st = self.conn.prepare(
+			"SELECT c.leaf_id, c.state FROM coin c JOIN nonce n ON c.owner_nonce = n.nonce \
+			 WHERE n.owner_key = ?1 AND c.leaf_id != ?2 ORDER BY c.created_at",
+		).map_err(db)?;
+		let rows = st.query_map(params![&owner_key[..], leaf_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+			.map_err(db)?.collect::<Result<Vec<_>, _>>().map_err(db)?;
+		Ok(rows)
+	}
+
+	/// Marks every earlier coin under `owner_key` (other than `new_leaf_id`) as
+	/// durably superseded in the current transaction, transitioning any `given`
+	/// or `forfeited` predecessor to `lost`, so accepting a replacement coin
+	/// under a reopened `pending` nonce can never leave a predecessor that a
+	/// voided participation, exit, or standing-round follow could later revive
+	/// to `live` or `pending`.
+	pub fn supersede_reopened_nonce_coins(&self, owner_key: &[u8; 32], new_leaf_id: &str) -> Result<(), Error> {
+		let note = format!("superseded by replacement coin {} under reopened nonce", new_leaf_id);
+		for (prev_id, prev_state) in self.other_coins_for_owner_key(owner_key, new_leaf_id)? {
+			if matches!(prev_state.as_str(), "given" | "forfeited") {
+				self.set_coin_state(&prev_id, "lost", &note)?;
+			}
+			self.set_meta(&superseded_coin_key(&prev_id), new_leaf_id)?;
+		}
+		Ok(())
+	}
+
+	/// Whether `leaf_id` was permanently superseded by a replacement coin under
+	/// a reopened nonce.
+	pub fn is_coin_superseded(&self, leaf_id: &str) -> Result<bool, Error> {
+		Ok(self.meta(&superseded_coin_key(leaf_id))?.is_some())
+	}
+
+	/// Whether a `lost` coin may be revived to `live` or `pending` without
+	/// reviving a permanently superseded or fill-spent coin or creating two
+	/// spendable coins under one owner key.
+	pub fn can_revive_lost_coin(&self, coin: &CoinRow) -> Result<bool, Error> {
+		if coin.state != "lost" || self.is_coin_superseded(&coin.leaf_id)? || self.fill_spent_by(&coin.leaf_id)?.is_some() {
+			return Ok(false);
+		}
+		if let Some(n) = self.nonce(&coin.owner_nonce)? {
+			if n.leaf_id.as_deref().is_some_and(|id| id != coin.leaf_id) {
+				return Ok(false);
+			}
+			for (_, state) in self.other_coins_for_owner_key(&n.owner_key, &coin.leaf_id)? {
+				if !matches!(state.as_str(), "lost" | "spent" | "exited") {
+					return Ok(false);
+				}
+			}
+		}
+		Ok(true)
+	}
+
+	/// Persists that each leaf id in `spent_ids` is spent by the verified fill
+	/// lineage of `by_leaf_id`, so any ancestor input arriving later lands
+	/// `spent` atomically rather than `live`.
+	pub fn record_fill_spends(&self, spent_ids: &[String], by_leaf_id: &str) -> Result<(), Error> {
+		if spent_ids.is_empty() {
+			return Ok(());
+		}
+		for sid in spent_ids {
+			self.conn.execute(
+				"INSERT OR IGNORE INTO fill_spent (spent_leaf_id, by_leaf_id) VALUES (?1, ?2)",
+				params![sid, by_leaf_id],
+			).map_err(db)?;
+		}
+		self.conn.execute(
+			"INSERT OR IGNORE INTO fill_indexed (by_leaf_id) VALUES (?1)",
+			params![by_leaf_id],
+		).map_err(db)?;
+		Ok(())
+	}
+
+	/// Returns the fill coin id recorded as spending `leaf_id`, if any.
+	pub fn fill_spent_by(&self, leaf_id: &str) -> Result<Option<String>, Error> {
+		self.conn.query_row(
+			"SELECT by_leaf_id FROM fill_spent WHERE spent_leaf_id = ?1",
+			params![leaf_id],
+			|r| r.get::<_, String>(0),
+		).optional().map_err(db)
+	}
+
+	/// Whether fill coin `by_leaf_id` has already been indexed in `fill_indexed`
+	/// or `fill_spent`.
+	pub fn has_fill_spends_by(&self, by_leaf_id: &str) -> Result<bool, Error> {
+		self.conn.query_row(
+			"SELECT 1 FROM fill_indexed WHERE by_leaf_id = ?1 \
+			 UNION ALL \
+			 SELECT 1 FROM fill_spent WHERE by_leaf_id = ?1 \
+			 LIMIT 1",
+			params![by_leaf_id],
+			|_| Ok(()),
+		).optional().map(|r| r.is_some()).map_err(db)
+	}
+
 	/// When nonce `nonce` was stored, in seconds since the epoch.
 	pub fn nonce_created_at(&self, nonce: &[u8; 32]) -> Result<Option<i64>, Error> {
 		self.conn.query_row("SELECT created_at FROM nonce WHERE nonce = ?1", params![&nonce[..]], |r| r.get::<_, i64>(0))
@@ -740,13 +846,14 @@ impl Store {
 		Ok(())
 	}
 
-	/// The coin a resting order's nonce names now: the order resting again
-	/// after a fill, under the order's own key.
+	/// Retargets a used nonce to `leaf_id`: a resting order resting again
+	/// after a fill (`FillLeaf::Rest`), under the order's own key, once the
+	/// caller has verified the fill spends its predecessor coin.
 	pub fn move_nonce(&self, nonce: &[u8; 32], leaf_id: &str) -> Result<(), Error> {
-		let n = self.conn.execute("UPDATE nonce SET leaf_id = ?2 WHERE nonce = ?1 AND state = 'used' AND purpose = 'resting order'",
+		let n = self.conn.execute("UPDATE nonce SET leaf_id = ?2 WHERE nonce = ?1 AND state = 'used'",
 			params![&nonce[..], leaf_id]).map_err(db)?;
 		if n != 1 {
-			return Err(Error::Refused(format!("the owner nonce {} is no resting order's", super::chain::hex(nonce))));
+			return Err(Error::Refused(format!("the owner nonce {} is not in use", super::chain::hex(nonce))));
 		}
 		Ok(())
 	}
@@ -1505,6 +1612,10 @@ impl Store {
 			},
 		}
 	}
+}
+
+fn superseded_coin_key(leaf_id: &str) -> String {
+	format!("superseded_coin_{}", leaf_id)
 }
 
 #[cfg(test)]
