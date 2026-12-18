@@ -584,3 +584,115 @@ async fn a_receive_never_claimed_in_a_batch_without_a_sweep_comes_back_at_the_ho
 		let _ = p.join();
 	}
 }
+
+/// An early-posted preimage on an external (node-held) Lightning receive:
+/// while the participation is `pending` or `issued`, the node's hold invoice
+/// stays `accepted` (never `settled`) and `preimage` is omitted from status;
+/// upon release it promotes to `claimed`, settles on the node, and serves
+/// `preimage`. If instead the participation is voided, `holdinvoicelookup`
+/// becomes `cancelled` (never `settled`) and `early_preimage` is cleared.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_preimage_on_a_node_held_receive_settles_only_after_release() {
+	let Some(g) = gateway("an_early_preimage_on_a_node_held_receive_settles_only_after_release", tune).await else { return };
+	let x = g.r.x;
+	let post = |g: &Gateway, hash: &[u8; 32], pre: &[u8; 32]| g.r.http.post("lightning_preimage", &json!({"payment_hash": hex(hash),
+		"preimage": hex(pre)}));
+
+	// Case 1: early post while pending & issued -> stays accepted on node ->
+	// promotes and settles on release.
+	let (o0, p0) = (channel_balance(&g.ox, x), channel_balance(&g.px, x));
+	let w = Receiving::new(x, 100_000);
+	let r = w.ask(&g).ok();
+	let paying = pay(&g.px, r["invoice"].as_str().unwrap());
+	let (http, h) = (g.r.http.clone(), hex(&w.hash));
+	g.r.wait("the payment held", || http.post("lightning_receive_status", &json!({"payment_hash": h})).json["state"] == "accepted").await;
+	assert_eq!(status(&g, &w.hash)["held_by"], "node");
+
+	let early = post(&g, &w.hash, &w.preimage).ok();
+	assert_eq!((early["state"].as_str(), early["preimage"].as_str()), (Some("accepted"), None));
+	let row = g.r.server.store.receive(&w.hash).await.unwrap().unwrap();
+	assert_eq!(row.early_preimage, Some(w.preimage));
+	assert!(row.preimage.is_none());
+	g.r.server.receives.pass().await.unwrap();
+	let hold = g.ox.ok("holdinvoicelookup", json!({ "payment_hash": hex(&w.hash) }));
+	assert_eq!(hold["state"], "accepted", "node hold must stay accepted while pending: {}", hold);
+	assert!(!paying.is_finished(), "payer must stay pending before release");
+
+	// Round confirms (participation `issued`): still held privately, node still `accepted`.
+	let built = g.r.server.rounds.run_round_of(x).await.unwrap().expect("a round");
+	g.r.produce().await;
+	g.r.bury().await;
+	round_final(&g.r, &built.tx.txid()).await;
+	let issued_post = post(&g, &w.hash, &w.preimage).ok();
+	assert_eq!((issued_post["state"].as_str(), issued_post["preimage"].as_str()), (Some("accepted"), None));
+	g.r.server.receives.pass().await.unwrap();
+	let hold = g.ox.ok("holdinvoicelookup", json!({ "payment_hash": hex(&w.hash) }));
+	assert_eq!(hold["state"], "accepted", "node hold must stay accepted while issued: {}", hold);
+	assert!(!paying.is_finished(), "payer must stay pending while issued");
+
+	// Release the leaf: status promotes to `claimed` and spawns background settlement.
+	let (held, _, round) = take_leaf(&g, &w).await;
+	let (http, h) = (g.r.http.clone(), hex(&w.hash));
+	g.r.wait("promoted and settled on node", || {
+		let st = http.post("lightning_receive_status", &json!({"payment_hash": h})).json;
+		st["state"] == "claimed" && st["settled"] == true
+	}).await;
+	let st = status(&g, &w.hash);
+	assert_eq!(st["preimage"].as_str(), Some(hex(&w.preimage).as_str()));
+	let hold = g.ox.ok("holdinvoicelookup", json!({ "payment_hash": hex(&w.hash) }));
+	assert_eq!(hold["state"], "settled", "node hold must settle after release: {}", hold);
+	let row = g.r.server.store.receive(&w.hash).await.unwrap().unwrap();
+	assert_eq!(row.preimage, Some(w.preimage));
+	assert!(row.early_preimage.is_none());
+
+	let paid = paying.join().unwrap().unwrap();
+	assert_eq!((paid["status"].as_str(), paid["payment_preimage"].as_str()), (Some("complete"), Some(hex(&w.preimage).as_str())));
+	let served_pre: [u8; 32] = unhex(st["preimage"].as_str().unwrap()).try_into().unwrap();
+	let (claim, _, _) = claim_body(&g, &w, &held, &round, &served_pre);
+	let claimed = g.r.http.post("lightning_receive_claim", &claim).ok();
+	assert!(claimed["cosigned"]["transfer_id"].is_string(), "{}", claimed);
+	g.r.wait("the channel settled on both sides", || {
+		settled_balance(&g.ox, x) == o0 + w.amount && settled_balance(&g.px, x) == p0 - w.amount
+	}).await;
+
+	// Case 2: early post while pending -> participation voided ->
+	// `holdinvoicelookup` becomes `cancelled` (never `settled`), `early_preimage` cleared.
+	let p1 = settled_balance(&g.px, x);
+	let w2 = Receiving::new(x, 100_000);
+	let r2 = w2.ask(&g).ok();
+	let paying2 = pay(&g.px, r2["invoice"].as_str().unwrap());
+	let (http, h2) = (g.r.http.clone(), hex(&w2.hash));
+	g.r.wait("second payment held", || http.post("lightning_receive_status", &json!({"payment_hash": h2})).json["state"] == "accepted").await;
+	assert_eq!(status(&g, &w2.hash)["held_by"], "node");
+
+	let early2 = post(&g, &w2.hash, &w2.preimage).ok();
+	assert_eq!((early2["state"].as_str(), early2["preimage"].as_str()), (Some("accepted"), None));
+	let hold2 = g.ox.ok("holdinvoicelookup", json!({ "payment_hash": hex(&w2.hash) }));
+	assert_eq!(hold2["state"], "accepted", "node hold must stay accepted while pending: {}", hold2);
+	let row2 = g.r.server.store.receive(&w2.hash).await.unwrap().unwrap();
+	assert_eq!(row2.early_preimage, Some(w2.preimage));
+	assert!(row2.preimage.is_none());
+
+	let timeout2 = status(&g, &w2.hash)["timeout"].as_u64().unwrap() as u32;
+	let target = timeout2.saturating_sub(2_000);
+	let cur = mtp(&g.r).to_consensus_u32();
+	if target > cur {
+		advance_mtp(&g.r, target - cur).await;
+		g.r.synced().await;
+	}
+	let (http, h2) = (g.r.http.clone(), hex(&w2.hash));
+	g.r.wait("voided node-held receive cancelled", || {
+		http.post("lightning_receive_status", &json!({"payment_hash": h2})).json["state"] == "cancelled"
+	}).await;
+	let paid2 = paying2.join().unwrap();
+	assert!(paid2.is_err(), "payer's payment must fail back when voided: {:?}", paid2);
+	let hold2 = g.ox.ok("holdinvoicelookup", json!({ "payment_hash": hex(&w2.hash) }));
+	assert_eq!(hold2["state"], "cancelled", "node hold must be cancelled, never settled: {}", hold2);
+	let st2 = status(&g, &w2.hash);
+	assert_eq!((st2["state"].as_str(), st2["settled"].as_bool(), st2["preimage"].as_str()), (Some("cancelled"), Some(false), None));
+	let row2 = g.r.server.store.receive(&w2.hash).await.unwrap().unwrap();
+	assert!(row2.early_preimage.is_none(), "early_preimage must be cleared on cancellation");
+	assert!(row2.preimage.is_none(), "preimage must remain None on cancellation");
+	g.r.wait("nothing left the payer's channel", || settled_balance(&g.px, x) == p1).await;
+	refused("a preimage after cancellation", post(&g, &w2.hash, &w2.preimage), "htlc");
+}

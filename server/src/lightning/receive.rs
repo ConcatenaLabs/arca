@@ -315,9 +315,71 @@ impl Receives {
 		MedianTime::from_consensus(tip.median_time as u32).map_err(|e| ReceiveError::Malformed(e.to_string()))
 	}
 
-	/// The payment for `hash`.
-	pub async fn status(&self, hash: &[u8; 32]) -> Result<Option<ReceiveRow>, StoreError> {
-		self.store.receive(hash).await
+	/// The payment for `hash`. If it is `accepted` with an early-posted
+	/// preimage and its participation is now `released` within the claim
+	/// deadline, promotes it to `claimed` and schedules resolution in the
+	/// background so callers observe the preimage with no tick delay and
+	/// without blocking on node calls.
+	pub async fn status(self: &Arc<Self>, hash: &[u8; 32]) -> Result<Option<ReceiveRow>, ReceiveError> {
+		let Some(r) = self.store.receive(hash).await? else { return Ok(None) };
+		if r.state != ReceiveState::Accepted || r.early_preimage.is_none() {
+			return Ok(Some(r));
+		}
+		let Some(pid) = r.participation_id else { return Ok(Some(r)) };
+		let Some(p) = self.store.participation(&pid).await? else { return Ok(Some(r)) };
+		if !matches!(p.state, ParticipationState::Released) {
+			return Ok(Some(r));
+		}
+		let now = match self.now().await {
+			Ok(t) => t.to_consensus_u32() as u64,
+			Err(e) => {
+				log::debug!("lightning: checking claim deadline for {}: {}", hex(hash), e);
+				return Ok(Some(r));
+			},
+		};
+		if now >= r.timeout.unwrap_or(0) as u64 + self.config.operator_delay.seconds() {
+			return Ok(Some(r));
+		}
+		let Ok(_gate) = self.gate.try_lock() else { return Ok(Some(r)) };
+		let Some(r) = self.store.receive(hash).await? else { return Ok(None) };
+		if r.state != ReceiveState::Accepted {
+			return Ok(Some(r));
+		}
+		let (Some(pre), Some(pid)) = (r.early_preimage, r.participation_id) else {
+			return Ok(Some(r));
+		};
+		let Some(p) = self.store.participation(&pid).await? else { return Ok(Some(r)) };
+		if !matches!(p.state, ParticipationState::Released) {
+			return Ok(Some(r));
+		}
+		let now = match self.now().await {
+			Ok(t) => t.to_consensus_u32() as u64,
+			Err(e) => {
+				log::debug!("lightning: checking claim deadline for {}: {}", hex(hash), e);
+				return Ok(Some(r));
+			},
+		};
+		if now >= r.timeout.unwrap_or(0) as u64 + self.config.operator_delay.seconds() {
+			return Ok(Some(r));
+		}
+		let promoted = self.store.claim_receive(hash, &pre).await?;
+		drop(_gate);
+		if promoted {
+			log::info!("lightning: the payment of hash {}: its participation is released, claiming with the stored preimage",
+				hex(hash));
+			let updated = self.store.receive(hash).await?;
+			if let Some(row) = updated.clone() {
+				let this = Arc::clone(self);
+				let h = *hash;
+				tokio::spawn(async move {
+					if let Err(e) = this.resolve(&row).await {
+						log::warn!("lightning: deciding the payment of hash {}: {}", hex(&h), e);
+					}
+				});
+			}
+			return Ok(updated);
+		}
+		self.store.receive(hash).await.map_err(Into::into)
 	}
 
 	/// Takes `req`: see the [module documentation](self). A request repeated
@@ -670,10 +732,14 @@ impl Receives {
 		Ok(Internal::Taken)
 	}
 
-	/// Takes the preimage of the payment `hash` from anyone who has it: a
-	/// payment held whose leaf is its owner's is `claimed` with it, and a
-	/// payment held inside the operator is decided by it. Its status serves
-	/// it from then on. Asked again, answered as before.
+	/// Takes the preimage of the payment `hash` from anyone who has it once
+	/// the payment is held. While the receive's participation is `pending`
+	/// or `issued`, the preimage is held privately without claiming or
+	/// settling the payment, and is not served in status yet. Once the
+	/// participation is `released` (within the claim deadline), the payment
+	/// is `claimed` with it, settled (or the internal send decided), and
+	/// its status serves the preimage from then on. Asked again, answered
+	/// as before.
 	pub async fn post_preimage(&self, hash: &[u8; 32], preimage: &[u8; 32]) -> Result<ReceiveRow, ReceiveError> {
 		let _gate = self.gate.lock().await;
 		let r = self.store.receive(hash).await?.ok_or_else(|| ReceiveError::Unknown(hex(hash)))?;
@@ -689,15 +755,29 @@ impl Receives {
 		}
 		let id = r.participation_id.ok_or_else(|| ReceiveError::Malformed("an accepted payment without its participation".into()))?;
 		let p = self.store.participation(&id).await?.ok_or_else(|| ReceiveError::Malformed("its participation is gone".into()))?;
-		if p.state != ParticipationState::Released {
-			return Err(ReceiveError::Htlc(format!("the leaf is not its owner's yet (its participation is {})", p.state.as_str())));
+		if matches!(p.state, ParticipationState::Void | ParticipationState::Expired) {
+			return Err(ReceiveError::Htlc(format!("its leaf never came (its participation is {})", p.state.as_str())));
 		}
 		let now = self.now().await?.to_consensus_u32() as u64;
 		if now >= r.timeout.unwrap_or(0) as u64 + self.config.operator_delay.seconds() {
 			return Err(ReceiveError::Htlc("the time to claim the leaf is over".into()));
 		}
-		if self.store.claim_receive(hash, preimage).await? {
-			log::info!("lightning: the payment of hash {}: its preimage was handed to the operator", hex(hash));
+		match p.state {
+			ParticipationState::Pending | ParticipationState::Issued => {
+				if self.store.store_receive_preimage(hash, preimage).await? {
+					log::info!("lightning: the payment of hash {}: its preimage was handed to the operator before release (participation {})",
+						hex(hash), p.state.as_str());
+				}
+				return self.store.receive(hash).await?.ok_or_else(|| ReceiveError::Unknown(hex(hash)));
+			},
+			ParticipationState::Released => {
+				if self.store.claim_receive(hash, preimage).await? {
+					log::info!("lightning: the payment of hash {}: its preimage was handed to the operator", hex(hash));
+				}
+			},
+			ParticipationState::Void | ParticipationState::Expired => {
+				return Err(ReceiveError::Htlc(format!("its participation is {}", p.state.as_str())));
+			},
 		}
 		drop(_gate);
 		if let Some(r) = self.store.receive(hash).await? {
@@ -736,6 +816,17 @@ impl Receives {
 					return self.cancel(r, why).await;
 				}
 				return Ok(());
+			},
+			ParticipationState::Released => {
+				if let Some(pre) = r.early_preimage {
+					if now < timeout + self.config.operator_delay.seconds() {
+						if self.store.claim_receive(&hash, &pre).await? {
+							log::info!("lightning: the payment of hash {}: its participation is released, claiming with the stored preimage",
+								hex(&hash));
+						}
+						return Ok(());
+					}
+				}
 			},
 			_ => {},
 		}
@@ -905,8 +996,10 @@ impl Receives {
 		drop(_gate);
 		// Settled at once if the node answers; a pass settles it otherwise.
 		if let Some(r) = self.store.receive(hash).await? {
-			if let Err(e) = self.resolve(&r).await {
-				log::warn!("lightning: settling the payment of hash {}: {}", hex(hash), e);
+			if !r.settled {
+				if let Err(e) = self.resolve(&r).await {
+					log::warn!("lightning: settling the payment of hash {}: {}", hex(hash), e);
+				}
 			}
 		}
 		let cosigned = self.cosigner.cosign(transfer).await?;
@@ -978,10 +1071,92 @@ pub fn receive_json(r: &ReceiveRow) -> Value {
 	if let Some(t) = r.send_timeout {
 		v["send_timeout"] = json!(t);
 	}
-	// Known to the operator once claimed, and to whoever handed it over: it
-	// opens nothing that is not its owner's or the operator's to spend.
-	if let Some(p) = &r.preimage {
-		v["preimage"] = json!(hex(p));
+	// Served only once claimed, after the leaf is its owner's: a preimage
+	// posted while the participation is pending or issued is kept private
+	// until then, and never served on a cancelled payment.
+	if r.state == ReceiveState::Claimed {
+		if let Some(p) = &r.preimage {
+			v["preimage"] = json!(hex(p));
+		}
 	}
 	v
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn sample_receive(state: ReceiveState, preimage: Option<[u8; 32]>, early_preimage: Option<[u8; 32]>) -> ReceiveRow {
+		let pre = [0x42u8; 32];
+		let hash = arca_covenant::script::sha256(&pre);
+		ReceiveRow {
+			new: NewReceive {
+				payment_hash: hash,
+				asset: [0x11u8; 32],
+				amount: 100_000,
+				fee: 110,
+				invoice: "lnsqrt1000u1test".into(),
+				expires_at: 1_800_000_900,
+				owner_key: [0x22u8; 32],
+				owner_nonce: [0x33u8; 32],
+				exit_delay_units: 4,
+			},
+			state,
+			participation_id: Some(participation_id(&hash)),
+			timeout: Some(1_800_010_000),
+			htlc_expiry: None,
+			preimage,
+			early_preimage,
+			settled: state == ReceiveState::Claimed,
+			failed_back: state == ReceiveState::Cancelled,
+			reason: (state == ReceiveState::Cancelled).then(|| "its leaf never came".into()),
+			held_by_send: true,
+			send_timeout: Some(1_800_020_000),
+		}
+	}
+
+	#[test]
+	fn receive_json_exposes_preimage_only_when_claimed() {
+		let pre = [0x42u8; 32];
+		let pre_hex = hex(&pre);
+
+		// Accepted with an early-posted preimage must NOT expose it yet.
+		let accepted = receive_json(&sample_receive(ReceiveState::Accepted, None, Some(pre)));
+		assert_eq!(accepted["state"], "accepted");
+		assert!(accepted.get("preimage").is_none(), "accepted must omit preimage: {}", accepted);
+		assert!(accepted.get("early_preimage").is_none(), "accepted must never serialize early_preimage: {}", accepted);
+
+		// Accepted with preimage populated defensively still omits it.
+		let accepted_defensive = receive_json(&sample_receive(ReceiveState::Accepted, Some(pre), Some(pre)));
+		assert!(accepted_defensive.get("preimage").is_none(), "accepted must omit preimage: {}", accepted_defensive);
+		assert!(accepted_defensive.get("early_preimage").is_none());
+
+		// Accepted without a preimage omits it.
+		let accepted_none = receive_json(&sample_receive(ReceiveState::Accepted, None, None));
+		assert!(accepted_none.get("preimage").is_none());
+		assert!(accepted_none.get("early_preimage").is_none());
+
+		// Open omits preimage and early_preimage even defensively if present on the struct.
+		let open = receive_json(&sample_receive(ReceiveState::Open, Some(pre), Some(pre)));
+		assert_eq!(open["state"], "open");
+		assert!(open.get("preimage").is_none(), "open must omit preimage: {}", open);
+		assert!(open.get("early_preimage").is_none());
+
+		// Cancelled omits preimage and early_preimage even defensively if present on the struct.
+		let cancelled = receive_json(&sample_receive(ReceiveState::Cancelled, Some(pre), Some(pre)));
+		assert_eq!(cancelled["state"], "cancelled");
+		assert!(cancelled.get("preimage").is_none(), "cancelled must omit preimage: {}", cancelled);
+		assert!(cancelled.get("early_preimage").is_none());
+
+		// Claimed serves preimage (and never serializes early_preimage).
+		let claimed = receive_json(&sample_receive(ReceiveState::Claimed, Some(pre), None));
+		assert_eq!(claimed["state"], "claimed");
+		assert_eq!(claimed["preimage"].as_str(), Some(pre_hex.as_str()));
+		assert!(claimed.get("early_preimage").is_none());
+
+		// Claimed with only early_preimage defensively omits preimage.
+		let claimed_early_only = receive_json(&sample_receive(ReceiveState::Claimed, None, Some(pre)));
+		assert!(claimed_early_only.get("preimage").is_none(), "early_preimage must never be serialized as preimage: {}", claimed_early_only);
+		assert!(claimed_early_only.get("early_preimage").is_none());
+	}
 }
