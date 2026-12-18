@@ -831,13 +831,23 @@ impl Wallet {
 						transaction, final. The step did not happen, and this coin is the wallet's again", j + 1, id, round);
 					let mut kept = body.clone();
 					kept["steps"][j]["lost"] = json!(true);
+					let swap_held = self.accepted_swap_coins()?;
+					let swap_sid = swap_held.get(&gave_up).cloned();
 					let back = self.store.atomically(|st| {
 						let back = st.unspend_coin(&gave_up, &by, &why)?;
+						if back && let Some(sid) = &swap_sid {
+							st.set_coin_state(&gave_up, "offered", &format!("swap {}", sid))?;
+						}
 						st.update_plan_body(&id, &kept.to_string())?;
 						Ok(back)
 					})?;
+					let to_state = if back {
+						json!(if swap_sid.is_some() { "offered" } else { "live" })
+					} else {
+						Value::Null
+					};
 					out.push(json!({"leaf_id": gave_up, "plan": id, "step": j + 1, "round": round, "can_never_return": true,
-						"from": if back { json!("spent") } else { Value::Null }, "to": if back { json!("live") } else { Value::Null },
+						"from": if back { json!("spent") } else { Value::Null }, "to": to_state,
 						"why": why, "lost_leaf": leaf}));
 					break;
 				}
@@ -890,8 +900,16 @@ impl Wallet {
 		for t in &bases {
 			fin &= self.chain.finality(&t.txid())?.is_final();
 		}
-		let (to, why) = if fin { ("live", format!("round {} is final in the chain again", round)) } else {
-			("pending", format!("round {} is in the chain again, not yet final", round)) };
+		let swap_held = self.accepted_swap_coins()?;
+		let (to, why) = if fin {
+			if let Some(sid) = swap_held.get(&c.leaf_id) {
+				("offered", format!("swap {}", sid))
+			} else {
+				("live", format!("round {} is final in the chain again", round))
+			}
+		} else {
+			("pending", format!("round {} is in the chain again, not yet final", round))
+		};
 		self.store.set_coin_state(&c.leaf_id, to, &why)?;
 		Ok(true)
 	}

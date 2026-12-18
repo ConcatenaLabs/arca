@@ -795,8 +795,16 @@ impl Wallet {
 		let mut holds = self.spent_elsewhere_holds()?;
 		holds.insert(leaf.to_string(), now.saturating_add(u32::try_from(wait).unwrap_or(u32::MAX)));
 		self.store.set_meta(SPENT_ELSEWHERE, &json!(holds).to_string())?;
-		if let Err(c) = self.settle_spent_elsewhere() {
-			self.store.refused("the catch-up after a coin spent elsewhere", &c.to_string())?;
+		match self.settle_spent_elsewhere() {
+			Ok(Some(_)) => {},
+			Ok(None) => {
+				if let Err(c) = self.catch_up_served() {
+					self.store.refused("the catch-up after a coin spent elsewhere", &c.to_string())?;
+				}
+			},
+			Err(c) => {
+				self.store.refused("the catch-up after a coin spent elsewhere", &c.to_string())?;
+			},
 		}
 		Ok(())
 	}
@@ -1866,7 +1874,7 @@ impl Wallet {
 			}
 			if let Some(c) = self.store.coin(&id)? {
 				if entry_matches_held(e, &c) {
-					if catching_up && matches!(c.state.as_str(), "live" | "pending") {
+					if catching_up && matches!(c.state.as_str(), "live" | "pending" | "offered") {
 						match held_matching.get_mut(&id) {
 							Some((combined, _)) => merge_given(combined, e),
 							None => { held_matching.insert(id, (e.clone(), c)); },
@@ -2143,7 +2151,7 @@ impl Wallet {
 		for (id, t) in &elsewhere {
 			notes.extend(self.restore_given(id, &t.entry, &t.coin, now, &spent_by_held)?);
 			if let Some(c) = self.store.coin(id)? {
-				if c.state != "live" {
+				if !matches!(c.state.as_str(), "live" | "offered") {
 					given_elsewhere.push(json!({"leaf_id": id, "asset": t.coin.asset.to_string(), "value": t.coin.value.to_string(),
 						"state": c.state}));
 				}
@@ -2411,7 +2419,7 @@ impl Wallet {
 			Some(p) if p.since.is_some() == settled && (!settled || of_epoch(&p.since)) => p,
 			_ if settled => {
 				let whole = !of_epoch(&read.since) || read.whole_at.map_or(true, |w| now.saturating_sub(w) >= WHOLE_READ_EVERY);
-				let mut held: Vec<String> = self.store.coins_in_states(&["live", "pending"])?.into_iter().map(|c| c.leaf_id).collect();
+				let mut held: Vec<String> = self.store.coins_in_states(&["live", "pending", "offered"])?.into_iter().map(|c| c.leaf_id).collect();
 				held.sort();
 				let ids: Vec<String> = read.untaken.keys().cloned().collect();
 				CatchUpPass { since: Some(if whole { "0".into() } else { read.since.clone().unwrap_or_else(|| "0".into()) }), whole, after: None,
@@ -4203,6 +4211,7 @@ impl Wallet {
 			}
 		}
 		let keys = &self.keys;
+		let swap_held = self.accepted_swap_coins().map_err(|e| e.to_string())?;
 		self.store.atomically(|s| {
 			let fill_by = s.fill_spent_by(id)?;
 			if let Some(by) = &fill_by
@@ -4348,6 +4357,9 @@ impl Wallet {
 						};
 						s.set_coin_state(id, "forfeited", &why)?;
 						json!({"leaf_id": id, "participation": pid, "state": state, "note": why})
+					} else if let Some(sid) = swap_held.get(id) {
+						s.set_coin_state(id, "offered", &format!("swap {}", sid))?;
+						note(state)
 					} else {
 						s.set_coin_state(id, "live", "")?;
 						note(state)

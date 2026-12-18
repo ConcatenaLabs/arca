@@ -1281,15 +1281,23 @@ impl Wallet {
 			}
 		}
 		let swap_held = self.accepted_swap_coins()?;
+		let mut live_again = vec![];
+		let mut held_for_swap = vec![];
 		for l in &back {
 			if let Some(sid) = swap_held.get(l) {
 				self.store.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+				held_for_swap.push(l.clone());
 			} else {
 				self.store.set_coin_state(l, "live", "")?;
+				live_again.push(l.clone());
 			}
 		}
 		self.store.set_participation(pid, "void", None, None)?;
-		Ok(json!({"participation": pid, "state": "void", "live_again": back, "void_reason": st["void_reason"]}))
+		let mut out = json!({"participation": pid, "state": "void", "live_again": live_again, "void_reason": st["void_reason"]});
+		if !held_for_swap.is_empty() {
+			out["held_for_swap"] = json!(held_for_swap);
+		}
+		Ok(out)
 	}
 
 	/// The participation that gave up or spent coin `c`, as its `spent_by`
@@ -1628,8 +1636,7 @@ impl Wallet {
 				Ok(a)
 			},
 			Err(e @ Error::Server { .. }) => {
-				let spent_refusal = matches!(&e, Error::Server { code, .. } if code == "double_spend");
-				let swap_held = if spent_refusal { BTreeMap::new() } else { self.accepted_swap_coins()? };
+				let swap_held = self.accepted_swap_coins()?;
 				self.store.atomically(|s| {
 					for l in given {
 						if let Some(sid) = swap_held.get(l) {
@@ -1641,6 +1648,12 @@ impl Wallet {
 					s.set_participation(pid, "refused", None, None)?;
 					s.refused(&format!("participation {}", pid), &e.to_string())
 				})?;
+				if let Error::Server { code, message, .. } = &e
+					&& matches!(code.as_str(), "double_spend" | "not_live" | "in_use")
+					&& let Some(l) = super::pay::leaf_named(message).filter(|l| given.contains(l))
+				{
+					self.caught_up_after_spent(&l)?;
+				}
 				Err(e)
 			},
 			Err(e) => Err(e),
@@ -1937,13 +1950,22 @@ impl Wallet {
 			None => format!("the server will not run participation {}", pid),
 		};
 		let swap_held = self.accepted_swap_coins()?;
+		let mut live_again = vec![];
+		let mut held_for_swap = vec![];
+		for l in &back {
+			if swap_held.contains_key(l) {
+				held_for_swap.push(l.clone());
+			} else {
+				live_again.push(l.clone());
+			}
+		}
 		self.store.atomically(|s| {
-			for l in &back {
-				if let Some(sid) = swap_held.get(l) {
-					s.set_coin_state(l, "offered", &format!("swap {}", sid))?;
-				} else {
-					s.set_coin_state(l, "live", "")?;
-				}
+			for l in &held_for_swap {
+				let sid = &swap_held[l];
+				s.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+			}
+			for l in &live_again {
+				s.set_coin_state(l, "live", "")?;
 			}
 			for (l, standing) in &until_gone {
 				s.set_coin_state(l, "forfeited", &format!("{}; the operator gave the coin back, but the wallet signed its forfeit for round \
@@ -1982,10 +2004,20 @@ impl Wallet {
 		let until: Vec<Value> = until_gone.iter().map(|(l, standing)| json!({"leaf_id": l,
 			"forfeit_for_round": standing.iter().map(|f| f.round.clone()).collect::<Vec<_>>(),
 			"note": "given back by the operator; held until the round its forfeit was signed for is gone"})).collect();
-		let mut out = json!({"participation": pid, "state": why, "live_again": back, "held": out_held, "held_until_gone": until,
-			"note": if held.is_empty() { format!("{}; its coins are live again", note) } else {
+		let mut out = json!({"participation": pid, "state": why, "live_again": live_again, "held": out_held, "held_until_gone": until,
+			"note": if held.is_empty() {
+				if !held_for_swap.is_empty() && live_again.is_empty() {
+					format!("{}; its coins stay held for their swap acceptance", note)
+				} else {
+					format!("{}; its coins are live again", note)
+				}
+			} else {
 				format!("{}; a coin under a forfeit that may still be claimed or confirm stays given up: its forfeit is followed on \
-				the chain and refunded once its delay has run, and one whose forfeit is not on the chain is exited", note) }});
+				the chain and refunded once its delay has run, and one whose forfeit is not on the chain is exited", note)
+			}});
+		if !held_for_swap.is_empty() {
+			out["held_for_swap"] = json!(held_for_swap);
+		}
 		if let Some(r) = reason {
 			out["void_reason"] = json!(r);
 		}
@@ -3274,6 +3306,7 @@ impl Wallet {
 			// path a final sweep, or another spend, has cut — or one
 			// superseded under a reopened nonce — stays lost.
 			let now = self.now()?;
+			let swap_held = self.accepted_swap_coins()?;
 			for c in leaves.iter().filter(|c| c.state == "lost") {
 				if !self.store.can_revive_lost_coin(c)? {
 					continue;
@@ -3288,9 +3321,18 @@ impl Wallet {
 				for t in &bases {
 					fin &= self.chain.finality(&t.txid())?.is_final();
 				}
-				let (to, why) = if fin { ("live", format!("round {} is final in the chain again", k)) } else {
-					("pending", format!("round {} is in the chain again, not yet final", k)) };
-				self.store.set_coin_state(&c.leaf_id, to, &why)?;
+				let (to, note, why) = if fin {
+					if let Some(sid) = swap_held.get(&c.leaf_id) {
+						("offered", format!("swap {}", sid), format!("round {} is final in the chain again; coin stays held for swap {}", k, sid))
+					} else {
+						let why = format!("round {} is final in the chain again", k);
+						("live", why.clone(), why)
+					}
+				} else {
+					let why = format!("round {} is in the chain again, not yet final", k);
+					("pending", why.clone(), why)
+				};
+				self.store.set_coin_state(&c.leaf_id, to, &note)?;
 				changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": to, "why": why}));
 			}
 		}
@@ -3301,6 +3343,7 @@ impl Wallet {
 		// sweep, another spend, or supersession under a reopened nonce blocks
 		// its revival.
 		let now = self.now()?;
+		let swap_held = self.accepted_swap_coins()?;
 		for c in self.store.coins_in("lost")?.into_iter().filter(|c| c.kind == "transfer") {
 			if !self.store.can_revive_lost_coin(&c)? {
 				continue;
@@ -3315,9 +3358,14 @@ impl Wallet {
 			if !fin || valid.check_boards(|op| self.chain.unspent(op).unwrap_or(false)).is_err() || self.cut_by_final_spend(&valid)? {
 				continue;
 			}
-			let why = "every round and board it rests on is final in the chain again".to_string();
-			self.store.set_coin_state(&c.leaf_id, "live", &why)?;
-			changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": "live", "why": why}));
+			let (to, note, why) = if let Some(sid) = swap_held.get(&c.leaf_id) {
+				("offered", format!("swap {}", sid), format!("every round and board it rests on is final in the chain again; coin stays held for swap {}", sid))
+			} else {
+				let why = "every round and board it rests on is final in the chain again".to_string();
+				("live", why.clone(), why)
+			};
+			self.store.set_coin_state(&c.leaf_id, to, &note)?;
+			changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": to, "why": why}));
 		}
 		Ok(changes)
 	}

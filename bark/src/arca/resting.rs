@@ -964,9 +964,14 @@ impl Wallet {
 			// Refused, and not taken: the coins are the wallet's again, and
 			// the refusal is kept once, beside the others.
 			Err(e @ Error::Server { .. }) => {
+				let swap_held = self.accepted_swap_coins()?;
 				self.store.atomically(|s| {
 					for l in given {
-						s.set_coin_state(l, "live", "")?;
+						if let Some(sid) = swap_held.get(l) {
+							s.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+						} else {
+							s.set_coin_state(l, "live", "")?;
+						}
 					}
 					s.refused(&format!("a fill of resting order {}", body["order"].as_str().unwrap_or("")), &e.to_string())
 				})?;
