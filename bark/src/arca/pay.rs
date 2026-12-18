@@ -1707,6 +1707,12 @@ impl Wallet {
 			},
 			Ok(answer) => {
 				let transfer_id = answer["transfer_id"].as_str().unwrap_or("").to_string();
+				if transfer_id.is_empty() {
+					return Err(Error::Refused(format!(
+						"the server's answer to transfer request {} names no transfer_id: the wallet marks nothing spent and the request stands",
+						id
+					)));
+				}
 				let Some(raw_outputs) = answer["outputs"].as_array().filter(|a| !a.is_empty()) else {
 					return Err(Error::Refused(format!(
 						"the server's answer to transfer request {} holds no outputs: the wallet marks nothing spent and the request stands",
@@ -1830,22 +1836,46 @@ impl Wallet {
 					let is_ours = self.store.nonce(&nonce)?.is_some();
 					verified.push((bytes, valid_id, is_ours));
 				}
-				let mut kept = vec![];
+				let mut prepared = vec![];
+				let mut seen_salts: BTreeMap<[u8; 32], String> = BTreeMap::new();
+				let mut seen_owner_keys: BTreeMap<[u8; 32], String> = BTreeMap::new();
 				for (bytes, leaf_id, is_ours) in verified {
 					if is_ours {
-						let v = self.accept_coin(&bytes, &leaf_id, "transfer answer")?;
-						if let Err(e) = self.keep_coin_head(v["leaf_id"].as_str().unwrap_or(""), &answer["signer_record"]) {
-							self.store.refused(&format!("the head of transfer {}", transfer_id), &e.to_string())?;
+						let prep = self.prepare_coin_as(&bytes, &leaf_id, "transfer answer", false)?;
+						if let AcceptedCoin::Ready(p) = &prep {
+							if let Some(prev) = seen_salts.insert(p.coin.salt, p.coin.leaf_id.clone()) {
+								return Err(Error::Refused(format!(
+									"the coin's salt is that of coin {} in the same transfer: its old pairs would spend it",
+									prev
+								)));
+							}
+							if let Some(prev) = seen_owner_keys.insert(p.owner_key, p.coin.leaf_id.clone()) {
+								return Err(Error::Refused(format!(
+									"a second coin for the single-use key {} (in the same transfer: {})",
+									p.owner, prev
+								)));
+							}
 						}
-						kept.push(v);
+						prepared.push(prep);
 					}
 				}
 				self.store.atomically(|s| {
+					for prep in &mut prepared {
+						Self::commit_accepted_coin(s, prep)?;
+					}
 					for l in mine {
 						s.set_coin_spent(l, &format!("transfer {}", transfer_id))?;
 					}
 					s.set_transfer(id, "done", &answer.to_string())
 				})?;
+				let mut kept = vec![];
+				for prep in prepared {
+					let v = self.finalize_accepted_coin(prep);
+					if let Err(e) = self.keep_coin_head(v["leaf_id"].as_str().unwrap_or(""), &answer["signer_record"]) {
+						let _ = self.store.refused(&format!("the head of transfer {}", transfer_id), &e.to_string());
+					}
+					kept.push(v);
+				}
 				Ok(json!({"transfer_id": transfer_id, "outputs": answer["outputs"].as_array().map(|a| a.iter().map(|o| o["leaf_id"].clone()).collect::<Vec<_>>()),
 					"kept": kept}))
 			},
@@ -1980,21 +2010,48 @@ impl Wallet {
 	/// coin, which it never should. That is kept with the wallet's refusals as
 	/// evidence, the second record with it, and reported. `None` for a coin
 	/// the wallet does not hold.
-	pub(crate) fn held_again(&self, id: &str, bytes: &[u8]) -> Result<Option<Value>, Error> {
+	fn check_held_again(&self, id: &str, bytes: &[u8]) -> Result<Option<AcceptedCoin>, Error> {
 		let Some(c) = self.store.coin(id)? else { return Ok(None) };
 		// Each in its canonical encoding.
 		let held = CoinRecord::from_bytes(&c.record).ok().and_then(|r| r.to_bytes().ok());
 		if c.record.is_empty() || c.record == bytes || held.as_deref() == Some(bytes) {
-			return Ok(Some(json!({"leaf_id": id, "already_held": c.state})));
+			return Ok(Some(AcceptedCoin::AlreadyHeld {
+				out: json!({"leaf_id": id, "already_held": c.state}),
+				evidence: None,
+			}));
 		}
 		let why = format!("a second record of coin {}, every check of it passed, carries other checkpoint values than the record the \
 			wallet holds: the operator co-signed two checkpoint values for one coin. Both pay the same outputs, so the coin is safe; the \
 			second record is kept here as evidence: {}", id, hex(bytes));
-		self.store.refused(&format!("evidence: coin {}", id), &why)?;
-		Ok(Some(json!({"leaf_id": id, "already_held": c.state, "evidence": why})))
+		Ok(Some(AcceptedCoin::AlreadyHeld {
+			out: json!({"leaf_id": id, "already_held": c.state, "evidence": why}),
+			evidence: Some((format!("evidence: coin {}", id), why)),
+		}))
+	}
+
+	#[cfg(test)]
+	pub(crate) fn held_again(&self, id: &str, bytes: &[u8]) -> Result<Option<Value>, Error> {
+		let Some(AcceptedCoin::AlreadyHeld { out, evidence }) = self.check_held_again(id, bytes)? else {
+			return Ok(None);
+		};
+		if let Some((what, why)) = evidence {
+			self.store.refused(&what, &why)?;
+		}
+		Ok(Some(out))
 	}
 
 	fn accept_coin_as(&mut self, bytes: &[u8], claimed: &str, source: &str, home: bool) -> Result<Value, Error> {
+		let mut prepared = self.prepare_coin_as(bytes, claimed, source, home)?;
+		if matches!(prepared, AcceptedCoin::AlreadyHeld { evidence: None, .. }) {
+			return Ok(self.finalize_accepted_coin(prepared));
+		}
+		self.store.atomically(|s| Self::commit_accepted_coin(s, &mut prepared))?;
+		Ok(self.finalize_accepted_coin(prepared))
+	}
+
+	/// Validates `bytes` and prepares every store row and post-commit detail
+	/// needed to accept the coin, without mutating the store on success.
+	fn prepare_coin_as(&mut self, bytes: &[u8], claimed: &str, source: &str, home: bool) -> Result<AcceptedCoin, Error> {
 		// The very record of a coin the store holds under the id the server
 		// names was checked when that coin was taken, and every re-check
 		// since reads it against the chain again: it is answered as held
@@ -2006,13 +2063,19 @@ impl Wallet {
 		if let Some(c) = if claimed.is_empty() { None } else { self.store.coin(claimed)? } {
 			let canonical = CoinRecord::from_bytes(&c.record).ok().and_then(|r| r.to_bytes().ok());
 			if !c.record.is_empty() && (c.record == bytes || canonical.as_deref() == Some(bytes)) {
-				return Ok(json!({"leaf_id": c.leaf_id, "already_held": c.state}));
+				return Ok(AcceptedCoin::AlreadyHeld {
+					out: json!({"leaf_id": c.leaf_id, "already_held": c.state}),
+					evidence: None,
+				});
 			}
 		}
 		// The coins a restore left to its history (below, by the coin's own id).
 		let history = self.history_ids()?;
 		if history.contains(claimed) {
-			return Ok(json!({"leaf_id": claimed, "already_held": "history", "note": "left to the restore's history"}));
+			return Ok(AcceptedCoin::AlreadyHeld {
+				out: json!({"leaf_id": claimed, "already_held": "history", "note": "left to the restore's history"}),
+				evidence: None,
+			});
 		}
 		let record = CoinRecord::from_bytes(bytes).map_err(|e| if e.is_unknown_format() {
 			Error::Unread(e.to_string())
@@ -2023,23 +2086,25 @@ impl Wallet {
 		// the refund of a lock it made ([`super::lock`]).
 		let (owner, nonce, payer) = self.holder_of(&record)?;
 		let (record_owner, record_nonce) = owner_of(&record);
-		let row = match self.store.nonce(&nonce)? {
-			Some(row) => row,
+		let owner_key = owner.serialize();
+		let (adopt_nonce, nonce_pending) = match self.store.nonce(&nonce)? {
+			Some(row) => {
+				if row.owner_key != owner_key || self.keys.leaf_xonly(&nonce)? != owner {
+					return Err(Error::Refused("the record's owner key is not the key this wallet derives from its nonce".into()));
+				}
+				(false, row.state == "pending")
+			},
 			// A restore takes a coin paid to a key of the mnemonic that the
 			// lost store had drawn; one key, one coin, as ever.
 			None if self.adopting.get() && self.keys.leaf_xonly(&nonce)? == owner => {
-				if let Some(existing) = self.store.nonce_by_owner_key(&owner.serialize())? {
+				if let Some(existing) = self.store.nonce_by_owner_key(&owner_key)? {
 					let held = existing.leaf_id.as_deref().map(|l| format!(" (the wallet holds {})", l)).unwrap_or_default();
 					return Err(Error::Refused(format!("a second coin for the single-use key {}{}", owner, held)));
 				}
-				self.store.put_nonce(&nonce, &owner.serialize(), "restored")?;
-				self.store.nonce(&nonce)?.ok_or_else(|| Error::Store("a nonce just kept is gone".into()))?
+				(true, true)
 			},
 			None => return Err(Error::Refused(format!("a coin for owner nonce {}, which this wallet never drew", hex(&nonce)))),
 		};
-		if row.owner_key != owner.serialize() || self.keys.leaf_xonly(&nonce)? != owner {
-			return Err(Error::Refused("the record's owner key is not the key this wallet derives from its nonce".into()));
-		}
 		let now = self.now()?;
 		let policy = self.receipt_policy(now);
 		// A coin resting on a batch past its exit deadline (a payment the
@@ -2073,29 +2138,30 @@ impl Wallet {
 		// not, a rollback could still undo it, so the coin is kept and taken
 		// on the chain at once, and says so.
 		let mut sweeping = None;
-		if expired {
-			if let Some((why, by)) = self.swept(&a.valid)? {
-				let finality = self.chain.finality(&by)?;
-				if finality.is_final() {
-					return Err(Error::Refused(format!("the coin arrives past its batch's expiry, and its path is gone: {}; that spend \
-						is final", why)));
-				}
-				sweeping = Some((by, finality.word()));
+		if expired && let Some((why, by)) = self.swept(&a.valid)? {
+			let finality = self.chain.finality(&by)?;
+			if finality.is_final() {
+				return Err(Error::Refused(format!("the coin arrives past its batch's expiry, and its path is gone: {}; that spend \
+					is final", why)));
 			}
+			sweeping = Some((by, finality.word()));
 		}
 		let id = a.valid.id.to_string();
 		if !claimed.is_empty() && claimed != id {
 			return Err(Error::Refused(format!("the server names the coin {}, its record makes it {}", claimed, id)));
 		}
-		if let Some(v) = self.held_again(&id, &record.to_bytes().map_err(|e| Error::Refused(e.to_string()))?)? {
-			return Ok(v);
+		if let Some(held) = self.check_held_again(&id, &record.to_bytes().map_err(|e| Error::Refused(e.to_string()))?)? {
+			return Ok(held);
 		}
 		// A coin a restore left to its history's steps is theirs: it may have
 		// been spent off the chain, which only those steps can tell (by its
 		// owner's signatures and the records that spend it), so a mailbox
 		// read, which knows nothing of that, never takes it.
 		if history.contains(&id) {
-			return Ok(json!({"leaf_id": id, "already_held": "history", "note": "left to the restore's history"}));
+			return Ok(AcceptedCoin::AlreadyHeld {
+				out: json!({"leaf_id": id, "already_held": "history", "note": "left to the restore's history"}),
+				evidence: None,
+			});
 		}
 		// A resting order, resting again after a fill (`FillLeaf::Rest`), is
 		// under its order's own key and nonce regardless of local nonce
@@ -2134,14 +2200,12 @@ impl Wallet {
 		// step of its path, and is final, has cut that path: then there is
 		// nothing left to take home.
 		let mut answer = false;
-		if let Some(e) = &boards_spent {
-			if !home && !late && !due {
-				if self.cut_by_final_spend(&a.valid)? {
-					let why = format!("{}, and a final spend that is no step of the coin's path has cut it", e);
-					return Err(self.dead_trade(Error::Refused(why), &a.valid, &record, claimed));
-				}
-				answer = true;
+		if let Some(e) = &boards_spent && !home && !late && !due {
+			if self.cut_by_final_spend(&a.valid)? {
+				let why = format!("{}, and a final spend that is no step of the coin's path has cut it", e);
+				return Err(self.dead_trade(Error::Refused(why), &a.valid, &record, claimed));
 			}
+			answer = true;
 		}
 		// A coin resting on a board carries the board's dates. One that
 		// arrives past its exit deadline (a payment the server recorded
@@ -2162,14 +2226,12 @@ impl Wallet {
 		// is (an exit of a coin sharing it, say), and its exit answers that
 		// step first: refusing it would only lose it.
 		let on_chain = a.valid.check_lineage(|s| seen.contains(s)).err();
-		if let Some(e) = &on_chain {
-			if !late && !home && !due && !answer {
-				if self.cut_by_final_spend(&a.valid)? {
-					let why = format!("{}, and a final spend that is no step of the coin's path has cut it", e);
-					return Err(self.dead_trade(Error::Refused(why), &a.valid, &record, claimed));
-				}
-				answer = true;
+		if let Some(e) = &on_chain && !late && !home && !due && !answer {
+			if self.cut_by_final_spend(&a.valid)? {
+				let why = format!("{}, and a final spend that is no step of the coin's path has cut it", e);
+				return Err(self.dead_trade(Error::Refused(why), &a.valid, &record, claimed));
 			}
+			answer = true;
 		}
 		let (state, mut note) = if a.all_final() { ("live", String::new()) } else { ("pending", format!("waiting: {}", a.waiting())) };
 		// A lock is held apart from the spendable coins: by its payee until
@@ -2221,52 +2283,12 @@ impl Wallet {
 		// across the entire verified ancestor fill lineage, deduplicated.
 		let fill_spent: Vec<String> = super::restore::fill_spent_ids(&a.valid).into_iter().collect();
 		let prior_fill_spender = self.held_fill_spender(&id, &nonce, now)?;
-		self.store.atomically(|s| {
-			if let Some(by_fill) = prior_fill_spender.clone().or(s.fill_spent_by(&id)?) {
-				coin.state = "spent".to_string();
-				coin.spent_by = Some(format!("fill creating {}", by_fill));
-				coin.note.clear();
-			}
-			s.put_coin(&coin)?;
-			if rest && row.state != "pending" { s.move_nonce(&nonce, &id)? } else { s.use_nonce(&nonce, &id)? }
-			s.record_fill_spends(&fill_spent, &id)?;
-			for l in &transfer_spent {
-				if let Some(c) = s.coin(l)? {
-					if c.state != "spent" {
-						// A coin held for a swap this wallet accepted, spent by the
-						// transfer the maker completed: the swap is done.
-						if let Some(swap) = c.note.strip_prefix("swap ").filter(|_| c.state == "offered") {
-							if s.swap(swap)?.is_some_and(|(role, _, _, st)| role == "taker" && st == "accepted") {
-								s.set_swap(swap, "done", None)?;
-							}
-						}
-						s.set_coin_spent(l, &format!("transfer creating {}", id))?;
-					}
-				}
-			}
-			for l in &fill_spent {
-				if s.coin(l)?.is_some_and(|c| c.state != "spent") {
-					s.set_coin_spent(l, &format!("fill creating {}", id))?;
-				}
-			}
-			s.supersede_reopened_nonce_coins(&owner.serialize(), &id)?;
-			Ok(())
-		})?;
-		let mut out = json!({"leaf_id": id, "kind": kind_of(&record), "asset": a.valid.asset.to_string(), "value": a.valid.value.to_string(),
-			"hops": a.valid.hops, "state": coin.state, "note": coin.note, "from": source});
-		// A coin of a trade whose checkpoints carry their owners' exit (the
-		// taker's side of a swap, a fill's coins) goes to the wallet's
-		// watchtowers at once, before the trade shows done.
-		if coin.state != "spent" && bytes.first() == Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT) && a.valid.has_checkpoint_exit() {
-			out["watchtowers"] = self.deposit_now(&[id.to_string()]);
-		}
 		// D57: a coin whose exit needs a fee coin the wallet does not hold
-		// says so when it is taken, as on every listing.
-		if let Some(f) = self.exit_fee(&coin, &mut None)? {
-			out["exit_fee"] = f;
-		}
-		if super::wallet::rests_on_board(&record) {
-			out["board"] = match board_expiry {
+		// says so when it is taken, as on every listing. Computed before commit
+		// so a node lookup failure never leaves a committed coin behind.
+		let exit_fee = self.exit_fee(&coin, &mut None)?;
+		let board_info = if super::wallet::rests_on_board(&record) {
+			Some(match board_expiry {
 				Some(e) if past_deadline => json!({"exit_deadline": e.saturating_sub(WalletPolicy::EXIT_DEADLINE), "expiry": e,
 					"note": "the coin rests on a board past its exit deadline: it cannot be paid on or refreshed, and sync takes it on the \
 					chain; it can be exited at any time"}),
@@ -2276,67 +2298,164 @@ impl Wallet {
 					refreshed); from the expiry the operator may bring the coin on the chain"}),
 				None => json!({"note": "the coin rests on a board not yet in a block: it carries the dates of a batch made when the board \
 					confirms, shown once it does"}),
-			};
+			})
+		} else {
+			None
+		};
+		let (auto_exit_note, auto_exit) = if home && !late {
+			let why = format!("the operator's signer is stopped and co-signs nothing more: the wallet takes the coin on the chain at once{}{}",
+				on_chain.as_ref().map(|e| format!(", going on from its lineage on the chain ({})", e)).unwrap_or_default(),
+				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
+			(Some(why), AutoExit::Home)
+		} else if answer && !due && !late {
+			let why = format!("its lineage is on the chain already, taken there before the wallet read it{}{}: the operator co-signs \
+				no spend of it, and the wallet takes it home at once, publishing its path before any exit delay runs out",
+				on_chain.as_ref().map(|e| format!(" ({})", e)).unwrap_or_default(),
+				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
+			(Some(why), AutoExit::Answer)
+		} else if due && !late {
+			let why = format!("it arrives a day or less from its exit date{}: the wallet takes it on the chain at once{}{}",
+				CoinDates::of(coin.expiry).map(|d| format!(" (median time {})", d.exit_by)).unwrap_or_default(),
+				on_chain.as_ref().map(|e| format!(", going on from its lineage on the chain ({})", e)).unwrap_or_default(),
+				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
+			(Some(why), AutoExit::Due)
+		} else if late {
+			let e = a.valid.expiry.to_consensus_u32();
+			let batch_info = json!({"expiry": e, "exit_deadline": e.saturating_sub(WalletPolicy::EXIT_DEADLINE),
+				"note": match (&sweeping, expired) {
+					(Some((by, word)), _) => format!("the coin arrives past its batch's expiry, and the operator's sweep {} of the batch has \
+						spent the output its path rests on; that sweep is not final yet ({}): the coin is lost once it is, and comes home \
+						only should a rollback undo it", by, word),
+					(None, true) => "the coin arrives past its batch's expiry, its path still on the chain: it cannot be paid on or \
+						refreshed, and is exited at once, before the operator's sweep".to_string(),
+					(None, false) => "the coin rests on a batch past its exit deadline: it cannot be paid on or refreshed, and is exited at \
+						once".to_string(),
+				}});
+			(None, AutoExit::Late { batch_info, sweeping: sweeping.is_some() })
+		} else {
+			(None, AutoExit::None)
+		};
+		let deposit_watchtowers = bytes.first() == Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT) && a.valid.has_checkpoint_exit();
+		Ok(AcceptedCoin::Ready(Box::new(AcceptedNewCoin {
+			coin,
+			owner,
+			owner_key,
+			adopt_nonce,
+			nonce_pending,
+			rest,
+			transfer_spent,
+			fill_spent,
+			prior_fill_spender,
+			auto_exit_note,
+			kind: kind_of(&record),
+			asset: a.valid.asset.to_string(),
+			value: a.valid.value.to_string(),
+			hops: a.valid.hops,
+			source: source.to_string(),
+			deposit_watchtowers,
+			exit_fee,
+			board_info,
+			auto_exit,
+		})))
+	}
+
+	/// Writes a prepared coin and all of its nonce, spend, and swap updates
+	/// inside an open store transaction.
+	fn commit_accepted_coin(s: &super::store::Store, prepared: &mut AcceptedCoin) -> Result<(), Error> {
+		match prepared {
+			AcceptedCoin::AlreadyHeld { evidence: Some((what, why)), .. } => {
+				s.refused(what, why)?;
+				Ok(())
+			},
+			AcceptedCoin::AlreadyHeld { evidence: None, .. } => Ok(()),
+			AcceptedCoin::Ready(p) => {
+				let id = p.coin.leaf_id.clone();
+				if let Some(by_fill) = p.prior_fill_spender.clone().or(s.fill_spent_by(&id)?) {
+					p.coin.state = "spent".to_string();
+					p.coin.spent_by = Some(format!("fill creating {}", by_fill));
+					p.coin.note.clear();
+				} else if let Some(why) = &p.auto_exit_note {
+					p.coin.note = why.clone();
+				}
+				s.put_coin(&p.coin)?;
+				if p.adopt_nonce {
+					s.put_nonce(&p.coin.owner_nonce, &p.owner_key, "restored")?;
+				}
+				if p.rest && !p.nonce_pending { s.move_nonce(&p.coin.owner_nonce, &id)? } else { s.use_nonce(&p.coin.owner_nonce, &id)? }
+				s.record_fill_spends(&p.fill_spent, &id)?;
+				for l in &p.transfer_spent {
+					if let Some(c) = s.coin(l)? && c.state != "spent" {
+						// A coin held for a swap this wallet accepted, spent by the
+						// transfer the maker completed: the swap is done.
+						if let Some(swap) = c.note.strip_prefix("swap ").filter(|_| c.state == "offered")
+							&& s.swap(swap)?.is_some_and(|(role, _, _, st)| role == "taker" && st == "accepted")
+						{
+							s.set_swap(swap, "done", None)?;
+						}
+						s.set_coin_spent(l, &format!("transfer creating {}", id))?;
+					}
+				}
+				for l in &p.fill_spent {
+					if s.coin(l)?.is_some_and(|c| c.state != "spent") {
+						s.set_coin_spent(l, &format!("fill creating {}", id))?;
+					}
+				}
+				s.supersede_reopened_nonce_coins(&p.owner_key, &id)?;
+				Ok(())
+			},
 		}
-		if coin.state != "spent" {
-			if home && !late {
-				let why = format!("the operator's signer is stopped and co-signs nothing more: the wallet takes the coin on the chain at once{}{}",
-					on_chain.as_ref().map(|e| format!(", going on from its lineage on the chain ({})", e)).unwrap_or_default(),
-					boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
-				self.store.set_coin_state(&id, &coin.state, &why)?;
-				out["note"] = json!(why);
-				out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
-					"note": "exit the coin, naming an asset the wallet holds on the chain for the fees (--fee-asset)"}));
-				if let Some(c) = self.store.coin(&id)? {
-					out["state"] = json!(c.state);
-				}
-			} else if answer && !due && !late {
-				let why = format!("its lineage is on the chain already, taken there before the wallet read it{}{}: the operator co-signs \
-					no spend of it, and the wallet takes it home at once, publishing its path before any exit delay runs out",
-					on_chain.as_ref().map(|e| format!(" ({})", e)).unwrap_or_default(),
-					boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
-				self.store.set_coin_state(&id, &coin.state, &why)?;
-				out["note"] = json!(why);
-				out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
-					"note": "exit the coin, naming an asset the wallet holds on the chain for the fees (--fee-asset)"}));
-				if let Some(c) = self.store.coin(&id)? {
-					out["state"] = json!(c.state);
-				}
-			} else if due && !late {
-				let why = format!("it arrives a day or less from its exit date{}: the wallet takes it on the chain at once{}{}",
-					CoinDates::of(coin.expiry).map(|d| format!(" (median time {})", d.exit_by)).unwrap_or_default(),
-					on_chain.as_ref().map(|e| format!(", going on from its lineage on the chain ({})", e)).unwrap_or_default(),
-					boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
-				self.store.set_coin_state(&id, &coin.state, &why)?;
-				out["note"] = json!(why);
-				out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string()}));
-				if let Some(c) = self.store.coin(&id)? {
-					out["state"] = json!(c.state);
-				}
-			} else if late {
-				let e = a.valid.expiry.to_consensus_u32();
-				out["batch"] = json!({"expiry": e, "exit_deadline": e.saturating_sub(WalletPolicy::EXIT_DEADLINE),
-					"note": match (&sweeping, expired) {
-						(Some((by, word)), _) => format!("the coin arrives past its batch's expiry, and the operator's sweep {} of the batch has \
-							spent the output its path rests on; that sweep is not final yet ({}): the coin is lost once it is, and comes home \
-							only should a rollback undo it", by, word),
-						(None, true) => "the coin arrives past its batch's expiry, its path still on the chain: it cannot be paid on or \
-							refreshed, and is exited at once, before the operator's sweep".to_string(),
-						(None, false) => "the coin rests on a batch past its exit deadline: it cannot be paid on or refreshed, and is exited at \
-							once".to_string(),
-					}});
-				out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
-					"note": if sweeping.is_some() {
-						"the operator's sweep has cut the coin's path: there is nothing to exit while it stands, and sync looks again"
-					} else {
-						"exit the coin before its batch expires, naming an asset the wallet holds on the chain for the fees (--fee-asset)"
-					}}));
-				if let Some(c) = self.store.coin(&id)? {
-					out["state"] = json!(c.state);
-				}
+	}
+
+	/// Runs post-commit watchtower deposits and automatic exits for a committed
+	/// coin and formats its JSON answer without failing after commit.
+	fn finalize_accepted_coin(&mut self, prepared: AcceptedCoin) -> Value {
+		let p = match prepared {
+			AcceptedCoin::AlreadyHeld { out, .. } => return out,
+			AcceptedCoin::Ready(p) => *p,
+		};
+		let id = p.coin.leaf_id;
+		let mut out = json!({"leaf_id": id, "kind": p.kind, "asset": p.asset, "value": p.value,
+			"hops": p.hops, "state": p.coin.state, "note": p.coin.note, "from": p.source});
+		// A coin of a trade whose checkpoints carry their owners' exit (the
+		// taker's side of a swap, a fill's coins) goes to the wallet's
+		// watchtowers at once, before the trade shows done.
+		if p.coin.state != "spent" && p.deposit_watchtowers {
+			out["watchtowers"] = self.deposit_now(std::slice::from_ref(&id));
+		}
+		if let Some(f) = p.exit_fee {
+			out["exit_fee"] = f;
+		}
+		if let Some(b) = p.board_info {
+			out["board"] = b;
+		}
+		if p.coin.state != "spent" {
+			let exited = match p.auto_exit {
+				AutoExit::None => false,
+				AutoExit::Home | AutoExit::Answer => {
+					out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
+						"note": "exit the coin, naming an asset the wallet holds on the chain for the fees (--fee-asset)"}));
+					true
+				},
+				AutoExit::Due => {
+					out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string()}));
+					true
+				},
+				AutoExit::Late { batch_info, sweeping } => {
+					out["batch"] = batch_info;
+					out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
+						"note": if sweeping {
+							"the operator's sweep has cut the coin's path: there is nothing to exit while it stands, and sync looks again"
+						} else {
+							"exit the coin before its batch expires, naming an asset the wallet holds on the chain for the fees (--fee-asset)"
+						}}));
+					true
+				},
+			};
+			if exited && let Ok(Some(c)) = self.store.coin(&id) {
+				out["state"] = json!(c.state);
 			}
 		}
-		Ok(out)
+		out
 	}
 
 	/// A notice the mailbox holds (D61): a coin `pending` for the wallet (a
@@ -2943,7 +3062,7 @@ impl Wallet {
 				let v = self.server.mailbox_read(&key, &self.genesis, after, 100)?;
 				let msgs = v["messages"].as_array().cloned().unwrap_or_default();
 				done = msgs.is_empty();
-				let mut replayed = false;
+				let mut progress = false;
 				for m in &msgs {
 					if after >= until {
 						done = true;
@@ -2957,16 +3076,13 @@ impl Wallet {
 						done = true;
 						break;
 					}
-					// The server only serves messages past `after`. A cursor at
-					// or before `after` before `until` is reached is a replay,
-					// not completion: keep this key's cursor so a later sync
-					// reads the rest of the range.
+					// Messages at or before `after` were re-read already: skip
+					// them, matching forward `read_mailboxes`, and flag a replay
+					// only if the whole page makes no forward progress.
 					if cursor <= after {
-						replayed = true;
-						notes.push(format!("the server served the mailbox of key {} from before what the wallet has re-read (cursor {}) \
-							again: the re-read ends there", k, after));
-						break;
+						continue;
 					}
+					progress = true;
 					after = cursor;
 					let leaf = m["leaf_id"].as_str().unwrap_or("").to_string();
 					if m["kind"].as_str().is_some_and(|k| k != "coin") || self.store.coin(&leaf)?.is_some() {
@@ -2999,6 +3115,11 @@ impl Wallet {
 					}
 				}
 				done = done || after >= until;
+				let replayed = !done && !msgs.is_empty() && !progress;
+				if replayed {
+					notes.push(format!("the server served the mailbox of key {} from before what the wallet has re-read (cursor {}) \
+						again: the re-read ends there", k, after));
+				}
 				state["found"] = json!(found);
 				if done {
 					state["keys"].as_object_mut().expect("an object").remove(&k);
@@ -4141,9 +4262,10 @@ impl Wallet {
 					carry what the swap pays: run swap cancel again shortly"}));
 			}
 		}
+		let note = format!("swap {}", id);
 		let mut freed = vec![];
 		for c in held {
-			if self.store.coin(&c.leaf_id)?.is_some_and(|cur| matches!(cur.state.as_str(), "live" | "offered")) {
+			if self.store.coin(&c.leaf_id)?.is_some_and(|cur| cur.state == "live" || (cur.state == "offered" && cur.note == note)) {
 				self.store.set_coin_state(&c.leaf_id, "live", "")?;
 				freed.push(c.leaf_id);
 			}
@@ -7691,7 +7813,9 @@ mod tests {
 		// Forward mailbox cursor starts at 10 (no new forward messages).
 		// Historical re-read range is after=3..until=10:
 		// Mode 0: replays cursor <= after (cursor 3) while after < 10.
-		// Mode 1: serves the remaining range: swap_pay at cursor 7, then cursor 10 (reaches until).
+		// Mode 1: serves [3, 5, 7] for after=3 (leading replay + forward progress to 7),
+		//         then replays cursor 7 for after=7 so the persisted cursor can be checked.
+		// Mode 2: serves the remaining range: swap_pay at cursor 8, then cursor 10 (reaches until).
 		let mb_mode = Arc::new(AtomicUsize::new(0));
 		let mb_mode_bg = mb_mode.clone();
 		let info = json!({
@@ -7754,14 +7878,40 @@ mod tests {
 								"leaf_id": "old",
 								"reason": "replay",
 							})],
-							1 if after < 7 => vec![json!({
-								"cursor": "7",
+							1 if after == 3 => vec![
+								json!({
+									"cursor": "3",
+									"kind": "withdrawn",
+									"leaf_id": "old",
+									"reason": "replay",
+								}),
+								json!({
+									"cursor": "5",
+									"kind": "withdrawn",
+									"leaf_id": "mid",
+									"reason": "skip",
+								}),
+								json!({
+									"cursor": "7",
+									"kind": "withdrawn",
+									"leaf_id": "step",
+									"reason": "skip",
+								}),
+							],
+							1 => vec![json!({
+								"cursor": after.to_string(),
+								"kind": "withdrawn",
+								"leaf_id": "replay-7",
+								"reason": "replay",
+							})],
+							2 if after < 8 => vec![json!({
+								"cursor": "8",
 								"kind": "coin",
 								"leaf_id": swap_pay_id_bg,
 								"record": swap_pay_hex,
 								"signer_record": Value::Null,
 							})],
-							1 => vec![json!({
+							2 => vec![json!({
 								"cursor": "10",
 								"kind": "withdrawn",
 								"leaf_id": "tail",
@@ -7871,10 +8021,20 @@ mod tests {
 		let reread_still: Value = serde_json::from_str(&w.store.meta(MAILBOX_REREAD).unwrap().unwrap()).unwrap();
 		assert_eq!(reread_still["keys"][&mb_key_hex], json!({"after": 3, "until": 10}), "{}", reread_still);
 
-		// 2. Second pass: server serves remaining messages up to until=10, including s2's payment
-		// at cursor 7. Re-read finishes cleanly (key removed, complete == true), s2 detects done: true,
-		// and s1 (no payment) cancels cleanly and frees held_board1.
+		// 2. Mixed page [3, 5, 7] for after=3, until=10: the leading cursor 3
+		// is skipped while 5 and 7 make forward progress, advancing cleanly to
+		// after=7 instead of stalling at 3.
 		mb_mode.store(1, Ordering::SeqCst);
+		let (mb_mixed, complete_mixed) = w.mailbox_checked().unwrap();
+		assert!(!complete_mixed, "{}", mb_mixed);
+		assert!(mb_mixed["note"].as_str().unwrap_or("").contains("cursor 7"), "{}", mb_mixed);
+		let reread_mixed: Value = serde_json::from_str(&w.store.meta(MAILBOX_REREAD).unwrap().unwrap()).unwrap();
+		assert_eq!(reread_mixed["keys"][&mb_key_hex], json!({"after": 7, "until": 10}), "{}", reread_mixed);
+
+		// 3. Final pass: server serves remaining messages up to until=10, including s2's payment
+		// at cursor 8. Re-read finishes cleanly (key removed, complete == true), s2 detects done: true,
+		// and s1 (no payment) cancels cleanly and frees held_board1.
+		mb_mode.store(2, Ordering::SeqCst);
 		let r_s2_done = w.swap_cancel("s2").unwrap();
 		assert_eq!(r_s2_done["cancelled"], json!(false), "{}", r_s2_done);
 		assert_eq!(r_s2_done["done"], json!(true), "{}", r_s2_done);
@@ -7894,6 +8054,446 @@ mod tests {
 
 		let _ = std::fs::remove_dir_all(&dir);
 	}
+
+	/// In a transfer with two own outputs, when output 0 is valid and output 1
+	/// fails coin acceptance (duplicate salt in store or intra-batch duplicate
+	/// owner key/salt), `post_transfer` must fail atomically with zero store
+	/// writes: output 0 is not persisted, its nonce stays pending, all inputs
+	/// stay `"sending"`, and the standing transfer remains `"requested"`.
+	#[test]
+	fn transfer_answer_multi_own_output_partial_failure_is_atomic() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], Some((asset, 100_000_000)));
+		let chain = arca_covenant::Chain::new(genesis);
+		let make_board = |nonce: [u8; 32], op_nonce: [u8; 32], value: u64| {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let board = arca_covenant::BoardRecord {
+				template: arca_covenant::Template::Board1,
+				owner, owner_nonce: nonce, operator_nonce: op_nonce,
+				exit_delay: RelativeTime::from_units(254).unwrap(),
+				asset, value, chain, operator: op, landing: None,
+			};
+			let tx = elements::Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn::default()],
+				output: vec![board.output().txout()],
+			};
+			(board, tx)
+		};
+
+		let in0_nonce = [0xe1; 32];
+		let in0_kp = keys.leaf(&in0_nonce).unwrap();
+		let (in0_board, in0_tx) = make_board(in0_nonce, [0xf1; 32], 100_000);
+		let in1_nonce = [0xe2; 32];
+		let in1_kp = keys.leaf(&in1_nonce).unwrap();
+		let (in1_board, in1_tx) = make_board(in1_nonce, [0xf2; 32], 50_000);
+		let (node, _) = mock_pay_node(vec![in0_tx.clone(), in1_tx.clone()], Some((asset, 100_000_000)));
+		let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+
+		let out0_nonce = [0xe3; 32];
+		let out0_leaf = NewLeaf {
+			lock: None, v2: false,
+			owner: keys.leaf_xonly(&out0_nonce).unwrap(),
+			owner_nonce: out0_nonce,
+			creator_nonce: [0xf3; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			htlc: None, landing: None,
+		};
+		let out1_nonce = [0xe4; 32];
+		let out1_leaf = NewLeaf {
+			lock: None, v2: false,
+			owner: keys.leaf_xonly(&out1_nonce).unwrap(),
+			owner_nonce: out1_nonce,
+			creator_nonce: [0xf4; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			htlc: None, landing: None,
+		};
+		let out1_salt = out1_leaf.policy(op, chain).salt;
+
+		// Transfer A: 2 own outputs where output 0 is valid and output 1 collides
+		// with a salt already held in the store.
+		let (req_a, recs_a) = build_signed_transfer(
+			&[(&in0_board, &in0_tx, 99_000, &in0_kp), (&in1_board, &in1_tx, 49_000, &in1_kp)],
+			&[(asset, 80_000, out0_leaf, mailbox), (asset, 66_000, out1_leaf, mailbox)],
+			&op_key, genesis,
+		);
+		let (out0_id, out0_bytes) = recs_a[0].clone();
+		let (out1_id, out1_bytes) = recs_a[1].clone();
+
+		// Transfer B: 2 own outputs sharing the same single-use owner key/nonce
+		// (different creator_nonce so scripts differ and covenant resolution passes).
+		let dup_nonce = [0xe5; 32];
+		let dup_leaf0 = NewLeaf {
+			lock: None, v2: false,
+			owner: keys.leaf_xonly(&dup_nonce).unwrap(),
+			owner_nonce: dup_nonce,
+			creator_nonce: [0xf5; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			htlc: None, landing: None,
+		};
+		let dup_leaf1 = NewLeaf {
+			creator_nonce: [0xf9; 32],
+			..dup_leaf0
+		};
+		let (req_b, recs_b) = build_signed_transfer(
+			&[(&in0_board, &in0_tx, 99_000, &in0_kp), (&in1_board, &in1_tx, 49_000, &in1_kp)],
+			&[(asset, 80_000, dup_leaf0, mailbox), (asset, 66_000, dup_leaf1, mailbox)],
+			&op_key, genesis,
+		);
+		let (dup0_id, dup0_bytes) = recs_b[0].clone();
+		let (dup1_id, dup1_bytes) = recs_b[1].clone();
+
+		// Transfer C: 2 clean own outputs with distinct nonces and salts.
+		let good1_nonce = [0xe6; 32];
+		let good1_leaf = NewLeaf {
+			lock: None, v2: false,
+			owner: keys.leaf_xonly(&good1_nonce).unwrap(),
+			owner_nonce: good1_nonce,
+			creator_nonce: [0xf6; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			htlc: None, landing: None,
+		};
+		let (req_c, recs_c) = build_signed_transfer(
+			&[(&in0_board, &in0_tx, 99_000, &in0_kp), (&in1_board, &in1_tx, 49_000, &in1_kp)],
+			&[(asset, 80_000, out0_leaf, mailbox), (asset, 66_000, good1_leaf, mailbox)],
+			&op_key, genesis,
+		);
+		let (good0_id, good0_bytes) = recs_c[0].clone();
+		let (good1_id, good1_bytes) = recs_c[1].clone();
+
+		let mode = Arc::new(AtomicUsize::new(0));
+		let mode_bg = mode.clone();
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		let out0_id_bg = out0_id.clone();
+		let out0_hex_bg = hex(&out0_bytes);
+		let out1_id_bg = out1_id.clone();
+		let out1_hex_bg = hex(&out1_bytes);
+		let dup0_id_bg = dup0_id.clone();
+		let dup0_hex_bg = hex(&dup0_bytes);
+		let dup1_id_bg = dup1_id.clone();
+		let dup1_hex_bg = hex(&dup1_bytes);
+		let good0_id_bg = good0_id.clone();
+		let good0_hex_bg = hex(&good0_bytes);
+		let good1_id_bg = good1_id.clone();
+		let good1_hex_bg = hex(&good1_bytes);
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let body = if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&chain, 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key, &digest, &[1; 32]);
+					json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string()
+				} else if first.contains("/v1/cosign_transfer") {
+					match mode_bg.load(Ordering::SeqCst) {
+						0 => json!({
+							"transfer_id": "t-multi-dup-salt",
+							"outputs": [
+								{"leaf_id": out0_id_bg, "record": out0_hex_bg},
+								{"leaf_id": out1_id_bg, "record": out1_hex_bg},
+							],
+							"signer_record": Value::Null,
+						}),
+						1 => json!({
+							"transfer_id": "t-multi-intra-dup",
+							"outputs": [
+								{"leaf_id": dup0_id_bg, "record": dup0_hex_bg},
+								{"leaf_id": dup1_id_bg, "record": dup1_hex_bg},
+							],
+							"signer_record": Value::Null,
+						}),
+						_ => json!({
+							"transfer_id": "t-multi-ok",
+							"outputs": [
+								{"leaf_id": good0_id_bg, "record": good0_hex_bg},
+								{"leaf_id": good1_id_bg, "record": good1_hex_bg},
+							],
+							"signer_record": Value::Null,
+						}),
+					}.to_string()
+				} else {
+					json!({}).to_string()
+				};
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-multi-out-atomic", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let in0_id = in0_board.leaf_id().to_string();
+		let in1_id = in1_board.leaf_id().to_string();
+		let mine = vec![in0_id.clone(), in1_id.clone()];
+		store.put_nonce(&out0_nonce, &out0_leaf.owner.serialize(), "change").unwrap();
+		store.put_nonce(&out1_nonce, &out1_leaf.owner.serialize(), "change").unwrap();
+		store.put_nonce(&dup_nonce, &dup_leaf0.owner.serialize(), "change").unwrap();
+		store.put_nonce(&good1_nonce, &good1_leaf.owner.serialize(), "change").unwrap();
+
+		// Pre-populate a prior coin colliding with out1_leaf's salt.
+		let prior_nonce = [0xef; 32];
+		let prior_owner = keys.leaf_xonly(&prior_nonce).unwrap();
+		store.put_nonce(&prior_nonce, &prior_owner.serialize(), "board").unwrap();
+		store.use_nonce(&prior_nonce, "prior-salt-holder").unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: "prior-salt-holder".into(), owner_nonce: prior_nonce, kind: "board".into(),
+			asset: asset.to_string(), value: 1_000, record: vec![], salt: out1_salt,
+			state: "spent".into(), note: String::new(), expiry: u32::MAX, bases: vec![], spent_by: None,
+		}).unwrap();
+
+		let req_a_id = store.put_transfer(&req_a.to_string(), &serde_json::to_string(&mine).unwrap()).unwrap();
+		for (board, tx) in [(&in0_board, &in0_tx), (&in1_board, &in1_tx)] {
+			let id = board.leaf_id().to_string();
+			store.put_nonce(&board.owner_nonce, &board.owner.serialize(), "board").unwrap();
+			store.use_nonce(&board.owner_nonce, &id).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: id, owner_nonce: board.owner_nonce, kind: "board".into(), asset: asset.to_string(),
+				value: board.value, record: CoinRecord::Board(*board).to_bytes().unwrap(), salt: board.salt(),
+				state: "sending".into(), note: format!("transfer request {}", req_a_id), expiry: u32::MAX,
+				bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		}
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+
+		// 1. Output 0 valid, output 1 fails duplicate-salt check: zero writes.
+		let err_a = w.post_transfer(req_a_id, &req_a, &mine).unwrap_err();
+		assert!(matches!(err_a, Error::Refused(_)), "{}", err_a);
+		assert!(err_a.to_string().contains("salt"), "{}", err_a);
+		assert!(w.store.coin(&out0_id).unwrap().is_none(), "output 0 must not be persisted on partial failure");
+		assert!(w.store.coin(&out1_id).unwrap().is_none());
+		assert_eq!(w.store.nonce(&out0_nonce).unwrap().unwrap().state, "pending");
+		assert_eq!(w.store.coin(&in0_id).unwrap().unwrap().state, "sending");
+		assert_eq!(w.store.coin(&in1_id).unwrap().unwrap().state, "sending");
+		assert_eq!(w.store.transfers_in("requested").unwrap().len(), 1);
+
+		// 2. Intra-batch duplicate owner key / salt across two own outputs: zero writes.
+		let req_b_id = w.store.put_transfer(&req_b.to_string(), &serde_json::to_string(&mine).unwrap()).unwrap();
+		mode.store(1, Ordering::SeqCst);
+		let err_b = w.post_transfer(req_b_id, &req_b, &mine).unwrap_err();
+		assert!(matches!(err_b, Error::Refused(_)), "{}", err_b);
+		assert!(w.store.coin(&dup0_id).unwrap().is_none(), "dup output 0 must not be persisted");
+		assert!(w.store.coin(&dup1_id).unwrap().is_none());
+		assert_eq!(w.store.nonce(&dup_nonce).unwrap().unwrap().state, "pending");
+		assert_eq!(w.store.coin(&in0_id).unwrap().unwrap().state, "sending");
+		assert_eq!(w.store.coin(&in1_id).unwrap().unwrap().state, "sending");
+		assert_eq!(w.store.transfers_in("requested").unwrap().len(), 2);
+
+		// 3. Clean 2-own-output transfer commits both outputs, marks all inputs spent, and finishes transfer.
+		let req_c_id = w.store.put_transfer(&req_c.to_string(), &serde_json::to_string(&mine).unwrap()).unwrap();
+		mode.store(2, Ordering::SeqCst);
+		let ok = w.post_transfer(req_c_id, &req_c, &mine).unwrap();
+		assert_eq!(ok["transfer_id"], json!("t-multi-ok"));
+		assert_eq!(ok["kept"].as_array().unwrap().len(), 2);
+		assert_eq!(w.store.coin(&good0_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.coin(&good1_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.coin(&in0_id).unwrap().unwrap().state, "spent");
+		assert_eq!(w.store.coin(&in1_id).unwrap().unwrap().state, "spent");
+		assert_eq!(w.store.coin(&in0_id).unwrap().unwrap().spent_by.as_deref(), Some("transfer t-multi-ok"));
+		assert_eq!(w.store.coin(&in1_id).unwrap().unwrap().spent_by.as_deref(), Some("transfer t-multi-ok"));
+		assert!(!w.store.transfers_in("requested").unwrap().iter().any(|t| t.0 == req_c_id));
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `take_transfer_answer` refuses empty `transfer_id`, non-transfer records,
+	/// out-of-range/duplicate output indices, and mismatched output fields with
+	/// explicit refusal messages while leaving inputs `"sending"` and the
+	/// transfer `"requested"`.
+	#[test]
+	fn transfer_answer_rejects_malformed_id_non_transfer_bad_index_and_field_mismatch() {
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], Some((asset, 100_000_000)));
+		let chain = arca_covenant::Chain::new(genesis);
+		let in_nonce = [0xe7; 32];
+		let in_kp = keys.leaf(&in_nonce).unwrap();
+		let in_board = arca_covenant::BoardRecord {
+			template: arca_covenant::Template::Board1,
+			owner: keys.leaf_xonly(&in_nonce).unwrap(),
+			owner_nonce: in_nonce, operator_nonce: [0xf7; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			asset, value: 100_000, chain, operator: op, landing: None,
+		};
+		let in_tx = elements::Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![in_board.output().txout()],
+		};
+		let (node, _) = mock_pay_node(vec![in_tx.clone()], Some((asset, 100_000_000)));
+
+		let out_nonce = [0xe8; 32];
+		let out_leaf = NewLeaf {
+			lock: None, v2: false,
+			owner: keys.leaf_xonly(&out_nonce).unwrap(),
+			owner_nonce: out_nonce,
+			creator_nonce: [0xf8; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			htlc: None, landing: None,
+		};
+		let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+		let (req_body, records) = build_signed_transfer(
+			&[(&in_board, &in_tx, 99_000, &in_kp)],
+			&[(asset, 98_000, out_leaf, mailbox)],
+			&op_key, genesis,
+		);
+		let (out_id, out_bytes) = records[0].clone();
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-answer-malformed", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", "http://127.0.0.1:1"), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let in_id = in_board.leaf_id().to_string();
+		let mine = vec![in_id.clone()];
+		let req_id = store.put_transfer(&req_body.to_string(), &serde_json::to_string(&mine).unwrap()).unwrap();
+		store.put_nonce(&in_nonce, &in_board.owner.serialize(), "board").unwrap();
+		store.use_nonce(&in_nonce, &in_id).unwrap();
+		store.put_nonce(&out_nonce, &out_leaf.owner.serialize(), "change").unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: in_id.clone(), owner_nonce: in_nonce, kind: "board".into(), asset: asset.to_string(),
+			value: in_board.value, record: CoinRecord::Board(in_board).to_bytes().unwrap(), salt: in_board.salt(),
+			state: "sending".into(), note: format!("transfer request {}", req_id), expiry: u32::MAX,
+			bases: vec![in_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+
+		// 1. Empty transfer_id.
+		let err_empty_id = w.take_transfer_answer(req_id, &req_body, Ok(json!({
+			"transfer_id": "",
+			"outputs": [{"leaf_id": out_id, "record": hex(&out_bytes)}],
+			"signer_record": Value::Null,
+		})), &mine).unwrap_err();
+		assert!(matches!(err_empty_id, Error::Refused(_)), "{}", err_empty_id);
+		assert!(err_empty_id.to_string().contains("transfer_id"), "{}", err_empty_id);
+
+		// 2. Non-transfer record (board record instead of transfer record).
+		let board_hex = hex(&CoinRecord::Board(in_board).to_bytes().unwrap());
+		let err_non_transfer = w.take_transfer_answer(req_id, &req_body, Ok(json!({
+			"transfer_id": "t-non-transfer",
+			"outputs": [{"leaf_id": in_id, "record": board_hex}],
+			"signer_record": Value::Null,
+		})), &mine).unwrap_err();
+		assert!(matches!(err_non_transfer, Error::Refused(_)), "{}", err_non_transfer);
+		assert!(err_non_transfer.to_string().contains("is not a transfer"), "{}", err_non_transfer);
+
+		// 3. Out-of-range output index (index=1 on a 1-output transfer record).
+		let CoinRecord::Transfer(mut bad_idx_t) = CoinRecord::from_bytes(&out_bytes).unwrap() else { unreachable!() };
+		bad_idx_t.index = 1;
+		let bad_idx_hex = hex(&CoinRecord::Transfer(bad_idx_t).to_bytes().unwrap());
+		let err_bad_idx = w.take_transfer_answer(req_id, &req_body, Ok(json!({
+			"transfer_id": "t-bad-idx",
+			"outputs": [{"leaf_id": out_id, "record": bad_idx_hex}],
+			"signer_record": Value::Null,
+		})), &mine).unwrap_err();
+		assert!(matches!(err_bad_idx, Error::Refused(_)), "{}", err_bad_idx);
+		assert!(err_bad_idx.to_string().contains("index 1 is past"), "{}", err_bad_idx);
+
+		// 4. Duplicate output index (index=0 repeated twice on a 2-output transfer).
+		let out2_nonce = [0xe9; 32];
+		let out2_leaf = NewLeaf {
+			lock: None, v2: false,
+			owner: keys.leaf_xonly(&out2_nonce).unwrap(),
+			owner_nonce: out2_nonce,
+			creator_nonce: [0xf9; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			htlc: None, landing: None,
+		};
+		let (req2_body, recs2) = build_signed_transfer(
+			&[(&in_board, &in_tx, 99_000, &in_kp)],
+			&[(asset, 50_000, out_leaf, mailbox), (asset, 48_000, out2_leaf, mailbox)],
+			&op_key, genesis,
+		);
+		let (r2_id0, r2_bytes0) = &recs2[0];
+		let err_dup_idx = w.take_transfer_answer(req_id, &req2_body, Ok(json!({
+			"transfer_id": "t-dup-idx",
+			"outputs": [
+				{"leaf_id": r2_id0, "record": hex(r2_bytes0)},
+				{"leaf_id": r2_id0, "record": hex(r2_bytes0)},
+			],
+			"signer_record": Value::Null,
+		})), &mine).unwrap_err();
+		assert!(matches!(err_dup_idx, Error::Refused(_)), "{}", err_dup_idx);
+		assert!(err_dup_idx.to_string().contains("invalid or duplicate output index 0"), "{}", err_dup_idx);
+
+		// 5. Output value field mismatch against request body.
+		let mut wrong_val_body = req_body.clone();
+		wrong_val_body["outputs"][0]["value"] = json!("77777");
+		let err_mismatch = w.take_transfer_answer(req_id, &wrong_val_body, Ok(json!({
+			"transfer_id": "t-mismatch",
+			"outputs": [{"leaf_id": out_id, "record": hex(&out_bytes)}],
+			"signer_record": Value::Null,
+		})), &mine).unwrap_err();
+		assert!(matches!(err_mismatch, Error::Refused(_)), "{}", err_mismatch);
+		assert!(err_mismatch.to_string().contains("has value 98000, expected 77777"), "{}", err_mismatch);
+
+		assert_eq!(w.store.coin(&in_id).unwrap().unwrap().state, "sending");
+		assert_eq!(w.store.transfers_in("requested").unwrap().len(), 1);
+		assert!(w.store.coin(&out_id).unwrap().is_none());
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
 }
 
 /// A payment to a receive request as [`Wallet::send`] makes it: the
@@ -7907,4 +8507,48 @@ struct SendPlan {
 	margin: u64,
 	change: u64,
 	rule: Option<arca_covenant::Landing>,
+}
+
+/// A validated coin ready to be committed atomically into the store.
+enum AcceptedCoin {
+	AlreadyHeld {
+		out: Value,
+		evidence: Option<(String, String)>,
+	},
+	Ready(Box<AcceptedNewCoin>),
+}
+
+/// Store rows and post-commit actions prepared for a coin acceptance.
+struct AcceptedNewCoin {
+	coin: CoinRow,
+	owner: XOnlyPublicKey,
+	owner_key: [u8; 32],
+	adopt_nonce: bool,
+	nonce_pending: bool,
+	rest: bool,
+	transfer_spent: Vec<String>,
+	fill_spent: Vec<String>,
+	prior_fill_spender: Option<String>,
+	auto_exit_note: Option<String>,
+	kind: &'static str,
+	asset: String,
+	value: String,
+	hops: usize,
+	source: String,
+	deposit_watchtowers: bool,
+	exit_fee: Option<Value>,
+	board_info: Option<Value>,
+	auto_exit: AutoExit,
+}
+
+/// Automatic on-chain exit triggered after committing a coin.
+enum AutoExit {
+	None,
+	Home,
+	Answer,
+	Due,
+	Late {
+		batch_info: Value,
+		sweeping: bool,
+	},
 }
