@@ -1132,6 +1132,9 @@ async fn a_refreshed_order_partially_filled_before_its_round_is_lost_reports_los
 		(&taker_boards[1], &t2, wt2, nt2),
 		(&taker_boards[2], &t3, wt3, nt3),
 	]).await;
+	for t in &takers {
+		bases.extend(t.bases.clone());
+	}
 	let (c1, c2, c3) = (&takers[0], &takers[1], &takers[2]);
 
 	// Order 1: 1 partial fill at its refreshed coin (C_new -> R1).
@@ -1281,6 +1284,9 @@ async fn a_refreshed_order_filled_cancelled_or_filling_before_its_round_is_lost_
 		(&taker_boards[0], &t1, wt1, nt1),
 		(&taker_boards[1], &t2, wt2, nt2),
 	]).await;
+	for t in &takers {
+		bases.extend(t.bases.clone());
+	}
 	let (c1, c2) = (&takers[0], &takers[1]);
 
 	// Order 1: whole fill at its refreshed coin.
