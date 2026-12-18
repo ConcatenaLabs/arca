@@ -2377,10 +2377,10 @@ impl Wallet {
 				} else if let Some(why) = &p.auto_exit_note {
 					p.coin.note = why.clone();
 				}
-				s.put_coin(&p.coin)?;
 				if p.adopt_nonce {
 					s.put_nonce(&p.coin.owner_nonce, &p.owner_key, "restored")?;
 				}
+				s.put_coin(&p.coin)?;
 				if p.rest && !p.nonce_pending { s.move_nonce(&p.coin.owner_nonce, &id)? } else { s.use_nonce(&p.coin.owner_nonce, &id)? }
 				s.record_fill_spends(&p.fill_spent, &id)?;
 				for l in &p.transfer_spent {
@@ -4444,9 +4444,10 @@ impl Wallet {
 				carry what the swap pays: the coins stay held for the swap; cancel again shortly"}));
 		}
 		if !gone.is_empty() && named.as_ref().is_none_or(|n| gone.contains(n)) {
+			let note = format!("swap {}", id);
 			let mut freed = vec![];
 			for l in ids {
-				if self.store.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "live" | "offered")) {
+				if self.store.coin(l)?.is_some_and(|c| c.state == "live" || (c.state == "offered" && c.note == note)) {
 					self.store.set_coin_state(l, "live", "")?;
 					freed.push(l.clone());
 				}
