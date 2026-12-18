@@ -728,7 +728,7 @@ impl Wallet {
 	/// the participation's unlock hash and the reclaim delay the status names,
 	/// and found in `round` exactly once, at the index the status names,
 	/// holding at least the destination's value.
-	fn offboard_shown(&self, j: usize, o: &Value, w: &Value, unlock_hash: &[u8; 32], round: &Transaction)
+	pub(crate) fn offboard_shown(&self, j: usize, o: &Value, w: &Value, unlock_hash: &[u8; 32], round: &Transaction)
 		-> Result<(OffboardPolicy, u32), Error>
 	{
 		if o["kind"].as_str() != Some("offboard") || o["asset"] != w["asset"] || o["value"] != w["value"] {
@@ -2436,18 +2436,21 @@ impl Wallet {
 	}
 
 	/// Participation `pid`, which the server answers `released` (status
-	/// `st`), when the wallet already signed and recorded the forfeit of every
-	/// coin it gave up (`given`) and the new leaves it validated before
-	/// signing them: the server released it on those forfeits, so the wallet
-	/// signs nothing for it again, and the checks it makes before signing,
-	/// dated now, are not made again (they guard a forfeit about to leave the
-	/// wallet, and these left it long ago). It takes the preimage from the
-	/// published tree of the round it recorded, and completes the new leaves
-	/// it validated then ([`Self::finish`], which checks the preimage opens
-	/// them). `None` when the wallet holds no such forfeits, the server says
-	/// it was released in another round, or the server publishes no
-	/// preimage there: the participation is then completed as one not yet
-	/// released.
+	/// `st`), when `given` is empty or the wallet already signed and recorded
+	/// the forfeit of at least one coin it gave up (`given`) for the recorded
+	/// round, together with the new leaves it validated before signing: the
+	/// server released it on those forfeits, so the wallet signs nothing for
+	/// it again, and the checks it makes before signing, dated now, are not
+	/// made again (they guard a forfeit about to leave the wallet, and these
+	/// left it long ago). It takes the preimage from the published tree of
+	/// the round it recorded, and completes the new leaves it validated then
+	/// ([`Self::finish`], which checks the preimage opens them and settles
+	/// each coin in `given` independently as `spent` with its own verified
+	/// forfeit or `handed` without one). `None` when `given` is non-empty and
+	/// the wallet holds no forfeit for any coin in `given` for that round,
+	/// the server says it was released in another round, or the server
+	/// publishes no preimage there: the participation is then completed as
+	/// one not yet released.
 	fn take_released(&mut self, pid: &str, st: &Value, given: &[String]) -> Result<Option<Value>, Error> {
 		let Some(news) = self.store.participation_news(pid)? else { return Ok(None) };
 		let news: Value = serde_json::from_str(&news).map_err(|e| Error::Store(e.to_string()))?;
