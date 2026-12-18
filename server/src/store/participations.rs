@@ -579,6 +579,17 @@ impl Store {
 		}).collect()
 	}
 
+	/// Whether the round `round_id` has any forfeit recorded without the
+	/// operator's half.
+	pub async fn round_has_unsigned_forfeits(&self, round_id: i64) -> Result<bool, StoreError> {
+		let conn = self.conn().await?;
+		let r = conn.query_one(
+			"SELECT EXISTS (SELECT 1 FROM forfeit WHERE round_id = $1 AND operator_sig IS NULL)",
+			&[&round_id],
+		).await?;
+		Ok(r.get(0))
+	}
+
 	/// Completes the forfeit step of participation `id` at `attempt`, in the
 	/// round `round_id`, whole or not at all: records each forfeit whole (the
 	/// operator's half filled in where [`Store::begin_forfeits`] left it

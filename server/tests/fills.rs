@@ -331,10 +331,10 @@ async fn a_round_fills_two_orders_and_pays_takers_as_leaves() {
 	assert_eq!(built.len(), 1, "one fill round of X");
 	let b = &built[0];
 	let tx = b.tx.clone();
-	// A fill round's forfeits wait for the minute's run, never the wake as
-	// the node takes the round (arca #866).
+	// A fill round's forfeits wait until the round is in a block, never while
+	// it is only in the mempool.
 	let row = r.server.store.round_by_txid(&tx.txid().to_byte_array()).await.unwrap().unwrap();
-	assert!(!r.server.store.round_wakes_fill(row.round_id).await.unwrap(), "a fill round does not wake the fill");
+	assert!(!r.server.store.round_wakes_fill(row.round_id).await.unwrap(), "a fill round does not wake the mempool fill");
 	print_round(&r, &tx, &[(at1, &o1), (at2, &o2)]);
 	assert_eq!(b.fills, vec![at1, at2]);
 	assert_eq!(b.batches, vec![(x, 4, 2)], "the batch after the orders' four outputs, holding both takers' leaves");
@@ -483,9 +483,17 @@ async fn the_covenant_refuses_a_wrong_round_in_a_block_and_an_order_taken_after_
 	let (id4, k4, n4) = take(&r, &c4, at4, &o4, 400_000, 400_000, 0, "taker 4");
 	let (built, _) = r.server.rounds.run_rounds().await.unwrap();
 	let second = built[0].tx.clone();
+	let second_id = built[0].round_id;
 	print_round(&r, &second, &[(at3, &o3), (at4, &o4)]);
 	check_rule(&second, &[(at3, &o3, 600_000, 499_500), (at4, &o4, 400_000, 400_000)], &[4]);
 	broadcast_after(&r, &second.txid(), &[(&id3, &c3, &[b3.clone()], &k3, &n3), (&id4, &c4, &[b4.clone()], &k4, &n4)]).await;
+	// Calling fill_unsigned while the fill round is only in the mempool must
+	// leave every forfeit unsigned so an order race never bars unaffected
+	// takers from running again.
+	assert_eq!(r.server.forfeits.fill_unsigned().await.unwrap(), 0,
+		"a fill round in the mempool does not co-sign forfeits before it is in a block");
+	assert_eq!(r.server.store.forfeit_count(&id3, second_id).await.unwrap().1, 0, "taker 3's forfeit stays unsigned in mempool");
+	assert_eq!(r.server.store.forfeit_count(&id4, second_id).await.unwrap().1, 0, "taker 4's forfeit stays unsigned in mempool");
 	let outsider = outside_fill(&mut r, &o4, at4, 400_000);
 	r.rt.client().generate_block("raw(51)", &[&outsider]).unwrap();
 	println!("an outsider's fill of order 4 ({}) is in a block; the round {} cannot confirm", outsider.txid(), second.txid());
@@ -509,9 +517,13 @@ async fn the_covenant_refuses_a_wrong_round_in_a_block_and_an_order_taken_after_
 	let (built, failed) = r.server.rounds.run_rounds().await.unwrap();
 	assert!(failed.is_empty(), "{:?}", failed);
 	let again = built[0].tx.clone();
+	let again_id = built[0].round_id;
 	print_round(&r, &again, &[(at3, &o3)]);
 	check_rule(&again, &[(at3, &o3, 600_000, 499_500)], &[2]);
 	broadcast_after(&r, &again.txid(), &[(&id3, &c3, &[b3.clone()], &k3, &n3)]).await;
+	assert_eq!(r.server.forfeits.fill_unsigned().await.unwrap(), 0,
+		"the replacement fill round waits for a block before co-signing forfeits");
+	assert_eq!(r.server.store.forfeit_count(&id3, again_id).await.unwrap().1, 0);
 	let st4 = status(&r, &id4);
 	println!("taker 4's take: {} — {}", st4["state"], st4["void_reason"]);
 	assert_eq!(st4["state"], "void");
@@ -524,6 +536,9 @@ async fn the_covenant_refuses_a_wrong_round_in_a_block_and_an_order_taken_after_
 	r.produce().await;
 	r.bury().await;
 	round_final(&r, &again.txid()).await;
+	let _ = r.server.forfeits.fill_unsigned().await.unwrap();
+	assert_eq!(r.server.store.forfeit_count(&id3, again_id).await.unwrap().1, 1,
+		"once the fill round is in a block, its forfeit is co-signed");
 	assert_eq!(complete(&r, &id3, &c3, &[b3.clone()], &k3, &n3), 499_500);
 	assert!(r.unspent(&OutPoint::new(again.txid(), 1)), "order 3 rests again");
 }

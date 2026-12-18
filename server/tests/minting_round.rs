@@ -3,8 +3,9 @@
 //! coin with the cold key's arm signature alone, made once in advance and
 //! kept at a watcher: someone other than the operator can spend an input of
 //! such a round first, and the round is then lost. So the operator's half of
-//! its forfeits is not asked of the signer the moment the node holds it
-//! (`Store::round_wakes_fill`): a coin whose forfeit the signer co-signed is
+//! its forfeits is not asked of the signer while the round is only in the
+//! mempool (`Store::round_wakes_fill` is `false`, so `Forfeits::fill_unsigned`
+//! waits for a block): a coin whose forfeit the signer co-signed is
 //! never run again once its round is lost.
 //!
 //! No sweep, anchor depth 0, checkpoint exit off, on a plain anchored chain
@@ -167,6 +168,8 @@ async fn an_armed_limiter_kills_a_held_minting_round_and_its_refresh_runs_again(
 		"a minting round's input 0 is the limiter's coin, not the operator wallet's: it does not wake the forfeit fill");
 	r.server.rounds.pass().await.unwrap();
 	assert!(node::in_mempool(&r.rt, &round.txid()), "the round went to the node");
+	assert_eq!(r.server.forfeits.fill_unsigned().await.unwrap(), 0,
+		"a minting round in the mempool waits for a block before co-signing forfeits");
 	let out = Instant::now();
 	let mut fc = r.server.store.forfeit_count(&id, row.round_id).await.unwrap();
 	while fc.1 == 0 && out.elapsed() < Duration::from_secs(3) {
@@ -206,8 +209,7 @@ async fn an_armed_limiter_kills_a_held_minting_round_and_its_refresh_runs_again(
 	println!("after the arm: round state {:?}; the holder's forfeit for it (inputs, whole, without) {:?}; participation {}", lost.state, fc,
 		status(&r, &id));
 	assert_eq!(lost.state, RoundState::Lost, "the armed limiter killed the round");
-	assert_eq!(fc.1, 0, "the operator's half was not signed for the round another key's path killed (the minute's run had not \
-		come)");
+	assert_eq!(fc.1, 0, "the operator's half was not signed for the round another key's path killed while only in the mempool");
 	let st = status(&r, &id);
 	assert_ne!(st["state"], "void", "the refresh is not voided: its coin was never barred: {}", st);
 	println!("the holder's refresh after the lost round: {} (attempt {})", st["state"], st["attempt"]);

@@ -1890,15 +1890,17 @@ nothing. A participation whose forfeits have not come
 median time) is voided, its coins its owner's again; the round is dropped
 unbroadcast, killed on the chain by a spend of one of its own coins, and the
 participations that did hand theirs over run again in the next round. The
-signer is asked for its half of a forfeit only once the node holds the
-round: for a round whose every input is the operator wallet's own coin,
-as the pass over the rounds hands the round to the node and as the node
-takes it at a later broadcast after refusing it; for every held round, each
-minute (and for any the signer was slow or away for). A participation whose
-forfeit the signer has co-signed is not run again when its round is lost,
-so a round with an input someone else can spend first (an order of a fill
-round, an issuer's mint limiter, which its cold key's arm signature spends)
-leaves that signature to the minute's run. The preimage goes
+signer is asked for its half of a forfeit only once its round meets its chain
+requirement: for a round whose every input is the operator wallet's own coin,
+once the node holds it in its mempool or a block (woken as the pass over the
+rounds hands the round to the node and as the node takes it at a later
+broadcast after refusing it); for a round with an input someone else can spend
+first (an order of a fill round, an issuer's mint limiter, which its cold
+key's arm signature spends), only once the round is in a block of the active
+chain (woken when the round enters a block, and never while it is only in the
+mempool), since a participation whose forfeit the signer has co-signed is not
+run again when its round is lost. The minute's run covers any forfeit the
+signer was slow or away for. The preimage goes
 out once the round is final, as for any participation. A participation that gives up no coin (a payment received
 over Lightning, a repayment of a swept coin) has no forfeit to hand over: it
 runs in a round of its own, built first at each round interval, which goes
@@ -2200,8 +2202,10 @@ without its witnesses (`round.tx`, its txid the round's, which nobody but the
 operator can broadcast); the wallet validates its new leaf against it and
 signs a forfeit of each coin it gave up, which `forfeit_leaves` takes before
 the round is broadcast, recording the owner's half only: the signer is asked
-for its half once the node holds the round, in its mempool or a block, so a
-round dropped unbroadcast leaves nothing in the signer's record. A take whose
+for its half only once the fill round is in a block of the active chain, never
+while it is only in the mempool, so neither a round dropped unbroadcast nor
+one lost to an order race before confirmation leaves anything in the signer's
+record. A take whose
 forfeits have not come `[fills] forfeit_window_seconds` (600 unless set) after
 its round was built, by the chain's median time, is voided, its coins given
 back; the round is dropped unbroadcast, its coins freed, and every take that

@@ -10,8 +10,10 @@
 //! new leaf whose owner never hands its forfeit over, so such a round goes
 //! out only once every participation in it has handed over its forfeits (the
 //! owner's halves, which are all the operator needs to complete them; the
-//! signer is asked for its half once the node holds the round, in its
-//! mempool or a block), and the preimage goes out once it is final, as for
+//! signer is asked for its half once the node holds an operator-only round
+//! in its mempool or a block, and only once a round with an external input
+//! such as an order fill or mint limiter is in a block), and the preimage
+//! goes out once it is final, as for
 //! any participation. The forfeits must
 //! be exactly the coins the
 //! participation gave up, one each, and the server verifies every one against
@@ -275,21 +277,6 @@ impl Forfeits {
 		Arc::new(Forfeits { store, finality, params, signer, cosigner, releases })
 	}
 
-	/// Whether the node holds the round `round_id` now: in a block of the
-	/// chain the server follows, or in its mempool (`pool`, read once per
-	/// call and kept).
-	async fn node_holds(&self, round_id: i64, pool: &mut Option<HashSet<Txid>>) -> Result<bool, ForfeitError> {
-		let round = self.store.round(round_id).await?.ok_or_else(|| ForfeitError::Internal(format!("round {} is not recorded", round_id)))?;
-		let txid = Txid::from_byte_array(round.txid);
-		if self.finality.status(&txid).await.map_err(|e| ForfeitError::Internal(e.to_string()))?.in_chain() {
-			return Ok(true);
-		}
-		if pool.is_none() {
-			*pool = Some(self.finality.call(|c| c.mempool()).await.map_err(|e| ForfeitError::Internal(e.to_string()))?.into_iter().collect());
-		}
-		Ok(pool.as_ref().is_some_and(|p| p.contains(&txid)))
-	}
-
 	async fn now(&self) -> Result<MedianTime, ForfeitError> {
 		let tip = self.store.tip_block().await?.ok_or(ForfeitError::NotSynced)?;
 		MedianTime::from_consensus(tip.median_time as u32).map_err(|e| ForfeitError::Internal(e.to_string()))
@@ -479,74 +466,16 @@ impl Forfeits {
 	/// its coin up for its new leaf, and the claim that takes it reveals the
 	/// preimage that opens that leaf, so completing it takes nothing from
 	/// anyone. One the signer refuses (its record holds a spend of the coin)
-	/// stays without, and is logged. A take's forfeit, for a round that fills
-	/// on-chain orders, waits until the node holds that round (in its mempool
-	/// or a block): until then the round can still be dropped unbroadcast, and
-	/// a forfeit for a round that never reached the chain is never made whole.
-	/// Returns how many were filled in.
+	/// stays without, and is logged. A forfeit for a held round whose inputs
+	/// are all the operator wallet's own ([`Store::round_wakes_fill`]) waits
+	/// until the node holds that round (in its mempool or a block); a forfeit
+	/// for a held round with an external input (an order fill, a mint limiter,
+	/// or any input someone else can spend) waits until the round is in a
+	/// block of the active chain, never merely in the mempool, so a lost
+	/// mempool race never bars the round's unaffected participations from
+	/// running again. Returns how many were filled in.
 	pub async fn fill_unsigned(&self) -> Result<usize, ForfeitError> {
-		let mut filled = 0;
-		let mut held: BTreeMap<i64, bool> = BTreeMap::new();
-		let mut pool: Option<HashSet<Txid>> = None;
-		for row in self.store.unsigned_forfeits().await? {
-			let f = &row.forfeit;
-			let leaf = LeafId(f.leaf_id);
-			// A take's forfeit is handed over before its round goes out, and
-			// the round can still be dropped unbroadcast until the node holds
-			// it: the signer is asked for its half only once the node does,
-			// so a forfeit for a round that never reached the chain is never
-			// whole.
-			if self.store.round_held(row.round_id).await? {
-				let holds = match held.get(&row.round_id) {
-					Some(h) => *h,
-					None => {
-						let h = self.node_holds(row.round_id, &mut pool).await?;
-						held.insert(row.round_id, h);
-						h
-					},
-				};
-				if !holds {
-					log::info!("the forfeit of coin {} for round {} waits for the operator's half: the node does not hold that round, \
-						which was held for its forfeits", leaf, row.round_id);
-					continue;
-				}
-			}
-			let built = async {
-				let now = self.now().await?;
-				let policy = WalletPolicy { horizon: 0, ..self.params.taken_policy(now) };
-				let checked = coins::resolve(&self.store, &policy, &leaf).await?;
-				let c = checked.coin;
-				let refund = RelativeTime::from_units(f.refund_delay_units).map_err(|e| ForfeitError::Internal(e.to_string()))?;
-				let forfeit = Forfeit::new(c.leaf, (c.asset, c.value), c.id, f.unlock_hash, AssetId::from_byte_array(f.connector_asset),
-					refund, f.margin).map_err(|e| ForfeitError::Internal(e.to_string()))?;
-				let owner_sig = Signature::from_slice(&f.owner_sig).map_err(|e| ForfeitError::Internal(e.to_string()))?;
-				Ok::<_, ForfeitError>((c, forfeit, owner_sig))
-			}.await;
-			let (c, forfeit, owner_sig) = match built {
-				Ok(b) => b,
-				Err(e) => {
-					log::error!("the forfeit of coin {} for round {} lacks the operator's half and cannot be rebuilt: {}", leaf, row.round_id, e);
-					continue;
-				},
-			};
-			match self.signer.rebind_forfeit(&c.leaf.owner, &owner_sig, &c.leaf.salt, crate::signer::After::of(&c.leaf), c.asset, c.value,
-				&forfeit.policy, &forfeit.output(), crate::cosign::alone(&c)).await {
-				Ok(operator_sig) => {
-					forfeit.verify(&Pair { operator: operator_sig, owner: owner_sig })
-						.map_err(|_| ForfeitError::Internal("the signer signed another message than the server built".into()))?;
-					self.store.set_forfeit_operator_sig(&f.leaf_id, row.round_id, operator_sig.as_ref()).await?;
-					log::info!("the forfeit of coin {} for round {}: the operator's half filled in", leaf, row.round_id);
-					filled += 1;
-				},
-				// One the signer refuses for good stays without, and the
-				// others are still filled in.
-				Err(e) if e.is_final() => {
-					log::error!("the forfeit of coin {} for round {} stays without the operator's half: {}", leaf, row.round_id, e);
-				},
-				Err(e) => return Err(e.into()),
-			}
-		}
-		Ok(filled)
+		fill_unsigned_with(self).await
 	}
 
 	/// Takes owners' releases of the lowest nodes of coins given up in the
@@ -663,4 +592,407 @@ impl Forfeits {
 		Ok(done)
 	}
 
+}
+
+/// Operations driven by [`fill_unsigned_with`], split out so the readiness
+/// gate, per-round caching, and signing loop can be exercised in unit tests
+/// without external daemons.
+trait UnsignedForfeitBackend {
+	async fn unsigned_forfeits(&self) -> Result<Vec<crate::store::ForfeitRow>, ForfeitError>;
+	async fn round_held(&self, round_id: i64) -> Result<bool, ForfeitError>;
+	async fn round_wakes_fill(&self, round_id: i64) -> Result<bool, ForfeitError>;
+	async fn round_txid(&self, round_id: i64) -> Result<Txid, ForfeitError>;
+	async fn in_chain(&self, txid: &Txid) -> Result<bool, ForfeitError>;
+	async fn mempool(&self) -> Result<HashSet<Txid>, ForfeitError>;
+	async fn sign_forfeit(&self, row: &crate::store::ForfeitRow) -> Result<bool, ForfeitError>;
+}
+
+impl UnsignedForfeitBackend for Forfeits {
+	async fn unsigned_forfeits(&self) -> Result<Vec<crate::store::ForfeitRow>, ForfeitError> {
+		Ok(self.store.unsigned_forfeits().await?)
+	}
+
+	async fn round_held(&self, round_id: i64) -> Result<bool, ForfeitError> {
+		Ok(self.store.round_held(round_id).await?)
+	}
+
+	async fn round_wakes_fill(&self, round_id: i64) -> Result<bool, ForfeitError> {
+		Ok(self.store.round_wakes_fill(round_id).await?)
+	}
+
+	async fn round_txid(&self, round_id: i64) -> Result<Txid, ForfeitError> {
+		let round = self.store.round(round_id).await?
+			.ok_or_else(|| ForfeitError::Internal(format!("round {} is not recorded", round_id)))?;
+		Ok(Txid::from_byte_array(round.txid))
+	}
+
+	async fn in_chain(&self, txid: &Txid) -> Result<bool, ForfeitError> {
+		Ok(self.finality.status(txid).await.map_err(|e| ForfeitError::Internal(e.to_string()))?.in_chain())
+	}
+
+	async fn mempool(&self) -> Result<HashSet<Txid>, ForfeitError> {
+		Ok(self.finality.call(|c| c.mempool()).await.map_err(|e| ForfeitError::Internal(e.to_string()))?.into_iter().collect())
+	}
+
+	async fn sign_forfeit(&self, row: &crate::store::ForfeitRow) -> Result<bool, ForfeitError> {
+		let f = &row.forfeit;
+		let leaf = LeafId(f.leaf_id);
+		let built = async {
+			let now = self.now().await?;
+			let policy = WalletPolicy { horizon: 0, ..self.params.taken_policy(now) };
+			let checked = coins::resolve(&self.store, &policy, &leaf).await?;
+			let c = checked.coin;
+			let refund = RelativeTime::from_units(f.refund_delay_units).map_err(|e| ForfeitError::Internal(e.to_string()))?;
+			let forfeit = Forfeit::new(c.leaf, (c.asset, c.value), c.id, f.unlock_hash, AssetId::from_byte_array(f.connector_asset),
+				refund, f.margin).map_err(|e| ForfeitError::Internal(e.to_string()))?;
+			let owner_sig = Signature::from_slice(&f.owner_sig).map_err(|e| ForfeitError::Internal(e.to_string()))?;
+			Ok::<_, ForfeitError>((c, forfeit, owner_sig))
+		}.await;
+		let (c, forfeit, owner_sig) = match built {
+			Ok(b) => b,
+			Err(e) => {
+				log::error!("the forfeit of coin {} for round {} lacks the operator's half and cannot be rebuilt: {}", leaf, row.round_id, e);
+				return Ok(false);
+			},
+		};
+		match self.signer.rebind_forfeit(&c.leaf.owner, &owner_sig, &c.leaf.salt, crate::signer::After::of(&c.leaf), c.asset, c.value,
+			&forfeit.policy, &forfeit.output(), crate::cosign::alone(&c)).await {
+			Ok(operator_sig) => {
+				forfeit.verify(&Pair { operator: operator_sig, owner: owner_sig })
+					.map_err(|_| ForfeitError::Internal("the signer signed another message than the server built".into()))?;
+				self.store.set_forfeit_operator_sig(&f.leaf_id, row.round_id, operator_sig.as_ref()).await?;
+				log::info!("the forfeit of coin {} for round {}: the operator's half filled in", leaf, row.round_id);
+				Ok(true)
+			},
+			// One the signer refuses for good stays without, and the
+			// others are still filled in.
+			Err(e) if e.is_final() => {
+				log::error!("the forfeit of coin {} for round {} stays without the operator's half: {}", leaf, row.round_id, e);
+				Ok(false)
+			},
+			Err(e) => Err(e.into()),
+		}
+	}
+}
+
+/// Whether the forfeits of a round may be given the operator's half now,
+/// and why not when they still wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FillReadiness {
+	/// Ready to ask the signer: either the round is not held, or it is held
+	/// and meets its chain requirement (in a block, or in the node's mempool
+	/// when every input belongs strictly to the operator wallet).
+	Ready,
+	/// A held round whose inputs are all the operator wallet's own
+	/// ([`Store::round_wakes_fill`] is `true`), not yet in a block or the
+	/// node's mempool.
+	WaitsForBroadcast,
+	/// A held round with an external input ([`Store::round_wakes_fill`] is
+	/// `false`: an order fill, a mint limiter, or any non-wallet input), not
+	/// yet in a block of the active chain.
+	WaitsForBlock,
+}
+
+async fn round_readiness<B: UnsignedForfeitBackend>(
+	backend: &B,
+	round_id: i64,
+	pool: &mut Option<HashSet<Txid>>,
+) -> Result<FillReadiness, ForfeitError> {
+	if !backend.round_held(round_id).await? {
+		return Ok(FillReadiness::Ready);
+	}
+	let txid = backend.round_txid(round_id).await?;
+	if backend.in_chain(&txid).await? {
+		return Ok(FillReadiness::Ready);
+	}
+	if !backend.round_wakes_fill(round_id).await? {
+		return Ok(FillReadiness::WaitsForBlock);
+	}
+	if pool.is_none() {
+		*pool = Some(backend.mempool().await?);
+	}
+	if pool.as_ref().is_some_and(|p| p.contains(&txid)) {
+		Ok(FillReadiness::Ready)
+	} else {
+		Ok(FillReadiness::WaitsForBroadcast)
+	}
+}
+
+async fn fill_unsigned_with<B: UnsignedForfeitBackend>(backend: &B) -> Result<usize, ForfeitError> {
+	let mut filled = 0;
+	let mut readiness: BTreeMap<i64, FillReadiness> = BTreeMap::new();
+	let mut pool: Option<HashSet<Txid>> = None;
+	for row in backend.unsigned_forfeits().await? {
+		let leaf = LeafId(row.forfeit.leaf_id);
+		// A held round's forfeits are handed over before the round goes out:
+		// an operator-only held round (`round_wakes_fill`) co-signs once the
+		// node holds it (in its mempool or a block), while a held round with
+		// an external input (order fill, mint limiter) waits until it is in a
+		// block of the active chain so a mempool race never bars unaffected
+		// participations from running again.
+		let state = match readiness.get(&row.round_id) {
+			Some(s) => *s,
+			None => {
+				let s = round_readiness(backend, row.round_id, &mut pool).await?;
+				readiness.insert(row.round_id, s);
+				s
+			},
+		};
+		match state {
+			FillReadiness::Ready => {},
+			FillReadiness::WaitsForBroadcast => {
+				log::info!("the forfeit of coin {} for round {} waits for the operator's half: the node does not hold that round, \
+					which was held for its forfeits", leaf, row.round_id);
+				continue;
+			},
+			FillReadiness::WaitsForBlock => {
+				log::info!("the forfeit of coin {} for round {} waits for the operator's half: that held round spends an external input \
+					and is not in a block yet", leaf, row.round_id);
+				continue;
+			},
+		}
+		if backend.sign_forfeit(&row).await? {
+			filled += 1;
+		}
+	}
+	Ok(filled)
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Mutex;
+
+	use super::*;
+	use crate::store::ForfeitRow;
+
+	#[derive(Default)]
+	struct Counts {
+		round_held: usize,
+		round_wakes_fill: usize,
+		round_txid: usize,
+		in_chain: usize,
+		mempool: usize,
+	}
+
+	struct RoundInfo {
+		txid: Txid,
+		held: bool,
+		wakes_fill: bool,
+		in_chain: bool,
+		in_mempool: bool,
+	}
+
+	struct MockBackend {
+		rows: Mutex<Vec<ForfeitRow>>,
+		rounds: Mutex<BTreeMap<i64, RoundInfo>>,
+		signed: Mutex<Vec<(i64, [u8; 32])>>,
+		counts: Mutex<Counts>,
+	}
+
+	impl MockBackend {
+		fn new() -> Self {
+			MockBackend {
+				rows: Mutex::new(vec![]),
+				rounds: Mutex::new(BTreeMap::new()),
+				signed: Mutex::new(vec![]),
+				counts: Mutex::new(Counts::default()),
+			}
+		}
+
+		fn add_round(&self, round_id: i64, tag: u8, held: bool, wakes_fill: bool, in_chain: bool, in_mempool: bool) {
+			self.rounds.lock().unwrap().insert(round_id, RoundInfo {
+				txid: Txid::from_byte_array([tag; 32]),
+				held,
+				wakes_fill,
+				in_chain,
+				in_mempool,
+			});
+		}
+
+		fn set_chain_state(&self, round_id: i64, in_chain: bool, in_mempool: bool) {
+			let mut rounds = self.rounds.lock().unwrap();
+			let r = rounds.get_mut(&round_id).unwrap();
+			r.in_chain = in_chain;
+			r.in_mempool = in_mempool;
+		}
+
+		fn add_forfeit(&self, round_id: i64, leaf_tag: u8) {
+			self.rows.lock().unwrap().push(ForfeitRow {
+				forfeit: NewForfeit {
+					leaf_id: [leaf_tag; 32],
+					owner_sig: [1; 64],
+					operator_sig: [0; 64],
+					refund_delay_units: 10,
+					margin: 1_000,
+					unlock_hash: [2; 32],
+					connector_asset: [3; 32],
+				},
+				round_id,
+				participation_id: [leaf_tag; 32],
+				attempt: 0,
+			});
+		}
+
+		fn reset_counts(&self) {
+			*self.counts.lock().unwrap() = Counts::default();
+		}
+
+		fn signed(&self) -> Vec<(i64, [u8; 32])> {
+			self.signed.lock().unwrap().clone()
+		}
+
+		fn remaining(&self) -> usize {
+			self.rows.lock().unwrap().len()
+		}
+	}
+
+	impl UnsignedForfeitBackend for MockBackend {
+		async fn unsigned_forfeits(&self) -> Result<Vec<ForfeitRow>, ForfeitError> {
+			Ok(self.rows.lock().unwrap().clone())
+		}
+
+		async fn round_held(&self, round_id: i64) -> Result<bool, ForfeitError> {
+			self.counts.lock().unwrap().round_held += 1;
+			Ok(self.rounds.lock().unwrap()[&round_id].held)
+		}
+
+		async fn round_wakes_fill(&self, round_id: i64) -> Result<bool, ForfeitError> {
+			self.counts.lock().unwrap().round_wakes_fill += 1;
+			Ok(self.rounds.lock().unwrap()[&round_id].wakes_fill)
+		}
+
+		async fn round_txid(&self, round_id: i64) -> Result<Txid, ForfeitError> {
+			self.counts.lock().unwrap().round_txid += 1;
+			Ok(self.rounds.lock().unwrap()[&round_id].txid)
+		}
+
+		async fn in_chain(&self, txid: &Txid) -> Result<bool, ForfeitError> {
+			self.counts.lock().unwrap().in_chain += 1;
+			Ok(self.rounds.lock().unwrap().values().any(|r| r.txid == *txid && r.in_chain))
+		}
+
+		async fn mempool(&self) -> Result<HashSet<Txid>, ForfeitError> {
+			self.counts.lock().unwrap().mempool += 1;
+			Ok(self.rounds.lock().unwrap().values().filter(|r| r.in_mempool).map(|r| r.txid).collect())
+		}
+
+		async fn sign_forfeit(&self, row: &ForfeitRow) -> Result<bool, ForfeitError> {
+			self.signed.lock().unwrap().push((row.round_id, row.forfeit.leaf_id));
+			self.rows.lock().unwrap().retain(|r| !(r.round_id == row.round_id && r.forfeit.leaf_id == row.forfeit.leaf_id));
+			Ok(true)
+		}
+	}
+
+	#[tokio::test]
+	async fn held_fill_round_in_mempool_waits_for_block_then_signs_in_block() {
+		let b = MockBackend::new();
+		b.add_round(10, 0x10, true, false, false, true);
+		b.add_forfeit(10, 1);
+		b.add_forfeit(10, 2);
+
+		// While only in the mempool, a fill/external-input held round must not
+		// ask the signer for the operator's half.
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 0);
+		assert!(b.signed().is_empty(), "signer must not be invoked while fill round is only in mempool");
+		assert_eq!(b.remaining(), 2);
+		{
+			let c = b.counts.lock().unwrap();
+			assert_eq!(c.round_held, 1, "round_held cached per round");
+			assert_eq!(c.round_wakes_fill, 1, "round_wakes_fill cached per round");
+			assert_eq!(c.in_chain, 1, "in_chain cached per round");
+			assert_eq!(c.mempool, 0, "fill round never needs a mempool lookup");
+		}
+
+		// Once the round lands in a block, all its forfeits are co-signed.
+		b.reset_counts();
+		b.set_chain_state(10, true, false);
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 2);
+		assert_eq!(b.signed(), vec![(10, [1; 32]), (10, [2; 32])]);
+		assert_eq!(b.remaining(), 0);
+		{
+			let c = b.counts.lock().unwrap();
+			assert_eq!(c.round_held, 1, "round_held cached per round");
+			assert_eq!(c.in_chain, 1, "in_chain cached per round");
+			assert_eq!(c.mempool, 0, "in-chain round never needs a mempool lookup");
+		}
+	}
+
+	#[tokio::test]
+	async fn held_fill_round_lost_after_mempool_order_race_never_signs() {
+		let b = MockBackend::new();
+		b.add_round(11, 0x11, true, false, false, true);
+		b.add_forfeit(11, 1);
+		b.add_forfeit(11, 2);
+
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 0);
+		assert!(b.signed().is_empty());
+
+		// An outsider takes one of the round's orders in a block: the fill
+		// round drops out of the mempool and never enters a block.
+		b.set_chain_state(11, false, false);
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 0);
+		assert!(b.signed().is_empty(), "lost fill round never invokes the signer");
+		assert_eq!(b.remaining(), 2);
+	}
+
+	#[tokio::test]
+	async fn held_operator_only_round_still_signs_in_mempool() {
+		let b = MockBackend::new();
+		b.add_round(20, 0x20, true, true, false, false);
+		b.add_forfeit(20, 1);
+		b.add_forfeit(20, 2);
+
+		// Not in mempool or chain yet: waits for broadcast.
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 0);
+		assert!(b.signed().is_empty());
+
+		// Once accepted into the mempool, an operator-only held round still
+		// co-signs promptly without waiting for a block.
+		b.reset_counts();
+		b.set_chain_state(20, false, true);
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 2);
+		assert_eq!(b.signed(), vec![(20, [1; 32]), (20, [2; 32])]);
+		assert_eq!(b.remaining(), 0);
+		{
+			let c = b.counts.lock().unwrap();
+			assert_eq!(c.round_held, 1, "round_held cached per round");
+			assert_eq!(c.round_wakes_fill, 1, "round_wakes_fill cached per round");
+			assert_eq!(c.in_chain, 1, "in_chain cached per round");
+			assert_eq!(c.mempool, 1, "mempool fetched at most once per pass");
+		}
+	}
+
+	#[tokio::test]
+	async fn mixed_mempool_rounds_only_sign_operator_only_and_non_held_rounds() {
+		let b = MockBackend::new();
+		b.add_round(30, 0x30, true, false, false, true); // held fill round in mempool -> waits
+		b.add_round(31, 0x31, true, true, false, true);  // held operator-only round in mempool -> signs
+		b.add_round(32, 0x32, false, false, false, false); // non-held round -> signs
+		b.add_forfeit(30, 1);
+		b.add_forfeit(30, 2);
+		b.add_forfeit(31, 3);
+		b.add_forfeit(31, 4);
+		b.add_forfeit(32, 5);
+
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 3);
+		assert_eq!(b.signed(), vec![(31, [3; 32]), (31, [4; 32]), (32, [5; 32])]);
+		assert_eq!(b.remaining(), 2, "only the fill round's forfeits stay unsigned");
+	}
+
+	#[tokio::test]
+	async fn held_fill_round_reorged_back_to_mempool_waits_for_block_again() {
+		let b = MockBackend::new();
+		// Round was in a block, then evicted back to mempool before fill_unsigned ran.
+		b.add_round(40, 0x40, true, false, true, false);
+		b.add_forfeit(40, 1);
+		b.set_chain_state(40, false, true);
+
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 0);
+		assert!(b.signed().is_empty(), "evicted fill round back in mempool must wait for a block again");
+
+		// Re-mined into a new block: now it co-signs.
+		b.set_chain_state(40, true, false);
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 1);
+		assert_eq!(b.signed(), vec![(40, [1; 32])]);
+	}
 }
