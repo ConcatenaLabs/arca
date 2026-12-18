@@ -2943,13 +2943,28 @@ impl Wallet {
 				let v = self.server.mailbox_read(&key, &self.genesis, after, 100)?;
 				let msgs = v["messages"].as_array().cloned().unwrap_or_default();
 				done = msgs.is_empty();
+				let mut replayed = false;
 				for m in &msgs {
-					let cursor: i64 = m["cursor"].as_str().unwrap_or("0").parse().unwrap_or(0);
-					// Past where the wallet had read when the re-read began, or
-					// a server serving again what it served: the re-read of
-					// this key is over (the read itself takes what follows).
-					if cursor > until || cursor <= after {
+					if after >= until {
 						done = true;
+						break;
+					}
+					let cursor: i64 = m["cursor"].as_str().unwrap_or("0").parse().unwrap_or(0);
+					// Past where the wallet had read when the re-read began:
+					// the re-read of this key is over (the read itself takes
+					// what follows).
+					if cursor > until {
+						done = true;
+						break;
+					}
+					// The server only serves messages past `after`. A cursor at
+					// or before `after` before `until` is reached is a replay,
+					// not completion: keep this key's cursor so a later sync
+					// reads the rest of the range.
+					if cursor <= after {
+						replayed = true;
+						notes.push(format!("the server served the mailbox of key {} from before what the wallet has re-read (cursor {}) \
+							again: the re-read ends there", k, after));
 						break;
 					}
 					after = cursor;
@@ -2991,6 +3006,9 @@ impl Wallet {
 					state["keys"][&k] = json!({"after": after, "until": until});
 				}
 				self.store.set_meta(MAILBOX_REREAD, &state.to_string())?;
+				if replayed {
+					break;
+				}
 			}
 		}
 		let complete = state["keys"].as_object().is_none_or(|k| k.is_empty());
@@ -7597,6 +7615,282 @@ mod tests {
 		assert_eq!(r5["cancelled"], json!(false), "{}", r5);
 		assert_eq!(r5["done"], json!(true), "{}", r5);
 		assert_eq!(w.store.swap("s2").unwrap().unwrap().3, "done");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// When `reread_mailbox` has a pending historical range (`after < until`)
+	/// and the server replays a message with `cursor <= after`, the re-read
+	/// must not treat the key as complete or drop it from `MAILBOX_REREAD`.
+	/// `mailbox_checked` must report incomplete and both `swap_cancel` (`gone`
+	/// path) and `swap_cancel_spent` (`double_spend` path) must return
+	/// `cancelled: false, unknown: true` until the remaining range finishes.
+	#[test]
+	fn reread_mailbox_cursor_replay_keeps_range_and_blocks_swap_cancel() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], Some((asset, 100_000_000)));
+		let chain = arca_covenant::Chain::new(genesis);
+		let make_board = |nonce: [u8; 32], op_nonce: [u8; 32], value: u64| {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let board = arca_covenant::BoardRecord {
+				template: arca_covenant::Template::Board1,
+				owner, owner_nonce: nonce, operator_nonce: op_nonce,
+				exit_delay: RelativeTime::from_units(254).unwrap(),
+				asset, value, chain, operator: op, landing: None,
+			};
+			let tx = elements::Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn::default()],
+				output: vec![board.output().txout()],
+			};
+			(board, tx)
+		};
+
+		let spent_nonce = [0xd1; 32];
+		let spent_kp = keys.leaf(&spent_nonce).unwrap();
+		let (spent_board, spent_tx) = make_board(spent_nonce, [0xc1; 32], 100_000);
+		let (held_board1, held_tx1) = make_board([0xd2; 32], [0xc2; 32], 50_000);
+		let (held_board2, held_tx2) = make_board([0xd3; 32], [0xc3; 32], 40_000);
+
+		let swap_out_nonce = [0xd4; 32];
+		let swap_out_leaf = NewLeaf {
+			lock: None, v2: false,
+			owner: keys.leaf_xonly(&swap_out_nonce).unwrap(),
+			owner_nonce: swap_out_nonce,
+			creator_nonce: [0xc4; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			htlc: None, landing: None,
+		};
+		let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+		let (_, swap_pay_recs) = build_signed_transfer(
+			&[(&spent_board, &spent_tx, 99_000, &spent_kp)],
+			&[(asset, 98_000, swap_out_leaf, mailbox)],
+			&op_key, genesis,
+		);
+		let (swap_pay_id, swap_pay_bytes) = swap_pay_recs[0].clone();
+		let swap_pay_hex = hex(&swap_pay_bytes);
+		let swap_pay_id_bg = swap_pay_id.clone();
+
+		let (node, _) = mock_pay_node(
+			vec![spent_tx.clone(), held_tx1.clone(), held_tx2.clone()],
+			Some((asset, 100_000_000)),
+		);
+
+		// Forward mailbox cursor starts at 10 (no new forward messages).
+		// Historical re-read range is after=3..until=10:
+		// Mode 0: replays cursor <= after (cursor 3) while after < 10.
+		// Mode 1: serves the remaining range: swap_pay at cursor 7, then cursor 10 (reaches until).
+		let mb_mode = Arc::new(AtomicUsize::new(0));
+		let mb_mode_bg = mb_mode.clone();
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4,
+				"max_margin_multiple": 25,
+			},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let body = if first.contains("/v1/info") {
+					info.to_string()
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&chain, 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key, &digest, &[1; 32]);
+					json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string()
+				} else if first.contains("/v1/challenge") {
+					json!({"challenge": hex(&[0xaa; 32])}).to_string()
+				} else if first.contains("/v1/mailbox_read") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let after: i64 = req["after"].as_str().unwrap_or("0").parse().unwrap_or(0);
+					let msgs = if after >= 10 {
+						vec![]
+					} else {
+						match mb_mode_bg.load(Ordering::SeqCst) {
+							0 => vec![json!({
+								"cursor": after.to_string(),
+								"kind": "withdrawn",
+								"leaf_id": "old",
+								"reason": "replay",
+							})],
+							1 if after < 7 => vec![json!({
+								"cursor": "7",
+								"kind": "coin",
+								"leaf_id": swap_pay_id_bg,
+								"record": swap_pay_hex,
+								"signer_record": Value::Null,
+							})],
+							1 => vec![json!({
+								"cursor": "10",
+								"kind": "withdrawn",
+								"leaf_id": "tail",
+								"reason": "done",
+							})],
+							_ => vec![],
+						}
+					};
+					json!({"messages": msgs, "notices": [], "next_after": after.to_string()}).to_string()
+				} else {
+					json!({}).to_string()
+				};
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-reread-replay", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+
+		let mb_key_bytes = mailbox.serialize();
+		let mb_key_hex = hex(&mb_key_bytes);
+		let formats = arca_covenant::RECORD_FORMATS.join(" ");
+		store.set_cursor(&mb_key_bytes, 10).unwrap();
+		store.set_meta(MAILBOX_REREAD, &json!({
+			"formats": formats,
+			"keys": { mb_key_hex.clone(): {"after": 3, "until": 10} },
+			"found": 0,
+		}).to_string()).unwrap();
+
+		let spent_id = spent_board.leaf_id().to_string();
+		let held_id1 = held_board1.leaf_id().to_string();
+		let held_id2 = held_board2.leaf_id().to_string();
+		store.put_nonce(&swap_out_nonce, &swap_out_leaf.owner.serialize(), "swap").unwrap();
+		for (board, tx, state, note) in [
+			(&spent_board, &spent_tx, "spent", "transfer elsewhere"),
+			(&held_board1, &held_tx1, "offered", "swap s1"),
+			(&held_board2, &held_tx2, "offered", "swap s2"),
+		] {
+			let rec = CoinRecord::Board(*board).to_bytes().unwrap();
+			let id = board.leaf_id().to_string();
+			store.put_nonce(&board.owner_nonce, &board.owner.serialize(), "board").unwrap();
+			store.use_nonce(&board.owner_nonce, &id).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: id, owner_nonce: board.owner_nonce, kind: "board".into(), asset: asset.to_string(),
+				value: board.value, record: rec, salt: board.salt(), state: state.into(), note: note.into(),
+				expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		}
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		let accept1 = json!({
+			"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": spent_id}, {"leaf_id": held_id1}],
+			"outputs": [],
+		}).to_string();
+		store.put_swap("s1", "taker", &offer).unwrap();
+		store.set_swap("s1", "accepted", Some(&accept1)).unwrap();
+
+		let accept2 = json!({
+			"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": spent_id}, {"leaf_id": held_id2}],
+			"outputs": [{"owner_nonce": hex(&swap_out_nonce)}],
+		}).to_string();
+		store.put_swap("s2", "taker", &offer).unwrap();
+		store.set_swap("s2", "accepted", Some(&accept2)).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		let msg = format!("leaf {} is already spent", spent_id);
+
+		// 1. First pass (cursor replay): key remains in MAILBOX_REREAD at after=3,
+		// mailbox_checked reports incomplete, and both swap_cancel and swap_cancel_spent
+		// stay unknown without cancelling or freeing held coins.
+		let (mb0, complete0) = w.mailbox_checked().unwrap();
+		assert!(!complete0, "{}", mb0);
+		assert!(mb0["note"].as_str().unwrap_or("").contains("cursor 3"), "{}", mb0);
+		let reread0: Value = serde_json::from_str(&w.store.meta(MAILBOX_REREAD).unwrap().unwrap()).unwrap();
+		assert_eq!(reread0["keys"][&mb_key_hex], json!({"after": 3, "until": 10}), "{}", reread0);
+
+		let r_gone = w.swap_cancel("s1").unwrap();
+		assert_eq!(r_gone["cancelled"], json!(false), "{}", r_gone);
+		assert_eq!(r_gone["unknown"], json!(true), "{}", r_gone);
+		assert_eq!(w.store.swap("s1").unwrap().unwrap().3, "accepted");
+		assert_eq!(w.store.coin(&held_id1).unwrap().unwrap().state, "offered");
+
+		let r_spent = w.swap_cancel_spent("s1", &[spent_id.clone(), held_id1.clone()], &msg).unwrap();
+		assert_eq!(r_spent["cancelled"], json!(false), "{}", r_spent);
+		assert_eq!(r_spent["unknown"], json!(true), "{}", r_spent);
+		assert_eq!(w.store.swap("s1").unwrap().unwrap().3, "accepted");
+		assert_eq!(w.store.coin(&held_id1).unwrap().unwrap().state, "offered");
+
+		let r_s2_replay = w.swap_cancel("s2").unwrap();
+		assert_eq!(r_s2_replay["cancelled"], json!(false), "{}", r_s2_replay);
+		assert_eq!(r_s2_replay["unknown"], json!(true), "{}", r_s2_replay);
+		assert_eq!(w.store.swap("s2").unwrap().unwrap().3, "accepted");
+		assert_eq!(w.store.coin(&held_id2).unwrap().unwrap().state, "offered");
+
+		let reread_still: Value = serde_json::from_str(&w.store.meta(MAILBOX_REREAD).unwrap().unwrap()).unwrap();
+		assert_eq!(reread_still["keys"][&mb_key_hex], json!({"after": 3, "until": 10}), "{}", reread_still);
+
+		// 2. Second pass: server serves remaining messages up to until=10, including s2's payment
+		// at cursor 7. Re-read finishes cleanly (key removed, complete == true), s2 detects done: true,
+		// and s1 (no payment) cancels cleanly and frees held_board1.
+		mb_mode.store(1, Ordering::SeqCst);
+		let r_s2_done = w.swap_cancel("s2").unwrap();
+		assert_eq!(r_s2_done["cancelled"], json!(false), "{}", r_s2_done);
+		assert_eq!(r_s2_done["done"], json!(true), "{}", r_s2_done);
+		assert_eq!(w.store.swap("s2").unwrap().unwrap().3, "done");
+		assert!(w.store.coin(&swap_pay_id).unwrap().is_some());
+
+		let reread1: Value = serde_json::from_str(&w.store.meta(MAILBOX_REREAD).unwrap().unwrap()).unwrap();
+		assert!(reread1["keys"].as_object().unwrap().is_empty(), "{}", reread1);
+		let (_, complete1) = w.mailbox_checked().unwrap();
+		assert!(complete1);
+
+		let r_s1_cancel = w.swap_cancel_spent("s1", &[spent_id, held_id1.clone()], &msg).unwrap();
+		assert_eq!(r_s1_cancel["cancelled"], json!(true), "{}", r_s1_cancel);
+		assert_eq!(r_s1_cancel["freed"], json!([held_id1]));
+		assert_eq!(w.store.swap("s1").unwrap().unwrap().3, "cancelled");
+		assert_eq!(w.store.coin(&held_id1).unwrap().unwrap().state, "live");
 
 		let _ = std::fs::remove_dir_all(&dir);
 	}
