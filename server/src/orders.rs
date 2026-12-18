@@ -991,7 +991,7 @@ impl Orders {
 				if !del_rows.is_empty() {
 					let nodes = crate::delegations::delegated_node_hashes(&taker_delegating_coins);
 					let _step_guards = self.store.node_step_locks().lock_all(&nodes).await;
-					self.store.record_replay_delegations(&transfer, &nodes, &taker_delegating_coins, &del_rows).await?;
+					self.store.record_replay_delegations(&transfer, &nodes, &taker_delegating_coins, &del_rows, &[], true).await?;
 				}
 			},
 			None => {

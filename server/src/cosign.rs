@@ -720,13 +720,16 @@ impl Cosigner {
 			// New delegations supplied on replay are step-checked under the
 			// node locks before insertion; already-stored ones are no-ops.
 			Some(_) => {
-				if !made.is_empty() {
-					self.store.insert_locks(&transfer, &made).await?;
-				}
-				if !del_rows.is_empty() {
-					let nodes = crate::delegations::delegated_node_hashes(&delegating_coins);
-					let _step_guards = self.store.node_step_locks().lock_all(&nodes).await;
-					self.store.record_replay_delegations(&transfer, &nodes, &delegating_coins, &del_rows).await?;
+				if !made.is_empty() || !del_rows.is_empty() {
+					let nodes = crate::delegations::delegated_node_hashes(&lock_coins);
+					let _step_guards = if !nodes.is_empty() {
+						self.store.node_step_locks().lock_all(&nodes).await
+					} else {
+						vec![]
+					};
+					self.store.record_replay_delegations(
+						&transfer, &nodes, &delegating_coins, &del_rows, &made, step_cost.is_some(),
+					).await?;
 				}
 			},
 			None => {

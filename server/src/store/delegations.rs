@@ -406,24 +406,29 @@ impl Store {
 		crate::delegations::reclaim_steps_after_on(&**conn, slots, node_hash, proposed_inputs, proposed_cost).await
 	}
 
-	/// Records any delegations supplied on an unsigned replay of `transfer_id`
-	/// that are not already stored, inside an advisory-locked transaction that
-	/// refuses with [`StoreError::ReclaimSteps`] if adding them would push a
-	/// completable RECLAIM-D lowest node past `RECLAIM_STEPS`. Delegations
-	/// already stored are an idempotent no-op.
+	/// Records any delegations and lock rows supplied on an unsigned replay of
+	/// `transfer_id` that are not already stored, inside an advisory-locked
+	/// transaction serialised against `transfer FOR UPDATE`. When `check_steps`
+	/// is true, refuses with [`StoreError::ReclaimSteps`] if adding the missing
+	/// delegations would push a completable RECLAIM-D lowest node past
+	/// `RECLAIM_STEPS`. Delegations already stored are an idempotent no-op.
 	pub(crate) async fn record_replay_delegations(&self, transfer_id: &[u8; 32], lock_nodes: &[[u8; 32]],
-		coins: &[&arca_covenant::ValidCoin], delegations: &[([u8; 32], [u8; 64])]) -> Result<(), StoreError>
+		coins: &[&arca_covenant::ValidCoin], delegations: &[([u8; 32], [u8; 64])],
+		locks: &[super::NewLock], check_steps: bool) -> Result<(), StoreError>
 	{
-		if delegations.is_empty() {
+		if delegations.is_empty() && locks.is_empty() {
 			return Ok(());
 		}
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
 		lock_reclaim_nodes(&t, lock_nodes).await?;
-		let state = t.query_opt("SELECT state FROM transfer WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
-		if state.as_ref().map(|r| r.get::<_, &str>(0)) != Some("recorded") {
+		let state = t.query_opt("SELECT state FROM transfer WHERE transfer_id = $1 FOR UPDATE", &[&&transfer_id[..]]).await?;
+		if !matches!(state.as_ref().map(|r| r.get::<_, &str>(0)), Some("recorded" | "signed")) {
 			t.commit().await?;
 			return Ok(());
+		}
+		if !locks.is_empty() {
+			super::locks::insert_locks_on(&t, transfer_id, locks).await?;
 		}
 		let mut missing: Vec<([u8; 32], [u8; 64])> = vec![];
 		for &(leaf_id, sig) in delegations {
@@ -431,21 +436,21 @@ impl Store {
 				missing.push((leaf_id, sig));
 			}
 		}
-		if missing.is_empty() {
-			t.commit().await?;
-			return Ok(());
-		}
-		let newly_delegated: HashSet<[u8; 32]> = missing.iter().map(|(id, _)| *id).collect();
-		let missing_coins: Vec<&arca_covenant::ValidCoin> = coins.iter()
-			.copied()
-			.filter(|c| newly_delegated.contains(&c.id.0))
-			.collect();
-		if !missing_coins.is_empty() {
-			if let Some(v) = crate::delegations::check_replay_delegations_on(&t, &missing_coins, *transfer_id, &newly_delegated).await? {
-				return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+		if !missing.is_empty() {
+			if check_steps {
+				let newly_delegated: HashSet<[u8; 32]> = missing.iter().map(|(id, _)| *id).collect();
+				let missing_coins: Vec<&arca_covenant::ValidCoin> = coins.iter()
+					.copied()
+					.filter(|c| newly_delegated.contains(&c.id.0))
+					.collect();
+				if !missing_coins.is_empty() {
+					if let Some(v) = crate::delegations::check_replay_delegations_on(&t, &missing_coins, *transfer_id, &newly_delegated).await? {
+						return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+					}
+				}
 			}
+			insert_delegations_in(&t, transfer_id, &missing).await?;
 		}
-		insert_delegations_in(&t, transfer_id, &missing).await?;
 		t.commit().await?;
 		Ok(())
 	}
