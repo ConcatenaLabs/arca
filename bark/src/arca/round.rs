@@ -773,8 +773,6 @@ impl Wallet {
 	}
 
 	fn refresh_quote_as(&self, leaf_ids: &[String], max_fee_ppm: Option<u64>, waived: bool) -> Result<RefreshQuote, Error> {
-		let info = self.server_info()?;
-		let now = self.now()?;
 		let rows: Vec<_> = if leaf_ids.is_empty() {
 			// Every live coin but a resting order's: refreshing one cancels
 			// the order, which only naming it does.
@@ -791,6 +789,21 @@ impl Wallet {
 		if rows.is_empty() {
 			return Err(Error::Refused("no live coin to refresh".into()));
 		}
+		self.refresh_quote_rows(rows, max_fee_ppm, waived)
+	}
+
+	/// Quotes a refresh of `rows` directly, without requiring them to be in
+	/// state `live` (used both by [`Self::refresh_quote_as`] after checking
+	/// live coins and by [`Wallet::swap_cancel`] when refreshing `offered`
+	/// coins blocked by the operator's depth limit).
+	pub(crate) fn refresh_quote_rows(&self, rows: Vec<super::store::CoinRow>, max_fee_ppm: Option<u64>, waived: bool)
+		-> Result<RefreshQuote, Error>
+	{
+		if rows.is_empty() {
+			return Err(Error::Refused("no coin to refresh".into()));
+		}
+		let info = self.server_info()?;
+		let now = self.now()?;
 		let mut per: BTreeMap<AssetId, (u64, u64)> = BTreeMap::new();
 		let mut ids = vec![];
 		let mut assets = vec![];
@@ -1267,8 +1280,13 @@ impl Wallet {
 				back.push(l.clone());
 			}
 		}
+		let swap_held = self.accepted_swap_coins()?;
 		for l in &back {
-			self.store.set_coin_state(l, "live", "")?;
+			if let Some(sid) = swap_held.get(l) {
+				self.store.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+			} else {
+				self.store.set_coin_state(l, "live", "")?;
+			}
 		}
 		self.store.set_participation(pid, "void", None, None)?;
 		Ok(json!({"participation": pid, "state": "void", "live_again": back, "void_reason": st["void_reason"]}))
@@ -1403,6 +1421,7 @@ impl Wallet {
 	/// a spend never takes such a refresh back.
 	fn pending_refreshes_of(&self, asset: AssetId) -> Result<Vec<(String, Vec<String>)>, Error> {
 		let asked = self.settle_asked()?;
+		let swap_held = self.accepted_swap_coins()?;
 		let mut out = vec![];
 		for (pid, body, given, _, state, _, _) in self.store.participations_in(&["pending"])? {
 			if state != "pending" {
@@ -1413,7 +1432,7 @@ impl Wallet {
 				continue;
 			}
 			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
-			if given.iter().any(|l| asked.contains(l)) {
+			if given.iter().any(|l| asked.contains(l) || swap_held.contains_key(l)) {
 				continue;
 			}
 			let mut of_asset = false;
@@ -1609,9 +1628,15 @@ impl Wallet {
 				Ok(a)
 			},
 			Err(e @ Error::Server { .. }) => {
+				let spent_refusal = matches!(&e, Error::Server { code, .. } if code == "double_spend");
+				let swap_held = if spent_refusal { BTreeMap::new() } else { self.accepted_swap_coins()? };
 				self.store.atomically(|s| {
 					for l in given {
-						s.set_coin_state(l, "live", "")?;
+						if let Some(sid) = swap_held.get(l) {
+							s.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+						} else {
+							s.set_coin_state(l, "live", "")?;
+						}
 					}
 					s.set_participation(pid, "refused", None, None)?;
 					s.refused(&format!("participation {}", pid), &e.to_string())
@@ -1911,9 +1936,14 @@ impl Wallet {
 			Some(r) => format!("the server will not run participation {}: {}", pid, r),
 			None => format!("the server will not run participation {}", pid),
 		};
+		let swap_held = self.accepted_swap_coins()?;
 		self.store.atomically(|s| {
 			for l in &back {
-				s.set_coin_state(l, "live", "")?;
+				if let Some(sid) = swap_held.get(l) {
+					s.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+				} else {
+					s.set_coin_state(l, "live", "")?;
+				}
 			}
 			for (l, standing) in &until_gone {
 				s.set_coin_state(l, "forfeited", &format!("{}; the operator gave the coin back, but the wallet signed its forfeit for round \
@@ -3040,16 +3070,30 @@ impl Wallet {
 					let why = format!("round {} is gone: an input of it is spent by a final transaction of another, so its forfeit can \
 						never be claimed", f.round);
 					let key = given_back_key(&f.leaf_id);
+					let swap_held = if standing { BTreeMap::new() } else { self.accepted_swap_coins()? };
+					let coin_state = if standing {
+						"forfeited"
+					} else if swap_held.contains_key(&f.leaf_id) {
+						"offered"
+					} else {
+						"live"
+					};
 					self.store.atomically(|s| {
 						s.set_forfeit_state(&f.leaf_id, &f.round, "void", &why)?;
 						if !standing {
-							s.set_coin_state(&f.leaf_id, "live", "")?;
+							if let Some(sid) = swap_held.get(&f.leaf_id) {
+								s.set_coin_state(&f.leaf_id, "offered", &format!("swap {}", sid))?;
+							} else {
+								s.set_coin_state(&f.leaf_id, "live", "")?;
+							}
 							s.delete_meta(&key)?;
 						}
 						Ok(())
 					})?;
-					return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": "void", "coin": if standing { "forfeited" } else { "live" },
-						"note": if standing { format!("{}; the coin waits for another round its forfeit was signed for", why) } else {
+					return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": "void", "coin": coin_state,
+						"note": if standing { format!("{}; the coin waits for another round its forfeit was signed for", why) } else if coin_state == "offered" {
+							format!("{}; the operator gave the coin back, and it stays held for its swap acceptance", why)
+						} else {
 							format!("{}; the operator gave the coin back, so it is live again", why) }})));
 				}
 				return Ok(None);
