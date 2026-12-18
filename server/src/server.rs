@@ -2151,16 +2151,19 @@ impl Server {
 		tasks.push(housekeeping(store.clone(), Duration::from_secs(config.limits.nonce_ttl_seconds),
 			Duration::from_secs(config.limits.cleanup_interval_seconds.max(1))));
 		// Once a minute, and at once when a round held for its forfeits that
-		// spends only the operator wallet's own coins goes to the node (handed to it by the rounds pass,
-		// or taken by it at a later broadcast of the nursery's, after a
-		// refusal): the forfeits without the operator's half, the fills of
-		// resting orders left unsigned, and the keepers the signer names,
-		// against the pinned set. The minute's run keeps its own schedule,
-		// whatever wakes it between.
+		// spends only the operator wallet's own coins goes to the node (handed
+		// to it by the rounds pass, or taken by it at a later broadcast of the
+		// nursery's, after a refusal), or when any round with unsigned
+		// forfeits (such as a fill or minting round) becomes final: the
+		// forfeits without the operator's half, the fills of resting orders
+		// left unsigned, and the keepers the signer names, against the pinned
+		// set. Filling any forfeit wakes the rounds pass so held
+		// participations in a final round release at once. The minute's run
+		// keeps its own schedule, whatever wakes it between.
 		let replaced: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
 		let pinned_keepers = Arc::new(std::sync::Mutex::new(keepers.clone()));
 		tasks.push({
-			let (forfeits, orders) = (forfeits.clone(), orders.clone());
+			let (forfeits, orders, rounds) = (forfeits.clone(), orders.clone(), rounds.clone());
 			let (signer, pinned, replaced) = (cosigner.signer().clone(), pinned_keepers.clone(), replaced.clone());
 			let fill_due = rounds.fill_due();
 			let (store, mut events) = (store.clone(), nursery.subscribe());
@@ -2197,7 +2200,10 @@ impl Server {
 					}
 					match forfeits.fill_unsigned().await {
 						Ok(0) => {},
-						Ok(n) => log::info!("{} forfeit(s) given the operator's half", n),
+						Ok(n) => {
+							log::info!("{} forfeit(s) given the operator's half", n);
+							rounds.wake();
+						},
 						Err(e) => log::warn!("forfeits without the operator's half: {}", e),
 					}
 					match orders.finish_unsigned().await {
@@ -2404,7 +2410,8 @@ mod tests {
 }
 
 /// Whether `txid` is a round whose forfeits the signer is asked for as soon
-/// as the node holds it ([`crate::store::Store::round_wakes_fill`]).
+/// as the node holds it in its mempool or a block
+/// ([`crate::store::Store::round_wakes_fill`]).
 async fn held_round(store: &Store, txid: &elements::Txid) -> Result<bool, crate::store::StoreError> {
 	use elements::hashes::Hash;
 	match store.round_by_txid(&txid.to_byte_array()).await? {
