@@ -258,9 +258,9 @@
 //! round was handed over: a round whose order another transaction took is
 //! retired as lost, like any round another transaction took an input of
 //! ([`Rounds::retire`]). The signer is asked for its half of a take's
-//! forfeit only once the node holds the round, in its mempool or a block
+//! forfeit only once the round is final
 //! ([`crate::forfeits::Forfeits::fill_unsigned`]), so a forfeit for a round
-//! that never reached the chain is never whole. And a round dropped
+//! that never reached finality is never whole. And a round dropped
 //! unbroadcast dies on the chain: one of its own coins is spent at once in a
 //! transaction of the wallet's ([`Rounds::void_on_chain`]), done again at
 //! each pass until one is under way, so the round can never confirm, whoever
@@ -1556,8 +1556,10 @@ pub struct Rounds {
 	/// Each participation released, for the watcher's unlock lane.
 	releases: Arc<crate::watcher::Releases>,
 	/// Rung when a round held for its forfeits that spends only the operator
-	/// wallet's own coins ([`Store::round_wakes_fill`]) is handed to the node: the operator's half of those forfeits is signed
-	/// only once the node holds the round
+	/// wallet's own coins ([`Store::round_wakes_fill`]) is handed to the node,
+	/// or when any round becomes final (or a lost round is restored as final)
+	/// with unsigned forfeits: the operator's half of those forfeits is signed
+	/// only once its round meets its chain requirement
 	/// ([`crate::forfeits::Forfeits::fill_unsigned`]), and every release of
 	/// the round waits for it.
 	fill_due: Arc<tokio::sync::Notify>,
@@ -1739,8 +1741,10 @@ impl Rounds {
 			releases: crate::watcher::Releases::new(), fill_due: Arc::new(tokio::sync::Notify::new()) })
 	}
 
-	/// Rung each time a round held for its forfeits that spends only the
-	/// operator wallet's own coins goes to the node, so the forfeits' operator halves are filled in then
+	/// Rung when a round held for its forfeits that spends only the operator
+	/// wallet's own coins goes to the node, and when any broadcast round
+	/// becomes final (or a lost round is restored as final) with unsigned
+	/// forfeits, so the forfeits' operator halves are filled in then
 	/// ([`crate::forfeits::Forfeits::fill_unsigned`]), not at the next minute.
 	pub fn fill_due(&self) -> Arc<tokio::sync::Notify> {
 		self.fill_due.clone()
@@ -4690,6 +4694,14 @@ impl Rounds {
 				while the coins they gave up went otherwise: the operator's loss, one coin each", r.round_id, txid, uncredited.len());
 		}
 		let never = self.rerun(r.round_id, &done.rerun).await?;
+		match self.store.round_has_unsigned_forfeits(r.round_id).await {
+			Ok(true) => self.fill_due.notify_one(),
+			Ok(false) => {},
+			Err(e) => {
+				log::warn!("round {} ({}): checking unsigned forfeits after restore: {}; waking filler", r.round_id, txid, e);
+				self.fill_due.notify_one();
+			},
+		}
 		log::warn!("round {} ({}) is final again: restored; {} participation(s) back as they stood in it, {} leaf/leaves credited, \
 			{} coin(s) paid out of its leaves live again, {} round(s) retired, {} participation(s) of those run again, {} never taken",
 			r.round_id, txid, done.restored.len(), done.credited, done.revived, done.retired.len(), done.rerun.len() - never, never);
@@ -4950,6 +4962,14 @@ impl Rounds {
 			(RoundState::Broadcast, true) if self.store.mark_round_final(r.round_id, self.now().await?.to_consensus_u32()).await? => {
 				let credited = self.store.credit_round(r.round_id).await?;
 				log::info!("round {} ({}) is final; {} leaf/leaves credited", r.round_id, txid, credited);
+				match self.store.round_has_unsigned_forfeits(r.round_id).await {
+					Ok(true) => self.fill_due.notify_one(),
+					Ok(false) => {},
+					Err(e) => {
+						log::warn!("round {} ({}): checking unsigned forfeits after finality: {}; waking filler", r.round_id, txid, e);
+						self.fill_due.notify_one();
+					},
+				}
 			},
 			(RoundState::Final, false) => self.unfinal(r.round_id, &txid).await?,
 			_ => {},

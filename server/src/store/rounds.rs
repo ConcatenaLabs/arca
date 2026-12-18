@@ -551,20 +551,20 @@ impl Store {
 	}
 
 	/// Whether the operator's half of the forfeits of the round `round_id` is
-	/// asked of the signer as soon as the node holds the round, rather than
-	/// at the minute's run: a round held for its forfeits (a batch without a
-	/// sweep) that fills no order, mints nothing, and spends nothing but the
-	/// operator wallet's own coins, each input checked against the wallet's
-	/// record. All of it is read from the server's own record of the round
-	/// (its batches, its `round_fill` and `round_mint` rows, its stored
-	/// transaction and the wallet's coins), never from what a participant
-	/// sent; a round with any fill or mint counts out, whatever else it
-	/// holds. No one but the operator can spend an input of such a round
-	/// first. A coin whose forfeit the signer co-signed is not run again if
-	/// its round is lost, and a round with an input someone else can spend
+	/// asked of the signer as soon as the node holds the round in its mempool
+	/// or a block, rather than waiting for finality: a round held for its
+	/// forfeits (a batch without a sweep) that fills no order, mints nothing,
+	/// and spends nothing but the operator wallet's own coins, each input
+	/// checked against the wallet's record. All of it is read from the server's
+	/// own record of the round (its batches, its `round_fill` and `round_mint`
+	/// rows, its stored transaction and the wallet's coins), never from what a
+	/// participant sent; a round with any fill or mint counts out, whatever
+	/// else it holds. No one but the operator can spend an input of such a
+	/// round first. A coin whose forfeit the signer co-signed is not run again
+	/// if its round is lost, and a round with an input someone else can spend
 	/// (an order anyone may fill, an issuer's mint limiter, which its cold
-	/// key's arm signature spends) can be lost that way: such a round is
-	/// left to the minute.
+	/// key's arm signature spends) can be lost that way before finality:
+	/// such a round's forfeits wait until the round is final.
 	pub async fn round_wakes_fill(&self, round_id: i64) -> Result<bool, StoreError> {
 		use elements::hashes::Hash;
 		let conn = self.conn().await?;
