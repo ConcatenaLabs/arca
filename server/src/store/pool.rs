@@ -46,16 +46,18 @@ pub struct PoolFlow {
 	pub in_flight: u64,
 }
 
-/// The common part of [`Store::in_flight`] and [`Store::in_flight_slots`]:
-/// each coin given up in a round built, broadcast or final (a round held for
-/// its forfeits counts from when it is built, so the rounds built in one
-/// forfeit window are judged together by the cap), its lineage up through
-/// reassignments, and what has come back.
-const IN_FLIGHT_WITH: &str = "
+/// The common part of [`Store::in_flight`], [`Store::in_flight_slots`] and
+/// [`Store::in_flight_slots_of`]: each coin given up in a round built,
+/// broadcast or final (a round held for its forfeits counts from when it is
+/// built, so the rounds built in one forfeit window are judged together by the
+/// cap), its lineage up through reassignments, and what has come back.
+const IN_FLIGHT_WITH_HEAD: &str = "
 	WITH RECURSIVE given AS MATERIALIZED (
 	   SELECT pi.leaf_id, pi.asset, pi.value FROM participation_input pi
 	   JOIN participation p USING (participation_id) JOIN round r ON r.round_id = p.round_id
-	   WHERE pi.active AND p.state IN ('issued', 'released') AND r.state IN ('built', 'broadcast', 'final')),
+	   WHERE pi.active AND p.state IN ('issued', 'released') AND r.state IN ('built', 'broadcast', 'final')";
+
+const IN_FLIGHT_WITH_TAIL: &str = "),
 	 up (root, asset, leaf_id, depth) AS (
 	   SELECT leaf_id, asset, leaf_id, 0 FROM given
 	   UNION
@@ -92,6 +94,26 @@ const IN_FLIGHT_WITH: &str = "
 	     AND NOT EXISTS (SELECT 1 FROM swept s WHERE s.round_id = bl.round_id AND s.vout = bl.vout)
 	     AND NOT EXISTS (SELECT 1 FROM back k WHERE k.leaf_id = bl.leaf_id)
 	     AND NOT EXISTS (SELECT 1 FROM forfeited f WHERE f.leaf_id = u.root))";
+
+fn in_flight_with(asset_filter: bool) -> String {
+	if asset_filter {
+		format!("{} AND pi.asset = $1{}", IN_FLIGHT_WITH_HEAD, IN_FLIGHT_WITH_TAIL)
+	} else {
+		format!("{}{}", IN_FLIGHT_WITH_HEAD, IN_FLIGHT_WITH_TAIL)
+	}
+}
+
+fn in_flight_slot_from_row(r: &tokio_postgres::Row) -> Result<InFlightSlot, StoreError> {
+	Ok(InFlightSlot {
+		given: array32(r.get(0), "coin id")?,
+		asset: array32(r.get(1), "asset")?,
+		value: r.get::<_, i64>(2).max(0) as u64,
+		leaf_id: array32(r.get(3), "leaf id")?,
+		round_id: r.get(4),
+		vout: r.get::<_, i32>(5) as u32,
+		record: r.get(6),
+	})
+}
 
 /// The value in flight, by asset: each coin given up counted once, however
 /// many of its batch leaves still hold value.
@@ -242,7 +264,7 @@ impl Store {
 	/// One read-only statement.
 	pub async fn in_flight(&self) -> Result<BTreeMap<[u8; 32], u64>, StoreError> {
 		let conn = self.conn().await?;
-		let rows = conn.query(&format!("{} {}", IN_FLIGHT_WITH, IN_FLIGHT), &[]).await?;
+		let rows = conn.query(&format!("{} {}", in_flight_with(false), IN_FLIGHT), &[]).await?;
 		rows.iter().map(|r| Ok((array32(r.get(0), "asset")?, r.get::<_, i64>(1).max(0) as u64))).collect()
 	}
 
@@ -254,15 +276,17 @@ impl Store {
 	/// the ones that hold fronted value.
 	pub async fn in_flight_slots(&self) -> Result<Vec<InFlightSlot>, StoreError> {
 		let conn = self.conn().await?;
-		let rows = conn.query(&format!("{} {}", IN_FLIGHT_WITH, IN_FLIGHT_SLOTS), &[]).await?;
-		rows.iter().map(|r| Ok(InFlightSlot {
-			given: array32(r.get(0), "coin id")?,
-			asset: array32(r.get(1), "asset")?,
-			value: r.get::<_, i64>(2).max(0) as u64,
-			leaf_id: array32(r.get(3), "leaf id")?,
-			round_id: r.get(4),
-			vout: r.get::<_, i32>(5) as u32,
-			record: r.get(6),
-		})).collect()
+		let rows = conn.query(&format!("{} {}", in_flight_with(false), IN_FLIGHT_SLOTS), &[]).await?;
+		rows.iter().map(in_flight_slot_from_row).collect()
+	}
+
+	/// Like [`Self::in_flight_slots`], restricted to the given coins of
+	/// `asset`. Because the walk matches each coin only against batch leaves
+	/// of its own asset (`b.asset = u.asset`), the result is identical to
+	/// filtering [`Self::in_flight_slots`] to `asset`.
+	pub async fn in_flight_slots_of(&self, asset: &[u8; 32]) -> Result<Vec<InFlightSlot>, StoreError> {
+		let conn = self.conn().await?;
+		let rows = conn.query(&format!("{} {}", in_flight_with(true), IN_FLIGHT_SLOTS), &[&&asset[..]]).await?;
+		rows.iter().map(in_flight_slot_from_row).collect()
 	}
 }

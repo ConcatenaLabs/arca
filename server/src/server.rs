@@ -2160,7 +2160,7 @@ impl Server {
 		let replaced: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
 		let pinned_keepers = Arc::new(std::sync::Mutex::new(keepers.clone()));
 		tasks.push({
-			let (forfeits, orders) = (forfeits.clone(), orders.clone());
+			let (forfeits, orders, rounds) = (forfeits.clone(), orders.clone(), rounds.clone());
 			let (signer, pinned, replaced) = (cosigner.signer().clone(), pinned_keepers.clone(), replaced.clone());
 			let fill_due = rounds.fill_due();
 			let (store, mut events) = (store.clone(), nursery.subscribe());
@@ -2197,7 +2197,10 @@ impl Server {
 					}
 					match forfeits.fill_unsigned().await {
 						Ok(0) => {},
-						Ok(n) => log::info!("{} forfeit(s) given the operator's half", n),
+						Ok(n) => {
+							log::info!("{} forfeit(s) given the operator's half", n);
+							rounds.wake();
+						},
 						Err(e) => log::warn!("forfeits without the operator's half: {}", e),
 					}
 					match orders.finish_unsigned().await {

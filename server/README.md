@@ -1894,7 +1894,9 @@ signer is asked for its half of a forfeit only once the node holds the
 round: for a round whose every input is the operator wallet's own coin,
 as the pass over the rounds hands the round to the node and as the node
 takes it at a later broadcast after refusing it; for every held round, each
-minute (and for any the signer was slow or away for). A participation whose
+minute (and for any the signer was slow or away for). Completing unsigned
+forfeits wakes the rounds pass, and releases run on a wake without waiting
+behind building other assets' rounds. A participation whose
 forfeit the signer has co-signed is not run again when its round is lost,
 so a round with an input someone else can spend first (an order of a fill
 round, an issuer's mint limiter, which its cold key's arm signature spends)

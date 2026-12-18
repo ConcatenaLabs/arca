@@ -316,9 +316,9 @@ use crate::fees;
 use crate::nursery::{Nursery, NurseryKind};
 use crate::params::Params;
 use crate::store::{
-	BatchRow, FillRow, LeafKind, LeafState, MintRow, NewBatch, NewBatchLeaf, NewCoin, NewOffboard, NewRerun, NewRound, NewRoundFill, NewScript, NewTreeScript,
-	ParticipationRow, NurseryState, ParticipationState, RoundRow, RoundState, ScriptKind, Store, StoreError, StoredReserve, TreeScriptKind,
-	WalletCoin, WantedKind,
+	BatchRow, FillRow, InFlightSlot, LeafKind, LeafState, MintRow, NewBatch, NewBatchLeaf, NewCoin, NewOffboard, NewRerun, NewRound, NewRoundFill,
+	NewScript, NewTreeScript, ParticipationRow, NurseryState, ParticipationState, RoundRow, RoundState, ScriptKind, Store, StoreError, StoredReserve,
+	TreeScriptKind, WalletCoin, WantedKind,
 };
 use crate::participations::{order_on_chain, outpoint_text, refund_too_soon, ParticipationError};
 use crate::signer::SignerClient;
@@ -1065,6 +1065,206 @@ impl<'a> CapJudge<'a> {
 	}
 }
 
+/// Loads in-flight batch leaf slots for [`InFlightPassCache`], split out so
+/// unit tests can verify query counts and per-asset invalidation directly.
+trait InFlightSource {
+	async fn in_flight_slots(&self) -> Result<Vec<InFlightSlot>, StoreError>;
+	async fn in_flight_slots_of(&self, asset: &[u8; 32]) -> Result<Vec<InFlightSlot>, StoreError>;
+}
+
+impl InFlightSource for Store {
+	async fn in_flight_slots(&self) -> Result<Vec<InFlightSlot>, StoreError> {
+		Store::in_flight_slots(self).await
+	}
+
+	async fn in_flight_slots_of(&self, asset: &[u8; 32]) -> Result<Vec<InFlightSlot>, StoreError> {
+		Store::in_flight_slots_of(self, asset).await
+	}
+}
+
+/// One unique given coin in flight, with its value and the lowest node (`None`
+/// for an accumulator slot) of every batch leaf it rests on.
+#[derive(Clone, Debug)]
+struct CachedCoin {
+	value: u64,
+	lowest: Vec<Option<[u8; 32]>>,
+}
+
+/// Cached in-flight state for a single asset within one round-building pass.
+#[derive(Clone, Debug, Default)]
+struct AssetInFlight {
+	/// Total value in flight for this asset: each unique given coin counted once.
+	total: u64,
+	/// Each unique given coin in flight for this asset.
+	coins: BTreeMap<[u8; 32], CachedCoin>,
+	/// Batch `(round_id, vout)`s holding an in-flight slot under each lowest node.
+	nodes: HashMap<[u8; 32], BTreeSet<(i64, u32)>>,
+}
+
+impl AssetInFlight {
+	fn push(&mut self, slot: &InFlightSlot, lowest: Option<[u8; 32]>) {
+		if let Some(h) = lowest {
+			self.nodes.entry(h).or_default().insert((slot.round_id, slot.vout));
+		}
+		match self.coins.entry(slot.given) {
+			std::collections::btree_map::Entry::Vacant(v) => {
+				self.total = self.total.saturating_add(slot.value);
+				v.insert(CachedCoin { value: slot.value, lowest: vec![lowest] });
+			},
+			std::collections::btree_map::Entry::Occupied(mut o) => {
+				o.get_mut().lowest.push(lowest);
+			},
+		}
+	}
+}
+
+type InFlightCoinMap = BTreeMap<[u8; 32], (AssetId, u64, Vec<Option<[u8; 32]>>)>;
+
+/// Snapshot extracted from [`InFlightPassCache`] for one [`Rounds::within_cap`] check.
+struct InFlightView {
+	flight: BTreeMap<AssetId, u64>,
+	open: HashSet<[u8; 32]>,
+	batches: BTreeSet<(i64, u32)>,
+	in_flight: InFlightCoinMap,
+}
+
+/// Per-pass cache of in-flight batch leaf slots and derived per-asset totals,
+/// owned locally by [`Rounds::run_rounds`] and [`Rounds::run_round`].
+///
+/// The first cap check in a pass loads all in-flight slots once and derives
+/// each asset's in-flight total directly from the unique given coins (each
+/// `participation_input` is unique while active, so no separate `in_flight()`
+/// walk is needed). Recording a round marks only the assets of the coins that
+/// round gave up as dirty; subsequent cap checks in the same pass reuse cached
+/// snapshots for untouched assets and reload only dirty assets via
+/// [`Store::in_flight_slots_of`].
+#[derive(Default)]
+struct InFlightPassCache {
+	loaded: bool,
+	by_asset: BTreeMap<AssetId, AssetInFlight>,
+	dirty: BTreeSet<AssetId>,
+}
+
+impl InFlightPassCache {
+	fn new() -> Self {
+		Self::default()
+	}
+
+	/// Loads only `assets` for a single uncached cap check (single-asset query
+	/// when one asset is needed, full slot query otherwise).
+	async fn load_once<S: InFlightSource>(source: &S, assets: &BTreeSet<AssetId>) -> Result<Self, StoreError> {
+		Self::load_once_with(source, assets, lowest_of).await
+	}
+
+	async fn load_once_with<S: InFlightSource>(
+		source: &S,
+		assets: &BTreeSet<AssetId>,
+		lowest: impl Fn(&[u8]) -> Option<[u8; 32]>,
+	) -> Result<Self, StoreError> {
+		let mut cache = Self::new();
+		if assets.len() == 1 {
+			let asset = *assets.iter().next().expect("non-empty");
+			cache.loaded = true;
+			cache.dirty.insert(asset);
+		}
+		cache.ensure_with(source, assets, lowest).await?;
+		Ok(cache)
+	}
+
+	/// Marks `assets` dirty so the next cap check needing any of them reloads
+	/// only those assets. Unrelated assets stay cached; before the first load,
+	/// nothing needs marking.
+	fn invalidate(&mut self, assets: impl IntoIterator<Item = AssetId>) {
+		if !self.loaded {
+			return;
+		}
+		for asset in assets {
+			self.by_asset.remove(&asset);
+			self.dirty.insert(asset);
+		}
+	}
+
+	/// Ensures every asset in `assets` is populated and up to date in the
+	/// cache, running at most one full load on first use and single-asset loads
+	/// only for invalidated assets thereafter.
+	async fn ensure<S: InFlightSource>(&mut self, source: &S, assets: &BTreeSet<AssetId>) -> Result<(), StoreError> {
+		self.ensure_with(source, assets, lowest_of).await
+	}
+
+	async fn ensure_with<S: InFlightSource>(
+		&mut self,
+		source: &S,
+		assets: &BTreeSet<AssetId>,
+		lowest: impl Fn(&[u8]) -> Option<[u8; 32]>,
+	) -> Result<(), StoreError> {
+		if assets.is_empty() {
+			return Ok(());
+		}
+		if !self.loaded {
+			let slots = source.in_flight_slots().await?;
+			self.by_asset.clear();
+			self.dirty.clear();
+			for s in &slots {
+				let asset = AssetId::from_byte_array(s.asset);
+				self.by_asset.entry(asset).or_default().push(s, lowest(&s.record));
+			}
+			self.loaded = true;
+			return Ok(());
+		}
+		for &asset in assets {
+			if self.dirty.contains(&asset) {
+				let slots = source.in_flight_slots_of(&asset.into_inner().to_byte_array()).await?;
+				let mut entry = AssetInFlight::default();
+				for s in &slots {
+					debug_assert_eq!(AssetId::from_byte_array(s.asset), asset);
+					entry.push(s, lowest(&s.record));
+				}
+				if !entry.coins.is_empty() {
+					self.by_asset.insert(asset, entry);
+				} else {
+					self.by_asset.remove(&asset);
+				}
+				self.dirty.remove(&asset);
+			}
+		}
+		Ok(())
+	}
+
+	/// Extracts the per-asset totals (`flight`), open lowest nodes and batches
+	/// intersecting `relevant`, and per-given-coin slot map (`in_flight`) for
+	/// `assets`.
+	fn view(&self, assets: &BTreeSet<AssetId>, relevant: &HashSet<[u8; 32]>) -> InFlightView {
+		let mut flight = BTreeMap::new();
+		let mut open = HashSet::new();
+		let mut batches = BTreeSet::new();
+		let mut in_flight = BTreeMap::new();
+		for &asset in assets {
+			let Some(entry) = self.by_asset.get(&asset) else { continue };
+			if entry.total > 0 {
+				flight.insert(asset, entry.total);
+			}
+			for h in relevant {
+				if let Some(bs) = entry.nodes.get(h) {
+					open.insert(*h);
+					batches.extend(bs.iter().copied());
+				}
+			}
+			for (given, coin) in &entry.coins {
+				in_flight.insert(*given, (asset, coin.value, coin.lowest.clone()));
+			}
+		}
+		InFlightView { flight, open, batches, in_flight }
+	}
+}
+
+/// The assets of the non-returned coins `chosen` gives up: the only assets
+/// whose in-flight state changes when a round of `chosen` is recorded.
+fn given_assets(chosen: &[ParticipationRow]) -> BTreeSet<AssetId> {
+	chosen.iter()
+		.flat_map(|row| row.inputs.iter().filter(|i| !i.returned).map(|i| AssetId::from_byte_array(i.asset)))
+		.collect()
+}
+
 /// The members of each of `sets` some member of which is not among `ids`
 /// ([`Rounds::whole_sets`]).
 fn broken_sets(ids: &HashSet<[u8; 32]>, sets: &[Vec<[u8; 32]>]) -> HashSet<[u8; 32]> {
@@ -1520,9 +1720,12 @@ impl Rounds {
 	}
 
 	/// Asks for a pass over the rounds now ([`Self::pass`]) rather than at
-	/// the next chain event or round interval: the last forfeit of a round
-	/// held for its forfeits is in, so it goes out at once. One pass serves
-	/// every wake that came while another ran.
+	/// the next chain event or round interval: a held round's last forfeit is
+	/// in, or forfeits have received the operator's half and are ready to
+	/// release. While [`Self::run_rounds`] is building rounds, a wake runs
+	/// [`Self::release_ready`] right away so releases do not wait behind other
+	/// assets' rounds, and a full pass follows once building finishes. One pass
+	/// serves every wake that came while another ran.
 	pub fn wake(&self) {
 		self.wake.notify_one();
 	}
@@ -1945,6 +2148,7 @@ impl Rounds {
 		let mut built = vec![];
 		let mut failed = vec![];
 		let mut laps = Laps::start("run_rounds");
+		let mut cap_cache = InFlightPassCache::new();
 		self.plans_due().await?;
 		laps.lap("plans");
 		let assets = self.assets_waiting().await?;
@@ -1953,9 +2157,9 @@ impl Rounds {
 			let short = asset.to_string()[..8].to_string();
 			for kind in 0..3 {
 				let run = match kind {
-					0 => self.run_free_round_of(asset).await,
-					1 => self.run_round_of(asset).await,
-					_ => self.run_solo_round_of(asset).await,
+					0 => self.run_free_round_of_with(asset, Some(&mut cap_cache)).await,
+					1 => self.run_round_of_with(asset, Some(&mut cap_cache)).await,
+					_ => self.run_solo_round_of_with(asset, Some(&mut cap_cache)).await,
 				};
 				laps.lap(format!("{} {}", ["free", "shared", "solo"][kind], short));
 				match run {
@@ -1972,7 +2176,7 @@ impl Rounds {
 		laps.lap("takes waiting");
 		for asset in takes {
 			for solo in [false, true] {
-				let run = if solo { self.run_solo_fill_round_of(asset).await } else { self.run_fill_round_of(asset).await };
+				let run = self.fill_round_of(asset, solo, Some(&mut cap_cache)).await;
 				laps.lap(format!("{} {}", if solo { "solo fill" } else { "fill" }, &asset.to_string()[..8]));
 				match run {
 					Ok(Some(b)) => built.push(b),
@@ -2044,16 +2248,16 @@ impl Rounds {
 	/// the node finds spent when the round is put to it. Returns `None` when
 	/// nothing of it waits.
 	pub async fn run_fill_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
-		self.fill_round_of(asset, false).await
+		self.fill_round_of(asset, false, None).await
 	}
 
 	/// Builds a fill round of `asset` for the first take giving up a struck
 	/// coin whose wait is over, alone ([`Rounds::run_solo_round_of`]).
 	pub async fn run_solo_fill_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
-		self.fill_round_of(asset, true).await
+		self.fill_round_of(asset, true, None).await
 	}
 
-	async fn fill_round_of(&self, asset: AssetId, solo: bool) -> Result<Option<Built>, RoundError> {
+	async fn fill_round_of(&self, asset: AssetId, solo: bool, mut cache: Option<&mut InFlightPassCache>) -> Result<Option<Built>, RoundError> {
 		let _one = self.running.lock().await;
 		let now = self.now().await?;
 		if !self.params.assets.contains(&asset) {
@@ -2063,14 +2267,14 @@ impl Rounds {
 			&& row.outputs.first().map(|o| AssetId::from_byte_array(o.asset)) == Some(asset)).await?;
 		if solo {
 			for id in picks.solo {
-				if let Some(b) = self.fill_round_from(asset, now, &[id]).await? {
+				if let Some(b) = self.fill_round_from(asset, now, &[id], cache.as_deref_mut()).await? {
 					return Ok(Some(b));
 				}
 			}
 			return Ok(None);
 		}
 		for ids in picks.shared_passes() {
-			if let Some(b) = self.fill_round_from(asset, now, &ids).await? {
+			if let Some(b) = self.fill_round_from(asset, now, &ids, cache.as_deref_mut()).await? {
 				return Ok(Some(b));
 			}
 		}
@@ -2078,7 +2282,9 @@ impl Rounds {
 	}
 
 	/// Builds a fill round of `asset` from the pending takes `ids`.
-	async fn fill_round_from(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]]) -> Result<Option<Built>, RoundError> {
+	async fn fill_round_from(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]], mut cache: Option<&mut InFlightPassCache>)
+		-> Result<Option<Built>, RoundError>
+	{
 		let mut chosen: Vec<ParticipationRow> = vec![];
 		for id in ids {
 			let Some(row) = self.store.participation(id).await? else { continue };
@@ -2144,7 +2350,7 @@ impl Rounds {
 				},
 			}
 		}
-		let (chosen, sets) = self.within_cap(chosen, now).await?;
+		let (chosen, sets) = self.within_cap(chosen, now, cache.as_deref_mut()).await?;
 		let chosen = self.fundable_fills(chosen, now).await?;
 		let chosen = self.whole_sets(chosen, &sets).await?;
 		let (mut chosen, mut ties) = self.tie_reruns(chosen).await?;
@@ -2162,7 +2368,7 @@ impl Rounds {
 				return Ok(None);
 			}
 			let fills = Self::plan_fills(&chosen)?;
-			match self.build_from(&chosen, &fills, now, &ties).await {
+			match self.build_from(&chosen, &fills, now, &ties, cache.as_deref_mut()).await {
 				Err(RoundError::Wallet(WalletError::Insufficient { asset: short, need, have })) => {
 					let row = chosen.pop().expect("not empty");
 					self.wait(&row, short, need, have).await?;
@@ -2332,20 +2538,21 @@ impl Rounds {
 	/// operator serves them, whose participations wait and can run. Returns
 	/// `None` when nothing waits.
 	pub async fn run_round(&self) -> Result<Option<Built>, RoundError> {
+		let mut cap_cache = InFlightPassCache::new();
 		self.plans_due().await?;
 		let assets = self.assets_waiting().await?;
 		for asset in &assets {
-			if let Some(b) = self.run_free_round_of(*asset).await? {
+			if let Some(b) = self.run_free_round_of_with(*asset, Some(&mut cap_cache)).await? {
 				return Ok(Some(b));
 			}
 		}
 		for asset in &assets {
-			if let Some(b) = self.run_round_of(*asset).await? {
+			if let Some(b) = self.run_round_of_with(*asset, Some(&mut cap_cache)).await? {
 				return Ok(Some(b));
 			}
 		}
 		for asset in &assets {
-			if let Some(b) = self.run_solo_round_of(*asset).await? {
+			if let Some(b) = self.run_solo_round_of_with(*asset, Some(&mut cap_cache)).await? {
 				return Ok(Some(b));
 			}
 		}
@@ -2472,6 +2679,10 @@ impl Rounds {
 	/// asset can run, the round takes them alone. One giving up a struck
 	/// coin never runs here ([`Self::run_solo_round_of`]).
 	pub async fn run_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
+		self.run_round_of_with(asset, None).await
+	}
+
+	async fn run_round_of_with(&self, asset: AssetId, mut cache: Option<&mut InFlightPassCache>) -> Result<Option<Built>, RoundError> {
 		let _one = self.running.lock().await;
 		let now = self.now().await?;
 		if !self.params.assets.contains(&asset) {
@@ -2479,7 +2690,7 @@ impl Rounds {
 		}
 		let picks = self.picks(now, |row| row.fill.is_none() && Self::asset_of(row) == Some(asset)).await?;
 		for ids in picks.shared_passes() {
-			if let Some(b) = self.round_from(asset, now, &ids).await? {
+			if let Some(b) = self.round_from(asset, now, &ids, cache.as_deref_mut()).await? {
 				return Ok(Some(b));
 			}
 		}
@@ -2496,6 +2707,10 @@ impl Rounds {
 	/// `None` when none waits, or without batches without a sweep, where no
 	/// round is held and they share the next round.
 	pub async fn run_free_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
+		self.run_free_round_of_with(asset, None).await
+	}
+
+	async fn run_free_round_of_with(&self, asset: AssetId, cache: Option<&mut InFlightPassCache>) -> Result<Option<Built>, RoundError> {
 		if !self.config.no_sweep {
 			return Ok(None);
 		}
@@ -2508,7 +2723,7 @@ impl Rounds {
 		if picks.free.is_empty() {
 			return Ok(None);
 		}
-		self.round_from(asset, now, &picks.free).await
+		self.round_from(asset, now, &picks.free, cache).await
 	}
 
 	/// Builds a round of `asset` for the first participation giving up a
@@ -2517,6 +2732,10 @@ impl Rounds {
 	/// runs where it holds back nobody, and its strike is cleared once that
 	/// round goes out. Returns `None` when none can run.
 	pub async fn run_solo_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
+		self.run_solo_round_of_with(asset, None).await
+	}
+
+	async fn run_solo_round_of_with(&self, asset: AssetId, mut cache: Option<&mut InFlightPassCache>) -> Result<Option<Built>, RoundError> {
 		let _one = self.running.lock().await;
 		let now = self.now().await?;
 		if !self.params.assets.contains(&asset) {
@@ -2524,7 +2743,7 @@ impl Rounds {
 		}
 		let picks = self.picks(now, |row| row.fill.is_none() && Self::asset_of(row) == Some(asset)).await?;
 		for id in picks.solo {
-			if let Some(b) = self.round_from(asset, now, &[id]).await? {
+			if let Some(b) = self.round_from(asset, now, &[id], cache.as_deref_mut()).await? {
 				return Ok(Some(b));
 			}
 		}
@@ -2594,14 +2813,16 @@ impl Rounds {
 
 	/// Builds a round of `asset` from the pending participations `ids`, in
 	/// order, whole, within the batch size.
-	async fn round_from(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]]) -> Result<Option<Built>, RoundError> {
+	async fn round_from(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]], cache: Option<&mut InFlightPassCache>)
+		-> Result<Option<Built>, RoundError>
+	{
 		let mut laps = Laps::start(format!("round of {} from {} participation(s)", &asset.to_string()[..8], ids.len()));
-		let r = self.round_from_timed(asset, now, ids, &mut laps).await;
+		let r = self.round_from_timed(asset, now, ids, &mut laps, cache).await;
 		laps.done();
 		r
 	}
 
-	async fn round_from_timed(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]], laps: &mut Laps)
+	async fn round_from_timed(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]], laps: &mut Laps, mut cache: Option<&mut InFlightPassCache>)
 		-> Result<Option<Built>, RoundError>
 	{
 		let mut chosen: Vec<ParticipationRow> = vec![];
@@ -2652,7 +2873,7 @@ impl Rounds {
 		laps.lap("check");
 		// What the wallet can fund: a participation whose outputs do not fit
 		// waits, saying why, and delays no other.
-		let (chosen, sets) = self.within_cap(chosen, now).await?;
+		let (chosen, sets) = self.within_cap(chosen, now, cache.as_deref_mut()).await?;
 		laps.lap("cap");
 		let chosen = self.fundable(chosen, now).await?;
 		laps.lap("fund");
@@ -2674,7 +2895,7 @@ impl Rounds {
 			if chosen.is_empty() {
 				return Ok(None);
 			}
-			let built = self.build_from(&chosen, &[], now, &ties).await;
+			let built = self.build_from(&chosen, &[], now, &ties, cache.as_deref_mut()).await;
 			laps.lap("build");
 			match built {
 				// Short of an asset once the round's own fee and connector are
@@ -2941,16 +3162,25 @@ impl Rounds {
 	/// coins out of the Ark), which the float the cap keeps is for. What
 	/// either gives up still counts in flight. Coins on accumulator batches
 	/// count like any others, and never complete a node.
-	async fn within_cap(&self, chosen: Vec<ParticipationRow>, now: MedianTime) -> Result<(Vec<ParticipationRow>, Vec<Vec<[u8; 32]>>), RoundError> {
+	async fn within_cap(
+		&self,
+		chosen: Vec<ParticipationRow>,
+		now: MedianTime,
+		cache: Option<&mut InFlightPassCache>,
+	) -> Result<(Vec<ParticipationRow>, Vec<Vec<[u8; 32]>>), RoundError> {
 		let caps: BTreeMap<AssetId, u64> = self.params.assets.ids().into_iter()
 			.filter_map(|a| self.params.in_flight_cap(&a).map(|c| (a, c))).collect();
 		if caps.is_empty() || chosen.is_empty() {
 			return Ok((chosen, vec![]));
 		}
+		let needed: BTreeSet<AssetId> = chosen.iter()
+			.flat_map(|row| row.inputs.iter().filter(|i| !i.returned).map(|i| AssetId::from_byte_array(i.asset)))
+			.filter(|a| caps.contains_key(a))
+			.collect();
+		if needed.is_empty() {
+			return Ok((chosen, vec![]));
+		}
 		let mut laps = Laps::start(format!("in-flight cap over {} participation(s)", chosen.len()));
-		let flight: BTreeMap<AssetId, u64> = self.store.in_flight().await?.into_iter()
-			.map(|(a, v)| (AssetId::from_byte_array(a), v)).collect();
-		laps.lap("in flight");
 		// The lowest nodes the coins `chosen` gives up rest on: the only
 		// ones whose standing can change what the cap makes of them. The
 		// judgement reads a node's slots only where one of them is a coin
@@ -2967,20 +3197,21 @@ impl Rounds {
 				relevant.extend(lowest_nodes(&record).unwrap_or_default());
 			}
 		}
-		// The lowest nodes already holding fronted value, and each coin given
-		// up that is in flight with the lowest nodes it waits on (`None` for
-		// a slot with no lowest node, an accumulator's).
-		let mut open: HashSet<[u8; 32]> = HashSet::new();
-		let mut batches: BTreeSet<(i64, u32)> = BTreeSet::new();
-		let mut in_flight: BTreeMap<[u8; 32], (AssetId, u64, Vec<Option<[u8; 32]>>)> = BTreeMap::new();
-		for s in self.store.in_flight_slots().await? {
-			let low = lowest_of(&s.record);
-			if let Some(h) = low.filter(|h| relevant.contains(h)) {
-				open.insert(h);
-				batches.insert((s.round_id, s.vout));
-			}
-			in_flight.entry(s.given).or_insert_with(|| (AssetId::from_byte_array(s.asset), s.value, vec![])).2.push(low);
-		}
+		// The lowest nodes already holding fronted value, each coin given up
+		// that is in flight with the lowest nodes it waits on (`None` for an
+		// accumulator slot), and each asset's in-flight total derived from
+		// those same unique given coins (one query instead of two, and reused
+		// across assets in the pass).
+		let InFlightView { flight, open, batches, in_flight } = match cache {
+			Some(c) => {
+				c.ensure(&self.store, &needed).await?;
+				c.view(&needed, &relevant)
+			},
+			None => {
+				let c = InFlightPassCache::load_once(&self.store, &needed).await?;
+				c.view(&needed, &relevant)
+			},
+		};
 		laps.lap(format!("{} slot(s)", in_flight.len()));
 		// Each open node of those, its slots in owner order, its asset, its
 		// value and whether its batch has RECLAIM-D.
@@ -3209,8 +3440,14 @@ impl Rounds {
 	/// `fills`: the order at input `k` credited at output `2k` and resting
 	/// again at `2k+1` (or, filled whole, an output of another asset there),
 	/// the batches after them.
-	async fn build_from(&self, chosen: &[ParticipationRow], fills: &[PlannedFill], now: MedianTime, ties: &[Tie])
-		-> Result<Option<Built>, RoundError>
+	async fn build_from(
+		&self,
+		chosen: &[ParticipationRow],
+		fills: &[PlannedFill],
+		now: MedianTime,
+		ties: &[Tie],
+		cache: Option<&mut InFlightPassCache>,
+	) -> Result<Option<Built>, RoundError>
 	{
 		let p = self.params.clone();
 		let s = p.operator;
@@ -3641,6 +3878,9 @@ impl Rounds {
 			Ok(id) => id,
 			Err(e) => return release(e.into()).await,
 		};
+		if let Some(cache) = cache {
+			cache.invalidate(given_assets(chosen));
+		}
 		// A round that fills orders, or holds a batch without a sweep, waits,
 		// built, for its participations' forfeits ([`Self::forfeits_ready`]);
 		// any other goes out at once.
@@ -3790,6 +4030,22 @@ impl Rounds {
 			self.check_round(&r).await?;
 		}
 		laps.lap("follow");
+		self.release_ready().await?;
+		laps.lap("release");
+		self.expire().await?;
+		laps.lap("expire");
+		self.void_overdue().await?;
+		laps.lap("void overdue");
+		laps.done();
+		Ok(())
+	}
+
+	/// Releases every participation issued in a final round whose forfeits are
+	/// whole or claimed, and settles offline-refresh plans beside them: the
+	/// release step of [`Self::pass`]. Holds none of the round builder's locks,
+	/// so [`run_loop`] runs it on a wake while [`Self::run_rounds`] is building
+	/// other assets' rounds.
+	async fn release_ready(&self) -> Result<(), RoundError> {
 		// A step of an offline-refresh plan in a final round is done: released
 		// without forfeits (its refund stands in their place), its leaf credited.
 		crate::plans::finish(&self.store).await?;
@@ -3797,12 +4053,6 @@ impl Rounds {
 		// A plan whose coin its holder gave up in a participation of its own,
 		// now released, ends.
 		crate::plans::release_given_up(&self.store).await?;
-		laps.lap("release");
-		self.expire().await?;
-		laps.lap("expire");
-		self.void_overdue().await?;
-		laps.lap("void overdue");
-		laps.done();
 		Ok(())
 	}
 
@@ -4911,6 +5161,7 @@ impl Clock for RealClock {
 trait RoundRunner {
 	async fn on_chain_event(&self, event: &ChainEvent) -> Result<(), RoundError>;
 	async fn pass(&self) -> Result<(), RoundError>;
+	async fn release_ready(&self) -> Result<(), RoundError>;
 	async fn run_rounds(&self) -> Result<RunOutcome, RoundError>;
 	async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, RoundError>;
 	fn wake(&self) -> &tokio::sync::Notify;
@@ -4925,6 +5176,10 @@ impl RoundRunner for Rounds {
 		Rounds::pass(self).await
 	}
 
+	async fn release_ready(&self) -> Result<(), RoundError> {
+		Rounds::release_ready(self).await
+	}
+
 	async fn run_rounds(&self) -> Result<RunOutcome, RoundError> {
 		let (built, errs) = Rounds::run_rounds(self).await?;
 		Ok(RunOutcome { built: built.len(), errs: errs.len() })
@@ -4936,6 +5191,27 @@ impl RoundRunner for Rounds {
 
 	fn wake(&self) -> &tokio::sync::Notify {
 		&self.wake
+	}
+}
+
+/// Runs `runner.run_rounds()` while still serving `wake()` immediately with
+/// `runner.release_ready()`, so releases do not wait behind building other
+/// assets' rounds. Returns `(res, woken)` where `woken` records whether a wake
+/// arrived during the build so a full follow-up `pass()` still runs after.
+async fn run_rounds_with_releases<R: RoundRunner>(runner: &R) -> (Result<RunOutcome, RoundError>, bool) {
+	let mut build = std::pin::pin!(runner.run_rounds());
+	let mut woken = false;
+	loop {
+		tokio::select! {
+			biased;
+			res = &mut build => return (res, woken),
+			_ = runner.wake().notified() => {
+				woken = true;
+				if let Err(e) = runner.release_ready().await {
+					log::warn!("rounds: {}", e);
+				}
+			},
+		}
 	}
 }
 
@@ -4975,7 +5251,7 @@ async fn run_loop<R: RoundRunner, C: Clock>(
 								Ok(fin) => {
 									let now = clock.now();
 									if sched.on_final_tip(fin, now) {
-										let res = runner.run_rounds().await;
+										let (res, woken) = run_rounds_with_releases(runner).await;
 										let finished = clock.now();
 										let arm_cooldown = match &res {
 											Ok(outcome) => outcome.arm_cooldown(),
@@ -4983,9 +5259,14 @@ async fn run_loop<R: RoundRunner, C: Clock>(
 										};
 										sched.record_attempt(now, finished, arm_cooldown);
 										r = match res {
-											Ok(outcome) if outcome.arm_cooldown() => runner.pass().await,
+											Ok(outcome) if outcome.arm_cooldown() || woken => runner.pass().await,
 											Ok(_) => Ok(()),
-											Err(e) => Err(e),
+											Err(e) => {
+												if woken {
+													runner.wake().notify_one();
+												}
+												Err(e)
+											},
 										};
 									}
 								},
@@ -5010,7 +5291,7 @@ async fn run_loop<R: RoundRunner, C: Clock>(
 				if !sched.on_timer(started) {
 					continue;
 				}
-				let res = runner.run_rounds().await;
+				let (res, woken) = run_rounds_with_releases(runner).await;
 				let finished = clock.now();
 				let arm_cooldown = match &res {
 					Ok(outcome) => outcome.arm_cooldown(),
@@ -5019,7 +5300,12 @@ async fn run_loop<R: RoundRunner, C: Clock>(
 				sched.record_attempt(started, finished, arm_cooldown);
 				match res {
 					Ok(_) => runner.pass().await,
-					Err(e) => Err(e),
+					Err(e) => {
+						if woken {
+							runner.wake().notify_one();
+						}
+						Err(e)
+					},
 				}
 			},
 			_ = runner.wake().notified() => runner.pass().await,
@@ -5773,6 +6059,7 @@ mod tests {
 		enum Step {
 			Disconnected(u64),
 			Pass,
+			ReleaseReady,
 			RunRounds,
 		}
 
@@ -5782,6 +6069,8 @@ mod tests {
 			calls: Mutex<Vec<Step>>,
 			step_done: tokio::sync::Notify,
 			wake: tokio::sync::Notify,
+			build_entered: tokio::sync::Notify,
+			build_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
 		}
 
 		impl MockRunner {
@@ -5792,7 +6081,13 @@ mod tests {
 					calls: Mutex::new(vec![]),
 					step_done: tokio::sync::Notify::new(),
 					wake: tokio::sync::Notify::new(),
+					build_entered: tokio::sync::Notify::new(),
+					build_gate: Mutex::new(None),
 				}
+			}
+
+			fn set_build_gate(&self, gate: Option<Arc<tokio::sync::Notify>>) {
+				*self.build_gate.lock().unwrap() = gate;
 			}
 
 			fn set_final(&self, tip: Option<(u64, BlockHash)>) {
@@ -5841,8 +6136,18 @@ mod tests {
 				Ok(())
 			}
 
+			async fn release_ready(&self) -> Result<(), RoundError> {
+				self.record(Step::ReleaseReady);
+				Ok(())
+			}
+
 			async fn run_rounds(&self) -> Result<RunOutcome, RoundError> {
 				self.record(Step::RunRounds);
+				self.build_entered.notify_one();
+				let gate = self.build_gate.lock().unwrap().clone();
+				if let Some(g) = gate {
+					g.notified().await;
+				}
 				self.outcome.lock().unwrap().clone().map_err(RoundError::Internal)
 			}
 
@@ -6040,6 +6345,361 @@ mod tests {
 
 			drop(tx);
 			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_wake_releases_do_not_wait_behind_run_rounds() {
+			let clock = Arc::new(TestClock::new());
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner.as_ref(), rx, Some(secs(60)), clock.as_ref()).await }
+			});
+
+			// Drain initial startup pass so we can test the newly-final-block
+			// arm where a clean idle build (built=0, errs=0) would normally
+			// skip the follow-up pass().
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+
+			let gate = Arc::new(tokio::sync::Notify::new());
+			runner.set_build_gate(Some(gate.clone()));
+			clock.advance(secs(10));
+			runner.set_final(Some((11, bh(11))));
+			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
+
+			// Wait until run_rounds() has started and is paused mid-build.
+			runner.build_entered.notified().await;
+			assert_eq!(runner.wait_calls(2).await, vec![Step::Pass, Step::RunRounds]);
+
+			// Wakes while run_rounds() is still building other assets' rounds
+			// run release_ready() right away without waiting for run_rounds().
+			runner.wake.notify_one();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::ReleaseReady]);
+			runner.wake.notify_one();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::ReleaseReady]);
+
+			// Once run_rounds() finishes (even with built=0, errs=0), a full
+			// follow-up pass() still runs because a wake arrived during build.
+			gate.notify_one();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_wake_during_failed_run_rounds_still_runs_pass() {
+			let clock = Arc::new(TestClock::new());
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let gate = Arc::new(tokio::sync::Notify::new());
+			runner.set_build_gate(Some(gate.clone()));
+			runner.set_outcome(Err("transient error"));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner.as_ref(), rx, Some(secs(60)), clock.as_ref()).await }
+			});
+
+			runner.build_entered.notified().await;
+			assert_eq!(runner.wait_calls(1).await, vec![Step::RunRounds]);
+
+			runner.wake.notify_one();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::ReleaseReady]);
+
+			// Even when run_rounds() returns Err, the wake is re-armed so
+			// pass() runs on the very next loop iteration.
+			gate.notify_one();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+
+			drop(tx);
+			task.await.unwrap();
+		}
+	}
+
+	mod in_flight_cache {
+		use super::*;
+		use std::sync::Mutex;
+
+		fn asset(n: u8) -> AssetId {
+			AssetId::from_byte_array([n; 32])
+		}
+
+		fn slot(given: u8, a: AssetId, value: u64, leaf: u8, round_id: i64, vout: u32, node: Option<u8>) -> InFlightSlot {
+			InFlightSlot {
+				given: [given; 32],
+				asset: a.into_inner().to_byte_array(),
+				value,
+				leaf_id: [leaf; 32],
+				round_id,
+				vout,
+				record: match node {
+					Some(h) => vec![h; 32],
+					None => vec![],
+				},
+			}
+		}
+
+		fn fake_lowest(record: &[u8]) -> Option<[u8; 32]> {
+			(record.len() == 32).then(|| {
+				let mut out = [0u8; 32];
+				out.copy_from_slice(record);
+				out
+			})
+		}
+
+		#[derive(Debug, Clone, PartialEq, Eq)]
+		enum Query {
+			All,
+			Of(AssetId),
+		}
+
+		struct MockInFlightSource {
+			slots: Mutex<Vec<InFlightSlot>>,
+			queries: Mutex<Vec<Query>>,
+			fail_next_of: Mutex<Option<AssetId>>,
+		}
+
+		impl MockInFlightSource {
+			fn new(slots: Vec<InFlightSlot>) -> Self {
+				MockInFlightSource {
+					slots: Mutex::new(slots),
+					queries: Mutex::new(vec![]),
+					fail_next_of: Mutex::new(None),
+				}
+			}
+
+			fn push_slot(&self, s: InFlightSlot) {
+				self.slots.lock().unwrap().push(s);
+			}
+
+			fn queries(&self) -> Vec<Query> {
+				self.queries.lock().unwrap().clone()
+			}
+		}
+
+		impl InFlightSource for MockInFlightSource {
+			async fn in_flight_slots(&self) -> Result<Vec<InFlightSlot>, StoreError> {
+				self.queries.lock().unwrap().push(Query::All);
+				Ok(self.slots.lock().unwrap().clone())
+			}
+
+			async fn in_flight_slots_of(&self, a: &[u8; 32]) -> Result<Vec<InFlightSlot>, StoreError> {
+				let id = AssetId::from_byte_array(*a);
+				self.queries.lock().unwrap().push(Query::Of(id));
+				if self.fail_next_of.lock().unwrap().take() == Some(id) {
+					return Err(StoreError::Corrupt("injected reload error".into()));
+				}
+				Ok(self.slots.lock().unwrap().iter().filter(|s| s.asset == *a).cloned().collect())
+			}
+		}
+
+		fn participation_with_inputs(inputs: &[(u8, AssetId, u64, bool)], out_asset: AssetId) -> ParticipationRow {
+			use crate::store::{ParticipationInput, ParticipationOutput};
+			ParticipationRow {
+				id: [1; 32],
+				unlock_hash: [2; 32],
+				preimage: [3; 32],
+				attempt: 0,
+				round_id: None,
+				state: ParticipationState::Pending,
+				not_before: None,
+				refund_delay_units: 1,
+				inputs: inputs.iter().map(|(leaf, a, v, ret)| ParticipationInput {
+					leaf_id: [*leaf; 32],
+					asset: a.into_inner().to_byte_array(),
+					value: *v,
+					margin: 1,
+					attestation: [0; 64],
+					returned: *ret,
+				}).collect(),
+				outputs: vec![ParticipationOutput {
+					asset: out_asset.into_inner().to_byte_array(),
+					value: 100,
+					kind: WantedKind::Leaf {
+						template: "vtxo-2".into(),
+						owner_key: [4; 32],
+						owner_nonce: [5; 32],
+						exit_delay_units: 1,
+						operator_nonce: [6; 32],
+						htlc: None,
+						order: None,
+						landing: None,
+						channel: None,
+						claim: None,
+					},
+					leaf_id: None,
+				}],
+				fees: vec![],
+				waiting: None,
+				void_reason: None,
+				fill: None,
+				record_formats: vec![],
+				arriving: vec![],
+			}
+		}
+
+		#[tokio::test]
+		async fn four_assets_three_round_kinds_loads_once_and_invalidates_only_built_asset() {
+			let (a, b, c, d) = (asset(1), asset(2), asset(3), asset(4));
+			let source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(20, b, 200, 2, 2, 0, Some(102)),
+				slot(30, c, 300, 3, 3, 0, Some(103)),
+				slot(40, d, 400, 4, 4, 0, Some(104)),
+			]);
+			let mut cache = InFlightPassCache::new();
+
+			// Simulate 4 assets x 3 round kinds (free, shared, solo):
+			// - free has no inputs (needed empty -> 0 queries, invalidates nothing)
+			// - shared checks cap and builds 1 round for that asset, adding a new
+			//   in-flight coin and invalidating ONLY that asset
+			// - solo checks cap for that same asset right after shared built,
+			//   reloading ONLY that asset via in_flight_slots_of (never full scan)
+			for (i, &cur) in [a, b, c, d].iter().enumerate() {
+				// free: no inputs
+				cache.ensure_with(&source, &BTreeSet::new(), fake_lowest).await.unwrap();
+				// shared: checks cur
+				let set = BTreeSet::from([cur]);
+				cache.ensure_with(&source, &set, fake_lowest).await.unwrap();
+				let view = cache.view(&set, &HashSet::new());
+				assert_eq!(view.flight.get(&cur).copied(), Some(((i as u64) + 1) * 100));
+				// shared builds a round giving up a new coin of cur
+				source.push_slot(slot(50 + i as u8, cur, 50, 50 + i as u8, 10 + i as i64, 0, Some(200 + i as u8)));
+				cache.invalidate([cur]);
+				// solo checks cur again -> reloads ONLY cur
+				cache.ensure_with(&source, &set, fake_lowest).await.unwrap();
+				let view_after = cache.view(&set, &HashSet::new());
+				assert_eq!(view_after.flight.get(&cur).copied(), Some(((i as u64) + 1) * 100 + 50));
+				// A second check of cur without another build does 0 queries.
+				cache.ensure_with(&source, &set, fake_lowest).await.unwrap();
+			}
+
+			// Exactly 1 full load (not 12!), plus 1 targeted single-asset reload
+			// per asset after its shared round built. No unrelated asset ever
+			// reloaded for another asset's build.
+			assert_eq!(source.queries(), vec![
+				Query::All,
+				Query::Of(a),
+				Query::Of(b),
+				Query::Of(c),
+				Query::Of(d),
+			]);
+		}
+
+		#[tokio::test]
+		async fn no_round_built_invalidates_nothing_and_error_keeps_dirty() {
+			let (a, b, c) = (asset(1), asset(2), asset(3));
+			let source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(20, b, 200, 2, 2, 0, Some(102)),
+			]);
+			let mut cache = InFlightPassCache::new();
+
+			// Multiple assets checked with Ok(None) (no builds): only 1 query total.
+			for cur in [a, b, c, a, b, c] {
+				cache.ensure_with(&source, &BTreeSet::from([cur]), fake_lowest).await.unwrap();
+			}
+			// A free round with no inputs invalidates nothing.
+			let free_row = participation_with_inputs(&[], a);
+			assert!(given_assets(std::slice::from_ref(&free_row)).is_empty());
+			cache.invalidate(given_assets(&[free_row]));
+			cache.ensure_with(&source, &BTreeSet::from([a]), fake_lowest).await.unwrap();
+			assert_eq!(source.queries(), vec![Query::All]);
+
+			// If a single-asset reload fails, that asset stays dirty and retries.
+			cache.invalidate([a]);
+			*source.fail_next_of.lock().unwrap() = Some(a);
+			assert!(cache.ensure_with(&source, &BTreeSet::from([a]), fake_lowest).await.is_err());
+			source.push_slot(slot(11, a, 25, 11, 9, 0, Some(109)));
+			cache.ensure_with(&source, &BTreeSet::from([a]), fake_lowest).await.unwrap();
+			let view = cache.view(&BTreeSet::from([a]), &HashSet::new());
+			assert_eq!(view.flight.get(&a).copied(), Some(125));
+			assert_eq!(source.queries(), vec![Query::All, Query::Of(a), Query::Of(a)]);
+		}
+
+		#[tokio::test]
+		async fn fill_round_invalidates_only_active_input_assets() {
+			let (a, b, c) = (asset(1), asset(2), asset(3));
+			let source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(20, b, 200, 2, 2, 0, Some(102)),
+				slot(30, c, 300, 3, 3, 0, Some(103)),
+			]);
+			let mut cache = InFlightPassCache::new();
+			cache.ensure_with(&source, &BTreeSet::from([a, b, c]), fake_lowest).await.unwrap();
+
+			// A fill round producing output leaves in asset A whose take gives up
+			// an active input in asset B (and a returned input in C): invalidates
+			// ONLY asset B, NOT A and NOT C.
+			let take = participation_with_inputs(&[(1, b, 50, false), (2, c, 70, true)], a);
+			let dirty = given_assets(&[take]);
+			assert_eq!(dirty, BTreeSet::from([b]));
+			source.push_slot(slot(21, b, 50, 21, 5, 0, Some(105)));
+			cache.invalidate(dirty);
+
+			// Checking A and C hits the cache (0 new queries); checking B reloads ONLY B.
+			cache.ensure_with(&source, &BTreeSet::from([a, c]), fake_lowest).await.unwrap();
+			assert_eq!(source.queries(), vec![Query::All]);
+			cache.ensure_with(&source, &BTreeSet::from([b]), fake_lowest).await.unwrap();
+			assert_eq!(source.queries(), vec![Query::All, Query::Of(b)]);
+			let view = cache.view(&BTreeSet::from([a, b, c]), &HashSet::new());
+			assert_eq!(view.flight.get(&a).copied(), Some(100));
+			assert_eq!(view.flight.get(&b).copied(), Some(250));
+			assert_eq!(view.flight.get(&c).copied(), Some(300));
+
+			// When a fill round's takes give up inputs in both A and B, both invalidate.
+			let take_both = participation_with_inputs(&[(3, a, 10, false), (4, b, 20, false)], a);
+			assert_eq!(given_assets(&[take_both]), BTreeSet::from([a, b]));
+		}
+
+		#[tokio::test]
+		async fn derived_totals_count_multi_slot_given_coins_once_and_load_once_uses_single_asset_query() {
+			let (a, b) = (asset(1), asset(2));
+			// Given coin 10 (value 100) rests on 3 batch leaves: two tree lowest
+			// nodes (101, 102) and one accumulator slot (None). It must count
+			// once (100), never 300.
+			let source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(10, a, 100, 2, 1, 1, Some(102)),
+				slot(10, a, 100, 3, 2, 0, None),
+				slot(11, a, 40, 4, 1, 0, Some(101)),
+				slot(20, b, 250, 5, 3, 0, Some(201)),
+				slot(20, b, 250, 6, 3, 1, Some(202)),
+			]);
+
+			// Full cache view derives exact unique-given totals and node batches.
+			let mut cache = InFlightPassCache::new();
+			cache.ensure_with(&source, &BTreeSet::from([a]), fake_lowest).await.unwrap();
+			let relevant = HashSet::from([[101; 32]]);
+			let view = cache.view(&BTreeSet::from([a]), &relevant);
+			assert_eq!(view.flight, BTreeMap::from([(a, 140)]));
+			assert_eq!(view.open, HashSet::from([[101; 32]]));
+			assert_eq!(view.batches, BTreeSet::from([(1, 0)]));
+			assert_eq!(view.in_flight.len(), 2);
+			assert_eq!(view.in_flight[&[10; 32]], (a, 100, vec![Some([101; 32]), Some([102; 32]), None]));
+			assert_eq!(view.in_flight[&[11; 32]], (a, 40, vec![Some([101; 32])]));
+
+			// Asset B uses the same cached full load (0 extra queries).
+			let view_b = cache.view(&BTreeSet::from([b]), &HashSet::from([[202; 32]]));
+			assert_eq!(view_b.flight, BTreeMap::from([(b, 250)]));
+			assert_eq!(view_b.open, HashSet::from([[202; 32]]));
+			assert_eq!(view_b.batches, BTreeSet::from([(3, 1)]));
+			assert_eq!(view_b.in_flight[&[20; 32]], (b, 250, vec![Some([201; 32]), Some([202; 32])]));
+			assert_eq!(source.queries(), vec![Query::All]);
+
+			// Uncached direct caller for a single asset uses in_flight_slots_of directly.
+			let direct_source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(10, a, 100, 2, 1, 1, Some(102)),
+				slot(20, b, 250, 5, 3, 0, Some(201)),
+			]);
+			let single = InFlightPassCache::load_once_with(&direct_source, &BTreeSet::from([a]), fake_lowest).await.unwrap();
+			let view_single = single.view(&BTreeSet::from([a]), &HashSet::new());
+			assert_eq!(view_single.flight, BTreeMap::from([(a, 100)]));
+			assert_eq!(direct_source.queries(), vec![Query::Of(a)]);
 		}
 	}
 }
