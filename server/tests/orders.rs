@@ -1181,3 +1181,138 @@ async fn a_refreshed_order_partially_filled_before_its_round_is_lost_reports_los
 	assert_eq!(r.server.store.leaf(&rem2_id.0).await.unwrap().unwrap().state, server::store::LeafState::Lost);
 	assert!(r.server.store.live_resting_orders().await.unwrap().is_empty());
 }
+
+/// Whole fill, unsigned fill in flight, and cancel at a refreshed resting
+/// order's coin all report `state: "lost"` with `exit_coin` naming the
+/// pre-refresh coin once the refresh round leaves the chain for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refreshed_order_filled_cancelled_or_filling_before_its_round_is_lost_reports_lost() {
+	let mut r = start().await;
+	let (x, y) = (r.x, r.y);
+	// Three makers selling X for Y at 1 Y per 2 X so one taker coin covers a whole fill.
+	let mut m1 = maker(&r, "RLS1");
+	let mut m2 = maker(&r, "RLS2");
+	let mut m3 = maker(&r, "RLS3");
+	for m in [&mut m1, &mut m2, &mut m3] {
+		m.terms.landed.terms.rate_num = 1;
+		m.terms.landed.terms.rate_den = 2;
+	}
+	let (t1, t2) = (keypair("RLST1"), keypair("RLST2"));
+	let mut boards = vec![];
+	for (label, asset) in [("RLS1 board", x), ("RLS2 board", x), ("RLS3 board", x), ("RLST1 board", y), ("RLST2 board", y)] {
+		let (held, tx) = credited_board(&mut r, &keypair(label), asset).await;
+		boards.push(Coin { held, bases: vec![tx] });
+	}
+	let (wm1, nm1) = want_order(&m1, VALUE, x);
+	let (wm2, nm2) = want_order(&m2, VALUE, x);
+	let (wm3, nm3) = want_order(&m3, VALUE, x);
+	let (wt1, nt1) = want_leaf(&t1, y, VALUE);
+	let (wt2, nt2) = want_leaf(&t2, y, VALUE);
+	let initial = one_round(&mut r, &[
+		(&boards[0], &m1.key, wm1, nm1),
+		(&boards[1], &m2.key, wm2, nm2),
+		(&boards[2], &m3.key, wm3, nm3),
+		(&boards[3], &t1, wt1, nt1),
+		(&boards[4], &t2, wt2, nt2),
+	]).await;
+	let (o1_orig, o2_orig, o3_orig, c1, c2) = (&initial[0], &initial[1], &initial[2], &initial[3], &initial[4]);
+	assert_eq!(r.http.post("order_publish", &publish_body(&r, &m1, o1_orig, &m1.key)).ok()["state"], "resting");
+	assert_eq!(r.http.post("order_publish", &publish_body(&r, &m2, o2_orig, &m2.key)).ok()["state"], "resting");
+	assert_eq!(r.http.post("order_publish", &publish_body(&r, &m3, o3_orig, &m3.key)).ok()["state"], "resting");
+
+	// Refresh all three orders in one round and publish the new coins.
+	let (f1, f2, f3) = (
+		refreshed(&r, "RLS1 refreshed", &m1),
+		refreshed(&r, "RLS2 refreshed", &m2),
+		refreshed(&r, "RLS3 refreshed", &m3),
+	);
+	let wants = [want_order(&f1, VALUE, x), want_order(&f2, VALUE, x), want_order(&f3, VALUE, x)];
+	let (body, pid) = participation_body(
+		&[&o1_orig.held, &o2_orig.held, &o3_orig.held],
+		&[wants[0].0.clone(), wants[1].0.clone(), wants[2].0.clone()],
+		&[], None, xonly(&r.s), r.chain,
+	);
+	assert_eq!(r.http.post("submit_participation", &body).ok()["state"], "pending");
+	let built_refresh = r.server.rounds.run_round().await.unwrap().expect("refresh round");
+	let refresh_txid = built_refresh.tx.txid();
+	r.produce().await;
+	r.bury().await;
+	round_final(&r, &refresh_txid).await;
+	let st_p = status(&r, &pid);
+	let (v1, rec1, round_tx) = validate_new_leaf(&r, &pid, 0, &f1.key, &wants[0].1);
+	let (v2, rec2, _) = validate_new_leaf(&r, &pid, 1, &f2.key, &wants[1].1);
+	let (v3, rec3, _) = validate_new_leaf(&r, &pid, 2, &f3.key, &wants[2].1);
+	let forfeits = vec![
+		json!({"leaf_id": o1_orig.held.id.to_string(), "signature": forfeit_sig(&forfeit_for(&o1_orig.valid(&r), &v1, &round_tx, &st_p), &o1_orig.held.key)}),
+		json!({"leaf_id": o2_orig.held.id.to_string(), "signature": forfeit_sig(&forfeit_for(&o2_orig.valid(&r), &v2, &round_tx, &st_p), &o2_orig.held.key)}),
+		json!({"leaf_id": o3_orig.held.id.to_string(), "signature": forfeit_sig(&forfeit_for(&o3_orig.valid(&r), &v3, &round_tx, &st_p), &o3_orig.held.key)}),
+	];
+	let leaves_auth = vec![
+		auths_json(&v1, &f1.key, created(&rec1)),
+		auths_json(&v2, &f2.key, created(&rec2)),
+		auths_json(&v3, &f3.key, created(&rec3)),
+	];
+	let done = r.http.post("forfeit_leaves", &json!({"participation_id": hex(&pid), "forfeits": forfeits, "leaves": leaves_auth})).ok();
+	assert_eq!(done["state"], "released", "{}", done);
+	let mut bases = initial[0].bases.clone();
+	bases.push(round_tx.clone());
+	let o1_new = Coin { held: held_by(&r, &f1.key, wants[0].1, v1.leaf_id), bases: bases.clone() };
+	let o2_new = Coin { held: held_by(&r, &f2.key, wants[1].1, v2.leaf_id), bases: bases.clone() };
+	let o3_new = Coin { held: held_by(&r, &f3.key, wants[2].1, v3.leaf_id), bases: bases.clone() };
+	assert_eq!(publish_as(&r, &f1, &o1_new).0, o1_orig.held.id.to_string());
+	assert_eq!(publish_as(&r, &f2, &o2_new).0, o2_orig.held.id.to_string());
+	assert_eq!(publish_as(&r, &f3, &o3_new).0, o3_orig.held.id.to_string());
+
+	// Order 1: whole fill at its refreshed coin.
+	let st1 = order_state(&r, &[o1_orig.held.id])[0].clone();
+	let p1 = policy_of(&r, &st1, &bases);
+	let (l1, _) = new_leaf(&keypair("RLST1 X"));
+	let (ch1, _) = new_leaf(&keypair("RLST1 change"));
+	r.http.post("order_fill", &fill_body(&r, &st1, &p1, (c1, c1.valid(&r)), VALUE - 1, VALUE, (&l1, &ch1), 1, &t1, None)).ok();
+	assert_eq!(order_state(&r, &[o1_orig.held.id])[0]["state"], "filled");
+
+	// Order 3: cancel at its refreshed coin before cutting the signer.
+	let (back, _) = new_leaf(&keypair("RLS3 cancel back"));
+	r.http.post("cosign_transfer", &transfer_body(&[(&o3_new.held, o3_new.valid(&r), VALUE - 2_000)],
+		&[(x, VALUE - 4_000, back)], xonly(&r.s), r.chain)).ok();
+	assert_eq!(order_state(&r, &[o3_orig.held.id])[0]["state"], "cancelled");
+
+	// Order 2: unsigned fill in flight at its refreshed coin.
+	let st2 = order_state(&r, &[o2_orig.held.id])[0].clone();
+	let p2 = policy_of(&r, &st2, &bases);
+	let (l2, _) = new_leaf(&keypair("RLST2 X"));
+	let (ch2, _) = new_leaf(&keypair("RLST2 change"));
+	let tap = common::signer::SignerTap::on(&r.signer);
+	tap.cut(Some("order_fill"));
+	let half = r.http.post("order_fill", &fill_body(&r, &st2, &p2, (c2, c2.valid(&r)), VALUE - 1, VALUE, (&l2, &ch2), 1, &t2, None));
+	assert_ne!(half.status, 200, "unsigned fill must not complete while signer is cut: {}", half.json);
+	assert_eq!(order_state(&r, &[o2_orig.held.id])[0]["state"], "filling");
+
+	// Roll back the refresh round and double-spend its input so it leaves the chain for good.
+	r.server.stop();
+	let w_in = built_refresh.tx.input[0].previous_output;
+	let w_out = r.rt.client().raw_transaction(&w_in.txid).unwrap().output[w_in.vout as usize].clone();
+	let refresh_block: elements::BlockHash = r.rt.client()
+		.call::<Value>("getrawtransaction", &[json!(refresh_txid.to_string()), json!(true)]).unwrap()["blockhash"]
+		.as_str().unwrap().parse().unwrap();
+	node::invalidate(&r.rt, &refresh_block);
+	tokio::task::block_in_place(|| r.rt.node.restart(&["-persistmempool=0"])).unwrap();
+	let (_, to) = server::wallet::Wallet::hand_out_receive_script(&r.db.store, common::keys::MNEMONIC).await.unwrap();
+	let back_txout = sequentia_ext::explicit_txout(
+		sequentia_ext::AssetAmount::new(w_out.asset.explicit().unwrap(), w_out.value.explicit().unwrap() - 3_000), to,
+	);
+	let elsewhere = common::rounds::spend_wallet_coin(w_in, &w_out, vec![back_txout], 2_000);
+	r.rt.client().send_raw_transaction(&elsewhere).unwrap();
+	r.produce().await;
+	r.bury().await;
+	r.restart_server().await;
+	common::rounds::round_state(&r, &refresh_txid, server::store::RoundState::Lost).await;
+
+	let lost = order_state(&r, &[o1_orig.held.id, o2_orig.held.id, o3_orig.held.id]);
+	for (label, orig) in [("whole fill", o1_orig.held.id), ("unsigned fill", o2_orig.held.id), ("cancel", o3_orig.held.id)] {
+		let v = lost.iter().find(|o| o["order"] == orig.to_string()).unwrap();
+		assert_eq!((v["state"].as_str(), v["exit_coin"].as_str()),
+			(Some("lost"), Some(orig.to_string().as_str())), "{} at lost refreshed coin: {}", label, v);
+	}
+	drop(tap);
+}

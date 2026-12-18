@@ -569,9 +569,10 @@ impl Orders {
 	/// the new coin was published, the coin itself, given up to a
 	/// participation that will never run (void or expired) and not given
 	/// back, its forfeit for a round that is gone; after it, whether the
-	/// order still rests at the refreshed coin or at a partial-fill
-	/// remainder of it, the coin the lost refresh gave up (walking through
-	/// any chained refresh whose own round was also lost). `None` otherwise.
+	/// order still rests at the refreshed coin, rests at a partial-fill
+	/// remainder of it, or was filled, filling, or cancelled there, the
+	/// coin the lost refresh gave up (walking through any chained refresh
+	/// whose own round was also lost). `None` otherwise.
 	async fn lost_exit(&self, leaf: &[u8; 32], row: &crate::store::LeafRow) -> Result<Option<[u8; 32]>, OrderError> {
 		resolve_lost_exit(&self.store, leaf, LeafInfo::from_row(row)).await
 	}
@@ -588,7 +589,7 @@ impl Orders {
 		let landed = row.state == LeafState::Live && !self.store.sightings_of(&row.script_pubkey).await?.is_empty();
 		let refreshing = !whole && matches!(row.state, LeafState::Live | LeafState::Spent)
 			&& self.refresh_under_way(&order.current_leaf).await?;
-		let exit_coin = if whole || refreshing { None } else { self.lost_exit(&order.current_leaf, &row).await? };
+		let exit_coin = if refreshing { None } else { self.lost_exit(&order.current_leaf, &row).await? };
 		Ok(Some(OrderView {
 			value: row.value, coin_state: row.state, expiry: cosign::first_expiry(&record),
 			given_up: row.state == LeafState::Spent && !whole, filling, landed, refreshing, exit_coin,
@@ -1305,16 +1306,19 @@ impl LostLookup for Store {
 	}
 }
 
-/// Whether `leaf`'s lineage root is lost: either its leaf row is lost/expired
-/// or its batch round is lost (the latter holds even when the refreshed root
-/// coin was already `Spent` by a partial fill before the round left the chain).
-async fn root_is_lost<L: LostLookup>(lookup: &L, leaf: &[u8; 32], info: &LeafInfo) -> Result<(bool, [u8; 32]), OrderError> {
+/// Whether `leaf`'s lineage root is lost: either its leaf row is lost (or
+/// expired when `include_expired` is set) or its batch round is lost (the
+/// latter holds even when the refreshed root coin was already `Spent` by a
+/// fill or cancel before the round left the chain).
+async fn root_is_lost<L: LostLookup>(lookup: &L, leaf: &[u8; 32], info: &LeafInfo, include_expired: bool)
+	-> Result<(bool, [u8; 32]), OrderError>
+{
 	let root = info.fill_root.unwrap_or(*leaf);
+	let state_lost = |s: LeafState| s == LeafState::Lost || (include_expired && s == LeafState::Expired);
 	let lost = if root == *leaf {
-		matches!(info.state, LeafState::Lost | LeafState::Expired) || lookup.round_lost(&root).await?
+		state_lost(info.state) || lookup.round_lost(&root).await?
 	} else {
-		let root_state_lost = lookup.leaf_info(&root).await?
-			.is_some_and(|r| matches!(r.state, LeafState::Lost | LeafState::Expired));
+		let root_state_lost = lookup.leaf_info(&root).await?.is_some_and(|r| state_lost(r.state));
 		root_state_lost || lookup.round_lost(&root).await?
 	};
 	Ok((lost, root))
@@ -1323,33 +1327,34 @@ async fn root_is_lost<L: LostLookup>(lookup: &L, leaf: &[u8; 32], info: &LeafInf
 /// Walks from `leaf` back to the surviving coin whose exit brings the order's
 /// value home whole when a refresh round left the chain for good.
 async fn resolve_lost_exit<L: LostLookup>(lookup: &L, leaf: &[u8; 32], info: LeafInfo) -> Result<Option<[u8; 32]>, OrderError> {
+	if info.state == LeafState::Pending {
+		return Ok(None);
+	}
 	let mut seen = HashSet::new();
-	let mut exit = match info.state {
-		LeafState::Spent => {
-			let Some(by) = info.spent_by else { return Ok(None) };
-			if !lookup.participation_gone(&by).await? {
-				return Ok(None);
-			}
-			*leaf
-		},
-		LeafState::Lost | LeafState::Expired | LeafState::Live => {
-			let (lost, root) = root_is_lost(lookup, leaf, &info).await?;
-			if !lost {
-				return Ok(None);
-			}
-			seen.insert(*leaf);
-			seen.insert(root);
-			let Some(from) = lookup.refresh_into(&root).await? else { return Ok(None) };
-			from
-		},
-		LeafState::Pending => return Ok(None),
+	let gone_spend = info.state == LeafState::Spent && match info.spent_by {
+		Some(by) => lookup.participation_gone(&by).await?,
+		None => false,
+	};
+	let mut exit = if gone_spend {
+		*leaf
+	} else {
+		let (lost, root) = root_is_lost(lookup, leaf, &info, true).await?;
+		if !lost {
+			return Ok(None);
+		}
+		seen.insert(*leaf);
+		seen.insert(root);
+		let Some(from) = lookup.refresh_into(&root).await? else { return Ok(None) };
+		from
 	};
 	loop {
 		if !seen.insert(exit) {
 			return Ok(None);
 		}
 		let Some(exit_info) = lookup.leaf_info(&exit).await? else { break };
-		let (lost, exit_root) = root_is_lost(lookup, &exit, &exit_info).await?;
+		// An expired batch coin whose own round was final must not walk back
+		// to an even earlier coin whose forfeit was spent in a final round.
+		let (lost, exit_root) = root_is_lost(lookup, &exit, &exit_info, false).await?;
 		if !lost {
 			break;
 		}
@@ -1488,9 +1493,65 @@ mod tests {
 		store.lost_rounds.remove(&c1);
 		assert_eq!(resolve_lost_exit(&store, &r1, store.leaves[&r1]).await.unwrap(), Some(r1));
 
-		// Cancelled order (Spent by a non-participation transfer) is never lost.
+		// Cancelled order at a coin whose refresh round is lost must still
+		// report the surviving pre-refresh coin; when its root round is final,
+		// it is not lost.
 		let cancelled = LeafInfo { state: LeafState::Spent, spent_by: Some(cancel), fill_root: Some(c2) };
+		assert_eq!(resolve_lost_exit(&store, &r2, cancelled).await.unwrap(), Some(r1));
+		store.lost_rounds.insert(c1);
+		assert_eq!(resolve_lost_exit(&store, &r2, cancelled).await.unwrap(), Some(c0));
+		store.lost_rounds.remove(&c2);
+		store.lost_rounds.remove(&c1);
 		assert_eq!(resolve_lost_exit(&store, &r2, cancelled).await.unwrap(), None);
+
+		// Whole fill, unsigned fill, and cancel directly at a refreshed coin
+		// C_new whose refresh round is lost all resolve back to C0; when
+		// C_new's refresh round is final, none reports lost.
+		let mut spent_cases = MockStore::default();
+		let c_orig = [0x41; 32];
+		let c_ref = [0x42; 32];
+		let r_part = [0x43; 32];
+		let whole_fill = [0x51; 32];
+		let unsigned_fill = [0x52; 32];
+		let cancel_tx = [0x53; 32];
+		spent_cases.leaves.insert(c_orig, LeafInfo { state: LeafState::Spent, spent_by: Some([0x61; 32]), fill_root: None });
+		spent_cases.leaves.insert(c_ref, LeafInfo { state: LeafState::Spent, spent_by: Some(whole_fill), fill_root: None });
+		spent_cases.refreshes.insert(c_ref, c_orig);
+		spent_cases.lost_rounds.insert(c_ref);
+
+		let at_ref_whole = LeafInfo { state: LeafState::Spent, spent_by: Some(whole_fill), fill_root: None };
+		let at_ref_unsigned = LeafInfo { state: LeafState::Spent, spent_by: Some(unsigned_fill), fill_root: None };
+		let at_ref_cancel = LeafInfo { state: LeafState::Spent, spent_by: Some(cancel_tx), fill_root: None };
+		let at_rem_whole = LeafInfo { state: LeafState::Spent, spent_by: Some(whole_fill), fill_root: Some(c_ref) };
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_whole).await.unwrap(), Some(c_orig), "whole fill at lost refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_unsigned).await.unwrap(), Some(c_orig), "unsigned fill at lost refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_cancel).await.unwrap(), Some(c_orig), "cancel at lost refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &r_part, at_rem_whole).await.unwrap(), Some(c_orig), "whole fill at remainder of lost refreshed coin");
+
+		spent_cases.lost_rounds.remove(&c_ref);
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_whole).await.unwrap(), None, "whole fill at final refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_unsigned).await.unwrap(), None, "unsigned fill at final refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_cancel).await.unwrap(), None, "cancel at final refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &r_part, at_rem_whole).await.unwrap(), None, "whole fill at remainder of final refreshed coin");
+
+		// Chained walk stops on an Expired coin whose own round was final:
+		// its forfeit was spent in a final round, so walking past it to an
+		// even earlier coin would name a spent coin.
+		let mut expired_chain = MockStore::default();
+		let e0 = [0x70; 32];
+		let e1 = [0x71; 32];
+		let e2 = [0x72; 32];
+		expired_chain.leaves.insert(e0, LeafInfo { state: LeafState::Spent, spent_by: Some([0x80; 32]), fill_root: None });
+		expired_chain.leaves.insert(e1, LeafInfo { state: LeafState::Expired, spent_by: None, fill_root: None });
+		expired_chain.leaves.insert(e2, LeafInfo { state: LeafState::Lost, spent_by: None, fill_root: None });
+		expired_chain.refreshes.insert(e1, e0);
+		expired_chain.refreshes.insert(e2, e1);
+		expired_chain.lost_rounds.insert(e2);
+		assert_eq!(resolve_lost_exit(&expired_chain, &e2, expired_chain.leaves[&e2]).await.unwrap(), Some(e1),
+			"chained walk stops at an Expired coin whose own round was final");
+		expired_chain.lost_rounds.insert(e1);
+		assert_eq!(resolve_lost_exit(&expired_chain, &e2, expired_chain.leaves[&e2]).await.unwrap(), Some(e0),
+			"chained walk continues past an Expired coin only if its own round was also lost");
 
 		// Defensive cycle guard in refresh chain.
 		let mut cyclic = MockStore::default();

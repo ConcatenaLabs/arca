@@ -1001,9 +1001,13 @@ impl Store {
 				"WITH RECURSIVE a(leaf_id) AS (
 				   SELECT $1::bytea
 				   UNION
-				   SELECT i.leaf_id FROM a JOIN transfer_output o ON o.leaf_id = a.leaf_id
-				   JOIN (SELECT transfer_id, leaf_id FROM transfer_input UNION ALL SELECT transfer_id, order_leaf FROM order_fill) i
-				     ON i.transfer_id = o.transfer_id)
+				   SELECT p.leaf_id FROM a
+				   JOIN transfer_output o ON o.leaf_id = a.leaf_id
+				   CROSS JOIN LATERAL (
+				     SELECT i.leaf_id FROM transfer_input i WHERE i.transfer_id = o.transfer_id
+				     UNION
+				     SELECT f.order_leaf AS leaf_id FROM order_fill f WHERE f.transfer_id = o.transfer_id
+				   ) p)
 				 SELECT EXISTS (SELECT 1 FROM a JOIN batch_leaf bl ON bl.leaf_id = a.leaf_id JOIN round r ON r.round_id = bl.round_id
 				                WHERE r.state = 'lost')
 				     OR EXISTS (SELECT 1 FROM a JOIN board b ON b.leaf_id = a.leaf_id WHERE b.state = 'lost')",
@@ -1280,10 +1284,12 @@ impl Store {
 const DESCENDANTS: &str = "WITH RECURSIVE d(leaf_id) AS (
 	SELECT leaf_id FROM batch_leaf WHERE round_id = $1
 	UNION
-	SELECT o.leaf_id FROM d
-	JOIN (SELECT transfer_id, leaf_id FROM transfer_input UNION ALL SELECT transfer_id, order_leaf FROM order_fill) i
-	  ON i.leaf_id = d.leaf_id
-	JOIN transfer_output o ON o.transfer_id = i.transfer_id)";
+	SELECT n.leaf_id FROM d
+	CROSS JOIN LATERAL (
+		SELECT o.leaf_id FROM transfer_input i JOIN transfer_output o ON o.transfer_id = i.transfer_id WHERE i.leaf_id = d.leaf_id
+		UNION
+		SELECT o.leaf_id FROM order_fill f JOIN transfer_output o ON o.transfer_id = f.transfer_id WHERE f.order_leaf = d.leaf_id
+	) n)";
 
 /// [`Store::retire_round`] inside `t`, but the participations in `keep`,
 /// whose attempt in the round is kept with the others and which the caller
