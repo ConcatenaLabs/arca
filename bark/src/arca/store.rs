@@ -131,6 +131,7 @@ CREATE TABLE IF NOT EXISTS refusal (id INTEGER PRIMARY KEY AUTOINCREMENT, at INT
 CREATE TABLE IF NOT EXISTS signer_seen (entry INTEGER PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS coin_entry (leaf_id TEXT PRIMARY KEY, entry INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS fill_spent (spent_leaf_id TEXT PRIMARY KEY, by_leaf_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS fill_indexed (by_leaf_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS plan (
 	id TEXT PRIMARY KEY,
 	coin TEXT NOT NULL,
@@ -762,10 +763,10 @@ impl Store {
 	}
 
 	/// Whether a `lost` coin may be revived to `live` or `pending` without
-	/// reviving a permanently superseded coin or creating two spendable coins
-	/// under one owner key.
+	/// reviving a permanently superseded or fill-spent coin or creating two
+	/// spendable coins under one owner key.
 	pub fn can_revive_lost_coin(&self, coin: &CoinRow) -> Result<bool, Error> {
-		if self.is_coin_superseded(&coin.leaf_id)? {
+		if coin.state != "lost" || self.is_coin_superseded(&coin.leaf_id)? || self.fill_spent_by(&coin.leaf_id)?.is_some() {
 			return Ok(false);
 		}
 		if let Some(n) = self.nonce(&coin.owner_nonce)? {
@@ -785,12 +786,19 @@ impl Store {
 	/// lineage of `by_leaf_id`, so any ancestor input arriving later lands
 	/// `spent` atomically rather than `live`.
 	pub fn record_fill_spends(&self, spent_ids: &[String], by_leaf_id: &str) -> Result<(), Error> {
+		if spent_ids.is_empty() {
+			return Ok(());
+		}
 		for sid in spent_ids {
 			self.conn.execute(
 				"INSERT OR IGNORE INTO fill_spent (spent_leaf_id, by_leaf_id) VALUES (?1, ?2)",
 				params![sid, by_leaf_id],
 			).map_err(db)?;
 		}
+		self.conn.execute(
+			"INSERT OR IGNORE INTO fill_indexed (by_leaf_id) VALUES (?1)",
+			params![by_leaf_id],
+		).map_err(db)?;
 		Ok(())
 	}
 
@@ -803,11 +811,14 @@ impl Store {
 		).optional().map_err(db)
 	}
 
-	/// Whether `fill_spent` already records at least one spent input for fill
-	/// coin `by_leaf_id`.
+	/// Whether fill coin `by_leaf_id` has already been indexed in `fill_indexed`
+	/// or `fill_spent`.
 	pub fn has_fill_spends_by(&self, by_leaf_id: &str) -> Result<bool, Error> {
 		self.conn.query_row(
-			"SELECT 1 FROM fill_spent WHERE by_leaf_id = ?1 LIMIT 1",
+			"SELECT 1 FROM fill_indexed WHERE by_leaf_id = ?1 \
+			 UNION ALL \
+			 SELECT 1 FROM fill_spent WHERE by_leaf_id = ?1 \
+			 LIMIT 1",
 			params![by_leaf_id],
 			|_| Ok(()),
 		).optional().map(|r| r.is_some()).map_err(db)

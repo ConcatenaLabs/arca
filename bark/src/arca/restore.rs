@@ -1114,6 +1114,9 @@ impl Wallet {
 	/// so an incoming ancestor input never silently lands `live`.
 	pub(crate) fn held_fill_spender(&mut self, leaf_id: &str, owner_nonce: &[u8; 32], now: MedianTime) -> Result<Option<String>, Error> {
 		if let Some(by) = self.store.fill_spent_by(leaf_id)? {
+			if self.store.coin(leaf_id)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "lost" | "exited")) {
+				self.store.set_coin_spent(leaf_id, &format!("fill creating {}", by))?;
+			}
 			return Ok(Some(by));
 		}
 		for c in self.store.coins()? {
@@ -1134,7 +1137,7 @@ impl Wallet {
 			self.store.atomically(|s| {
 				s.record_fill_spends(&spent_vec, &spender_id)?;
 				for sid in &spent_vec {
-					if s.coin(sid)?.is_some_and(|x| x.state != "spent") {
+					if s.coin(sid)?.is_some_and(|x| !matches!(x.state.as_str(), "spent" | "lost" | "exited")) {
 						s.set_coin_spent(sid, &format!("fill creating {}", spender_id))?;
 					}
 				}
@@ -1658,16 +1661,25 @@ impl Wallet {
 				},
 				Err((failing_id, miss, mut remaining_group)) => {
 					if failing_id != max_id && !miss.passing {
+						let why = miss.why.clone();
 						if !catching_up {
-							self.store.refused(&format!("restore of coin {}", failing_id), &miss.why)?;
+							self.store.refused(&format!("restore of coin {}", failing_id), &why)?;
 						}
-						not_recovered.push(missed(&failing_id, miss.why.clone()));
+						not_recovered.push(missed(&failing_id, why.clone()));
 						misses.entry(failing_id.clone()).or_default().push(miss);
 						let before = remaining_group.len();
 						remaining_group.retain(|p| p.actual != failing_id);
 						if remaining_group.len() < before && !remaining_group.is_empty() {
 							group = remaining_group;
 							continue;
+						}
+						debug_assert!(false, "max_id {} is never dropped, so remaining_group must remain non-empty", max_id);
+						let other_why = format!("holding sibling coin while chain commit failed for {}: {}", failing_id, why);
+						for id in group_ids {
+							if id != failing_id {
+								not_recovered.push(missed(&id, other_why.clone()));
+								misses.entry(id).or_default().push(CoinMiss::passing(other_why.clone()));
+							}
 						}
 						return Ok(false);
 					}
@@ -3465,15 +3477,40 @@ impl Wallet {
 		}
 	}
 
-	/// Backfills `fill_spent` and marks any still-unspent held fill inputs
-	/// `spent` on stores upgraded before the `fill_spent` index existed.
-	/// Performs zero RPCs when every held `CoinRecord::Fill` is already indexed.
+	/// Repairs held coins already recorded in `fill_spent` that are still in a
+	/// spendable state (leaving `spent`, `lost`, and `exited` coins untouched),
+	/// then backfills `fill_spent` for any held `CoinRecord::Fill` not yet
+	/// indexed. Performs zero RPCs when every held `CoinRecord::Fill` is already
+	/// indexed, and continues cleanly on non-store errors during backfill.
 	fn backfill_unindexed_fills(&mut self) -> Result<(), Error> {
-		for c in self.store.coins()? {
-			if Self::record_of(&c).is_ok_and(|r| matches!(r, CoinRecord::Fill(_)))
+		let coins = self.store.coins()?;
+		let mut to_mark: Vec<(String, String)> = vec![];
+		for c in &coins {
+			if !matches!(c.state.as_str(), "spent" | "lost" | "exited")
+				&& let Some(by) = self.store.fill_spent_by(&c.leaf_id)?
+			{
+				to_mark.push((c.leaf_id.clone(), by));
+			}
+		}
+		if !to_mark.is_empty() {
+			self.store.atomically(|s| {
+				for (leaf_id, by) in &to_mark {
+					if s.coin(leaf_id)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "lost" | "exited")) {
+						s.set_coin_spent(leaf_id, &format!("fill creating {}", by))?;
+					}
+				}
+				Ok(())
+			})?;
+		}
+		for c in &coins {
+			if Self::record_of(c).is_ok_and(|r| matches!(r, CoinRecord::Fill(_)))
 				&& !self.store.has_fill_spends_by(&c.leaf_id)?
 			{
-				let _ = self.held_records_spend(None)?;
+				match self.held_records_spend(None) {
+					Ok(_) => {},
+					Err(Error::Store(e)) => return Err(Error::Store(e)),
+					Err(_) => {},
+				}
 				break;
 			}
 		}
@@ -3529,7 +3566,7 @@ impl Wallet {
 						let mut marked = vec![];
 						for sid in &spent_ids {
 							let Some(x) = s.coin(sid)? else { continue };
-							if x.state == "spent" {
+							if matches!(x.state.as_str(), "spent" | "lost" | "exited") {
 								continue;
 							}
 							let why = format!("the server serves coin {} as {}, an old copy: the record of fill coin {} shows it \
@@ -3588,7 +3625,7 @@ impl Wallet {
 	pub(crate) fn catch_up_due(&self) -> Result<bool, Error> {
 		let read = self.catch_up_read()?;
 		let now_u = unix_now();
-		if read.pass_retry_after.is_some_and(|t| now_u < t) {
+		if read.pass_retry_after.is_some_and(|t| now_u < t && t.saturating_sub(now_u) <= CATCH_UP_EVERY as u64) {
 			return Ok(false);
 		}
 		if read.has_fast_retry(now_u) {
@@ -3937,22 +3974,26 @@ impl Wallet {
 					continue;
 				}
 				let fill_by = self.store.fill_spent_by(id)?;
-				if let Some(by) = &fill_by && self.store.coin(id)?.is_some_and(|c| c.state != "spent") {
+				if let Some(by) = &fill_by
+					&& self.store.coin(id)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "lost" | "exited"))
+				{
 					self.store.set_coin_spent(id, &format!("fill creating {}", by))?;
 				}
-				if self.store.is_coin_superseded(id)?
+				let coin_row = self.store.coin(id)?;
+				let dead_terminal = self.store.is_coin_superseded(id)?
 					|| fill_by.is_some()
-					|| self.store.coin(id)?.is_some_and(|c| matches!(c.state.as_str(), "spent" | "lost" | "exited"))
-				{
+					|| coin_row.as_ref().is_some_and(|c| matches!(c.state.as_str(), "spent" | "exited"));
+				if dead_terminal {
 					continue;
 				}
+				let is_lost = coin_row.as_ref().is_some_and(|c| c.state == "lost");
 				let received = coin.leaf.htlc.is_some_and(|h| h.direction == arca_covenant::HtlcDirection::Receive);
 				if received {
 					// D68: a received leaf's claim, held as handed over unless a
 					// coin it made is held.
 					if t["state"] == "signed" && spent_by_held.get(id).is_some_and(|h| h.as_deref().is_none_or(|h| h == tid)) {
 						self.store.set_coin_spent(id, &format!("transfer {}", tid))?;
-					} else {
+					} else if !is_lost {
 						let why = if t["state"] == "signed" {
 							format!("the server says the claim of received leaf {} (transfer {}) is co-signed, and serves no coin it made that \
 								the wallet can check: the leaf is held as not spent, and taken home by its claim unless a claim of it is \
@@ -3968,7 +4009,7 @@ impl Wallet {
 				}
 				if t["state"] == "signed" {
 					self.store.set_coin_spent(id, &format!("transfer {}", tid))?;
-				} else {
+				} else if !is_lost {
 					self.store.set_coin_state(id, "sending", &format!("given up in transfer {}, which the operator recorded and has not co-signed: \
 						the wallet restored from its mnemonic holds no request to post again; sync takes the coin home from home_from unless the \
 						operator completes the transfer", tid))?;
@@ -3992,7 +4033,7 @@ impl Wallet {
 	/// recomputed from its parts, the coin's attestation over it, and each
 	/// forfeit of the coin checked as its owner's; then the participation
 	/// kept as the wallet kept it, and the coin's state set from it.
-	fn restore_participation(&mut self, id: &str, coin: &ValidCoin, p: &Value, now: MedianTime) -> Result<Option<Value>, String> {
+	fn restore_participation(&mut self, id: &str, coin: &ValidCoin, p: &Value, _now: MedianTime) -> Result<Option<Value>, String> {
 		let pid = p["participation_id"].as_str().unwrap_or("").to_string();
 		let mut inputs = vec![];
 		for i in p["inputs"].as_array().cloned().unwrap_or_default() {
@@ -4135,7 +4176,9 @@ impl Wallet {
 		let keys = &self.keys;
 		self.store.atomically(|s| {
 			let fill_by = s.fill_spent_by(id)?;
-			if let Some(by) = &fill_by && s.coin(id)?.is_some_and(|c| c.state != "spent") {
+			if let Some(by) = &fill_by
+				&& s.coin(id)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "lost" | "exited"))
+			{
 				s.set_coin_spent(id, &format!("fill creating {}", by))?;
 			}
 			let coin_row = s.coin(id)?;
@@ -4159,7 +4202,6 @@ impl Wallet {
 				return Ok(Ok(None));
 			}
 			if !matches!(state, "pending" | "issued" | "released" | "void" | "expired") {
-				let _ = now;
 				return Ok(Err(format!("participation {} is {} at the server: not a state the wallet follows", pid, state)));
 			}
 			let held = s.participations()?.into_iter().any(|q| q.0 == pid);
@@ -9814,5 +9856,390 @@ mod tests {
 		assert!(misses3.get(&fx.order_0_id).is_some_and(|ms| !ms.is_empty() && ms.iter().all(|m| m.passing)));
 		assert!(w3.store.coin(&fx.order_0_id).unwrap().is_none());
 		assert!(w3.store.coin(&fx.rest_1_id).unwrap().is_none());
+	}
+
+	/// Two outputs of the same partial fill (e.g. `FillLeaf::Rest` and
+	/// `FillLeaf::Credit`) share identical `fill_spent_ids`. Both must remain
+	/// indexed (`has_fill_spends_by == true`), `restore_history_within` with
+	/// empty history must make zero chain RPCs, and `held_fill_spender` must
+	/// skip the second output even when its base transactions are unavailable so
+	/// a later remainder `rest_2` is accepted cleanly.
+	#[test]
+	fn two_outputs_of_same_fill_stay_indexed_and_avoid_backfill_rpcs() {
+		use arca_covenant::transfer::{FillCoin, FillLeaf};
+
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xf6; 32]);
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let credit_nonce = [0x91u8; 32];
+
+		let full_node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone())), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+
+		let w_build = test_wallet(&server, &full_node, genesis, op);
+		let order_pk = w_build.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		let credit_pk = w_build.keys.leaf_xonly(&credit_nonce).unwrap();
+
+		let rest_1_rec = CoinRecord::from_bytes(&fx.rest_1_bytes).unwrap();
+		let CoinRecord::Fill(rest_1_fc) = &rest_1_rec else { panic!("expected fill") };
+		let credit_1_rec = CoinRecord::Fill(Box::new(FillCoin {
+			fill: rest_1_fc.fill.clone(),
+			index: 0,
+			leaf: FillLeaf::Credit { owner_nonce: credit_nonce },
+		}));
+		let rest_1_chk = w_build.checked_as_held(&rest_1_rec, &order_pk, &fx.order_nonce, now).unwrap();
+		let credit_1_chk = w_build.checked_as_held(&credit_1_rec, &credit_pk, &credit_nonce, now).unwrap();
+		let rest_1_row = w_build.row(&rest_1_rec, &rest_1_chk, "live", "").unwrap();
+		let credit_1_row = w_build.row(&credit_1_rec, &credit_1_chk, "live", "").unwrap();
+		let credit_1_id = credit_1_row.leaf_id.clone();
+		let spent_1: Vec<String> = fill_spent_ids(&rest_1_chk.valid).into_iter().collect();
+		assert_eq!(
+			fill_spent_ids(&credit_1_chk.valid),
+			fill_spent_ids(&rest_1_chk.valid),
+			"both outputs of the same fill must share identical fill_spent_ids"
+		);
+
+		let rest_evil_rec = CoinRecord::from_bytes(&fx.rest_evil_bytes).unwrap();
+		let CoinRecord::Fill(rest_evil_fc) = &rest_evil_rec else { panic!("expected evil fill") };
+		let credit_evil_rec = CoinRecord::Fill(Box::new(FillCoin {
+			fill: rest_evil_fc.fill.clone(),
+			index: 0,
+			leaf: FillLeaf::Credit { owner_nonce: credit_nonce },
+		}));
+		let rest_evil_chk = w_build.checked_as_held(&rest_evil_rec, &order_pk, &fx.order_nonce, now).unwrap();
+		let credit_evil_chk = w_build.checked_as_held(&credit_evil_rec, &credit_pk, &credit_nonce, now).unwrap();
+		let mut rest_evil_row = w_build.row(&rest_evil_rec, &rest_evil_chk, "spent", "").unwrap();
+		rest_evil_row.spent_by = Some("swept".into());
+		let credit_evil_row = w_build.row(&credit_evil_rec, &credit_evil_chk, "live", "").unwrap();
+		let credit_evil_id = credit_evil_row.leaf_id.clone();
+		let spent_evil: Vec<String> = fill_spent_ids(&rest_evil_chk.valid).into_iter().collect();
+
+		// Part (a): Store holds both outputs of the same fill (`rest_1` + `credit_1`)
+		// recorded with identical `spent_ids`. Both must report `has_fill_spends_by == true`,
+		// `restore_history_within` with empty history must make ZERO chain RPCs, and
+		// `held_fill_spender` must skip both even when the node has no base txs.
+		let empty_node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![])), asset_x);
+		let mut w = test_wallet(&server, &empty_node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w.store.put_coin(&rest_1_row).unwrap();
+		w.store.use_nonce(&fx.order_nonce, &fx.rest_1_id).unwrap();
+		w.store.put_nonce(&credit_nonce, &credit_pk.serialize(), "credit").unwrap();
+		w.store.put_coin(&credit_1_row).unwrap();
+		w.store.use_nonce(&credit_nonce, &credit_1_id).unwrap();
+
+		w.store.record_fill_spends(&spent_1, &fx.rest_1_id).unwrap();
+		w.store.record_fill_spends(&spent_1, &credit_1_id).unwrap();
+		assert!(w.store.has_fill_spends_by(&fx.rest_1_id).unwrap(),
+			"first fill output must report has_fill_spends_by == true");
+		assert!(w.store.has_fill_spends_by(&credit_1_id).unwrap(),
+			"second fill output sharing spent_ids must also report has_fill_spends_by == true");
+
+		let calls_before = w.chain.calls().0;
+		assert!(w.restore_history_within(None).unwrap().is_none());
+		assert_eq!(w.chain.calls().0, calls_before,
+			"backfill_unindexed_fills must make zero chain RPCs when both fill outputs are indexed");
+
+		assert_eq!(
+			w.held_fill_spender(&fx.rest_2_id, &fx.order_nonce, now).unwrap(),
+			None,
+			"held_fill_spender must skip second output of an indexed fill even when base txs are unavailable"
+		);
+
+		// Part (b): End-to-end acceptance of `rest_2` succeeds when holding both outputs
+		// (`rest_evil` + `credit_evil`) of an earlier indexed fill whose base txs are
+		// unavailable on the node.
+		let evil_bases: BTreeSet<String> = fx.rest_evil_entry["bases"].as_array().unwrap().iter()
+			.filter_map(|b| b["txid"].as_str().map(str::to_string)).collect();
+		let rest_2_bases: BTreeSet<String> = fx.rest_2_entry["bases"].as_array().unwrap().iter()
+			.filter_map(|b| b["txid"].as_str().map(str::to_string)).collect();
+		let txs_without_evil: Vec<_> = fx.txs.iter()
+			.filter(|tx| rest_2_bases.contains(&tx.txid().to_string()) || !evil_bases.contains(&tx.txid().to_string()))
+			.cloned().collect();
+		let node_no_evil = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(txs_without_evil)), asset_x);
+		let mut w2 = test_wallet(&server, &node_no_evil, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w2.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w2.store.put_coin(&rest_evil_row).unwrap();
+		w2.store.record_fill_spends(&spent_evil, &fx.rest_evil_id).unwrap();
+		w2.store.put_nonce(&credit_nonce, &credit_pk.serialize(), "credit").unwrap();
+		w2.store.put_coin(&credit_evil_row).unwrap();
+		w2.store.use_nonce(&credit_nonce, &credit_evil_id).unwrap();
+		w2.store.record_fill_spends(&spent_evil, &credit_evil_id).unwrap();
+		w2.store.put_coin(&rest_1_row).unwrap();
+		w2.store.use_nonce(&fx.order_nonce, &fx.rest_1_id).unwrap();
+		w2.store.record_fill_spends(&spent_1, &fx.rest_1_id).unwrap();
+
+		w2.accept_coin(&fx.rest_2_bytes, &fx.rest_2_id, "mailbox").unwrap();
+		assert_eq!(w2.store.coin(&fx.rest_2_id).unwrap().unwrap().state, "live");
+		assert_eq!(w2.store.coin(&fx.rest_1_id).unwrap().unwrap().state, "spent");
+	}
+
+	/// Already-indexed `fill_spent` coins that are still `live` are repaired to
+	/// `spent` with zero RPCs on `restore_history_within`, while `exited` and
+	/// `lost` coins are preserved across `restore_history_within`,
+	/// `held_fill_spender`, `restore_given`, and `restore_participation`. An
+	/// unreachable node during unindexed fill backfill must not fail
+	/// `restore_history_within`.
+	#[test]
+	fn already_indexed_fill_spent_repairs_live_preserves_exited_and_backfill_ignores_node_error() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0xf7; 32]);
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+
+		let (ex_id, ex_rec, _ee, ex_tx) = make_board_coin(genesis, op, asset_x, [0xf8; 32], [0xf9; 32], 140_000);
+		let (lost_id, lost_rec, _le, lost_tx) = make_board_coin(genesis, op, asset_x, [0xfa; 32], [0xfb; 32], 141_000);
+		let mut all_txs = fx.txs.clone();
+		all_txs.extend([ex_tx, lost_tx]);
+		let full_node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(all_txs)), asset_x);
+		let mut st = MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+
+		// Part (a): Seed `fill_spent` pointing at a `live` input (`taker_1`), an
+		// `exited` input (`ex_id`), and a `lost` input (`lost_id`) with empty history.
+		let mut w = test_wallet(&server, &full_node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let taker_pk = w.keys.leaf_xonly(&fx.taker_1_nonce).unwrap();
+		w.store.put_nonce(&fx.taker_1_nonce, &taker_pk.serialize(), "board").unwrap();
+		w.accept_coin(&fx.taker_1_bytes, &fx.taker_1_id, "mailbox").unwrap();
+		let ex_pk = w.keys.leaf_xonly(&[0xf8; 32]).unwrap();
+		w.store.put_nonce(&[0xf8; 32], &ex_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&ex_rec).unwrap(), &ex_id, "mailbox").unwrap();
+		w.store.set_coin_state(&ex_id, "exited", "unrolled").unwrap();
+		let lost_pk = w.keys.leaf_xonly(&[0xfa; 32]).unwrap();
+		w.store.put_nonce(&[0xfa; 32], &lost_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&lost_rec).unwrap(), &lost_id, "mailbox").unwrap();
+		w.store.set_coin_state(&lost_id, "lost", "dropped round").unwrap();
+
+		w.store.record_fill_spends(&[fx.taker_1_id.clone(), ex_id.clone(), lost_id.clone()], &fx.rest_1_id).unwrap();
+
+		let calls_before = w.chain.calls().0;
+		assert!(w.restore_history_within(None).unwrap().is_none());
+		assert_eq!(w.chain.calls().0, calls_before,
+			"repairing already-indexed fill_spent coins must make zero chain RPCs");
+		let taker_after = w.store.coin(&fx.taker_1_id).unwrap().unwrap();
+		assert_eq!(taker_after.state, "spent", "already-indexed fill_spent live coin must be repaired to spent");
+		assert_eq!(taker_after.spent_by.as_deref(), Some(format!("fill creating {}", fx.rest_1_id).as_str()));
+		assert_eq!(w.store.coin(&ex_id).unwrap().unwrap().state, "exited",
+			"already-indexed fill_spent exited coin must remain exited");
+		assert_eq!(w.store.coin(&lost_id).unwrap().unwrap().state, "lost",
+			"already-indexed fill_spent lost coin must remain lost");
+
+		// Part (b): `restore_given` and `restore_participation` must also keep an
+		// `exited` fill-spent coin `exited` (never rewriting it to `spent`).
+		let ex_kp = w.keys.leaf(&[0xf8; 32]).unwrap();
+		let ex_row = w.store.coin(&ex_id).unwrap().unwrap();
+		let ex_valid = w.checked_as_held(&Wallet::record_of(&ex_row).unwrap(), &ex_pk, &[0xf8; 32], now).unwrap().valid;
+		let cpv = ex_valid.value;
+		let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(ex_valid.clone(), cpv)], outputs: vec![] };
+		let cp_sig = super::super::wallet::sign(&ex_kp, &plan.checkpoint_message(0).unwrap().digest);
+		let delay = RelativeTime::from_units(254).unwrap();
+		let out_nonce = [0xfc; 32];
+		let out_pk = w.keys.leaf_xonly(&out_nonce).unwrap();
+		let nb = MedianTime::from_consensus(1_800_000_050).unwrap();
+		let wanted = vec![Wanted::Leaf {
+			asset: ex_valid.asset,
+			value: ex_valid.value - 1_000,
+			template: Template::Vtxo1,
+			owner: out_pk,
+			owner_nonce: out_nonce,
+			exit_delay: delay,
+			order: None,
+			landing: None,
+			channel: None,
+		}];
+		let pid_bytes = participation_id(&w.genesis, &op, &[ex_valid.id], &wanted, &[], Some(nb));
+		let att = super::super::wallet::sign(&ex_kp, &pid_bytes);
+		let pjson = json!({
+			"participation_id": hex(&pid_bytes),
+			"inputs": [ex_id],
+			"outputs": [{
+				"leaf": {
+					"asset": ex_valid.asset.to_string(),
+					"value": (ex_valid.value - 1_000).to_string(),
+					"template": "vtxo-1",
+					"owner": hex(&out_pk.serialize()),
+					"owner_nonce": hex(&out_nonce),
+					"exit_delay_units": 254,
+				}
+			}],
+			"fees": [],
+			"not_before": nb.to_consensus_u32(),
+			"attestation": hex(att.as_ref()),
+			"state": "released",
+			"unlock_hash": hex(&[0x55; 32]),
+			"returned": false,
+			"forfeits": [],
+		});
+		let entry = json!({
+			"leaf_id": ex_id,
+			"given": [
+				{"participation": pjson},
+				{"transfer": {
+					"transfer_id": "tr-exited-fill",
+					"checkpoint_value": cpv.to_string(),
+					"checkpoint_sig": hex(cp_sig.as_ref()),
+					"state": "signed",
+				}},
+			],
+		});
+		w.restore_given(&ex_id, &entry, &ex_valid, now, &BTreeMap::new()).unwrap();
+		assert_eq!(w.store.coin(&ex_id).unwrap().unwrap().state, "exited",
+			"restore_given and restore_participation must preserve exited state on fill_spent coins");
+
+		// Part (c): `held_fill_spender` early hit repairs a `live` coin while
+		// preserving `exited`.
+		w.store.set_coin_state(&fx.taker_1_id, "live", "").unwrap();
+		assert_eq!(w.held_fill_spender(&fx.taker_1_id, &fx.taker_1_nonce, now).unwrap().as_deref(), Some(fx.rest_1_id.as_str()));
+		assert_eq!(w.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent");
+		assert_eq!(w.held_fill_spender(&ex_id, &[0xf8; 32], now).unwrap().as_deref(), Some(fx.rest_1_id.as_str()));
+		assert_eq!(w.store.coin(&ex_id).unwrap().unwrap().state, "exited");
+
+		// Part (d): Unreachable node during unindexed fill backfill must NOT fail
+		// `restore_history_within`.
+		let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let dead_node_url = format!("http://{}/", closed_listener.local_addr().unwrap());
+		drop(closed_listener);
+		let order_pk = w.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		let rest_2_rec = CoinRecord::from_bytes(&fx.rest_2_bytes).unwrap();
+		let rest_2_row = w.row(&rest_2_rec, &w.checked_as_held(&rest_2_rec, &order_pk, &fx.order_nonce, now).unwrap(), "live", "").unwrap();
+
+		let mut w_dead = test_wallet(&server, &dead_node_url, genesis, op);
+		*w_dead.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w_dead.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		w_dead.store.put_coin(&rest_2_row).unwrap();
+		w_dead.store.use_nonce(&fx.order_nonce, &fx.rest_2_id).unwrap();
+		assert!(!w_dead.store.has_fill_spends_by(&fx.rest_2_id).unwrap());
+		assert!(w_dead.restore_history_within(None).unwrap().is_none(),
+			"node error during unindexed fill backfill must not fail restore_history_within");
+	}
+
+	/// A non-superseded `lost` coin in `restore_given` served with an unsigned
+	/// transfer must stay `lost` (never `sending`), whereas a valid owner-signed
+	/// `"signed"` transfer must mark it `spent` so `can_revive_lost_coin` can no
+	/// longer revive it. Also verifies `catch_up_due` ignores a `pass_retry_after`
+	/// further in the future than `CATCH_UP_EVERY` (backwards clock jump).
+	#[test]
+	fn restore_given_marks_revivable_lost_spent_on_signed_transfer_and_clamps_pass_retry_after() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+
+		let lost_nonce = [0x61; 32];
+		let (lost_id, lost_rec, _le, lost_tx) = make_board_coin(genesis, op, asset, lost_nonce, [0x62; 32], 150_000);
+		let sup_nonce = [0x63; 32];
+		let (sup_id, sup_rec, _se, sup_tx) = make_board_coin(genesis, op, asset, sup_nonce, [0x64; 32], 151_000);
+		let (repl_id, repl_rec, _re, repl_tx) = make_board_coin(genesis, op, asset, sup_nonce, [0x65; 32], 152_000);
+
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![lost_tx, sup_tx, repl_tx])), asset);
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![], 200, json!({}),
+		))));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+
+		// Set up a revivable (non-superseded) `lost` coin.
+		let lost_pk = w.keys.leaf_xonly(&lost_nonce).unwrap();
+		w.store.put_nonce(&lost_nonce, &lost_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&lost_rec).unwrap(), &lost_id, "mailbox").unwrap();
+		w.store.set_coin_state(&lost_id, "lost", "dropped round").unwrap();
+		assert!(w.store.can_revive_lost_coin(&w.store.coin(&lost_id).unwrap().unwrap()).unwrap());
+
+		// Set up a superseded `lost` coin.
+		let sup_pk = w.keys.leaf_xonly(&sup_nonce).unwrap();
+		w.store.put_nonce(&sup_nonce, &sup_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&sup_rec).unwrap(), &sup_id, "mailbox").unwrap();
+		w.store.set_coin_state(&sup_id, "given", "participation").unwrap();
+		w.store.wait_on_nonce(&sup_nonce).unwrap();
+		w.accept_coin(&unhex(&repl_rec).unwrap(), &repl_id, "mailbox").unwrap();
+		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost");
+		assert!(w.store.is_coin_superseded(&sup_id).unwrap());
+
+		let build_transfer_entry = |w: &Wallet, cid: &str, nonce: [u8; 32], tid: &str, tstate: &str| -> (ValidCoin, Value) {
+			let kp = w.keys.leaf(&nonce).unwrap();
+			let pk = kp.x_only_public_key().0;
+			let row = w.store.coin(cid).unwrap().unwrap();
+			let valid = w.checked_as_held(&Wallet::record_of(&row).unwrap(), &pk, &nonce, now).unwrap().valid;
+			let cpv = valid.value;
+			let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(valid.clone(), cpv)], outputs: vec![] };
+			let cp_sig = super::super::wallet::sign(&kp, &plan.checkpoint_message(0).unwrap().digest);
+			let entry = json!({
+				"leaf_id": cid,
+				"given": [{
+					"transfer": {
+						"transfer_id": tid,
+						"checkpoint_value": cpv.to_string(),
+						"checkpoint_sig": hex(cp_sig.as_ref()),
+						"state": tstate,
+					}
+				}],
+			});
+			(valid, entry)
+		};
+
+		// 1. Unsigned (`pending`) transfer on revivable `lost` coin leaves it `lost`.
+		let (lost_valid, unsigned_entry) = build_transfer_entry(&w, &lost_id, lost_nonce, "tr-lost-unsigned", "pending");
+		w.restore_given(&lost_id, &unsigned_entry, &lost_valid, now, &BTreeMap::new()).unwrap();
+		assert_eq!(w.store.coin(&lost_id).unwrap().unwrap().state, "lost",
+			"unsigned transfer must not turn a lost coin into sending");
+		assert!(w.store.can_revive_lost_coin(&w.store.coin(&lost_id).unwrap().unwrap()).unwrap());
+
+		// 2. Co-signed (`signed`) transfer on revivable `lost` coin marks it `spent`,
+		//    so `can_revive_lost_coin` can no longer revive it.
+		let (_, signed_entry) = build_transfer_entry(&w, &lost_id, lost_nonce, "tr-lost-signed", "signed");
+		w.restore_given(&lost_id, &signed_entry, &lost_valid, now, &BTreeMap::new()).unwrap();
+		let lost_after = w.store.coin(&lost_id).unwrap().unwrap();
+		assert_eq!(lost_after.state, "spent",
+			"co-signed transfer on a revivable lost coin must mark it spent");
+		assert_eq!(lost_after.spent_by.as_deref(), Some("transfer tr-lost-signed"));
+		assert!(!w.store.can_revive_lost_coin(&lost_after).unwrap(),
+			"spent coin must not be revivable by can_revive_lost_coin");
+
+		// 3. Co-signed transfer on a superseded `lost` coin leaves it untouched (`lost`).
+		let (sup_valid, sup_signed_entry) = build_transfer_entry(&w, &sup_id, sup_nonce, "tr-sup-signed", "signed");
+		w.restore_given(&sup_id, &sup_signed_entry, &sup_valid, now, &BTreeMap::new()).unwrap();
+		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost",
+			"superseded dead terminal coin must skip co-signed transfer arm");
+
+		// 4. `catch_up_due` ignores a `pass_retry_after` further in the future than
+		//    `CATCH_UP_EVERY` (simulating a backwards wall-clock jump), while still
+		//    honoring a `pass_retry_after` within `CATCH_UP_EVERY`.
+		w.store.set_meta(CAUGHT_UP, "0").unwrap();
+		let now_u = unix_now();
+		let mut read = w.catch_up_read().unwrap();
+		read.pass_retry_after = Some(now_u.saturating_add(CATCH_UP_EVERY as u64 + 3_600));
+		w.keep_catch_up_read(&read).unwrap();
+		assert!(w.catch_up_due().unwrap(),
+			"catch_up_due must ignore pass_retry_after further ahead than CATCH_UP_EVERY");
+
+		read.pass_retry_after = Some(now_u.saturating_add(60));
+		w.keep_catch_up_read(&read).unwrap();
+		assert!(!w.catch_up_due().unwrap(),
+			"catch_up_due must honor pass_retry_after within CATCH_UP_EVERY");
 	}
 }
