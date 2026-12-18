@@ -4404,8 +4404,13 @@ impl Rounds {
 				while the coins they gave up went otherwise: the operator's loss, one coin each", r.round_id, txid, uncredited.len());
 		}
 		let never = self.rerun(r.round_id, &done.rerun).await?;
-		if self.store.round_has_unsigned_forfeits(r.round_id).await? {
-			self.fill_due.notify_one();
+		match self.store.round_has_unsigned_forfeits(r.round_id).await {
+			Ok(true) => self.fill_due.notify_one(),
+			Ok(false) => {},
+			Err(e) => {
+				log::warn!("round {} ({}): checking unsigned forfeits after restore: {}; waking filler", r.round_id, txid, e);
+				self.fill_due.notify_one();
+			},
 		}
 		log::warn!("round {} ({}) is final again: restored; {} participation(s) back as they stood in it, {} leaf/leaves credited, \
 			{} coin(s) paid out of its leaves live again, {} round(s) retired, {} participation(s) of those run again, {} never taken",
@@ -4667,8 +4672,13 @@ impl Rounds {
 			(RoundState::Broadcast, true) if self.store.mark_round_final(r.round_id, self.now().await?.to_consensus_u32()).await? => {
 				let credited = self.store.credit_round(r.round_id).await?;
 				log::info!("round {} ({}) is final; {} leaf/leaves credited", r.round_id, txid, credited);
-				if self.store.round_has_unsigned_forfeits(r.round_id).await? {
-					self.fill_due.notify_one();
+				match self.store.round_has_unsigned_forfeits(r.round_id).await {
+					Ok(true) => self.fill_due.notify_one(),
+					Ok(false) => {},
+					Err(e) => {
+						log::warn!("round {} ({}): checking unsigned forfeits after finality: {}; waking filler", r.round_id, txid, e);
+						self.fill_due.notify_one();
+					},
 				}
 			},
 			(RoundState::Final, false) => self.unfinal(r.round_id, &txid).await?,

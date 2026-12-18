@@ -717,18 +717,17 @@ impl UnsignedForfeitBackend for Forfeits {
 /// and why not when it still waits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FillReadiness {
-	/// Ready to ask the signer: either the round is not held, or it is held
-	/// and meets its chain requirement (final for external-input rounds; in a
-	/// block or the node's mempool when every input belongs strictly to the
-	/// operator wallet).
+	/// Ready to ask the signer: either the round is final (for non-held rounds
+	/// and external-input held rounds), or it is an operator-only held round
+	/// held by the node (in a block or the node's mempool).
 	Ready,
 	/// A held round whose inputs are all the operator wallet's own
 	/// ([`Store::round_wakes_fill`] is `true`), not yet in a block or the
 	/// node's mempool.
 	WaitsForBroadcast,
-	/// A held round with an external input ([`Store::round_wakes_fill`] is
-	/// `false`: an order fill, a mint limiter, or any non-wallet input), not
-	/// yet final.
+	/// A non-held round or an external-input held round
+	/// ([`Store::round_wakes_fill`] is `false`: an order fill, a mint limiter,
+	/// or any non-wallet input) that is not yet final.
 	WaitsForFinal,
 	/// Readiness lookup failed for this round during this pass; skipped for
 	/// the rest of the pass so healthy rounds are not stalled.
@@ -738,13 +737,13 @@ enum FillReadiness {
 /// Per-round state cached within a single [`fill_unsigned_with`] pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RoundCache {
-	/// Decision valid for the rest of this pass (non-held, operator-only held,
-	/// negative wait, or isolated per-round failure).
+	/// Decision valid for the rest of this pass (operator-only held, negative
+	/// wait, or isolated per-round failure).
 	Decided(FillReadiness),
-	/// An external-input held round (`round_held && !round_wakes_fill`): static
-	/// DB attributes are cached, while live finality is re-checked immediately
-	/// before every `sign_forfeit` call.
-	ExternalHeld(Txid),
+	/// A round that requires live finality (any non-held round or any
+	/// external-input held round): static DB attributes are cached, while live
+	/// finality is re-checked immediately before every `sign_forfeit` call.
+	NeedsFinal(Txid),
 }
 
 async fn round_readiness<B: UnsignedForfeitBackend>(
@@ -755,7 +754,7 @@ async fn round_readiness<B: UnsignedForfeitBackend>(
 ) -> FillReadiness {
 	match cache.get(&round_id).copied() {
 		Some(RoundCache::Decided(state)) => return state,
-		Some(RoundCache::ExternalHeld(txid)) => {
+		Some(RoundCache::NeedsFinal(txid)) => {
 			return match backend.finality(&txid).await {
 				Ok(fin) if fin.is_final() => FillReadiness::Ready,
 				Ok(_) => {
@@ -763,7 +762,7 @@ async fn round_readiness<B: UnsignedForfeitBackend>(
 					FillReadiness::WaitsForFinal
 				},
 				Err(e) => {
-					log::warn!("forfeits: checking live finality of held round {} ({}): {}", round_id, txid, e);
+					log::warn!("forfeits: checking live finality of round {} ({}): {}", round_id, txid, e);
 					cache.insert(round_id, RoundCache::Decided(FillReadiness::Failed));
 					FillReadiness::Failed
 				},
@@ -772,13 +771,11 @@ async fn round_readiness<B: UnsignedForfeitBackend>(
 		None => {},
 	}
 	let looked_up: Result<(RoundCache, FillReadiness), ForfeitError> = async {
-		if !backend.round_held(round_id).await? {
-			return Ok((RoundCache::Decided(FillReadiness::Ready), FillReadiness::Ready));
-		}
+		let held = backend.round_held(round_id).await?;
 		let txid = backend.round_txid(round_id).await?;
-		if !backend.round_wakes_fill(round_id).await? {
+		if !held || !backend.round_wakes_fill(round_id).await? {
 			return if backend.finality(&txid).await?.is_final() {
-				Ok((RoundCache::ExternalHeld(txid), FillReadiness::Ready))
+				Ok((RoundCache::NeedsFinal(txid), FillReadiness::Ready))
 			} else {
 				Ok((RoundCache::Decided(FillReadiness::WaitsForFinal), FillReadiness::WaitsForFinal))
 			};
@@ -830,8 +827,8 @@ async fn fill_unsigned_with<B: UnsignedForfeitBackend>(backend: &B) -> Result<us
 				continue;
 			},
 			FillReadiness::WaitsForFinal => {
-				log::info!("the forfeit of coin {} for round {} waits for the operator's half: that held round spends an external input \
-					and is not final yet", leaf, row.round_id);
+				log::info!("the forfeit of coin {} for round {} waits for the operator's half: that round is not final yet",
+					leaf, row.round_id);
 				continue;
 			},
 			FillReadiness::Failed => continue,
@@ -1107,18 +1104,20 @@ mod tests {
 		let b = MockBackend::new();
 		b.add_round(30, 0x30, true, false, settled(1), false);           // external held in non-final block -> waits
 		b.add_round(31, 0x31, true, true, Finality::NotInChain, true);   // operator-only held in mempool -> signs
-		b.add_round(32, 0x32, false, false, Finality::NotInChain, false); // non-held round -> signs
+		b.add_round(32, 0x32, false, false, final_at(2), false);         // non-held final round -> signs
 		b.add_round(33, 0x33, true, false, final_at(2), false);          // external held final -> signs
+		b.add_round(34, 0x34, false, false, settled(1), false);          // non-held round unfinalised -> waits
 		b.add_forfeit(30, 1);
 		b.add_forfeit(30, 2);
 		b.add_forfeit(31, 3);
 		b.add_forfeit(31, 4);
 		b.add_forfeit(32, 5);
 		b.add_forfeit(33, 6);
+		b.add_forfeit(34, 7);
 
 		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 4);
 		assert_eq!(b.signed(), vec![(31, [3; 32]), (31, [4; 32]), (32, [5; 32]), (33, [6; 32])]);
-		assert_eq!(b.remaining(), 2, "only the non-final external held round's forfeits stay unsigned");
+		assert_eq!(b.remaining(), 3, "non-final external held and non-final non-held rounds stay unsigned");
 	}
 
 	#[tokio::test]
@@ -1181,13 +1180,13 @@ mod tests {
 		let b = MockBackend::new();
 		b.add_round(52, 0x52, true, false, final_at(2), false);
 		b.add_round(53, 0x53, true, false, final_at(2), false);
-		b.add_round(54, 0x54, false, false, Finality::NotInChain, false);
+		b.add_round(54, 0x54, false, false, final_at(2), false);
 		b.add_forfeit(52, 1);
 		b.add_forfeit(52, 2);
 		b.add_forfeit(53, 3);
 		b.add_forfeit(53, 4);
 		b.add_forfeit(54, 5);
-		// Round 52 fails at round_held; round 53 fails at finality; round 54 is healthy.
+		// Round 52 fails at round_held; round 53 fails at finality; round 54 is healthy and final.
 		b.fail_round_held_for.lock().unwrap().insert(52);
 		b.fail_finality_for.lock().unwrap().insert(Txid::from_byte_array([0x53; 32]));
 
@@ -1199,8 +1198,28 @@ mod tests {
 			let c = b.counts.lock().unwrap();
 			// Both failing rounds were cached as Failed on their first row and skipped on their second row.
 			assert_eq!(c.round_held, 3);
-			assert_eq!(c.finality, 1);
+			assert_eq!(c.finality, 2);
 		}
+	}
+
+	#[tokio::test]
+	async fn non_held_round_requires_live_finality_and_stops_on_mid_pass_reorg() {
+		let b = MockBackend::new();
+		// Non-held round (e.g. a swept minting round) that lost finality after begin_forfeits: waits.
+		b.add_round(55, 0x55, false, false, settled(1), false);
+		b.add_forfeit(55, 1);
+		b.add_forfeit(55, 2);
+
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 0,
+			"non-held round that is no longer final must not co-sign");
+		assert!(b.signed().is_empty());
+
+		// Once final again, signs row 1; if finality drops mid-pass, row 2 is skipped.
+		b.set_chain_state(55, final_at(2), false);
+		*b.reorg_on_first_sign.lock().unwrap() = Some((55, settled(1), false));
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 1);
+		assert_eq!(b.signed(), vec![(55, [1; 32])]);
+		assert_eq!(b.remaining(), 1);
 	}
 
 	#[tokio::test]
