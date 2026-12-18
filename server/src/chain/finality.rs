@@ -213,9 +213,9 @@ pub struct FinalityService {
 	/// Whether the node last reported its tip's anchor as validated and in
 	/// the parent's active chain.
 	anchor_ok: AtomicBool,
-	/// Held for a whole pass, and while a transaction is added to the watch
-	/// list, so a transaction watched while its block is scanned is found by
-	/// one or the other.
+	/// Held for a whole pass, while a transaction is added to the watch list,
+	/// and while [`Self::latest_final`] snapshots finality, so a pass cannot
+	/// interleave with a watch or split a snapshot across a reorg.
 	pass: Mutex<HashSet<Txid>>,
 	/// Where the service stands, for [`FinalityService::progress`].
 	progress: std::sync::Mutex<Progress>,
@@ -566,6 +566,7 @@ impl FinalityService {
 	/// ok. `None` while the anchor is not ok or no followed block meets the
 	/// rule.
 	pub async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, FinalityError> {
+		let _pass = self.pass.lock().await;
 		if !self.anchor_ok.load(Ordering::SeqCst) {
 			return Ok(None);
 		}

@@ -6,8 +6,11 @@
 //! (every coin it gives up, every output it wants and every fee it pays),
 //! so the round builder never mixes assets, and one asset's round that
 //! cannot be built (its pool short, the node refusing it) holds back no
-//! other's. At each round interval the runner builds a round for every asset
-//! whose participations wait ([`Rounds::run_rounds`]): it gathers that
+//! other's. With `round_interval_seconds` above 0, the runner builds a round
+//! for every asset whose participations wait ([`Rounds::run_rounds`]) right
+//! after a block becomes final, keeping at least `round_interval_seconds`
+//! between builds and falling back to a timer after a bounded grace when no
+//! block becomes final: it gathers that
 //! asset's pending participations whose earliest round time has come,
 //! checks their coins again, takes those the operator's wallet can fund
 //! (what the round pays for them, the batch output with its reserves and
@@ -4732,7 +4735,7 @@ impl Rounds {
 		let me = self.clone();
 		let rx = self.finality.subscribe();
 		tokio::spawn(async move {
-			run_loop(me.as_ref(), rx, interval).await;
+			run_loop(me.as_ref(), rx, interval, &RealClock).await;
 		})
 	}
 }
@@ -4851,15 +4854,17 @@ impl RoundSchedule {
 		true
 	}
 
-	/// Records a `run_rounds` attempt that started at `started`, finished at
-	/// `finished`, and built at least one round when `built_any` is true.
+	/// Records a `run_rounds` attempt that started at `started` and finished at
+	/// `finished`. When `arm_cooldown` is true (at least one round was built, or
+	/// an error left the outcome uncertain), `last_built` is updated to `started`
+	/// so subsequent final blocks wait out `min_interval`.
 	///
-	/// Empty attempts advance the fallback deadline so an idle server does not
-	/// spin, without arming `last_built` so a newly final block still builds
-	/// immediately when participations arrive.
-	pub(crate) fn record_attempt(&mut self, started: tokio::time::Instant, finished: tokio::time::Instant, built_any: bool) {
+	/// Clean idle attempts advance the fallback deadline so an idle server does
+	/// not spin, without arming `last_built` so a subsequent final block still
+	/// builds immediately when participations arrive.
+	pub(crate) fn record_attempt(&mut self, started: tokio::time::Instant, finished: tokio::time::Instant, arm_cooldown: bool) {
 		self.deferred_block = false;
-		if built_any {
+		if arm_cooldown {
 			self.last_built = Some(started);
 		}
 		let fallback = self.min_interval + self.fallback_grace;
@@ -4868,12 +4873,45 @@ impl RoundSchedule {
 	}
 }
 
+/// Summary of a [`Rounds::run_rounds`] call used by [`run_loop`] to decide
+/// whether to arm the `min_interval` cooldown and run a follow-up pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunOutcome {
+	built: usize,
+	errs: usize,
+}
+
+impl RunOutcome {
+	fn arm_cooldown(self) -> bool {
+		self.built > 0 || self.errs > 0
+	}
+}
+
+/// Clock source for [`run_loop`], split out so unit tests can drive time
+/// deterministically without wall-clock sleeps.
+trait Clock {
+	fn now(&self) -> tokio::time::Instant;
+	fn sleep_until(&self, deadline: tokio::time::Instant) -> impl std::future::Future<Output = ()> + Send;
+}
+
+struct RealClock;
+
+impl Clock for RealClock {
+	fn now(&self) -> tokio::time::Instant {
+		tokio::time::Instant::now()
+	}
+
+	async fn sleep_until(&self, deadline: tokio::time::Instant) {
+		tokio::time::sleep_until(deadline).await;
+	}
+}
+
 /// Operations driven by [`run_loop`], split out so the spawn loop itself can
 /// be exercised with a mock runner in unit tests.
 trait RoundRunner {
 	async fn on_chain_event(&self, event: &ChainEvent) -> Result<(), RoundError>;
 	async fn pass(&self) -> Result<(), RoundError>;
-	async fn run_rounds(&self) -> Result<usize, RoundError>;
+	async fn run_rounds(&self) -> Result<RunOutcome, RoundError>;
 	async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, RoundError>;
 	fn wake(&self) -> &tokio::sync::Notify;
 }
@@ -4887,8 +4925,9 @@ impl RoundRunner for Rounds {
 		Rounds::pass(self).await
 	}
 
-	async fn run_rounds(&self) -> Result<usize, RoundError> {
-		Rounds::run_rounds(self).await.map(|(built, _)| built.len())
+	async fn run_rounds(&self) -> Result<RunOutcome, RoundError> {
+		let (built, errs) = Rounds::run_rounds(self).await?;
+		Ok(RunOutcome { built: built.len(), errs: errs.len() })
 	}
 
 	async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, RoundError> {
@@ -4900,8 +4939,13 @@ impl RoundRunner for Rounds {
 	}
 }
 
-async fn run_loop<R: RoundRunner>(runner: &R, mut rx: broadcast::Receiver<ChainEvent>, interval: Option<Duration>) {
-	let mut schedule = interval.map(|d| RoundSchedule::new(d, tokio::time::Instant::now()));
+async fn run_loop<R: RoundRunner, C: Clock>(
+	runner: &R,
+	mut rx: broadcast::Receiver<ChainEvent>,
+	interval: Option<Duration>,
+	clock: &C,
+) {
+	let mut schedule = interval.map(|d| RoundSchedule::new(d, clock.now()));
 	if let Some(sched) = schedule.as_mut() {
 		match runner.latest_final().await {
 			Ok(fin) => sched.seed_final(fin),
@@ -4929,14 +4973,17 @@ async fn run_loop<R: RoundRunner>(runner: &R, mut rx: broadcast::Receiver<ChainE
 						if let Some(sched) = schedule.as_mut() {
 							match runner.latest_final().await {
 								Ok(fin) => {
-									let now = tokio::time::Instant::now();
+									let now = clock.now();
 									if sched.on_final_tip(fin, now) {
 										let res = runner.run_rounds().await;
-										let finished = tokio::time::Instant::now();
-										let built = matches!(res, Ok(n) if n > 0);
-										sched.record_attempt(now, finished, built);
+										let finished = clock.now();
+										let arm_cooldown = match &res {
+											Ok(outcome) => outcome.arm_cooldown(),
+											Err(_) => true,
+										};
+										sched.record_attempt(now, finished, arm_cooldown);
 										r = match res {
-											Ok(n) if n > 0 => runner.pass().await,
+											Ok(outcome) if outcome.arm_cooldown() => runner.pass().await,
 											Ok(_) => Ok(()),
 											Err(e) => Err(e),
 										};
@@ -4954,19 +5001,22 @@ async fn run_loop<R: RoundRunner>(runner: &R, mut rx: broadcast::Receiver<ChainE
 			},
 			_ = async {
 				match deadline {
-					Some(at) => tokio::time::sleep_until(at).await,
+					Some(at) => clock.sleep_until(at).await,
 					None => std::future::pending::<()>().await,
 				}
 			} => {
 				let Some(sched) = schedule.as_mut() else { continue };
-				let started = tokio::time::Instant::now();
+				let started = clock.now();
 				if !sched.on_timer(started) {
 					continue;
 				}
 				let res = runner.run_rounds().await;
-				let finished = tokio::time::Instant::now();
-				let built = matches!(res, Ok(n) if n > 0);
-				sched.record_attempt(started, finished, built);
+				let finished = clock.now();
+				let arm_cooldown = match &res {
+					Ok(outcome) => outcome.arm_cooldown(),
+					Err(_) => true,
+				};
+				sched.record_attempt(started, finished, arm_cooldown);
 				match res {
 					Ok(_) => runner.pass().await,
 					Err(e) => Err(e),
@@ -5465,7 +5515,6 @@ mod tests {
 	}
 
 	mod schedule {
-		use std::sync::atomic::{AtomicUsize, Ordering};
 		use std::sync::Mutex;
 
 		use super::*;
@@ -5628,6 +5677,98 @@ mod tests {
 			assert_eq!(sched.next_deadline(), t0 + secs(85));
 		}
 
+		#[test]
+		fn uncertain_or_failed_attempt_arms_cooldown_while_clean_idle_does_not() {
+			let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+			let mut sched = RoundSchedule::new(secs(60), t0);
+			sched.seed_final(Some((10, bh(10))));
+
+			// Clean idle attempt (built=0, errs=0 -> arm_cooldown=false) does not
+			// suppress the next final block.
+			assert!(!RunOutcome { built: 0, errs: 0 }.arm_cooldown());
+			assert!(sched.on_timer(t0));
+			sched.record_attempt(t0, t0, false);
+			assert!(sched.on_final_tip(Some((11, bh(11))), t0 + secs(10)));
+
+			// Per-asset error with 0 reported builds still arms cooldown.
+			assert!(RunOutcome { built: 0, errs: 1 }.arm_cooldown());
+			sched.record_attempt(t0 + secs(10), t0 + secs(11), true);
+			assert_eq!(sched.next_deadline(), t0 + secs(85));
+
+			// Next final block inside min_interval is deferred to started + min_interval.
+			assert!(!sched.on_final_tip(Some((12, bh(12))), t0 + secs(15)));
+			assert_eq!(sched.next_deadline(), t0 + secs(70));
+			assert!(!sched.on_timer(t0 + secs(69)));
+			assert!(sched.on_timer(t0 + secs(70)));
+		}
+
+		struct TestClock {
+			now: tokio::sync::watch::Sender<tokio::time::Instant>,
+			waiter: tokio::sync::watch::Sender<(u64, Option<tokio::time::Instant>)>,
+		}
+
+		struct WaiterClear<'a>(&'a tokio::sync::watch::Sender<(u64, Option<tokio::time::Instant>)>);
+
+		impl Drop for WaiterClear<'_> {
+			fn drop(&mut self) {
+				self.0.send_modify(|(_, deadline)| *deadline = None);
+			}
+		}
+
+		impl TestClock {
+			fn new() -> Self {
+				let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+				TestClock {
+					now: tokio::sync::watch::channel(t0).0,
+					waiter: tokio::sync::watch::channel((0, None)).0,
+				}
+			}
+
+			fn now(&self) -> tokio::time::Instant {
+				*self.now.borrow()
+			}
+
+			fn advance(&self, delta: Duration) {
+				self.now.send_modify(|t| *t += delta);
+			}
+
+			fn waiter_state(&self) -> (u64, Option<tokio::time::Instant>) {
+				*self.waiter.borrow()
+			}
+
+			async fn wait_deadline(&self, after_seq: u64, expected: tokio::time::Instant) -> u64 {
+				let mut rx = self.waiter.subscribe();
+				let state = tokio::time::timeout(
+					secs(3),
+					rx.wait_for(|(seq, deadline)| *seq > after_seq && deadline.is_some()),
+				)
+				.await
+				.expect("timed out waiting for run_loop to park on a deadline")
+				.expect("clock waiter closed");
+				assert_eq!(state.1, Some(expected), "unexpected logical deadline");
+				state.0
+			}
+		}
+
+		impl Clock for TestClock {
+			fn now(&self) -> tokio::time::Instant {
+				TestClock::now(self)
+			}
+
+			async fn sleep_until(&self, deadline: tokio::time::Instant) {
+				let mut rx = self.now.subscribe();
+				if *rx.borrow_and_update() >= deadline {
+					return;
+				}
+				self.waiter.send_modify(|(seq, d)| {
+					*seq += 1;
+					*d = Some(deadline);
+				});
+				let _clear = WaiterClear(&self.waiter);
+				let _ = rx.wait_for(|t| *t >= deadline).await;
+			}
+		}
+
 		#[derive(Debug, PartialEq, Eq)]
 		enum Step {
 			Disconnected(u64),
@@ -5637,17 +5778,17 @@ mod tests {
 
 		struct MockRunner {
 			final_tip: Mutex<Option<(u64, BlockHash)>>,
-			build_count: AtomicUsize,
+			outcome: Mutex<Result<RunOutcome, String>>,
 			calls: Mutex<Vec<Step>>,
 			step_done: tokio::sync::Notify,
 			wake: tokio::sync::Notify,
 		}
 
 		impl MockRunner {
-			fn new(initial_final: Option<(u64, BlockHash)>, build_count: usize) -> Self {
+			fn new(initial_final: Option<(u64, BlockHash)>, built: usize) -> Self {
 				MockRunner {
 					final_tip: Mutex::new(initial_final),
-					build_count: AtomicUsize::new(build_count),
+					outcome: Mutex::new(Ok(RunOutcome { built, errs: 0 })),
 					calls: Mutex::new(vec![]),
 					step_done: tokio::sync::Notify::new(),
 					wake: tokio::sync::Notify::new(),
@@ -5658,8 +5799,8 @@ mod tests {
 				*self.final_tip.lock().unwrap() = tip;
 			}
 
-			fn set_builds(&self, n: usize) {
-				self.build_count.store(n, Ordering::SeqCst);
+			fn set_outcome(&self, outcome: Result<RunOutcome, &str>) {
+				*self.outcome.lock().unwrap() = outcome.map_err(|s| s.to_string());
 			}
 
 			fn record(&self, step: Step) {
@@ -5700,9 +5841,9 @@ mod tests {
 				Ok(())
 			}
 
-			async fn run_rounds(&self) -> Result<usize, RoundError> {
+			async fn run_rounds(&self) -> Result<RunOutcome, RoundError> {
 				self.record(Step::RunRounds);
-				Ok(self.build_count.load(Ordering::SeqCst))
+				self.outcome.lock().unwrap().clone().map_err(RoundError::Internal)
 			}
 
 			async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, RoundError> {
@@ -5716,56 +5857,162 @@ mod tests {
 
 		#[tokio::test]
 		async fn spawn_loop_runs_pass_before_run_rounds_on_new_final_block_and_falls_back() {
-			let interval = Duration::from_millis(400);
+			let clock = Arc::new(TestClock::new());
+			let t0 = clock.now();
+			let interval = secs(60);
 			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
 			let (tx, rx) = broadcast::channel(32);
 			let task = tokio::spawn({
 				let runner = runner.clone();
-				async move { run_loop(runner.as_ref(), rx, Some(interval)).await }
+				let clock = clock.clone();
+				async move { run_loop(runner.as_ref(), rx, Some(interval), clock.as_ref()).await }
 			});
 
-			// Startup check runs immediately (idle: 0 built).
+			// Startup check runs immediately at t=0 (idle: 0 built, 0 errs).
 			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(0, t0 + secs(75)).await;
 
 			// Duplicate Synced at seeded block 10 runs pass() only, never run_rounds().
 			tx.send(ChainEvent::Synced { height: 10, hash: bh(10) }).unwrap();
 			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(75)).await;
 
-			// Newly final block 11 arrives right away while idle: pass() runs FIRST
+			// Newly final block 11 arrives at t=10s while idle: pass() runs FIRST
 			// (marking confirmed rounds final & freeing UTXOs), then run_rounds(),
-			// then pass() to broadcast the newly built round — well before the 500ms
-			// fallback timer.
-			let started = tokio::time::Instant::now();
-			runner.set_builds(1);
+			// then pass() to broadcast the newly built round — well before the
+			// fallback deadline at t=75s.
+			clock.advance(secs(10));
+			runner.set_outcome(Ok(RunOutcome { built: 1, errs: 0 }));
 			runner.set_final(Some((11, bh(11))));
 			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
 			assert_eq!(runner.wait_calls(3).await, vec![Step::Pass, Step::RunRounds, Step::Pass]);
-			assert!(started.elapsed() < Duration::from_millis(200), "block trigger should fire immediately");
+			let seq = clock.wait_deadline(seq, t0 + secs(85)).await;
 
-			// Slightly late block 12 arrives past min_interval (400ms) but inside the
-			// 500ms fallback grace (100ms): fallback has not fired, and the block
-			// triggers immediately right after Synced.
-			tokio::time::sleep(Duration::from_millis(420)).await;
+			// Slightly late block 12 arrives at t=72s (past min_interval=60s since
+			// t=10s, inside the 15s fallback grace ending at t=85s): fallback has
+			// not fired, and the block triggers immediately right after Synced.
+			clock.advance(secs(62));
+			tokio::task::yield_now().await;
 			assert!(runner.take_calls().is_empty(), "fallback must not fire before grace expires");
+			assert_eq!(clock.waiter_state(), (seq, Some(t0 + secs(85))));
 			runner.set_final(Some((12, bh(12))));
 			tx.send(ChainEvent::Synced { height: 12, hash: bh(12) }).unwrap();
 			assert_eq!(runner.wait_calls(3).await, vec![Step::Pass, Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(147)).await;
 
-			// Chain stalls: no blocks arrive -> fallback timer fires on its own after
-			// min_interval + grace (500ms). Return 0 built so last_built stays at the
-			// earlier block build and the reorg check below can fire immediately.
-			runner.set_builds(0);
-			let stall = tokio::time::Instant::now();
+			// Chain stalls: no blocks arrive -> nothing fires 1s before fallback,
+			// then fallback fires at exactly t=147s (72s + 60s + 15s). Return clean
+			// idle so last_built stays at t=72s and the reorg below fires immediately.
+			runner.set_outcome(Ok(RunOutcome { built: 0, errs: 0 }));
+			clock.advance(secs(74));
+			tokio::task::yield_now().await;
+			assert!(runner.take_calls().is_empty(), "fallback fired before exact deadline");
+			clock.advance(secs(1));
 			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
-			assert!(stall.elapsed() >= Duration::from_millis(450), "fallback fired too early: {:?}", stall.elapsed());
+			let seq = clock.wait_deadline(seq, t0 + secs(222)).await;
 
-			// Reorg at same height with a different hash triggers
-			// Disconnected -> Pass -> RunRounds -> Pass.
-			runner.set_builds(1);
+			// Reorg at same height with a different hash at t=152s triggers
+			// Disconnected -> Pass -> RunRounds -> Pass and resets fallback to 152s + 75s.
+			clock.advance(secs(5));
+			runner.set_outcome(Ok(RunOutcome { built: 1, errs: 0 }));
 			runner.set_final(Some((12, bh(99))));
 			tx.send(ChainEvent::Disconnected { height: 12, hash: bh(12), watched: vec![] }).unwrap();
 			tx.send(ChainEvent::Synced { height: 12, hash: bh(99) }).unwrap();
 			assert_eq!(runner.wait_calls(4).await, vec![Step::Disconnected(12), Step::Pass, Step::RunRounds, Step::Pass]);
+			let _seq = clock.wait_deadline(seq, t0 + secs(227)).await;
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_error_arms_cooldown_and_defers_next_final_block() {
+			let clock = Arc::new(TestClock::new());
+			let t0 = clock.now();
+			let interval = secs(60);
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner.as_ref(), rx, Some(interval), clock.as_ref()).await }
+			});
+
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(0, t0 + secs(75)).await;
+
+			// Block 11 at t=10s triggers run_rounds which returns Err (e.g. failure
+			// after partial work): cooldown is armed from t=10s.
+			clock.advance(secs(10));
+			runner.set_outcome(Err("takes_waiting failed"));
+			runner.set_final(Some((11, bh(11))));
+			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
+			assert_eq!(runner.wait_calls(2).await, vec![Step::Pass, Step::RunRounds]);
+			let seq = clock.wait_deadline(seq, t0 + secs(85)).await;
+
+			// Block 12 at t=20s (inside min_interval=60s) must run pass() only and
+			// defer the next run_rounds() until started + min_interval (t=70s).
+			clock.advance(secs(10));
+			runner.set_outcome(Ok(RunOutcome { built: 1, errs: 0 }));
+			runner.set_final(Some((12, bh(12))));
+			tx.send(ChainEvent::Synced { height: 12, hash: bh(12) }).unwrap();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(70)).await;
+
+			// Still deferred at t=69s; fires at exact deferred deadline t=70s.
+			clock.advance(secs(49));
+			tokio::task::yield_now().await;
+			assert!(runner.take_calls().is_empty());
+			clock.advance(secs(1));
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let _seq = clock.wait_deadline(seq, t0 + secs(145)).await;
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_collected_asset_error_arms_cooldown_and_defers_next_final_block() {
+			let clock = Arc::new(TestClock::new());
+			let t0 = clock.now();
+			let interval = secs(60);
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner.as_ref(), rx, Some(interval), clock.as_ref()).await }
+			});
+
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(0, t0 + secs(75)).await;
+
+			// Block 11 at t=10s triggers run_rounds returning Ok with built=0, errs=1
+			// (e.g. a per-asset error after persisting a round): follow-up pass()
+			// still runs and cooldown is armed from t=10s.
+			clock.advance(secs(10));
+			runner.set_outcome(Ok(RunOutcome { built: 0, errs: 1 }));
+			runner.set_final(Some((11, bh(11))));
+			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
+			assert_eq!(runner.wait_calls(3).await, vec![Step::Pass, Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(85)).await;
+
+			// Block 12 at t=25s (inside min_interval=60s) runs pass() only and defers
+			// run_rounds() until started + min_interval (t=70s).
+			clock.advance(secs(15));
+			runner.set_outcome(Ok(RunOutcome { built: 1, errs: 0 }));
+			runner.set_final(Some((12, bh(12))));
+			tx.send(ChainEvent::Synced { height: 12, hash: bh(12) }).unwrap();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(70)).await;
+
+			// Still deferred at t=69s; fires at t=70s.
+			clock.advance(secs(44));
+			tokio::task::yield_now().await;
+			assert!(runner.take_calls().is_empty());
+			clock.advance(secs(1));
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let _seq = clock.wait_deadline(seq, t0 + secs(145)).await;
 
 			drop(tx);
 			task.await.unwrap();
@@ -5773,18 +6020,23 @@ mod tests {
 
 		#[tokio::test]
 		async fn spawn_loop_with_no_interval_never_auto_builds() {
+			let clock = Arc::new(TestClock::new());
 			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 1));
 			let (tx, rx) = broadcast::channel(32);
 			let task = tokio::spawn({
 				let runner = runner.clone();
-				async move { run_loop(runner.as_ref(), rx, None).await }
+				let clock = clock.clone();
+				async move { run_loop(runner.as_ref(), rx, None, clock.as_ref()).await }
 			});
 
 			runner.set_final(Some((11, bh(11))));
 			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
 			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
-			tokio::time::sleep(Duration::from_millis(50)).await;
-			assert!(runner.take_calls().is_empty());
+
+			clock.advance(secs(3600));
+			runner.set_final(Some((12, bh(12))));
+			tx.send(ChainEvent::Synced { height: 12, hash: bh(12) }).unwrap();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
 
 			drop(tx);
 			task.await.unwrap();
