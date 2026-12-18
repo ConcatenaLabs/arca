@@ -1,6 +1,7 @@
 //! Operator nonces, Arca scripts and the coins keyed by leaf id.
 
 use rand::RngCore;
+use tokio_postgres::GenericClient;
 
 use super::{array32, Store, StoreError};
 
@@ -346,8 +347,7 @@ impl Store {
 	/// The coin with leaf id `leaf_id`.
 	pub async fn leaf(&self, leaf_id: &[u8; 32]) -> Result<Option<LeafRow>, StoreError> {
 		let conn = self.conn().await?;
-		let row = conn.query_opt(&format!("SELECT {} FROM leaf WHERE leaf_id = $1", LEAF_COLUMNS), &[&&leaf_id[..]]).await?;
-		row.as_ref().map(leaf_row).transpose()
+		leaf_on(&**conn, leaf_id).await
 	}
 
 	/// The coins owned by `key` (one that is not lost at most: a key owns one
@@ -405,4 +405,10 @@ impl Store {
 			Ok((kind, array32(r.get(1), "leaf id")?))
 		}).transpose()
 	}
+}
+
+/// [`Store::leaf`] on `conn`: a connection, or an open transaction.
+pub(crate) async fn leaf_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<Option<LeafRow>, StoreError> {
+	let row = conn.query_opt(&format!("SELECT {} FROM leaf WHERE leaf_id = $1", LEAF_COLUMNS), &[&&leaf_id[..]]).await?;
+	row.as_ref().map(leaf_row).transpose()
 }

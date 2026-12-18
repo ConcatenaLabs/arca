@@ -999,7 +999,15 @@ part of the request's hash, so a request posted again with it or without it
 is the same transfer. Without one, the node the coin rests on comes back only
 at its batch's expiry. Every output is named, so no co-receiver (the payer's
 change, a swap's other side) can release the node alone (see Reclaim, under
-The watcher).
+The watcher). For every currently completable RECLAIM-D lowest node that a
+delegating input rests on, the server checks (under node-scoped locks and in
+the recording transaction) that co-signing the transfer keeps the node's
+consent tree within `RECLAIM_STEPS` (32) steps across all of its slots,
+reserving one extra step for each open or created `htlc-2` lock so its claim
+or refund fits, and refuses with `depth_limit` (422) when it would exceed the
+limit; a pure one-output ending of `htlc-2` lock(s) that creates no lock output
+is exempt from the step check, and a delegation added on an unsigned replay is
+checked against the same limit while already-recorded delegations are no-ops.
 
 The transfer is then recorded, inputs spent, before the operator key signs
 anything, so the server never signs a spend it has not durably recorded and
@@ -1748,9 +1756,12 @@ On a batch with RECLAIM-D a fill delegates like a transfer, into all of its
 outputs in order (the credit, the order resting again, the taker's leaves;
 `arca_covenant::Delegation::for_fill`). Each taker coin's delegation comes
 with the fill (`delegation_sig`, as in `cosign_transfer`), and a wrong one is
-refused (`bad_signature`) before anything is recorded. The order's coin
-delegates later, since its maker is away: once its wallet holds a coin the
-fill made, it reads the taker's leaves (`order_fill_delegation_terms`, naming
+refused (`bad_signature`) before anything is recorded. As in `cosign_transfer`,
+the server checks that co-signing the fill keeps every currently completable
+RECLAIM-D lowest node under the order coin and delegating taker coins within
+`RECLAIM_STEPS` (32) steps, refusing with `depth_limit` (422) otherwise. The
+order's coin delegates later, since its maker is away: once its wallet holds a
+coin the fill made, it reads the taker's leaves (`order_fill_delegation_terms`, naming
 the fill by its transfer id or by the order coin it spent), checks them against the fill's outputs in that coin's
 record, and posts the order key's signature (`order_fill_delegation`), which
 the server checks against the outputs it recorded (`bad_signature`;
