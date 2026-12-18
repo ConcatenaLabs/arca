@@ -35,9 +35,10 @@
 //!   and any coin not final yet (`pending`: its round, or a block it rests
 //!   on, not certified with its anchor buried, as after an anchor
 //!   rollback), and any coin on its way home on the chain (`exiting`),
-//!   whatever its lineage; and a channel coin, which is the wallet's only
-//!   once its close has made it a coin, counted at the wallet's side of it
-//!   alone (`channel`).
+//!   whatever its lineage; and a channel coin, which pays out of round
+//!   only once its close has made it a plain coin (an offboard round
+//!   settles a live final channel coin directly), counted at the wallet's
+//!   side of it alone (`channel`).
 //!
 //! Received coins are counted oldest first (by the signer's record entry of
 //! the transfer that made them, then by when the wallet stored them), until
@@ -899,10 +900,13 @@ impl Wallet {
 		Ok(spread_plan(held, min, exit, others))
 	}
 
-	/// `ids` as `settle_first` sorts them: the live ones it gives up, the
-	/// ones that wait for a round as they are, the ones that are through,
-	/// and the round each waiting one waits for (`None` or empty for one not
-	/// built yet; a live one, once given up, waits for one not built yet).
+	/// `ids` as `settle_first` sorts them: the live plain ones it gives up,
+	/// the ones that wait for a round as they are (including a live channel
+	/// coin whose round is not final yet), the ones that are through
+	/// (including a live final channel coin, which an offboard round settles
+	/// directly without refreshing or closing the channel), and the round
+	/// each waiting one waits for (`None` or empty for one not built yet; a
+	/// live one, once given up, waits for one not built yet).
 	fn sorted(&self, ids: Vec<String>) -> Result<Sorted, Error> {
 		let (mut give, mut waiting, mut done) = (vec![], vec![], vec![]);
 		let mut rounds: Vec<Option<String>> = vec![];
@@ -925,7 +929,19 @@ impl Wallet {
 				continue;
 			}
 			match c.state.as_str() {
-				"live" => give.push(id),
+				"live" => {
+					if self.channel_worth(&c)?.is_some() {
+						let (_, held) = self.held(&c)?;
+						if held.all_final() {
+							done.push(id);
+						} else {
+							rounds.push(c.bases.last().cloned());
+							waiting.push(id);
+						}
+					} else {
+						give.push(id);
+					}
+				},
 				"given" => {
 					// The round the operator built for it, once the wallet has
 					// read it (a held round, before its forfeits); else none yet.

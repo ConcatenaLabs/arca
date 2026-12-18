@@ -433,3 +433,113 @@ async fn a_channel_past_the_operators_total_is_refused_until_another_closes() {
 		let _ = std::fs::remove_dir_all(&w.dir);
 	}
 }
+
+/// Offboarding from a channel coin: A pays B's channel (leaving B with
+/// unfolded credit in default mode with an instant limit set), B quotes and
+/// submits an offboard to an on-chain address, the round runs, `sync` hands
+/// over the forfeit and takes the change leaf, and the offboard pays out on
+/// the chain.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_coin_offboards_to_an_on_chain_address() {
+	let mut r = Running::start_with(|c, _, _| {
+		c.assets[0].channel_capacity = Some("2000000".into());
+	}).await;
+	let x = r.x.to_string();
+	let (url, node) = (r.url(), r.node_url());
+	let a = Arca::new("channel offboard A");
+	let b = Arca::new("channel offboard B");
+	let c = Arca::new("channel offboard C");
+	let create = ["create", "--server", &url, "--node-url", &node, "--node-user", "arca", "--exit-delay-units", "1",
+		"--min-exit-delay-units", "1"];
+	for w in [&a, &b, &c] {
+		w.ok(&create);
+	}
+	b.ok(&["instant-limit", "1000000000000"]);
+	for w in [&a, &b] {
+		let s = script(&w.ok(&["address"]));
+		r.pay_to(s, r.x, 5_000_000);
+	}
+	r.produce().await;
+	for w in [&a, &b] {
+		w.ok(&["board", &x, &BOARD.to_string()]);
+	}
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	r.wait("the server to credit both boards", || {
+		a.ok(&["boards"])[0]["server"]["state"] == "credited" && b.ok(&["boards"])[0]["server"]["state"] == "credited"
+	}).await;
+	a.ok(&["sync"]);
+	b.ok(&["sync"]);
+	for w in [&a, &b] {
+		w.ok(&["channel", "open", "--capacity", &CAPACITY.to_string()]);
+	}
+	let built = r.server.rounds.run_round().await.unwrap().unwrap();
+	r.produce().await;
+	r.bury().await;
+	r.round_state(&built.tx.txid(), RoundState::Final).await;
+	a.ok(&["sync"]);
+	b.ok(&["sync"]);
+	let (ca, cb) = (channel(&a), channel(&b));
+	let (la, lb) = (ca["leaf_id"].as_str().unwrap().to_string(), cb["leaf_id"].as_str().unwrap().to_string());
+	let b0 = num(&cb["balance"]);
+
+	// A pays B over the channel; B does not fold before offboarding, so the
+	// offboard must sync the unfolded credit and value B's channel at its
+	// owner share (b0 + 400_000).
+	const PAID: u64 = 400_000;
+	a.ok(&["channel", "pay", &la, &lb, &PAID.to_string()]);
+	let owner_share = b0 + PAID;
+
+	// B offboards from its channel coin (including the unfolded credit) to C's
+	// on-chain address.
+	let to = c.ok(&["address"]);
+	let (address, spk) = (to["address"].as_str().unwrap().to_string(), script(&to));
+	let amount = b0 + 200_000;
+	let amount_s = amount.to_string();
+	let q = b.ok(&["offboard", "--asset", &x, "--amount", &amount_s, "--address", &address, "--quote"]);
+	assert_eq!(q["gives"], serde_json::json!([lb.as_str()]), "{}", q);
+	let fee = num(&q["fee"]["amount"]);
+	let change = num(&q["change"]);
+	assert_eq!(amount + fee + change, owner_share, "quote balances to owner_share: {}", q);
+
+	let asked = b.ok(&["offboard", "--asset", &x, "--amount", &amount_s, "--address", &address, "--shown", &q.to_string()]);
+	let id = asked["offboard"].as_str().unwrap().to_string();
+	let built = r.server.rounds.run_round().await.unwrap().unwrap();
+	assert_eq!(built.offboards, 1);
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	r.round_state(&built.tx.txid(), RoundState::Final).await;
+	let s = b.ok(&["sync"]);
+	assert_eq!(s["participations"][0]["state"], "released", "{}", s);
+
+	let mut paid = Value::Null;
+	for _ in 0..30 {
+		r.produce().await;
+		r.synced().await;
+		let o = b.ok(&["offboards"])[0].clone();
+		if o["state"] == "paid" {
+			paid = o;
+			break;
+		}
+		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+	}
+	assert_eq!((paid["offboard"].as_str(), paid["state"].as_str()), (Some(id.as_str()), Some("paid")), "{}", b.ok(&["offboards"]));
+	let txid: elements::Txid = paid["txid"].as_str().unwrap().parse().unwrap();
+	let tx = r.rt.client().raw_transaction(&txid).unwrap();
+	let out = &tx.output[0];
+	assert_eq!((&out.script_pubkey, out.asset.explicit(), out.value.explicit()), (&spk, Some(r.x), Some(amount)));
+
+	// B's change leaf holds `change` and the channel coin is spent.
+	let coins = b.ok(&["coins"]);
+	let live: Vec<&Value> = coins.as_array().unwrap().iter().filter(|c| c["state"] == "live").collect();
+	assert_eq!(live.len(), 1, "{}", coins);
+	assert_eq!(num(&live[0]["value"]), change, "{}", coins);
+	let old_ch = coins.as_array().unwrap().iter().find(|c| c["leaf_id"] == lb.as_str()).unwrap();
+	assert_eq!(old_ch["state"], "spent", "{}", old_ch);
+
+	for w in [&a, &b, &c] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
+}

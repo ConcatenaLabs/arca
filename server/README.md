@@ -1900,7 +1900,9 @@ key's arm signature spends), only once the round is final (woken when the round
 becomes final, and never while it is only in the mempool or an unfinalised
 block), since a participation whose forfeit the signer has co-signed is not
 run again when its round is lost. The minute's run covers any forfeit the
-signer was slow or away for. The preimage goes
+signer was slow or away for. Completing unsigned forfeits wakes the rounds pass,
+and releases run on a wake without waiting behind building other assets' rounds.
+The preimage goes
 out once the round is final, as for any participation. A participation that gives up no coin (a payment received
 over Lightning, a repayment of a swept coin) has no forfeit to hand over: it
 runs in a round of its own, built first at each round interval, which goes
