@@ -936,9 +936,34 @@ impl Orders {
 			_ => return Err(internal("a resting order's lineage record is not a round's leaf")),
 		};
 
+		// Bound each completable RECLAIM-D lowest node's consent tree to
+		// RECLAIM_STEPS (32), counting both the order coin (whose maker
+		// delegates asynchronously via `Orders::delegate`) and any delegating
+		// taker inputs.
+		let step_coins: Vec<&ValidCoin> = if !recorded {
+			let mut coins = vec![];
+			if !oc.coin.is_rest() && !oc.coin.release_nodes().is_empty() {
+				coins.push(&oc.coin);
+			}
+			for (c, i) in checked.iter().zip(&req.inputs) {
+				if i.delegation_sig.is_some() && !c.coin.is_rest() && !c.coin.release_nodes().is_empty() {
+					coins.push(&c.coin);
+				}
+			}
+			coins
+		} else {
+			vec![]
+		};
+		let step_cost = 1 + outputs.len();
+
 		// A new fill is first asked of the signer, with nothing recorded or
 		// signed: whether it would sign each of its messages. One it refuses
 		// for what it asks is refused here and recorded nowhere.
+		if !recorded && !step_coins.is_empty() {
+			if let Some(v) = crate::delegations::check_reclaim_steps(&self.store, &step_coins, step_cost).await? {
+				return Err(OrderError::Cosign(CosignError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit }));
+			}
+		}
 		let mut asked_first = false;
 		if !recorded {
 			match self.check_fill(&checked, req, &tplan, &oc, &op, plan.rest.is_some(), &outputs).await {
@@ -952,6 +977,16 @@ impl Orders {
 			}
 		}
 		if !recorded {
+			let _step_guards = if !step_coins.is_empty() {
+				let nodes = crate::delegations::delegated_node_hashes(&step_coins);
+				let guards = self.store.node_step_locks().lock_all(&nodes).await;
+				if let Some(v) = crate::delegations::check_reclaim_steps(&self.store, &step_coins, step_cost).await? {
+					return Err(OrderError::Cosign(CosignError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit }));
+				}
+				guards
+			} else {
+				vec![]
+			};
 			let ins: Vec<NewTransferInput> = req.inputs.iter().enumerate().map(|(k, i)| NewTransferInput {
 				leaf_id: i.leaf_id.0, checkpoint_value: i.checkpoint_value, checkpoint_owner_sig: cosign::sig_bytes(&i.checkpoint_sig),
 				reassignment_owner_sig: cosign::sig_bytes(&i.reassignment_sig), checkpoint_script: tplan.checkpoint(k).script_pubkey().to_bytes(),
@@ -1012,12 +1047,17 @@ impl Orders {
 					StoreError::LeafSpent(id) => OrderError::Cosign(CosignError::DoubleSpend(id.parse().unwrap_or(req.coin))),
 					other => other.into(),
 				})?;
-		}
-
-		// The taker's delegations, kept with the fill recorded; one given
-		// again with a repeated request stays as it was.
-		for (id, d) in &delegations {
-			self.store.insert_delegation(&id.0, &transfer, &cosign::sig_bytes(d)).await?;
+			// Keep taker delegations before releasing the node step locks so a
+			// concurrent request on the same node sees them immediately.
+			for (id, d) in &delegations {
+				self.store.insert_delegation(&id.0, &transfer, &cosign::sig_bytes(d)).await?;
+			}
+		} else {
+			// The taker's delegations, kept with the fill recorded; one given
+			// again with a repeated request stays as it was.
+			for (id, d) in &delegations {
+				self.store.insert_delegation(&id.0, &transfer, &cosign::sig_bytes(d)).await?;
+			}
 		}
 
 		// Nothing is signed while the signer holds anything else under the

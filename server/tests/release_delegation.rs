@@ -2291,3 +2291,115 @@ async fn two_holders_at_rest_on_a_node_are_each_named() {
 	println!("{} reclaim(s); in flight {}", reclaims, n(&pool(&r, x), "in_flight"));
 	assert_eq!(reclaims, 1, "node A is reclaimed");
 }
+
+/// Co-signing bounds each completable RECLAIM-D lowest node's consent tree to
+/// `RECLAIM_STEPS` (32): seven 4-output transfers on a 4-slot node bring the
+/// tree to exactly 32 steps (all at depth <= 2, well within `depth_limit = 5`),
+/// and the next delegated transfer is refused with `depth_limit` (422) so
+/// `can_complete` stays `true` and the node still reclaims once every end coin
+/// refreshes and releases.
+#[tokio::test(flavor = "multi_thread")]
+async fn cosign_bounds_reclaim_d_consent_tree_to_32_steps() {
+	let (r, c) = first_leaves(None, &["RS U0", "RS U1", "RS U2", "RS U3"]).await;
+	let node = c[0].valid(&r).release_nodes()[0].1;
+	assert!(c.iter().all(|co| co.valid(&r).release_nodes()[0].1 == node), "all four leaves share one RECLAIM-D lowest node");
+	let slots: Vec<[u8; 32]> = c.iter().map(|co| co.held.id.0).collect();
+
+	// 4 slots = 4 steps. Seven 4-output transfers (+4 net each) reach 32 steps
+	// at depth <= 2 (well within depth_limit = 5).
+	let mut live: Vec<Coin> = c;
+	for step in 0..7 {
+		let coin = live.remove(0);
+		let each = (coin.valid(&r).value - 4_000) / 4;
+		let to: Vec<(Keypair, u64)> = (0..4).map(|j| (keypair(&format!("RS s{} o{}", step, j)), each)).collect();
+		let outs = pay(&r, &coin, &to, true);
+		live.extend(outs);
+	}
+	assert!(server::delegations::can_complete(&r.db.store, &slots, node).await.unwrap(), "node is completable at 32 steps");
+
+	// The next delegated 1-output transfer (+1 net -> 33 > 32) is refused with
+	// `depth_limit` (422) before recording or signing.
+	let (over_body, _) = pay_body(&r, &live[0], &[(keypair("RS over"), 0)], true);
+	let ans = r.http.post("cosign_transfer", &over_body);
+	assert_eq!(ans.status, 422, "{}", ans.json);
+	assert_eq!(ans.refusal().0, "depth_limit", "{}", ans.json);
+	assert!(server::delegations::can_complete(&r.db.store, &slots, node).await.unwrap(),
+		"refusal keeps the 32-step node completable");
+
+	// Refreshing and releasing every live end coin reclaims the node by RECLAIM-D.
+	let mut parts = vec![];
+	for (j, coin) in live.iter().enumerate() {
+		let k = keypair(&format!("RS ref {}", j));
+		let (id, nn) = submit(&r, &[coin], &[k]);
+		parts.push((id, nn, k));
+	}
+	round(&r).await;
+	for ((id, nn, k), coin) in parts.iter().zip(&live) {
+		complete(&r, id, &[coin], &[*k], nn, true).await;
+	}
+	let reclaims = passes(&r).await;
+	assert!(reclaims.iter().any(|w| w.subject == node.to_vec() && w.detail.contains("RECLAIM-D")),
+		"the bounded 32-step node reclaims by RECLAIM-D");
+}
+
+/// `Orders::fill` also bounds each completable RECLAIM-D lowest node under
+/// both the order coin (delegated asynchronously after the fill) and any
+/// delegating taker coin to `RECLAIM_STEPS` (32), returning `depth_limit`
+/// (422) when a fill would push the node past 32 steps.
+#[tokio::test(flavor = "multi_thread")]
+async fn order_fill_bounds_reclaim_d_consent_tree_to_32_steps() {
+	let mut r = Running::start_with(|c, y| {
+		c.batches.delegated_reclaim = true;
+		c.batches.holder_batches = Some(0);
+		c.assets.push(server::server::AssetSection::new(y, common::running::MIN_LEAF));
+	}).await;
+	let (x, y) = (r.x, r.y);
+	r.fund_wallet_in(x, 50_000_000).await;
+	r.fund_wallet_in(x, 50_000_000).await;
+	r.fund_wallet_in(y, 50_000_000).await;
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+
+	let m = maker(&r, "OF M");
+	let mk2 = keypair("OF M plain");
+	let tk = keypair("OF T");
+	let bm = boards(&mut r, &[keypair("OF M board")], x).await.remove(0);
+	let bt = boards(&mut r, &[keypair("OF T board")], y).await.remove(0);
+
+	// One order leaf and one plain leaf share one RECLAIM-D lowest node (2 steps).
+	let (wo, no) = want_order(&m, ORDER, x);
+	let (wp, np) = want_leaf(&mk2, x, VALUE - ORDER);
+	let idm = submit_wants(&r, &[&bm], &[wo, wp]);
+	let (wt, nt) = want_leaf(&tk, y, VALUE);
+	let idt = submit_wants(&r, &[&bt], &[wt]);
+	assert_eq!(all_rounds(&r).await, 2);
+	let made = complete(&r, &idm, &[&bm], &[m.key, mk2], &[no, np], true).await;
+	let (order, plain) = (&made[0], &made[1]);
+	let tcoin = complete(&r, &idt, &[&bt], &[tk], &[nt], true).await.remove(0);
+	let node = order.valid(&r).release_nodes()[0].1;
+	assert_eq!(plain.valid(&r).release_nodes()[0].1, node, "order and plain leaf share one RECLAIM-D lowest node");
+	let st = publish(&r, &m, order);
+
+	// Push the shared node from 2 steps to 30 steps using seven 4-output
+	// delegated transfers on the plain leaf's subtree (2 + 7 * 4 = 30).
+	let mut live = vec![plain.clone()];
+	for step in 0..7 {
+		let coin = live.remove(0);
+		let each = (coin.valid(&r).value - 4_000) / 4;
+		let to: Vec<(Keypair, u64)> = (0..4).map(|j| (keypair(&format!("OF s{} o{}", step, j)), each)).collect();
+		live.extend(pay(&r, &coin, &to, true));
+	}
+	assert!(server::delegations::can_complete(&r.db.store, &[order.held.id.0, plain.held.id.0], node).await.unwrap());
+
+	// Filling the order whole produces 3 outputs (credit, taker got, taker
+	// change): proposed_cost = 1 + 3 = 4 -> 30 - 1 + 4 = 33 > 32, refused!
+	let (gk, ck) = (keypair("OF T got"), keypair("OF T change"));
+	let ((got, _), (change, _)) = (new_leaf(&gk), new_leaf(&ck));
+	let (body, _) = fill_body(&r, &st, order, &tcoin, ORDER, &got, &change, true, &tk);
+	let ans = r.http.post("order_fill", &body);
+	assert_eq!(ans.status, 422, "{}", ans.json);
+	assert_eq!(ans.refusal().0, "depth_limit", "{}", ans.json);
+	assert!(server::delegations::can_complete(&r.db.store, &[order.held.id.0, plain.held.id.0], node).await.unwrap(),
+		"refused fill keeps the node completable");
+}

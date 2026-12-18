@@ -413,33 +413,7 @@ fn collect_relevant_nodes(
 	}
 }
 
-/// The children hash of the lowest node above a batch leaf, from its leaf
-/// record; `None` for an accumulator batch's leaf.
-///
-/// Working it out rebuilds the leaf's branch, its scripts and their keys,
-/// about a sixth of a millisecond, and `holding_back` and the in-flight cap
-/// ask it of every slot they read, again on every call. The answer depends
-/// on the record's bytes alone, so it is kept by their hash
-/// ([`LOWEST_KEPT`] records at most, forgotten all at once when full).
-fn lowest_of(record: &[u8]) -> Option<[u8; 32]> {
-	use std::sync::{LazyLock, Mutex};
-	static KEPT: LazyLock<Mutex<HashMap<[u8; 32], Option<[u8; 32]>>>> = LazyLock::new(Default::default);
-	let key = arca_covenant::script::sha256(record);
-	if let Some(h) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
-		return *h;
-	}
-	let h = arca_covenant::LeafRecord::from_bytes(record).ok().and_then(|r| r.branch().ok()).and_then(|b| b.nodes.last().map(|n| n.children_hash()));
-	let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
-	if kept.len() >= LOWEST_KEPT {
-		kept.clear();
-	}
-	kept.insert(key, h);
-	h
-}
-
-/// The most records whose lowest node [`lowest_of`] keeps: some 10 MB,
-/// more than twice the batch leaves of the testnet's operator.
-const LOWEST_KEPT: usize = 1 << 17;
+use crate::delegations::lowest_of;
 
 /// Of the coins `leaf_ids`, the ones that keep a lowest node's fronted value
 /// from coming back, and nothing else does: each coin rests on the node,

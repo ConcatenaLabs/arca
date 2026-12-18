@@ -430,6 +430,9 @@ pub struct Store {
 	/// The latest head of the signer's record this process gave the
 	/// database or read from it ([`Store::signer_head_latest`]).
 	head_seen: std::sync::Arc<std::sync::Mutex<Option<HeadSeen>>>,
+	/// Striped locks serialising RECLAIM-D step checks with transfer and fill
+	/// recording for the same lowest node.
+	node_step_locks: Arc<crate::delegations::NodeStepLocks>,
 }
 
 /// A connection taken for reads from one snapshot ([`Store::reader`]).
@@ -515,7 +518,13 @@ impl Store {
 			.build(manager)
 			.await
 			.map_err(|e| StoreError::Pool(e.to_string()))?;
-		let store = Store { pool, settings, counters, head_seen: Default::default() };
+		let store = Store {
+			pool,
+			settings,
+			counters,
+			head_seen: Default::default(),
+			node_step_locks: Arc::new(crate::delegations::NodeStepLocks::new()),
+		};
 		store.migrate().await?;
 		Ok(store)
 	}
@@ -528,6 +537,12 @@ impl Store {
 	/// ([`Reader::snapshot`]).
 	pub async fn reader(&self) -> Result<Reader<'_>, StoreError> {
 		Ok(Reader { conn: self.conn().await?, counters: &self.counters })
+	}
+
+	/// The striped locks serialising RECLAIM-D step-bound checks with transfer
+	/// and fill recording for the same lowest node.
+	pub(crate) fn node_step_locks(&self) -> &crate::delegations::NodeStepLocks {
+		&self.node_step_locks
 	}
 
 	/// The coins whose rows were read ahead of a walk since the server

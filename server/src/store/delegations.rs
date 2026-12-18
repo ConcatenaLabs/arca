@@ -301,6 +301,38 @@ impl Store {
 		})
 	}
 
+	/// Like [`Store::spent_by`], for bounding RECLAIM-D consent steps while
+	/// co-signing: follows recorded (not yet signed) transfers and fills as
+	/// well as signed ones, and reports whether the coin is the order leaf of
+	/// an `order_fill` so the step walk counts its outputs before the offline
+	/// maker posts its delegation.
+	pub(crate) async fn spent_by_for_steps(&self, leaf_id: &[u8; 32]) -> Result<(SpentBy, bool), StoreError> {
+		let conn = self.conn().await?;
+		let t = conn.query_opt(
+			"SELECT transfer_id, bool_or(order_leaf) FROM (
+			   SELECT ti.transfer_id, FALSE AS order_leaf FROM transfer_input ti JOIN transfer t USING (transfer_id)
+			   WHERE ti.leaf_id = $1 AND t.state IN ('recorded', 'signed')
+			   UNION ALL
+			   SELECT f.transfer_id, TRUE AS order_leaf FROM order_fill f WHERE f.order_leaf = $1
+			 ) s GROUP BY transfer_id",
+			&[&&leaf_id[..]]).await?;
+		if let Some(t) = t {
+			let transfer_id = array32(t.get(0), "transfer id")?;
+			let is_order_fill: bool = t.get(1);
+			let rows = conn.query(
+				"SELECT o.leaf_id, l.owner_key FROM transfer_output o JOIN leaf l USING (leaf_id) WHERE o.transfer_id = $1 ORDER BY o.idx",
+				&[&&transfer_id[..]]).await?;
+			let outputs = rows.iter().map(|r| Ok((array32(r.get(0), "leaf id")?, array32(r.get(1), "owner key")?)))
+				.collect::<Result<Vec<_>, StoreError>>()?;
+			return Ok((SpentBy::Reassignment { transfer_id, outputs }, is_order_fill));
+		}
+		let r = conn.query_opt("SELECT state::TEXT FROM leaf WHERE leaf_id = $1", &[&&leaf_id[..]]).await?;
+		Ok((match r.map(|r| r.get::<_, String>(0)) {
+			Some(s) if s == "spent" => SpentBy::Other,
+			_ => SpentBy::Nothing,
+		}, false))
+	}
+
 	/// The releases `leaf_id`'s holder signed of the lowest node whose
 	/// children hash is `node_hash`, but those retired with a lost round.
 	pub async fn holder_releases(&self, leaf_id: &[u8; 32], node_hash: &[u8; 32]) -> Result<Vec<HolderReleaseRow>, StoreError> {
