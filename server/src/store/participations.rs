@@ -548,16 +548,26 @@ impl Store {
 		Ok(())
 	}
 
-	/// Every forfeit recorded without the operator's half: the signer was
-	/// asked for it and the answer never stored (the server stopped, the
-	/// signer went away), or not asked yet.
+	/// Every forfeit recorded without the operator's half for an active
+	/// participation (`issued` or `released`) at its current attempt in a
+	/// `broadcast` or `final` round: the signer was asked for it and the
+	/// answer never stored (the server stopped, the signer went away), or
+	/// not asked yet. Forfeits of `built` or `lost` rounds, or of `void`,
+	/// `expired`, or superseded attempts, are excluded.
 	pub async fn unsigned_forfeits(&self) -> Result<Vec<ForfeitRow>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(
 			"SELECT f.leaf_id, f.owner_sig, f.refund_delay_units, f.margin, f.unlock_hash, f.connector_asset, f.round_id, f.participation_id,
 			        f.attempt
-			 FROM forfeit f JOIN round r ON r.round_id = f.round_id
-			 WHERE f.operator_sig IS NULL AND r.state <> 'built' ORDER BY f.created_at, f.leaf_id",
+			 FROM forfeit f
+			 JOIN round r ON r.round_id = f.round_id
+			 JOIN participation p ON p.participation_id = f.participation_id
+			 WHERE f.operator_sig IS NULL
+			   AND r.state IN ('broadcast', 'final')
+			   AND p.round_id = f.round_id
+			   AND p.attempt = f.attempt
+			   AND p.state IN ('issued', 'released')
+			 ORDER BY f.created_at, f.leaf_id",
 			&[],
 		).await?;
 		rows.iter().map(|r| {
@@ -577,6 +587,29 @@ impl Store {
 				attempt: r.get::<_, i32>(8) as u32,
 			})
 		}).collect()
+	}
+
+	/// Whether the round `round_id` (while `broadcast` or `final`) has any
+	/// forfeit recorded without the operator's half for an active
+	/// participation (`issued` or `released`) at its current attempt.
+	pub async fn round_has_unsigned_forfeits(&self, round_id: i64) -> Result<bool, StoreError> {
+		let conn = self.conn().await?;
+		let r = conn.query_one(
+			"SELECT EXISTS (
+			    SELECT 1
+			    FROM forfeit f
+			    JOIN round r ON r.round_id = f.round_id
+			    JOIN participation p ON p.participation_id = f.participation_id
+			    WHERE f.round_id = $1
+			      AND f.operator_sig IS NULL
+			      AND r.state IN ('broadcast', 'final')
+			      AND p.round_id = f.round_id
+			      AND p.attempt = f.attempt
+			      AND p.state IN ('issued', 'released')
+			)",
+			&[&round_id],
+		).await?;
+		Ok(r.get(0))
 	}
 
 	/// Completes the forfeit step of participation `id` at `attempt`, in the
