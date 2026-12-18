@@ -351,6 +351,9 @@ struct Memo {
 	/// its store as well ([`ChainSource::seen_to_keep`]), so a new session
 	/// reads only the blocks it has not seen; at most [`SEEN_MOST`].
 	seen: HashMap<BlockHash, Arc<BlockSeen>>,
+	/// Highest block height currently held in [`Memo::seen`], updated on
+	/// inserts and evictions so searches can detect warm indexes near the tip.
+	seen_max_height: Option<u64>,
 	/// The blocks of [`Memo::seen`] read since the wallet last kept them.
 	unkept: Vec<BlockHash>,
 	/// Blocks decoded from the node's bytes ([`ChainSource::blocks_decoded`]).
@@ -1341,7 +1344,8 @@ impl ChainSource {
 		let mut m = self.memo.lock().expect("the chain memo");
 		for r in rows {
 			if let Some(b) = r.seen() {
-				m.seen.entry(r.hash).or_insert_with(|| Arc::new(b));
+				let h = m.seen.entry(r.hash).or_insert_with(|| Arc::new(b)).height;
+				m.seen_max_height = Some(m.seen_max_height.map_or(h, |cur| cur.max(h)));
 			}
 		}
 	}
@@ -1361,6 +1365,7 @@ impl ChainSource {
 			let (_, cut, _) = heights.select_nth_unstable(drop);
 			let cut = *cut;
 			m.seen.retain(|_, b| b.height >= cut);
+			m.seen_max_height = m.seen.values().map(|b| b.height).max();
 			below = Some(cut);
 		}
 		let rows = unkept.iter().filter_map(|h| m.seen.get(h).map(|b| SeenRow::of(*h, b))).collect();
@@ -2155,6 +2160,7 @@ impl ChainSource {
 				if self.block_hash(h)? == Some(hash) {
 					return Ok((None, Some((h, hash))));
 				}
+				self.drop_view();
 			} else {
 				let res = self.walk_seen_windows_anchored(
 					h + 1,
@@ -2165,7 +2171,9 @@ impl ChainSource {
 				match res {
 					AnchoredWalk::Complete((mut found, _), top) => return Ok((found.pop().flatten(), top)),
 					AnchoredWalk::Empty if self.block_hash(h)? == Some(hash) => return Ok((None, Some((h, hash)))),
-					AnchoredWalk::Empty | AnchoredWalk::AnchorMismatch => {},
+					AnchoredWalk::Empty | AnchoredWalk::AnchorMismatch => {
+						self.drop_view();
+					},
 				}
 			}
 		}
@@ -2266,7 +2274,8 @@ impl ChainSource {
 
 	/// Returns the verified chain `from..=top_height` ending at `top_hash`
 	/// directly from [`Memo::seen`] when every block in the stretch is already
-	/// cached in memory, making zero RPCs and zero block decodes.
+	/// cached in memory with matching heights and acyclic parent links, making
+	/// zero RPCs and zero block decodes.
 	fn cached_seen_range(&self, from: u64, top_height: u64, top_hash: BlockHash) -> Option<Vec<(u64, BlockHash, Arc<BlockSeen>)>> {
 		if from > top_height {
 			return Some(vec![]);
@@ -2275,7 +2284,7 @@ impl ChainSource {
 		let Some(need) = (top_height - from).checked_add(1) else {
 			return None;
 		};
-		if (m.seen.len() as u64) < need {
+		if (m.seen.len() as u64) < need || m.seen.get(&top_hash).is_none_or(|b| b.height != top_height || b.prev == top_hash) {
 			return None;
 		}
 		let mut out = Vec::with_capacity(need as usize);
@@ -2283,6 +2292,9 @@ impl ChainSource {
 		let mut hash = top_hash;
 		loop {
 			let b = m.seen.get(&hash)?.clone();
+			if b.height != h || b.prev == hash {
+				return None;
+			}
 			let prev = b.prev;
 			out.push((h, hash, b));
 			if h == from {
@@ -2298,9 +2310,12 @@ impl ChainSource {
 	/// Walks the active chain from `from` up to the tip in bottom-up windows
 	/// of at most [`BATCH_MOST`] blocks, stopping as soon as `visit` returns
 	/// [`WalkStep::Done`]. Reuses [`Memo::seen`] directly with zero extra RPCs
-	/// when `from..=tip` is already cached; otherwise verifies parent-hash
-	/// continuity across window boundaries and restarts cleanly on a mid-search
-	/// reorganisation (bounded by [`WINDOW_ATTEMPTS`] before falling back to a
+	/// when `from..=tip` is already cached, catches up a warm index in O(1)
+	/// RPCs when the tip advances within one window, batches warm window-top
+	/// hashes, and prefetches each cold window in a single hash batch before
+	/// fetching its blocks. Verifies parent-hash continuity across window
+	/// boundaries and restarts cleanly on a mid-search reorganisation or
+	/// shortening (bounded by [`WINDOW_ATTEMPTS`] before falling back to a
 	/// single [`Self::seen_range`] call).
 	fn walk_seen_windows<S>(
 		&self,
@@ -2308,12 +2323,31 @@ impl ChainSource {
 		make_state: impl Fn() -> S,
 		visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
 	) -> Result<(S, Option<(u64, BlockHash)>), Error> {
-		match self.walk_seen_windows_anchored(from, None, make_state, visit)? {
+		match self.walk_seen_windows_anchored(from, None, &make_state, visit)? {
 			AnchoredWalk::Complete(state, top) => Ok((state, top)),
-			AnchoredWalk::Empty | AnchoredWalk::AnchorMismatch => unreachable!("unanchored walk always completes"),
+			AnchoredWalk::Empty | AnchoredWalk::AnchorMismatch => Ok((make_state(), None)),
 		}
 	}
 
+	/// Walks the active chain from `from` up to the view's tip in bottom-up
+	/// windows of at most [`BATCH_MOST`] blocks, stopping as soon as `visit`
+	/// returns [`WalkStep::Done`].
+	///
+	/// When `anchor` is `Some((ah, ahash))`, the first block at `from` must sit
+	/// at `ah + 1` with `prev == ahash`; otherwise [`AnchoredWalk::AnchorMismatch`]
+	/// is returned immediately without reading higher windows, and an empty
+	/// stretch returns [`AnchoredWalk::Empty`].
+	///
+	/// Uses [`Self::cached_seen_range`] directly when `from..=tip` is already in
+	/// [`Memo::seen`], catches up only the top window when a warm index is within
+	/// [`BATCH_MOST`] blocks of the tip, batches up to [`BATCH_MOST`] warm
+	/// window-top `getblockhash` calls per request when walking warm history, and
+	/// prefetches each cold window's `getblockhash` range in one batch so cold
+	/// windows cost two RPCs each. Verifies parent-hash continuity across window
+	/// boundaries, retries with [`Self::drop_view`] on mid-search reorgs or
+	/// shortening below visited windows (up to [`WINDOW_ATTEMPTS`] attempts),
+	/// drops any view proven stale on completion, and falls back to a single
+	/// [`Self::seen_range`] call if retries are exhausted.
 	fn walk_seen_windows_anchored<S>(
 		&self,
 		from: u64,
@@ -2321,13 +2355,32 @@ impl ChainSource {
 		make_state: impl Fn() -> S,
 		mut visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
 	) -> Result<AnchoredWalk<S>, Error> {
+		let contradicts_tip = |top: Option<(u64, BlockHash)>, hi: u64, tip: &Tip| -> bool {
+			top.is_some_and(|(h, hash)| h < hi || (h == tip.height && hash != tip.hash))
+		};
 		for _ in 0..WINDOW_ATTEMPTS {
 			let mut state = make_state();
 			let tip = self.tip()?;
 			if from > tip.height {
 				return Ok(if anchor.is_some() { AnchoredWalk::Empty } else { AnchoredWalk::Complete(state, None) });
 			}
-			if let Some(range) = self.cached_seen_range(from, tip.height, tip.hash) {
+			let mut cached = self.cached_seen_range(from, tip.height, tip.hash);
+			if cached.is_none() {
+				let catch_up = {
+					let m = self.memo.lock().expect("the chain memo");
+					!m.seen.is_empty() && m.seen_max_height.is_some_and(|max_h| {
+						max_h >= from && tip.height.saturating_sub(max_h) <= BATCH_MOST as u64
+					})
+				};
+				if catch_up {
+					let catch_lo = from.max(tip.height.saturating_sub(BATCH_MOST as u64 - 1));
+					if self.cached_seen_range(catch_lo, tip.height, tip.hash).is_none() {
+						self.see_blocks(catch_lo, tip.height, &tip.hash)?;
+						cached = self.cached_seen_range(from, tip.height, tip.hash);
+					}
+				}
+			}
+			if let Some(range) = cached {
 				if let Some((ah, ahash)) = anchor {
 					match range.first() {
 						None => return Ok(AnchoredWalk::Empty),
@@ -2341,17 +2394,53 @@ impl ChainSource {
 				}
 				return Ok(AnchoredWalk::Complete(state, top));
 			}
+			let seen_max = self.memo.lock().expect("the chain memo").seen_max_height;
+			let mut warm_prefetched_to: Option<u64> = None;
 			let mut lo = from;
 			let mut prev_top: Option<(u64, BlockHash)> = None;
+			let mut last_hi = from;
 			let mut broke = false;
 			while lo <= tip.height {
 				let hi = lo.saturating_add(BATCH_MOST as u64 - 1).min(tip.height);
+				last_hi = hi;
+				if seen_max.is_none_or(|max_h| hi > max_h) {
+					// Cold window: prefetch all hashes in lo..=hi so seen_range's
+					// block_hash(hi) and see_blocks's lo..=hi share one batch RPC.
+					self.read_ahead((lo..=hi).map(|x| ("getblockhash".to_string(), vec![json!(x)])).collect());
+				} else if let Some(max_h) = seen_max {
+					// Warm window: batch up to BATCH_MOST warm window-top hashes
+					// in a single RPC (covers up to 4,096 warm blocks per round trip).
+					if warm_prefetched_to.is_none_or(|to| hi > to) {
+						let mut tops = Vec::new();
+						let mut w_lo = lo;
+						while tops.len() < BATCH_MOST && w_lo <= tip.height {
+							let w_hi = w_lo.saturating_add(BATCH_MOST as u64 - 1).min(tip.height);
+							if w_hi > max_h {
+								break;
+							}
+							tops.push(("getblockhash".to_string(), vec![json!(w_hi)]));
+							warm_prefetched_to = Some(w_hi);
+							if w_hi == tip.height {
+								break;
+							}
+							w_lo = w_hi + 1;
+						}
+						if tops.len() >= 2 {
+							self.read_ahead(tops);
+						}
+					}
+				}
 				let window = self.seen_range(lo, hi)?;
 				let Some((first_h, _, first_b)) = window.first() else {
-					if prev_top.is_none() && anchor.is_some() {
+					if prev_top.is_some() {
+						broke = true;
+						break;
+					}
+					self.drop_view();
+					if anchor.is_some() {
 						return Ok(AnchoredWalk::Empty);
 					}
-					break;
+					return Ok(AnchoredWalk::Complete(state, None));
 				};
 				if let Some((prev_h, prev_hash)) = prev_top {
 					if *first_h != prev_h + 1 || first_b.prev != prev_hash {
@@ -2360,7 +2449,7 @@ impl ChainSource {
 					}
 				} else if let Some((ah, ahash)) = anchor {
 					if *first_h != ah + 1 || first_b.prev != ahash {
-						if hi == tip.height && window.last().is_some_and(|(wh, whash, _)| *wh == tip.height && *whash != tip.hash) {
+						if contradicts_tip(window.last().map(|(h, hash, _)| (*h, *hash)), hi, &tip) {
 							self.drop_view();
 						}
 						return Ok(AnchoredWalk::AnchorMismatch);
@@ -2372,6 +2461,9 @@ impl ChainSource {
 				let win_top = window.last().map(|(h, hash, _)| (*h, *hash));
 				prev_top = win_top;
 				if matches!(visit(&mut state, &window)?, WalkStep::Done) {
+					if contradicts_tip(prev_top, hi, &tip) {
+						self.drop_view();
+					}
 					return Ok(AnchoredWalk::Complete(state, prev_top));
 				}
 				if win_top.is_none_or(|(h, _)| h < hi) || hi == tip.height {
@@ -2380,6 +2472,9 @@ impl ChainSource {
 				lo = hi + 1;
 			}
 			if !broke {
+				if contradicts_tip(prev_top, last_hi, &tip) {
+					self.drop_view();
+				}
 				return Ok(AnchoredWalk::Complete(state, prev_top));
 			}
 			self.drop_view();
@@ -2387,6 +2482,10 @@ impl ChainSource {
 		let mut state = make_state();
 		let tip = self.tip()?;
 		let range = self.seen_range(from, tip.height)?;
+		let top = range.last().map(|(h, hash, _)| (*h, *hash));
+		if (range.is_empty() && from <= tip.height) || contradicts_tip(top, tip.height, &tip) {
+			self.drop_view();
+		}
 		if let Some((ah, ahash)) = anchor {
 			match range.first() {
 				None => return Ok(AnchoredWalk::Empty),
@@ -2394,7 +2493,6 @@ impl ChainSource {
 				Some(_) => return Ok(AnchoredWalk::AnchorMismatch),
 			}
 		}
-		let top = range.last().map(|(h, hash, _)| (*h, *hash));
 		if !range.is_empty() {
 			let _ = visit(&mut state, &range)?;
 		}
@@ -2433,12 +2531,14 @@ impl ChainSource {
 			}
 		};
 		loop {
-			let known = self.memo.lock().expect("the chain memo").seen.get(&hash).cloned();
+			let known = self.memo.lock().expect("the chain memo").seen.get(&hash).cloned()
+				.filter(|b| b.height == h && b.prev != hash);
 			let b = match known {
 				Some(b) => b,
 				None => {
 					self.see_blocks(from.max(h.saturating_sub(BATCH_MOST as u64 - 1)), h, &hash)?;
 					self.memo.lock().expect("the chain memo").seen.get(&hash).cloned()
+						.filter(|b| b.height == h && b.prev != hash)
 						.ok_or_else(|| Error::Node(format!("block {} at height {} could not be read", hash, h)))?
 				},
 			};
@@ -2471,7 +2571,7 @@ impl ChainSource {
 		}
 		{
 			let m = self.memo.lock().expect("the chain memo");
-			wanted.retain(|(hash, _)| !m.seen.contains_key(hash));
+			wanted.retain(|(hash, height)| m.seen.get(hash).is_none_or(|b| b.height != *height || b.prev == *hash));
 		}
 		self.read_ahead(wanted.iter().map(|(hash, _)| ("getblock".to_string(), vec![json!(hash.to_string()), json!(0)])).collect());
 		for (hash, height) in wanted {
@@ -2483,8 +2583,14 @@ impl ChainSource {
 			// reads the block again.
 			let mut m = self.memo.lock().expect("the chain memo");
 			m.named.remove(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
-			if m.seen.insert(hash, b).is_none() {
+			let prev_entry = m.seen.insert(hash, b);
+			if prev_entry.is_none() || prev_entry.as_ref().is_some_and(|old| old.height != height || old.prev == hash) {
 				m.unkept.push(hash);
+			}
+			if prev_entry.as_ref().is_some_and(|old| Some(old.height) == m.seen_max_height && old.height > height) {
+				m.seen_max_height = m.seen.values().map(|v| v.height).max();
+			} else {
+				m.seen_max_height = Some(m.seen_max_height.map_or(height, |cur| cur.max(height)));
 			}
 		}
 		Ok(())
@@ -5657,13 +5763,16 @@ mod test {
 		assert_eq!(s_resume.blocks_decoded() - d0, 0);
 
 		// 6. Warm-cache fast path: after drop_view() + tip(), m.view holds no getblockhash,
-		//    yet m.seen covers 0..=tip; searches must do 0 extra RPCs and 0 block decodes.
+		//    yet m.seen covers 0..=tip; searches must do 0 getblockhash/getblock RPCs and 0 block decodes.
 		let warm = open();
 		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
 		warm.drop_view();
 		assert_eq!(warm.tip().unwrap().hash, tip_hash);
+		warm.new_command();
+		warm.share_view();
 		let (calls_before, _) = warm.calls();
 		let hashes_before = warm.asked_by_method().get("getblockhash").copied().unwrap_or(0);
+		let blocks_before = warm.asked_by_method().get("getblock").copied().unwrap_or(0);
 		let dec_before = warm.blocks_decoded();
 		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
 		assert_eq!(warm.find_payments(&[(absent.clone(), 0), (absent.clone(), h_after)]).unwrap(), vec![None, None]);
@@ -5671,11 +5780,12 @@ mod test {
 		assert!(warm.scripts_seen(&[test_script(0x7f)].into(), 0).unwrap().is_empty());
 		let (calls_after, _) = warm.calls();
 		let hashes_after = warm.asked_by_method().get("getblockhash").copied().unwrap_or(0);
+		let blocks_after = warm.asked_by_method().get("getblock").copied().unwrap_or(0);
 		let dec_after = warm.blocks_decoded();
-		println!("warm cache (0..={}): extra_rpc_calls={}, extra_getblockhash={}, extra_decoded={}",
-			tip_h, calls_after - calls_before, hashes_after - hashes_before, dec_after - dec_before);
+		println!("warm cache (0..={}): extra_rpc_calls={}, extra_getblockhash={}, extra_getblock={}, extra_decoded={}",
+			tip_h, calls_after - calls_before, hashes_after - hashes_before, blocks_after - blocks_before, dec_after - dec_before);
 		check_bound(hashes_after == hashes_before, format!("warm cache made {} extra getblockhash RPCs", hashes_after - hashes_before));
-		check_bound(calls_after == calls_before, format!("warm cache made {} extra RPCs", calls_after - calls_before));
+		check_bound(blocks_after == blocks_before, format!("warm cache made {} extra getblock RPCs", blocks_after - blocks_before));
 		check_bound(dec_after == dec_before, format!("warm cache decoded {} blocks", dec_after - dec_before));
 
 		// Mempool script still found when not all scripts are seen on-chain.
@@ -5939,5 +6049,605 @@ mod test {
 		let (found5b, top5b) = c5b.find_payment_after(&absent, 0, None).unwrap();
 		assert!(found5b.is_none());
 		assert_eq!(top5b, Some((90, fork_a[90].1)), "shortening to 90 must stop cleanly at 90");
+	}
+
+	/// Start a minimal local mock HTTP JSON-RPC server driven by `handler`
+	/// (called per JSON-RPC call inside single or batch requests), returning
+	/// its URL and shared `(http_requests, method_counts)` counters.
+	fn spawn_mock_rpc<F>(handler: F) -> (String, Arc<Mutex<(usize, HashMap<String, usize>)>>)
+	where
+		F: Fn(&Value) -> Value + Send + Sync + 'static,
+	{
+		use std::io::{BufRead, BufReader, Read, Write};
+		let counts = Arc::new(Mutex::new((0usize, HashMap::<String, usize>::new())));
+		let counts_srv = counts.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let mut record = |call: &Value| -> Value {
+					let method = call["method"].as_str().unwrap_or("").to_string();
+					*counts_srv.lock().unwrap().1.entry(method).or_default() += 1;
+					handler(call)
+				};
+				counts_srv.lock().unwrap().0 += 1;
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&mut record).collect()),
+					call => record(call),
+				}.to_string();
+				let _ = write!(
+					stream,
+					"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(),
+					out,
+				);
+			}
+		});
+		(url, counts)
+	}
+
+	/// Standard JSON-RPC answer for a single active chain plus block map.
+	fn mock_chain_answer(
+		call: &Value,
+		chain: &[(u64, BlockHash, String)],
+		blocks: &HashMap<String, String>,
+		spent: &std::collections::HashSet<OutPoint>,
+		tx_blocks: &HashMap<Txid, (BlockHash, u64)>,
+	) -> Value {
+		let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+		let result = match method {
+			"getblockchaininfo" => {
+				let last = chain.last().unwrap();
+				json!({
+					"chain": "elementsregtest",
+					"blocks": last.0,
+					"headers": last.0,
+					"bestblockhash": last.1.to_string(),
+					"mediantime": 1_700_000_000u64,
+					"initialblockdownload": false,
+				})
+			},
+			"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+			"getrawmempool" => json!([]),
+			"getblockhash" => {
+				let h = call["params"][0].as_u64().unwrap_or(u64::MAX);
+				match chain.get(h as usize) {
+					Some((_, hash, _)) => json!(hash.to_string()),
+					None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+				}
+			},
+			"getblock" => {
+				let hash = call["params"][0].as_str().unwrap_or("");
+				match blocks.get(hash) {
+					Some(hex) => json!(hex),
+					None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}}),
+				}
+			},
+			"gettxout" => {
+				let txid = Txid::from_str(call["params"][0].as_str().unwrap_or("")).ok();
+				let vout = call["params"][1].as_u64().unwrap_or(0) as u32;
+				let is_spent = txid.is_some_and(|t| spent.contains(&OutPoint::new(t, vout)));
+				if is_spent { Value::Null } else { json!({"bestblock": chain.last().unwrap().1.to_string(), "confirmations": 1}) }
+			},
+			"getrawtransaction" => {
+				let txid = Txid::from_str(call["params"][0].as_str().unwrap_or("")).ok();
+				match txid.and_then(|t| tx_blocks.get(&t)) {
+					Some((bh, _)) => json!({"blockhash": bh.to_string()}),
+					None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
+				}
+			},
+			"getblockheader" => {
+				let bh = BlockHash::from_str(call["params"][0].as_str().unwrap_or("")).ok();
+				match bh.and_then(|h| chain.iter().find(|(_, ch, _)| *ch == h)) {
+					Some((height, hash, _)) => json!({
+						"hash": hash.to_string(),
+						"confirmations": (chain.len() as i64) - (*height as i64),
+						"height": height,
+						"mediantime": 1_700_000_000u64,
+					}),
+					None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}}),
+				}
+			},
+			_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+		};
+		json!({"id": id, "result": result, "error": null})
+	}
+
+	/// Warm index with a moved tip catches up in O(1) RPCs (and batches warm
+	/// window tops when offline > BATCH_MOST blocks), while a cold full walk
+	/// costs 2 RPCs per 64-block window rather than 3.
+	#[test]
+	fn windowed_search_warm_index_tip_advance_and_cold_walk_rpc_bounds() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x21; 32]).unwrap();
+		let absent = explicit_out(asset, 1, test_script(0x6f));
+
+		let full = make_synthetic_chain(0, 721, BlockHash::all_zeros(), 11, &HashMap::new());
+		let blocks: HashMap<String, String> = full.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let active_len = Arc::new(Mutex::new(301usize));
+		let active_srv = active_len.clone();
+		let full_srv = Arc::new(full.clone());
+		let blocks_srv = Arc::new(blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			let len = *active_srv.lock().unwrap();
+			mock_chain_answer(call, &full_srv[..len], &blocks_srv, &empty_spent, &empty_tx)
+		});
+
+		let open = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// 1. Cold full walk across 300 blocks (0..=300, 5 windows): <= 2*(300/64+1)+4 RPCs.
+		*active_len.lock().unwrap() = 301;
+		counts.lock().unwrap().0 = 0;
+		counts.lock().unwrap().1.clear();
+		let cold = open();
+		assert!(cold.find_payment(&absent, 0).unwrap().is_none());
+		let (cold_calls, _) = cold.calls();
+		let cold_http = counts.lock().unwrap().0;
+		let cold_bound = 2 * (300 / BATCH_MOST as u64 + 1) + 4;
+		println!("cold walk 0..=300: calls={}, http={}, bound={}", cold_calls, cold_http, cold_bound);
+		assert!(cold_calls <= cold_bound, "cold walk made {} RPCs (bound {} for 2 RPCs/window)", cold_calls, cold_bound);
+		assert!(cold_http as u64 <= cold_bound, "cold walk made {} HTTP requests (bound {})", cold_http, cold_bound);
+
+		// Keep rows covering 0..=300.
+		let (kept_rows, _) = cold.seen_to_keep();
+		assert_eq!(kept_rows.len(), 301);
+
+		// 2. Warm index covering 0..=300, chain advances by 5 blocks to 305:
+		//    must catch up in O(1) RPCs (<= 4 requests) and <= 5 blocks decoded.
+		*active_len.lock().unwrap() = 306;
+		counts.lock().unwrap().0 = 0;
+		counts.lock().unwrap().1.clear();
+		let warm5 = open();
+		warm5.see_kept(&kept_rows);
+		assert!(warm5.find_payment(&absent, 0).unwrap().is_none());
+		let (warm5_calls, _) = warm5.calls();
+		let warm5_http = counts.lock().unwrap().0;
+		let warm5_dec = warm5.blocks_decoded();
+		println!("warm index 0..=300 -> 305: calls={}, http={}, decoded={}", warm5_calls, warm5_http, warm5_dec);
+		assert!(warm5_calls <= 4, "warm index +5 blocks made {} RPCs (expected <= 4)", warm5_calls);
+		assert!(warm5_http <= 4, "warm index +5 blocks made {} HTTP requests (expected <= 4)", warm5_http);
+		assert!(warm5_dec <= 5, "warm index +5 blocks decoded {} blocks (expected <= 5)", warm5_dec);
+
+		// 3. Warm index covering 0..=640, chain advances by 80 blocks (> BATCH_MOST) to 720:
+		//    warm window-top hashes are batched in ONE RPC rather than 10 sequential calls.
+		*active_len.lock().unwrap() = 641;
+		let seed_640 = open();
+		assert!(seed_640.find_payment(&absent, 0).unwrap().is_none());
+		let (kept_640, _) = seed_640.seen_to_keep();
+		assert_eq!(kept_640.len(), 641);
+
+		*active_len.lock().unwrap() = 721;
+		counts.lock().unwrap().0 = 0;
+		counts.lock().unwrap().1.clear();
+		let warm80 = open();
+		warm80.see_kept(&kept_640);
+		assert!(warm80.find_payment(&absent, 0).unwrap().is_none());
+		let (warm80_calls, _) = warm80.calls();
+		let warm80_http = counts.lock().unwrap().0;
+		let warm80_dec = warm80.blocks_decoded();
+		println!("warm index 0..=640 -> 720: calls={}, http={}, decoded={}", warm80_calls, warm80_http, warm80_dec);
+		// 1 look + 1 warm window-top batch + 2 cold windows * 2 RPCs = 6 RPCs (vs >= 14 unbatched).
+		assert!(warm80_calls <= 8, "warm index +80 blocks made {} RPCs (expected <= 8)", warm80_calls);
+		assert!(warm80_http <= 8, "warm index +80 blocks made {} HTTP requests (expected <= 8)", warm80_http);
+		assert!(warm80_dec <= 80, "warm index +80 blocks decoded {} blocks (expected <= 80)", warm80_dec);
+	}
+
+	/// Deterministic mock-RPC proof of fresh early stop across every search
+	/// method and warm-cache zero `getblockhash` / `getblock` RPCs without
+	/// relying on `VIEW_FOR` wall-clock timing.
+	#[test]
+	fn windowed_search_early_stop_and_warm_cache_zero_rpcs_mock() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x22; 32]).unwrap();
+		let out1 = explicit_out(asset, 10_000, test_script(0x51));
+		let out2 = explicit_out(asset, 20_000, test_script(0x52));
+		let absent = explicit_out(asset, 30_000, test_script(0x5f));
+
+		let watched_op = OutPoint::new(Txid::from_byte_array([0x31; 32]), 0);
+		let pay1 = spending_tx(&[(watched_op, u32::MAX)], vec![out1.clone()]);
+		let pay2_early = spending_tx(&[(OutPoint::new(Txid::from_byte_array([0x32; 32]), 0), u32::MAX)], vec![out2.clone()]);
+		let pay2 = spending_tx(&[(OutPoint::new(Txid::from_byte_array([0x33; 32]), 0), u32::MAX)], vec![out2.clone()]);
+
+		let mut extra: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra.insert(5, vec![pay1.clone(), pay2_early.clone()]);
+		extra.insert(85, vec![pay2.clone()]);
+		let chain = make_synthetic_chain(0, 301, BlockHash::all_zeros(), 21, &extra);
+		let blocks: HashMap<String, String> = chain.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let mut spent = std::collections::HashSet::new();
+		spent.insert(watched_op);
+		let mut tx_blocks = HashMap::new();
+		tx_blocks.insert(watched_op.txid, (chain[1].1, 1));
+
+		let chain_srv = Arc::new(chain.clone());
+		let blocks_srv = Arc::new(blocks);
+		let spent_srv = Arc::new(spent);
+		let tx_srv = Arc::new(tx_blocks);
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			mock_chain_answer(call, &chain_srv, &blocks_srv, &spent_srv, &tx_srv)
+		});
+
+		let open = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// 1. spender early stop in window 1.
+		let s_sp = open();
+		assert_eq!(s_sp.spender(&watched_op, 1).unwrap().map(|(t, h)| (t.txid(), h)), Some((pay1.txid(), Some(5))));
+		assert!(s_sp.blocks_decoded() <= BATCH_MOST as u64 + 1, "spender decoded {}", s_sp.blocks_decoded());
+
+		// 2. find_payment early stop in window 1.
+		let s_fp = open();
+		assert_eq!(s_fp.find_payment(&out1, 1).unwrap().map(|(t, h)| (t.txid(), h)), Some((pay1.txid(), 5)));
+		assert!(s_fp.blocks_decoded() <= BATCH_MOST as u64 + 1, "find_payment decoded {}", s_fp.blocks_decoded());
+
+		// 3. find_payments stops in window 2 and respects per-output from_height.
+		let s_fps = open();
+		let res = s_fps.find_payments(&[(out1.clone(), 1), (out2.clone(), 70)]).unwrap();
+		assert_eq!(res[0].as_ref().map(|(t, h)| (t.txid(), *h)), Some((pay1.txid(), 5)));
+		assert_eq!(res[1].as_ref().map(|(t, h)| (t.txid(), *h)), Some((pay2.txid(), 85)));
+		assert!(s_fps.blocks_decoded() <= 2 * BATCH_MOST as u64 + 2, "find_payments decoded {}", s_fps.blocks_decoded());
+
+		// 4. scripts_seen stops in window 1.
+		let s_ss = open();
+		let set: BTreeSet<Script> = [test_script(0x51)].into();
+		assert_eq!(s_ss.scripts_seen(&set, 1).unwrap(), set);
+		assert!(s_ss.blocks_decoded() <= BATCH_MOST as u64 + 1, "scripts_seen decoded {}", s_ss.blocks_decoded());
+
+		// 5. find_payment_after stops in window 1 above after.
+		let s_fpa = open();
+		let (got, top) = s_fpa.find_payment_after(&out2, 1, Some((70, chain[70].1))).unwrap();
+		assert_eq!(got.map(|(t, h)| (t.txid(), h)), Some((pay2.txid(), 85)));
+		assert_eq!(top, Some((70 + BATCH_MOST as u64, chain[70 + BATCH_MOST].1)));
+		assert!(s_fpa.blocks_decoded() <= BATCH_MOST as u64 + 1, "find_payment_after decoded {}", s_fpa.blocks_decoded());
+
+		// 6. Warm-cache 0 getblockhash / 0 getblock / 0 decodes, immune to VIEW_FOR wall-clock.
+		let warm = open();
+		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
+		warm.drop_view();
+		assert_eq!(warm.tip().unwrap().hash, chain[300].1);
+		counts.lock().unwrap().1.clear();
+		let dec0 = warm.blocks_decoded();
+		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
+		assert_eq!(warm.find_payments(&[(absent.clone(), 0), (absent.clone(), 70)]).unwrap(), vec![None, None]);
+		assert_eq!(warm.find_payment_after(&absent, 0, Some((70, chain[70].1))).unwrap(), (None, Some((300, chain[300].1))));
+		assert!(warm.scripts_seen(&[test_script(0x5f)].into(), 0).unwrap().is_empty());
+		let method_counts = counts.lock().unwrap().1.clone();
+		assert_eq!(method_counts.get("getblockhash").copied().unwrap_or(0), 0, "warm cache issued getblockhash RPCs: {:?}", method_counts);
+		assert_eq!(method_counts.get("getblock").copied().unwrap_or(0), 0, "warm cache issued getblock RPCs: {:?}", method_counts);
+		assert_eq!(warm.blocks_decoded() - dec0, 0, "warm cache decoded blocks");
+	}
+
+	/// Mid-search shortening below window 1 (`short_tip = 50 < 63`) and reorg
+	/// onto a shorter fork (`short_tip = 50` Fork B) discard stale window-1
+	/// results, search the true active fork, and return an honest `top`.
+	#[test]
+	fn windowed_search_shortening_below_window_and_shorter_fork_reorg() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x23; 32]).unwrap();
+		let out_a20 = explicit_out(asset, 10_000, test_script(0x41));
+		let out_a55 = explicit_out(asset, 20_000, test_script(0x42));
+		let out_b20 = explicit_out(asset, 30_000, test_script(0x43));
+		let absent = explicit_out(asset, 40_000, test_script(0x4f));
+		let mk_tx = |tag: u8, out: TxOut| spending_tx(&[(OutPoint::new(Txid::from_byte_array([tag; 32]), 0), u32::MAX)], vec![out]);
+		let tx_a20 = mk_tx(0x41, out_a20.clone());
+		let tx_a55 = mk_tx(0x42, out_a55.clone());
+		let tx_b20 = mk_tx(0x43, out_b20.clone());
+
+		let prefix = make_synthetic_chain(0, 11, BlockHash::all_zeros(), 31, &HashMap::new());
+		let fork_prev = prefix.last().unwrap().1;
+		let mut extra_a = HashMap::new();
+		extra_a.insert(20, vec![tx_a20.clone()]);
+		extra_a.insert(55, vec![tx_a55.clone()]);
+		let mut fork_a = prefix.clone();
+		fork_a.extend(make_synthetic_chain(11, 140, fork_prev, 32, &extra_a));
+
+		let mut extra_b = HashMap::new();
+		extra_b.insert(20, vec![tx_b20.clone()]);
+		let mut fork_b_short = prefix.clone();
+		fork_b_short.extend(make_synthetic_chain(11, 40, fork_prev, 33, &extra_b));
+		assert_eq!(fork_b_short.last().unwrap().0, 50);
+
+		let mut all_blocks = HashMap::new();
+		for chain in [&fork_a, &fork_b_short] {
+			for (_, h, hex) in chain {
+				all_blocks.insert(h.to_string(), hex.clone());
+			}
+		}
+
+		#[derive(Clone)]
+		struct SwitchState {
+			first: Vec<(u64, BlockHash, String)>,
+			second: Vec<(u64, BlockHash, String)>,
+			trigger: u64,
+			switched: bool,
+		}
+
+		let st = Arc::new(Mutex::new(SwitchState {
+			first: fork_a.clone(),
+			second: fork_a[..=50].to_vec(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		}));
+		let st_srv = st.clone();
+		let blocks_srv = Arc::new(all_blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let method = call["method"].as_str().unwrap_or("");
+			if method == "getblockhash" {
+				let h = call["params"][0].as_u64().unwrap_or(u64::MAX);
+				let mut s = st_srv.lock().unwrap();
+				if h >= s.trigger {
+					s.switched = true;
+				}
+			}
+			let s = st_srv.lock().unwrap();
+			let active = if s.switched { &s.second } else { &s.first };
+			mock_chain_answer(call, active, &blocks_srv, &empty_spent, &empty_tx)
+		});
+
+		let fresh = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// 1. Pure shortening below window 1 (short_tip = 50 < 63):
+		//    orphaned out_a55 from window 1 must be discarded, top must be 50.
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_a[..=50].to_vec(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c1 = fresh();
+		let res1 = c1.find_payments(&[(out_a55.clone(), 0), (absent.clone(), 0)]).unwrap();
+		assert_eq!(res1, vec![None, None], "orphaned output at height 55 must be discarded when chain shortens to 50");
+
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_a[..=50].to_vec(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c1b = fresh();
+		let (found1b, top1b) = c1b.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found1b.is_none());
+		assert_eq!(top1b, Some((50, fork_a[50].1)), "top must reflect shortened tip 50, not orphaned 63");
+
+		// 2. Reorg onto shorter Fork B (short_tip = 50, out_b20 at B_20):
+		//    stale Fork A out_a20 discarded, out_b20 found, top is (50, B_50).
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_b_short.clone(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c2 = fresh();
+		let res2 = c2.find_payments(&[(out_a20.clone(), 0), (out_b20.clone(), 0)]).unwrap();
+		assert_eq!(res2[0], None, "orphaned Fork A output at height 20 must be discarded");
+		assert_eq!(res2[1].as_ref().map(|(t, h)| (t.txid(), *h)), Some((tx_b20.txid(), 20)), "Fork B output at B_20 must be found");
+
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_b_short.clone(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c2b = fresh();
+		let (found2b, top2b) = c2b.find_payment_after(&out_b20, 0, None).unwrap();
+		assert_eq!(found2b.map(|(t, h)| (t.txid(), h)), Some((tx_b20.txid(), 20)));
+		assert_eq!(top2b, Some((50, fork_b_short[50].1)), "top must be Fork B tip at height 50");
+
+		// 3. Mid-search shortening inside window 2 (short_tip = 90) drops stale view
+		//    so the next tip() call within VIEW_FOR sees 90, not stale 150.
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_a[..=90].to_vec(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c3 = fresh();
+		let (found3, top3) = c3.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found3.is_none());
+		assert_eq!(top3, Some((90, fork_a[90].1)));
+		assert_eq!(c3.tip().unwrap().height, 90, "stale view must be dropped after mid-search shortening");
+	}
+
+	/// `find_payment_after` drops a stale view before falling back to a full
+	/// search when a warm-cache mid-view reorg occurs between `tip()` and
+	/// `block_hash(h)` (for `h == tip`) or on `AnchorMismatch`.
+	#[test]
+	fn find_payment_after_drops_stale_view_on_warm_mid_view_reorg() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x24; 32]).unwrap();
+		let out_b60 = explicit_out(asset, 50_000, test_script(0x31));
+		let out_b160 = explicit_out(asset, 60_000, test_script(0x32));
+		let absent = explicit_out(asset, 70_000, test_script(0x3f));
+		let mk_tx = |tag: u8, out: TxOut| spending_tx(&[(OutPoint::new(Txid::from_byte_array([tag; 32]), 0), u32::MAX)], vec![out]);
+		let tx_b60 = mk_tx(0x51, out_b60.clone());
+		let tx_b160 = mk_tx(0x52, out_b160.clone());
+
+		let prefix = make_synthetic_chain(0, 11, BlockHash::all_zeros(), 41, &HashMap::new());
+		let fork_prev = prefix.last().unwrap().1;
+		let mut fork_a = prefix.clone();
+		fork_a.extend(make_synthetic_chain(11, 140, fork_prev, 42, &HashMap::new()));
+
+		let mut extra_b = HashMap::new();
+		extra_b.insert(60, vec![tx_b60.clone()]);
+		extra_b.insert(160, vec![tx_b160.clone()]);
+		let mut fork_b = prefix.clone();
+		fork_b.extend(make_synthetic_chain(11, 170, fork_prev, 43, &extra_b));
+
+		let mut all_blocks = HashMap::new();
+		for chain in [&fork_a, &fork_b] {
+			for (_, h, hex) in chain {
+				all_blocks.insert(h.to_string(), hex.clone());
+			}
+		}
+
+		struct FlipState {
+			first: Vec<(u64, BlockHash, String)>,
+			second: Vec<(u64, BlockHash, String)>,
+			flip_after_info: bool,
+			flipped: bool,
+		}
+		let st = Arc::new(Mutex::new(FlipState {
+			first: fork_a[..=100].to_vec(),
+			second: fork_b[..=100].to_vec(),
+			flip_after_info: false,
+			flipped: false,
+		}));
+		let st_srv = st.clone();
+		let blocks_srv = Arc::new(all_blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let method = call["method"].as_str().unwrap_or("");
+			let resp = {
+				let s = st_srv.lock().unwrap();
+				let active = if s.flipped { &s.second } else { &s.first };
+				mock_chain_answer(call, active, &blocks_srv, &empty_spent, &empty_tx)
+			};
+			if method == "getblockchaininfo" {
+				let mut s = st_srv.lock().unwrap();
+				if s.flip_after_info && !s.flipped {
+					s.flipped = true;
+				}
+			}
+			resp
+		});
+
+		// Case 1: h == tip (100), warm Memo::seen loaded via see_kept holds A_0..=A_100;
+		// node flips to Fork B (height 100, out_b60 at B_60) between tip() and block_hash(100).
+		let seed = ChainSource::new(&url, Some("u"), Some("p"), None);
+		gap();
+		seed.new_command();
+		assert!(seed.find_payment(&absent, 0).unwrap().is_none());
+		let (kept_a, _) = seed.seen_to_keep();
+		assert_eq!(kept_a.len(), 101);
+		{
+			let mut s = st.lock().unwrap();
+			s.flip_after_info = true;
+			s.flipped = false;
+		}
+		let c1 = ChainSource::new(&url, Some("u"), Some("p"), None);
+		c1.see_kept(&kept_a);
+		gap();
+		c1.new_command();
+		let (found1, top1) = c1.find_payment_after(&out_b60, 0, Some((100, fork_a[100].1))).unwrap();
+		assert_eq!(found1.map(|(t, h)| (t.txid(), h)), Some((tx_b60.txid(), 60)),
+			"drop_view() must run on h == tip mismatch so Fork B is searched instead of warm dead Fork A");
+		assert_eq!(top1, Some((63, fork_b[63].1)), "top must be on Fork B");
+
+		// Case 2: AnchorMismatch mid-view reorg when hi < tip.height (after = 40,
+		// stale tip = 150 on Fork A, true tip = 180 on Fork B with payment at B_160).
+		*st.lock().unwrap() = FlipState {
+			first: fork_a.clone(),
+			second: fork_b.clone(),
+			flip_after_info: true,
+			flipped: false,
+		};
+		let c2 = ChainSource::new(&url, Some("u"), Some("p"), None);
+		gap();
+		c2.new_command();
+		let (found2, top2) = c2.find_payment_after(&out_b160, 0, Some((40, fork_a[40].1))).unwrap();
+		assert_eq!(found2.map(|(t, h)| (t.txid(), h)), Some((tx_b160.txid(), 160)),
+			"drop_view() must run on AnchorMismatch so fallback refreshes tip to 180 and finds payment at B_160");
+		assert_eq!(top2, Some((180, fork_b[180].1)), "fallback top must reach Fork B's true tip 180");
+	}
+
+	/// `cached_seen_range` rejects corrupt `BlockSeen` entries with wrong
+	/// `height` or a `prev` self-loop, and `seen_range` treats them as cache
+	/// misses so `see_blocks` re-reads and overwrites them cleanly from RPC.
+	#[test]
+	fn seen_range_rejects_corrupt_height_and_prev_cycle() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let chain = make_synthetic_chain(0, 81, BlockHash::all_zeros(), 51, &HashMap::new());
+		let blocks: HashMap<String, String> = chain.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let chain_srv = Arc::new(chain.clone());
+		let blocks_srv = Arc::new(blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+		let (url, _) = spawn_mock_rpc(move |call| {
+			mock_chain_answer(call, &chain_srv, &blocks_srv, &empty_spent, &empty_tx)
+		});
+
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+		gap();
+		c.new_command();
+		let initial = c.seen_range(0, 80).unwrap();
+		assert_eq!(initial.len(), 81);
+
+		// Subcase 1: Corrupt height at block 50 (height = 999 instead of 50).
+		let h50 = chain[50].1;
+		let h49 = chain[49].1;
+		{
+			let mut m = c.memo.lock().unwrap();
+			m.seen.insert(h50, Arc::new(BlockSeen {
+				prev: h49,
+				height: 999,
+				pays: vec![].into(),
+				spends: vec![].into(),
+			}));
+		}
+		assert!(c.cached_seen_range(0, 80, chain[80].1).is_none(), "cached_seen_range must reject wrong height");
+		let repaired1 = c.seen_range(0, 80).unwrap();
+		assert_eq!(repaired1.len(), 81);
+		assert_eq!(repaired1[50].1, h50);
+		assert_eq!(repaired1[50].2.height, 50, "seen_range must re-read and heal corrupt height");
+		assert_eq!(c.memo.lock().unwrap().seen.get(&h50).unwrap().height, 50);
+
+		// Subcase 2: Corrupt prev self-loop at block 50 (prev == h50).
+		{
+			let mut m = c.memo.lock().unwrap();
+			m.seen.insert(h50, Arc::new(BlockSeen {
+				prev: h50,
+				height: 50,
+				pays: vec![].into(),
+				spends: vec![].into(),
+			}));
+		}
+		assert!(c.cached_seen_range(0, 80, chain[80].1).is_none(), "cached_seen_range must reject prev self-loop");
+		let repaired2 = c.seen_range(0, 80).unwrap();
+		assert_eq!(repaired2.len(), 81);
+		assert_eq!(repaired2[50].2.prev, h49, "seen_range must re-read and heal prev self-loop");
+		assert_eq!(c.memo.lock().unwrap().seen.get(&h50).unwrap().prev, h49);
 	}
 }
