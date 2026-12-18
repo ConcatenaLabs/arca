@@ -818,6 +818,9 @@ impl Wallet {
 		let settling = self.settle_asked()?;
 		let mut out = vec![];
 		for row in self.store.coins_in_states(&["live", "given", "pending"])?.into_iter().filter(|c| c.asset == asset.to_string()) {
+			if self.channel_worth(&row)?.is_some() {
+				continue;
+			}
 			if elsewhere.contains(&row.leaf_id) {
 				out.push((row.leaf_id.clone(), row.value, "given up by another device of this wallet, in a round that is not final yet"));
 				continue;
@@ -825,7 +828,7 @@ impl Wallet {
 			if row.expiry != u32::MAX && now + WalletPolicy::EXIT_DEADLINE as u64 >= row.expiry as u64 {
 				continue;
 			}
-			if planned.contains(&row.leaf_id) || super::resting::is_order_coin(&row) || self.channel_worth(&row)?.is_some() {
+			if planned.contains(&row.leaf_id) || super::resting::is_order_coin(&row) {
 				continue;
 			}
 			let hops = Self::record_of(&row).map(|r| super::wallet::record_hops(&r)).unwrap_or(0);
@@ -871,7 +874,7 @@ impl Wallet {
 	/// coins it may take now does not cover, needing `need`, when the coins
 	/// [`Self::round_first`] names would: `None` when they would not.
 	pub(crate) fn settle_first_of(&self, asset: AssetId, live: u64, need: u64, held: Vec<(String, u64, &'static str)>) -> Option<Error> {
-		let more: u64 = held.iter().map(|(_, v, _)| *v).sum();
+		let more: u64 = held.iter().fold(0u64, |acc, (_, v, _)| acc.saturating_add(*v));
 		let mut whys: Vec<&str> = held.iter().map(|(_, _, w)| *w).collect();
 		whys.dedup();
 		whys.sort();
