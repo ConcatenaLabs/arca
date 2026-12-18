@@ -120,6 +120,13 @@ impl Margins {
 		MARGIN_HEADROOM.min(self.max_multiple).max(1)
 	}
 
+	/// Whether a no-change margin `margin` stays within the operator's most
+	/// for a no-change transaction whose margin is `exact`
+	/// (`exact * max_multiple / headroom`).
+	fn within_most(&self, margin: u64, exact: u64) -> bool {
+		(margin as u128) * (self.headroom() as u128) <= (exact as u128) * (self.max_multiple as u128)
+	}
+
 	/// The most a taker adds to a swap's margin in the asset the maker gives
 	/// ([`Wallet::swap_top_up`]): the wallet's headroom times what the
 	/// taker's coins beyond its first add to the operator's least, for a
@@ -957,7 +964,8 @@ impl Wallet {
 	/// well — cannot make as asked, with what it can pay now.
 	/// For each first `k` of either order whose margins are within the
 	/// wallet's bound: `all` is what they hold less the margins of a payment
-	/// taking them all (that exact amount pays, with no change), and `most`
+	/// taking them all (that exact amount pays, with no change, when its
+	/// margin stays within the operator's no-change maximum), and `most`
 	/// that less the operator's smallest leaf, below which every amount pays
 	/// (the selection takes coins until the change is none or at least the
 	/// smallest leaf and the margins are within the bound, and these `k`
@@ -968,7 +976,8 @@ impl Wallet {
 	fn short(&self, asset: AssetId, chosen: &[In], alt: Option<&[In]>, others: &[ExplicitOutput], pays_margin: bool, other_inputs: usize,
 		margins: &Margins, min_leaf: u64, live: Option<u64>, message: String, margin_all: u64) -> Result<Error, Error>
 	{
-		let mut best: Option<(u64, u64)> = None;
+		let mut best_most: Option<u64> = None;
+		let mut best_all: Option<u64> = None;
 		for seq in std::iter::once(chosen).chain(alt) {
 			for k in 1..=seq.len() {
 				let set = &seq[..k];
@@ -985,11 +994,15 @@ impl Wallet {
 				}
 				let whole = kept.saturating_sub(margin);
 				let upto = whole.saturating_sub(min_leaf);
-				best = Some(match best { Some((u, a)) => (u.max(upto), a.max(whole)), None => (upto, whole) });
+				best_most = Some(best_most.map_or(upto, |u| u.max(upto)));
+				let exact = if pays_margin { self.reassignment_margin(&all, others, margins)? } else { 0 };
+				if margins.within_most(margin, exact) {
+					best_all = Some(best_all.map_or(whole, |a| a.max(whole)));
+				}
 			}
 		}
-		Ok(match best {
-			Some((most, all)) => Error::Short { asset: asset.to_string(), most, all: Some(all), live, message },
+		Ok(match best_most {
+			Some(most) => Error::Short { asset: asset.to_string(), most, all: best_all.filter(|&a| a >= most), live, message },
 			None => match self.margins_within_bound(chosen, margin_all, asset) {
 				Err(e) => e,
 				Ok(()) => Error::Refused(message),
@@ -999,11 +1012,12 @@ impl Wallet {
 
 	/// Selects up to `cap` usable coins from `ordered` (in order) to pay
 	/// `paid` into `others` within the wallet's margin bound. When a prefix
-	/// covers `paid` with valid change (`0` or at least `min_leaf`) but its
-	/// margins exceed the bound, each coin in `ordered` is tried alone via
-	/// [`Self::pays_alone`] once before the prefix continues growing up to
-	/// `cap`, so a larger single coin pays with one input when it can, and
-	/// combining coins still succeeds when no single coin does.
+	/// covers `paid` with valid change (`0` within the operator's no-change
+	/// maximum, or at least `min_leaf`) but its margins exceed the bound, each
+	/// coin in `ordered` is tried alone via [`Self::pays_alone`] once before
+	/// the prefix continues growing up to `cap`, so a larger single coin pays
+	/// with one input when it can, and combining coins still succeeds when no
+	/// single coin does.
 	#[allow(clippy::too_many_arguments)]
 	fn select_in_order(&self, ordered: &[In], cap: usize, asset: AssetId, paid: u64, others: &[ExplicitOutput], pays_margin: bool,
 		min_leaf: u64, other_inputs: usize, margins: &Margins) -> Result<Selected, Error>
@@ -1012,6 +1026,7 @@ impl Wallet {
 		// The reassignment's margin with every coin chosen so far.
 		let mut margin = 0;
 		let mut bound_refusal: Option<Error> = None;
+		let mut covered = false;
 		let mut tried_alone = false;
 		for c in ordered {
 			if chosen.len() >= cap {
@@ -1032,9 +1047,18 @@ impl Wallet {
 				all.push(&chosen[0].coin);
 			}
 			margin = if pays_margin { self.reassignment_margin(&all, &outs, margins)? } else { 0 };
-			if kept >= paid + margin {
-				let change = kept - paid - margin;
-				if change > 0 && change < min_leaf {
+			let need = paid.checked_add(margin)
+				.ok_or_else(|| Error::Refused("payment amount overflows".into()))?;
+			if kept >= need {
+				covered = true;
+				let change = kept - need;
+				let invalid_change = if change == 0 {
+					let exact = if pays_margin { self.reassignment_margin(&all, others, margins)? } else { 0 };
+					!margins.within_most(margin, exact)
+				} else {
+					change < min_leaf
+				};
+				if invalid_change {
 					if chosen.len() < cap {
 						continue;
 					}
@@ -1058,7 +1082,7 @@ impl Wallet {
 				}
 			}
 		}
-		Ok(Selected::Unsatisfied { chosen, margin, bound_refusal })
+		Ok(Selected::Unsatisfied { chosen, margin, bound_refusal, covered })
 	}
 
 	/// `c` alone paying `paid` into `others` (with `other_inputs` inputs of
@@ -1097,8 +1121,7 @@ impl Wallet {
 		// a remainder within that goes into the margin (#711).
 		let left = kept - paid;
 		let (exact, with_change) = (margin_with(false)?, margin_with(true)?);
-		let headroom = MARGIN_HEADROOM.min(margins.max_multiple).max(1);
-		let within_most = (left as u128) * (headroom as u128) <= (exact as u128) * (margins.max_multiple as u128);
+		let within_most = margins.within_most(left, exact);
 		let (margin, change) = if left < exact {
 			return Ok(None);
 		} else if left <= with_change && within_most {
@@ -1205,14 +1228,23 @@ impl Wallet {
 		}
 	}
 
-	/// [`Self::choose`] from the coins live now. With `fit` (a swap, or a
-	/// payment over Lightning), no coin
-	/// at the operator's depth limit is taken (its spend could only be
-	/// refused, after the other side signed), and each coin [`fit_order`]
-	/// names is tried alone first, with its real margins: the first whose
-	/// change is none or at least the smallest leaf, and whose margins are
-	/// within the wallet's bound, pays. Only when none does are the coins
-	/// taken as a payment takes them.
+	/// [`Self::choose`] from the coins live now. No coin at the operator's
+	/// depth limit is taken (its spend would exceed the limit and be refused),
+	/// and for a lock only coins with room for its claim or refund are taken.
+	/// With `fit` (a swap, or a payment over Lightning), each coin
+	/// [`fit_order`] names is tried alone first, with its real margins: the
+	/// first whose change is none or at least the smallest leaf, and whose
+	/// margins are within the wallet's bound, pays. Otherwise, or when none
+	/// does, [`Self::select_in_order`] walks the coins expiry-first (or
+	/// largest-first when more than a transfer's input cap are held): when a
+	/// prefix covers the payment with valid change but its margins exceed the
+	/// wallet's bound, each candidate is tried alone once via
+	/// [`Self::pays_alone`] before the prefix continues growing up to the cap;
+	/// if expiry-first finds no in-bound choice, a second largest-first pass
+	/// is tried so larger coins behind smaller crumbs still pay within the
+	/// bound. When neither pass succeeds and no live prefix stays within the
+	/// bound, coins waiting for a round ([`Self::round_first`]) are checked
+	/// before returning a bound-only refusal.
 	/// Only coins the other side can read are taken (`reads`): for a side
 	/// that reads only the first coin record format, no coin whose record is
 	/// of the second (its past holds a checkpoint with its owner's exit); for
@@ -1256,11 +1288,11 @@ impl Wallet {
 		if candidates.len() > cap {
 			candidates.sort_by_key(|b| std::cmp::Reverse(b.coin.value));
 		}
-		let (chosen, margin, mut bound_refusal) = match self.select_in_order(
+		let (chosen, margin, mut bound_refusal, mut covered) = match self.select_in_order(
 			&candidates, cap, asset, paid, others, pays_margin, min_leaf, other_inputs, &margins,
 		)? {
 			Selected::Paid(inputs, margin, change) => return Ok((inputs, margin, change)),
-			Selected::Unsatisfied { chosen, margin, bound_refusal } => (chosen, margin, bound_refusal),
+			Selected::Unsatisfied { chosen, margin, bound_refusal, covered } => (chosen, margin, bound_refusal, covered),
 		};
 		// When expiry-first selection finds no valid choice within the margin
 		// bound, try largest-first so larger coins behind smaller crumbs still
@@ -1275,27 +1307,40 @@ impl Wallet {
 				&by_value, cap, asset, paid, others, pays_margin, min_leaf, other_inputs, &margins,
 			)? {
 				Selected::Paid(inputs, margin, change) => return Ok((inputs, margin, change)),
-				Selected::Unsatisfied { chosen: alt_chosen, bound_refusal: alt_bound, .. } => {
+				Selected::Unsatisfied { chosen: alt_chosen, bound_refusal: alt_bound, covered: alt_covered, .. } => {
 					if bound_refusal.is_none() {
 						bound_refusal = alt_bound;
 					}
+					covered |= alt_covered;
 					Some(alt_chosen)
 				},
 			}
 		};
 		let kept: u64 = chosen.iter().map(|i| i.checkpoint_value).sum();
-		if kept >= paid + margin {
-			let change = kept - paid - margin;
-			let message = if let Some(err) = bound_refusal.filter(|_| change == 0 || change >= min_leaf) {
+		let need = paid.checked_add(margin)
+			.ok_or_else(|| Error::Refused("payment amount overflows".into()))?;
+		if covered || kept >= need {
+			let valid_change = kept.checked_sub(need).is_some_and(|change| change == 0 || change >= min_leaf);
+			let use_bound = valid_change || self.margins_within_bound(&chosen, margin, asset).is_err();
+			let message = if let Some(err) = bound_refusal.filter(|_| use_bound) {
 				match err {
 					Error::Refused(m) => m,
 					other => return Err(other),
 				}
+			} else if kept == need {
+				format!("paying with no change would leave a margin above the operator's maximum in asset {}: pay a little less", asset)
 			} else {
 				format!("the change would be below the operator's smallest leaf in asset {} ({} atoms): pay a little less, or \
 					that much more", asset, min_leaf)
 			};
-			return Err(self.short(asset, &chosen, alt.as_deref(), others, pays_margin, other_inputs, &margins, min_leaf, None, message, margin)?);
+			let err = self.short(asset, &chosen, alt.as_deref(), others, pays_margin, other_inputs, &margins, min_leaf, None, message, margin)?;
+			if !matches!(err, Error::Short { .. }) {
+				let held = self.round_first(info, asset, spend, depth_limit(info), reads)?;
+				if let Some(e) = self.settle_first_of(asset, 0, paid.saturating_add(margin), held) {
+					return Err(e);
+				}
+			}
+			return Err(err);
 		}
 		// Coins the wallet holds as its own that pay this only after a round
 		// (at the depth limit, arriving, proceeds for a cross-chain leg, of
@@ -1307,7 +1352,7 @@ impl Wallet {
 		}
 		// Coins an offline-refresh plan names are paid out of round by no
 		// wallet: say so, naming those whose release would cover it.
-		let need = paid + total_live.saturating_sub(kept) + margin;
+		let need = paid.saturating_add(total_live.saturating_sub(kept)).saturating_add(margin);
 		let mut words = format!("the wallet holds {} of asset {} in live coins, and paying {} takes {} with the margins its transactions \
 			leave for their fees", total_live, asset, paid, need);
 		if total_live > kept && chosen.len() >= cap {
@@ -5894,13 +5939,14 @@ mod tests {
 
 	/// Sets up a wallet backed by mock node and operator endpoints holding
 	/// `coins` (`(value, expiry)` pairs) in `asset`, with `floor_per_kvb`,
-	/// optional `depth_limit`, and optional `instant_limit`.
+	/// optional `depth_limit`, optional `instant_limit`, and `max_margin_multiple`.
 	fn margin_bound_fixture(
 		tag: &str,
 		coins: &[(u64, u32)],
 		floor_per_kvb: u64,
 		depth_limit: Option<usize>,
 		instant_limit: Option<u64>,
+		max_margin_multiple: u64,
 	) -> (Wallet, Value, AssetId, AssetId, Vec<String>, std::path::PathBuf) {
 		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
 			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
@@ -5960,7 +6006,7 @@ mod tests {
 					{"asset": want_asset.to_string(), "floor_per_kvb": floor_per_kvb.to_string()},
 				],
 				"margin_multiple": 4,
-				"max_margin_multiple": 25,
+				"max_margin_multiple": max_margin_multiple,
 			},
 			"signer_record": Value::Null,
 		});
@@ -6017,6 +6063,7 @@ mod tests {
 			150,
 			Some(5),
 			None,
+			25,
 		);
 		let (small_id, big_id) = (&ids[0], &ids[1]);
 		// Sanity-check that 30,000 alone exceeds the 1% bound at this floor.
@@ -6080,6 +6127,7 @@ mod tests {
 				150,
 				Some(5),
 				None,
+				25,
 			);
 			let small_id = ids[0].clone();
 			for give in [11_000u64, 15_000] {
@@ -6107,6 +6155,7 @@ mod tests {
 				150,
 				None,
 				Some(1_000_000_000),
+				25,
 			);
 			let small_id = ids[0].clone();
 			let probe = |a: AssetId| ExplicitOutput::new(a, 1, leaf_probe());
@@ -6151,6 +6200,7 @@ mod tests {
 				150,
 				Some(5),
 				None,
+				25,
 			);
 			let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
 			let err = w.send_quote(&req, Some(10_000), Some(asset)).unwrap_err();
@@ -6169,6 +6219,7 @@ mod tests {
 				150,
 				Some(5),
 				None,
+				25,
 			);
 			let margins = Margins::of(&info, asset).unwrap();
 			let spendable = w.spendable(asset, Spend::Pay).unwrap();
@@ -6195,6 +6246,7 @@ mod tests {
 				150,
 				Some(5),
 				None,
+				25,
 			);
 			let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
 			let q = w.send_quote(&req, Some(10_000), Some(asset))
@@ -6207,12 +6259,14 @@ mod tests {
 		{
 			let mut coins = vec![(5_000, 1_900_000_000); 8];
 			coins.push((200_000, 1_850_000_000));
+			assert!(arca_covenant::transfer::MAX_INPUTS >= coins.len());
 			let (mut w, _, asset, _, ids, dir) = margin_bound_fixture(
 				"margin-bound-crumbs-one-big",
 				&coins,
 				150,
 				Some(5),
 				None,
+				25,
 			);
 			let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
 			let q = w.send_quote(&req, Some(10_000), Some(asset))
@@ -6230,12 +6284,14 @@ mod tests {
 			let mut coins = vec![(5_000, 1_900_000_000); 8];
 			coins.push((60_000, 1_850_000_000));
 			coins.push((60_000, 1_850_000_000));
+			assert!(arca_covenant::transfer::MAX_INPUTS >= coins.len());
 			let (mut w, _, asset, _, ids, dir) = margin_bound_fixture(
 				"margin-bound-crumbs-two-mid",
 				&coins,
 				150,
 				Some(5),
 				None,
+				25,
 			);
 			let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
 			let q = w.send_quote(&req, Some(70_000), Some(asset))
@@ -6267,6 +6323,7 @@ mod tests {
 				150,
 				Some(5),
 				None,
+				25,
 			);
 			let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
 			let err = w.send_quote(&req, Some(90_000), Some(asset)).unwrap_err();
@@ -6282,13 +6339,260 @@ mod tests {
 			}
 			let _ = std::fs::remove_dir_all(&dir);
 		}
+
+		// 7. More than MAX_INPUTS coins: > cap triggers upfront largest-first sort
+		//    so two older 60,000 coins behind MAX_INPUTS newer crumbs still pay 70,000
+		//    within 1%, and short() figures all succeed.
+		{
+			let n_crumbs = arca_covenant::transfer::MAX_INPUTS;
+			let mut coins = vec![(5_000, 1_900_000_000); n_crumbs];
+			coins.push((60_000, 1_850_000_000));
+			coins.push((60_000, 1_850_000_000));
+			assert!(coins.len() > arca_covenant::transfer::MAX_INPUTS);
+			let (mut w, _, asset, _, ids, dir) = margin_bound_fixture(
+				"margin-bound-over-cap",
+				&coins,
+				150,
+				Some(5),
+				None,
+				25,
+			);
+			let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
+			let q = w.send_quote(&req, Some(70_000), Some(asset))
+				.unwrap_or_else(|e| panic!(">cap quote refused: {}", e));
+			let ins: Vec<&str> = q["inputs"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+			assert_eq!(ins.len(), 2, "must pick the two 60,000 coins: {:?}", ins);
+			assert!(ins.contains(&ids[n_crumbs].as_str()) && ins.contains(&ids[n_crumbs + 1].as_str()));
+
+			let err = w.send_quote(&req, Some(250_000), Some(asset)).unwrap_err();
+			let (most, all) = match err {
+				Error::Short { most, all: Some(all), .. } => (most, all),
+				other => panic!("expected Error::Short, got {:?}", other),
+			};
+			assert!(most > 100_000 && all > most, "most={} all={}", most, all);
+			for amount in [70_000u64, most - 1, most, all] {
+				w.send_quote(&req, Some(amount), Some(asset))
+					.unwrap_or_else(|e| panic!("send_quote({}) <= most ({}) refused: {}", amount, most, e));
+			}
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// 8. Earlier prefix covers `paid + margin` and sets `bound_refusal`, while
+		//    appending a tiny trailing coin makes `0 < change < min_leaf` or even
+		//    `kept < need` on the final `chosen` (still failing 1% bound):
+		//    `covered` keeps the covered refusal path and `margins_within_bound`
+		//    failure preserves the bound refusal wording over smallest-leaf.
+		{
+			// Probe checkpoint margin on a coin at floor 150, max_margin_multiple 25.
+			let (w0, info0, asset0, _, _, dir0) = margin_bound_fixture(
+				"margin-bound-covered-refusal-probe",
+				&[(80_000, 1_900_000_000)],
+				150,
+				Some(5),
+				None,
+				25,
+			);
+			let m0 = Margins::of(&info0, asset0).unwrap();
+			let sp0 = w0.spendable(asset0, Spend::Pay).unwrap();
+			let cp = w0.checkpoint_margin(&sp0[0].coin, &m0).unwrap();
+			let _ = std::fs::remove_dir_all(&dir0);
+
+			// Trailing coin has checkpoint_value = 1, smaller than the extra
+			// reassignment margin of a 3rd input, so net `kept - margin` drops.
+			let (mut w, info, asset, _, _, dir) = margin_bound_fixture(
+				"margin-bound-covered-refusal",
+				&[(20_000, 1_900_000_000), (80_000, 1_850_000_000), (cp + 1, 1_820_000_000)],
+				150,
+				Some(5),
+				None,
+				25,
+			);
+			let margins = Margins::of(&info, asset).unwrap();
+			let sp = w.spendable(asset, Spend::Pay).unwrap();
+			let kept2 = (sp[0].coin.value - cp) + (sp[1].coin.value - cp);
+			let probe = ExplicitOutput::new(asset, 1, leaf_probe());
+			let reass2 = w.reassignment_margin(&[&sp[0].coin, &sp[1].coin], &[probe.clone(), probe.clone()], &margins).unwrap();
+			let reass3 = w.reassignment_margin(&[&sp[0].coin, &sp[1].coin, &sp[2].coin], &[probe.clone(), probe], &margins).unwrap();
+			assert!(reass3 > reass2 + 1, "3rd input margin must outweigh 1-atom checkpoint_value");
+
+			let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
+			// Case 8a: prefix 2 has change == min_leaf (bound refusal); prefix 3 drops into 0 < change < min_leaf.
+			let paid_sub_min = kept2 - reass2 - 1_000;
+			let err = w.send_quote(&req, Some(paid_sub_min), Some(asset)).unwrap_err();
+			match err {
+				Error::Short { live: None, message, .. } => {
+					assert!(message.contains("above the wallet's bound of"), "8a wrong wording: {}", message);
+					assert!(!message.contains("smallest leaf"), "8a must not blame smallest leaf: {}", message);
+				},
+				other => panic!("8a expected Error::Short with live=None, got {:?}", other),
+			}
+			// Case 8b: prefix 2 has change == 0 (bound refusal); prefix 3 drops to kept < need (`covered` keeps covered path).
+			let paid_exact = kept2 - reass2;
+			let err = w.send_quote(&req, Some(paid_exact), Some(asset)).unwrap_err();
+			match err {
+				Error::Short { live: None, message, .. } => {
+					assert!(message.contains("above the wallet's bound of"), "8b wrong wording: {}", message);
+					assert!(!message.contains("smallest leaf"), "8b must not blame smallest leaf: {}", message);
+				},
+				other => panic!("8b expected Error::Short with live=None, got {:?}", other),
+			}
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+	}
+
+	/// When live coins cover `paid + margin` in raw value but every live prefix
+	/// fails the 1% margin bound, `choose_live` checks `round_first` /
+	/// `settle_first_of` before returning a bound-only refusal so arriving coins
+	/// that cover the payment yield `Error::SettleFirst` for amounts both below
+	/// and above the bound-failing live coin.
+	#[test]
+	fn send_quote_returns_settle_first_when_live_coin_fails_margin_bound_and_arriving_coin_covers() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, _, asset, _, ids, dir) = margin_bound_fixture(
+			"margin-bound-settle-first",
+			&[(30_000, 1_900_000_000), (2_000_000, 1_850_000_000)],
+			150,
+			Some(5),
+			Some(1_000_000_000),
+			25,
+		);
+		// Mark the 2,000,000 coin as arriving (pending finality).
+		w.store.set_coin_state(&ids[1], "pending", "arriving").unwrap();
+		let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
+
+		for amount in [10_000u64, 50_000] {
+			let err = w.send_quote(&req, Some(amount), Some(asset)).unwrap_err();
+			match err {
+				Error::SettleFirst { coins, .. } => {
+					assert!(coins.contains(&ids[1]), "amount {}: expected arriving coin in {:?}", amount, coins);
+				},
+				other => panic!("amount {}: expected Error::SettleFirst, got {:?}", amount, other),
+			}
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Payment amounts near `u64::MAX` where `paid + margin` overflows are
+	/// refused cleanly without wrap-around or panic.
+	#[test]
+	fn choose_refuses_payment_amount_overflow_without_panic_or_wrap() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, info, asset, _, _, dir) = margin_bound_fixture(
+			"margin-bound-u64-overflow",
+			&[(2_000_000, 1_900_000_000)],
+			150,
+			Some(5),
+			None,
+			25,
+		);
+		let margins = Margins::of(&info, asset).unwrap();
+		let spendable = w.spendable(asset, Spend::Pay).unwrap();
+		let probe = ExplicitOutput::new(asset, 1, leaf_probe());
+		let margin = w.reassignment_margin(&[&spendable[0].coin], &[probe.clone(), probe.clone()], &margins).unwrap();
+		assert!(margin > 0);
+
+		let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
+		for amount in [u64::MAX, u64::MAX - margin + 1] {
+			let err = w.send_quote(&req, Some(amount), Some(asset)).unwrap_err();
+			assert!(matches!(err, Error::Refused(_)), "amount {}: expected Error::Refused, got {:?}", amount, err);
+			let direct = w.select_in_order(&spendable, 16, asset, amount, &[probe.clone()], true, 1_000, 0, &margins);
+			assert!(matches!(direct, Err(Error::Refused(_))), "direct select_in_order({}): expected Error::Refused", amount);
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// With `max_margin_multiple = 1`, `select_in_order` never returns an exact
+	/// `change == 0` choice whose `with_change` margin exceeds the operator's
+	/// no-change maximum, and `short()` never advertises `all` for it while
+	/// still advertising `most` (which has a change output).
+	#[test]
+	fn select_in_order_and_short_enforce_no_change_max_margin_multiple() {
+		let _serial = super::super::chain::gap_serial();
+
+		// Single coin: exact `change == 0` with `with_change > exact` must not be
+		// returned or advertised in `short().all`, while `most` still pays.
+		{
+			let (mut w, info, asset, _, _, dir) = margin_bound_fixture(
+				"margin-bound-max-mult-1-single",
+				&[(100_000, 1_900_000_000)],
+				150,
+				Some(5),
+				None,
+				1,
+			);
+			let margins = Margins::of(&info, asset).unwrap();
+			let spendable = w.spendable(asset, Spend::Pay).unwrap();
+			let coin = &spendable[0].coin;
+			let cp = w.checkpoint_margin(coin, &margins).unwrap();
+			let kept = coin.value - cp;
+			let probe = ExplicitOutput::new(asset, 1, leaf_probe());
+			let exact = w.reassignment_margin(&[coin], &[probe.clone()], &margins).unwrap();
+			let with_change = w.reassignment_margin(&[coin], &[probe.clone(), probe.clone()], &margins).unwrap();
+			assert!(with_change > exact, "with_change ({}) must exceed exact ({})", with_change, exact);
+
+			let exact_paid = kept - with_change;
+			let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
+
+			// Exact zero-change amount must be refused (not returned with margin > exact).
+			let err = w.send_quote(&req, Some(exact_paid), Some(asset)).unwrap_err();
+			match err {
+				Error::Short { most, all, .. } => {
+					assert_eq!(all, None, "must not advertise invalid no-change exact all");
+					assert_eq!(most, exact_paid - 1_000);
+					w.send_quote(&req, Some(most), Some(asset))
+						.unwrap_or_else(|e| panic!("send_quote(most={}) refused: {}", most, e));
+				},
+				other => panic!("expected Error::Short with all=None, got {:?}", other),
+			}
+
+			// Over-balance quote must also withhold `all` and advertise valid `most`.
+			let over = w.send_quote(&req, Some(200_000), Some(asset)).unwrap_err();
+			match over {
+				Error::Short { most, all, .. } => {
+					assert_eq!(all, None, "short() must not advertise invalid exact all");
+					assert_eq!(most, exact_paid - 1_000);
+					let q = w.send_quote(&req, Some(most), Some(asset))
+						.unwrap_or_else(|e| panic!("send_quote(most={}) refused: {}", most, e));
+					assert_eq!(q["change"].as_str(), Some("1000"));
+				},
+				other => panic!("expected Error::Short with all=None, got {:?}", other),
+			}
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// Two coins: when coin 0 hits invalid `change == 0`, selection continues to
+		// include coin 1 so the transfer carries a valid change output.
+		{
+			let (mut w, info, asset, _, _, dir) = margin_bound_fixture(
+				"margin-bound-max-mult-1-two",
+				&[(100_000, 1_900_000_000), (100_000, 1_850_000_000)],
+				150,
+				Some(5),
+				None,
+				1,
+			);
+			let margins = Margins::of(&info, asset).unwrap();
+			let spendable = w.spendable(asset, Spend::Pay).unwrap();
+			let coin = &spendable[0].coin;
+			let cp = w.checkpoint_margin(coin, &margins).unwrap();
+			let probe = ExplicitOutput::new(asset, 1, leaf_probe());
+			let with_change = w.reassignment_margin(&[coin], &[probe.clone(), probe.clone()], &margins).unwrap();
+			let exact_paid = coin.value - cp - with_change;
+			let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
+
+			let q = w.send_quote(&req, Some(exact_paid), Some(asset))
+				.unwrap_or_else(|e| panic!("two-coin quote refused: {}", e));
+			assert_eq!(q["inputs"].as_array().unwrap().len(), 2, "must add second coin for change output");
+			assert!(q["change"].as_str().is_some(), "must have a change output");
+			let _ = std::fs::remove_dir_all(&dir);
+		}
 	}
 }
 
 /// The outcome of a single ordered pass in [`Wallet::select_in_order`].
 enum Selected {
 	Paid(Vec<In>, u64, u64),
-	Unsatisfied { chosen: Vec<In>, margin: u64, bound_refusal: Option<Error> },
+	Unsatisfied { chosen: Vec<In>, margin: u64, bound_refusal: Option<Error>, covered: bool },
 }
 
 /// A payment to a receive request as [`Wallet::send`] makes it: the
