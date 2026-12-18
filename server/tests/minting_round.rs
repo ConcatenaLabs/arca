@@ -5,7 +5,7 @@
 //! such a round first, and the round is then lost. So the operator's half of
 //! its forfeits is not asked of the signer while the round is only in the
 //! mempool (`Store::round_wakes_fill` is `false`, so `Forfeits::fill_unsigned`
-//! waits for a block): a coin whose forfeit the signer co-signed is
+//! waits for finality): a coin whose forfeit the signer co-signed is
 //! never run again once its round is lost.
 //!
 //! No sweep, anchor depth 0, checkpoint exit off, on a plain anchored chain
@@ -21,7 +21,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use elements::hashes::Hash;
 use elements::{AssetId, AssetIssuance, ContractHash, OutPoint, Transaction};
@@ -169,14 +169,11 @@ async fn an_armed_limiter_kills_a_held_minting_round_and_its_refresh_runs_again(
 	r.server.rounds.pass().await.unwrap();
 	assert!(node::in_mempool(&r.rt, &round.txid()), "the round went to the node");
 	assert_eq!(r.server.forfeits.fill_unsigned().await.unwrap(), 0,
-		"a minting round in the mempool waits for a block before co-signing forfeits");
-	let out = Instant::now();
-	let mut fc = r.server.store.forfeit_count(&id, row.round_id).await.unwrap();
-	while fc.1 == 0 && out.elapsed() < Duration::from_secs(3) {
-		tokio::time::sleep(Duration::from_millis(50)).await;
-		fc = r.server.store.forfeit_count(&id, row.round_id).await.unwrap();
-	}
-	println!("{} ms after the round went to the node: forfeits (inputs, whole, without) {:?}", out.elapsed().as_millis(), fc);
+		"a minting round in the mempool waits for finality before co-signing forfeits");
+	tokio::task::yield_now().await;
+	let fc = r.server.store.forfeit_count(&id, row.round_id).await.unwrap();
+	println!("after the round went to the node: forfeits (inputs, whole, without) {:?}", fc);
+	assert_eq!(fc.1, 0, "the operator's half stays unsigned while the minting round is only in the mempool");
 
 	// The arm: the limiter's coin spent by the brake, in a block.
 	let req = json!({

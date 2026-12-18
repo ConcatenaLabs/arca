@@ -331,8 +331,8 @@ async fn a_round_fills_two_orders_and_pays_takers_as_leaves() {
 	assert_eq!(built.len(), 1, "one fill round of X");
 	let b = &built[0];
 	let tx = b.tx.clone();
-	// A fill round's forfeits wait until the round is in a block, never while
-	// it is only in the mempool.
+	// A fill round's forfeits wait until the round is final, never while
+	// it is only in the mempool or an unfinalised block.
 	let row = r.server.store.round_by_txid(&tx.txid().to_byte_array()).await.unwrap().unwrap();
 	assert!(!r.server.store.round_wakes_fill(row.round_id).await.unwrap(), "a fill round does not wake the mempool fill");
 	print_round(&r, &tx, &[(at1, &o1), (at2, &o2)]);
@@ -491,7 +491,7 @@ async fn the_covenant_refuses_a_wrong_round_in_a_block_and_an_order_taken_after_
 	// leave every forfeit unsigned so an order race never bars unaffected
 	// takers from running again.
 	assert_eq!(r.server.forfeits.fill_unsigned().await.unwrap(), 0,
-		"a fill round in the mempool does not co-sign forfeits before it is in a block");
+		"a fill round in the mempool does not co-sign forfeits before it is final");
 	assert_eq!(r.server.store.forfeit_count(&id3, second_id).await.unwrap().1, 0, "taker 3's forfeit stays unsigned in mempool");
 	assert_eq!(r.server.store.forfeit_count(&id4, second_id).await.unwrap().1, 0, "taker 4's forfeit stays unsigned in mempool");
 	let outsider = outside_fill(&mut r, &o4, at4, 400_000);
@@ -522,7 +522,7 @@ async fn the_covenant_refuses_a_wrong_round_in_a_block_and_an_order_taken_after_
 	check_rule(&again, &[(at3, &o3, 600_000, 499_500)], &[2]);
 	broadcast_after(&r, &again.txid(), &[(&id3, &c3, &[b3.clone()], &k3, &n3)]).await;
 	assert_eq!(r.server.forfeits.fill_unsigned().await.unwrap(), 0,
-		"the replacement fill round waits for a block before co-signing forfeits");
+		"the replacement fill round waits for finality before co-signing forfeits");
 	assert_eq!(r.server.store.forfeit_count(&id3, again_id).await.unwrap().1, 0);
 	let st4 = status(&r, &id4);
 	println!("taker 4's take: {} — {}", st4["state"], st4["void_reason"]);
@@ -533,12 +533,32 @@ async fn the_covenant_refuses_a_wrong_round_in_a_block_and_an_order_taken_after_
 	// up, its owner's on the chain, as for any participation of a lost round.
 	assert_eq!(st4["inputs"][0]["returned"], false, "its coin stays given up, its owner's on the chain");
 	assert_eq!(status(&r, &id3)["attempt"], 1, "taker 3's take runs again");
+	// Mined into a block at anchor depth 1 (below anchor_depth 2): in a block
+	// but not yet final, so forfeits must remain unsigned.
 	r.produce().await;
+	tokio::task::block_in_place(|| {
+		r.rt.mine_parent(1).unwrap();
+		r.rt.anchor_to_parent_tip().unwrap();
+	});
+	r.synced().await;
+	r.server.rounds.pass().await.unwrap();
+	let fin = r.server.finality.status(&again.txid()).await.unwrap();
+	assert!(fin.in_chain() && !fin.is_final(), "fill round at depth 1 is in a block but not final: {:?}", fin);
+	assert_eq!(r.server.forfeits.fill_unsigned().await.unwrap(), 0,
+		"a fill round in a block at depth 1 (not final) does not co-sign forfeits");
+	assert_eq!(r.server.store.forfeit_count(&id3, again_id).await.unwrap().1, 0,
+		"taker 3's forfeit stays unsigned while the fill round is not final");
+	// Buried to final: transitioning Broadcast -> Final wakes fill_due and
+	// co-signs the forfeit automatically without waiting for the minute timer.
 	r.bury().await;
+	r.synced().await;
 	round_final(&r, &again.txid()).await;
-	let _ = r.server.forfeits.fill_unsigned().await.unwrap();
-	assert_eq!(r.server.store.forfeit_count(&id3, again_id).await.unwrap().1, 1,
-		"once the fill round is in a block, its forfeit is co-signed");
+	let start = std::time::Instant::now();
+	while r.server.store.forfeit_count(&id3, again_id).await.unwrap().1 == 0 {
+		assert!(start.elapsed() < std::time::Duration::from_secs(15),
+			"fill_due wake on Broadcast -> Final did not co-sign taker 3's forfeit within 15 s");
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	}
 	assert_eq!(complete(&r, &id3, &c3, &[b3.clone()], &k3, &n3), 499_500);
 	assert!(r.unspent(&OutPoint::new(again.txid(), 1)), "order 3 rests again");
 }

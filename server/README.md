@@ -1896,9 +1896,9 @@ once the node holds it in its mempool or a block (woken as the pass over the
 rounds hands the round to the node and as the node takes it at a later
 broadcast after refusing it); for a round with an input someone else can spend
 first (an order of a fill round, an issuer's mint limiter, which its cold
-key's arm signature spends), only once the round is in a block of the active
-chain (woken when the round enters a block, and never while it is only in the
-mempool), since a participation whose forfeit the signer has co-signed is not
+key's arm signature spends), only once the round is final (woken when the round
+becomes final, and never while it is only in the mempool or an unfinalised
+block), since a participation whose forfeit the signer has co-signed is not
 run again when its round is lost. The minute's run covers any forfeit the
 signer was slow or away for. The preimage goes
 out once the round is final, as for any participation. A participation that gives up no coin (a payment received
@@ -2202,10 +2202,10 @@ without its witnesses (`round.tx`, its txid the round's, which nobody but the
 operator can broadcast); the wallet validates its new leaf against it and
 signs a forfeit of each coin it gave up, which `forfeit_leaves` takes before
 the round is broadcast, recording the owner's half only: the signer is asked
-for its half only once the fill round is in a block of the active chain, never
-while it is only in the mempool, so neither a round dropped unbroadcast nor
-one lost to an order race before confirmation leaves anything in the signer's
-record. A take whose
+for its half only once the fill round is final, never while it is only in the
+mempool or an unfinalised block, so neither a round dropped unbroadcast nor one
+lost to an order race or shallow reorg before finality leaves anything in the
+signer's record. A take whose
 forfeits have not come `[fills] forfeit_window_seconds` (600 unless set) after
 its round was built, by the chain's median time, is voided, its coins given
 back; the round is dropped unbroadcast, its coins freed, and every take that

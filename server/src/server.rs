@@ -2154,7 +2154,7 @@ impl Server {
 		// spends only the operator wallet's own coins goes to the node (handed
 		// to it by the rounds pass, or taken by it at a later broadcast of the
 		// nursery's, after a refusal), or when any round with unsigned
-		// forfeits (such as a fill or minting round) enters a block: the
+		// forfeits (such as a fill or minting round) becomes final: the
 		// forfeits without the operator's half, the fills of resting orders
 		// left unsigned, and the keepers the signer names, against the pinned
 		// set. Filling any forfeit wakes the rounds pass so held

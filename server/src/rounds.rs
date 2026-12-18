@@ -258,9 +258,9 @@
 //! round was handed over: a round whose order another transaction took is
 //! retired as lost, like any round another transaction took an input of
 //! ([`Rounds::retire`]). The signer is asked for its half of a take's
-//! forfeit only once the round is in a block of the active chain
+//! forfeit only once the round is final
 //! ([`crate::forfeits::Forfeits::fill_unsigned`]), so a forfeit for a round
-//! that never reached a block is never whole. And a round dropped
+//! that never reached finality is never whole. And a round dropped
 //! unbroadcast dies on the chain: one of its own coins is spent at once in a
 //! transaction of the wallet's ([`Rounds::void_on_chain`]), done again at
 //! each pass until one is under way, so the round can never confirm, whoever
@@ -1323,48 +1323,12 @@ pub struct Rounds {
 	releases: Arc<crate::watcher::Releases>,
 	/// Rung when a round held for its forfeits that spends only the operator
 	/// wallet's own coins ([`Store::round_wakes_fill`]) is handed to the node,
-	/// or when any round enters a block with unsigned forfeits: the operator's
-	/// half of those forfeits is signed only once its round meets its chain
-	/// requirement ([`crate::forfeits::Forfeits::fill_unsigned`]), and every
-	/// release of the round waits for it.
+	/// or when any round becomes final (or a lost round is restored as final)
+	/// with unsigned forfeits: the operator's half of those forfeits is signed
+	/// only once its round meets its chain requirement
+	/// ([`crate::forfeits::Forfeits::fill_unsigned`]), and every release of
+	/// the round waits for it.
 	fill_due: Arc<tokio::sync::Notify>,
-	/// Broadcast rounds already checked for unsigned forfeits while in a
-	/// block, so `fill_due` is rung once per block inclusion and never spins.
-	fill_woken: std::sync::Mutex<InChainFillWake>,
-}
-
-/// Tracks broadcast rounds already checked for unsigned forfeits while in a
-/// block, so [`Rounds::check_round`] wakes `fill_due` once per block inclusion
-/// rather than on every pass while a round stays non-final or a forfeit is
-/// permanently declined by the signer.
-#[derive(Debug, Default)]
-struct InChainFillWake {
-	seen: HashSet<i64>,
-}
-
-impl InChainFillWake {
-	/// Whether `round_id` has not yet been checked for unsigned forfeits while
-	/// in the current block inclusion.
-	fn needs_check(&self, round_id: i64) -> bool {
-		!self.seen.contains(&round_id)
-	}
-
-	/// Records that `round_id` was seen in a block: retains it while the round
-	/// stays `Broadcast` (unsettled/settled) and drops it once the round moves
-	/// to `Final` (where `check_round` no longer visits it while final).
-	fn record_in_chain(&mut self, round_id: i64, became_final: bool) {
-		if became_final {
-			self.seen.remove(&round_id);
-		} else {
-			self.seen.insert(round_id);
-		}
-	}
-
-	/// Clears `round_id` when it leaves the chain, becomes unfinal, or is
-	/// retired/restored, so a later block inclusion checks again.
-	fn clear(&mut self, round_id: i64) {
-		self.seen.remove(&round_id);
-	}
 }
 
 /// A batch a round builds: its asset, its leaves (each a participation's
@@ -1540,14 +1504,13 @@ impl Rounds {
 		Arc::new(Rounds { store, finality, params, wallet, nursery, signer, config, running: Mutex::new(()), voiding: Mutex::new(()),
 			going_out: Mutex::new(()), fundable_seen: Mutex::new(None), in_flight_seen: Mutex::new(None), holders: Mutex::new(Default::default()),
 			active, wake: tokio::sync::Notify::new(), releases: crate::watcher::Releases::new(),
-			fill_due: Arc::new(tokio::sync::Notify::new()),
-			fill_woken: std::sync::Mutex::new(InChainFillWake::default()) })
+			fill_due: Arc::new(tokio::sync::Notify::new()) })
 	}
 
 	/// Rung when a round held for its forfeits that spends only the operator
-	/// wallet's own coins goes to the node, and once when any broadcast round
-	/// enters a block (or a lost round is restored) with unsigned forfeits, so
-	/// the forfeits' operator halves are filled in then
+	/// wallet's own coins goes to the node, and when any broadcast round
+	/// becomes final (or a lost round is restored as final) with unsigned
+	/// forfeits, so the forfeits' operator halves are filled in then
 	/// ([`crate::forfeits::Forfeits::fill_unsigned`]), not at the next minute.
 	pub fn fill_due(&self) -> Arc<tokio::sync::Notify> {
 		self.fill_due.clone()
@@ -4327,7 +4290,6 @@ impl Rounds {
 	/// apart from a round it was in ([`Self::tie_coins`]), is voided, saying
 	/// why.
 	async fn retire(&self, r: &RoundRow) -> Result<(), RoundError> {
-		self.fill_woken.lock().unwrap_or_else(|e| e.into_inner()).clear(r.round_id);
 		let mut again = self.store.retire_round(r.round_id).await?;
 		// A step of an offline-refresh plan runs only under the leaf its plan
 		// names: it is not run again, and its coin is its holder's.
@@ -4426,9 +4388,7 @@ impl Rounds {
 		}
 		let now = self.now().await?.to_consensus_u32();
 		let Some(done) = self.store.restore_round(r.round_id, &retire, now, &uncredited).await? else { return Ok(()) };
-		self.fill_woken.lock().unwrap_or_else(|e| e.into_inner()).clear(r.round_id);
 		for y in &done.retired {
-			self.fill_woken.lock().unwrap_or_else(|e| e.into_inner()).clear(*y);
 			if let Some(row) = self.store.round(*y).await? {
 				self.store.nursery_set_state(&row.txid, NurseryState::Lost).await?;
 				self.wallet.release(&Txid::from_byte_array(row.txid)).await?;
@@ -4676,27 +4636,9 @@ impl Rounds {
 	/// A round that was final and no longer is: back to broadcast, its live
 	/// new leaves uncredited until it is final again.
 	async fn unfinal(&self, round_id: i64, txid: &Txid) -> Result<(), RoundError> {
-		self.fill_woken.lock().unwrap_or_else(|e| e.into_inner()).clear(round_id);
 		if self.store.set_round_state(round_id, RoundState::Final, RoundState::Broadcast).await? {
 			let n = self.store.uncredit_round(round_id).await?;
 			log::warn!("round {} ({}) is no longer final: {} leaf/leaves uncredited", round_id, txid, n);
-		}
-		Ok(())
-	}
-
-	/// Wakes `fill_due` once when a broadcast round enters a block with
-	/// unsigned forfeits (e.g. a fill or minting round whose forfeits waited
-	/// for block inclusion).
-	async fn wake_fill_if_needed(&self, round_id: i64, became_final: bool) -> Result<(), RoundError> {
-		let needs_check = self.fill_woken.lock().unwrap_or_else(|e| e.into_inner()).needs_check(round_id);
-		if needs_check {
-			let has_unsigned = self.store.round_has_unsigned_forfeits(round_id).await?;
-			self.fill_woken.lock().unwrap_or_else(|e| e.into_inner()).record_in_chain(round_id, became_final);
-			if has_unsigned {
-				self.fill_due.notify_one();
-			}
-		} else if became_final {
-			self.fill_woken.lock().unwrap_or_else(|e| e.into_inner()).clear(round_id);
 		}
 		Ok(())
 	}
@@ -4722,20 +4664,12 @@ impl Rounds {
 		let txid = Txid::from_byte_array(r.txid);
 		let fin = self.finality.status(&txid).await.map_err(|e| RoundError::Chain(e.to_string()))?;
 		match (r.state, fin.is_final()) {
-			(RoundState::Broadcast, true) => {
-				if self.store.mark_round_final(r.round_id, self.now().await?.to_consensus_u32()).await? {
-					let credited = self.store.credit_round(r.round_id).await?;
-					log::info!("round {} ({}) is final; {} leaf/leaves credited", r.round_id, txid, credited);
-					self.wake_fill_if_needed(r.round_id, true).await?;
-				} else {
-					self.fill_woken.lock().unwrap_or_else(|e| e.into_inner()).clear(r.round_id);
+			(RoundState::Broadcast, true) if self.store.mark_round_final(r.round_id, self.now().await?.to_consensus_u32()).await? => {
+				let credited = self.store.credit_round(r.round_id).await?;
+				log::info!("round {} ({}) is final; {} leaf/leaves credited", r.round_id, txid, credited);
+				if self.store.round_has_unsigned_forfeits(r.round_id).await? {
+					self.fill_due.notify_one();
 				}
-			},
-			(RoundState::Broadcast, false) if fin.in_chain() => {
-				self.wake_fill_if_needed(r.round_id, false).await?;
-			},
-			(RoundState::Broadcast, false) => {
-				self.fill_woken.lock().unwrap_or_else(|e| e.into_inner()).clear(r.round_id);
 			},
 			(RoundState::Final, false) => self.unfinal(r.round_id, &txid).await?,
 			_ => {},
@@ -6116,45 +6050,6 @@ mod tests {
 
 			drop(tx);
 			task.await.unwrap();
-		}
-	}
-
-	mod fill_wake {
-		use super::*;
-
-		#[test]
-		fn wakes_once_on_block_inclusion_and_does_not_spin_while_non_final() {
-			let mut w = InChainFillWake::default();
-			// First pass seeing round 7 in a block (unsettled/settled): checks and wakes once.
-			assert!(w.needs_check(7));
-			w.record_in_chain(7, false);
-			// Repeated passes while still non-final (or if signer declined): no re-check / no spin.
-			assert!(!w.needs_check(7));
-			assert!(!w.needs_check(7));
-			// Becoming final drops the tracked entry so the set stays bounded.
-			w.record_in_chain(7, true);
-			assert!(w.seen.is_empty());
-		}
-
-		#[test]
-		fn immediate_finality_does_not_leak_state() {
-			let mut w = InChainFillWake::default();
-			assert!(w.needs_check(8));
-			w.record_in_chain(8, true);
-			assert!(w.seen.is_empty());
-		}
-
-		#[test]
-		fn reorg_clear_allows_wake_when_remined() {
-			let mut w = InChainFillWake::default();
-			assert!(w.needs_check(9));
-			w.record_in_chain(9, false);
-			assert!(!w.needs_check(9));
-			// Evicted from chain by a reorg: cleared.
-			w.clear(9);
-			assert!(w.needs_check(9), "re-mined round after reorg checks and wakes once again");
-			w.record_in_chain(9, false);
-			assert!(!w.needs_check(9));
 		}
 	}
 }
