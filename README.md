@@ -59,7 +59,7 @@ from Bark applies with few edits; only the package names carry the `arca-` prefi
 | `bitcoin-ext/` | `arca-bitcoin-ext` | `bitcoin_ext` | Height and delta types, fee and dust helpers, node RPC extension traits |
 | `bark/` | `arca-wallet` | `bark` | The client wallet library: Bark's wallet for Bitcoin arks (rounds, arkoor, board and offboard, exits, Lightning, persistence), and the Arca wallet on Sequentia (`bark::arca`, the `arca` feature): its chain source, its SQLite store, its keys, its client of the Arca server, every operation of the `arca` command line, and those operations by name with JSON arguments and answers for a program that embeds the library (`bark::arca::command`: the browser build, a mobile app's core) |
 | `bark-cli/` | `arca-cli` | `bark_cli` | The `arca` command-line wallet, dual-chain: Arca coins on Sequentia, and Bitcoin arks through Bark's `bark` wallet and `barkd` daemon ([bark-cli/README.md](bark-cli/README.md)) |
-| `bark-json/`, `bark-rest/`, `bark-rest-client/` | `arca-json`, `arca-rest`, `arca-rest-client` | `bark_json`, `bark_rest`, `bark_rest_client` | JSON types, the daemon's REST server and its generated client |
+| `bark-json/`, `bark-rest/`, `bark-rest-client/` | `arca-json`, `arca-rest`, `arca-rest-client` | `bark_json`, `bark_rest`, `bark_rest_client` | JSON types, the daemon's REST server ([bark-rest/README.md](bark-rest/README.md)) and its generated client |
 | `bark-common/`, `bark-runtime/` | `arca-common`, `arca-runtime` | `bark_common`, `bark_runtime` | Helpers shared by the wallet and the server; the async runtime abstraction |
 | `server/` | `arca-server` | `server` | The operator's server on Sequentia: its state in PostgreSQL, the finality service, the on-chain wallet on the Sequentia Wallet Kit, the nursery, boards, transfer co-signing, rounds with their participations, published trees, forfeits and releases, the watcher that acts on the chain for the operator (answers to stale exits, claims, the release and sweep of expired batches, reclaims, offboards), the Lightning gateway's nodes (one SeqLN node per asset served over Lightning, one Lightning node on Bitcoin), and the JSON interface (`arcad`), the signer holding the operator key (`arca-signer`), and the keeper that holds the signer's record's heads on another machine (`arca-keeper`) ([server/README.md](server/README.md)) |
 | `server-rpc/` | `arca-server-rpc` | `server_rpc` | The gRPC protocol of Bark's server, which the Bark wallet speaks |
@@ -80,16 +80,23 @@ the installer in [contrib/operator-bundle/](contrib/operator-bundle/), and conne
 
 ## Building and testing
 
-You need a stable Rust toolchain. The library's unit tests check every transaction
-they build for consensus validity through `bitcoinkernel`, which compiles Bitcoin
-Core's kernel with CMake and needs the Boost headers (Debian and Ubuntu:
-`apt install cmake libboost-dev`).
+You need a stable Rust toolchain. The full workspace is large, so build and test
+the crate you are changing rather than `--workspace` unless a change crosses
+crates.
+
+`arca-lib`'s unit tests check every transaction they build for consensus
+validity through `bitcoinkernel`, which compiles Bitcoin Core's kernel with
+CMake and needs Boost headers with a CMake package config (Debian and Ubuntu:
+`apt install cmake libboost-dev`). On a machine without `libboost-dev`, a
+directory holding `lib/cmake/Boost-<version>/BoostConfig.cmake` that defines
+`Boost::headers`, named in `CMAKE_PREFIX_PATH`, is enough.
 
     cargo build -p arca-lib
     cargo test -p arca-lib --lib
 
-The wallet crates (`arca-wallet`, `arca-cli`) compile Bark's gRPC protocol and
-also need `protoc` (`apt install protobuf-compiler`).
+The Bark wallet crates (`arca-wallet`, `arca-cli`, `arca-rest`) compile Bark's
+gRPC protocol (`arca-server-rpc`) and also need `protoc` on `PATH`
+(`apt install protobuf-compiler`) or named by `PROTOC`.
 
 The [justfile](justfile) holds the remaining recipes (`just check`, `just unit`).
 
@@ -97,18 +104,29 @@ The [justfile](justfile) holds the remaining recipes (`just check`, `just unit`)
 `arca-covenant` verify through as well, and the tests of all three crates run
 `sequentiad` on a regtest chain: set
 `SEQUENTIA_DIR` to a node checkout with that library built and `SEQUENTIAD_EXEC`
-to a node binary, as [consensus/README.md](consensus/README.md) describes.
+to a node binary, as [consensus/README.md](consensus/README.md) describes. Unit
+tests that build a Sequentia transaction verify it through `arca-consensus`;
+consensus-critical negative cases are also forced into a block on a regtest node
+(`generateblock`, with `-par=1` so the node checks scripts inline and reports
+the specific script error rather than only `block-validation-failed`).
 
     cargo test -p arca-consensus -p arca-sequentia-ext -p arca-covenant
 
 The server's tests also need a PostgreSQL server, named by `ARCA_TEST_POSTGRES`
-([server/README.md](server/README.md)).
+([server/README.md](server/README.md)). The `arca-cli` scenario tests need the
+same prerequisites plus the `arca-signer` and `arca-keeper` binaries built first
+([bark-cli/README.md](bark-cli/README.md)).
 
 [regtest/](regtest/README.md) is the regtest suite: Python tests that build every
 Arca script independently of the Rust code and spend it on a Sequentia regtest
 chain, with each negative case forced into a block. It exports the golden
 vectors (`regtest/vectors/arca.json`) that the Rust builders must reproduce byte
-for byte. It needs a node binary and a node source tree:
+for byte. A script change starts in `regtest/arklib3.py` (or the relevant script
+module under `regtest/`): run the suite, regenerate the vectors with
+`regtest/vectors.py`, and commit the result alongside the Rust change. Changes
+to the leaf record format follow the same flow through `regtest/records.py` and
+`regtest/vectors/records.json`. The suite needs a node binary and a node source
+tree:
 
     SEQUENTIAD_EXEC=/path/to/sequentiad SEQUENTIA_DIR=/path/to/Sequentia regtest/run
 
@@ -138,6 +156,75 @@ for a browser (`bark-wasm/`, its own workspace and lockfile) for
 pins and runs the server's Lightning tests and the wallet's Lightning
 scenario against SeqLN nodes on the chain SeqLN's `sequentia-regtest` network
 assumes, with Bitcoin Core for the operator's Lightning node on Bitcoin.
+
+## Design and repository conventions
+
+### Sequentia design rules
+
+Arca runs on Sequentia, and the chain's design rules govern this codebase:
+
+- **Bitcoin anchoring is supreme.** Sequentia reorganises whenever its Bitcoin
+  anchor does, with no depth limit. Nothing here resists that. A transaction is
+  final when its block is certified and that block's anchor is buried as deep as
+  the operator publishes (0 Bitcoin blocks by default, with no floor on any
+  chain). It is never final beyond Bitcoin: a Bitcoin reorganisation still
+  undoes it.
+- **Time-based locks.** Expiry and exit delays are median-time locks
+  (`OP_CHECKLOCKTIMEVERIFY` and `OP_CHECKSEQUENCEVERIFY` in 512-second units),
+  not block counts: a height-based expiry slips after an anchor rollback.
+- **No privileged asset.** Every asset can have batches. Fees are paid in an
+  accepted asset, default to the asset being moved, and never fall back to the
+  Sequence token (SEQ). Fee rates are in the fee asset's own units per vbyte,
+  never "sat/vB". Never assume an asset stays accepted for fees.
+- **Transparent by default.** Outputs are explicit; confidentiality is the
+  holder's choice per transfer. Code that works only on the confidential path is
+  a bug.
+- **Native BTC, not pegged.** Bitcoin on Sequentia is native bitcoin on the
+  parent chain; SBTC is a narrow opt-in. Wallets built on this code are
+  dual-chain.
+- **Terminology.** The network is Sequentia; the token is the Sequence token
+  (SEQ). An exchange on it is disintermediated.
+
+### Workspace boundaries and pins
+
+- **Package vs. library names.** Package names carry the `arca-` prefix while
+  directory and library names stay Bark's (`lib/` is package `arca-lib`, library
+  `ark`). Because sources `use` library names, renaming a library rewrites
+  imports across the workspace and breaks upstream patches: rename packages,
+  never libraries.
+- **Single `elements` and SWK pin.** Sequentia's transaction and block types
+  come from `arca-sequentia-ext`, which re-exports the `rust-elements` vendored
+  by SWK with its `sequentia` feature (pinned in the root `Cargo.toml`). Do not
+  depend on upstream `elements` directly: its encoding of issuances and block
+  headers differs from Sequentia's. Because `lwk_signer` and `lwk_common` refer
+  to `elements` and each other by version, `[patch.crates-io]` in the root
+  `Cargo.toml` points them at the same revisions so the workspace has one
+  `elements`; move a pin in both `[workspace.dependencies]` and
+  `[patch.crates-io]` together.
+- **Covenant crate boundary.** All Arca script, witness, record, and round
+  validation code lives in `arca-covenant` (`covenant/`). Neither `arca-server`
+  nor `bark::arca` (`arca-wallet`) builds scripts of its own; when either needs
+  something `arca-covenant` does not expose, add it to `arca-covenant` with a
+  test. `arca-covenant` depends only on `elements`, `thiserror`, and (behind the
+  default `json` feature) `serde` and `serde_json`, so wallets can embed it
+  without `arca-lib`, and stays within its `rust-version` (`1.85` in
+  `covenant/Cargo.toml`) for the Sequentia Wallet Kit.
+
+### Upstream Bark and code style
+
+- Bark's other tags and branches live on GitLab
+  (`git fetch https://gitlab.com/ark-bitcoin/bark.git 'refs/tags/*:refs/tags/*'`).
+- Keep upstream history recognisable: one commit per logical change, never
+  squash or rewrite upstream history, and never push upstream branches here.
+- Treat upstream as a source of individually reviewed patches rather than a
+  branch to merge; cherry-pick fixes with `git cherry-pick -x` so commits record
+  their origin.
+- Bark's MIT licence and copyright line stay in [LICENSE](LICENSE), with
+  ConcatenaLabs's beneath it.
+- Code style follows Bark's conventions (tabs,
+  [CONTRIBUTING/STYLE.md](CONTRIBUTING/STYLE.md)). Continuous integration runs
+  on GitHub Actions (`.github/workflows/`) rather than upstream's GitLab
+  pipelines or Nix workflow.
 
 ## Security
 
