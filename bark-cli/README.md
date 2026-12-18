@@ -177,9 +177,9 @@ mixed conflict group are permanently refused and a single-use refusal on a
 unique maximum is recorded only on that maximum), and a replacement leaf under a
 reopened `pending` nonce (`wait_on_nonce`, accepted only when every existing
 coin under that key is non-spendable: `lost`, `given`, `forfeited`, `spent`, or
-`exited`, atomically marking any superseded `given` or `forfeited` predecessor
-`lost` and durably superseded so standing-round or participation recovery never
-revives it to `live`) — while the operator's `key_reused` check prevents a
+`exited`, atomically marking every predecessor under that key durably superseded
+and any `given` or `forfeited` predecessor `lost` so standing-round or
+participation recovery never revives it or inserts a followed forfeit) — while the operator's `key_reused` check prevents a
 second leaf under one key from being issued in the first place. The change of a
 payment another store made reaches the mailbox key the same way, so the read
 that takes it also gives up the coin that payment spent, which the change's

@@ -252,8 +252,9 @@ land `spent`, treating incomparable sibling remainders as passing conflicts
 persisted across pages while permanently refusing non-rest coins in a mixed
 conflict group and recording a single-use refusal only on a failing unique
 maximum; and reopened-nonce replacements whose prior coins are non-spendable,
-atomically marking any superseded `given` or `forfeited` predecessor `lost` and
-durably superseded so standing-round or participation recovery never revives it),
+atomically marking every predecessor under that key durably superseded and any
+`given` or `forfeited` predecessor `lost` so standing-round or participation
+recovery never revives it or inserts a followed forfeit),
 retrying passing by-id failures promptly on subsequent syncs within a bounded
 24-hour `untaken` set where low-priority catch-up entries never evict active
 prompt retries and a new mailbox by-id retry evicts the oldest active

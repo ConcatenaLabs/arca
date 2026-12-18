@@ -2060,7 +2060,7 @@ impl Wallet {
 		let mut coin = self.row(&record, &a, state, &note)?;
 		coin.owner_nonce = nonce;
 		// The wallet's own coins this transfer spent (a swap's side).
-		let mut spent: Vec<String> = match &record {
+		let transfer_spent: Vec<String> = match &record {
 			CoinRecord::Transfer(t) => t.inputs.iter().filter_map(|i| {
 				let (_, n) = owner_of(&i.coin);
 				self.store.nonce(&n).ok().flatten().and_then(|r| r.leaf_id)
@@ -2070,11 +2070,6 @@ impl Wallet {
 		// A fill's coin: every predecessor order coin and every taker input
 		// across the entire verified ancestor fill lineage, deduplicated.
 		let fill_spent: Vec<String> = super::restore::fill_spent_ids(&a.valid).into_iter().collect();
-		for spent_id in &fill_spent {
-			if self.store.coin(spent_id)?.is_some() && !spent.contains(spent_id) {
-				spent.push(spent_id.clone());
-			}
-		}
 		let prior_fill_spender = self.held_fill_spender(&id, &nonce, now)?;
 		self.store.atomically(|s| {
 			if let Some(by_fill) = prior_fill_spender.clone().or(s.fill_spent_by(&id)?) {
@@ -2085,7 +2080,7 @@ impl Wallet {
 			s.put_coin(&coin)?;
 			if rest && row.state != "pending" { s.move_nonce(&nonce, &id)? } else { s.use_nonce(&nonce, &id)? }
 			s.record_fill_spends(&fill_spent, &id)?;
-			for l in &spent {
+			for l in &transfer_spent {
 				if let Some(c) = s.coin(l)? {
 					if c.state != "spent" {
 						// A coin held for a swap this wallet accepted, spent by the
@@ -2097,6 +2092,11 @@ impl Wallet {
 						}
 						s.set_coin_spent(l, &format!("transfer creating {}", id))?;
 					}
+				}
+			}
+			for l in &fill_spent {
+				if s.coin(l)?.is_some_and(|c| c.state != "spent") {
+					s.set_coin_spent(l, &format!("fill creating {}", id))?;
 				}
 			}
 			s.supersede_reopened_nonce_coins(&owner.serialize(), &id)?;
@@ -2128,63 +2128,62 @@ impl Wallet {
 					confirms, shown once it does"}),
 			};
 		}
-		if coin.state != "spent" && home && !late {
-			let why = format!("the operator's signer is stopped and co-signs nothing more: the wallet takes the coin on the chain at once{}{}",
-				on_chain.as_ref().map(|e| format!(", going on from its lineage on the chain ({})", e)).unwrap_or_default(),
-				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
-			self.store.set_coin_state(&id, &coin.state, &why)?;
-			out["note"] = json!(why);
-			out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
-				"note": "exit the coin, naming an asset the wallet holds on the chain for the fees (--fee-asset)"}));
-			if let Some(c) = self.store.coin(&id)? {
-				out["state"] = json!(c.state);
-			}
-		}
-		if answer && !due && !late && !home {
-			let why = format!("its lineage is on the chain already, taken there before the wallet read it{}{}: the operator co-signs \
-				no spend of it, and the wallet takes it home at once, publishing its path before any exit delay runs out",
-				on_chain.as_ref().map(|e| format!(" ({})", e)).unwrap_or_default(),
-				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
-			self.store.set_coin_state(&id, &coin.state, &why)?;
-			out["note"] = json!(why);
-			out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
-				"note": "exit the coin, naming an asset the wallet holds on the chain for the fees (--fee-asset)"}));
-			if let Some(c) = self.store.coin(&id)? {
-				out["state"] = json!(c.state);
-			}
-		}
-		if due && !late && !home {
-			let why = format!("it arrives a day or less from its exit date{}: the wallet takes it on the chain at once{}{}",
-				CoinDates::of(coin.expiry).map(|d| format!(" (median time {})", d.exit_by)).unwrap_or_default(),
-				on_chain.as_ref().map(|e| format!(", going on from its lineage on the chain ({})", e)).unwrap_or_default(),
-				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
-			self.store.set_coin_state(&id, &coin.state, &why)?;
-			out["note"] = json!(why);
-			out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string()}));
-			if let Some(c) = self.store.coin(&id)? {
-				out["state"] = json!(c.state);
-			}
-		}
-		if late {
-			let e = a.valid.expiry.to_consensus_u32();
-			out["batch"] = json!({"expiry": e, "exit_deadline": e.saturating_sub(WalletPolicy::EXIT_DEADLINE),
-				"note": match (&sweeping, expired) {
-					(Some((by, word)), _) => format!("the coin arrives past its batch's expiry, and the operator's sweep {} of the batch has \
-						spent the output its path rests on; that sweep is not final yet ({}): the coin is lost once it is, and comes home \
-						only should a rollback undo it", by, word),
-					(None, true) => "the coin arrives past its batch's expiry, its path still on the chain: it cannot be paid on or \
-						refreshed, and is exited at once, before the operator's sweep".to_string(),
-					(None, false) => "the coin rests on a batch past its exit deadline: it cannot be paid on or refreshed, and is exited at \
-						once".to_string(),
-				}});
-			out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
-				"note": if sweeping.is_some() {
-					"the operator's sweep has cut the coin's path: there is nothing to exit while it stands, and sync looks again"
-				} else {
-					"exit the coin before its batch expires, naming an asset the wallet holds on the chain for the fees (--fee-asset)"
-				}}));
-			if let Some(c) = self.store.coin(&id)? {
-				out["state"] = json!(c.state);
+		if coin.state != "spent" {
+			if home && !late {
+				let why = format!("the operator's signer is stopped and co-signs nothing more: the wallet takes the coin on the chain at once{}{}",
+					on_chain.as_ref().map(|e| format!(", going on from its lineage on the chain ({})", e)).unwrap_or_default(),
+					boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
+				self.store.set_coin_state(&id, &coin.state, &why)?;
+				out["note"] = json!(why);
+				out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
+					"note": "exit the coin, naming an asset the wallet holds on the chain for the fees (--fee-asset)"}));
+				if let Some(c) = self.store.coin(&id)? {
+					out["state"] = json!(c.state);
+				}
+			} else if answer && !due && !late {
+				let why = format!("its lineage is on the chain already, taken there before the wallet read it{}{}: the operator co-signs \
+					no spend of it, and the wallet takes it home at once, publishing its path before any exit delay runs out",
+					on_chain.as_ref().map(|e| format!(" ({})", e)).unwrap_or_default(),
+					boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
+				self.store.set_coin_state(&id, &coin.state, &why)?;
+				out["note"] = json!(why);
+				out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
+					"note": "exit the coin, naming an asset the wallet holds on the chain for the fees (--fee-asset)"}));
+				if let Some(c) = self.store.coin(&id)? {
+					out["state"] = json!(c.state);
+				}
+			} else if due && !late {
+				let why = format!("it arrives a day or less from its exit date{}: the wallet takes it on the chain at once{}{}",
+					CoinDates::of(coin.expiry).map(|d| format!(" (median time {})", d.exit_by)).unwrap_or_default(),
+					on_chain.as_ref().map(|e| format!(", going on from its lineage on the chain ({})", e)).unwrap_or_default(),
+					boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
+				self.store.set_coin_state(&id, &coin.state, &why)?;
+				out["note"] = json!(why);
+				out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string()}));
+				if let Some(c) = self.store.coin(&id)? {
+					out["state"] = json!(c.state);
+				}
+			} else if late {
+				let e = a.valid.expiry.to_consensus_u32();
+				out["batch"] = json!({"expiry": e, "exit_deadline": e.saturating_sub(WalletPolicy::EXIT_DEADLINE),
+					"note": match (&sweeping, expired) {
+						(Some((by, word)), _) => format!("the coin arrives past its batch's expiry, and the operator's sweep {} of the batch has \
+							spent the output its path rests on; that sweep is not final yet ({}): the coin is lost once it is, and comes home \
+							only should a rollback undo it", by, word),
+						(None, true) => "the coin arrives past its batch's expiry, its path still on the chain: it cannot be paid on or \
+							refreshed, and is exited at once, before the operator's sweep".to_string(),
+						(None, false) => "the coin rests on a batch past its exit deadline: it cannot be paid on or refreshed, and is exited at \
+							once".to_string(),
+					}});
+				out["exit"] = self.exit(&id, None).unwrap_or_else(|e| json!({"error": e.to_string(),
+					"note": if sweeping.is_some() {
+						"the operator's sweep has cut the coin's path: there is nothing to exit while it stands, and sync looks again"
+					} else {
+						"exit the coin before its batch expires, naming an asset the wallet holds on the chain for the fees (--fee-asset)"
+					}}));
+				if let Some(c) = self.store.coin(&id)? {
+					out["state"] = json!(c.state);
+				}
 			}
 		}
 		Ok(out)

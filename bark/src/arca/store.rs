@@ -738,19 +738,19 @@ impl Store {
 		Ok(rows)
 	}
 
-	/// Marks any earlier `given` or `forfeited` coin under `owner_key` (other
-	/// than `new_leaf_id`) as `lost` and durably records its supersession in
-	/// the current transaction, so accepting a replacement coin under a
-	/// reopened `pending` nonce can never leave a predecessor that a voided
-	/// participation, exit, or standing-round follow could later revive to
-	/// `live` or `pending`.
+	/// Marks every earlier coin under `owner_key` (other than `new_leaf_id`) as
+	/// durably superseded in the current transaction, transitioning any `given`
+	/// or `forfeited` predecessor to `lost`, so accepting a replacement coin
+	/// under a reopened `pending` nonce can never leave a predecessor that a
+	/// voided participation, exit, or standing-round follow could later revive
+	/// to `live` or `pending`.
 	pub fn supersede_reopened_nonce_coins(&self, owner_key: &[u8; 32], new_leaf_id: &str) -> Result<(), Error> {
 		let note = format!("superseded by replacement coin {} under reopened nonce", new_leaf_id);
 		for (prev_id, prev_state) in self.other_coins_for_owner_key(owner_key, new_leaf_id)? {
 			if matches!(prev_state.as_str(), "given" | "forfeited") {
 				self.set_coin_state(&prev_id, "lost", &note)?;
-				self.set_meta(&superseded_coin_key(&prev_id), new_leaf_id)?;
 			}
+			self.set_meta(&superseded_coin_key(&prev_id), new_leaf_id)?;
 		}
 		Ok(())
 	}
@@ -801,6 +801,16 @@ impl Store {
 			params![leaf_id],
 			|r| r.get::<_, String>(0),
 		).optional().map_err(db)
+	}
+
+	/// Whether `fill_spent` already records at least one spent input for fill
+	/// coin `by_leaf_id`.
+	pub fn has_fill_spends_by(&self, by_leaf_id: &str) -> Result<bool, Error> {
+		self.conn.query_row(
+			"SELECT 1 FROM fill_spent WHERE by_leaf_id = ?1 LIMIT 1",
+			params![by_leaf_id],
+			|_| Ok(()),
+		).optional().map(|r| r.is_some()).map_err(db)
 	}
 
 	/// When nonce `nonce` was stored, in seconds since the epoch.
