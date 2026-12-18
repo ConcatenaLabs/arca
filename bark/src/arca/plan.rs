@@ -876,7 +876,7 @@ impl Wallet {
 		if matches!(c.state.as_str(), "live" | "pending") {
 			return Ok(true);
 		}
-		if c.state != "lost" {
+		if c.state != "lost" || !self.store.can_revive_lost_coin(&c)? {
 			return Ok(false);
 		}
 		let record = Self::record_of(&c)?;

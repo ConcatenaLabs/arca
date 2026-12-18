@@ -3080,6 +3080,9 @@ impl Wallet {
 				}
 			}
 			let Some((_, preimage, _)) = NewRecord::of_coin(&Self::record_of(leaves[0])?) else { continue };
+			let other_round_leaves: BTreeSet<String> = rounds.iter().filter(|(j, _)| *j != k)
+				.flat_map(|(j, h)| opened(j, h).into_iter().map(|i| coins[i].leaf_id.clone()))
+				.collect();
 			if !already {
 				let mut news = vec![];
 				for c in &leaves {
@@ -3106,6 +3109,12 @@ impl Wallet {
 						}
 					}
 					for (leaf, nonce) in &leaves_ids {
+						if s.is_coin_superseded(leaf)? {
+							continue;
+						}
+						if s.nonce(nonce)?.and_then(|n| n.leaf_id).is_some_and(|cur| cur != *leaf && !other_round_leaves.contains(&cur)) {
+							continue;
+						}
 						s.wait_on_nonce(nonce)?;
 						s.use_nonce(nonce, leaf)?;
 					}
@@ -3113,13 +3122,28 @@ impl Wallet {
 				})?;
 				changes.push(json!({"participation": pid, "from": state, "to": "released", "round": k, "why": why}));
 			}
+			// Mark leaves of every other round out of the chain FIRST so the
+			// standing round's revival check never sees an out-of-chain sibling
+			// as live under the same owner key.
+			for (j, h) in rounds.iter().filter(|(j, _)| *j != k) {
+				for c in opened(j, h).into_iter().map(|i| &coins[i]).filter(|c| matches!(c.state.as_str(), "live" | "pending")) {
+					let why = format!("round {} is out of the chain: round {} of the same participation stands, and the wallet holds its \
+						leaves in their place", j, k);
+					self.store.set_coin_state(&c.leaf_id, "lost", &why)?;
+					changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "lost", "why": why}));
+				}
+			}
 			// Its leaves of the round that stands, the wallet's again; of every
 			// other round, out of the chain. A leaf read again past its expiry
 			// is checked as of that expiry: the round that stands holds its
 			// path, and its exit goes on until a sweep is final. One whose
-			// path a final sweep, or another spend, has cut stays lost.
+			// path a final sweep, or another spend, has cut — or one
+			// superseded under a reopened nonce — stays lost.
 			let now = self.now()?;
 			for c in leaves.iter().filter(|c| c.state == "lost") {
+				if !self.store.can_revive_lost_coin(c)? {
+					continue;
+				}
 				let record = Self::record_of(c)?;
 				let Ok(bases) = self.accepted_bases(&record) else { continue };
 				let Ok(valid) = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now)) else { continue };
@@ -3135,22 +3159,18 @@ impl Wallet {
 				self.store.set_coin_state(&c.leaf_id, to, &why)?;
 				changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": to, "why": why}));
 			}
-			for (j, h) in rounds.iter().filter(|(j, _)| *j != k) {
-				for c in opened(j, h).into_iter().map(|i| &coins[i]).filter(|c| matches!(c.state.as_str(), "live" | "pending")) {
-					let why = format!("round {} is out of the chain: round {} of the same participation stands, and the wallet holds its \
-						leaves in their place", j, k);
-					self.store.set_coin_state(&c.leaf_id, "lost", &why)?;
-					changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "lost", "why": why}));
-				}
-			}
 		}
 		// A coin paid out of a leaf of a round that went out of the chain is
 		// lost with it; once every round and board it rests on is final in the
 		// chain again and its checks pass, it is the wallet's again, past its
 		// expiry as before it (checked as of that expiry), unless a final
-		// sweep, or another spend, has cut its path.
+		// sweep, another spend, or supersession under a reopened nonce blocks
+		// its revival.
 		let now = self.now()?;
 		for c in self.store.coins_in("lost")?.into_iter().filter(|c| c.kind == "transfer") {
+			if !self.store.can_revive_lost_coin(&c)? {
+				continue;
+			}
 			let record = Self::record_of(&c)?;
 			let Ok(bases) = self.accepted_bases(&record) else { continue };
 			let Ok(valid) = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now)) else { continue };

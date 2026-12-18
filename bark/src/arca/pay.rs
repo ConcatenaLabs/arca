@@ -2069,14 +2069,22 @@ impl Wallet {
 		};
 		// A fill's coin: every predecessor order coin and every taker input
 		// across the entire verified ancestor fill lineage, deduplicated.
-		for spent_id in super::restore::fill_spent_ids(&a.valid) {
-			if self.store.coin(&spent_id)?.is_some() && !spent.contains(&spent_id) {
-				spent.push(spent_id);
+		let fill_spent: Vec<String> = super::restore::fill_spent_ids(&a.valid).into_iter().collect();
+		for spent_id in &fill_spent {
+			if self.store.coin(spent_id)?.is_some() && !spent.contains(spent_id) {
+				spent.push(spent_id.clone());
 			}
 		}
+		let prior_fill_spender = self.held_fill_spender(&id, &nonce, now)?;
 		self.store.atomically(|s| {
+			if let Some(by_fill) = prior_fill_spender.clone().or(s.fill_spent_by(&id)?) {
+				coin.state = "spent".to_string();
+				coin.spent_by = Some(format!("fill creating {}", by_fill));
+				coin.note.clear();
+			}
 			s.put_coin(&coin)?;
 			if rest && row.state != "pending" { s.move_nonce(&nonce, &id)? } else { s.use_nonce(&nonce, &id)? }
+			s.record_fill_spends(&fill_spent, &id)?;
 			for l in &spent {
 				if let Some(c) = s.coin(l)? {
 					if c.state != "spent" {
@@ -2095,11 +2103,11 @@ impl Wallet {
 			Ok(())
 		})?;
 		let mut out = json!({"leaf_id": id, "kind": kind_of(&record), "asset": a.valid.asset.to_string(), "value": a.valid.value.to_string(),
-			"hops": a.valid.hops, "state": state, "note": note, "from": source});
+			"hops": a.valid.hops, "state": coin.state, "note": coin.note, "from": source});
 		// A coin of a trade whose checkpoints carry their owners' exit (the
 		// taker's side of a swap, a fill's coins) goes to the wallet's
 		// watchtowers at once, before the trade shows done.
-		if bytes.first() == Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT) && a.valid.has_checkpoint_exit() {
+		if coin.state != "spent" && bytes.first() == Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT) && a.valid.has_checkpoint_exit() {
 			out["watchtowers"] = self.deposit_now(&[id.to_string()]);
 		}
 		// D57: a coin whose exit needs a fee coin the wallet does not hold
@@ -2120,7 +2128,7 @@ impl Wallet {
 					confirms, shown once it does"}),
 			};
 		}
-		if home && !late {
+		if coin.state != "spent" && home && !late {
 			let why = format!("the operator's signer is stopped and co-signs nothing more: the wallet takes the coin on the chain at once{}{}",
 				on_chain.as_ref().map(|e| format!(", going on from its lineage on the chain ({})", e)).unwrap_or_default(),
 				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());

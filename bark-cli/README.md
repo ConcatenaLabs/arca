@@ -166,44 +166,51 @@ across syncs) is refused, with two strict protocol exceptions that never leave
 two spendable coins under one key — a resting order resting again after a fill
 (`FillLeaf::Rest`, accepted across devices regardless of local nonce purpose
 only when it is the unique maximum among valid same-key candidates in the batch
-and its verified fill lineage explicitly spends every other same-key candidate,
-every spendable coin already held under that key, and the nonce's current
-`leaf_id`, retargeting the nonce and marking every spent ancestor order and
-ancestor fill input `spent` atomically; incomparable sibling remainders leave
-any held coin untouched and are recorded as passing conflicts), and a
-replacement leaf under a reopened `pending` nonce (`wait_on_nonce`, accepted
-only when every existing coin under that key is non-spendable: `lost`, `given`,
-`forfeited`, `spent`, or `exited`, atomically marking any superseded `given` or
-`forfeited` predecessor `lost` so it cannot revive to `live`) — while the
-operator's `key_reused` check prevents a second leaf under one key from being
-issued in the first place. The change of a payment another store
-made reaches the mailbox key the same way, so the read that takes it also
-gives up the coin that payment spent, which the change's record names. Such a coin is answered with the coins
-accepted, `from` `another store`, and what the read did is under
-`from_other_stores`. A coin the operator does not serve to the mailbox key yet,
-or whose by-id take or `leaf_data` read fails for a passing reason (node or
-operator unreachable, base not yet seen, head not yet acknowledged, newer
-record format this build does not read, published tree mismatch or rebuild
-failure, leaf-validation or authorisation-time error, non-batch leaf served
-without its record, incomparable sibling resting-order conflict, batch-level
-foreign keeper acknowledgement in `info`, or transient operator error),
-is refused once, recorded in the bounded 24-hour `untaken` set (up to 256 ids,
-where low-priority catch-up entries never evict active prompt-retry entries, a
-new mailbox by-id retry evicts the oldest active prompt-retry entry with the
-fewest retries remaining if all slots hold active prompt retries, and
-record-less batch stubs without a passing miss on the same id are not inserted),
-and retried promptly on subsequent
-syncs (for a bounded number of prompt retries before falling back to the
-ten-minute catch-up); a permanently refused leaf (decode failure, wrong owner,
-mismatched `leaf_id`, bad preimage, final sweep past expiry, key reuse, or an
-entry carrying a foreign keeper acknowledgement, evaluated per entry without
+and any persisted 24-hour conflict group for that key, and its verified fill
+lineage explicitly spends every other candidate, every spendable coin already
+held under that key, and the nonce's current `leaf_id`, retargeting the nonce
+and atomically recording and marking every spent ancestor order and ancestor
+fill input `spent` so later-arriving ancestor inputs also land `spent`;
+incomparable sibling remainders leave any held coin untouched and are recorded
+as passing conflicts persisted across catch-up pages, while non-rest coins in a
+mixed conflict group are permanently refused and a single-use refusal on a
+unique maximum is recorded only on that maximum), and a replacement leaf under a
+reopened `pending` nonce (`wait_on_nonce`, accepted only when every existing
+coin under that key is non-spendable: `lost`, `given`, `forfeited`, `spent`, or
+`exited`, atomically marking any superseded `given` or `forfeited` predecessor
+`lost` and durably superseded so standing-round or participation recovery never
+revives it to `live`) — while the operator's `key_reused` check prevents a
+second leaf under one key from being issued in the first place. The change of a
+payment another store made reaches the mailbox key the same way, so the read
+that takes it also gives up the coin that payment spent, which the change's
+record names. Such a coin is answered with the coins accepted, `from` `another
+store`, and what the read did is under `from_other_stores`. A coin the operator
+does not serve to the mailbox key yet, or whose by-id take or `leaf_data` read
+fails for a passing reason (node or operator unreachable, base not yet seen,
+head not yet acknowledged, newer record format this build does not read,
+published tree mismatch or rebuild failure, leaf-validation or
+authorisation-time error, non-batch leaf served without its record, incomparable
+sibling resting-order conflict, batch-level foreign keeper acknowledgement in
+`info`, or transient operator error), is refused once, recorded in the bounded
+24-hour `untaken` set (up to 256 ids, where low-priority catch-up entries never
+evict active prompt-retry entries, a new mailbox by-id retry evicts the oldest
+active prompt-retry entry with the fewest retries remaining if all slots hold
+active prompt retries while retaining evicted ids in a bounded 24-hour
+suppression set, and record-less batch stubs without a passing miss on the same
+id are not inserted), and retried promptly on subsequent syncs (for a bounded
+number of prompt retries before falling back to the ten-minute catch-up, with
+batch-level foreign keeper acknowledgements in `info` queued directly on the
+ten-minute cadence without prompt retries); a permanently refused leaf (decode
+failure, wrong owner, mismatched `leaf_id`, bad preimage, final sweep past
+expiry, key reuse, non-rest coin in a mixed resting-order conflict, or an entry
+carrying a foreign keeper acknowledgement, evaluated per entry without
 condemning honest peers in the same batch) is remembered in the bounded 24-hour
 `refused` set (up to 256 ids) and neither retried nor re-opened for catch-up.
 While an earlier mailbox message waits for its keepers' acknowledgements and
 pins the mailbox cursor, later coins of another store already recorded in
-`untaken` or `refused` (each held for 24 hours) are skipped on subsequent
-mailbox reads without re-asking the operator, repeating refusal logs, or
-reopening the catch-up gate.
+`untaken`, evicted from `untaken`, or in `refused` (each held for 24 hours) are
+skipped on subsequent mailbox reads without re-asking the operator, repeating
+refusal logs, churning the queue, or reopening the catch-up gate.
 From an operator that reads no leaves by id (`info.leaf_data` zero), a newly
 seen coin of another store is refused once, recorded as untaken, and opens the
 catch-up gate once so the next `sync` catches up at once; once catch-up
