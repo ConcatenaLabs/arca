@@ -242,13 +242,22 @@ requests of every store) does not wait for a catch-up: `mailbox`, and the
 mailbox step of `sync`, takes it in the same read, asked of the operator by its
 id (one `leaf_data` request per id chunk of `info.leaf_data.leaf_ids`) and
 checked as the catch-up checks it — enforcing single-use owner keys locally
-regardless of operator `key_reused` (allowing only `FillLeaf::Rest` remainders
-that explicitly spend their live predecessor and reopened-nonce replacements
-whose prior coins are non-spendable), retrying passing by-id failures promptly
-on subsequent syncs within a bounded 24-hour `untaken` set that never evicts
-active prompt retries, isolating per-entry foreign keeper acknowledgements from
-honest batch peers, and skipping already-tracked `untaken` or 24-hour `refused`
-leaves while an earlier unacknowledged message pins the cursor —
+regardless of operator `key_reused` (allowing only a `FillLeaf::Rest` remainder
+that is the unique maximum among valid same-key candidates in the batch and
+explicitly spends every other same-key candidate, every spendable coin already
+held under that key, and the nonce's current `leaf_id` while atomically marking
+every spent ancestor order and ancestor fill input `spent`, treating
+incomparable sibling remainders as passing conflicts without committing any of
+them; and reopened-nonce replacements whose prior coins are non-spendable,
+atomically marking any superseded `given` or `forfeited` predecessor `lost`),
+retrying passing by-id failures promptly on subsequent syncs within a bounded
+24-hour `untaken` set where low-priority catch-up entries never evict active
+prompt retries and a new mailbox by-id retry evicts the oldest active
+prompt-retry entry with the fewest retries remaining when all slots hold active
+prompt retries, isolating per-entry foreign keeper acknowledgements from honest
+batch peers (and queuing innocent ids for retry on a batch-level foreign keeper
+acknowledgement in `info`), and skipping already-tracked `untaken` or 24-hour
+`refused` leaves while an earlier unacknowledged message pins the cursor —
 answered in `accepted` with `from` `"another store"`. With
 `"deposits": false` it leaves out the watchtowers' step too, which the program
 runs next as the command `deposits`: a program that answers others from the

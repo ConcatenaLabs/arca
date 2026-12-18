@@ -737,6 +737,21 @@ impl Store {
 		Ok(rows)
 	}
 
+	/// Marks any earlier `given` or `forfeited` coin under `owner_key` (other
+	/// than `new_leaf_id`) as `lost` in the current transaction, so accepting a
+	/// replacement coin under a reopened `pending` nonce can never leave a
+	/// predecessor that a voided participation or exit could later revive to
+	/// `live`.
+	pub fn supersede_reopened_nonce_coins(&self, owner_key: &[u8; 32], new_leaf_id: &str) -> Result<(), Error> {
+		let note = format!("superseded by replacement coin {} under reopened nonce", new_leaf_id);
+		for (prev_id, prev_state) in self.other_coins_for_owner_key(owner_key, new_leaf_id)? {
+			if matches!(prev_state.as_str(), "given" | "forfeited") {
+				self.set_coin_state(&prev_id, "lost", &note)?;
+			}
+		}
+		Ok(())
+	}
+
 	/// When nonce `nonce` was stored, in seconds since the epoch.
 	pub fn nonce_created_at(&self, nonce: &[u8; 32]) -> Result<Option<i64>, Error> {
 		self.conn.query_row("SELECT created_at FROM nonce WHERE nonce = ?1", params![&nonce[..]], |r| r.get::<_, i64>(0))

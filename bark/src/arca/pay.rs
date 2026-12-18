@@ -2067,15 +2067,11 @@ impl Wallet {
 			}).collect(),
 			_ => vec![],
 		};
-		// A fill's coin: every predecessor order coin in its fill lineage (the
-		// maker's) and the taker's coins, by their ids, which the record gives.
-		if let arca_covenant::ValidOrigin::Fill { inputs, .. } = &a.valid.origin {
-			for spent_id in super::restore::rest_spent_order_ids(&a.valid).into_iter()
-				.chain(inputs.iter().map(|i| i.coin.id.to_string()))
-			{
-				if self.store.coin(&spent_id)?.is_some() && !spent.contains(&spent_id) {
-					spent.push(spent_id);
-				}
+		// A fill's coin: every predecessor order coin and every taker input
+		// across the entire verified ancestor fill lineage, deduplicated.
+		for spent_id in super::restore::fill_spent_ids(&a.valid) {
+			if self.store.coin(&spent_id)?.is_some() && !spent.contains(&spent_id) {
+				spent.push(spent_id);
 			}
 		}
 		self.store.atomically(|s| {
@@ -2095,6 +2091,7 @@ impl Wallet {
 					}
 				}
 			}
+			s.supersede_reopened_nonce_coins(&owner.serialize(), &id)?;
 			Ok(())
 		})?;
 		let mut out = json!({"leaf_id": id, "kind": kind_of(&record), "asset": a.valid.asset.to_string(), "value": a.valid.value.to_string(),

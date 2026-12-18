@@ -165,11 +165,16 @@ distinct coin under an owner key the store already holds (within a batch or
 across syncs) is refused, with two strict protocol exceptions that never leave
 two spendable coins under one key — a resting order resting again after a fill
 (`FillLeaf::Rest`, accepted across devices regardless of local nonce purpose
-only when the fill record explicitly spends every live or spendable predecessor
-coin under that key, retargeting the nonce and marking the predecessor spent
-atomically), and a replacement leaf under a reopened `pending` nonce
-(`wait_on_nonce`, accepted only when every existing coin under that key is
-non-spendable: `lost`, `given`, `forfeited`, `spent`, or `exited`) — while the
+only when it is the unique maximum among valid same-key candidates in the batch
+and its verified fill lineage explicitly spends every other same-key candidate,
+every spendable coin already held under that key, and the nonce's current
+`leaf_id`, retargeting the nonce and marking every spent ancestor order and
+ancestor fill input `spent` atomically; incomparable sibling remainders leave
+any held coin untouched and are recorded as passing conflicts), and a
+replacement leaf under a reopened `pending` nonce (`wait_on_nonce`, accepted
+only when every existing coin under that key is non-spendable: `lost`, `given`,
+`forfeited`, `spent`, or `exited`, atomically marking any superseded `given` or
+`forfeited` predecessor `lost` so it cannot revive to `live`) — while the
 operator's `key_reused` check prevents a second leaf under one key from being
 issued in the first place. The change of a payment another store
 made reaches the mailbox key the same way, so the read that takes it also
@@ -179,10 +184,15 @@ accepted, `from` `another store`, and what the read did is under
 or whose by-id take or `leaf_data` read fails for a passing reason (node or
 operator unreachable, base not yet seen, head not yet acknowledged, newer
 record format this build does not read, published tree mismatch or rebuild
-failure, non-batch leaf served without its record, or transient operator error),
+failure, leaf-validation or authorisation-time error, non-batch leaf served
+without its record, incomparable sibling resting-order conflict, batch-level
+foreign keeper acknowledgement in `info`, or transient operator error),
 is refused once, recorded in the bounded 24-hour `untaken` set (up to 256 ids,
-where low-priority catch-up entries never evict active prompt-retry entries and
-record-less batch stubs are not inserted), and retried promptly on subsequent
+where low-priority catch-up entries never evict active prompt-retry entries, a
+new mailbox by-id retry evicts the oldest active prompt-retry entry with the
+fewest retries remaining if all slots hold active prompt retries, and
+record-less batch stubs without a passing miss on the same id are not inserted),
+and retried promptly on subsequent
 syncs (for a bounded number of prompt retries before falling back to the
 ten-minute catch-up); a permanently refused leaf (decode failure, wrong owner,
 mismatched `leaf_id`, bad preimage, final sweep past expiry, key reuse, or an

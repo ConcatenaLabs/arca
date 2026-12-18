@@ -214,6 +214,22 @@ impl TakeServedError {
 	}
 }
 
+/// A served coin validated and ready to commit once same-owner-key sibling
+/// candidates in the batch have been resolved.
+struct PreparedCoin {
+	entry: Value,
+	actual: String,
+	owner: XOnlyPublicKey,
+	nonce: [u8; 32],
+	record: CoinRecord,
+	coin: ValidCoin,
+	is_rest: bool,
+	rest_spent: BTreeSet<String>,
+	state: String,
+	row: super::store::CoinRow,
+	fill_spent: Vec<String>,
+}
+
 /// What [`Wallet::restore_coin_checked`] stored for one served coin.
 struct RestoredCoin {
 	state: String,
@@ -353,10 +369,13 @@ impl CatchUpRead {
 		self.fast_retry.retain(|id, left| *left > 0 && self.untaken.contains_key(id));
 	}
 
-	/// Inserts `id` at `now` into `untaken` if absent, respecting `UNTAKEN_MAX`
-	/// without evicting active `fast_retry` entries. Whenever an entry is
-	/// evicted from `untaken`, its `fast_retry` entry is removed in the same
-	/// update. When `fast` is true, schedules `UNTAKEN_FAST_RETRIES` prompt
+	/// Inserts `id` at `now` into `untaken` if absent, respecting `UNTAKEN_MAX`.
+	/// Low-priority catch-up inserts (`fast == false`) never evict active
+	/// `fast_retry` entries; when `fast == true` and every slot already holds an
+	/// active `fast_retry` entry, evicts the oldest entry with the fewest
+	/// retries remaining (lowest `(retries_left, timestamp, id)`). Whenever an
+	/// entry is evicted from `untaken`, its `fast_retry` entry is removed in the
+	/// same update. When `fast` is true, schedules `UNTAKEN_FAST_RETRIES` prompt
 	/// retries for a newly inserted entry. Returns `true` only when `id` was
 	/// newly added.
 	fn insert_untaken(&mut self, id: String, now: u64, fast: bool) -> bool {
@@ -368,10 +387,22 @@ impl CatchUpRead {
 			let evict = self.untaken.iter()
 				.filter(|(k, _)| self.fast_retry.get(*k).copied().unwrap_or(0) == 0)
 				.min_by(|(ka, ta), (kb, tb)| ta.cmp(tb).then_with(|| ka.cmp(kb)))
-				.map(|(k, _)| k.clone());
+				.map(|(k, _)| k.clone())
+				.or_else(|| if fast {
+					self.untaken.iter()
+						.min_by(|(ka, ta), (kb, tb)| {
+							let ra = self.fast_retry.get(*ka).copied().unwrap_or(0);
+							let rb = self.fast_retry.get(*kb).copied().unwrap_or(0);
+							ra.cmp(&rb).then_with(|| ta.cmp(tb)).then_with(|| ka.cmp(kb))
+						})
+						.map(|(k, _)| k.clone())
+				} else {
+					None
+				});
 			let Some(oldest) = evict else {
-				// All slots hold active `fast_retry` entries: drop overflow
-				// rather than evicting an active prompt-retry leaf.
+				// Low-priority catch-up insert when all slots hold active
+				// `fast_retry` entries: drop overflow rather than evicting an
+				// active prompt-retry leaf.
 				return false;
 			};
 			self.untaken.remove(&oldest);
@@ -580,6 +611,22 @@ pub(crate) fn rest_spent_order_ids(valid: &ValidCoin) -> BTreeSet<String> {
 	let mut cur = valid;
 	while let ValidOrigin::Fill { order, .. } = &cur.origin {
 		ids.insert(order.id.to_string());
+		cur = order;
+	}
+	ids
+}
+
+/// Every coin id spent across every ancestor `ValidOrigin::Fill` in `valid`'s
+/// verified lineage: every ancestor predecessor `order.id` and every ancestor
+/// fill's taker `inputs` ids, deduplicated.
+pub(crate) fn fill_spent_ids(valid: &ValidCoin) -> BTreeSet<String> {
+	let mut ids = BTreeSet::new();
+	let mut cur = valid;
+	while let ValidOrigin::Fill { order, inputs, .. } = &cur.origin {
+		ids.insert(order.id.to_string());
+		for i in inputs {
+			ids.insert(i.coin.id.to_string());
+		}
 		cur = order;
 	}
 	ids
@@ -890,7 +937,8 @@ impl Wallet {
 				s.put_nonce(nonce, &owner.serialize(), "restored")?;
 			}
 			s.put_coin(&row)?;
-			s.use_nonce(nonce, &id)
+			s.use_nonce(nonce, &id)?;
+			s.supersede_reopened_nonce_coins(&owner.serialize(), &id)
 		}).map_err(|e| e.to_string())?;
 		Ok(out(state))
 	}
@@ -1078,8 +1126,20 @@ impl Wallet {
 		self.restore_coin_checked(e, trees, now).map(|o| o.map(|r| (r.state, r.coin))).map_err(|m| m.why)
 	}
 
+	#[cfg(test)]
 	fn restore_coin_checked(&mut self, e: &Value, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime)
 		-> Result<Option<RestoredCoin>, CoinMiss>
+	{
+		match self.prepare_restore_coin(e, trees, now)? {
+			Some(prepared) => self.commit_prepared_coin(prepared).map(Some),
+			None => Ok(None),
+		}
+	}
+
+	/// Validates served coin `e` up to the single-use owner-key check and DB
+	/// commit, returning `None` for record-less batch stubs (`kind: "batch"`).
+	fn prepare_restore_coin(&mut self, e: &Value, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime)
+		-> Result<Option<PreparedCoin>, CoinMiss>
 	{
 		let id = e["leaf_id"].as_str().unwrap_or("").to_string();
 		let kind = e["kind"].as_str().unwrap_or("");
@@ -1138,7 +1198,6 @@ impl Wallet {
 			let served_id = if id.is_empty() { "<empty>" } else { &id };
 			return Err(CoinMiss::permanent(format!("the server names the coin {}, its record makes it {}", served_id, actual)));
 		}
-		self.check_single_use_owner_key(&owner, &nonce, &actual, &record, &a.valid).map_err(CoinMiss::permanent)?;
 		if self.store.coin(&actual).map_err(CoinMiss::from_error)?.is_some() {
 			return Err(CoinMiss::permanent(format!("coin {} is already held", actual)));
 		}
@@ -1161,21 +1220,43 @@ impl Wallet {
 				row = self.row(&record, &a, state, &note).map_err(CoinMiss::from_error)?;
 			}
 		}
-		let fill_spent: Vec<String> = match &a.valid.origin {
-			ValidOrigin::Fill { inputs, .. } => {
-				let mut ids: Vec<String> = rest_spent_order_ids(&a.valid).into_iter().collect();
-				for i in inputs {
-					let sid = i.coin.id.to_string();
-					if !ids.contains(&sid) {
-						ids.push(sid);
-					}
-				}
-				ids
-			},
-			_ => vec![],
-		};
-		let coin = a.valid.clone();
-		let entry_head = e["made_by"]["signer_record"].clone();
+		let is_rest = matches!(&record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
+		let rest_spent = if is_rest { rest_spent_order_ids(&a.valid) } else { BTreeSet::new() };
+		let fill_spent: Vec<String> = fill_spent_ids(&a.valid).into_iter().collect();
+		Ok(Some(PreparedCoin {
+			entry: e.clone(),
+			actual,
+			owner,
+			nonce,
+			record,
+			coin: a.valid,
+			is_rest,
+			rest_spent,
+			state: state.to_string(),
+			row,
+			fill_spent,
+		}))
+	}
+
+	/// Enforces single-use owner-key and salt checks against the live store and
+	/// atomically commits a validated [`PreparedCoin`], marking all ancestor fill
+	/// spends `spent` and any superseded `given`/`forfeited` predecessor under
+	/// the same owner key `lost`.
+	fn commit_prepared_coin(&mut self, p: PreparedCoin) -> Result<RestoredCoin, CoinMiss> {
+		self.check_single_use_owner_key(&p.owner, &p.nonce, &p.actual, &p.record, &p.coin).map_err(CoinMiss::permanent)?;
+		if self.store.coin(&p.actual).map_err(CoinMiss::from_error)?.is_some() {
+			return Err(CoinMiss::permanent(format!("coin {} is already held", p.actual)));
+		}
+		if let Some(c) = self.store.coin_by_salt(&p.coin.leaf.salt).map_err(CoinMiss::from_error)? {
+			return Err(CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
+		}
+		let entry_head = p.entry["made_by"]["signer_record"].clone();
+		let batch_head = p.entry["batch"]["signer_record"].clone();
+		let actual = p.actual;
+		let owner = p.owner;
+		let nonce = p.nonce;
+		let row = p.row;
+		let fill_spent = p.fill_spent;
 		let spent_prior = self.store.atomically(|s| {
 			let existing = s.nonce(&nonce)?;
 			if existing.is_none() {
@@ -1194,16 +1275,17 @@ impl Wallet {
 					spent_now.push((c.leaf_id, c.asset, c.value));
 				}
 			}
+			s.supersede_reopened_nonce_coins(&owner.serialize(), &actual)?;
 			Ok(spent_now)
 		}).map_err(CoinMiss::from_error)?;
-		if matches!(record, CoinRecord::Transfer(_)) {
+		if matches!(p.record, CoinRecord::Transfer(_)) {
 			if let Err(err) = self.keep_coin_head(&actual, &entry_head) {
 				let _ = self.store.refused(&format!("the head of restored coin {}", actual), &err.to_string());
 			}
-		} else if !e["batch"]["signer_record"].is_null() {
-			let _ = self.witness_record(&e["batch"]["signer_record"], false);
+		} else if !batch_head.is_null() {
+			let _ = self.witness_record(&batch_head, false);
 		}
-		Ok(Some(RestoredCoin { state: state.to_string(), coin, spent_prior }))
+		Ok(RestoredCoin { state: p.state, coin: p.coin, spent_prior })
 	}
 
 	/// Every leaf the server serves to the mailbox key, a page at a time, and
@@ -1343,6 +1425,11 @@ impl Wallet {
 		let mut held_matching: BTreeMap<String, (Value, super::store::CoinRow)> = BTreeMap::new();
 		// Coins this store holds that another store of the mnemonic gave up.
 		let mut elsewhere: BTreeMap<String, Taken> = BTreeMap::new();
+		// Validated candidate coins grouped by owner key before committing, so
+		// incomparable sibling `FillLeaf::Rest` candidates cannot race to
+		// displace a live order coin or install an equivocated branch.
+		let mut prepared: Vec<PreparedCoin> = vec![];
+		let mut prepared_by_id: BTreeMap<String, usize> = BTreeMap::new();
 		for e in entries {
 			let id = e["leaf_id"].as_str().unwrap_or("").to_string();
 			if !seen.insert(canonical_json(e)) {
@@ -1365,11 +1452,6 @@ impl Wallet {
 			}
 			if let Some(c) = self.store.coin(&id)? {
 				if entry_matches_held(e, &c) {
-					if let Some(t) = taken.get_mut(&id) {
-						merge_given(&mut t.entry, e);
-						not_recovered.push(missed(&id, "the server serves this leaf twice: the wallet looked at its first copy alone"));
-						continue;
-					}
 					if catching_up && matches!(c.state.as_str(), "live" | "pending") {
 						match held_matching.get_mut(&id) {
 							Some((combined, _)) => merge_given(combined, e),
@@ -1384,17 +1466,16 @@ impl Wallet {
 			if catching_up && self.drew_nonce_of(e)? {
 				continue;
 			}
-			match self.restore_coin_checked(e, &mut trees, now) {
-				Ok(Some(RestoredCoin { state: row_state, coin, spent_prior })) => {
-					let actual = coin.id.to_string();
-					restored.push(json!({"leaf_id": actual, "kind": e["kind"], "asset": coin.asset.to_string(), "value": coin.value.to_string(),
-						"state": row_state}));
-					for (lid, asset, value) in spent_prior {
-						if !taken.contains_key(&lid) {
-							fill_spent_prior.push((lid, asset, value));
-						}
+			match self.prepare_restore_coin(e, &mut trees, now) {
+				Ok(Some(p)) => {
+					if let Some(&idx) = prepared_by_id.get(&p.actual) {
+						merge_given(&mut prepared[idx].entry, e);
+						not_recovered.push(missed(&id, "the server serves this leaf twice: the wallet looked at its first copy alone"));
+					} else {
+						let idx = prepared.len();
+						prepared_by_id.insert(p.actual.clone(), idx);
+						prepared.push(p);
 					}
-					taken.insert(actual, Taken { entry: e.clone(), coin });
 				},
 				Ok(None) => {
 					if !id.is_empty() {
@@ -1408,6 +1489,86 @@ impl Wallet {
 					not_recovered.push(missed(&id, miss.why.clone()));
 					misses.entry(id).or_default().push(miss);
 				},
+			}
+		}
+
+		// Group validated candidates by owner key, preserving batch order of
+		// first appearance. When a same-key group contains a `FillLeaf::Rest`
+		// candidate alongside other candidates, require a unique maximum whose
+		// verified `rest_spent_order_ids` contains every other candidate in the
+		// group plus every spendable coin already held under that key and the
+		// nonce's current `leaf_id` (if used); incomparable siblings accept
+		// neither and record a passing conflict so no held order is displaced.
+		let mut by_owner_idx: BTreeMap<[u8; 32], usize> = BTreeMap::new();
+		let mut owner_groups: Vec<(XOnlyPublicKey, Vec<PreparedCoin>)> = vec![];
+		for p in prepared {
+			let key = p.owner.serialize();
+			if let Some(&idx) = by_owner_idx.get(&key) {
+				owner_groups[idx].1.push(p);
+			} else {
+				let idx = owner_groups.len();
+				by_owner_idx.insert(key, idx);
+				owner_groups.push((p.owner, vec![p]));
+			}
+		}
+		for (owner, mut group) in owner_groups {
+			if group.len() >= 2 && group.iter().any(|p| p.is_rest) {
+				let maxima: Vec<usize> = (0..group.len()).filter(|&i| {
+					let cand = &group[i];
+					cand.is_rest && group.iter().enumerate().all(|(j, other)| {
+						i == j || (other.nonce == cand.nonce && cand.rest_spent.contains(&other.actual))
+					})
+				}).collect();
+				if maxima.len() != 1 {
+					let why = format!("conflicting resting-order candidates under single-use key {}: refusing all until uniquely resolved", owner);
+					for p in group {
+						if !catching_up {
+							self.store.refused(&format!("restore of coin {}", p.actual), &why)?;
+						}
+						not_recovered.push(missed(&p.actual, why.clone()));
+						misses.entry(p.actual).or_default().push(CoinMiss::passing(why.clone()));
+					}
+					continue;
+				}
+				let max_p = &group[maxima[0]];
+				if let Err(why) = self.check_single_use_owner_key(&max_p.owner, &max_p.nonce, &max_p.actual, &max_p.record, &max_p.coin) {
+					for p in group {
+						if !catching_up {
+							self.store.refused(&format!("restore of coin {}", p.actual), &why)?;
+						}
+						not_recovered.push(missed(&p.actual, why.clone()));
+						misses.entry(p.actual).or_default().push(CoinMiss::permanent(why.clone()));
+					}
+					continue;
+				}
+				// Linear chain with a unique maximum: commit ancestors before
+				// their successors so out-of-order batches `[rest_2, rest_1]`
+				// and forward chains `[order_0, rest_1, rest_2]` both land cleanly.
+				group.sort_by_key(|p| p.rest_spent.len());
+			}
+			for p in group {
+				let id = p.actual.clone();
+				let entry = p.entry.clone();
+				match self.commit_prepared_coin(p) {
+					Ok(RestoredCoin { state: row_state, coin, spent_prior }) => {
+						let actual = coin.id.to_string();
+						restored.push(json!({"leaf_id": actual, "kind": entry["kind"], "asset": coin.asset.to_string(), "value": coin.value.to_string(),
+							"state": row_state}));
+						for (lid, asset, value) in spent_prior {
+							if !taken.contains_key(&lid) {
+								fill_spent_prior.push((lid, asset, value));
+							}
+						}
+						taken.insert(actual, Taken { entry, coin });
+					},
+					Err(miss) => {
+						if !catching_up {
+							self.store.refused(&format!("restore of coin {}", id), &miss.why)?;
+						}
+						not_recovered.push(missed(&id, miss.why.clone()));
+						misses.entry(id).or_default().push(miss);
+					},
+				}
 			}
 		}
 		for (id, (merged, c)) in held_matching {
@@ -1546,23 +1707,41 @@ impl Wallet {
 		// coins they rest on: every coin a held coin's record spends was
 		// spent by the transfer that made it, which the operator co-signed.
 		for t in taken.values() {
-			let ValidOrigin::Transfer { inputs, .. } = &t.coin.origin else { continue };
-			let tid = t.entry["made_by"]["transfer_id"].as_str().unwrap_or("").to_string();
-			for i in inputs {
-				let Some(c) = self.store.coin(&i.coin.id.to_string())? else { continue };
-				if c.state == "spent" {
-					continue;
-				}
-				let why = format!("the server serves coin {} as {}, an old copy: the record of coin {}, which the operator co-signed, shows it \
-					spent by transfer {}", c.leaf_id, if c.state == "live" { "unspent" } else { &c.state }, t.coin.id, tid);
-				self.store.set_coin_spent(&c.leaf_id, &format!("transfer {}", tid))?;
-				if catching_up {
-					// Held here, given up by another store of the mnemonic.
-					given_elsewhere.push(json!({"leaf_id": c.leaf_id, "asset": c.asset, "value": c.value.to_string(), "state": "spent"}));
-				} else {
-					self.store.refused(&format!("restore of coin {}", c.leaf_id), &why)?;
-				}
-				notes.push(json!({"leaf_id": c.leaf_id, "note": why}));
+			match &t.coin.origin {
+				ValidOrigin::Transfer { inputs, .. } => {
+					let tid = t.entry["made_by"]["transfer_id"].as_str().unwrap_or("").to_string();
+					for i in inputs {
+						let Some(c) = self.store.coin(&i.coin.id.to_string())? else { continue };
+						if c.state == "spent" {
+							continue;
+						}
+						let why = format!("the server serves coin {} as {}, an old copy: the record of coin {}, which the operator co-signed, shows it \
+							spent by transfer {}", c.leaf_id, if c.state == "live" { "unspent" } else { &c.state }, t.coin.id, tid);
+						self.store.set_coin_spent(&c.leaf_id, &format!("transfer {}", tid))?;
+						if catching_up {
+							// Held here, given up by another store of the mnemonic.
+							given_elsewhere.push(json!({"leaf_id": c.leaf_id, "asset": c.asset, "value": c.value.to_string(), "state": "spent"}));
+						} else {
+							self.store.refused(&format!("restore of coin {}", c.leaf_id), &why)?;
+						}
+						notes.push(json!({"leaf_id": c.leaf_id, "note": why}));
+					}
+				},
+				ValidOrigin::Fill { .. } => {
+					for sid in fill_spent_ids(&t.coin) {
+						let Some(c) = self.store.coin(&sid)? else { continue };
+						if c.state == "spent" {
+							continue;
+						}
+						let why = format!("the record of fill coin {} shows coin {} spent in its fill lineage", t.coin.id, c.leaf_id);
+						self.store.set_coin_spent(&c.leaf_id, &format!("fill creating {}", t.coin.id))?;
+						if catching_up && !taken.contains_key(&c.leaf_id) {
+							given_elsewhere.push(json!({"leaf_id": c.leaf_id, "asset": c.asset, "value": c.value.to_string(), "state": "spent"}));
+						}
+						notes.push(json!({"leaf_id": c.leaf_id, "note": why}));
+					}
+				},
+				_ => {},
 			}
 		}
 
@@ -1679,6 +1858,7 @@ impl Wallet {
 		let mut r = self.catch_up_read()?;
 		r.prune(unix_now());
 		r.whole_at = None;
+		r.pass = None;
 		self.keep_catch_up_read(&r)
 	}
 
@@ -1886,7 +2066,7 @@ impl Wallet {
 					}
 				} else if settled
 					&& !id.is_empty()
-					&& !t.batch_stubs.contains(&id)
+					&& (!t.batch_stubs.contains(&id) || t.misses.contains_key(&id))
 					&& t.misses.get(&id).is_some_and(|ms| ms.iter().any(|m| m.passing))
 					&& !self.drew_nonce_of(e)?
 				{
@@ -2141,8 +2321,11 @@ impl Wallet {
 				return Err(e);
 			},
 			Err(TakeServedError::ForeignInfoAck(e)) => {
-				// Never condemn innocent batch ids into `refused` on a
-				// batch-level `info.signer_record` foreign-keeper refusal.
+				// Queue innocent batch ids for prompt retry (never into
+				// `refused`) so they are not stranded behind the advanced
+				// mailbox cursor on a batch-level `info.signer_record`
+				// foreign-keeper refusal.
+				self.record_untaken_for_retry(ids, false)?;
 				return Err(e);
 			},
 			Err(TakeServedError::Other(e)) => {
@@ -2189,9 +2372,12 @@ impl Wallet {
 				if read.insert_untaken(id.clone(), now, true) {
 					dirty = true;
 				}
-				untaken.push(id.clone());
+				if read.untaken.contains_key(id) {
+					untaken.push(id.clone());
+				}
 			}
 		}
+		untaken.retain(|id| read.untaken.contains_key(id));
 		if dirty {
 			read.prune(now);
 			self.keep_catch_up_read(&read)?;
@@ -3321,7 +3507,9 @@ impl Wallet {
 					s.set_coin_state(id, "forfeited", &why).map_err(|e| e.to_string())?;
 					json!({"leaf_id": id, "participation": pid, "state": state, "note": why})
 				} else {
-					s.set_coin_state(id, "live", "").map_err(|e| e.to_string())?;
+					if s.coin(id).map_err(|e| e.to_string())?.is_none_or(|c| c.state != "lost") {
+						s.set_coin_state(id, "live", "").map_err(|e| e.to_string())?;
+					}
 					note(state)
 				}
 			},
@@ -5519,9 +5707,13 @@ mod tests {
 		tree_json: Value,
 		order_0_id: String,
 		order_0_entry: Value,
+		taker_1_id: String,
+		taker_1_entry: Value,
 		rest_1_id: String,
 		rest_1_bytes: Vec<u8>,
 		rest_1_entry: Value,
+		rest_1_alt_id: String,
+		rest_1_alt_entry: Value,
 		rest_2_id: String,
 		rest_2_bytes: Vec<u8>,
 		rest_2_entry: Value,
@@ -5699,10 +5891,10 @@ mod tests {
 			"bases": [{"txid": round_txid}],
 		});
 
-		let make_taker_board = |tag: u8| -> (Keypair, CoinRecord, ValidCoin, elements::Transaction) {
-			let kp = Keypair::from_seckey_slice(&secp, &[tag; 32]).unwrap();
-			let pk = kp.x_only_public_key().0;
+		let make_taker_board = |tag: u8| -> (Keypair, CoinRecord, ValidCoin, elements::Transaction, Value) {
 			let bnonce = [tag.wrapping_add(10); 32];
+			let kp = keys.leaf(&bnonce).unwrap();
+			let pk = kp.x_only_public_key().0;
 			let board = arca_covenant::BoardRecord {
 				template: Template::Board1,
 				owner: pk,
@@ -5723,11 +5915,20 @@ mod tests {
 			};
 			let rec = CoinRecord::Board(board);
 			let valid = rec.validate(std::slice::from_ref(&tx), &policy, &pk, &bnonce).unwrap();
-			(kp, rec, valid, tx)
+			let entry = json!({
+				"leaf_id": valid.id.to_string(),
+				"kind": "board",
+				"owner": hex(&pk.serialize()),
+				"owner_nonce": hex(&bnonce),
+				"record": hex(&rec.to_bytes().unwrap()),
+				"board": {"txid": tx.txid().to_string()},
+				"bases": [{"txid": tx.txid().to_string()}],
+			});
+			(kp, rec, valid, tx, entry)
 		};
 
 		let build_rest = |pred_rec: &CoinRecord, pred_valid: &ValidCoin, tag: u8, filled: u64, rounds: &[elements::Transaction]| {
-			let (tkp, trec, tvalid, ttx) = make_taker_board(tag);
+			let (tkp, trec, tvalid, ttx, tentry) = make_taker_board(tag);
 			let op_pol = pred_valid.leaf.order_policy().unwrap();
 			let plan = op_pol.plan(pred_valid.value, filled).unwrap();
 			let price = plan.credit.value;
@@ -5802,7 +6003,7 @@ mod tests {
 				"record": hex(&rest_bytes),
 				"bases": bases,
 			});
-			(rest_rec, rest_valid, rest_id, rest_bytes, entry, ttx)
+			(rest_rec, rest_valid, rest_id, rest_bytes, entry, ttx, tvalid.id.to_string(), tentry)
 		};
 
 		// Build a second `order-3` leaf (`order_0_evil`) under the SAME owner key
@@ -5895,22 +6096,28 @@ mod tests {
 		let evil_order_rec = CoinRecord::Leaf { record: evil_order_leaf_rec, preimage: evil_preimage, auths: evil_order_auths };
 		let evil_order_valid = evil_order_rec.validate(std::slice::from_ref(&evil_round_tx), &policy, &maker_pk, &order_nonce).unwrap();
 
-		let (rest_1_rec, rest_1_valid, rest_1_id, rest_1_bytes, rest_1_entry, tx_t1) =
+		let (rest_1_rec, rest_1_valid, rest_1_id, rest_1_bytes, rest_1_entry, tx_t1, taker_1_id, taker_1_entry) =
 			build_rest(&order_0_rec, &order_0_valid, 0x51, 4_000_000, std::slice::from_ref(&round_tx));
-		let (_rest_2_rec, _rest_2_valid, rest_2_id, rest_2_bytes, rest_2_entry, tx_t2) =
+		let (_rest_1_alt_rec, _rest_1_alt_valid, rest_1_alt_id, _rest_1_alt_bytes, rest_1_alt_entry, tx_t1_alt, _, _) =
+			build_rest(&order_0_rec, &order_0_valid, 0x55, 3_500_000, std::slice::from_ref(&round_tx));
+		let (_rest_2_rec, _rest_2_valid, rest_2_id, rest_2_bytes, rest_2_entry, tx_t2, _, _) =
 			build_rest(&rest_1_rec, &rest_1_valid, 0x61, 3_000_000, &[round_tx.clone(), tx_t1.clone()]);
-		let (_rest_evil_rec, _rest_evil_valid, rest_evil_id, rest_evil_bytes, rest_evil_entry, tx_evil) =
+		let (_rest_evil_rec, _rest_evil_valid, rest_evil_id, rest_evil_bytes, rest_evil_entry, tx_evil, _, _) =
 			build_rest(&evil_order_rec, &evil_order_valid, 0x71, 2_000_000, std::slice::from_ref(&evil_round_tx));
 
 		OrderFillFixture {
 			order_nonce,
-			txs: vec![round_tx, evil_round_tx, tx_t1, tx_t2, tx_evil],
+			txs: vec![round_tx, evil_round_tx, tx_t1, tx_t1_alt, tx_t2, tx_evil],
 			tree_json,
 			order_0_id,
 			order_0_entry,
+			taker_1_id,
+			taker_1_entry,
 			rest_1_id,
 			rest_1_bytes,
 			rest_1_entry,
+			rest_1_alt_id,
+			rest_1_alt_entry,
 			rest_2_id,
 			rest_2_bytes,
 			rest_2_entry,
@@ -6218,7 +6425,7 @@ mod tests {
 		let (id_5, _r5, entry_5, tx_5) = make_board_coin(genesis, op, asset, shared_nonce, [0x15; 32], 104_000);
 		let (id_6, _r6, entry_6, tx_6) = make_board_coin(genesis, op, asset, shared_nonce, [0x16; 32], 105_000);
 
-		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_1, tx_2, tx_3, tx_4, tx_5, tx_6]));
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_1, tx_2, tx_3, tx_4, tx_5.clone(), tx_6]));
 		let node = mock_dynamic_node(txs, asset);
 		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
 			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
@@ -6237,12 +6444,14 @@ mod tests {
 		assert_eq!(w.store.coin(&id_1).unwrap().unwrap().state, "live");
 
 		// Each non-spendable state (`given`, `forfeited`, `spent`, `exited`) +
-		// `wait_on_nonce` allows replacement cleanly.
-		for (prev_id, prev_state, next_entry, next_id) in [
-			(&id_1, "given", &entry_2, &id_2),
-			(&id_2, "forfeited", &entry_3, &id_3),
-			(&id_3, "spent", &entry_4, &id_4),
-			(&id_4, "exited", &entry_5, &id_5),
+		// `wait_on_nonce` allows replacement cleanly; superseded `given` and
+		// `forfeited` predecessors must be atomically marked `lost` so void/exit
+		// can never revive a second live coin under the same key.
+		for (prev_id, prev_state, next_entry, next_id, expect_after) in [
+			(&id_1, "given", &entry_2, &id_2, "lost"),
+			(&id_2, "forfeited", &entry_3, &id_3, "lost"),
+			(&id_3, "spent", &entry_4, &id_4, "spent"),
+			(&id_4, "exited", &entry_5, &id_5, "exited"),
 		] {
 			w.store.set_coin_state(prev_id, prev_state, "non-spendable").unwrap();
 			w.store.wait_on_nonce(&shared_nonce).unwrap();
@@ -6251,6 +6460,25 @@ mod tests {
 				.expect("replacement restored");
 			assert_eq!(st, "live");
 			assert_eq!(coin.id.to_string(), *next_id);
+			assert_eq!(w.store.coin(prev_id).unwrap().unwrap().state, expect_after,
+				"superseded {} coin must become {} atomically when replacement lands", prev_state, expect_after);
+		}
+
+		// Also verify `accept_coin` (mailbox path) atomically marks a superseded
+		// `given`/`forfeited` predecessor `lost` under a reopened nonce.
+		let (id_7, rec_7, _entry_7, tx_7) = make_board_coin(genesis, op, asset, shared_nonce, [0x17; 32], 106_000);
+		{
+			let mut w2 = test_wallet(&server, &mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![tx_5.clone(), tx_7])), asset), genesis, op);
+			*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+			let mut trees2 = BTreeMap::new();
+			w2.restore_coin(&entry_5, &mut trees2, now).unwrap().expect("coin 5");
+			w2.store.set_coin_state(&id_5, "given", "participation").unwrap();
+			w2.store.wait_on_nonce(&shared_nonce).unwrap();
+			let acc = w2.accept_coin(&unhex(&rec_7).unwrap(), &id_7, "mailbox").unwrap();
+			assert_eq!(acc["leaf_id"], id_7);
+			assert_eq!(w2.store.coin(&id_7).unwrap().unwrap().state, "live");
+			assert_eq!(w2.store.coin(&id_5).unwrap().unwrap().state, "lost",
+				"accept_coin must atomically mark superseded given coin lost");
 		}
 
 		// With `id_5` still in any spendable state (`live`, `pending`, `lock_in`),
@@ -6469,5 +6697,346 @@ mod tests {
 			assert!(read.untaken.contains_key(id), "{} must be classified passing (in untaken)", label);
 			assert!(!read.refused.contains_key(id), "{} must NOT be bricked in refused", label);
 		}
+	}
+
+	/// Incomparable sibling `FillLeaf::Rest` candidates in one batch must accept
+	/// NEITHER, leave any held order coin live, and record the conflict as
+	/// passing (in `untaken`, NOT in `refused`), while an out-of-order linear
+	/// chain `[rest_2, rest_1]` with a unique maximum commits cleanly.
+	#[test]
+	fn incomparable_sibling_rest_candidates_passing_and_out_of_order_chain_commits() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x74; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone()));
+		let node = mock_dynamic_node(txs, asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [fx.rest_1_alt_entry.clone(), fx.rest_1_entry.clone()], "held": [], "next": "ep1:1.1"}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(st));
+		let server = mock_dynamic_operator(op_state.clone());
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+
+		// Subcase A: wallet holds `order_0`; operator serves incomparable siblings
+		// `[rest_1_alt, rest_1]` in one batch -> NEITHER committed, `order_0`
+		// stays live, both recorded as passing (in `untaken`, NOT in `refused`).
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w1.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		let t0 = w1.take_served(&info, std::slice::from_ref(&fx.order_0_entry), &[], true, None).unwrap();
+		assert_eq!(t0.restored.len(), 1);
+		assert_eq!(w1.store.coin(&fx.order_0_id).unwrap().unwrap().state, "live");
+
+		w1.take_from_other_stores(&[fx.rest_1_alt_id.clone(), fx.rest_1_id.clone()]).unwrap().expect("by-id");
+		assert!(w1.store.coin(&fx.rest_1_alt_id).unwrap().is_none(), "incomparable sibling rest_bad must not commit");
+		assert!(w1.store.coin(&fx.rest_1_id).unwrap().is_none(), "incomparable sibling rest_honest must not commit");
+		assert_eq!(w1.store.coin(&fx.order_0_id).unwrap().unwrap().state, "live", "held order_0 must remain live");
+		assert_eq!(w1.store.nonce(&fx.order_nonce).unwrap().unwrap().leaf_id.as_deref(), Some(fx.order_0_id.as_str()));
+		let r1 = w1.catch_up_read().unwrap();
+		assert!(r1.untaken.contains_key(&fx.rest_1_alt_id), "conflict must be recorded as passing (untaken)");
+		assert!(r1.untaken.contains_key(&fx.rest_1_id), "conflict must be recorded as passing (untaken)");
+		assert!(!r1.refused.contains_key(&fx.rest_1_alt_id), "conflict must NOT enter permanent refused");
+		assert!(!r1.refused.contains_key(&fx.rest_1_id), "conflict must NOT enter permanent refused");
+
+		// Subcase B: empty restoring store; operator serves incomparable
+		// `[rest_evil, rest_1]` -> NEITHER committed, passing conflict.
+		{
+			let mut s = op_state.lock().unwrap();
+			s.leaf_data_body = json!({"leaves": [], "asked": [fx.rest_evil_entry.clone(), fx.rest_1_entry.clone()], "held": [], "next": "ep1:1.2"});
+		}
+		let mut w2 = test_wallet(&server, &node, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w2.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		w2.take_from_other_stores(&[fx.rest_evil_id.clone(), fx.rest_1_id.clone()]).unwrap().expect("by-id");
+		assert!(w2.store.coin(&fx.rest_evil_id).unwrap().is_none(), "incomparable rest_evil must not commit on empty store");
+		assert!(w2.store.coin(&fx.rest_1_id).unwrap().is_none(), "incomparable rest_honest must not commit on empty store");
+		assert!(w2.store.nonce(&fx.order_nonce).unwrap().is_none(), "nonce must not be installed on conflict");
+		let r2 = w2.catch_up_read().unwrap();
+		assert!(r2.untaken.contains_key(&fx.rest_evil_id));
+		assert!(r2.untaken.contains_key(&fx.rest_1_id));
+		assert!(!r2.refused.contains_key(&fx.rest_evil_id));
+		assert!(!r2.refused.contains_key(&fx.rest_1_id));
+
+		// Subcase C: linear chain `[rest_2, rest_1]` served out of order ->
+		// unique maximum `rest_2` commits cleanly!
+		let mut w3 = test_wallet(&server, &node, genesis, op);
+		*w3.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let tc = w3.take_served(&info, &[fx.rest_2_entry.clone(), fx.rest_1_entry.clone()], &[], true, None).unwrap();
+		assert!(tc.not_recovered.is_empty(), "out-of-order linear chain must commit without refusals: {:?}", tc.not_recovered);
+		assert_eq!(w3.store.coin(&fx.rest_2_id).unwrap().expect("unique maximum rest_2 must commit").state, "live");
+		assert_eq!(w3.store.nonce(&fx.order_nonce).unwrap().unwrap().leaf_id.as_deref(), Some(fx.rest_2_id.as_str()));
+	}
+
+	/// When the wallet holds `rest_1`'s taker coin and receives `rest_2`
+	/// directly without applying `rest_1` first (via both `take_served` and
+	/// `accept_coin`), `rest_1`'s taker coin must be marked `spent` atomically.
+	#[test]
+	fn ancestor_fill_taker_input_marked_spent_when_later_rest_accepted_first() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x75; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone()));
+		let node = mock_dynamic_node(txs, asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({}),
+		);
+		st.tree_response = Some((200, fx.tree_json.clone()));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+
+		// Path A: `take_served` / `restore_coin_checked`.
+		let mut w1 = test_wallet(&server, &node, genesis, op);
+		*w1.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let t_taker = w1.take_served(&info, std::slice::from_ref(&fx.taker_1_entry), &[], true, None).unwrap();
+		assert_eq!(t_taker.restored.len(), 1);
+		assert_eq!(w1.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "live");
+
+		let t_r2 = w1.take_served(&info, std::slice::from_ref(&fx.rest_2_entry), &[], true, None).unwrap();
+		assert_eq!(t_r2.restored.len(), 1, "rest_2 restored: {:?}", t_r2.not_recovered);
+		assert_eq!(w1.store.coin(&fx.rest_2_id).unwrap().unwrap().state, "live");
+		assert_eq!(w1.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent",
+			"ancestor fill taker coin must be marked spent atomically on restore_coin_checked");
+
+		// Path B: `accept_coin` / `accept_coin_as`.
+		let mut w2 = test_wallet(&server, &node, genesis, op);
+		*w2.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let t_taker2 = w2.take_served(&info, std::slice::from_ref(&fx.taker_1_entry), &[], true, None).unwrap();
+		assert_eq!(t_taker2.restored.len(), 1);
+		assert_eq!(w2.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "live");
+		let order_pk = w2.keys.leaf_xonly(&fx.order_nonce).unwrap();
+		w2.store.put_nonce(&fx.order_nonce, &order_pk.serialize(), "resting order").unwrap();
+		let acc = w2.accept_coin(&fx.rest_2_bytes, &fx.rest_2_id, "mailbox").unwrap();
+		assert_eq!(acc["leaf_id"], fx.rest_2_id);
+		assert_eq!(w2.store.coin(&fx.taker_1_id).unwrap().unwrap().state, "spent",
+			"ancestor fill taker coin must be marked spent atomically on accept_coin_as");
+	}
+
+	/// With 256 active `fast_retry > 0` entries in `untaken` (some with 1 retry
+	/// left), inserting a new mailbox by-id passing failure must evict the oldest
+	/// entry with the fewest retries remaining, store the new id in `untaken`,
+	/// and return it in `untaken` (while low-priority `fast == false` inserts
+	/// still never evict active `fast_retry` entries).
+	#[test]
+	fn full_fast_retry_untaken_evicts_lowest_retries_oldest_for_new_mailbox_id() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id_new, _rec_new, _entry_new, tx_new) = make_board_coin(genesis, op, asset, [0x76; 32], [0x86; 32], 125_000);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_new]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			// Operator does not serve `id_new` yet -> passing miss in by-id take.
+			json!({"leaves": [], "asked": [], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let now = unix_now();
+		let mut initial = CatchUpRead { whole_at: Some(now), since: Some("ep1:1.0".into()), ..Default::default() };
+		let mut victim_id = String::new();
+		let mut low_newer_id = String::new();
+		let mut high_oldest_id = String::new();
+		for i in 0..UNTAKEN_MAX {
+			let mut b = [0u8; 32];
+			b[0..2].copy_from_slice(&(i as u16).to_be_bytes());
+			let id = hex(&b);
+			let (ts, retries) = match i {
+				// Very old, but 3 retries left -> must NOT be evicted before a 1-retry entry.
+				0 => { high_oldest_id = id.clone(); (now.saturating_sub(5000), UNTAKEN_FAST_RETRIES) },
+				// 1 retry left, older -> EXPECTED VICTIM.
+				10 => { victim_id = id.clone(); (now.saturating_sub(3000), 1) },
+				// 1 retry left, newer -> must survive.
+				20 => { low_newer_id = id.clone(); (now.saturating_sub(1000), 1) },
+				_ => (now.saturating_sub(2000), UNTAKEN_FAST_RETRIES),
+			};
+			initial.untaken.insert(id.clone(), ts);
+			initial.fast_retry.insert(id, retries);
+		}
+		// Low-priority catch-up insert (`fast == false`) must still drop overflow
+		// and protect every active `fast_retry` slot.
+		assert!(!initial.insert_untaken(hex(&[0xee; 32]), now, false));
+		assert!(initial.untaken.contains_key(&victim_id));
+		w.keep_catch_up_read(&initial).unwrap();
+
+		let res = w.take_from_other_stores(std::slice::from_ref(&id_new)).unwrap().expect("by-id supported");
+		let after = w.catch_up_read().unwrap();
+		assert_eq!(after.untaken.len(), UNTAKEN_MAX);
+		assert!(after.untaken.contains_key(&id_new), "new mailbox id must be stored in untaken");
+		assert_eq!(after.fast_retry.get(&id_new).copied(), Some(UNTAKEN_FAST_RETRIES));
+		assert!(!after.untaken.contains_key(&victim_id), "oldest lowest-retries-left entry must be evicted");
+		assert!(!after.fast_retry.contains_key(&victim_id), "evicted entry's fast_retry must be removed");
+		assert!(after.untaken.contains_key(&high_oldest_id), "higher-retries-left entry must survive");
+		assert!(after.untaken.contains_key(&low_newer_id), "newer 1-retry entry must survive");
+		let returned_untaken: Vec<&str> = res["untaken"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect();
+		assert!(returned_untaken.contains(&id_new.as_str()), "new id must be returned in untaken: {}", res);
+	}
+
+	/// A catch-up page containing BOTH an empty `kind: "batch"` stub and a
+	/// passing-miss record for the same `leaf_id` must still record that id in
+	/// `untaken` (matching `take_from_other_stores`).
+	#[test]
+	fn catch_up_batch_stub_does_not_suppress_passing_miss_for_same_id() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let asset_x = AssetId::from_slice(&[9; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[10; 32]).unwrap();
+		let fx = make_order_and_fills(genesis, &op_kp, asset_x, asset_y, [0x77; 32]);
+
+		let stub = json!({"leaf_id": fx.order_0_id, "kind": "batch", "record": ""});
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(fx.txs.clone()));
+		let node = mock_dynamic_node(txs, asset_x);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [stub, fx.order_0_entry.clone()], "asked": [], "held": [], "next": "ep1:1.1"}),
+		);
+		// Broken tree triggers a passing miss on `fx.order_0_entry`.
+		st.tree_response = Some((200, json!({"round_txid": "0000", "batch_vout": 99})));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+
+		w.catch_up().unwrap();
+		let read = w.catch_up_read().unwrap();
+		assert!(read.untaken.contains_key(&fx.order_0_id),
+			"empty batch stub must not suppress passing miss on same leaf_id in catch-up");
+		assert!(!read.refused.contains_key(&fx.order_0_id));
+	}
+
+	/// When `take_from_other_stores` encounters `TakeServedError::ForeignInfoAck`,
+	/// it must queue innocent requested ids in `untaken` for prompt retry without
+	/// writing them to `refused`.
+	#[test]
+	fn foreign_info_ack_queues_innocent_ids_in_untaken_without_refusing() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap().x_only_public_key().0;
+		let keeper_kp = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let keeper_pk = keeper_kp.x_only_public_key().0;
+		let foreign_kp = Keypair::from_seckey_slice(&secp, &[19; 32]).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (id_honest, _rec_h, entry_honest, tx_h) = make_board_coin(genesis, op, asset, [0x78; 32], [0x88; 32], 140_000);
+		let foreign_info_head = signed_head(genesis, op, &foreign_kp, 5, [0xdd; 32]);
+
+		let txs = std::sync::Arc::new(std::sync::Mutex::new(vec![tx_h]));
+		let node = mock_dynamic_node(txs, asset);
+		let op_state = std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [hex(&keeper_pk.serialize())], "required": 1},
+				"signer_record": foreign_info_head,
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [], "asked": [entry_honest], "held": [], "next": "ep1:1.1"}),
+		)));
+		let server = mock_dynamic_operator(op_state);
+		let mut w = test_wallet(&server, &node, genesis, op);
+		w.store.set_meta("keepers", &json!({"keys": [hex(&keeper_pk.serialize())], "required": 1}).to_string()).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+
+		let err = w.take_from_other_stores(std::slice::from_ref(&id_honest)).unwrap_err();
+		assert!(err.to_string().contains("acknowledged by keeper"), "expected ForeignInfoAck error: {}", err);
+		let read = w.catch_up_read().unwrap();
+		assert!(read.untaken.contains_key(&id_honest), "ForeignInfoAck must queue innocent id in untaken");
+		assert_eq!(read.fast_retry.get(&id_honest).copied(), Some(UNTAKEN_FAST_RETRIES));
+		assert!(!read.refused.contains_key(&id_honest), "ForeignInfoAck must NOT add innocent id to refused");
+	}
+
+	/// `catch_up_from_the_start` must clear `r.pass` in addition to `r.whole_at`
+	/// so resetting catch-up takes effect immediately instead of resuming a stale
+	/// saved pass.
+	#[test]
+	fn catch_up_from_the_start_clears_saved_pass() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![])), asset);
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
+			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
+			vec![],
+			200,
+			json!({}),
+		))));
+		let w = test_wallet(&server, &node, genesis, op);
+		let now = unix_now();
+		let initial = CatchUpRead {
+			since: Some("ep1:1.10".into()),
+			whole_at: Some(now),
+			pass: Some(CatchUpPass {
+				since: Some("ep1:1.10".into()),
+				whole: false,
+				after: None,
+				held: vec![],
+				ids: vec![],
+				tried_ids: vec![],
+				pages: 2,
+				started: now,
+			}),
+			..Default::default()
+		};
+		w.keep_catch_up_read(&initial).unwrap();
+		assert!(w.catch_up_read().unwrap().pass.is_some());
+
+		w.catch_up_from_the_start().unwrap();
+		let after = w.catch_up_read().unwrap();
+		assert!(after.whole_at.is_none());
+		assert!(after.pass.is_none(), "catch_up_from_the_start must clear r.pass");
 	}
 }

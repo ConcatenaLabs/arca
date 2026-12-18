@@ -2662,9 +2662,11 @@ impl Wallet {
 			};
 			if self.store.coin(&row.leaf_id)?.is_none() {
 				let id = row.leaf_id.clone();
+				let owner_key = record.owner().serialize();
 				self.store.atomically(|s| {
 					s.put_coin_bound(&row, bound)?;
-					s.use_nonce(&nonce, &id)
+					s.use_nonce(&nonce, &id)?;
+					s.supersede_reopened_nonce_coins(&owner_key, &id)
 				})?;
 			}
 			let mut k = json!({"leaf_id": row.leaf_id, "asset": record.asset().to_string(), "value": record.value().to_string(),
