@@ -2266,7 +2266,7 @@ impl Wallet {
 			// publishes, as a transfer's margins are, whatever the wallet's
 			// own node makes of the asset. More is value handed to the
 			// broadcaster.
-			let ceiling = match super::pay::Margins::of(&info, old.asset)?.floor {
+			let ceiling = match self.margins(&info, old.asset)?.floor {
 				Some(f) => margin_for(1000, f, MARGIN_MULTIPLE),
 				None => 1,
 			};

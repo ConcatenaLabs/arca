@@ -676,6 +676,22 @@ impl Wallet {
 		self.checkpoint_margin(coin, m)
 	}
 
+	/// The operator's margins in `asset`, from `info`. When `info` names no
+	/// floor for `asset` (`floor_per_kvb: null`) while the wallet's node now
+	/// accepts `asset` for fees, forgets the cached `info` and reads it once
+	/// more so a startup-cached null floor does not outlive the rate becoming
+	/// live.
+	pub(crate) fn margins(&self, info: &Value, asset: AssetId) -> Result<Margins, Error> {
+		let m = Margins::of(info, asset)?;
+		if m.floor.is_none() && self.chain.floor_per_kvb(asset).ok().flatten().is_some() {
+			self.server.forget_info();
+			if let Ok(fresh) = self.server_info() {
+				return Margins::of(&fresh, asset);
+			}
+		}
+		Ok(m)
+	}
+
 	/// The reassignment margin of `coin` alone into `out`.
 	pub(crate) fn reassignment_margin_of(&self, coin: &ValidCoin, out: &Out, m: &Margins) -> Result<u64, Error> {
 		self.reassignment_margin(&[coin], &[out.explicit(self)], m)
@@ -961,7 +977,8 @@ impl Wallet {
 		other_inputs: usize, asset: AssetId) -> Result<Option<(Vec<In>, u64, u64)>, Error>
 	{
 		let m = self.checkpoint_margin(&c.coin, margins)?;
-		let input = In { lock: None, checkpoint_value: c.coin.value - m.min(c.coin.value - 1), row: c.row.clone(), coin: c.coin.clone() };
+		let Some(checkpoint_value) = c.coin.value.checked_sub(m).filter(|v| *v > 0) else { return Ok(None) };
+		let input = In { lock: None, checkpoint_value, row: c.row.clone(), coin: c.coin.clone() };
 		let kept = input.checkpoint_value;
 		if kept < paid {
 			return Ok(None);
@@ -1112,7 +1129,7 @@ impl Wallet {
 	fn choose_live(&self, info: &Value, asset: AssetId, paid: u64, others: &[ExplicitOutput], pays_margin: bool, min_leaf: u64,
 		other_inputs: usize, fit: bool, reads: Reads, spend: Spend) -> Result<(Vec<In>, u64, u64), Error>
 	{
-		let margins = Margins::of(info, asset)?;
+		let margins = self.margins(info, asset)?;
 		let mut candidates = self.spendable(asset, spend)?;
 		candidates.retain(|c| reads.record(&c.row.record));
 		// A coin at the operator's depth limit pays nothing out of round:
@@ -1154,7 +1171,8 @@ impl Wallet {
 				break;
 			}
 			let m = self.checkpoint_margin(&c.coin, &margins)?;
-			chosen.push(In { checkpoint_value: c.coin.value - m.min(c.coin.value - 1), ..c });
+			let Some(checkpoint_value) = c.coin.value.checked_sub(m).filter(|v| *v > 0) else { continue };
+			chosen.push(In { checkpoint_value, ..c });
 			let kept: u64 = chosen.iter().map(|i| i.checkpoint_value).sum();
 			// Size the reassignment with a change output, which it may need.
 			let change_probe = ExplicitOutput::new(asset, 1, leaf_probe());
@@ -2937,7 +2955,7 @@ impl Wallet {
 		if !shapes || change == 0 {
 			return Ok(TradeCoins { mine, margin, change, shaping: None });
 		}
-		let margins = Margins::of(info, asset)?;
+		let margins = self.margins(info, asset)?;
 		let need_of = |coin: &ValidCoin| -> Result<(u64, u64, u64), Error> {
 			let m = self.checkpoint_margin(coin, &margins)?;
 			let all: Vec<&ValidCoin> = std::iter::repeat(coin).take(1 + other_inputs).collect();
@@ -2970,7 +2988,9 @@ impl Wallet {
 			}
 			let row = CoinRow { expiry: inputs.iter().map(|i| i.row.expiry).min().unwrap_or(u32::MAX), value: need, ..inputs[0].row.clone() };
 			let cost = Self::shaping_margins(&inputs, need, left);
-			let input = In { lock: None, row, checkpoint_value: need - m.min(need - 1), coin };
+			let checkpoint_value = need.checked_sub(m).filter(|v| *v > 0)
+				.ok_or_else(|| Error::Refused("the shaped coin does not cover its checkpoint margin".into()))?;
+			let input = In { lock: None, row, checkpoint_value, coin };
 			return Ok(TradeCoins { mine: vec![input], margin: r, change: 0, shaping: Some(Shaping { need, inputs, change: left, cost }) });
 		}
 		Err(Error::Refused(format!("the wallet could not price a coin of asset {} holding exactly what this trade gives; it trades from \
@@ -2986,7 +3006,7 @@ impl Wallet {
 	fn trade_short(&self, info: &Value, asset: AssetId, paid: u64, others: &[ExplicitOutput], pays_margin: bool, other_inputs: usize,
 		reads: Reads, e: Error) -> Result<Error, Error>
 	{
-		let margins = Margins::of(info, asset)?;
+		let margins = self.margins(info, asset)?;
 		let Some(first) = self.spendable(asset, Spend::Trade)?.into_iter().max_by_key(|c| c.coin.value) else { return Ok(e) };
 		let m = self.checkpoint_margin(&first.coin, &margins)?;
 		let all: Vec<&ValidCoin> = std::iter::repeat(&first.coin).take(1 + other_inputs).collect();
@@ -3077,7 +3097,7 @@ impl Wallet {
 		// room, so one lineage is used up and refreshed while the others stay
 		// whole ([`Self::refresh_needed`]'s `shape`).
 		if let Some(limit) = depth_limit(info) {
-			let margins = Margins::of(info, asset)?;
+			let margins = self.margins(info, asset)?;
 			let mut coins = self.spendable(asset, Spend::Trade)?;
 			coins.retain(|c| reads.record(&c.row.record));
 			let now = self.now()?.to_consensus_u32();
@@ -3453,7 +3473,7 @@ impl Wallet {
 	/// part to the taker. Zero when the offer's margin pays the whole. A
 	/// margin pays the transaction's fee, never the maker.
 	fn swap_top_up(&self, info: &Value, o: &OfferChecked, mine: &[In], outputs: &[ExplicitOutput]) -> Result<u64, Error> {
-		let give = Margins::of(info, o.give_asset)?;
+		let give = self.margins(info, o.give_asset)?;
 		let coins = |n: usize| -> Vec<&ValidCoin> { o.theirs.iter().map(|i| &i.coin).chain(mine.iter().take(n).map(|i| &i.coin)).collect() };
 		let all = Self::reassignment_vsize(&coins(mine.len()), outputs)?;
 		if o.margin >= give.least(all) {
@@ -3482,7 +3502,7 @@ impl Wallet {
 	fn swap_top_up_within(&self, offer: &Value, inputs: &[In], n: usize, outs: &[Out], top_up: u64) -> Result<(), Error> {
 		let info = self.server_info()?;
 		let give_asset = asset_of(&offer["give"]["asset"], "give")?;
-		let give = Margins::of(&info, give_asset)?;
+		let give = self.margins(&info, give_asset)?;
 		let explicit: Vec<ExplicitOutput> = outs.iter().map(|o| o.explicit(self)).collect();
 		let coins = |k: usize| -> Vec<&ValidCoin> { inputs.iter().take(k).map(|i| &i.coin).collect() };
 		if inputs.len() <= n + 1 {
@@ -4114,12 +4134,15 @@ impl Wallet {
 	/// holds after every margin.
 	fn respend_plan(&mut self, rows: Vec<CoinRow>, leaf: &NewLeaf) -> Result<(AssetId, Vec<In>, u64), Error> {
 		let asset = AssetId::from_str(&rows[0].asset).map_err(|e| Error::Store(e.to_string()))?;
-		let margins = Margins::of(&self.server_info()?, asset)?;
+		let info = self.server_info()?;
+		let margins = self.margins(&info, asset)?;
 		let mut inputs = vec![];
 		for row in rows {
 			let (_, a) = self.held(&row)?;
 			let m = self.checkpoint_margin(&a.valid, &margins)?;
-			inputs.push(In { lock: None, checkpoint_value: a.valid.value - m.min(a.valid.value - 1), row, coin: a.valid });
+			let checkpoint_value = a.valid.value.checked_sub(m).filter(|v| *v > 0)
+				.ok_or_else(|| Error::Refused("the coins do not cover the margins of a transfer to the wallet itself".into()))?;
+			inputs.push(In { lock: None, checkpoint_value, row, coin: a.valid });
 		}
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let probe = Out { payer_mailbox: None, asset, value: 1, leaf: leaf.clone(), mailbox, until: None };
@@ -4578,6 +4601,358 @@ mod tests {
 		assert!(e.to_string().contains("it has no prefix"), "{}", e);
 		let e = decode(REQUEST_KIND, &encode("a b:", &request), "the receive request").unwrap_err();
 		assert!(e.to_string().contains("is not a word"), "{}", e);
+	}
+
+	/// A minimal mock JSON-RPC node for `pay` unit tests serving board
+	/// transactions and optional fee-exchange rates. Returns `(url, genesis_hash)`.
+	fn mock_pay_node(txs: Vec<elements::Transaction>, fee_rate: Option<(AssetId, u64)>) -> (String, elements::BlockHash) {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		let tx_map: std::collections::HashMap<String, String> = txs.iter()
+			.map(|t| (t.txid().to_string(), hex(&elements::encode::serialize(t)))).collect();
+		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_block = elements::Block {
+			header: elements::BlockHeader {
+				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
+				merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
+				time: 1_799_999_000, height: 0, ext: Default::default(),
+				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+			},
+			txdata: vec![genesis_tx],
+		};
+		let genesis_hash = genesis_block.header.block_hash();
+		let genesis_hex = hex(&elements::encode::serialize(&genesis_block));
+		let genesis_hdr_hex = hex(&elements::encode::serialize(&genesis_block.header));
+		let mut block = elements::Block {
+			header: elements::BlockHeader {
+				version: 0x20000000, prev_blockhash: genesis_hash, merkle_root: elements::TxMerkleNode::all_zeros(),
+				time: 1_800_000_000, height: 1, ext: Default::default(),
+				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+			},
+			txdata: txs,
+		};
+		let mut level: Vec<[u8; 32]> = block.txdata.iter().map(|t| t.txid().to_byte_array()).collect();
+		while level.len() > 1 {
+			if level.len() % 2 == 1 {
+				level.push(*level.last().unwrap());
+			}
+			level = level.chunks(2).map(|p| {
+				let mut b = [0u8; 64];
+				b[..32].copy_from_slice(&p[0]);
+				b[32..].copy_from_slice(&p[1]);
+				elements::hashes::sha256d::Hash::hash(&b).to_byte_array()
+			}).collect();
+		}
+		if let Some(root) = level.first() {
+			block.header.merkle_root = elements::TxMerkleNode::from_byte_array(*root);
+		}
+		let block_hash = block.header.block_hash().to_string();
+		let genesis_hash_str = genesis_hash.to_string();
+		let header_hex = hex(&elements::encode::serialize(&block.header));
+		let block_hex = hex(&elements::encode::serialize(&block));
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => json!({
+						"chain": "elementsregtest", "blocks": 1, "headers": 1,
+						"bestblockhash": block_hash, "mediantime": 1_800_000_000u64, "initialblockdownload": false,
+					}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" | "getsupervisedassets" => json!([]),
+					"dumpassetlabels" => json!({}),
+					"getmempoolinfo" => json!({"mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}),
+					"getfeeexchangerates" => match fee_rate {
+						Some((a, r)) => json!({a.to_string(): r}),
+						None => json!({}),
+					},
+					"getrawtransaction" => {
+						let wanted = call["params"][0].as_str().unwrap_or("");
+						let Some(tx_hex) = tx_map.get(wanted) else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such transaction"}});
+						};
+						if call["params"].get(1) == Some(&json!(true)) {
+							json!({"txid": wanted, "hex": tx_hex, "blockhash": block_hash, "confirmations": 1})
+						} else {
+							json!(tx_hex)
+						}
+					},
+					"getblockheader" => {
+						let is_gen = call["params"][0].as_str() == Some(genesis_hash_str.as_str());
+						if call["params"].get(1) == Some(&json!(false)) {
+							json!(if is_gen { &genesis_hdr_hex } else { &header_hex })
+						} else if is_gen {
+							json!({"confirmations": 2, "height": 0, "mediantime": 1_799_999_000u64, "poscertified": true})
+						} else {
+							json!({"confirmations": 1, "height": 1, "mediantime": 1_800_000_000u64, "poscertified": true})
+						}
+					},
+					"getblockhash" => {
+						if call["params"][0].as_u64() == Some(0) {
+							json!(genesis_hash_str)
+						} else {
+							json!(block_hash)
+						}
+					},
+					"getblock" => {
+						if call["params"][0].as_str() == Some(genesis_hash_str.as_str()) {
+							json!(genesis_hex)
+						} else {
+							json!(block_hex)
+						}
+					},
+					"gettxout" => json!({"value": 1}),
+					"scantxoutset" => json!({"unspents": []}),
+					"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Transaction not in mempool"}}),
+					other => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", other)}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		(url, genesis_hash)
+	}
+
+	/// A dust coin whose value cannot cover its own checkpoint margin is
+	/// skipped by coin selection rather than clamped to a sub-floor margin
+	/// (such as 2 atoms when the operator floor requires 96+).
+	#[test]
+	fn choose_skips_coin_that_cannot_cover_its_checkpoint_margin() {
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_block = elements::Block {
+			header: elements::BlockHeader {
+				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
+				merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
+				time: 1_799_999_000, height: 0, ext: Default::default(),
+				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+			},
+			txdata: vec![genesis_tx],
+		};
+		let genesis = genesis_block.header.block_hash();
+		let make_board = |nonce: [u8; 32], op_nonce: [u8; 32], value: u64| {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let board = arca_covenant::BoardRecord {
+				template: arca_covenant::Template::Board1,
+				owner, owner_nonce: nonce, operator_nonce: op_nonce,
+				exit_delay: RelativeTime::from_units(254).unwrap(),
+				asset, value, chain: arca_covenant::Chain::new(genesis), operator: op, landing: None,
+			};
+			let tx = elements::Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn::default()],
+				output: vec![board.output().txout()],
+			};
+			(board, tx)
+		};
+		// Coin 0 is dust (value = 3) with a newer expiry so `spendable()` sorts it FIRST.
+		let (dust_board, dust_tx) = make_board([0x11; 32], [0x21; 32], 3);
+		// Coin 1 holds the real balance (100,000) with an older expiry.
+		let (big_board, big_tx) = make_board([0x12; 32], [0x22; 32], 100_000);
+		let (node, node_genesis) = mock_pay_node(vec![dust_tx.clone(), big_tx.clone()], Some((asset, 100_000_000)));
+		assert_eq!(node_genesis, genesis);
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "100"}],
+				"margin_multiple": 4,
+				"max_margin_multiple": 25,
+			},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let server = super::super::wallet::operator_answering(info.clone());
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-dust", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		for (board, tx, expiry) in [(&dust_board, &dust_tx, u32::MAX), (&big_board, &big_tx, 1_900_000_000u32)] {
+			let rec = CoinRecord::Board(*board).to_bytes().unwrap();
+			let id = board.leaf_id().to_string();
+			store.put_nonce(&board.owner_nonce, &board.owner.serialize(), "board").unwrap();
+			store.use_nonce(&board.owner_nonce, &id).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: id, owner_nonce: board.owner_nonce, kind: "board".into(), asset: asset.to_string(),
+				value: board.value, record: rec, salt: board.salt(), state: "live".into(), note: String::new(),
+				expiry, bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		}
+		drop(store);
+
+		let w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		let to_out = ExplicitOutput::new(asset, 80_000, leaf_probe());
+		let (chosen, _margin, _change) = w.choose(&info, asset, 80_000, &[to_out], true, 1_000, 0, false, Reads::ALL, Spend::Pay).unwrap();
+		assert_eq!(chosen.len(), 1, "dust coin must be skipped, not included as input 0");
+		assert_eq!(chosen[0].row.leaf_id, big_board.leaf_id().to_string());
+		let margins = Margins::of(&info, asset).unwrap();
+		for inp in &chosen {
+			let expected_cp = w.checkpoint_margin(&inp.coin, &margins).unwrap();
+			assert_eq!(inp.coin.value - inp.checkpoint_value, expected_cp, "checkpoint margin must never be clamped below floor");
+		}
+		// `pays_alone` skips the dust coin rather than clamping.
+		let spendable = w.spendable(asset, Spend::Pay).unwrap();
+		let dust_in = spendable.iter().find(|c| c.row.leaf_id == dust_board.leaf_id().to_string()).unwrap();
+		assert!(w.pays_alone(dust_in, &margins, 1, &[ExplicitOutput::new(asset, 1, leaf_probe())], true, 1, 0, asset).unwrap().is_none(),
+			"pays_alone must skip a coin that cannot cover its checkpoint margin");
+		// `respend_plan` refuses the dust coin cleanly rather than clamping.
+		let mut w_mut = Wallet::open(&dir).unwrap();
+		*w_mut.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		let dust_row = w_mut.store.coin(&dust_board.leaf_id().to_string()).unwrap().unwrap();
+		let respend_err = w_mut.respend_quote(vec![dust_row]).unwrap_err().to_string();
+		assert!(respend_err.contains("do not cover the margins"), "{}", respend_err);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A startup-cached `/v1/info` with `floor_per_kvb: null` is forgotten and
+	/// re-read once when the wallet's node reports a live fee rate for the
+	/// asset, so the wallet picks the real checkpoint margin (>= least), never 2.
+	#[test]
+	fn stale_null_floor_info_refreshes_when_node_reports_fee_rate() {
+		use std::io::{BufRead, BufReader, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (node, genesis) = mock_pay_node(vec![], Some((asset, 100_000_000)));
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		let info_calls = Arc::new(AtomicUsize::new(0));
+		let calls_bg = info_calls.clone();
+		let genesis_s = genesis.to_string();
+		let op_s = op.to_string();
+		let asset_s = asset.to_string();
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+				}
+				let body = if first.contains("/v1/witness") {
+					json!({"latest": null, "stopped": false, "heads": []}).to_string()
+				} else {
+					let n = calls_bg.fetch_add(1, Ordering::SeqCst);
+					let floor = if n == 0 { Value::Null } else { json!("250") };
+					json!({
+						"genesis_hash": genesis_s,
+						"operator": op_s,
+						"fees": {
+							"floors": [{"asset": asset_s, "floor_per_kvb": floor}],
+							"margin_multiple": 4,
+							"max_margin_multiple": 25,
+						},
+						"signer_record": Value::Null,
+					}).to_string()
+				};
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-null-floor", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		drop(store);
+
+		let w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		// First read caches `/v1/info` with `floor_per_kvb: null`.
+		let stale_info = w.server_info().unwrap();
+		assert_eq!(Margins::of(&stale_info, asset).unwrap().floor, None);
+		assert_eq!(info_calls.load(Ordering::SeqCst), 1);
+
+		// `Wallet::margins` sees `floor: None` while `chain.floor_per_kvb` is
+		// `Some(_)`, invalidates cached `info`, re-reads once, and picks the
+		// real floor (250) and checkpoint margin (>= least, never 2).
+		let fresh = w.margins(&stale_info, asset).unwrap();
+		assert_eq!(fresh.floor, Some(250));
+		assert_eq!(info_calls.load(Ordering::SeqCst), 2, "cached info was forgotten and re-read once");
+		let nonce = [0x44u8; 32];
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		let board = arca_covenant::BoardRecord {
+			template: arca_covenant::Template::Board1,
+			owner, owner_nonce: nonce, operator_nonce: [0x55; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			asset, value: 100_000, chain: arca_covenant::Chain::new(genesis), operator: op, landing: None,
+		};
+		let tx = elements::Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![board.output().txout()],
+		};
+		let policy = WalletPolicy::new(arca_covenant::Chain::new(genesis), op, arca_covenant::MedianTime::from_consensus(1_800_000_000).unwrap());
+		let valid = CoinRecord::Board(board).resolve(&[tx], &policy).unwrap();
+		let cp_margin = w.checkpoint_margin(&valid, &fresh).unwrap();
+		let stale_margin = w.checkpoint_margin(&valid, &Margins::of(&stale_info, asset).unwrap()).unwrap();
+		assert_eq!(stale_margin, 2, "stale null floor would have picked margin 2");
+		assert!(cp_margin >= fresh.least(1) && cp_margin > 2, "refreshed margin must be real, got {}", cp_margin);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
 

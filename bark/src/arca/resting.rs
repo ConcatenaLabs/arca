@@ -761,7 +761,7 @@ impl Wallet {
 		}
 		let asset_b = policy.terms().asset_b;
 		let price = plan.credit.value;
-		let m = Margins::of(info, asset_b)?;
+		let m = self.margins(info, asset_b)?;
 		let min = Self::min_leaf(info, asset_b)?;
 		Self::min_leaf(info, asset_a)?;
 		// The coins: of the asset the order is paid in, expiring no earlier

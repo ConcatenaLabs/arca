@@ -824,7 +824,7 @@ impl Wallet {
 		let coin = a.valid;
 		let asset = coin.asset;
 		let info = self.server_info()?;
-		let m = super::pay::Margins::of(&info, asset)?;
+		let m = self.margins(&info, asset)?;
 		let cp = self.checkpoint_margin_of(&coin, &m)?;
 		let own = self.own_leaf_for(purpose)?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
