@@ -872,16 +872,19 @@ impl Store {
 		Ok(Some((batch, leaves)))
 	}
 
-	/// The rounds of `round_ids` there are, as [`Store::round`] reads each,
-	/// and the batches paid by the outputs `outputs` (a round's id and an
-	/// output) there are, each with its leaves in tree order, as
-	/// [`Store::batch`] reads each: three statements, sent together, however
-	/// many.
-	pub async fn rounds_and_batches(&self, round_ids: &[i64], outputs: &[(i64, u32)])
-		-> Result<(Vec<RoundRow>, Vec<(BatchRow, Vec<BatchLeafRow>)>), StoreError>
-	{
+	/// The rounds of `round_ids` there are, as [`Store::round`] reads each:
+	/// one statement, however many.
+	pub async fn rounds(&self, round_ids: &[i64]) -> Result<Vec<RoundRow>, StoreError> {
 		let conn = self.conn().await?;
-		rounds_and_batches_on(&**conn, round_ids, outputs).await
+		rounds_on(&**conn, round_ids).await
+	}
+
+	/// The batches paid by the outputs `outputs` (a round's id and an output)
+	/// there are, each with its leaves in tree order, as [`Store::batch`]
+	/// reads each: two statements, sent together, however many.
+	pub async fn batches_of(&self, outputs: &[(i64, u32)]) -> Result<Vec<(BatchRow, Vec<BatchLeafRow>)>, StoreError> {
+		let conn = self.conn().await?;
+		batches_on(&**conn, outputs).await
 	}
 
 	/// The batches of the round `round_id`.
@@ -1039,28 +1042,35 @@ async fn lineage_in<C: tokio_postgres::GenericClient>(c: &C, ids: &[[u8; 32]]) -
 	rows.iter().map(|r| array32(r.get(0), "leaf id")).collect()
 }
 
-/// [`Store::rounds_and_batches`] on `conn`: a connection, or a transaction
-/// whose snapshot every read of it sees ([`super::Snapshot`]).
-pub(super) async fn rounds_and_batches_on(conn: &(impl GenericClient + Sync), round_ids: &[i64], outputs: &[(i64, u32)])
-	-> Result<(Vec<RoundRow>, Vec<(BatchRow, Vec<BatchLeafRow>)>), StoreError>
-{
-	if round_ids.is_empty() && outputs.is_empty() {
-		return Ok((vec![], vec![]));
+/// [`Store::rounds`] on `conn`: a connection, or a transaction whose snapshot
+/// every read of it sees ([`super::Snapshot`]).
+pub(super) async fn rounds_on(conn: &(impl GenericClient + Sync), round_ids: &[i64]) -> Result<Vec<RoundRow>, StoreError> {
+	if round_ids.is_empty() {
+		return Ok(vec![]);
 	}
-	let (rounds, vouts): (Vec<i64>, Vec<i32>) = outputs.iter().map(|(r, v)| (*r, *v as i32)).unzip();
 	let round_sql = format!("SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id WHERE r.round_id = ANY($1::bigint[])",
 		ROUND_COLUMNS);
+	let round_rows = conn.query(round_sql.as_str(), &[&round_ids]).await?;
+	round_rows.iter().map(round_row).collect()
+}
+
+/// [`Store::batches_of`] on `conn`: a connection, or a transaction whose
+/// snapshot every read of it sees ([`super::Snapshot`]).
+pub(super) async fn batches_on(conn: &(impl GenericClient + Sync), outputs: &[(i64, u32)])
+	-> Result<Vec<(BatchRow, Vec<BatchLeafRow>)>, StoreError>
+{
+	if outputs.is_empty() {
+		return Ok(vec![]);
+	}
+	let (rounds, vouts): (Vec<i64>, Vec<i32>) = outputs.iter().map(|(r, v)| (*r, *v as i32)).unzip();
 	let batch_sql = format!("SELECT {} FROM batch WHERE (round_id, vout) IN (SELECT * FROM unnest($1::bigint[], $2::int[]))", BATCH_COLUMNS);
 	let leaf_sql = format!("SELECT {} FROM batch_leaf WHERE (round_id, vout) IN (SELECT * FROM unnest($1::bigint[], $2::int[]))
 		ORDER BY round_id, vout, idx", LEAF_COLUMNS);
-	let by_round: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&round_ids];
 	let by_output: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&rounds, &vouts];
-	let (round_rows, batch_rows, leaf_rows) = tokio::try_join!(
-		conn.query(round_sql.as_str(), &by_round),
+	let (batch_rows, leaf_rows) = tokio::try_join!(
 		conn.query(batch_sql.as_str(), &by_output),
 		conn.query(leaf_sql.as_str(), &by_output),
 	)?;
-	let found = round_rows.iter().map(round_row).collect::<Result<Vec<_>, _>>()?;
 	let mut batches: Vec<(BatchRow, Vec<BatchLeafRow>)> = batch_rows.iter().map(|r| Ok((batch_row(r)?, vec![])))
 		.collect::<Result<_, StoreError>>()?;
 	let at: std::collections::HashMap<(i64, u32), usize> = batches.iter().enumerate().map(|(i, (b, _))| ((b.round_id, b.vout), i)).collect();
@@ -1070,7 +1080,7 @@ pub(super) async fn rounds_and_batches_on(conn: &(impl GenericClient + Sync), ro
 			batches[*i].1.push(l);
 		}
 	}
-	Ok((found, batches))
+	Ok(batches)
 }
 
 /// [`Store::batch_leaves_under`] on `conn`: a connection, or a transaction

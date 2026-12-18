@@ -466,10 +466,10 @@ pub async fn holding_back(store: &Store, leaf_ids: &[[u8; 32]], active: &ActiveC
 }
 
 /// What [`holding_back`] reads, read ahead of its walks from one snapshot
-/// of the store: the rounds and the batches (with their leaves) of the batch
-/// leaves under the coins asked after, and the rows of the coins the slots
-/// of those batches' lowest nodes became ([`crate::store::CoinReads`]), each
-/// step's statements sent together.
+/// of the store: the rounds of the batch leaves under the coins asked after,
+/// the batches (with their leaves) of the broadcast or final ones among them,
+/// and the rows of the coins the slots of those batches' lowest nodes became
+/// ([`crate::store::CoinReads`]), each step's statements sent together.
 ///
 /// A step follows only what a node's walk can follow
 /// ([`crate::delegations::steps_from`]): a coin no order resting again,
@@ -491,33 +491,67 @@ struct HoldingReads {
 	coins: crate::store::CoinReads,
 }
 
+trait HoldingSource {
+	async fn rounds(&self, round_ids: &[i64]) -> Result<Vec<crate::store::RoundRow>, StoreError>;
+	async fn batches(&self, outputs: &[(i64, u32)]) -> Result<Vec<(crate::store::BatchRow, Vec<crate::store::BatchLeafRow>)>, StoreError>;
+	async fn coin_reads(&self, ids: &[[u8; 32]]) -> Result<crate::store::CoinReads, StoreError>;
+}
+
+impl HoldingSource for crate::store::Snapshot<'_> {
+	async fn rounds(&self, round_ids: &[i64]) -> Result<Vec<crate::store::RoundRow>, StoreError> {
+		self.rounds(round_ids).await
+	}
+
+	async fn batches(&self, outputs: &[(i64, u32)]) -> Result<Vec<(crate::store::BatchRow, Vec<crate::store::BatchLeafRow>)>, StoreError> {
+		self.batches(outputs).await
+	}
+
+	async fn coin_reads(&self, ids: &[[u8; 32]]) -> Result<crate::store::CoinReads, StoreError> {
+		self.coin_reads(ids).await
+	}
+}
+
 impl HoldingReads {
 	async fn read(snapshot: &crate::store::Snapshot<'_>, under: &[([u8; 32], crate::store::BatchLeafRow)],
 		lowest: &mut HashMap<[u8; 32], Option<[u8; 32]>>)
 		-> Result<HoldingReads, StoreError>
 	{
+		Self::read_from(snapshot, under, lowest).await
+	}
+
+	async fn read_from(snapshot: &impl HoldingSource, under: &[([u8; 32], crate::store::BatchLeafRow)],
+		lowest: &mut HashMap<[u8; 32], Option<[u8; 32]>>)
+		-> Result<HoldingReads, StoreError>
+	{
 		use crate::delegations::{steps_from, WALK_READS};
 		let round_ids: Vec<i64> = under.iter().map(|(_, bl)| bl.round_id).collect::<BTreeSet<_>>().into_iter().collect();
-		// The batches of every node, whatever its round's state: a walk
-		// starts only from a round broadcast or final, and reads only those.
+		let rounds: HashMap<i64, crate::store::RoundRow> = if round_ids.is_empty() {
+			HashMap::new()
+		} else {
+			snapshot.rounds(&round_ids).await?.into_iter().map(|r| (r.round_id, r)).collect()
+		};
+		// Read the rounds first, then only the batches of rounds broadcast or
+		// final: a walk stops at any other round before reading its batch.
 		let outputs: Vec<(i64, u32)> = under.iter()
 			.filter(|(_, bl)| lowest.get(&bl.leaf_id).is_some_and(Option::is_some))
+			.filter(|(_, bl)| rounds.get(&bl.round_id).is_some_and(|r| matches!(r.state, RoundState::Broadcast | RoundState::Final)))
 			.map(|(_, bl)| (bl.round_id, bl.vout)).collect::<BTreeSet<_>>().into_iter().collect();
-		let (rounds, batches) = snapshot.rounds_and_batches(&round_ids, &outputs).await?;
-		let rounds: HashMap<i64, crate::store::RoundRow> = rounds.into_iter().map(|r| (r.round_id, r)).collect();
-		let batches: HashMap<(i64, u32), _> = batches.into_iter().map(|(b, l)| ((b.round_id, b.vout), (b, l))).collect();
+		let batches: HashMap<(i64, u32), _> = if outputs.is_empty() {
+			HashMap::new()
+		} else {
+			snapshot.batches(&outputs).await?.into_iter().map(|(b, l)| ((b.round_id, b.vout), (b, l))).collect()
+		};
 		// Every slot of every node a walk may start from: the leaves of the
-		// batches read whose lowest node is one under a coin asked after.
-		// `next` holds each coin to read at the next step with the nodes
-		// whose walks may reach it, `given` the coins each node's walks have
-		// been given so far, slots included.
-		let starting: HashSet<[u8; 32]> = under.iter().filter_map(|(_, bl)| lowest[&bl.leaf_id]).collect();
+		// batches read (already only broadcast or final rounds) whose lowest
+		// node is one under a coin asked after. `next` holds each coin to read
+		// at the next step with the nodes whose walks may reach it, `given` the
+		// coins each node's walks have been given so far, slots included.
+		let starting: HashSet<[u8; 32]> = under.iter()
+			.filter(|(_, bl)| rounds.get(&bl.round_id).is_some_and(|r| matches!(r.state, RoundState::Broadcast | RoundState::Final)))
+			.filter_map(|(_, bl)| lowest[&bl.leaf_id]).collect();
 		let mut next: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
 		let mut given: HashMap<[u8; 32], usize> = HashMap::new();
-		for ((round_id, _), (_, leaves)) in &batches {
-			if !rounds.get(round_id).is_some_and(|r| matches!(r.state, RoundState::Broadcast | RoundState::Final)) {
-				continue;
-			}
+		for (_, leaves) in batches.values() {
 			for l in leaves {
 				let h = *lowest.entry(l.leaf_id).or_insert_with(|| lowest_of(&l.record));
 				if let Some(h) = h.filter(|h| starting.contains(h)) {
@@ -5073,5 +5107,144 @@ mod tests {
 		assert!(Rounds::does_not_fit(&alone, &take(10, sale, &t, 2_000_000, 50_000, true)).unwrap().is_some());
 		let other = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
 		assert_eq!(Rounds::does_not_fit(&alone, &take(11, other, &t, 2_000_000, 50_000, false)).unwrap(), None, "another order");
+	}
+
+	mod holding_reads {
+		use std::sync::Mutex;
+
+		use super::*;
+		use crate::store::{BatchLeafRow, BatchRow, CoinReads, RoundRow, StoredReserve};
+
+		#[derive(Debug, PartialEq, Eq)]
+		enum Call {
+			Rounds(Vec<i64>),
+			Batches(Vec<(i64, u32)>),
+			Coins(Vec<[u8; 32]>),
+		}
+
+		struct RecordingSource {
+			rounds: Vec<RoundRow>,
+			batches: Vec<(BatchRow, Vec<BatchLeafRow>)>,
+			calls: Mutex<Vec<Call>>,
+		}
+
+		impl HoldingSource for RecordingSource {
+			async fn rounds(&self, round_ids: &[i64]) -> Result<Vec<RoundRow>, StoreError> {
+				self.calls.lock().unwrap().push(Call::Rounds(round_ids.to_vec()));
+				Ok(self.rounds.iter().filter(|r| round_ids.contains(&r.round_id)).cloned().collect())
+			}
+
+			async fn batches(&self, outputs: &[(i64, u32)]) -> Result<Vec<(BatchRow, Vec<BatchLeafRow>)>, StoreError> {
+				self.calls.lock().unwrap().push(Call::Batches(outputs.to_vec()));
+				Ok(self.batches.iter().filter(|(b, _)| outputs.contains(&(b.round_id, b.vout))).cloned().collect())
+			}
+
+			async fn coin_reads(&self, ids: &[[u8; 32]]) -> Result<CoinReads, StoreError> {
+				self.calls.lock().unwrap().push(Call::Coins(ids.to_vec()));
+				Ok(CoinReads::default())
+			}
+		}
+
+		fn round_row(round_id: i64, state: RoundState) -> RoundRow {
+			RoundRow {
+				round_id, txid: [round_id as u8; 32], tx: vec![], state, fee_asset: [0; 32], fee: 0,
+				created_mtp: 1_800_000_000, final_mtp: (state == RoundState::Final).then_some(1_800_000_100),
+				connector_vout: 0, connector_asset: [0; 32],
+			}
+		}
+
+		fn batch_row(round_id: i64, vout: u32) -> BatchRow {
+			BatchRow {
+				round_id, vout, asset: [1; 32], value: 1000, token: [2; 32], token_vout: vout + 1,
+				issuer: ([3; 32], 0), schedule: vec![], burn: false, radix: 4,
+				reserve: StoredReserve::Fixed { node: 1, entry: 1 }, min_leaf: 10,
+				kind: arca_covenant::BatchKind::Tree, delegated_reclaim: false, collect_mtp: None,
+			}
+		}
+
+		fn leaf_row(tag: u8, round_id: i64, vout: u32) -> BatchLeafRow {
+			BatchLeafRow {
+				leaf_id: [tag; 32], round_id, vout, idx: 0, participation_id: [tag; 32], output_idx: 0,
+				attempt: 0, template: "leaf-1".into(), owner_key: [tag; 32], owner_nonce: [tag; 32],
+				operator_nonce: [tag; 32], exit_delay_units: 1, value: 100, unlock_hash: [tag; 32],
+				record: vec![], kind: arca_covenant::BatchKind::Tree,
+			}
+		}
+
+		#[tokio::test]
+		async fn reads_rounds_before_batches_and_skips_non_broadcast_rounds() {
+			let under = vec![
+				([10; 32], leaf_row(1, 1, 0)), // Built
+				([11; 32], leaf_row(2, 2, 0)), // Lost
+				([12; 32], leaf_row(3, 3, 0)), // Broadcast
+				([13; 32], leaf_row(4, 3, 0)), // Broadcast, same batch output (deduped)
+				([14; 32], leaf_row(5, 3, 9)), // Broadcast, lowest == None (accumulator)
+				([15; 32], leaf_row(6, 4, 1)), // Final
+				([16; 32], leaf_row(7, 5, 0)), // Missing round
+			];
+			let mut lowest = HashMap::from([
+				([1; 32], Some([101; 32])),
+				([2; 32], Some([102; 32])),
+				([3; 32], Some([103; 32])),
+				([4; 32], Some([103; 32])),
+				([5; 32], None),
+				([6; 32], Some([106; 32])),
+				([7; 32], Some([107; 32])),
+			]);
+			let source = RecordingSource {
+				rounds: vec![
+					round_row(1, RoundState::Built),
+					round_row(2, RoundState::Lost),
+					round_row(3, RoundState::Broadcast),
+					round_row(4, RoundState::Final),
+				],
+				batches: vec![
+					(batch_row(1, 0), vec![leaf_row(1, 1, 0)]),
+					(batch_row(2, 0), vec![leaf_row(2, 2, 0)]),
+					(batch_row(3, 0), vec![leaf_row(3, 3, 0), leaf_row(4, 3, 0)]),
+					(batch_row(4, 1), vec![leaf_row(6, 4, 1)]),
+				],
+				calls: Mutex::new(vec![]),
+			};
+
+			let ahead = HoldingReads::read_from(&source, &under, &mut lowest).await.unwrap();
+			let calls = source.calls.lock().unwrap();
+			assert_eq!(*calls, vec![
+				Call::Rounds(vec![1, 2, 3, 4, 5]),
+				Call::Batches(vec![(3, 0), (4, 1)]),
+				Call::Coins(vec![[3; 32], [4; 32], [6; 32]]),
+			]);
+			assert!(ahead.batches.contains_key(&(3, 0)));
+			assert!(ahead.batches.contains_key(&(4, 1)));
+			assert!(!ahead.batches.contains_key(&(1, 0)));
+			assert!(!ahead.batches.contains_key(&(2, 0)));
+		}
+
+		#[tokio::test]
+		async fn skips_batch_query_when_no_round_is_broadcast_or_final() {
+			let under = vec![
+				([10; 32], leaf_row(1, 1, 0)),
+				([11; 32], leaf_row(2, 2, 0)),
+			];
+			let mut lowest = HashMap::from([
+				([1; 32], Some([101; 32])),
+				([2; 32], Some([102; 32])),
+			]);
+			let source = RecordingSource {
+				rounds: vec![round_row(1, RoundState::Built), round_row(2, RoundState::Lost)],
+				batches: vec![(batch_row(1, 0), vec![]), (batch_row(2, 0), vec![])],
+				calls: Mutex::new(vec![]),
+			};
+
+			let ahead = HoldingReads::read_from(&source, &under, &mut lowest).await.unwrap();
+			assert_eq!(*source.calls.lock().unwrap(), vec![Call::Rounds(vec![1, 2])]);
+			assert!(ahead.batches.is_empty());
+
+			// Empty `under` issues neither round nor batch queries.
+			let empty_source = RecordingSource { rounds: vec![], batches: vec![], calls: Mutex::new(vec![]) };
+			let empty = HoldingReads::read_from(&empty_source, &[], &mut HashMap::new()).await.unwrap();
+			assert!(empty_source.calls.lock().unwrap().is_empty());
+			assert!(empty.rounds.is_empty() && empty.batches.is_empty());
+		}
 	}
 }
