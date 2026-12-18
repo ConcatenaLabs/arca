@@ -25,13 +25,13 @@ use elements::{AssetId, OutPoint, Script, Txid};
 use serde_json::{json, Value};
 
 use arca_covenant::spend::FeeSource;
-use arca_covenant::{ExplicitOutput, LeafId, MedianTime, OffboardPolicy, RelativeTime, Template};
+use arca_covenant::{ExplicitOutput, LeafId, MedianTime, OffboardPolicy, RelativeTime, Template, WalletPolicy};
 
 use super::chain::{hex, unhex, unhex32};
 use super::client::{key_proof_digest, participation_id, Wanted};
 use super::order::UNLOCK_GRACE_SECONDS;
-use super::pay::In;
 use super::round::{fee_within, refresh_fee, schedule_of, DEFAULT_MAX_FEE_PPM};
+use super::store::CoinRow;
 use super::take::offboard_fee;
 use super::wallet::{sign, Wallet};
 use super::Error;
@@ -40,10 +40,57 @@ use super::Error;
 /// unlock_after?}`, kept beside its participations.
 const OFFBOARDS: &str = "offboards";
 
+/// A coin given up in an offboard: for a channel coin, `value` is the
+/// wallet's side (`owner_share`: latest balance plus unfolded credit), not
+/// the leaf's total value.
+#[derive(Clone)]
+struct OffboardCoin {
+	row: CoinRow,
+	id: LeafId,
+	value: u64,
+	expiry: u32,
+	channel: bool,
+}
+
+/// Eligible channel coins for an offboard, alongside any busy or refused
+/// channel coins skipped while syncing.
+struct ChannelPool {
+	coins: Vec<OffboardCoin>,
+	skipped: Vec<(String, String)>,
+}
+
+/// The outcome of selecting coins for an offboard of an amount.
+enum Select {
+	Done { chosen: Vec<OffboardCoin>, refresh: u64, fee: u64, change: u64 },
+	TooMany { held: u64, need: u64 },
+	Short { held: u64, refresh: u64, need: u64 },
+}
+
+/// Selects coins from `coins` in order up to [`super::round::MAX_GIVEN`]
+/// until they cover `amount` plus refresh fees and `offboard` with change
+/// of zero or at least `min`.
+fn select_coins(coins: &[OffboardCoin], amount: u64, min: u64, offboard: u64, schedule: &Value, now: u32) -> Select {
+	let mut chosen = vec![];
+	let (mut total, mut refresh) = (0u64, 0u64);
+	for c in coins {
+		if chosen.len() == super::round::MAX_GIVEN {
+			return Select::TooMany { held: total, need: amount.saturating_add(refresh).saturating_add(offboard) };
+		}
+		refresh = refresh.saturating_add(refresh_fee(schedule, c.value, c.expiry, now));
+		total = total.saturating_add(c.value);
+		chosen.push(c.clone());
+		let fee = refresh.saturating_add(offboard);
+		if let Some(change) = total.checked_sub(amount.saturating_add(fee)).filter(|ch| *ch == 0 || *ch >= min) {
+			return Select::Done { chosen, refresh, fee, change };
+		}
+	}
+	Select::Short { held: total, refresh, need: amount.saturating_add(refresh).saturating_add(offboard) }
+}
+
 /// An offboard, planned: the coins given up, the fee, the margin it holds,
 /// the change, and the amount paid out.
 struct Plan {
-	coins: Vec<In>,
+	coins: Vec<OffboardCoin>,
 	fee: u64,
 	margin: u64,
 	change: u64,
@@ -300,11 +347,134 @@ impl Wallet {
 		Ok(probe.unlock_margin(m.floor, m.multiple))
 	}
 
-	/// The named coins of `asset`, each a live coin the wallet can give up
-	/// now, with their refresh fees. A named coin a round must refresh first
-	/// (arriving, not final yet, at the depth limit) is
-	/// [`Error::SettleFirst`] naming it; any other is refused, named.
-	fn named_coins(&self, info: &Value, asset: AssetId, ids: &[String], schedule: &Value, now: u32) -> Result<(Vec<In>, u64), Error> {
+	/// Eligible channel coins of `asset` that an offboard participation can
+	/// give up now, sorted furthest expiry first, then largest owner share
+	/// first, then leaf id. Each channel is synced with the operator first so
+	/// its owner share matches the operator's. Channel coins with an in-flight
+	/// state or sync refusal are skipped and returned alongside with why.
+	fn channel_coins_to_give(&self, asset: AssetId, now: u32) -> Result<ChannelPool, Error> {
+		let elsewhere = self.spent_elsewhere()?;
+		let planned = self.planned_coins()?;
+		let rows = self.store.coins_in("live")?.into_iter().filter(|c| c.asset == asset.to_string())
+			.chain(self.counted_given(asset)?);
+		let mut out = vec![];
+		let mut skipped = vec![];
+		for row in rows {
+			if self.channel_worth(&row)?.is_none() {
+				continue;
+			}
+			if elsewhere.contains(&row.leaf_id) || planned.contains(&row.leaf_id) {
+				continue;
+			}
+			if self.pay_from.borrow().as_ref().is_some_and(|named| !named.contains(&row.leaf_id)) {
+				continue;
+			}
+			if row.expiry != u32::MAX && now as u64 + WalletPolicy::EXIT_DEADLINE as u64 >= row.expiry as u64 {
+				continue;
+			}
+			let (record, held) = self.held(&row)?;
+			if !held.all_final() {
+				continue;
+			}
+			let expiry = self.service_expiry(&record, &held)?;
+			if expiry != u32::MAX && now as u64 + WalletPolicy::EXIT_DEADLINE as u64 >= expiry as u64 {
+				continue;
+			}
+			if self.channel_pending(&row.leaf_id)? {
+				skipped.push((row.leaf_id.clone(), "state in flight".into()));
+				continue;
+			}
+			let synced = match self.channel_sync(&row.leaf_id) {
+				Ok(v) => v,
+				Err(e @ Error::Unreachable(_)) => return Err(e),
+				Err(e) => {
+					skipped.push((row.leaf_id.clone(), e.to_string()));
+					continue;
+				},
+			};
+			if self.channel_pending(&row.leaf_id)? || synced["pending"].as_bool() == Some(true) {
+				skipped.push((row.leaf_id.clone(), "state or payment in flight".into()));
+				continue;
+			}
+			let value = self.channel_worth(&row)?.expect("a channel");
+			if value == 0 {
+				continue;
+			}
+			out.push(OffboardCoin { row, id: held.valid.id, value, expiry, channel: true });
+		}
+		out.sort_by(|a, b| b.expiry.cmp(&a.expiry).then(b.value.cmp(&a.value)).then(a.row.leaf_id.cmp(&b.row.leaf_id)));
+		Ok(ChannelPool { coins: out, skipped })
+	}
+
+	/// Chooses coins for an offboard of `amount`: plain spendable coins first
+	/// (without touching or syncing channel coins when plain coins suffice),
+	/// then plain coins plus eligible channel coins in plain-first order, and
+	/// finally largest-first across all eligible coins (preferring plain coins
+	/// on value ties) if plain-first exceeds [`super::round::MAX_GIVEN`].
+	fn pick_offboard_coins(&self, asset: AssetId, amount: u64, min: u64, offboard: u64, schedule: &Value, now: u32)
+		-> Result<(Select, Vec<(String, String)>), Error>
+	{
+		let plain: Vec<OffboardCoin> = self.coins_to_give(asset, super::places::Spend::Pay)?.into_iter().map(|c| {
+			let (record, held) = self.held(&c.row)?;
+			let expiry = self.service_expiry(&record, &held)?;
+			Ok(OffboardCoin { row: c.row, id: c.coin.id, value: c.coin.value, expiry, channel: false })
+		}).collect::<Result<_, Error>>()?;
+		let plain_pick = select_coins(&plain, amount, min, offboard, schedule, now);
+		if matches!(plain_pick, Select::Done { .. }) {
+			return Ok((plain_pick, vec![]));
+		}
+		let ChannelPool { coins: channels, skipped } = self.channel_coins_to_give(asset, now)?;
+		if channels.is_empty() {
+			return Ok((plain_pick, skipped));
+		}
+		let mut combined = plain;
+		combined.extend(channels);
+		let pick = select_coins(&combined, amount, min, offboard, schedule, now);
+		if matches!(pick, Select::TooMany { .. }) {
+			combined.sort_by(|a, b| b.value.cmp(&a.value).then(a.channel.cmp(&b.channel))
+				.then(b.expiry.cmp(&a.expiry)).then(a.row.leaf_id.cmp(&b.row.leaf_id)));
+			return Ok((select_coins(&combined, amount, min, offboard, schedule, now), skipped));
+		}
+		Ok((pick, skipped))
+	}
+
+	/// Channel coins of `asset` waiting on finality or a settle-first refresh
+	/// that an offboard cannot give up directly yet, formatted for
+	/// [`Self::settle_first_of`].
+	fn pending_channels_for_offboard(&self, asset: AssetId, now: u32) -> Result<Vec<(String, u64, &'static str)>, Error> {
+		let elsewhere = self.spent_elsewhere()?;
+		let planned = self.planned_coins()?;
+		let settling = self.settle_asked()?;
+		let mut out = vec![];
+		for row in self.store.coins_in_states(&["pending", "given"])?.into_iter().filter(|c| c.asset == asset.to_string()) {
+			let Some(worth) = self.channel_worth(&row)? else { continue };
+			if worth == 0 || planned.contains(&row.leaf_id) {
+				continue;
+			}
+			if self.pay_from.borrow().as_ref().is_some_and(|named| !named.contains(&row.leaf_id)) {
+				continue;
+			}
+			if elsewhere.contains(&row.leaf_id) {
+				out.push((row.leaf_id.clone(), worth, "given up by another device of this wallet, in a round that is not final yet"));
+				continue;
+			}
+			if row.expiry != u32::MAX && now as u64 + WalletPolicy::EXIT_DEADLINE as u64 >= row.expiry as u64 {
+				continue;
+			}
+			if row.state == "pending" {
+				out.push((row.leaf_id.clone(), worth, "not final yet"));
+			} else if row.state == "given" && settling.contains(&row.leaf_id) {
+				out.push((row.leaf_id.clone(), worth, "given up in a round of the wallet's own that settles it"));
+			}
+		}
+		Ok(out)
+	}
+
+	/// The named coins of `asset`, each a live coin (plain or channel) the
+	/// wallet can give up now, with their refresh fees. A named coin a round
+	/// must refresh or finalize first is [`Error::SettleFirst`] naming it; any
+	/// other is refused, named.
+	fn named_coins(&self, info: &Value, asset: AssetId, ids: &[String], schedule: &Value, now: u32) -> Result<(Vec<OffboardCoin>, u64), Error> {
 		if ids.is_empty() {
 			return Err(Error::Refused("an offboard of named coins names none".into()));
 		}
@@ -328,7 +498,72 @@ impl Wallet {
 				let (record, held) = self.held(&c.row)?;
 				let expiry = self.service_expiry(&record, &held)?;
 				refresh = refresh.saturating_add(refresh_fee(schedule, c.coin.value, expiry, now));
-				chosen.push(c);
+				chosen.push(OffboardCoin { row: c.row, id: c.coin.id, value: c.coin.value, expiry, channel: false });
+				continue;
+			}
+			let channel = match self.store.coin(id)?.filter(|c| c.asset == asset.to_string()) {
+				Some(row) => self.channel_worth(&row)?.map(|worth| (row, worth)),
+				None => None,
+			};
+			if let Some((row, worth)) = channel {
+				if self.spent_elsewhere()?.contains(id) {
+					first.push((id.clone(), worth, "given up by another device of this wallet, in a round that is not final yet"));
+					continue;
+				}
+				if self.planned_coins()?.contains(id) {
+					return Err(Error::Refused(format!("channel coin {} is held by an offline-refresh plan", named)));
+				}
+				if self.pay_from.borrow().as_ref().is_some_and(|p| !p.contains(id)) {
+					return Err(Error::Refused(format!("coin {} is not among the coins the call pays from", named)));
+				}
+				if row.state == "pending" {
+					if row.expiry != u32::MAX && now as u64 + WalletPolicy::EXIT_DEADLINE as u64 >= row.expiry as u64 {
+						return Err(Error::Refused(format!("channel coin {} is past its exit deadline: exit it instead", named)));
+					}
+					if worth == 0 {
+						return Err(Error::Refused(format!("channel coin {} holds 0 on the wallet's side of asset {}", named, asset)));
+					}
+					first.push((id.clone(), worth, "not final yet"));
+					continue;
+				}
+				if row.state == "given" && self.settle_asked()?.contains(id) {
+					if worth == 0 {
+						return Err(Error::Refused(format!("channel coin {} holds 0 on the wallet's side of asset {}", named, asset)));
+					}
+					first.push((id.clone(), worth, "given up in a round of the wallet's own that settles it"));
+					continue;
+				}
+				if row.state != "live" {
+					return Err(Error::Refused(format!("channel coin {} is {}, not live", named, row.state)));
+				}
+				if row.expiry != u32::MAX && now as u64 + WalletPolicy::EXIT_DEADLINE as u64 >= row.expiry as u64 {
+					return Err(Error::Refused(format!("channel coin {} is past its exit deadline: exit it instead", named)));
+				}
+				let (record, held) = self.held(&row)?;
+				if !held.all_final() {
+					return Err(Error::Refused(format!("channel coin {} is not final: {}", named, held.waiting())));
+				}
+				let expiry = self.service_expiry(&record, &held)?;
+				if expiry != u32::MAX && now as u64 + WalletPolicy::EXIT_DEADLINE as u64 >= expiry as u64 {
+					return Err(Error::Refused(format!("channel coin {} is past its exit deadline: exit it instead", named)));
+				}
+				if self.channel_pending(&row.leaf_id)? {
+					return Err(Error::Refused(format!("channel coin {} has a state in flight: run channel sync first", named)));
+				}
+				let synced = match self.channel_sync(&row.leaf_id) {
+					Ok(v) => v,
+					Err(e @ Error::Unreachable(_)) => return Err(e),
+					Err(e) => return Err(Error::Refused(format!("channel coin {}: {}", named, e))),
+				};
+				if self.channel_pending(&row.leaf_id)? || synced["pending"].as_bool() == Some(true) {
+					return Err(Error::Refused(format!("channel coin {} has a state or payment in flight: try again once it settles", named)));
+				}
+				let owner_share = self.channel_worth(&row)?.expect("a channel");
+				if owner_share == 0 {
+					return Err(Error::Refused(format!("channel coin {} holds 0 on the wallet's side of asset {}", named, asset)));
+				}
+				refresh = refresh.saturating_add(refresh_fee(schedule, owner_share, expiry, now));
+				chosen.push(OffboardCoin { row, id: held.valid.id, value: owner_share, expiry, channel: true });
 				continue;
 			}
 			let later = self.round_first(info, asset, super::places::Spend::Pay, None, super::pay::Reads::ALL)?;
@@ -340,7 +575,7 @@ impl Wallet {
 		}
 		if !first.is_empty() {
 			let more: u64 = first.iter().map(|(_, v, _)| *v).sum();
-			let live: u64 = chosen.iter().map(|c| c.coin.value).sum();
+			let live: u64 = chosen.iter().map(|c| c.value).sum();
 			if let Some(e) = self.settle_first_of(asset, live, live.saturating_add(more), first) {
 				return Err(e);
 			}
@@ -360,7 +595,7 @@ impl Wallet {
 				// no other coin of the wallet's touched.
 				let margin = self.offboard_margin(info, asset, script)?;
 				let (chosen, refresh) = self.named_coins(info, asset, ids, &schedule, now)?;
-				let total: u64 = chosen.iter().map(|c| c.coin.value).sum();
+				let total: u64 = chosen.iter().map(|c| c.value).sum();
 				let (amount, fee) = whole_amount(&schedule, total, refresh, margin).ok_or_else(|| Error::Refused(format!("the named coins \
 					of asset {} hold {}, no more than the fee of moving them on the chain (refresh {}, offboard {}, unlock margin {})", asset,
 					total, refresh, offboard_fee(&schedule, 0), margin)))?;
@@ -387,44 +622,45 @@ impl Wallet {
 		let min = Self::min_leaf(info, asset)?;
 		let margin = self.offboard_margin(info, asset, script)?;
 		let offboard = offboard_fee(&schedule, amount).saturating_add(margin);
-		// The coins, furthest from their exit date first and the largest
-		// first among one date, until they hold the amount and the fee, with
-		// no change or change of at least the operator's smallest leaf.
-		// A coin given up in a refresh that waits is taken back first when
-		// the live coins fall short.
-		self.free_when_short(asset, amount.saturating_add(offboard))?;
-		let mut chosen: Vec<In> = vec![];
-		let (mut total, mut refresh) = (0u64, 0u64);
-		let mut done = None;
-		for c in self.coins_to_give(asset, super::places::Spend::Pay)? {
-			if chosen.len() == super::round::MAX_GIVEN {
-				return Err(Self::too_many_coins(asset, total, amount.saturating_add(refresh).saturating_add(offboard)));
-			}
-			let (record, held) = self.held(&c.row)?;
-			let expiry = self.service_expiry(&record, &held)?;
-			refresh = refresh.saturating_add(refresh_fee(&schedule, c.coin.value, expiry, now));
-			total = total.saturating_add(c.coin.value);
-			chosen.push(c);
-			let fee = refresh.saturating_add(offboard);
-			if let Some(change) = total.checked_sub(amount.saturating_add(fee)).filter(|c| *c == 0 || *c >= min) {
-				done = Some((fee, change));
-				break;
-			}
-		}
-		let Some((fee, change)) = done else {
-			let need = amount.saturating_add(refresh).saturating_add(offboard);
-			// Coins the wallet holds as its own that a participation gives up
-			// only once a round has made them final or settled them (arriving
-			// past the instant limit, not final yet): said so, naming them, so
-			// a program settles them and asks again. The depth limit bars no
-			// coin here, a round giving every coin up whatever its depth.
-			let held = self.round_first(info, asset, super::places::Spend::Pay, None, super::pay::Reads::ALL)?;
-			if let Some(e) = self.settle_first_of(asset, total, need, held) {
-				return Err(e);
-			}
-			return Err(self.short_of(asset, need.saturating_sub(total).max(1), format!("the wallet's live coins of asset {} hold {} and \
-				an offboard of {} and its fee need {} (refresh {}, offboard {}), with any change at least the operator's smallest leaf \
-				of {}: board or receive more, or pay less", asset, total, amount, need, refresh, offboard, min))?);
+		// Plain coins first, then channel coins (their owner share after
+		// syncing with the operator), until they hold the amount and the fee,
+		// with no change or change of at least the operator's smallest leaf.
+		// A coin given up in a refresh that waits is taken back only when live
+		// plain and channel coins fall short.
+		let (pick, skipped) = match self.pick_offboard_coins(asset, amount, min, offboard, &schedule, now)? {
+			(done @ Select::Done { .. }, skipped) => (done, skipped),
+			other => if self.free_refreshes(asset)? {
+				self.pick_offboard_coins(asset, amount, min, offboard, &schedule, now)?
+			} else {
+				other
+			},
+		};
+		let (chosen, refresh, fee, change) = match pick {
+			Select::Done { chosen, refresh, fee, change } => (chosen, refresh, fee, change),
+			Select::TooMany { held, need } => return Err(Self::too_many_coins(asset, held, need)),
+			Select::Short { held: total, refresh, need } => {
+				// Coins the wallet holds as its own that a participation gives up
+				// only once a round has made them final or settled them (arriving
+				// past the instant limit, not final yet): said so, naming them, so
+				// a program settles them and asks again. The depth limit bars no
+				// coin here, a round giving every coin up whatever its depth.
+				let mut held = self.round_first(info, asset, super::places::Spend::Pay, None, super::pay::Reads::ALL)?;
+				held.extend(self.pending_channels_for_offboard(asset, now)?);
+				if let Some(e) = self.settle_first_of(asset, total, need, held) {
+					return Err(e);
+				}
+				let mut msg = format!("the wallet's live coins of asset {} hold {} and an offboard of {} and its fee need {} \
+					(refresh {}, offboard {}), with any change at least the operator's smallest leaf of {}: board or receive more, or pay less",
+					asset, total, amount, need, refresh, offboard, min);
+				if !skipped.is_empty() {
+					let list: Vec<String> = skipped.iter().map(|(id, why)| format!("{} ({})", id, why)).collect();
+					msg.push_str(&format!("; skipped channel coin(s): {}", list.join(", ")));
+				}
+				if let Some(e) = self.short_of_plans(asset, need.saturating_sub(total).max(1), &msg)? {
+					return Err(e);
+				}
+				return Err(Error::Refused(msg));
+			},
 		};
 		let bound = max_fee_ppm.unwrap_or(DEFAULT_MAX_FEE_PPM);
 		if !fee_within(fee, amount, bound) {
@@ -509,7 +745,7 @@ impl Wallet {
 			wanted_json.push(entry);
 		}
 		let fees = vec![(asset, plan.fee)];
-		let ids: Vec<LeafId> = plan.coins.iter().map(|c| c.coin.id).collect();
+		let ids: Vec<LeafId> = plan.coins.iter().map(|c| c.id).collect();
 		let given: Vec<String> = plan.coins.iter().map(|c| c.row.leaf_id.clone()).collect();
 		// The same coins, address and amount make the same participation as
 		// an earlier offboard. One the operator still holds is that offboard,
@@ -756,7 +992,948 @@ impl Wallet {
 
 #[cfg(test)]
 mod test {
+	use std::collections::HashMap;
+	use std::io::{BufRead, BufReader, Read, Write};
+	use std::net::TcpListener;
+	use std::sync::atomic::{AtomicUsize, Ordering};
+	use std::sync::{Arc, Mutex};
+
+	use elements::hashes::Hash;
+	use elements::secp256k1_zkp::{Keypair, Secp256k1};
+	use elements::{Block, BlockHash, BlockHeader, LockTime, Script, Transaction, TxIn, TxMerkleNode};
+
+	use arca_covenant::channel::{ChannelPolicy, State};
+	use arca_covenant::sign::sign_digest;
+	use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+	use arca_covenant::{BoardRecord, Chain, Channel, ClockSchedule, CoinRecord, MedianTime, RelativeTime, Template, WalletPolicy};
+
 	use super::*;
+	use super::super::keys::Keys;
+	use super::super::store::{CoinRow, Store};
+
+	const TEST_NOW: u32 = 1_800_000_000;
+	const TEST_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+
+	fn offboard_test_script() -> Script {
+		// P2WPKH scriptpubkey (22 bytes).
+		let mut b = vec![0x00, 0x14];
+		b.extend_from_slice(&[0x42; 20]);
+		Script::from(b)
+	}
+
+	fn make_merkle(list: &[Transaction]) -> TxMerkleNode {
+		let mut level: Vec<[u8; 32]> = list.iter().map(|t| t.txid().to_byte_array()).collect();
+		while level.len() > 1 {
+			if level.len() % 2 == 1 {
+				level.push(*level.last().unwrap());
+			}
+			level = level.chunks(2).map(|p| {
+				let mut b = [0u8; 64];
+				b[..32].copy_from_slice(&p[0]);
+				b[32..].copy_from_slice(&p[1]);
+				elements::hashes::sha256d::Hash::hash(&b).to_byte_array()
+			}).collect();
+		}
+		level.first().copied().map(TxMerkleNode::from_byte_array).unwrap_or_else(TxMerkleNode::all_zeros)
+	}
+
+	fn genesis_block() -> Block {
+		let genesis_tx = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![] };
+		Block {
+			header: BlockHeader {
+				version: 0x20000000, prev_blockhash: BlockHash::all_zeros(),
+				merkle_root: make_merkle(std::slice::from_ref(&genesis_tx)),
+				time: TEST_NOW - 1_000, height: 0, ext: Default::default(),
+				bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+			},
+			txdata: vec![genesis_tx],
+		}
+	}
+
+	/// Mock Sequentia node: `final_txs` sit in certified block 1; `unfinal_txs`
+	/// sit in the mempool (not in a block, so `all_final()` is false).
+	fn mock_offboard_node(final_txs: Vec<Transaction>, unfinal_txs: Vec<Transaction>, asset: AssetId) -> (String, BlockHash) {
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		let genesis = genesis_block();
+		let genesis_hash = genesis.header.block_hash();
+		let genesis_hash_str = genesis_hash.to_string();
+		let genesis_hex = hex(&elements::encode::serialize(&genesis));
+		let genesis_hdr_hex = hex(&elements::encode::serialize(&genesis.header));
+
+		let block1_txs = if final_txs.is_empty() {
+			vec![Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![] }]
+		} else {
+			final_txs.clone()
+		};
+		let block1 = Block {
+			header: BlockHeader {
+				version: 0x20000000, prev_blockhash: genesis_hash, merkle_root: make_merkle(&block1_txs),
+				time: TEST_NOW, height: 1, ext: Default::default(),
+				bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+			},
+			txdata: block1_txs,
+		};
+		let block1_hash = block1.header.block_hash().to_string();
+		let block1_hex = hex(&elements::encode::serialize(&block1));
+		let block1_hdr_hex = hex(&elements::encode::serialize(&block1.header));
+
+		let final_map: HashMap<String, String> = final_txs.iter()
+			.map(|t| (t.txid().to_string(), hex(&elements::encode::serialize(t)))).collect();
+		let unfinal_map: HashMap<String, String> = unfinal_txs.iter()
+			.map(|t| (t.txid().to_string(), hex(&elements::encode::serialize(t)))).collect();
+		let mempool_ids: Vec<String> = unfinal_txs.iter().map(|t| t.txid().to_string()).collect();
+
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => json!({
+						"chain": "elementsregtest", "blocks": 1, "headers": 1,
+						"bestblockhash": block1_hash, "mediantime": TEST_NOW as u64, "initialblockdownload": false,
+					}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => json!(mempool_ids),
+					"getsupervisedassets" => json!([]),
+					"dumpassetlabels" => json!({}),
+					"getmempoolinfo" => json!({"mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}),
+					"getfeeexchangerates" => json!({asset.to_string(): 100_000_000u64}),
+					"decodescript" => json!({"address": "ert1qoffboardtestaddress"}),
+					"getrawtransaction" => {
+						let wanted = call["params"][0].as_str().unwrap_or("");
+						if let Some(tx_hex) = final_map.get(wanted) {
+							if call["params"].get(1) == Some(&json!(true)) {
+								json!({"txid": wanted, "hex": tx_hex, "blockhash": block1_hash, "confirmations": 1})
+							} else {
+								json!(tx_hex)
+							}
+						} else if let Some(tx_hex) = unfinal_map.get(wanted) {
+							if call["params"].get(1) == Some(&json!(true)) {
+								json!({"txid": wanted, "hex": tx_hex, "confirmations": 0})
+							} else {
+								json!(tx_hex)
+							}
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such transaction"}});
+						}
+					},
+					"getblockheader" => {
+						let is_gen = call["params"][0].as_str() == Some(genesis_hash_str.as_str());
+						if call["params"].get(1) == Some(&json!(false)) {
+							json!(if is_gen { &genesis_hdr_hex } else { &block1_hdr_hex })
+						} else if is_gen {
+							json!({"confirmations": 2, "height": 0, "mediantime": (TEST_NOW - 1_000) as u64, "poscertified": true})
+						} else {
+							json!({"confirmations": 1, "height": 1, "mediantime": TEST_NOW as u64, "poscertified": true})
+						}
+					},
+					"getblockhash" => {
+						if call["params"][0].as_u64() == Some(0) { json!(genesis_hash_str) } else { json!(block1_hash) }
+					},
+					"getblock" => {
+						if call["params"][0].as_str() == Some(genesis_hash_str.as_str()) { json!(genesis_hex) } else { json!(block1_hex) }
+					},
+					"gettxout" => json!({"value": 1}),
+					"scantxoutset" => json!({"unspents": []}),
+					"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Transaction not in mempool"}}),
+					other => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", other)}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		(url, genesis_hash)
+	}
+
+	#[derive(Default)]
+	struct MockServerState {
+		channel_states: HashMap<String, (u16, Value)>,
+		channel_state_calls: AtomicUsize,
+		channel_update_calls: AtomicUsize,
+		withdraw_calls: AtomicUsize,
+		submitted: Mutex<Vec<Value>>,
+	}
+
+	fn mock_info(genesis: BlockHash, asset: AssetId, op: elements::secp256k1_zkp::XOnlyPublicKey) -> Value {
+		json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [{
+				"asset": asset.to_string(),
+				"min_leaf": "1000",
+				"fees": {
+					"refresh_ppm": 1000,
+					"refresh_base": "50",
+					"offboard_ppm": 500,
+					"offboard_base": "100",
+				},
+				"channels": {
+					"capacity": "2000000",
+					"window_units": 254,
+				},
+			}],
+			"fees": {
+				"free_window_seconds": 172800,
+				"full_after_seconds": 2592000,
+				"margin_multiple": 4,
+				"max_margin_multiple": 10,
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "100"}],
+			},
+			"participations": {
+				"withdraw": true,
+			},
+			"fills": {
+				"round_interval_seconds": 60,
+			},
+		})
+	}
+
+	fn mock_offboard_server(info: Value, genesis: BlockHash, op_key: Keypair, state: Arc<MockServerState>) -> String {
+		let chain = Chain::new(genesis);
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				if reader.read_line(&mut first).unwrap_or(0) == 0 {
+					continue;
+				}
+				let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut buf = vec![0u8; length];
+				if reader.read_exact(&mut buf).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+				let (status, body) = match path.as_str() {
+					"/v1/info" => (200u16, info.clone()),
+					"/v1/witness" => {
+						let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+						let hash = [0u8; 32];
+						let digest = super::super::client::record_end_digest(&chain, 0, &hash, &nonce);
+						let sig = hex(sign_digest(&op_key, &digest, &[4; 32]).as_ref());
+						(200, json!({"end": {"entry": 0, "hash": hex(&hash), "signature": sig}, "head": Value::Null, "hashes": [], "stopped": false}))
+					},
+					"/v1/challenge" => (200, json!({"challenge": hex(&[0xab; 32])})),
+					"/v1/channel_state" => {
+						state.channel_state_calls.fetch_add(1, Ordering::SeqCst);
+						let leaf_id = req["leaf_id"].as_str().unwrap_or("");
+						state.channel_states.get(leaf_id).cloned()
+							.unwrap_or_else(|| (404, json!({"code": "unknown_leaf", "message": format!("unknown {}", leaf_id)})))
+					},
+					"/v1/channel_update" => {
+						state.channel_update_calls.fetch_add(1, Ordering::SeqCst);
+						(500, json!({"code": "unexpected", "message": "channel_update must not be called"}))
+					},
+					"/v1/submit_participation" => {
+						state.submitted.lock().unwrap().push(req);
+						(200, json!({"state": "pending"}))
+					},
+					"/v1/participation_status" => (200, json!({"state": "pending", "attempt": 0})),
+					"/v1/withdraw_participation" => {
+						state.withdraw_calls.fetch_add(1, Ordering::SeqCst);
+						(200, json!({"state": "void"}))
+					},
+					_ => (404, json!({"code": "not_found", "message": path})),
+				};
+				let text = body.to_string();
+				let reason = if status == 200 { "OK" } else { "Error" };
+				let _ = write!(stream, "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, reason, text.len(), text);
+			}
+		});
+		url
+	}
+
+	struct BuiltChannel {
+		leaf_id: String,
+		row: CoinRow,
+		tx: Transaction,
+		policy: ChannelPolicy,
+		owner_key: Keypair,
+	}
+
+	#[allow(clippy::too_many_arguments)]
+	fn make_channel_leaf(
+		keys: &Keys,
+		op_key: &Keypair,
+		genesis: BlockHash,
+		asset: AssetId,
+		nonce_byte: u8,
+		total_value: u64,
+		capacity: u64,
+		expiry: u32,
+		state_name: &str,
+	) -> BuiltChannel {
+		let op = op_key.x_only_public_key().0;
+		let chain = Chain::new(genesis);
+		let owner_nonce = [nonce_byte; 32];
+		let owner_key = keys.leaf(&owner_nonce).unwrap();
+		let owner = keys.leaf_xonly(&owner_nonce).unwrap();
+		let delay = RelativeTime::from_units(254).unwrap();
+		let preimage = [nonce_byte.wrapping_add(100); 32];
+		let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+		let spec = LeafSpec {
+			template: Template::Channel1,
+			owner,
+			value: total_value,
+			owner_nonce,
+			operator_nonce: [nonce_byte.wrapping_add(50); 32],
+			exit_delay: delay,
+			unlock_hash,
+			htlc: None,
+			order: None,
+			landing: None,
+			channel: Some(Channel { capacity, window: delay }),
+			claim: None,
+		};
+		let issuance_in = TxIn {
+			previous_output: OutPoint::new(Txid::from_byte_array([nonce_byte.wrapping_add(17); 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [nonce_byte.wrapping_add(33); 32],
+				amount: elements::confidential::Value::Explicit(1),
+				inflation_keys: elements::confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let schedule = ClockSchedule::new(
+			token,
+			op,
+			delay,
+			vec![MedianTime::from_consensus(expiry).unwrap()],
+		).unwrap();
+		let tree = Tree::build(TreeParams {
+			asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 1_000, entry: 1_000 }, min_leaf: 1_000,
+		}, &[spec]).unwrap();
+		let tx = Transaction {
+			version: 2, lock_time: LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: elements::confidential::Asset::Explicit(token),
+					value: elements::confidential::Value::Explicit(1),
+					nonce: elements::confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let leaf_record = tree.record(0);
+		let policy = leaf_record.leaf().channel_policy().unwrap();
+		let branch = leaf_record.branch().unwrap();
+		let auth_time = MedianTime::from_consensus(TEST_NOW - 3600).unwrap();
+		let auths: Vec<_> = branch.nodes.iter().map(|n| (sign(&owner_key, &n.unroll_authorisation(auth_time).digest), auth_time)).collect();
+		let coin_record = CoinRecord::Leaf { record: leaf_record, preimage, auths };
+		let leaf_id = branch.leaf_id().to_string();
+		let row = CoinRow {
+			leaf_id: leaf_id.clone(),
+			owner_nonce,
+			kind: "leaf".into(),
+			asset: asset.to_string(),
+			value: total_value,
+			record: coin_record.to_bytes().unwrap(),
+			salt: branch.leaf.salt,
+			state: state_name.into(),
+			note: String::new(),
+			expiry,
+			bases: vec![tx.txid().to_string()],
+			spent_by: None,
+		};
+		BuiltChannel { leaf_id, row, tx, policy, owner_key }
+	}
+
+	fn make_plain_board(
+		keys: &Keys,
+		op: elements::secp256k1_zkp::XOnlyPublicKey,
+		genesis: BlockHash,
+		asset: AssetId,
+		nonce_byte: u8,
+		value: u64,
+		state_name: &str,
+	) -> (CoinRow, Transaction) {
+		let chain = Chain::new(genesis);
+		let owner_nonce = [nonce_byte; 32];
+		let board = BoardRecord {
+			template: Template::Board1,
+			owner: keys.leaf_xonly(&owner_nonce).unwrap(),
+			owner_nonce,
+			operator_nonce: [nonce_byte.wrapping_add(90); 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			asset, value, chain, operator: op, landing: None,
+		};
+		let tx = Transaction {
+			version: 2, lock_time: LockTime::ZERO,
+			input: vec![TxIn::default()],
+			output: vec![board.output().txout()],
+		};
+		let leaf_id = board.leaf_id().to_string();
+		let row = CoinRow {
+			leaf_id,
+			owner_nonce,
+			kind: "board".into(),
+			asset: asset.to_string(),
+			value,
+			record: CoinRecord::Board(board).to_bytes().unwrap(),
+			salt: board.salt(),
+			state: state_name.into(),
+			note: String::new(),
+			expiry: TEST_NOW + 28 * 86_400,
+			bases: vec![tx.txid().to_string()],
+			spent_by: None,
+		};
+		(row, tx)
+	}
+
+	fn channel_state_reply(
+		ch: &BuiltChannel,
+		op_key: &Keypair,
+		state: Option<State>,
+		credit: u64,
+		pending: bool,
+	) -> (u16, Value) {
+		let st = state.unwrap_or_else(|| ch.policy.opening());
+		let (owner_sig, operator_sig) = if st.number > 0 {
+			let d = ch.policy.state_message(&st).unwrap().digest;
+			let os = hex(sign_digest(&ch.owner_key, &d, &[1; 32]).as_ref());
+			let ps = hex(sign_digest(op_key, &d, &[2; 32]).as_ref());
+			(json!(os), json!(ps))
+		} else {
+			(Value::Null, Value::Null)
+		};
+		let note = if credit > 0 {
+			let d = ch.policy.note_message(credit).unwrap().digest;
+			let sig = hex(sign_digest(op_key, &d, &[3; 32]).as_ref());
+			json!({"leaf_id": ch.leaf_id, "credit": credit.to_string(), "signature": sig})
+		} else {
+			Value::Null
+		};
+		(200, json!({
+			"leaf_id": ch.leaf_id,
+			"state": {
+				"number": st.number.to_string(),
+				"owner": st.owner.to_string(),
+				"operator": st.operator.to_string(),
+				"folded": st.folded.to_string(),
+			},
+			"owner_sig": owner_sig,
+			"operator_sig": operator_sig,
+			"note": note,
+			"pending": pending,
+		}))
+	}
+
+	fn open_test_wallet(
+		tag: &str,
+		server: &str,
+		node: &str,
+		genesis: BlockHash,
+		op: elements::secp256k1_zkp::XOnlyPublicKey,
+		instant_limit: Option<u128>,
+		coins: &[CoinRow],
+	) -> (std::path::PathBuf, Wallet) {
+		let dir = std::env::temp_dir().join(format!("arca-offboard-unit-{}-{}", std::process::id(), tag));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), TEST_MNEMONIC).unwrap();
+		let store = Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server), ("node_url", node), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		if let Some(lim) = instant_limit {
+			store.set_meta(super::super::places::INSTANT_LIMIT, &lim.to_string()).unwrap();
+		}
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		for c in coins {
+			let owner = keys.leaf_xonly(&c.owner_nonce).unwrap();
+			store.put_nonce(&c.owner_nonce, &owner.serialize(), &c.kind).unwrap();
+			store.use_nonce(&c.owner_nonce, &c.leaf_id).unwrap();
+			store.put_coin(c).unwrap();
+		}
+		drop(store);
+		let w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		(dir, w)
+	}
+
+	/// Default-mode wallet (with `instant_limit` set) holding ONLY a channel coin
+	/// with an unfolded credit synced from the operator: `offboard_quote` and
+	/// `offboard(..., Some(&quote))` succeed using `owner_share` (NEVER total
+	/// channel capacity) for amount, refresh fee, and change.
+	#[test]
+	fn default_mode_offboard_uses_channel_owner_share_with_unfolded_credit() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+
+		// Total channel leaf = 2,000,000; operator capacity = 1,500,000 -> opening owner = 500,000.
+		// Unfolded credit = 300,000 -> owner_share = 800,000 (< total 2,000,000).
+		let expiry = TEST_NOW + 20 * 86_400;
+		let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 1, 2_000_000, 1_500_000, expiry, "live");
+		let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+		let info = mock_info(genesis, asset, op);
+		let mut cs = HashMap::new();
+		cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, None, 300_000, false));
+		let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+		let server = mock_offboard_server(info.clone(), genesis, op_key, state.clone());
+
+		let (dir, mut w) = open_test_wallet("default-ch", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+		let script = offboard_test_script();
+		let schedule = schedule_of(&info, asset);
+
+		// Verify owner_share (800,000) is the limit, NOT total channel capacity (2,000,000):
+		let over = w.offboard_quote(asset, 900_000, &script, None).unwrap_err();
+		assert!(matches!(over, Error::Refused(_)), "shortfall above owner_share must be Refused, not InChannel: {:?}", over);
+		assert!(over.to_string().contains("hold 800000"), "must report owner_share 800000, not 2000000: {}", over);
+
+		// Quote 500,000: succeeds and uses owner_share (800,000) for refresh fee and change.
+		let quote = w.offboard_quote(asset, 500_000, &script, None).unwrap();
+		assert_eq!(quote["gives"], json!([ch.leaf_id]));
+		let expected_refresh = refresh_fee(&schedule, 800_000, expiry, TEST_NOW);
+		let wrong_refresh = refresh_fee(&schedule, 2_000_000, expiry, TEST_NOW);
+		assert_ne!(expected_refresh, wrong_refresh, "test schedule must distinguish owner_share from total leaf value");
+		assert_eq!(quote["fee"]["refresh"].as_str().unwrap().parse::<u64>().unwrap(), expected_refresh);
+		let fee_total: u64 = quote["fee"]["amount"].as_str().unwrap().parse().unwrap();
+		let change: u64 = quote["change"].as_str().unwrap().parse().unwrap();
+		assert_eq!(500_000 + fee_total + change, 800_000, "conservation against owner_share: {}", quote);
+
+		// Actual offboard accepts the quote verbatim and submits balanced participation.
+		let sent = w.offboard(asset, 500_000, &script, None, None, Some(&quote)).unwrap();
+		assert_eq!(sent["gives"], json!([ch.leaf_id]));
+		assert_eq!(sent["change"], json!(change.to_string()));
+		assert_eq!(w.store.coin(&ch.leaf_id).unwrap().unwrap().state, "given");
+		let submitted = state.submitted.lock().unwrap();
+		assert_eq!(submitted.len(), 1);
+		assert_eq!(submitted[0]["inputs"][0]["leaf_id"], json!(ch.leaf_id));
+		let out_sum: u64 = submitted[0]["outputs"].as_array().unwrap().iter().map(|o| {
+			o["offboard"]["value"].as_str().or_else(|| o["leaf"]["value"].as_str()).unwrap().parse::<u64>().unwrap()
+		}).sum();
+		let sub_fee: u64 = submitted[0]["fees"][0]["amount"].as_str().unwrap().parse().unwrap();
+		assert_eq!(out_sum + sub_fee, 800_000, "submitted participation balances to owner_share");
+		assert_eq!(state.channel_update_calls.load(Ordering::SeqCst), 0);
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Plain coins first: when a plain coin alone covers the offboard, channel
+	/// coins are untouched and `channel_sync` is never called. When plain coins
+	/// fall short, plain + channel coins combine cleanly.
+	#[test]
+	fn plain_coins_first_channel_untouched_when_plain_suffices_and_combined_when_short() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[8; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[10; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+
+		let (plain_row, plain_tx) = make_plain_board(&keys, op, genesis, asset, 2, 400_000, "live");
+		let expiry = TEST_NOW + 20 * 86_400;
+		let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 3, 1_600_000, 1_000_000, expiry, "live");
+		let (node, _) = mock_offboard_node(vec![plain_tx, ch.tx.clone()], vec![], asset);
+		let info = mock_info(genesis, asset, op);
+		let mut cs = HashMap::new();
+		cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, None, 0, false));
+		let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+		let server = mock_offboard_server(info.clone(), genesis, op_key, state.clone());
+
+		let (dir, mut w) = open_test_wallet("plain-first", &server, &node, genesis, op, Some(100_000), &[plain_row.clone(), ch.row.clone()]);
+		let script = offboard_test_script();
+
+		// 1. Plain coin (400,000) covers 200,000 alone: zero channel_state calls.
+		let q1 = w.offboard_quote(asset, 200_000, &script, None).unwrap();
+		assert_eq!(q1["gives"], json!([plain_row.leaf_id]));
+		assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 0, "channel_sync must not run when plain coins suffice");
+
+		// 2. 700,000 exceeds plain coin (400,000): combines plain + channel (owner_share 600,000 = 1,000,000 total).
+		let q2 = w.offboard_quote(asset, 700_000, &script, None).unwrap();
+		assert_eq!(q2["gives"], json!([plain_row.leaf_id, ch.leaf_id]));
+		assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 1);
+		let fee2: u64 = q2["fee"]["amount"].as_str().unwrap().parse().unwrap();
+		let change2: u64 = q2["change"].as_str().unwrap().parse().unwrap();
+		assert_eq!(700_000 + fee2 + change2, 1_000_000);
+
+		let sent = w.offboard(asset, 700_000, &script, None, None, Some(&q2)).unwrap();
+		assert_eq!(sent["gives"], json!([plain_row.leaf_id, ch.leaf_id]));
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Naming a channel coin (`OffboardOf::Coins(&[channel_leaf_id])`) quotes
+	/// and submits for `owner_share - fees` with `change == 0`.
+	#[test]
+	fn named_channel_coin_offboard_pays_owner_share_minus_fees_with_zero_change() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[11; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[12; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+
+		// Total leaf = 2,000,000, capacity = 1,500,000 -> opening owner = 500,000 + 250,000 credit = 750,000.
+		let expiry = TEST_NOW + 20 * 86_400;
+		let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 4, 2_000_000, 1_500_000, expiry, "live");
+		let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+		let info = mock_info(genesis, asset, op);
+		let mut cs = HashMap::new();
+		cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, None, 250_000, false));
+		let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+		let server = mock_offboard_server(info.clone(), genesis, op_key, state.clone());
+
+		let (dir, mut w) = open_test_wallet("named-ch", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+		let script = offboard_test_script();
+		let schedule = schedule_of(&info, asset);
+
+		let ids = vec![ch.leaf_id.clone()];
+		let quote = w.offboard_quote_of(asset, OffboardOf::Coins(&ids), &script, None).unwrap();
+		assert_eq!(quote["gives"], json!([ch.leaf_id]));
+		assert_eq!(quote["change"], json!("0"));
+		let expected_refresh = refresh_fee(&schedule, 750_000, expiry, TEST_NOW);
+		assert_eq!(quote["fee"]["refresh"].as_str().unwrap().parse::<u64>().unwrap(), expected_refresh);
+		let paid: u64 = quote["amount"].as_str().unwrap().parse().unwrap();
+		let fee: u64 = quote["fee"]["amount"].as_str().unwrap().parse().unwrap();
+		assert_eq!(paid + fee, 750_000);
+
+		let sent = w.offboard_of(asset, OffboardOf::Coins(&ids), &script, None, None, Some(&quote)).unwrap();
+		assert_eq!(sent["amount"], json!(paid.to_string()));
+		assert_eq!(sent["change"], json!("0"));
+		assert_eq!(w.store.coin(&ch.leaf_id).unwrap().unwrap().state, "given");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Edge cases: zero owner share, past EXIT_DEADLINE, non-final (pending)
+	/// channel, in-flight pending state (local and server-side), >MAX_GIVEN
+	/// small plain coins + large channel coin, `spendable` still excluding
+	/// channel coins, and pending refreshes with `free_refreshes` / `quoting()`.
+	#[test]
+	fn channel_offboard_edge_cases_and_guards() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[13; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[14; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let script = offboard_test_script();
+		let expiry = TEST_NOW + 20 * 86_400;
+
+		// 1. owner_share == 0: skipped in Amount, refused clearly in Coins.
+		{
+			let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 10, 2_000_000, 1_500_000, expiry, "live");
+			let zero_state = State { number: 1, owner: 0, operator: 2_000_000, folded: 0 };
+			let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+			let info = mock_info(genesis, asset, op);
+			let mut cs = HashMap::new();
+			cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, Some(zero_state), 0, false));
+			let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+			let server = mock_offboard_server(info, genesis, op_key, state);
+			let (dir, mut w) = open_test_wallet("zero-share", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+
+			let e_amt = w.offboard_quote(asset, 50_000, &script, None).unwrap_err();
+			assert!(matches!(e_amt, Error::Refused(_)), "{:?}", e_amt);
+			assert!(e_amt.to_string().contains("hold 0"), "{}", e_amt);
+
+			let ids = vec![ch.leaf_id.clone()];
+			let e_named = w.offboard_quote_of(asset, OffboardOf::Coins(&ids), &script, None).unwrap_err();
+			assert!(matches!(e_named, Error::Refused(_)), "{:?}", e_named);
+			assert!(e_named.to_string().contains(&ch.leaf_id) && e_named.to_string().contains("0"), "{}", e_named);
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// 2. Past EXIT_DEADLINE: skipped in Amount, refused clearly in Coins.
+		{
+			let expired_at = TEST_NOW + WalletPolicy::EXIT_DEADLINE - 60;
+			let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 11, 2_000_000, 1_500_000, expired_at, "live");
+			let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+			let info = mock_info(genesis, asset, op);
+			let mut cs = HashMap::new();
+			cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, None, 0, false));
+			let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+			let server = mock_offboard_server(info, genesis, op_key, state.clone());
+			let (dir, mut w) = open_test_wallet("expired-ch", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+
+			let e_amt = w.offboard_quote(asset, 50_000, &script, None).unwrap_err();
+			assert!(matches!(e_amt, Error::Refused(_)), "{:?}", e_amt);
+			assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 0, "expired channel skipped before channel_sync");
+
+			let ids = vec![ch.leaf_id.clone()];
+			let e_named = w.offboard_quote_of(asset, OffboardOf::Coins(&ids), &script, None).unwrap_err();
+			assert!(matches!(e_named, Error::Refused(_)), "{:?}", e_named);
+			assert!(e_named.to_string().contains(&ch.leaf_id) && e_named.to_string().contains("exit deadline"), "{}", e_named);
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// 3. Non-final (`pending`) channel: never spent directly; SettleFirst when pending.
+		{
+			let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 12, 2_000_000, 1_500_000, expiry, "pending");
+			let (node, _) = mock_offboard_node(vec![], vec![ch.tx.clone()], asset);
+			let info = mock_info(genesis, asset, op);
+			let state = Arc::new(MockServerState::default());
+			let server = mock_offboard_server(info, genesis, op_key, state.clone());
+			let (dir, mut w) = open_test_wallet("pending-ch", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+
+			let e_amt = w.offboard_quote(asset, 50_000, &script, None).unwrap_err();
+			assert!(matches!(e_amt, Error::SettleFirst { ref coins, .. } if coins == std::slice::from_ref(&ch.leaf_id)), "{:?}", e_amt);
+
+			let ids = vec![ch.leaf_id.clone()];
+			let e_named = w.offboard_quote_of(asset, OffboardOf::Coins(&ids), &script, None).unwrap_err();
+			assert!(matches!(e_named, Error::SettleFirst { ref coins, .. } if coins == std::slice::from_ref(&ch.leaf_id)), "{:?}", e_named);
+			assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 0);
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// 4. In-flight pending state (local k.pending and server pending: true).
+		{
+			let ch_local = make_channel_leaf(&keys, &op_key, genesis, asset, 13, 2_000_000, 1_500_000, expiry, "live");
+			let ch_server = make_channel_leaf(&keys, &op_key, genesis, asset, 14, 2_000_000, 1_500_000, expiry, "live");
+			let (node, _) = mock_offboard_node(vec![ch_local.tx.clone(), ch_server.tx.clone()], vec![], asset);
+			let info = mock_info(genesis, asset, op);
+			let mut cs = HashMap::new();
+			cs.insert(ch_local.leaf_id.clone(), channel_state_reply(&ch_local, &op_key, None, 0, false));
+			cs.insert(ch_server.leaf_id.clone(), channel_state_reply(&ch_server, &op_key, None, 0, true));
+			let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+			let server = mock_offboard_server(info, genesis, op_key, state.clone());
+			let (dir, mut w) = open_test_wallet("busy-ch", &server, &node, genesis, op, Some(100_000), &[ch_local.row.clone(), ch_server.row.clone()]);
+			// Record a local pending state on ch_local.
+			w.store.put_channel(&ch_local.leaf_id, &json!({
+				"states": [], "credit": "0", "credit_sig": null,
+				"pending": {"state": {"number": "1", "owner": "400000", "operator": "1600000", "folded": "0"}, "owner_sig": "00", "pay": null},
+			}).to_string()).unwrap();
+
+			let e_amt = w.offboard_quote(asset, 50_000, &script, None).unwrap_err();
+			assert!(matches!(e_amt, Error::Refused(_)), "{:?}", e_amt);
+			assert!(e_amt.to_string().contains(&ch_local.leaf_id) && e_amt.to_string().contains(&ch_server.leaf_id), "{}", e_amt);
+			assert_eq!(state.channel_update_calls.load(Ordering::SeqCst), 0, "quote must never resend pending channel_update");
+
+			for id in [&ch_local.leaf_id, &ch_server.leaf_id] {
+				let ids = vec![id.clone()];
+				let e = w.offboard_quote_of(asset, OffboardOf::Coins(&ids), &script, None).unwrap_err();
+				assert!(matches!(e, Error::Refused(_)), "{:?}", e);
+				assert!(e.to_string().contains(id.as_str()) && e.to_string().contains("in flight"), "{}", e);
+			}
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// 4b. Busy channel skipped when another healthy channel coin covers Amount;
+		//     and `channel_sync` returning server conflict (ChannelBusy) is skipped
+		//     in Amount and refused clearly naming the channel in Coins.
+		{
+			let ch_busy = make_channel_leaf(&keys, &op_key, genesis, asset, 15, 2_000_000, 1_500_000, expiry, "live");
+			let ch_conflict = make_channel_leaf(&keys, &op_key, genesis, asset, 16, 2_000_000, 1_500_000, expiry, "live");
+			let ch_ok = make_channel_leaf(&keys, &op_key, genesis, asset, 17, 2_000_000, 1_500_000, expiry, "live");
+			let (node, _) = mock_offboard_node(vec![ch_busy.tx.clone(), ch_conflict.tx.clone(), ch_ok.tx.clone()], vec![], asset);
+			let info = mock_info(genesis, asset, op);
+			let mut cs = HashMap::new();
+			cs.insert(ch_busy.leaf_id.clone(), channel_state_reply(&ch_busy, &op_key, None, 0, true));
+			cs.insert(ch_conflict.leaf_id.clone(), (409, json!({"error": {"code": "conflict", "message": "channel busy"}})));
+			cs.insert(ch_ok.leaf_id.clone(), channel_state_reply(&ch_ok, &op_key, None, 0, false));
+			let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+			let server = mock_offboard_server(info, genesis, op_key, state);
+			let (dir, mut w) = open_test_wallet("busy-skip-fallback", &server, &node, genesis, op, Some(100_000),
+				&[ch_busy.row.clone(), ch_conflict.row.clone(), ch_ok.row.clone()]);
+
+			let q = w.offboard_quote(asset, 200_000, &script, None).unwrap();
+			assert_eq!(q["gives"], json!([ch_ok.leaf_id]));
+
+			let ids = vec![ch_conflict.leaf_id.clone()];
+			let e = w.offboard_quote_of(asset, OffboardOf::Coins(&ids), &script, None).unwrap_err();
+			assert!(matches!(e, Error::Refused(_)), "{:?}", e);
+			assert!(e.to_string().contains(&ch_conflict.leaf_id), "{}", e);
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// 4c. Live channel coin whose round is not final (`!all_final()`): skipped
+		//     in Amount and refused clearly naming it in Coins.
+		{
+			let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 18, 2_000_000, 1_500_000, expiry, "live");
+			let (node, _) = mock_offboard_node(vec![], vec![ch.tx.clone()], asset);
+			let info = mock_info(genesis, asset, op);
+			let state = Arc::new(MockServerState::default());
+			let server = mock_offboard_server(info, genesis, op_key, state.clone());
+			let (dir, mut w) = open_test_wallet("live-unfinal-ch", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+			w.store.put_tx(&ch.tx.txid().to_string(), &elements::encode::serialize(&ch.tx), "base").unwrap();
+
+			let e_amt = w.offboard_quote(asset, 50_000, &script, None).unwrap_err();
+			assert!(matches!(e_amt, Error::Refused(_)), "{:?}", e_amt);
+			assert!(e_amt.to_string().contains("hold 0"), "{}", e_amt);
+			assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 0);
+
+			let ids = vec![ch.leaf_id.clone()];
+			let e_named = w.offboard_quote_of(asset, OffboardOf::Coins(&ids), &script, None).unwrap_err();
+			assert!(matches!(e_named, Error::Refused(_)), "{:?}", e_named);
+			assert!(e_named.to_string().contains(&ch.leaf_id) && e_named.to_string().contains("not final"), "{}", e_named);
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// 4d. Deterministic ordering of multiple channel coins (furthest expiry
+		//     first, then largest owner share first) and `pay_from` filtering.
+		{
+			let exp_near = TEST_NOW + 15 * 86_400;
+			let exp_far = TEST_NOW + 25 * 86_400;
+			let ch_near_big = make_channel_leaf(&keys, &op_key, genesis, asset, 19, 2_000_000, 1_100_000, exp_near, "live"); // share 900,000
+			let ch_far_small = make_channel_leaf(&keys, &op_key, genesis, asset, 20, 2_000_000, 1_600_000, exp_far, "live"); // share 400,000
+			let ch_far_big = make_channel_leaf(&keys, &op_key, genesis, asset, 21, 2_000_000, 1_300_000, exp_far, "live"); // share 700,000
+			let (node, _) = mock_offboard_node(vec![ch_near_big.tx.clone(), ch_far_small.tx.clone(), ch_far_big.tx.clone()], vec![], asset);
+			let info = mock_info(genesis, asset, op);
+			let mut cs = HashMap::new();
+			for ch in [&ch_near_big, &ch_far_small, &ch_far_big] {
+				cs.insert(ch.leaf_id.clone(), channel_state_reply(ch, &op_key, None, 0, false));
+			}
+			let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+			let server = mock_offboard_server(info, genesis, op_key, state);
+			let (dir, mut w) = open_test_wallet("ch-ordering", &server, &node, genesis, op, Some(100_000),
+				&[ch_near_big.row.clone(), ch_far_small.row.clone(), ch_far_big.row.clone()]);
+
+			// Furthest expiry first, then largest owner_share first: ch_far_big (700k) wins.
+			let q1 = w.offboard_quote(asset, 200_000, &script, None).unwrap();
+			assert_eq!(q1["gives"], json!([ch_far_big.leaf_id]));
+
+			// Respects `pay_from`: restrict to ch_near_big alone.
+			let q2 = w.paying_from(std::slice::from_ref(&ch_near_big.leaf_id), |w| w.offboard_quote(asset, 200_000, &script, None)).unwrap();
+			assert_eq!(q2["gives"], json!([ch_near_big.leaf_id]));
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// 5. >MAX_GIVEN small plain coins + 1 large channel coin: largest-first fallback
+		//    picks the channel coin instead of falsely failing `too_many_coins`, AND
+		//    `spendable_coins` STILL excludes the channel coin.
+		{
+			let mut coins = vec![];
+			let mut txs = vec![];
+			for i in 0..18u8 {
+				let (r, t) = make_plain_board(&keys, op, genesis, asset, 30 + i, 10_000, "live");
+				coins.push(r);
+				txs.push(t);
+			}
+			let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 60, 1_500_000, 1_000_000, expiry, "live");
+			coins.push(ch.row.clone());
+			txs.push(ch.tx.clone());
+			let (node, _) = mock_offboard_node(txs, vec![], asset);
+			let info = mock_info(genesis, asset, op);
+			let mut cs = HashMap::new();
+			cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, None, 0, false));
+			let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+			let server = mock_offboard_server(info, genesis, op_key, state);
+			let (dir, mut w) = open_test_wallet("many-plain-big-ch", &server, &node, genesis, op, Some(100_000), &coins);
+
+			// Out-of-round spendable_coins MUST still exclude channel coins!
+			let spendable = w.spendable_coins(asset).unwrap();
+			assert_eq!(spendable.len(), 18);
+			assert!(!spendable.iter().any(|c| c.row.leaf_id == ch.leaf_id));
+
+			// Offboard 300,000 (> 16 * 10,000 = 160,000): succeeds using the 500,000 channel coin!
+			let quote = w.offboard_quote(asset, 300_000, &script, None).unwrap();
+			assert_eq!(quote["gives"], json!([ch.leaf_id]));
+			let sent = w.offboard(asset, 300_000, &script, None, None, Some(&quote)).unwrap();
+			assert_eq!(sent["gives"], json!([ch.leaf_id]));
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+
+		// 6. Pending refreshes:
+		//    (a) Live channel coin suffices -> pending refresh is NOT withdrawn.
+		//    (b) Only a channel coin in a pending refresh -> quote counts it (`takes_back`)
+		//        and offboard withdraws the refresh and uses the freed channel coin.
+		{
+			let (plain_row, plain_tx) = make_plain_board(&keys, op, genesis, asset, 70, 400_000, "given");
+			let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 71, 1_600_000, 1_000_000, expiry, "live");
+			let (node, _) = mock_offboard_node(vec![plain_tx, ch.tx.clone()], vec![], asset);
+			let info = mock_info(genesis, asset, op);
+			let mut cs = HashMap::new();
+			cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, None, 0, false));
+			let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+			let server = mock_offboard_server(info, genesis, op_key, state.clone());
+			let (dir, mut w) = open_test_wallet("refresh-live-ch", &server, &node, genesis, op, Some(100_000), &[plain_row.clone(), ch.row.clone()]);
+			let pid = hex(&[0x55; 32]);
+			let pbody = json!({"inputs": [{"leaf_id": plain_row.leaf_id}], "outputs": [{"leaf": {"asset": asset.to_string()}}]});
+			w.store.put_participation(&pid, &pbody.to_string(), &json!([plain_row.leaf_id]).to_string(), "[]").unwrap();
+			w.store.set_participation(&pid, "pending", None, None).unwrap();
+
+			// (a) Live channel coin covers 300,000 without withdrawing plain's pending refresh.
+			let q = w.offboard_quote(asset, 300_000, &script, None).unwrap();
+			assert_eq!(q["gives"], json!([ch.leaf_id]));
+			assert!(q.get("takes_back").is_none(), "must not touch pending refresh when live channel covers: {}", q);
+			let sent = w.offboard(asset, 300_000, &script, None, None, Some(&q)).unwrap();
+			assert_eq!(sent["gives"], json!([ch.leaf_id]));
+			assert_eq!(state.withdraw_calls.load(Ordering::SeqCst), 0);
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+		{
+			let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 72, 1_600_000, 1_000_000, expiry, "given");
+			let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+			let info = mock_info(genesis, asset, op);
+			let mut cs = HashMap::new();
+			cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, None, 0, false));
+			let state = Arc::new(MockServerState { channel_states: cs, ..Default::default() });
+			let server = mock_offboard_server(info, genesis, op_key, state.clone());
+			let (dir, mut w) = open_test_wallet("refresh-given-ch", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+			let pid = hex(&[0x66; 32]);
+			let pbody = json!({"inputs": [{"leaf_id": ch.leaf_id}], "outputs": [{"leaf": {"asset": asset.to_string()}}]});
+			w.store.put_participation(&pid, &pbody.to_string(), &json!([ch.leaf_id]).to_string(), "[]").unwrap();
+			w.store.set_participation(&pid, "pending", None, None).unwrap();
+
+			// (b) Quote counts the channel coin in the pending refresh and reports `takes_back`.
+			let q = w.offboard_quote(asset, 300_000, &script, None).unwrap();
+			assert_eq!(q["gives"], json!([ch.leaf_id]));
+			assert_eq!(q["takes_back"][0]["participation"], json!(pid));
+			assert_eq!(state.withdraw_calls.load(Ordering::SeqCst), 0, "quote must not withdraw");
+
+			// Actual offboard withdraws the refresh and uses the freed channel coin with identical quote.
+			let sent = w.offboard(asset, 300_000, &script, None, None, Some(&q)).unwrap();
+			assert_eq!(sent["gives"], json!([ch.leaf_id]));
+			assert_eq!(state.withdraw_calls.load(Ordering::SeqCst), 1);
+			let _ = std::fs::remove_dir_all(&dir);
+		}
+	}
 
 	/// The amount of a whole move: the fee is the schedule's, or one atom
 	/// more where its rounding meets no amount exactly; never less.

@@ -439,7 +439,11 @@ impl Wallet {
 			}
 		}
 		self.keep(leaf_id, &k)?;
-		Ok(self.channel_view(leaf_id, &policy, asset, &k))
+		let mut out = self.channel_view(leaf_id, &policy, asset, &k);
+		if v["pending"].as_bool() == Some(true) {
+			out["pending"] = json!(true);
+		}
+		Ok(out)
 	}
 
 	/// Sends `p`, a state the wallet signed (`{state, owner_sig, pay}`), and
