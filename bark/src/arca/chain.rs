@@ -515,6 +515,9 @@ impl SeenRow {
 	/// whole number of eight bytes or not in order (a store damaged or of
 	/// another kind): the block is then read again.
 	fn seen(&self) -> Option<BlockSeen> {
+		if self.prev == self.hash {
+			return None;
+		}
 		let digests = |b: &[u8]| -> Option<Box<[u64]>> {
 			if b.len() % 8 != 0 {
 				return None;
@@ -2366,18 +2369,18 @@ impl ChainSource {
 			}
 			let mut cached = self.cached_seen_range(from, tip.height, tip.hash);
 			if cached.is_none() {
+				let catch_lo = from.max(tip.height.saturating_sub(BATCH_MOST as u64 - 1));
 				let catch_up = {
 					let m = self.memo.lock().expect("the chain memo");
-					!m.seen.is_empty() && m.seen_max_height.is_some_and(|max_h| {
-						max_h >= from && tip.height.saturating_sub(max_h) <= BATCH_MOST as u64
-					})
+					(m.seen.len() as u64) >= catch_lo.saturating_sub(from)
+						&& !m.seen.is_empty()
+						&& m.seen_max_height.is_some_and(|max_h| {
+							max_h >= from && tip.height.saturating_sub(max_h) <= BATCH_MOST as u64
+						})
 				};
-				if catch_up {
-					let catch_lo = from.max(tip.height.saturating_sub(BATCH_MOST as u64 - 1));
-					if self.cached_seen_range(catch_lo, tip.height, tip.hash).is_none() {
-						self.see_blocks(catch_lo, tip.height, &tip.hash)?;
-						cached = self.cached_seen_range(from, tip.height, tip.hash);
-					}
+				if catch_up && self.cached_seen_range(catch_lo, tip.height, tip.hash).is_none() {
+					self.see_blocks(catch_lo, tip.height, &tip.hash)?;
+					cached = self.cached_seen_range(from, tip.height, tip.hash);
 				}
 			}
 			if let Some(range) = cached {
@@ -2394,7 +2397,10 @@ impl ChainSource {
 				}
 				return Ok(AnchoredWalk::Complete(state, top));
 			}
-			let seen_max = self.memo.lock().expect("the chain memo").seen_max_height;
+			let (seen_max, seen_len) = {
+				let m = self.memo.lock().expect("the chain memo");
+				(m.seen_max_height, m.seen.len() as u64)
+			};
 			let mut warm_prefetched_to: Option<u64> = None;
 			let mut lo = from;
 			let mut prev_top: Option<(u64, BlockHash)> = None;
@@ -2403,7 +2409,7 @@ impl ChainSource {
 			while lo <= tip.height {
 				let hi = lo.saturating_add(BATCH_MOST as u64 - 1).min(tip.height);
 				last_hi = hi;
-				if seen_max.is_none_or(|max_h| hi > max_h) {
+				if seen_max.is_none_or(|max_h| hi > max_h) || seen_len < (hi - lo) + 1 {
 					// Cold window: prefetch all hashes in lo..=hi so seen_range's
 					// block_hash(hi) and see_blocks's lo..=hi share one batch RPC.
 					self.read_ahead((lo..=hi).map(|x| ("getblockhash".to_string(), vec![json!(x)])).collect());
@@ -4961,7 +4967,10 @@ mod test {
 				let mut b = [0u8; 32];
 				b[..8].copy_from_slice(&h.to_le_bytes());
 				let hash = BlockHash::from_byte_array(b);
-				m.seen.insert(hash, Arc::new(BlockSeen { prev: hash, height: h, pays: vec![h].into(), spends: vec![].into() }));
+				let mut pb = [0u8; 32];
+				pb[..8].copy_from_slice(&h.wrapping_sub(1).to_le_bytes());
+				let prev = BlockHash::from_byte_array(pb);
+				m.seen.insert(hash, Arc::new(BlockSeen { prev, height: h, pays: vec![h].into(), spends: vec![].into() }));
 				m.unkept.push(hash);
 			}
 		}
@@ -6618,6 +6627,7 @@ mod test {
 		// Subcase 1: Corrupt height at block 50 (height = 999 instead of 50).
 		let h50 = chain[50].1;
 		let h49 = chain[49].1;
+		let _ = c.seen_to_keep();
 		{
 			let mut m = c.memo.lock().unwrap();
 			m.seen.insert(h50, Arc::new(BlockSeen {
@@ -6626,6 +6636,7 @@ mod test {
 				pays: vec![].into(),
 				spends: vec![].into(),
 			}));
+			m.seen_max_height = Some(999);
 		}
 		assert!(c.cached_seen_range(0, 80, chain[80].1).is_none(), "cached_seen_range must reject wrong height");
 		let repaired1 = c.seen_range(0, 80).unwrap();
@@ -6633,8 +6644,13 @@ mod test {
 		assert_eq!(repaired1[50].1, h50);
 		assert_eq!(repaired1[50].2.height, 50, "seen_range must re-read and heal corrupt height");
 		assert_eq!(c.memo.lock().unwrap().seen.get(&h50).unwrap().height, 50);
+		assert_eq!(c.memo.lock().unwrap().seen_max_height, Some(80), "seen_max_height must recompute after corrupt overwrite");
+		let (requeued, _) = c.seen_to_keep();
+		assert!(requeued.iter().any(|r| r.hash == h50 && r.height == 50), "healed row must be re-queued for store persistence");
 
-		// Subcase 2: Corrupt prev self-loop at block 50 (prev == h50).
+		// Subcase 2: Corrupt prev self-loop at block 50 (prev == h50) & SeenRow::seen() rejection.
+		let bad_row = SeenRow { hash: h50, height: 999, prev: h50, pays: vec![], spends: vec![] };
+		assert!(bad_row.seen().is_none(), "SeenRow::seen must reject self-looping prev == hash");
 		{
 			let mut m = c.memo.lock().unwrap();
 			m.seen.insert(h50, Arc::new(BlockSeen {
@@ -6649,5 +6665,47 @@ mod test {
 		assert_eq!(repaired2.len(), 81);
 		assert_eq!(repaired2[50].2.prev, h49, "seen_range must re-read and heal prev self-loop");
 		assert_eq!(c.memo.lock().unwrap().seen.get(&h50).unwrap().prev, h49);
+	}
+
+	#[test]
+	fn sparse_tail_cache_does_not_trigger_catch_up_or_defeat_early_stop() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x55; 32]).unwrap();
+		let pay_out = explicit_out(asset, 5000, test_script(0x56));
+		let tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![],
+			output: vec![pay_out.clone()],
+		};
+		let mut extra = HashMap::new();
+		extra.insert(5u64, vec![tx.clone()]);
+		let chain = make_synthetic_chain(0, 260, BlockHash::all_zeros(), 61, &extra);
+		let blocks: HashMap<String, String> = chain.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let chain_srv = Arc::new(chain.clone());
+		let blocks_srv = Arc::new(blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+		let (url, _) = spawn_mock_rpc(move |call| {
+			mock_chain_answer(call, &chain_srv, &blocks_srv, &empty_spent, &empty_tx)
+		});
+
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+		// Simulate carry_scanned populating only 1 tail block near tip (height 258).
+		{
+			let mut m = c.memo.lock().unwrap();
+			let b258 = BlockSeen { prev: chain[257].1, height: 258, pays: vec![].into(), spends: vec![].into() };
+			m.seen.insert(chain[258].1, Arc::new(b258));
+			m.seen_max_height = Some(258);
+		}
+		gap();
+		c.new_command();
+		let d0 = c.blocks_decoded();
+		let found = c.find_payment(&pay_out, 0).unwrap();
+		let decoded = c.blocks_decoded() - d0;
+		assert_eq!(found.map(|(t, h)| (t.txid(), h)), Some((tx.txid(), 5)));
+		assert!(decoded <= BATCH_MOST as u64 + 1, "sparse tail must not trigger top catch-up: decoded {} blocks", decoded);
+		assert!(!c.memo.lock().unwrap().seen.contains_key(&chain[259].1), "tip block must not be fetched when match is in window 1");
 	}
 }
