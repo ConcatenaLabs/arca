@@ -833,10 +833,16 @@ preimage the receiver hands over with its claim, a claim on the chain
 reveals, or anyone posts (`lightning_preimage`); failed, and co-signed back
 to its owner, when the receive is failed back. The node is never settled for
 such a payment, and nothing crosses its channels. `lightning_preimage`
-takes a preimage for a payment into the tree whose leaf is its owner's and
-whose time to claim is not over, from anyone who has it: the payment is
-`claimed` with it, its status serves it, and its owner can still claim the
-leaf.
+takes a valid preimage for a held payment into the tree whose time to claim
+is not over, from anyone who has it, whether its participation is `pending`,
+`issued`, or `released` (a `void` or `expired` participation is refused).
+While the participation is `pending` or `issued`, the operator stores the
+preimage privately without claiming or settling the payment and omits
+`preimage` from status responses; if the participation becomes `void` or
+`expired`, the payment is failed back without settling and the stored
+preimage is cleared. Once the participation is `released`, the payment is
+`claimed` with the preimage, settled (or the internal send decided), its
+status serves `preimage`, and its owner can still claim the leaf.
 
 A leaf's timeout is computed at the block interval the operator publishes:
 a chain running twice as fast would let a claim on the chain come after the
@@ -4179,10 +4185,15 @@ leaf less than its least lock (`htlc`), and an invoice an outside payer's
 payment already holds at the node (`in_use`). A receiver's leaf never
 claimed fails the receive back and the send with it, the payer's leaf
 co-signed back to it and a late claim refused. A preimage posted to
-`lightning_preimage` is refused with nothing held, before the leaf is its
-owner's, for another hash (`htlc`) and for a hash nobody receives under
-(`unknown_payment`); posted once the leaf is its owner's, it decides the send
-`paid` and the owner still claims.
+`lightning_preimage` is refused with nothing held, for another hash (`htlc`),
+for a `void` or `expired` participation (`htlc`), and for a hash nobody
+receives under (`unknown_payment`); posted while the participation is
+`pending` or `issued`, it is stored privately (`accepted`, without
+`preimage` in status and without settling), and once the leaf is released it
+promotes to `claimed`, serves `preimage`, decides the send `paid`, and the
+owner still claims; if the participation instead becomes `void` or
+`expired`, the receive and internal send fail back without settling or
+exposing `preimage`.
 
 `tests/e2e.rs` runs the server as an operator runs it: `arca-signer` in its own
 process holding the operator key, `Server::start` with its tasks and its HTTP

@@ -329,6 +329,19 @@ impl Store {
 		Ok(n == 1)
 	}
 
+	/// Records an early-posted preimage on an `accepted` payment without
+	/// claiming it yet: it is claimed and settled once its participation is
+	/// released. Returns whether this call stored it.
+	pub async fn store_receive_preimage(&self, payment_hash: &[u8; 32], preimage: &[u8; 32]) -> Result<bool, StoreError> {
+		let conn = self.conn().await?;
+		let n = conn.execute(
+			"UPDATE lightning_receive SET preimage = $2, updated_at = now()
+			 WHERE payment_hash = $1 AND state = 'accepted' AND preimage IS NULL",
+			&[&&payment_hash[..], &&preimage[..]],
+		).await?;
+		Ok(n == 1)
+	}
+
 	/// Records the preimage of an `accepted` payment: `claimed`. Returns
 	/// whether this call recorded it.
 	pub async fn claim_receive(&self, payment_hash: &[u8; 32], preimage: &[u8; 32]) -> Result<bool, StoreError> {
@@ -349,11 +362,12 @@ impl Store {
 	}
 
 	/// Cancels an `open` or `accepted` payment, with the reason: it is to
-	/// be failed back. Returns whether this call cancelled it.
+	/// be failed back. Clears any early-posted preimage. Returns whether
+	/// this call cancelled it.
 	pub async fn cancel_receive(&self, payment_hash: &[u8; 32], reason: &str) -> Result<bool, StoreError> {
 		let conn = self.conn().await?;
 		let n = conn.execute(
-			"UPDATE lightning_receive SET state = 'cancelled', reason = $2, updated_at = now()
+			"UPDATE lightning_receive SET state = 'cancelled', preimage = NULL, reason = $2, updated_at = now()
 			 WHERE payment_hash = $1 AND state IN ('open', 'accepted')",
 			&[&&payment_hash[..], &reason],
 		).await?;
