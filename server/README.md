@@ -1777,9 +1777,11 @@ credits it.
 
 A round carries one asset. Each asset the operator serves has rounds of its
 own and a pool of its own, the operator's wallet's coins of that asset,
-which fund its batches and nothing else. At each round interval (every
-`round_interval_seconds` while participations wait) the runner builds a
-round for each asset whose participations wait, each its own transaction:
+which fund its batches and nothing else. With `round_interval_seconds` above 0,
+the runner builds a round for each asset whose participations wait right after
+a new block becomes final, keeping at least `round_interval_seconds` between
+builds and falling back to a timer when no block becomes final, each asset its
+own transaction:
 one asset's round that cannot be built (its pool short, the node refusing
 it) holds back no other's. For an asset, it gathers that asset's pending
 participations whose earliest round time has come, checks each coin they give

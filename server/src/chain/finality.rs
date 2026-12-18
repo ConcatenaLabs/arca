@@ -561,6 +561,39 @@ impl FinalityService {
 		Ok(Some(certified && depth >= self.config.anchor_depth as u64 && self.anchor_ok.load(Ordering::SeqCst)))
 	}
 
+	/// The highest block of the followed chain that is final now: certified,
+	/// its anchor buried `anchor_depth` Bitcoin blocks, and the tip's anchor
+	/// ok. `None` while the anchor is not ok or no followed block meets the
+	/// rule.
+	pub async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, FinalityError> {
+		if !self.anchor_ok.load(Ordering::SeqCst) {
+			return Ok(None);
+		}
+		let Some(tip) = self.store.tip_block().await? else {
+			return Ok(None);
+		};
+		let max_height = match self.config.certification {
+			Certification::NotOnThisChain => tip.height,
+			Certification::Required => match self.store.highest_certified().await? {
+				Some(h) => h.min(tip.height),
+				None => return Ok(None),
+			},
+		};
+		let max_anchor = if self.config.anchor_depth == 0 {
+			None
+		} else {
+			match tip.anchor_height.checked_sub(self.config.anchor_depth as u64) {
+				Some(a) => Some(a),
+				None => return Ok(None),
+			}
+		};
+		if max_anchor.is_none() && max_height == tip.height {
+			return Ok(Some((tip.height, BlockHash::from_byte_array(tip.hash))));
+		}
+		Ok(self.store.highest_block_within(max_height, max_anchor).await?
+			.map(|(h, hash)| (h, BlockHash::from_byte_array(hash))))
+	}
+
 	/// [`Self::status`] for each of `txids`, by the same rule, in three
 	/// queries whatever their number, where a status costs three each: what
 	/// reads the finality of thousands of coins at once (the wallet's coin
