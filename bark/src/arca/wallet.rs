@@ -4953,9 +4953,16 @@ fn refresh_entry(leaf_id: &str, asked: Result<Value, String>) -> Value {
 /// unreachable. Opening it contacts neither.
 #[cfg(test)]
 pub(crate) fn wallet_for_tests(server: &str) -> Wallet {
+	wallet_at_for_tests(server, "http://127.0.0.1:1/")
+}
+
+/// A wallet in memory, for unit tests: its operator at `server`, its node at
+/// `node`. Opening it contacts neither.
+#[cfg(test)]
+pub(crate) fn wallet_at_for_tests(server: &str, node: &str) -> Wallet {
 	const A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 	let s = Store::open_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
-	let cfg = Config::spec_delays(server, "http://127.0.0.1:1/");
+	let cfg = Config::spec_delays(server, node);
 	let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap();
 	let pins = Pins { genesis: "00".repeat(32), chain_name: "elementsregtest".into(), operator: op.x_only_public_key().0.to_string(),
 		keepers: json!({"keys": [], "required": 0}).to_string(), tip_height: 1, tip_hash: "00".repeat(32), anchor_depth: String::new() };

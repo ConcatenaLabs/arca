@@ -74,6 +74,17 @@ const STEP_BLOCKS: u64 = 2;
 /// seconds: the operator's `info.locks.unroll_seconds` where it names one.
 pub const UNROLL_SECONDS: u64 = 3_600;
 
+/// How many syncs a payer's wallet tolerates the operator refusing an
+/// out-of-round lock refund solely because its chain view trails the lock's
+/// timeout: on the `REFUND_LAG_TRIES`th refusal the lock goes to the chain.
+pub const REFUND_LAG_TRIES: u64 = 4;
+
+/// How far past a lock's timeout (seconds of median time on the wallet's own
+/// node) a payer's wallet tolerates operator chain lag before taking the lock
+/// to the chain: ten minutes (ten Sequentia blocks), so a stalled or lying
+/// operator cannot hold back an on-chain refund.
+pub const REFUND_LAG_SECONDS: u64 = 600;
+
 /// Whether a lock at depth `hops` under `depth_limit`, resting on batches
 /// whose earliest first expiry is `expiry` (`None` on boards alone), with
 /// timeout `timeout`, payer's delay `refund_delay` and unroll `unroll`, is
@@ -104,7 +115,7 @@ pub fn lock_fits(hops: usize, depth_limit: Option<usize>, expiry: Option<u64>, t
 /// than `unroll`), the payee's exit delay `exit_delay` and ten minutes.
 pub fn lock_home_date(timeout: u64, exit_delay: u64, steps: u64, block: u64, unroll: u64) -> u64 {
 	let path = steps.saturating_mul(STEP_BLOCKS).saturating_mul(block).max(unroll);
-	timeout.saturating_sub(path + exit_delay + 600)
+	timeout.saturating_sub(path.saturating_add(exit_delay).saturating_add(600))
 }
 
 /// Whether the wallet's lock record `rec` as payer still stands: made or
@@ -192,6 +203,112 @@ pub(crate) fn lock_refused(e: &Error, inputs_back: bool) -> bool {
 		Error::Refused(_) => inputs_back,
 		_ => false,
 	}
+}
+
+/// Whether `message` is the operator's refusal of a lock refund solely because
+/// its chain view trails the lock's timeout (`server::locks::check_input`),
+/// returning the operator's reported median time when present.
+fn refund_lag_message(message: &str) -> Option<Option<u64>> {
+	if !message.contains("refund is co-signed only from its timeout") {
+		return None;
+	}
+	let op_mtp = message.rsplit_once("the chain's median time is ")
+		.and_then(|(_, tail)| tail.split(|c: char| !c.is_ascii_digit()).next())
+		.and_then(|digits| digits.parse::<u64>().ok());
+	Some(op_mtp)
+}
+
+/// Whether `e` is the operator's `lock` refusal of an out-of-round refund
+/// solely for operator chain lag, returning the operator's reported median
+/// time when stated.
+pub(crate) fn refund_lag_error(e: &Error) -> Option<Option<u64>> {
+	let Error::Server { code, message, .. } = e else { return None };
+	if code != "lock" {
+		return None;
+	}
+	refund_lag_message(message)
+}
+
+/// Whether a payer's lock record `rec` records an operator chain-lag refund
+/// refusal, returning the operator's reported median time when known.
+fn record_refund_lag(rec: &Value) -> Option<Option<u64>> {
+	match rec.get("refund_lag") {
+		Some(Value::Bool(false)) => return None,
+		Some(Value::Bool(true)) => {
+			let mtp = rec["refund_operator_mtp"].as_u64()
+				.or_else(|| rec["refund_error"].as_str().and_then(refund_lag_message).flatten());
+			return Some(mtp);
+		},
+		_ => {},
+	}
+	let err = rec["refund_error"].as_str()?;
+	if let Some(rest) = err.strip_prefix("the server refused ") {
+		let (head, body) = rest.split_once("): ")?;
+		if !head.ends_with(" lock") {
+			return None;
+		}
+		return refund_lag_message(body);
+	}
+	refund_lag_message(err)
+}
+
+/// The number of outputs on the unroll path of `record`, matching
+/// [`Wallet::path_outputs`].
+fn record_path_steps(record: &CoinRecord) -> u64 {
+	match record {
+		CoinRecord::Leaf { record, .. } => record.upper.len() as u64 + 2,
+		CoinRecord::Board(_) | CoinRecord::Accumulator { .. } => 1,
+		CoinRecord::Transfer(t) => t.inputs.iter().map(|i| record_path_steps(&i.coin).saturating_add(1)).fold(0u64, u64::saturating_add),
+		CoinRecord::Fill(f) => record_path_steps(&f.fill.order)
+			.saturating_add(f.fill.inputs.iter().map(|i| record_path_steps(&i.coin).saturating_add(1)).fold(0u64, u64::saturating_add)),
+	}
+}
+
+/// Whether the payer's lock record `rec` must go to the chain by REFUND now
+/// (node median time `now`), given whether the operator answered (`talk`) and
+/// the coin's on-chain refund deadline `refund_home` (`None` when the coin has
+/// no known expiry).
+///
+/// Once `now >= timeout`:
+/// - when the operator does not answer (`!talk`), go to the chain;
+/// - while `refund_tries == 0`, let `progress_locks` ask out of round first;
+/// - on any refusal other than operator chain lag, go to the chain on the
+///   first try;
+/// - on an operator chain-lag refusal, stay off-chain only while retries are
+///   below [`REFUND_LAG_TRIES`], `now` is within [`REFUND_LAG_SECONDS`] of the
+///   timeout, the operator's reported median time (if stated) is still below
+///   the timeout, and `now` has not reached `refund_home`.
+pub(crate) fn payer_lock_due(rec: &Value, talk: bool, now: u64, refund_home: Option<u64>) -> bool {
+	if rec["state"] != "locked" {
+		return false;
+	}
+	let Some(timeout) = rec["timeout"].as_u64() else { return false };
+	if now < timeout {
+		return false;
+	}
+	if !talk {
+		return true;
+	}
+	let tries = rec["refund_tries"].as_u64().unwrap_or(0);
+	if tries == 0 {
+		return false;
+	}
+	let Some(op_mtp) = record_refund_lag(rec) else {
+		return true;
+	};
+	if tries >= REFUND_LAG_TRIES {
+		return true;
+	}
+	if now >= timeout.saturating_add(REFUND_LAG_SECONDS) {
+		return true;
+	}
+	if op_mtp.is_some_and(|m| m >= timeout) {
+		return true;
+	}
+	if refund_home.is_some_and(|d| now >= d) {
+		return true;
+	}
+	false
 }
 
 /// The nonce of the payer's key for the lock whose leaf's creator nonce is
@@ -529,8 +646,28 @@ impl Wallet {
 		let t = coin.leaf.lock.ok_or_else(|| Error::Refused("the coin is no lock".into()))?;
 		let mut path = vec![];
 		Self::path_outputs(coin, &mut path);
-		let unroll = self.server.info().ok().and_then(|i| i["locks"]["unroll_seconds"].as_u64()).unwrap_or(UNROLL_SECONDS);
+		let unroll = self.server.info().ok().and_then(|i| i["locks"]["unroll_seconds"].as_u64())
+			.unwrap_or(UNROLL_SECONDS).max(UNROLL_SECONDS);
 		Ok(lock_home_date(t.timeout.to_consensus_u32() as u64, coin.leaf.exit_delay.seconds(), path.len() as u64, block, unroll))
+	}
+
+	/// When the payer of a lock must stop waiting on operator chain lag and
+	/// take the lock home on the chain, a median time: the coin's earliest
+	/// expiry less its unroll path, the payer's refund delay and ten minutes
+	/// ([`lock_home_date`]). `None` when the coin has no known expiry.
+	fn payer_lock_home(&self, row: &CoinRow) -> Option<u64> {
+		let record = Self::record_of(row).ok()?;
+		let (terms, ..) = lock_terms(&record)?;
+		let row_exp = (row.expiry != u32::MAX).then_some(row.expiry as u64);
+		let rec_exp = super::pay::first_expiry(&record).map(|e| e as u64);
+		let expiry = match (row_exp, rec_exp) {
+			(Some(a), Some(b)) => a.min(b),
+			(Some(a), None) | (None, Some(a)) => a,
+			(None, None) => return None,
+		};
+		let unroll = self.server.info().ok().and_then(|i| i["locks"]["unroll_seconds"].as_u64())
+			.unwrap_or(UNROLL_SECONDS).max(UNROLL_SECONDS);
+		Some(lock_home_date(expiry, terms.refund_delay.seconds(), record_path_steps(&record), 60, unroll))
 	}
 
 	/// Whether the lock the wallet asked under `hash` is held: its record
@@ -625,7 +762,7 @@ impl Wallet {
 		// path rests on are not swept before the payer's refund could follow
 		// the timeout on the chain, let alone before the payee's home date.
 		let record = Self::record_of(&row)?;
-		let unroll = info["locks"]["unroll_seconds"].as_u64().unwrap_or(UNROLL_SECONDS);
+		let unroll = info["locks"]["unroll_seconds"].as_u64().unwrap_or(UNROLL_SECONDS).max(UNROLL_SECONDS);
 		lock_fits(coin.hops, super::pay::depth_limit(&info), super::pay::first_expiry(&record).map(|e| e as u64),
 			t.timeout.to_consensus_u32() as u64, t.refund_delay.seconds(), unroll)
 			.map_err(|why| Error::Refused(format!("the lock under hash {} {}: nothing is to be paid for it", hash, why)))?;
@@ -807,11 +944,19 @@ impl Wallet {
 						out.push(match self.lock_refund(&hash) {
 							Ok(v) => json!({"payment_hash": hash, "role": "payer", "refunded": v["transfer"]["outputs"]}),
 							Err(e) => {
-								// Refused or unanswered: the next sync takes it on the
-								// chain by REFUND ([`Self::locks_home`]).
+								// Refused or unanswered: an operator trailing the lock's
+								// timeout is tolerated for a few syncs within the lag and
+								// expiry bounds before [`Self::locks_home`] takes it on
+								// the chain by REFUND; any other refusal goes at once.
 								let mut r = self.lock_rec("payer", &hash)?.unwrap_or(rec.clone());
+								let lag = refund_lag_error(&e);
 								r["refund_tries"] = json!(r["refund_tries"].as_u64().unwrap_or(0) + 1);
 								r["refund_error"] = json!(e.to_string());
+								r["refund_lag"] = json!(lag.is_some());
+								match lag.flatten() {
+									Some(mtp) => r["refund_operator_mtp"] = json!(mtp),
+									None => { r.as_object_mut().map(|o| o.remove("refund_operator_mtp")); },
+								}
 								self.set_lock("payer", &hash, r)?;
 								json!({"payment_hash": hash, "role": "payer", "error": e.to_string()})
 							},
@@ -861,9 +1006,10 @@ impl Wallet {
 	/// Takes on the chain every lock that must go there, whatever the
 	/// operator does: the payee's, from its home date ([`Self::lock_home`]),
 	/// once it holds the preimage or has paid for it (the claim then waits
-	/// on the chain for the preimage); the payer's, from its timeout, once
-	/// its refund out of round was refused or the operator does not answer
-	/// (`talk` false). An exit already under way
+	/// on the chain for the preimage); the payer's, from its timeout, when
+	/// the operator does not answer (`talk` false), on any non-lag refusal of
+	/// its out-of-round refund, or once operator chain lag exceeds its retry,
+	/// time or expiry bounds ([`payer_lock_due`]). An exit already under way
 	/// is followed by the schedule as any exit is.
 	pub(crate) fn locks_home(&mut self, talk: bool) -> Result<Vec<Value>, Error> {
 		let mut out = vec![];
@@ -881,8 +1027,14 @@ impl Wallet {
 					let home = self.lock_home(&a.valid, 60)?;
 					owed && now >= home
 				},
-				_ => rec["state"] == "locked" && now >= rec["timeout"].as_u64().unwrap_or(u64::MAX)
-					&& (!talk || rec["refund_tries"].as_u64().unwrap_or(0) >= 1),
+				_ => {
+					let refund_home = if talk && record_refund_lag(&rec).is_some() {
+						self.payer_lock_home(&row)
+					} else {
+						None
+					};
+					payer_lock_due(&rec, talk, now, refund_home)
+				},
 			};
 			if !due {
 				continue;
@@ -1255,7 +1407,7 @@ mod test {
 		assert!(!super::super::btc_swap::pays_nothing_more(&json!({"state": 3})), "a malformed state");
 	}
 
-	use super::super::wallet::{lock_status_for_tests as status, operator_answering, wallet_for_tests};
+	use super::super::wallet::{lock_status_for_tests as status, operator_answering, wallet_at_for_tests, wallet_for_tests};
 
 	const PRE: [u8; 32] = [0x42; 32];
 
@@ -1404,5 +1556,286 @@ mod test {
 		for s in ["locking", "locked", "claimed", "refunded"] {
 			assert!(lock_stands(&json!({"state": s})), "{}", s);
 		}
+	}
+
+	/// A node JSON-RPC stub answering `getblockchaininfo` with `median_time`,
+	/// `getanchorstatus` ok and an empty mempool; every other RPC returns
+	/// method-not-found so an attempted on-chain exit fails fast.
+	fn node_at_median_time(median_time: u32) -> String {
+		use std::io::{Read, Write};
+		let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = l.local_addr().unwrap();
+		std::thread::spawn(move || {
+			for c in l.incoming() {
+				let Ok(mut c) = c else { continue };
+				let mut got = vec![];
+				let mut buf = [0u8; 4096];
+				let mut body_start = 0usize;
+				loop {
+					let Ok(n) = c.read(&mut buf) else { break };
+					if n == 0 {
+						break;
+					}
+					got.extend_from_slice(&buf[..n]);
+					let text = String::from_utf8_lossy(&got).to_string();
+					if let Some(end) = text.find("\r\n\r\n") {
+						body_start = end + 4;
+						let len = text[..end].lines()
+							.find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+							.unwrap_or(0);
+						if got.len() >= body_start + len {
+							break;
+						}
+					}
+				}
+				let req: Value = serde_json::from_slice(&got[body_start..]).unwrap_or(Value::Null);
+				let answer = |call: &Value| {
+					let id = call["id"].clone();
+					let result = match call["method"].as_str().unwrap_or("") {
+						"getblockchaininfo" => json!({
+							"chain": "elementsregtest", "blocks": 100, "headers": 100,
+							"bestblockhash": "00".repeat(31) + "01",
+							"mediantime": median_time, "initialblockdownload": false,
+						}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getrawmempool" => json!([]),
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+					};
+					json!({"id": id, "result": result, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		format!("http://{}/", addr)
+	}
+
+	/// A payer's `htlc-2` lock coin record with timeout `timeout` and payer
+	/// `refund_delay_units` (512 s each), backed by a board.
+	fn payer_lock_coin_row(timeout: u32, refund_delay_units: u16, expiry: u32) -> CoinRow {
+		use arca_covenant::{BoardRecord, Chain, Pair, Template, Transfer, TransferInput};
+		use elements::secp256k1_zkp::{schnorr::Signature, Keypair, Secp256k1};
+		let secp = Secp256k1::new();
+		let xonly = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[1; 32]).unwrap();
+		let sig = Signature::from_slice(&[1u8; 64]).unwrap();
+		let board = BoardRecord {
+			template: Template::Board1, owner: xonly(2), owner_nonce: [2; 32], operator_nonce: [3; 32],
+			exit_delay: RelativeTime::from_units(1).unwrap(), asset, value: 10_000,
+			chain: Chain::new(elements::BlockHash::all_zeros()), operator: xonly(7), landing: None,
+		};
+		let terms = LockTerms {
+			payment_hash: sha256::Hash::hash(&PRE).to_byte_array(),
+			timeout: MedianTime::from_consensus(timeout).unwrap(),
+			refunder: xonly(4),
+			refund_delay: RelativeTime::from_units(refund_delay_units).unwrap(),
+		};
+		let leaf = NewLeaf {
+			lock: Some(terms), owner: xonly(5), owner_nonce: [5; 32], creator_nonce: [6; 32],
+			exit_delay: RelativeTime::from_units(1).unwrap(), htlc: None, landing: None, v2: false,
+		};
+		let record = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: CoinRecord::Board(board), checkpoint_value: 9_900,
+				checkpoint: Pair { operator: sig, owner: sig }, reassignment: Pair { operator: sig, owner: sig },
+				exit: false, lock: None,
+			}],
+			outputs: vec![ExplicitOutput::new(asset, 9_800, elements::Script::new())],
+			index: 0, leaf,
+		}));
+		CoinRow {
+			leaf_id: "aa".repeat(32), owner_nonce: [4; 32], kind: "transfer".into(), asset: asset.to_string(),
+			value: 9_800, record: record.to_bytes().unwrap(), salt: [9; 32], state: LOCK_OUT.into(),
+			note: String::new(), expiry, bases: vec![], spent_by: None,
+		}
+	}
+
+	/// A wallet with one open payer lock at `timeout`, coin `expiry`, node
+	/// median time `now`, and the lock's record populated from `rec`.
+	fn wallet_with_payer_lock(now: u32, timeout: u32, expiry: u32, rec: Value) -> Wallet {
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let op = operator_answering(json!({"locks": {"unroll_seconds": UNROLL_SECONDS}}));
+		let node = node_at_median_time(now);
+		let w = wallet_at_for_tests(&op, &node);
+		let row = payer_lock_coin_row(timeout, 9, expiry); // 9 * 512 = 4608 s refund delay
+		let refunder = Keypair::from_seckey_slice(&Secp256k1::new(), &[4; 32]).unwrap().x_only_public_key().0;
+		w.store.put_nonce(&row.owner_nonce, &refunder.serialize(), "lock refund").unwrap();
+		w.store.put_coin(&row).unwrap();
+		w.set_lock("payer", &h(), rec).unwrap();
+		w
+	}
+
+	fn lag_err_text(timeout: u32, op_mtp: u32) -> String {
+		format!("the server refused cosign_transfer (422 lock): the lock {}'s refund is co-signed only from its timeout {}; \
+			the chain's median time is {}", "aa".repeat(32), timeout, op_mtp)
+	}
+
+	/// A single operator-lag refusal does not send the payer's lock to the chain.
+	#[test]
+	fn single_operator_lag_refusal_keeps_payers_lock_off_chain() {
+		let timeout = 1_800_000_000u32;
+		let expiry = timeout + 86_400;
+		let mut w = wallet_with_payer_lock(timeout + 60, timeout, expiry, json!({
+			"role": "payer", "hash": h(), "state": "locked", "timeout": timeout,
+			"refund_tries": 1, "refund_error": lag_err_text(timeout, timeout - 120),
+		}));
+		let out = w.locks_home(true).unwrap();
+		assert!(out.is_empty(), "single lag refusal must not unroll on-chain: {:?}", out);
+	}
+
+	/// A refusal for any reason other than operator lag still unrolls on the
+	/// first try.
+	#[test]
+	fn non_lag_refusal_unrolls_payers_lock_on_first_try() {
+		let timeout = 1_800_000_000u32;
+		let expiry = timeout + 86_400;
+		for err in [
+			format!("the server refused cosign_transfer (422 lock): the lock {} is claimed already: the operator co-signs one ending of a lock", "aa".repeat(32)),
+			format!("the server refused cosign_transfer (409 double_spend): coin {} is already spent", "aa".repeat(32)),
+			"cannot reach the server: cosign_transfer: connection refused".into(),
+			"refused: the lock's 10 atoms do not cover its margins".into(),
+		] {
+			let mut w = wallet_with_payer_lock(timeout + 60, timeout, expiry, json!({
+				"role": "payer", "hash": h(), "state": "locked", "timeout": timeout,
+				"refund_tries": 1, "refund_error": err,
+			}));
+			let out = w.locks_home(true).unwrap();
+			assert_eq!(out.len(), 1, "non-lag refusal must unroll on first try ({}): {:?}", err, out);
+			assert_eq!(out[0]["payment_hash"], h());
+			assert_eq!(out[0]["role"], "payer");
+		}
+	}
+
+	/// When the operator does not answer (`talk` false), the payer's lock still
+	/// goes to the chain from its timeout.
+	#[test]
+	fn unreachable_operator_unrolls_payers_lock_from_timeout() {
+		let timeout = 1_800_000_000u32;
+		let expiry = timeout + 86_400;
+		let mut w = wallet_with_payer_lock(timeout, timeout, expiry, json!({
+			"role": "payer", "hash": h(), "state": "locked", "timeout": timeout,
+		}));
+		let out = w.locks_home(false).unwrap();
+		assert_eq!(out.len(), 1, "unreachable operator must unroll: {:?}", out);
+		assert_eq!(out[0]["payment_hash"], h());
+		assert_eq!(out[0]["role"], "payer");
+	}
+
+	/// A lying or stalled operator returning the timeout-lag refusal cannot
+	/// stall on-chain recovery: hitting the retry cap, passing the lag margin,
+	/// nearing coin expiry, or reporting an operator median time at/past the
+	/// timeout all send the lock to the chain.
+	#[test]
+	fn lying_or_stalled_operator_cannot_stall_payers_lock_recovery() {
+		let timeout = 1_800_000_000u32;
+		let far_expiry = timeout + 86_400;
+		// 1. Retry cap reached (4th lag refusal).
+		let mut w = wallet_with_payer_lock(timeout + 60, timeout, far_expiry, json!({
+			"role": "payer", "hash": h(), "state": "locked", "timeout": timeout,
+			"refund_tries": 4, "refund_error": lag_err_text(timeout, timeout - 60),
+		}));
+		assert_eq!(w.locks_home(true).unwrap().len(), 1, "retry cap must unroll");
+
+		// 2. Node median time past the bounded lag margin (timeout + 600 s),
+		// even on the first lag refusal.
+		let mut w = wallet_with_payer_lock(timeout + 600, timeout, far_expiry, json!({
+			"role": "payer", "hash": h(), "state": "locked", "timeout": timeout,
+			"refund_tries": 1, "refund_error": lag_err_text(timeout, timeout - 60),
+		}));
+		assert_eq!(w.locks_home(true).unwrap().len(), 1, "past lag margin must unroll");
+
+		// 3. Coin approaching expiry (tightest legal expiry = timeout + refund_delay + unroll):
+		// no slack left, so even the first lag refusal at `timeout` must unroll.
+		let tight_expiry = timeout + 4_608 + UNROLL_SECONDS as u32;
+		let mut w = wallet_with_payer_lock(timeout, timeout, tight_expiry, json!({
+			"role": "payer", "hash": h(), "state": "locked", "timeout": timeout,
+			"refund_tries": 1, "refund_error": lag_err_text(timeout, timeout - 60),
+		}));
+		assert_eq!(w.locks_home(true).unwrap().len(), 1, "approaching coin expiry must unroll");
+
+		// 4. Contradictory/lying operator claiming median time >= timeout.
+		let mut w = wallet_with_payer_lock(timeout + 10, timeout, far_expiry, json!({
+			"role": "payer", "hash": h(), "state": "locked", "timeout": timeout,
+			"refund_tries": 1, "refund_error": lag_err_text(timeout, timeout),
+		}));
+		assert_eq!(w.locks_home(true).unwrap().len(), 1, "operator median time >= timeout must unroll");
+
+		// 5. Board-only coin with no known expiry (u32::MAX): still bounded by
+		// retry cap and lag margin so recovery can never be stalled.
+		let mut w = wallet_with_payer_lock(timeout + 60, timeout, u32::MAX, json!({
+			"role": "payer", "hash": h(), "state": "locked", "timeout": timeout,
+			"refund_tries": 1, "refund_error": lag_err_text(timeout, timeout - 60),
+		}));
+		assert!(w.locks_home(true).unwrap().is_empty(), "single lag refusal stays off-chain with no expiry");
+		let mut w = wallet_with_payer_lock(timeout + REFUND_LAG_SECONDS as u32, timeout, u32::MAX, json!({
+			"role": "payer", "hash": h(), "state": "locked", "timeout": timeout,
+			"refund_tries": 1, "refund_error": lag_err_text(timeout, timeout - 60),
+		}));
+		assert_eq!(w.locks_home(true).unwrap().len(), 1, "lag margin bounds board-only lock");
+	}
+
+	/// Only a `lock` server refusal naming the timeout-lag wording counts as
+	/// operator lag; other codes, wallet refusals and unreachable errors do not.
+	#[test]
+	fn refund_lag_error_matches_only_lock_timeout_refusal() {
+		let timeout = 1_800_000_000u64;
+		let lag = Error::Server {
+			call: "cosign_transfer".into(), status: 422, code: "lock".into(),
+			message: format!("the lock {}'s refund is co-signed only from its timeout {}; the chain's median time is {}",
+				"aa".repeat(32), timeout, timeout - 90),
+		};
+		assert_eq!(refund_lag_error(&lag), Some(Some(timeout - 90)));
+
+		let wrong_code = Error::Server {
+			call: "cosign_transfer".into(), status: 409, code: "double_spend".into(),
+			message: format!("the lock {}'s refund is co-signed only from its timeout {}; the chain's median time is {}",
+				"aa".repeat(32), timeout, timeout - 90),
+		};
+		assert_eq!(refund_lag_error(&wrong_code), None);
+
+		let claimed = Error::Server {
+			call: "cosign_transfer".into(), status: 422, code: "lock".into(),
+			message: format!("the lock {} is claimed already: the operator co-signs one ending of a lock", "aa".repeat(32)),
+		};
+		assert_eq!(refund_lag_error(&claimed), None);
+		assert_eq!(refund_lag_error(&Error::Unreachable("timeout".into())), None);
+		assert_eq!(refund_lag_error(&Error::Refused("the lock under hash ... is refunded from median time ...".into())), None);
+
+		// Retry boundary: tries 1..REFUND_LAG_TRIES stay off-chain within bounds;
+		// REFUND_LAG_TRIES unrolls; explicit `refund_lag: false` unrolls on try 1.
+		for tries in 1..REFUND_LAG_TRIES {
+			let rec = json!({
+				"state": "locked", "timeout": timeout, "refund_tries": tries,
+				"refund_lag": true, "refund_operator_mtp": timeout - 60,
+			});
+			assert!(!payer_lock_due(&rec, true, timeout + 60, Some(timeout + 10_000)), "tries={}", tries);
+		}
+		let at_cap = json!({
+			"state": "locked", "timeout": timeout, "refund_tries": REFUND_LAG_TRIES,
+			"refund_lag": true, "refund_operator_mtp": timeout - 60,
+		});
+		assert!(payer_lock_due(&at_cap, true, timeout + 60, Some(timeout + 10_000)));
+		let non_lag = json!({
+			"state": "locked", "timeout": timeout, "refund_tries": 1,
+			"refund_lag": false, "refund_error": lag_err_text(timeout as u32, (timeout - 60) as u32),
+		});
+		assert!(payer_lock_due(&non_lag, true, timeout + 60, Some(timeout + 10_000)));
+		// Before timeout: never due, even when operator does not answer.
+		assert!(!payer_lock_due(&at_cap, false, timeout - 1, Some(timeout + 10_000)));
+	}
+
+	#[test]
+	fn lock_home_date_saturates_oversized_unroll_and_is_monotone() {
+		let timeout = 2_000_000_000u64;
+		let base = lock_home_date(timeout, 86_400, 3, 60, UNROLL_SECONDS);
+		let larger = lock_home_date(timeout, 86_400, 3, 60, UNROLL_SECONDS * 2);
+		assert!(larger <= base, "larger unroll must never move home date later");
+		assert_eq!(lock_home_date(timeout, 86_400, 3, 60, u64::MAX), 0);
+		assert_eq!(lock_home_date(timeout, u64::MAX, 3, 60, UNROLL_SECONDS), 0);
+		assert_eq!(lock_home_date(timeout, 86_400, u64::MAX, 60, UNROLL_SECONDS), 0);
 	}
 }
