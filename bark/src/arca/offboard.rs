@@ -30,7 +30,7 @@ use arca_covenant::{ExplicitOutput, LeafId, MedianTime, OffboardPolicy, Relative
 use super::chain::{hex, unhex, unhex32};
 use super::client::{key_proof_digest, participation_id, Wanted};
 use super::order::UNLOCK_GRACE_SECONDS;
-use super::pay::{In, Margins};
+use super::pay::In;
 use super::round::{fee_within, refresh_fee, schedule_of, DEFAULT_MAX_FEE_PPM};
 use super::take::offboard_fee;
 use super::wallet::{sign, Wallet};
@@ -294,7 +294,7 @@ impl Wallet {
 	/// the operator's floor in `asset` (it does not depend on the amount: an
 	/// explicit value is of one size).
 	fn offboard_margin(&self, info: &Value, asset: AssetId, script: &Script) -> Result<u64, Error> {
-		let m = Margins::of(info, asset)?;
+		let m = self.margins(info, asset)?;
 		let probe = OffboardPolicy { unlock_hash: [0; 32], destination: ExplicitOutput::new(asset, 1, script.clone()),
 			operator: self.operator, reclaim_delay: RelativeTime::from_units(1).map_err(|e| Error::Refused(e.to_string()))? };
 		Ok(probe.unlock_margin(m.floor, m.multiple))

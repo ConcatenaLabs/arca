@@ -361,12 +361,87 @@ async fn serving(State(app): State<Arc<App>>, req: axum::extract::Request, next:
 /// them again.
 pub const FLOORS_FOR: Duration = Duration::from_secs(5);
 
+/// How long `info` keeps a floors snapshot that still has an asset with no
+/// fee floor yet (`floor_per_kvb: None`) before checking the node again.
+pub const FLOORS_INCOMPLETE_FOR: Duration = Duration::from_secs(1);
+
+/// How long `info` waits before retrying a floors read after the node did
+/// not answer (`None`).
+pub const FLOORS_FAILED_FOR: Duration = Duration::from_secs(2);
+
+/// How long `floors` waits for a live re-read when the cached answer is
+/// incomplete or pending: long enough for a healthy node to answer on the
+/// same call, short enough that `info` still answers at once if the node
+/// is stalling.
+const FLOORS_RECHECK_WAIT: Duration = Duration::from_millis(40);
+
+/// Serves the node's fee floors from `cell`, using `max_age` once every asset
+/// has a rate, `incomplete_for` while any asset has `floor_per_kvb: None`,
+/// and `failed_for` when the node did not answer (`None`). Waits at most
+/// `wait` for a live re-read on incomplete or pending turns so a stalling
+/// node never blocks `info`, and preserves a cached snapshot if a later
+/// background read returns `None`.
+async fn served_floors<F, Fut>(
+	cell: &Arc<Fresh<Option<Vec<api::FloorInfo>>>>,
+	max_age: Duration,
+	incomplete_for: Duration,
+	failed_for: Duration,
+	wait: Duration,
+	read: F,
+) -> Option<Vec<api::FloorInfo>>
+where
+	F: FnOnce() -> Fut,
+	Fut: std::future::Future<Output = Option<Vec<api::FloorInfo>>> + Send + 'static,
+{
+	let (age, incomplete) = match cell.peek() {
+		Some(None) => (max_age.min(failed_for), true),
+		Some(Some(v)) if v.iter().any(|f| f.floor_per_kvb.is_none()) => (max_age.min(incomplete_for), true),
+		_ => (max_age, false),
+	};
+	let next = cell.next_put();
+	match cell.turn(age) {
+		Turn::Fresh(v) | Turn::Reading(v) => v,
+		Turn::Stale(v) => {
+			let (cell2, read) = (cell.clone(), read());
+			tokio::spawn(async move {
+				let fresh = read.await;
+				let kept = fresh.or_else(|| cell2.peek().flatten());
+				cell2.put(kept);
+			});
+			if incomplete && tokio::time::timeout(wait, next).await.is_ok() {
+				if let Some(fresh) = cell.peek() {
+					return fresh;
+				}
+			}
+			v
+		},
+		Turn::Empty => {
+			let (cell2, read) = (cell.clone(), read());
+			match tokio::spawn(async move {
+				let v = read.await;
+				cell2.put(v.clone());
+				v
+			}).await {
+				Ok(v) => v,
+				Err(e) => std::panic::resume_unwind(e.into_panic()),
+			}
+		},
+		Turn::Pending => {
+			let _ = tokio::time::timeout(wait, next).await;
+			cell.peek().flatten()
+		},
+	}
+}
+
 /// The operator's node's floor in every asset served, as `info` publishes
-/// it, read from the node at most once every [`FLOORS_FOR`]; `None` when the
-/// node does not answer.
+/// it, read from the node at most once every [`FLOORS_FOR`] once every
+/// served asset has a rate, every [`FLOORS_INCOMPLETE_FOR`] while any asset
+/// still has `floor_per_kvb: null`, and every [`FLOORS_FAILED_FOR`] when the
+/// node did not answer.
 async fn floors(app: &Arc<App>) -> Option<Vec<api::FloorInfo>> {
 	let app2 = app.clone();
-	served(&app.info_parts.floors, FLOORS_FOR, move || async move { read_floors(&app2).await }).await
+	served_floors(&app.info_parts.floors, FLOORS_FOR, FLOORS_INCOMPLETE_FOR, FLOORS_FAILED_FOR, FLOORS_RECHECK_WAIT,
+		move || async move { read_floors(&app2).await }).await
 }
 
 async fn read_floors(app: &App) -> Option<Vec<api::FloorInfo>> {
@@ -2864,5 +2939,154 @@ mod tests {
 		assert_eq!((r.status.as_u16(), r.code.as_str()), (500, "internal"));
 		let r = Refusal::from(RoundError::Chain("the node".into()));
 		assert_eq!((r.status.as_u16(), r.code.as_str()), (500, "internal"));
+	}
+
+	/// A cached `/v1/info` floors snapshot with `floor_per_kvb: None` is
+	/// rate-limited by the short incomplete TTL (repeated calls within it do
+	/// not re-read the node), picks up a newly appearing rate once that short
+	/// TTL elapses without waiting the full `FLOORS_FOR`, preserves a cached
+	/// partial snapshot if a background read returns `None`, stays cached for
+	/// `FLOORS_FOR` once complete, and keeps stalling reads (including
+	/// `Turn::Pending`) within the bounded wait.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn floors_rechecks_when_cached_snapshot_has_null_floor() {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		let cell: Arc<Fresh<Option<Vec<api::FloorInfo>>>> = Arc::new(Fresh::new());
+		let reads = Arc::new(AtomicUsize::new(0));
+		let asset = "07".repeat(32);
+		let asset_b = "08".repeat(32);
+		let incomplete_ttl = Duration::from_millis(80);
+		let failed_ttl = Duration::from_millis(120);
+
+		// First call: partial snapshot (asset has rate, asset_b has None).
+		let r1 = {
+			let (reads, asset, asset_b) = (reads.clone(), asset.clone(), asset_b.clone());
+			served_floors(&cell, FLOORS_FOR, incomplete_ttl, failed_ttl, FLOORS_RECHECK_WAIT, move || async move {
+				reads.fetch_add(1, Ordering::SeqCst);
+				Some(vec![
+					api::FloorInfo { asset, floor_per_kvb: Some("50".into()) },
+					api::FloorInfo { asset: asset_b, floor_per_kvb: None },
+				])
+			}).await
+		};
+		assert_eq!(r1.as_ref().unwrap()[1].floor_per_kvb, None);
+		assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+		// Repeated calls within incomplete_ttl do NOT hammer the node.
+		for _ in 0..5 {
+			let (reads, asset, asset_b) = (reads.clone(), asset.clone(), asset_b.clone());
+			let r = served_floors(&cell, FLOORS_FOR, incomplete_ttl, failed_ttl, FLOORS_RECHECK_WAIT, move || async move {
+				reads.fetch_add(1, Ordering::SeqCst);
+				Some(vec![
+					api::FloorInfo { asset, floor_per_kvb: Some("50".into()) },
+					api::FloorInfo { asset: asset_b, floor_per_kvb: Some("96".into()) },
+				])
+			}).await;
+			assert_eq!(r.as_ref().unwrap()[1].floor_per_kvb, None);
+		}
+		assert_eq!(reads.load(Ordering::SeqCst), 1, "repeated calls within incomplete TTL must not re-read node");
+
+		// After incomplete_ttl elapses, if the node fails (returns None), the
+		// existing partial snapshot is preserved rather than overwritten with None.
+		tokio::time::sleep(incomplete_ttl + Duration::from_millis(20)).await;
+		let r_fail = {
+			let reads = reads.clone();
+			served_floors(&cell, FLOORS_FOR, incomplete_ttl, failed_ttl, FLOORS_RECHECK_WAIT, move || async move {
+				reads.fetch_add(1, Ordering::SeqCst);
+				None
+			}).await
+		};
+		assert_eq!(r_fail.as_ref().unwrap()[0].floor_per_kvb.as_deref(), Some("50"), "partial snapshot preserved on None");
+		assert_eq!(r_fail.as_ref().unwrap()[1].floor_per_kvb, None);
+		assert_eq!(reads.load(Ordering::SeqCst), 2);
+
+		// After incomplete_ttl elapses again (still well before FLOORS_FOR 5s),
+		// the newly appearing rate is picked up on this very call.
+		tokio::time::sleep(incomplete_ttl + Duration::from_millis(20)).await;
+		let r2 = {
+			let (reads, asset, asset_b) = (reads.clone(), asset.clone(), asset_b.clone());
+			served_floors(&cell, FLOORS_FOR, incomplete_ttl, failed_ttl, FLOORS_RECHECK_WAIT, move || async move {
+				reads.fetch_add(1, Ordering::SeqCst);
+				Some(vec![
+					api::FloorInfo { asset, floor_per_kvb: Some("50".into()) },
+					api::FloorInfo { asset: asset_b, floor_per_kvb: Some("96".into()) },
+				])
+			}).await
+		};
+		assert_eq!(r2.as_ref().unwrap()[1].floor_per_kvb.as_deref(), Some("96"));
+		assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+		// Now that every asset has a rate, calls stay cached for FLOORS_FOR
+		// even after incomplete_ttl elapses.
+		tokio::time::sleep(incomplete_ttl + Duration::from_millis(20)).await;
+		let r3 = {
+			let (reads, asset, asset_b) = (reads.clone(), asset.clone(), asset_b.clone());
+			served_floors(&cell, FLOORS_FOR, incomplete_ttl, failed_ttl, FLOORS_RECHECK_WAIT, move || async move {
+				reads.fetch_add(1, Ordering::SeqCst);
+				Some(vec![
+					api::FloorInfo { asset, floor_per_kvb: Some("999".into()) },
+					api::FloorInfo { asset: asset_b, floor_per_kvb: Some("999".into()) },
+				])
+			}).await
+		};
+		assert_eq!(r3.as_ref().unwrap()[1].floor_per_kvb.as_deref(), Some("96"));
+		assert_eq!(reads.load(Ordering::SeqCst), 3, "complete floors stay cached within FLOORS_FOR");
+
+		// Failed snapshot (`None`) is rate-limited by failed_ttl.
+		let failed_cell: Arc<Fresh<Option<Vec<api::FloorInfo>>>> = Arc::new(Fresh::new());
+		let failed_reads = Arc::new(AtomicUsize::new(0));
+		let rf1 = {
+			let failed_reads = failed_reads.clone();
+			served_floors(&failed_cell, FLOORS_FOR, incomplete_ttl, failed_ttl, FLOORS_RECHECK_WAIT, move || async move {
+				failed_reads.fetch_add(1, Ordering::SeqCst);
+				None
+			}).await
+		};
+		assert_eq!(rf1, None);
+		for _ in 0..3 {
+			let failed_reads = failed_reads.clone();
+			let rf = served_floors(&failed_cell, FLOORS_FOR, incomplete_ttl, failed_ttl, FLOORS_RECHECK_WAIT, move || async move {
+				failed_reads.fetch_add(1, Ordering::SeqCst);
+				None
+			}).await;
+			assert_eq!(rf, None);
+		}
+		assert_eq!(failed_reads.load(Ordering::SeqCst), 1, "failed snapshot rate-limited within failed_ttl");
+
+		// A stalling re-read on a cached null floor still returns within the
+		// bounded wait so `info` stays responsive while the node stalls.
+		let stalled_cell: Arc<Fresh<Option<Vec<api::FloorInfo>>>> = Arc::new(Fresh::new());
+		stalled_cell.put(Some(vec![api::FloorInfo { asset: asset.clone(), floor_per_kvb: None }]));
+		tokio::time::sleep(incomplete_ttl + Duration::from_millis(20)).await;
+		let started = Instant::now();
+		let r4 = {
+			let asset = asset.clone();
+			served_floors(&stalled_cell, FLOORS_FOR, incomplete_ttl, failed_ttl, Duration::from_millis(30), move || async move {
+				tokio::time::sleep(Duration::from_millis(300)).await;
+				Some(vec![api::FloorInfo { asset, floor_per_kvb: Some("96".into()) }])
+			}).await
+		};
+		assert_eq!(r4.as_ref().unwrap()[0].floor_per_kvb, None);
+		assert!(started.elapsed() < Duration::from_millis(120), "bounded wait: {:?}", started.elapsed());
+		// While that background read runs, another caller returns at once (`Turn::Reading`).
+		let started2 = Instant::now();
+		{
+			let asset = asset.clone();
+			let _ = served_floors(&stalled_cell, FLOORS_FOR, incomplete_ttl, failed_ttl, Duration::from_millis(30), move || async move {
+				Some(vec![api::FloorInfo { asset, floor_per_kvb: Some("96".into()) }])
+			}).await;
+		}
+		assert!(started2.elapsed() < Duration::from_millis(20), "concurrent reader returns at once: {:?}", started2.elapsed());
+
+		// A concurrent caller arriving on `Turn::Pending` (empty cell whose
+		// first read is stalling) is also bounded by `wait`.
+		let pending_cell: Arc<Fresh<Option<Vec<api::FloorInfo>>>> = Arc::new(Fresh::new());
+		assert_eq!(pending_cell.turn(FLOORS_FOR), Turn::Empty);
+		let started3 = Instant::now();
+		let r5 = served_floors(&pending_cell, FLOORS_FOR, incomplete_ttl, failed_ttl, Duration::from_millis(30), move || async move {
+			Some(vec![api::FloorInfo { asset, floor_per_kvb: Some("96".into()) }])
+		}).await;
+		assert_eq!(r5, None);
+		assert!(started3.elapsed() < Duration::from_millis(120), "Turn::Pending bounded wait: {:?}", started3.elapsed());
 	}
 }
