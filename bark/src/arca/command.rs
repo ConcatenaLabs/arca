@@ -522,8 +522,8 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 			if command == "offboard_quote" {
 				return w.offboard_quote_of(asset, of, &script, max_fee_ppm);
 			}
-			// With `shown`, the offboard goes ahead only on the fee and the
-			// coins the program showed (an `offboard_quote`'s).
+			// With `shown`, the offboard goes ahead only on the fee, coins,
+			// amount and change the program showed (an `offboard_quote`'s).
 			let shown = Some(&a["shown"]).filter(|v| !v.is_null());
 			w.offboard_of(asset, of, &script, opt_asset(&a["fee_asset"])?, max_fee_ppm, shown)
 		},

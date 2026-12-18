@@ -1332,7 +1332,7 @@ impl Wallet {
 				}
 				if let Some(c) = self.store.coin(&l)?.filter(|c| c.state == "forfeited") {
 					if c.asset == asset.to_string() {
-						value = value.saturating_add(c.value);
+						value = value.saturating_add(self.channel_worth(&c)?.unwrap_or(c.value));
 					}
 					held.push(l);
 				}
