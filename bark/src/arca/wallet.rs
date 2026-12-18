@@ -3341,6 +3341,7 @@ impl Wallet {
 		let mut changes = self.plan_rounds_gone()?;
 		let revived: Vec<String> = self.lost_boards_credited()?.into_iter().map(|c| c.leaf_id).collect();
 		let mut checked = self.store.coins_in_states(&["pending", "live"])?;
+		let swap_held = self.accepted_swap_coins()?;
 		let mut unpaid_claims = vec![];
 		let mut board_spent: Vec<String> = vec![];
 		for id in &revived {
@@ -3400,6 +3401,11 @@ impl Wallet {
 					changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "exiting", "why": why, "exit": exit}));
 					continue;
 				},
+			};
+			let (state, note) = if state == "live" && let Some(sid) = swap_held.get(&c.leaf_id) {
+				("offered", format!("swap {}", sid))
+			} else {
+				(state, note)
 			};
 			if state != c.state || note != c.note {
 				if state != c.state {

@@ -2006,24 +2006,12 @@ impl Wallet {
 				}).cloned());
 				let held_note = self.spelling.say(FORFEIT_HELD_NOTE);
 				// A coin signed into an acceptance the wallet has not seen
-				// cancelled or done (a cancel's respend, refused for a reason
-				// other than a spent coin) is held for
-				// that swap again, never live: the maker can complete the
-				// acceptance while it is unspent, so nothing else (a refresh, a
-				// payment) may take it, and the next cancel respends it.
-				// A double_spend says the coin is spent: it goes live, for the
-				// catch-up below and the cancel to find what spent it.
-				let spent_refusal = matches!(&e, Error::Server { code, .. } if code == "double_spend");
-				let mut for_swap: BTreeMap<String, String> = BTreeMap::new();
-				for (sid, role, _, state) in self.store.swaps()?.into_iter().filter(|_| !spent_refusal) {
-					if role == "taker" && state == "accepted" {
-						for l in self.acceptance_coins(&sid)? {
-							if mine.contains(&l) {
-								for_swap.insert(l, sid.clone());
-							}
-						}
-					}
-				}
+				// cancelled or done is always held for that swap again, never
+				// live: the maker can complete the acceptance while it is
+				// unspent, so nothing else (a refresh, a payment) may take it,
+				// and the catch-up below still inspects `offered` coins when
+				// the server answered `double_spend`.
+				let for_swap = self.accepted_swap_coins()?;
 				// A lock's coin goes back to its side's lock, never live: its
 				// payee holds it apart until claimed, its payer until refunded.
 				let mut lock_back: BTreeMap<String, &str> = BTreeMap::new();
@@ -3816,6 +3804,7 @@ impl Wallet {
 		others.push(ExplicitOutput::new(o.give_asset, o.give, leaf_probe()));
 		others.push(ExplicitOutput::new(o.want_asset, 1, leaf_probe()));
 		self.swap_exit_required(&o, &info)?;
+		Self::swap_offer_depth(&info, &o)?;
 		let reads = Reads::of(&o.offer);
 		let trade = self.trade_coins(&info, o.want_asset, o.want, &others, false, min_want, 0, reads)?;
 		self.quoted(self.swap_priced(&info, &o, &others, &trade, near_deadline).map(|(terms, _)| terms))
@@ -3881,6 +3870,21 @@ impl Wallet {
 		}
 		if !Self::checkpoint_exit_offered(info) {
 			return self.exit_required("the operator does not offer it (info.checkpoint_exit)");
+		}
+		Ok(())
+	}
+
+	/// Refuses, before choosing coins, withdrawing refreshes, or signing
+	/// anything, an offer whose maker coin is already at or past the
+	/// operator's depth limit: the swap's new coins would exceed the limit
+	/// regardless of the taker's coins, so the taker cannot settle the maker's
+	/// coin and must ask for a fresh offer (#704).
+	fn swap_offer_depth(info: &Value, o: &OfferChecked) -> Result<(), Error> {
+		let Some(limit) = depth_limit(info) else { return Ok(()) };
+		if let Some(deep) = o.theirs.iter().find(|i| i.coin.hops >= limit) {
+			return Err(Error::Refused(format!("the offer's coin {} is already {} reassignments from a round or a board, at or past the \
+				operator's depth limit of {} (the swap's new coins would be {}): ask the maker for a fresh offer; nothing was signed",
+				deep.coin.id, deep.coin.hops, limit, deep.coin.hops.saturating_add(1))));
 		}
 		Ok(())
 	}
@@ -4021,6 +4025,7 @@ impl Wallet {
 		others.push(ExplicitOutput::new(give_asset, give, leaf_probe()));
 		others.push(ExplicitOutput::new(want_asset, 1, leaf_probe()));
 		self.swap_exit_required(&o, &info)?;
+		Self::swap_offer_depth(&info, &o)?;
 		// The terms are priced and checked against those shown before
 		// anything moves: from the coins the trade will give, the coin a
 		// payment to itself makes first included (web wallet #693, #706).
@@ -4304,7 +4309,31 @@ impl Wallet {
 		}
 		if accepted && !held.is_empty() && !gone {
 			let ids: Vec<String> = held.iter().map(|c| c.leaf_id.clone()).collect();
-			return match self.respend_to_self_inputs(held) {
+			let in_flight: Vec<Value> = signed.iter()
+				.filter_map(|l| self.store.coin(l).ok().flatten())
+				.filter(|c| matches!(c.state.as_str(), "given" | "forfeited"))
+				.map(|c| json!({"leaf_id": c.leaf_id, "state": c.state}))
+				.collect();
+			let restore_offered = |w: &mut Self| -> Result<(), Error> {
+				for l in &ids {
+					if w.store.coin(l)?.is_some_and(|c| c.state == "live") {
+						w.store.set_coin_state(l, "offered", &format!("swap {}", id))?;
+					}
+				}
+				Ok(())
+			};
+			let in_flight_answer = |coins: Vec<Value>| {
+				json!({
+					"swap": id, "cancelled": false, "acceptance_stands": true, "coins": coins,
+					"note": "a coin signed into the acceptance is already given to a refresh: until that round is final and its new leaf is \
+						held, the maker can still complete the acceptance; run swap cancel again once it completes",
+				})
+			};
+			if !in_flight.is_empty() && !self.can_respend_shallow_now(&held)? {
+				restore_offered(self)?;
+				return Ok(in_flight_answer(in_flight));
+			}
+			return match self.respend_to_self_inputs(held, true) {
 				Ok((answer, spent_ids)) => {
 					let note = format!("swap {}", id);
 					let mut freed = vec![];
@@ -4325,11 +4354,15 @@ impl Wallet {
 					Ok(out)
 				},
 				Err(Error::Server { code, message, .. }) if code == "double_spend" => self.swap_cancel_spent(id, &ids, &message),
+				Err(Error::Server { code, message, .. }) if code == "depth_limit" => self.swap_cancel_refresh(id, &ids, &message),
+				Err(Error::Server { code, .. }) if code == "margin" && !in_flight.is_empty() => {
+					restore_offered(self)?;
+					Ok(in_flight_answer(in_flight))
+				},
 				Err(e) => {
-					for l in &ids {
-						if self.store.coin(l)?.is_some_and(|c| c.state == "live") {
-							self.store.set_coin_state(l, "offered", &format!("swap {}", id))?;
-						}
+					restore_offered(self)?;
+					if !in_flight.is_empty() && matches!(e, Error::Refused(_)) {
+						return Ok(in_flight_answer(in_flight));
 					}
 					Ok(json!({"swap": id, "cancelled": false, "acceptance_stands": true, "error": e.to_string(),
 						"note": "the acceptance still stands: the maker can complete it while the coins signed into it are unspent; run \
@@ -4404,7 +4437,7 @@ impl Wallet {
 
 	/// The wallet's own coins signed into swap `id`, which it accepted: the
 	/// inputs of its acceptance past the offer's, by leaf id.
-	fn acceptance_coins(&mut self, id: &str) -> Result<Vec<String>, Error> {
+	pub(crate) fn acceptance_coins(&self, id: &str) -> Result<Vec<String>, Error> {
 		let Some((_, offer, Some(accept), _)) = self.store.swap(id)? else { return Ok(vec![]) };
 		let (Ok(offer), Ok(accept)) = (serde_json::from_str::<Value>(&offer), serde_json::from_str::<Value>(&accept)) else {
 			return Ok(vec![]);
@@ -4418,6 +4451,132 @@ impl Wallet {
 			}
 		}
 		Ok(out)
+	}
+
+	/// Every coin signed into a standing taker acceptance (`role == "taker"`
+	/// and `state == "accepted"`), mapped from its `leaf_id` to its swap id.
+	/// Nothing may return such a coin to `live` while the acceptance stands,
+	/// as the maker can complete the acceptance while the coin is unspent.
+	pub(crate) fn accepted_swap_coins(&self) -> Result<BTreeMap<String, String>, Error> {
+		let mut out = BTreeMap::new();
+		for (sid, role, _, state) in self.store.swaps()? {
+			if role == "taker" && state == "accepted" {
+				for l in self.acceptance_coins(&sid)? {
+					out.insert(l, sid.clone());
+				}
+			}
+		}
+		Ok(out)
+	}
+
+	/// Recovers a standing taker acceptance `id` whose out-of-round respend
+	/// was refused with `depth_limit` by submitting a round refresh for its
+	/// held coins. Until that round is final and its new leaf is held
+	/// (`given_up_set`), the maker can still complete the acceptance, so the
+	/// swap stays `accepted` with `acceptance_stands: true`. If quoting or
+	/// submitting the refresh fails, any coin put back to `live` is restored
+	/// to `offered` for `swap <id>`.
+	fn swap_cancel_refresh(&mut self, id: &str, ids: &[String], depth_error: &str) -> Result<Value, Error> {
+		let restore_offered = |w: &mut Self| -> Result<(), Error> {
+			for l in ids {
+				if w.store.coin(l)?.is_some_and(|c| c.state == "live") {
+					w.store.set_coin_state(l, "offered", &format!("swap {}", id))?;
+				}
+			}
+			Ok(())
+		};
+		let in_flight: Vec<Value> = self.acceptance_coins(id)?.into_iter()
+			.filter_map(|l| self.store.coin(&l).ok().flatten())
+			.filter(|c| matches!(c.state.as_str(), "given" | "forfeited"))
+			.map(|c| json!({"leaf_id": c.leaf_id, "state": c.state}))
+			.collect();
+		if !in_flight.is_empty() {
+			restore_offered(self)?;
+			return Ok(json!({
+				"swap": id, "cancelled": false, "acceptance_stands": true, "coins": in_flight,
+				"note": "a coin signed into the acceptance is already given to a refresh: until that round is final and its new leaf is \
+					held, the maker can still complete the acceptance; run swap cancel again once it completes",
+			}));
+		}
+		let mut rows: Vec<CoinRow> = ids.iter()
+			.filter_map(|l| self.store.coin(l).ok().flatten())
+			.filter(|c| matches!(c.state.as_str(), "offered" | "live"))
+			.collect();
+		let refresh_ok = |w: &mut Self, refresh: Value| -> Result<Value, Error> {
+			restore_offered(w)?;
+			Ok(json!({
+				"swap": id, "cancelled": false, "acceptance_stands": true,
+				"refresh": refresh,
+				"note": "the coins signed into the acceptance are at the operator's depth limit and could not be respent out of round; \
+					a round refresh has been submitted for them: until that round is final and its new leaf is held, the maker can still \
+					complete the acceptance; run swap cancel again once the refresh completes",
+			}))
+		};
+		let refresh_unreachable = |w: &mut Self, why: String| -> Result<Value, Error> {
+			// The participation stands in the store (`submitting`), its
+			// coins `given`, and `sync` posts it again; keep any coin not
+			// given in `offered`.
+			restore_offered(w)?;
+			Ok(json!({
+				"swap": id, "cancelled": false, "acceptance_stands": true,
+				"error": why,
+				"note": "the coins signed into the acceptance are at the operator's depth limit, and the round refresh participation \
+					could not be handed over now (it stands, and sync posts it again): until that round is final and its new leaf is \
+					held, the maker can still complete the acceptance; run swap cancel again once it completes",
+			}))
+		};
+		let mut first_err: Option<Error> = None;
+		if rows.len() > 1 {
+			match self.refresh_quote_rows(rows.clone(), None, false) {
+				Ok(quote) => match self.participate(quote, None) {
+					Ok(refresh) => return refresh_ok(self, refresh),
+					Err(Error::Server { code, message, .. }) if matches!(code.as_str(), "double_spend" | "not_live" | "in_use") => {
+						return self.swap_cancel_spent(id, ids, &message);
+					},
+					Err(Error::Unreachable(why)) => return refresh_unreachable(self, why),
+					Err(e) => {
+						// Refreshing any one coin signed into the acceptance voids
+						// the whole acceptance once final: restore `offered` and
+						// try each coin alone, largest first.
+						restore_offered(self)?;
+						first_err = Some(e);
+					},
+				},
+				Err(e) => {
+					first_err = Some(e);
+				},
+			}
+			rows.sort_by_key(|c| std::cmp::Reverse(c.value));
+		}
+		for r in rows {
+			let quote = match self.refresh_quote_rows(vec![r], None, false) {
+				Ok(q) => q,
+				Err(e) => {
+					first_err.get_or_insert(e);
+					continue;
+				},
+			};
+			match self.participate(quote, None) {
+				Ok(refresh) => return refresh_ok(self, refresh),
+				Err(Error::Server { code, message, .. }) if matches!(code.as_str(), "double_spend" | "not_live" | "in_use") => {
+					return self.swap_cancel_spent(id, ids, &message);
+				},
+				Err(Error::Unreachable(why)) => return refresh_unreachable(self, why),
+				Err(e) => {
+					restore_offered(self)?;
+					first_err.get_or_insert(e);
+				},
+			}
+		}
+		restore_offered(self)?;
+		let err = first_err.unwrap_or_else(|| Error::Refused("no coin to refresh".into()));
+		Ok(json!({
+			"swap": id, "cancelled": false, "acceptance_stands": true,
+			"error": format!("{}; round refresh refused: {}", depth_error, err),
+			"note": "the acceptance still stands: the coins signed into it are at the operator's depth limit and could not be \
+				refreshed into a round either; the maker can complete the acceptance while they are unspent; run swap cancel again, \
+				or exit the coins",
+		}))
 	}
 
 	/// A coin signed into acceptance `id` waits for the answer to a transfer
@@ -4448,7 +4607,7 @@ impl Wallet {
 			return Ok(None);
 		}
 		let standing = self.store.transfers_in("requested")?;
-		let (mut respent, mut respent_ids, mut spent, mut errors) = (None, vec![], None, vec![]);
+		let (mut respent, mut respent_ids, mut spent, mut depth, mut errors) = (None, vec![], None, None, vec![]);
 		for n in requests {
 			let Some((_, body, inputs)) = standing.iter().find(|t| t.0 == n) else { continue };
 			let body: Value = serde_json::from_str(body).map_err(|e| Error::Store(e.to_string()))?;
@@ -4463,6 +4622,7 @@ impl Wallet {
 					respent = Some(v);
 				},
 				Err(Error::Server { code, message, .. }) if code == "double_spend" => spent = Some(message),
+				Err(Error::Server { code, message, .. }) if code == "depth_limit" => depth = Some(message),
 				Err(e) => errors.push(e.to_string()),
 			}
 		}
@@ -4497,10 +4657,20 @@ impl Wallet {
 				if !freed.is_empty() {
 					out["freed"] = json!(freed);
 				}
-				Ok(Some(out))
+				return Ok(Some(out));
 			},
-			_ => Ok(None),
+			_ => {},
 		}
+		if let Some(message) = depth {
+			let given_up = self.given_up_set()?;
+			let gone = signed.iter().any(|l| {
+				self.store.coin(l).ok().flatten().is_some_and(|c| Self::acceptance_coin_gone(&c, &given_up))
+			});
+			if !gone {
+				return self.swap_cancel_refresh(id, &signed, &message).map(Some);
+			}
+		}
+		Ok(None)
 	}
 
 	/// The cancel of acceptance `id` found a coin signed into it (`ids`)
@@ -4580,7 +4750,7 @@ impl Wallet {
 				self.store.set_coin_state(l, "offered", &format!("swap {}", id))?;
 			}
 		}
-		Ok(json!({"swap": id, "cancelled": false, "error": message, "mailbox": mailbox,
+		Ok(json!({"swap": id, "cancelled": false, "acceptance_stands": true, "error": message, "mailbox": mailbox,
 			"note": "a coin signed into the acceptance is already spent, and neither the mailbox nor the wallet's other stores say by \
 			what yet: the coins stay held for the swap; cancel again shortly"}))
 	}
@@ -4627,18 +4797,38 @@ impl Wallet {
 		Ok(false)
 	}
 
+	/// Whether `rows` holds a shallow subset that can cancel an acceptance
+	/// immediately out of round (below `depth_limit`, covering margins, and
+	/// leaving at least `min_leaf`), checked without drawing or storing a nonce.
+	fn can_respend_shallow_now(&mut self, rows: &[CoinRow]) -> Result<bool, Error> {
+		let info = self.server_info()?;
+		let n = self.keys.owner_nonce()?;
+		let probe = NewLeaf {
+			lock: None, v2: false, owner: self.keys.leaf_xonly(&n)?, owner_nonce: n,
+			creator_nonce: random32(), exit_delay: self.exit_delay(), htlc: None, landing: None,
+		};
+		let Ok((asset, inputs, value)) = self.respend_plan(rows.to_vec(), &probe, true) else {
+			return Ok(false);
+		};
+		if depth_limit(&info).is_some_and(|limit| inputs.iter().any(|i| i.coin.hops >= limit)) {
+			return Ok(false);
+		}
+		Ok(Self::min_leaf(&info, asset).is_ok_and(|min| value >= min.max(1)))
+	}
+
 	/// Spends `rows`, coins of one asset, to one fresh leaf of the wallet's
 	/// own, through the server, with the margins a transfer leaves.
 	pub(crate) fn respend_to_self(&mut self, rows: Vec<CoinRow>) -> Result<Value, Error> {
-		Ok(self.respend_to_self_inputs(rows)?.0)
+		Ok(self.respend_to_self_inputs(rows, false)?.0)
 	}
 
 	/// Like [`Self::respend_to_self`], also returning the leaf ids actually
 	/// spent (excluding any coins at or below the operator's least margin
-	/// skipped by [`Self::respend_plan`]).
-	fn respend_to_self_inputs(&mut self, rows: Vec<CoinRow>) -> Result<(Value, Vec<String>), Error> {
+	/// skipped by [`Self::respend_plan`], and, when `prefer_shallow` is true,
+	/// any depth-limit coins bypassed in favor of a viable shallow subset).
+	fn respend_to_self_inputs(&mut self, rows: Vec<CoinRow>, prefer_shallow: bool) -> Result<(Value, Vec<String>), Error> {
 		let mut leaf = self.own_leaf("cancel")?;
-		let (asset, inputs, value) = self.respend_plan(rows, &leaf)?;
+		let (asset, inputs, value) = self.respend_plan(rows, &leaf, prefer_shallow)?;
 		let spent_ids: Vec<String> = inputs.iter().map(|i| i.row.leaf_id.clone()).collect();
 		// A coin of a supervised asset goes back into a landing leaf at the
 		// wallet's own landing; the plan sized it with a leaf of the same shape.
@@ -4656,7 +4846,7 @@ impl Wallet {
 	pub(crate) fn respend_quote(&mut self, rows: Vec<CoinRow>) -> Result<(AssetId, u64, u64), Error> {
 		let n = self.keys.owner_nonce()?;
 		let leaf = NewLeaf { lock: None, v2: false, owner: self.keys.leaf_xonly(&n)?, owner_nonce: n, creator_nonce: random32(), exit_delay: self.exit_delay(), htlc: None, landing: None };
-		let (asset, inputs, value) = self.respend_plan(rows, &leaf)?;
+		let (asset, inputs, value) = self.respend_plan(rows, &leaf, false)?;
 		let spent: u64 = inputs.iter().map(|i| i.coin.value).sum();
 		Ok((asset, value, spent.saturating_sub(value)))
 	}
@@ -4666,7 +4856,7 @@ impl Wallet {
 	/// leaves it; a smaller coin that still covers the operator's least margin
 	/// leaves `value - 1`; any coin at or below the least margin is skipped,
 	/// and the respend is refused only when no coin can cover it.
-	fn respend_plan(&mut self, rows: Vec<CoinRow>, leaf: &NewLeaf) -> Result<(AssetId, Vec<In>, u64), Error> {
+	fn respend_plan(&mut self, rows: Vec<CoinRow>, leaf: &NewLeaf, prefer_shallow: bool) -> Result<(AssetId, Vec<In>, u64), Error> {
 		let Some(first) = rows.first() else {
 			return Err(Error::Refused("the coins do not cover the margins of a transfer to the wallet itself".into()));
 		};
@@ -4692,9 +4882,30 @@ impl Wallet {
 			return Err(Error::Refused("the coins do not cover the margins of a transfer to the wallet itself".into()));
 		}
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
-		let probe = Out { payer_mailbox: None, asset, value: 1, leaf: leaf.clone(), mailbox, until: None };
+		let probe = Out { payer_mailbox: None, asset, value: 1, leaf: *leaf, mailbox, until: None };
+		let explicit = [probe.explicit(self)];
+		// When cancelling an acceptance holding both shallow and depth-limit
+		// coins (`prefer_shallow`), re-spending the shallow coins alone voids
+		// the acceptance immediately out of round (and frees the deep coins)
+		// instead of failing the whole transfer with `depth_limit`, provided
+		// the shallow output meets `min_leaf`.
+		if prefer_shallow
+			&& let Some(limit) = depth_limit(&info)
+			&& inputs.iter().any(|i| i.coin.hops >= limit)
+		{
+			let shallow: Vec<&ValidCoin> = inputs.iter().filter(|i| i.coin.hops < limit).map(|i| &i.coin).collect();
+			if !shallow.is_empty() {
+				let min = Self::min_leaf(&info, asset)?.max(1);
+				let margin = self.reassignment_margin(&shallow, &explicit, &margins)?;
+				let kept: u64 = inputs.iter().filter(|i| i.coin.hops < limit).map(|i| i.checkpoint_value).sum();
+				if let Some(value) = kept.checked_sub(margin).filter(|v| *v >= min) {
+					inputs.retain(|i| i.coin.hops < limit);
+					return Ok((asset, inputs, value));
+				}
+			}
+		}
 		let all: Vec<&ValidCoin> = inputs.iter().map(|i| &i.coin).collect();
-		let margin = self.reassignment_margin(&all, &[probe.explicit(self)], &margins)?;
+		let margin = self.reassignment_margin(&all, &explicit, &margins)?;
 		let kept: u64 = inputs.iter().map(|i| i.checkpoint_value).sum();
 		let value = kept.checked_sub(margin).filter(|v| *v > 0)
 			.ok_or_else(|| Error::Refused("the coins do not cover the margins of a transfer to the wallet itself".into()))?;
@@ -5710,20 +5921,20 @@ mod tests {
 		let leaf = w.own_leaf("cancel").unwrap();
 
 		// Case 1: 2-coin respend with big + mid (least < value <= m): both included, mid uses margin value - 1 >= least.
-		let (_, inputs_mid, out_mid) = w.respend_plan(vec![big_row.clone(), mid_row.clone()], &leaf).unwrap();
+		let (_, inputs_mid, out_mid) = w.respend_plan(vec![big_row.clone(), mid_row.clone()], &leaf, false).unwrap();
 		assert_eq!(inputs_mid.len(), 2, "both big and mid coins included");
 		assert_eq!(inputs_mid[1].checkpoint_value, 1, "mid coin uses value - 1 as checkpoint margin");
 		assert!(inputs_mid[1].coin.value - inputs_mid[1].checkpoint_value >= least, "mid coin margin is >= least");
 		assert!(out_mid > 0);
 
 		// Case 2: 2-coin respend with big + dust (value <= least): dust coin skipped, big coin respent.
-		let (_, inputs_dust, out_dust) = w.respend_plan(vec![big_row, dust_row.clone()], &leaf).unwrap();
+		let (_, inputs_dust, out_dust) = w.respend_plan(vec![big_row, dust_row.clone()], &leaf, false).unwrap();
 		assert_eq!(inputs_dust.len(), 1, "dust coin skipped while big coin is respent");
 		assert_eq!(inputs_dust[0].row.leaf_id, big_board.leaf_id().to_string());
 		assert!(out_dust > 0);
 
 		// Case 3: dust coin alone still refused cleanly.
-		let err = w.respend_plan(vec![dust_row], &leaf).err().expect("dust alone must be refused").to_string();
+		let err = w.respend_plan(vec![dust_row], &leaf, false).err().expect("dust alone must be refused").to_string();
 		assert!(err.contains("do not cover the margins"), "{}", err);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
@@ -9263,6 +9474,2302 @@ mod tests {
 			assert!(q["change"].as_str().is_some(), "must have a change output");
 			let _ = std::fs::remove_dir_all(&dir);
 		}
+	}
+
+	/// Builds a validated coin of `asset` holding `value` at exact reassignment
+	/// depth `depth` (0 = board, `k` = `k` chained out-of-round transfers),
+	/// returning `(record, valid_coin, base_board_tx, owner_nonce)`.
+	fn make_coin_at_depth(
+		keys: &super::super::keys::Keys,
+		op_key: &elements::secp256k1_zkp::Keypair,
+		genesis: elements::BlockHash,
+		asset: AssetId,
+		value: u64,
+		depth: usize,
+		seed: u8,
+	) -> (CoinRecord, ValidCoin, elements::Transaction, [u8; 32]) {
+		let op = op_key.x_only_public_key().0;
+		let chain = arca_covenant::Chain::new(genesis);
+		let policy = WalletPolicy::new(chain, op, arca_covenant::MedianTime::from_consensus(1_800_000_000).unwrap());
+		let mut nonce = [seed; 32];
+		let op_nonce = [seed.wrapping_add(1); 32];
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		let board = arca_covenant::BoardRecord {
+			template: arca_covenant::Template::Board1,
+			owner, owner_nonce: nonce, operator_nonce: op_nonce,
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			asset, value: value + (depth as u64) * 2_000, chain, operator: op, landing: None,
+		};
+		let board_tx = elements::Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![board.output().txout()],
+		};
+		let mut rec = CoinRecord::Board(board);
+		let mut valid = rec.resolve(std::slice::from_ref(&board_tx), &policy).unwrap();
+		for step in 0..depth {
+			let next_nonce = [seed.wrapping_add((step + 2) as u8); 32];
+			let next_owner = keys.leaf_xonly(&next_nonce).unwrap();
+			let next_val = value + ((depth - 1 - step) as u64) * 2_000;
+			let next_leaf = NewLeaf {
+				lock: None, v2: false, owner: next_owner, owner_nonce: next_nonce,
+				creator_nonce: [seed.wrapping_add((step + 33) as u8); 32],
+				exit_delay: RelativeTime::from_units(254).unwrap(), htlc: None, landing: None,
+			};
+			let spk = next_leaf.policy(op, chain).script_pubkey();
+			let cp_val = valid.value - 1_000;
+			let explicit = vec![ExplicitOutput::new(asset, next_val, spk)];
+			let plan = TransferPlan {
+				locks: vec![None],
+				checkpoint_exit: false,
+				inputs: vec![(valid.clone(), cp_val)],
+				outputs: explicit.clone(),
+			};
+			let owner_key = keys.leaf(&nonce).unwrap();
+			let owner_cp = sign(&owner_key, &plan.checkpoint_message(0).unwrap().digest);
+			let owner_re = sign(&owner_key, &plan.reassignment_message(0).unwrap().digest);
+			let op_cp = sign(op_key, &plan.checkpoint_message(0).unwrap().digest);
+			let op_re = sign(op_key, &plan.reassignment_message(0).unwrap().digest);
+			rec = CoinRecord::Transfer(Box::new(arca_covenant::Transfer {
+				inputs: vec![arca_covenant::TransferInput {
+					coin: rec,
+					checkpoint_value: cp_val,
+					checkpoint: Pair { operator: op_cp, owner: owner_cp },
+					reassignment: Pair { operator: op_re, owner: owner_re },
+					exit: false,
+					lock: None,
+				}],
+				outputs: explicit,
+				index: 0,
+				leaf: next_leaf,
+			}));
+			valid = rec.resolve(std::slice::from_ref(&board_tx), &policy).unwrap();
+			nonce = next_nonce;
+		}
+		assert_eq!(valid.hops, depth);
+		assert_eq!(valid.value, value);
+		(rec, valid, board_tx, nonce)
+	}
+
+	/// Builds an encoded `arca-offer:...` string from a single maker coin.
+	#[allow(clippy::too_many_arguments)]
+	fn make_mock_swap_offer(
+		w: &Wallet,
+		maker_keys: &super::super::keys::Keys,
+		maker_rec: &CoinRecord,
+		maker_valid: &ValidCoin,
+		give: u64,
+		want_asset: AssetId,
+		want: u64,
+		margin: u64,
+	) -> String {
+		let cp_val = give + margin;
+		assert!(cp_val <= maker_valid.value, "maker coin must cover give + margin");
+		let want_nonce = [0x61; 32];
+		let want_leaf = NewLeaf {
+			lock: None, v2: false,
+			owner: maker_keys.leaf_xonly(&want_nonce).unwrap(),
+			owner_nonce: want_nonce,
+			creator_nonce: [0x62; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(), htlc: None, landing: None,
+		};
+		let maker_mb = maker_keys.mailbox().unwrap().x_only_public_key().0;
+		let wanted = Out { payer_mailbox: None, asset: want_asset, value: want, leaf: want_leaf, mailbox: maker_mb, until: None };
+		let offer = json!({
+			"kind": OFFER_KIND.name,
+			"genesis_hash": w.genesis.genesis_hash().to_string(),
+			"operator": w.operator.to_string(),
+			"give": {"asset": maker_valid.asset.to_string(), "value": give.to_string()},
+			"want": {"asset": want_asset.to_string(), "value": want.to_string()},
+			"margin": margin.to_string(),
+			"inputs": [{
+				"leaf_id": maker_valid.id.to_string(),
+				"record": hex(&maker_rec.to_bytes().unwrap()),
+				"checkpoint_value": cp_val.to_string(),
+			}],
+			"outputs": [wanted.for_wallet()],
+			"reads": arca_covenant::RECORD_FORMATS,
+		});
+		encode(&w.spelling.offer, &offer)
+	}
+
+	/// `swap_read` and `swap_accept` refuse an offer whose maker coin is already
+	/// at `depth_limit` before choosing taker coins, withdrawing pending
+	/// refreshes, or signing anything — even when the taker has no shallow coin
+	/// of its own (never returning `SettleFirst` for the maker's coin).
+	#[test]
+	fn swap_read_and_accept_refuse_maker_coin_at_depth_limit_before_signing() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[11; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let taker_mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let maker_mnemonic = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+		let taker_keys = super::super::keys::Keys::new(taker_mnemonic, 0, 1).unwrap();
+		let maker_keys = super::super::keys::Keys::new(maker_mnemonic, 0, 1).unwrap();
+		let asset_x = AssetId::from_slice(&[19; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[20; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (maker_rec, maker_valid, maker_tx, _) = make_coin_at_depth(&maker_keys, &op_key, genesis, asset_x, 200_000, 5, 0x10);
+		let (taker_shallow_rec, taker_shallow_valid, taker_shallow_tx, taker_shallow_nonce) =
+			make_coin_at_depth(&taker_keys, &op_key, genesis, asset_y, 200_000, 0, 0x40);
+		let (taker_deep_rec, taker_deep_valid, taker_deep_tx, taker_deep_nonce) =
+			make_coin_at_depth(&taker_keys, &op_key, genesis, asset_y, 200_000, 5, 0x70);
+		let (taker_given_rec, taker_given_valid, taker_given_tx, taker_given_nonce) =
+			make_coin_at_depth(&taker_keys, &op_key, genesis, asset_y, 200_000, 0, 0xa0);
+
+		let (node, _) = mock_pay_node(
+			vec![maker_tx.clone(), taker_shallow_tx.clone(), taker_deep_tx.clone(), taker_given_tx.clone()],
+			Some((asset_x, 100_000_000)),
+		);
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [
+				{"asset": asset_x.to_string(), "min_leaf": "1000"},
+				{"asset": asset_y.to_string(), "min_leaf": "1000"},
+			],
+			"fees": {
+				"floors": [
+					{"asset": asset_x.to_string(), "floor_per_kvb": "1000"},
+					{"asset": asset_y.to_string(), "floor_per_kvb": "1000"},
+				],
+				"margin_multiple": 4,
+				"max_margin_multiple": 25,
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let withdraw_calls = Arc::new(AtomicUsize::new(0));
+		let withdraw_bg = withdraw_calls.clone();
+		let info_bg = info.clone();
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let (status, body) = if first.contains("/v1/info") {
+					("200 OK", info_bg.to_string())
+				} else if first.contains("/v1/withdraw_participation") {
+					withdraw_bg.fetch_add(1, Ordering::SeqCst);
+					("200 OK", json!({"state": "void", "inputs": []}).to_string())
+				} else if first.contains("/v1/participation_status") {
+					("200 OK", json!({"state": "pending", "attempt": 0}).to_string())
+				} else {
+					("200 OK", json!({}).to_string())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-maker-depth", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), taker_mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let put = |store: &super::super::store::Store, rec: &CoinRecord, valid: &ValidCoin, tx: &elements::Transaction,
+			nonce: [u8; 32], kind: &str, state: &str, note: &str|
+		{
+			let id = valid.id.to_string();
+			let owner = taker_keys.leaf_xonly(&nonce).unwrap();
+			store.put_nonce(&nonce, &owner.serialize(), kind).unwrap();
+			store.use_nonce(&nonce, &id).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: id, owner_nonce: nonce, kind: kind.into(), asset: valid.asset.to_string(),
+				value: valid.value, record: rec.to_bytes().unwrap(), salt: valid.leaf.salt,
+				state: state.into(), note: note.into(), expiry: u32::MAX,
+				bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		};
+		// Case A: taker has a shallow live coin.
+		put(&store, &taker_shallow_rec, &taker_shallow_valid, &taker_shallow_tx, taker_shallow_nonce, "board", "live", "");
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		let offer_text = make_mock_swap_offer(&w, &maker_keys, &maker_rec, &maker_valid, 100_000, asset_y, 100_000, 10_000);
+		let read_err = w.swap_read(&offer_text, false).unwrap_err();
+		assert!(matches!(read_err, Error::Refused(_)), "expected Refused, got {:?}", read_err);
+		assert!(read_err.to_string().contains("fresh offer"), "{}", read_err);
+		assert!(read_err.to_string().contains("at or past the operator's depth limit"), "{}", read_err);
+		let accept_err = w.swap_accept(&offer_text, false).unwrap_err();
+		assert!(matches!(accept_err, Error::Refused(_)), "expected Refused, got {:?}", accept_err);
+		assert!(accept_err.to_string().contains("fresh offer"), "{}", accept_err);
+		assert!(w.store.coins_in("offered").unwrap().is_empty());
+		assert!(w.store.swaps().unwrap().is_empty());
+
+		// Case B: taker has ONLY a deep coin at depth_limit plus a coin in a
+		// pending refresh. swap_read and swap_accept must STILL refuse the
+		// maker's offer with Refused (never SettleFirst, and never withdrawing
+		// the taker's pending refresh!).
+		w.store.set_coin_state(&taker_shallow_valid.id.to_string(), "spent", "done").unwrap();
+		put(&w.store, &taker_deep_rec, &taker_deep_valid, &taker_deep_tx, taker_deep_nonce, "transfer", "live", "");
+		let pid = hex(&[0x33; 32]);
+		let given_id = taker_given_valid.id.to_string();
+		put(&w.store, &taker_given_rec, &taker_given_valid, &taker_given_tx, taker_given_nonce, "board", "given",
+			&format!("participation {}", pid));
+		w.store.put_participation(
+			&pid,
+			&json!({"inputs": [{"leaf_id": given_id}], "outputs": [{"leaf": {}}]}).to_string(),
+			&json!([given_id]).to_string(),
+			"[]",
+		).unwrap();
+		w.store.set_participation(&pid, "pending", None, None).unwrap();
+
+		let read_err_b = w.swap_read(&offer_text, false).unwrap_err();
+		assert!(matches!(read_err_b, Error::Refused(_)), "must refuse maker's offer, not SettleFirst: {:?}", read_err_b);
+		assert!(read_err_b.to_string().contains("fresh offer"), "{}", read_err_b);
+		let accept_err_b = w.swap_accept(&offer_text, false).unwrap_err();
+		assert!(matches!(accept_err_b, Error::Refused(_)), "must refuse maker's offer, not SettleFirst: {:?}", accept_err_b);
+		assert!(accept_err_b.to_string().contains("fresh offer"), "{}", accept_err_b);
+		assert_eq!(withdraw_calls.load(Ordering::SeqCst), 0, "must not withdraw taker's pending refresh for a dead offer");
+		assert!(w.store.coins_in("offered").unwrap().is_empty());
+		assert!(w.store.swaps().unwrap().is_empty());
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `swap_read`, `swap_accept` (auto-selected and `paying_from`), and
+	/// `swap_offer` refuse when the wallet's only coins are at `depth_limit`,
+	/// leaving zero coins `offered` and zero swaps stored.
+	#[test]
+	fn swap_read_and_accept_with_taker_coin_at_depth_limit_do_not_sign() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[12; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let taker_mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let maker_mnemonic = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+		let taker_keys = super::super::keys::Keys::new(taker_mnemonic, 0, 1).unwrap();
+		let maker_keys = super::super::keys::Keys::new(maker_mnemonic, 0, 1).unwrap();
+		let asset_x = AssetId::from_slice(&[21; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[22; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (maker_rec, maker_valid, maker_tx, _) = make_coin_at_depth(&maker_keys, &op_key, genesis, asset_x, 200_000, 0, 0x15);
+		let (taker_deep_rec, taker_deep_valid, taker_deep_tx, taker_deep_nonce) =
+			make_coin_at_depth(&taker_keys, &op_key, genesis, asset_y, 200_000, 5, 0x45);
+		let (node, _) = mock_pay_node(vec![maker_tx, taker_deep_tx.clone()], Some((asset_x, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [
+				{"asset": asset_x.to_string(), "min_leaf": "1000"},
+				{"asset": asset_y.to_string(), "min_leaf": "1000"},
+			],
+			"fees": {
+				"floors": [
+					{"asset": asset_x.to_string(), "floor_per_kvb": "1000"},
+					{"asset": asset_y.to_string(), "floor_per_kvb": "1000"},
+				],
+				"margin_multiple": 4,
+				"max_margin_multiple": 25,
+			},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let info_bg = info.clone();
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let body = if first.contains("/v1/info") { info_bg.to_string() } else { "{}".into() };
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-taker-depth", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), taker_mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let deep_id = taker_deep_valid.id.to_string();
+		let owner = taker_keys.leaf_xonly(&taker_deep_nonce).unwrap();
+		store.put_nonce(&taker_deep_nonce, &owner.serialize(), "transfer").unwrap();
+		store.use_nonce(&taker_deep_nonce, &deep_id).unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: deep_id.clone(), owner_nonce: taker_deep_nonce, kind: "transfer".into(),
+			asset: asset_y.to_string(), value: taker_deep_valid.value,
+			record: taker_deep_rec.to_bytes().unwrap(), salt: taker_deep_valid.leaf.salt,
+			state: "live".into(), note: String::new(), expiry: u32::MAX,
+			bases: vec![taker_deep_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		let offer_text = make_mock_swap_offer(&w, &maker_keys, &maker_rec, &maker_valid, 100_000, asset_y, 100_000, 10_000);
+
+		let read_err = w.swap_read(&offer_text, false).unwrap_err();
+		assert!(matches!(read_err, Error::SettleFirst { .. }), "expected SettleFirst, got {:?}", read_err);
+		let accept_err = w.swap_accept(&offer_text, false).unwrap_err();
+		assert!(matches!(accept_err, Error::SettleFirst { .. }), "expected SettleFirst, got {:?}", accept_err);
+
+		// Explicitly naming the depth-limit coin via paying_from is also refused.
+		let named_err = w.paying_from(std::slice::from_ref(&deep_id), |w| w.swap_accept(&offer_text, false)).unwrap_err();
+		assert!(matches!(named_err, Error::Refused(_)), "expected Refused for named deep coin, got {:?}", named_err);
+
+		// swap_offer cannot offer a coin at depth_limit either.
+		let offer_err = w.swap_offer(asset_y, 100_000, asset_x, 100_000).unwrap_err();
+		assert!(matches!(offer_err, Error::SettleFirst { .. }), "expected SettleFirst on swap_offer, got {:?}", offer_err);
+
+		assert!(w.store.coins_in("offered").unwrap().is_empty());
+		assert!(w.store.swaps().unwrap().is_empty());
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// When `swap_cancel`'s out-of-round respend is refused with `422 depth_limit`,
+	/// it submits a round refresh participation giving up the held coin, marks
+	/// the coin `"given"`, keeps the swap `"accepted"` with
+	/// `acceptance_stands: true`, does not submit a duplicate participation on
+	/// retry, still keeps `acceptance_stands: true` while forfeited in a non-final
+	/// round (`ba5f69f8b`), and marks the swap `"cancelled"` once the refresh
+	/// round is final and its new leaf is held (`given_up_set`).
+	#[test]
+	fn swap_cancel_submits_round_refresh_when_held_coin_at_depth_limit() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[13; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[23; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (deep_rec, deep_valid, deep_tx, deep_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x20);
+		let (fresh_rec, fresh_valid, fresh_tx, fresh_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 99_000, 0, 0x50);
+		let (node, _) = mock_pay_node(vec![deep_tx.clone(), fresh_tx.clone()], Some((asset, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [
+				{"asset": asset.to_string(), "min_leaf": "1000"},
+			],
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4,
+				"max_margin_multiple": 25,
+				"refresh_ppm": 0,
+				"refresh_base": "0",
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let submit_calls = Arc::new(AtomicUsize::new(0));
+		let submit_bg = submit_calls.clone();
+		let info_bg = info.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let (status, body) = if first.contains("/v1/info") {
+					("200 OK", info_bg.to_string())
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					("200 OK", json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/challenge") {
+					("200 OK", json!({"challenge": hex(&[0xaa; 32])}).to_string())
+				} else if first.contains("/v1/mailbox_read") {
+					("200 OK", json!({"messages": [], "notices": [], "next_after": "0"}).to_string())
+				} else if first.contains("/v1/cosign_transfer") {
+					("422 Unprocessable Entity", json!({"error": {"code": "depth_limit", "message": "new coins would be 6 deep, limit 5"}}).to_string())
+				} else if first.contains("/v1/submit_participation") {
+					submit_bg.fetch_add(1, Ordering::SeqCst);
+					("200 OK", json!({"state": "pending"}).to_string())
+				} else {
+					("200 OK", json!({}).to_string())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-cancel-depth-refresh", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let deep_id = deep_valid.id.to_string();
+		let owner = keys.leaf_xonly(&deep_nonce).unwrap();
+		store.put_nonce(&deep_nonce, &owner.serialize(), "transfer").unwrap();
+		store.use_nonce(&deep_nonce, &deep_id).unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: deep_id.clone(), owner_nonce: deep_nonce, kind: "transfer".into(),
+			asset: asset.to_string(), value: deep_valid.value, record: deep_rec.to_bytes().unwrap(),
+			salt: deep_valid.leaf.salt, state: "offered".into(), note: "swap s_depth".into(),
+			expiry: u32::MAX, bases: vec![deep_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		let accept = json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": deep_id}], "outputs": []}).to_string();
+		store.put_swap("s_depth", "taker", &offer).unwrap();
+		store.set_swap("s_depth", "accepted", Some(&accept)).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+
+		// 1. First swap_cancel: respend fails with depth_limit -> submits round refresh.
+		let first = w.swap_cancel("s_depth").unwrap();
+		assert_eq!(first["cancelled"], json!(false), "{}", first);
+		assert_eq!(first["acceptance_stands"], json!(true), "{}", first);
+		assert!(first.get("refresh").is_some(), "expected refresh details: {}", first);
+		let pid = first["refresh"]["participations"][0]["participation"].as_str().expect("participation id").to_string();
+		assert_eq!(submit_calls.load(Ordering::SeqCst), 1);
+		assert_eq!(w.store.swap("s_depth").unwrap().unwrap().3, "accepted");
+		let c = w.store.coin(&deep_id).unwrap().unwrap();
+		assert_eq!(c.state, "given");
+		assert_eq!(c.note, format!("participation {}", pid));
+		// Unrelated spends must not auto-withdraw this swap-cancel refresh.
+		assert!(!w.free_refreshes(asset).unwrap(), "swap-cancel refresh must not be withdrawn by free_refreshes");
+
+		// 2. Second swap_cancel while refresh is pending: idempotent, no duplicate submission.
+		let second = w.swap_cancel("s_depth").unwrap();
+		assert_eq!(second["cancelled"], json!(false), "{}", second);
+		assert_eq!(second["acceptance_stands"], json!(true), "{}", second);
+		assert_eq!(submit_calls.load(Ordering::SeqCst), 1, "must not submit a duplicate participation");
+		assert_eq!(w.store.swap("s_depth").unwrap().unwrap().3, "accepted");
+
+		// 3. Coin forfeited in a round not final yet (new leaf still pending): acceptance STILL stands.
+		let wanted_nonce = {
+			let (_, _, _, wanted_json, _, _, _) = w.store.participations().unwrap().into_iter().find(|p| p.0 == pid).unwrap();
+			let wanted: Value = serde_json::from_str(&wanted_json).unwrap();
+			unhex32(wanted[0]["nonce"].as_str().unwrap()).unwrap()
+		};
+		let fresh_id = fresh_valid.id.to_string();
+		let _ = fresh_nonce;
+		w.store.use_nonce(&wanted_nonce, &fresh_id).unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: fresh_id.clone(), owner_nonce: wanted_nonce, kind: "leaf".into(),
+			asset: asset.to_string(), value: fresh_valid.value, record: fresh_rec.to_bytes().unwrap(),
+			salt: fresh_valid.leaf.salt, state: "pending".into(), note: String::new(),
+			expiry: u32::MAX, bases: vec![fresh_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		w.store.set_coin_state(&deep_id, "forfeited", "round not final").unwrap();
+		w.store.set_participation(&pid, "released", None, None).unwrap();
+		let non_final = w.swap_cancel("s_depth").unwrap();
+		assert_eq!(non_final["cancelled"], json!(false), "{}", non_final);
+		assert_eq!(non_final["acceptance_stands"], json!(true), "{}", non_final);
+		assert_eq!(w.store.swap("s_depth").unwrap().unwrap().3, "accepted");
+
+		// 4. Round is final and new leaf is live (deep_id is now in given_up_set): swap_cancel cancels!
+		w.store.set_coin_state(&fresh_id, "live", "").unwrap();
+		assert!(w.given_up_set().unwrap().contains(&deep_id));
+		let done = w.swap_cancel("s_depth").unwrap();
+		assert_eq!(done["cancelled"], json!(true), "{}", done);
+		assert_eq!(w.store.swap("s_depth").unwrap().unwrap().3, "cancelled");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// When a standing acceptance holds both a shallow coin (`hops < limit`)
+	/// and a deep coin (`hops == limit`), `swap_cancel` re-spends only the
+	/// shallow coin out of round, cancels immediately with zero round
+	/// refreshes, and frees the deep coin back to `"live"`.
+	#[test]
+	fn swap_cancel_respends_shallow_coin_and_frees_deep_coin_immediately() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::{Arc, Mutex};
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[14; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[24; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let shallow_nonce = [0x30; 32];
+		let shallow_board = arca_covenant::BoardRecord {
+			template: arca_covenant::Template::Board1,
+			owner: keys.leaf_xonly(&shallow_nonce).unwrap(),
+			owner_nonce: shallow_nonce, operator_nonce: [0x31; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			asset, value: 100_000, chain: arca_covenant::Chain::new(genesis), operator: op, landing: None,
+		};
+		let shallow_tx = elements::Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![shallow_board.output().txout()],
+		};
+		let (deep_rec, deep_valid, deep_tx, deep_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x60);
+		let shallow_id = shallow_board.leaf_id().to_string();
+		let deep_id = deep_valid.id.to_string();
+		let (node, _) = mock_pay_node(vec![shallow_tx.clone(), deep_tx.clone()], Some((asset, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [{"asset": asset.to_string(), "min_leaf": "1000"}],
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4,
+				"max_margin_multiple": 25,
+			},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let cosigned_inputs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+		let submit_calls = Arc::new(AtomicUsize::new(0));
+		let inputs_bg = cosigned_inputs.clone();
+		let submit_bg = submit_calls.clone();
+		let info_bg = info.clone();
+		let deep_id_bg = deep_id.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let boards_bg = vec![(shallow_board, shallow_tx.clone())];
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let (status, body) = if first.contains("/v1/info") {
+					("200 OK", info_bg.to_string())
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					("200 OK", json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/challenge") {
+					("200 OK", json!({"challenge": hex(&[0xaa; 32])}).to_string())
+				} else if first.contains("/v1/cosign_transfer") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let ins: Vec<String> = req["inputs"].as_array().into_iter().flatten()
+						.filter_map(|i| i["leaf_id"].as_str().map(str::to_string)).collect();
+					if ins.contains(&deep_id_bg) {
+						("422 Unprocessable Entity", json!({"error": {"code": "depth_limit", "message": "deep input past limit"}}).to_string())
+					} else {
+						*inputs_bg.lock().unwrap() = ins;
+						let outs = cosign_mock_transfer(&req, &boards_bg, &op_key_bg, genesis_bg);
+						("200 OK", json!({"transfer_id": "t-mix-1", "outputs": outs, "signer_record": Value::Null}).to_string())
+					}
+				} else if first.contains("/v1/submit_participation") {
+					submit_bg.fetch_add(1, Ordering::SeqCst);
+					("200 OK", json!({"state": "pending"}).to_string())
+				} else {
+					("200 OK", json!({}).to_string())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-cancel-mixed", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		store.put_nonce(&shallow_nonce, &shallow_board.owner.serialize(), "board").unwrap();
+		store.use_nonce(&shallow_nonce, &shallow_id).unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: shallow_id.clone(), owner_nonce: shallow_nonce, kind: "board".into(),
+			asset: asset.to_string(), value: shallow_board.value,
+			record: CoinRecord::Board(shallow_board).to_bytes().unwrap(), salt: shallow_board.salt(),
+			state: "offered".into(), note: "swap s_mix".into(), expiry: u32::MAX,
+			bases: vec![shallow_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		let deep_owner = keys.leaf_xonly(&deep_nonce).unwrap();
+		store.put_nonce(&deep_nonce, &deep_owner.serialize(), "transfer").unwrap();
+		store.use_nonce(&deep_nonce, &deep_id).unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: deep_id.clone(), owner_nonce: deep_nonce, kind: "transfer".into(),
+			asset: asset.to_string(), value: deep_valid.value, record: deep_rec.to_bytes().unwrap(),
+			salt: deep_valid.leaf.salt, state: "offered".into(), note: "swap s_mix".into(),
+			expiry: u32::MAX, bases: vec![deep_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		let accept = json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": deep_id}, {"leaf_id": shallow_id}], "outputs": []}).to_string();
+		store.put_swap("s_mix", "taker", &offer).unwrap();
+		store.set_swap("s_mix", "accepted", Some(&accept)).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+
+		let ans = w.swap_cancel("s_mix").unwrap();
+		assert_eq!(ans["cancelled"], json!(true), "{}", ans);
+		assert_eq!(*cosigned_inputs.lock().unwrap(), vec![shallow_id.clone()]);
+		assert_eq!(ans["respent"], json!([shallow_id]));
+		assert_eq!(ans["freed"], json!([deep_id]));
+		assert_eq!(submit_calls.load(Ordering::SeqCst), 0, "must cancel out of round without submitting a refresh");
+		assert_eq!(w.store.swap("s_mix").unwrap().unwrap().3, "cancelled");
+		assert_eq!(w.store.coin(&shallow_id).unwrap().unwrap().state, "spent");
+		let deep_after = w.store.coin(&deep_id).unwrap().unwrap();
+		assert_eq!((deep_after.state.as_str(), deep_after.note.as_str()), ("live", ""));
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// When `swap_cancel`'s round refresh fallback fails (server refuses the
+	/// participation, or the coin is too small for `min_leaf`), or when a
+	/// previously submitted refresh participation is later withdrawn, the coin
+	/// stays `"offered"` with `"swap <id>"` (never leaked back to `"live"`!)
+	/// and `acceptance_stands` remains `true`.
+	#[test]
+	fn swap_cancel_keeps_coin_offered_when_refresh_fallback_fails() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[15; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[25; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (deep1_rec, deep1_valid, deep1_tx, deep1_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x25);
+		let (deep2_rec, deep2_valid, deep2_tx, deep2_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 50_000, 5, 0x55);
+		let (node, _) = mock_pay_node(vec![deep1_tx.clone(), deep2_tx.clone()], Some((asset, 100_000_000)));
+		let min_leaf_high = Arc::new(AtomicBool::new(false));
+		let accept_submit = Arc::new(AtomicBool::new(false));
+		let min_high_bg = min_leaf_high.clone();
+		let accept_bg = accept_submit.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let (status, body) = if first.contains("/v1/info") {
+					let min_leaf = if min_high_bg.load(Ordering::SeqCst) { "80000" } else { "1000" };
+					("200 OK", json!({
+						"genesis_hash": genesis_bg.to_string(),
+						"operator": op.to_string(),
+						"assets": [
+							{"asset": asset.to_string(), "min_leaf": min_leaf},
+						],
+						"fees": {
+							"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+							"margin_multiple": 4,
+							"max_margin_multiple": 25,
+							"refresh_ppm": 0,
+							"refresh_base": "0",
+						},
+						"participations": {"withdraw": true},
+						"depth_limit": 5,
+						"signer_record": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					("200 OK", json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/challenge") {
+					("200 OK", json!({"challenge": hex(&[0xaa; 32])}).to_string())
+				} else if first.contains("/v1/cosign_transfer") {
+					("422 Unprocessable Entity", json!({"error": {"code": "depth_limit", "message": "new coins would be 6 deep, limit 5"}}).to_string())
+				} else if first.contains("/v1/submit_participation") {
+					if accept_bg.load(Ordering::SeqCst) {
+						("200 OK", json!({"state": "pending"}).to_string())
+					} else {
+						("400 Bad Request", json!({"error": {"code": "lapsed", "message": "past exit deadline"}}).to_string())
+					}
+				} else if first.contains("/v1/withdraw_participation") {
+					("200 OK", json!({"state": "void", "inputs": []}).to_string())
+				} else {
+					("200 OK", json!({}).to_string())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-cancel-refresh-fail", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let id1 = deep1_valid.id.to_string();
+		let id2 = deep2_valid.id.to_string();
+		for (sid, rec, valid, tx, nonce) in [
+			("s_srv_fail", &deep1_rec, &deep1_valid, &deep1_tx, deep1_nonce),
+			("s_small_fail", &deep2_rec, &deep2_valid, &deep2_tx, deep2_nonce),
+		] {
+			let cid = valid.id.to_string();
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			store.put_nonce(&nonce, &owner.serialize(), "transfer").unwrap();
+			store.use_nonce(&nonce, &cid).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: cid.clone(), owner_nonce: nonce, kind: "transfer".into(),
+				asset: asset.to_string(), value: valid.value, record: rec.to_bytes().unwrap(),
+				salt: valid.leaf.salt, state: "offered".into(), note: format!("swap {}", sid),
+				expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+			let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+			let accept = json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": cid}], "outputs": []}).to_string();
+			store.put_swap(sid, "taker", &offer).unwrap();
+			store.set_swap(sid, "accepted", Some(&accept)).unwrap();
+		}
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+
+		// Sub-case A: server refuses submit_participation -> coin MUST stay offered for swap s_srv_fail.
+		let r1 = w.swap_cancel("s_srv_fail").unwrap();
+		assert_eq!(r1["cancelled"], json!(false), "{}", r1);
+		assert_eq!(r1["acceptance_stands"], json!(true), "{}", r1);
+		assert!(r1["error"].as_str().unwrap_or("").contains("past exit deadline"), "{}", r1);
+		let c1 = w.store.coin(&id1).unwrap().unwrap();
+		assert_eq!((c1.state.as_str(), c1.note.as_str()), ("offered", "swap s_srv_fail"));
+		assert_eq!(w.store.swap("s_srv_fail").unwrap().unwrap().3, "accepted");
+
+		// Sub-case B: coin value below min_leaf -> local quote refuses -> coin MUST stay offered for swap s_small_fail.
+		min_leaf_high.store(true, Ordering::SeqCst);
+		w.server.forget_info();
+		let r2 = w.swap_cancel("s_small_fail").unwrap();
+		assert_eq!(r2["cancelled"], json!(false), "{}", r2);
+		assert_eq!(r2["acceptance_stands"], json!(true), "{}", r2);
+		assert!(r2["error"].as_str().unwrap_or("").contains("smallest leaf"), "{}", r2);
+		let c2 = w.store.coin(&id2).unwrap().unwrap();
+		assert_eq!((c2.state.as_str(), c2.note.as_str()), ("offered", "swap s_small_fail"));
+		assert_eq!(w.store.swap("s_small_fail").unwrap().unwrap().3, "accepted");
+
+		// Sub-case C: refresh succeeds, then participation is withdrawn -> coin MUST return to offered, never live.
+		min_leaf_high.store(false, Ordering::SeqCst);
+		accept_submit.store(true, Ordering::SeqCst);
+		w.server.forget_info();
+		let r3 = w.swap_cancel("s_srv_fail").unwrap();
+		let pid = r3["refresh"]["participations"][0]["participation"].as_str().expect("pid").to_string();
+		assert_eq!(w.store.coin(&id1).unwrap().unwrap().state, "given");
+		w.withdraw_participation(&pid).unwrap();
+		let c1_after = w.store.coin(&id1).unwrap().unwrap();
+		assert_eq!((c1_after.state.as_str(), c1_after.note.as_str()), ("offered", "swap s_srv_fail"));
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Retrying a `"submitting"` swap-cancel participation during `sync`
+	/// (`progress_participations`) when `/v1/submit_participation` returns
+	/// `"double_spend"`, `"not_live"`, or `"in_use"` must restore ALL
+	/// accepted-swap coins to `("offered", "swap <id>")` (never `"live"`),
+	/// trigger `caught_up_after_spent` (`/v1/leaf_data`), and both
+	/// `withdraw_participation` and `give_back` must report swap-held coins
+	/// under `"held_for_swap"` rather than `"live_again"`.
+	#[test]
+	fn sync_retry_submitting_swap_cancel_refused_spent_keeps_coins_offered() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[41; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[41; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (rec1, valid1, tx1, nonce1) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x11);
+		let (rec2, valid2, tx2, nonce2) = make_coin_at_depth(&keys, &op_key, genesis, asset, 80_000, 5, 0x41);
+		let id1 = valid1.id.to_string();
+		let id2 = valid2.id.to_string();
+		let (node, _) = mock_pay_node(vec![tx1.clone(), tx2.clone()], Some((asset, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [{"asset": asset.to_string(), "min_leaf": "1000"}],
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4, "max_margin_multiple": 25,
+				"refresh_ppm": 0, "refresh_base": "0",
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		// 0 => double_spend, 1 => not_live, 2 => in_use
+		let err_mode = Arc::new(AtomicUsize::new(0));
+		let leaf_data_calls = Arc::new(AtomicUsize::new(0));
+		let err_mode_bg = err_mode.clone();
+		let leaf_data_bg = leaf_data_calls.clone();
+		let id1_bg = id1.clone();
+		let info_bg = info.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let (status, body) = if first.contains("/v1/info") {
+					("200 OK", info_bg.to_string())
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					("200 OK", json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/challenge") {
+					("200 OK", json!({"challenge": hex(&[0xaa; 32])}).to_string())
+				} else if first.contains("/v1/leaf_data") {
+					leaf_data_bg.fetch_add(1, Ordering::SeqCst);
+					("200 OK", json!({"leaves": [], "receives": [], "next": Value::Null}).to_string())
+				} else if first.contains("/v1/submit_participation") {
+					let (code, msg) = match err_mode_bg.load(Ordering::SeqCst) {
+						0 => ("double_spend", format!("leaf {} is already spent", id1_bg)),
+						1 => ("not_live", format!("leaf {} is spent, not live", id1_bg)),
+						_ => ("in_use", format!("leaf {} is already spent or given up", id1_bg)),
+					};
+					("409 Conflict", json!({"error": {"code": code, "message": msg}}).to_string())
+				} else if first.contains("/v1/withdraw_participation") {
+					("200 OK", json!({"state": "void", "inputs": []}).to_string())
+				} else if first.contains("/v1/participation_status") {
+					("200 OK", json!({"state": "void", "void_reason": "dropped", "inputs": []}).to_string())
+				} else {
+					("200 OK", json!({}).to_string())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-sync-retry-spent", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		for (cid, rec, valid, tx, nonce) in [
+			(&id1, &rec1, &valid1, &tx1, nonce1),
+			(&id2, &rec2, &valid2, &tx2, nonce2),
+		] {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			store.put_nonce(&nonce, &owner.serialize(), "transfer").unwrap();
+			store.use_nonce(&nonce, cid).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: cid.clone(), owner_nonce: nonce, kind: "transfer".into(),
+				asset: asset.to_string(), value: valid.value, record: rec.to_bytes().unwrap(),
+				salt: valid.leaf.salt, state: "offered".into(), note: "swap s_retry".into(),
+				expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		}
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		let accept = json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": id1}, {"leaf_id": id2}], "outputs": []}).to_string();
+		store.put_swap("s_retry", "taker", &offer).unwrap();
+		store.set_swap("s_retry", "accepted", Some(&accept)).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+
+		for (mode, byte) in [(0usize, 0x51u8), (1, 0x52), (2, 0x53)] {
+			err_mode.store(mode, Ordering::SeqCst);
+			let before_ld = leaf_data_calls.load(Ordering::SeqCst);
+			let pid = hex(&[byte; 32]);
+			w.store.set_coin_state(&id1, "given", &format!("participation {}", pid)).unwrap();
+			w.store.set_coin_state(&id2, "given", &format!("participation {}", pid)).unwrap();
+			w.store.put_participation(
+				&pid,
+				&json!({"inputs": [{"leaf_id": id1}, {"leaf_id": id2}], "outputs": [{"leaf": {}}]}).to_string(),
+				&json!([id1, id2]).to_string(),
+				"[]",
+			).unwrap();
+			let _ = w.progress_participations().unwrap();
+			let c1 = w.store.coin(&id1).unwrap().unwrap();
+			let c2 = w.store.coin(&id2).unwrap().unwrap();
+			assert_eq!((c1.state.as_str(), c1.note.as_str()), ("offered", "swap s_retry"), "mode {}", mode);
+			assert_eq!((c2.state.as_str(), c2.note.as_str()), ("offered", "swap s_retry"), "mode {}", mode);
+			assert!(leaf_data_calls.load(Ordering::SeqCst) > before_ld,
+				"mode {}: caught_up_after_spent must run /v1/leaf_data even when coins stay offered", mode);
+		}
+
+		// withdraw_participation must report swap-held coins in held_for_swap, NOT live_again.
+		let pid_w = hex(&[0x54; 32]);
+		w.store.set_coin_state(&id1, "given", &format!("participation {}", pid_w)).unwrap();
+		w.store.set_coin_state(&id2, "given", &format!("participation {}", pid_w)).unwrap();
+		w.store.put_participation(
+			&pid_w,
+			&json!({"inputs": [{"leaf_id": id1}, {"leaf_id": id2}], "outputs": [{"leaf": {}}]}).to_string(),
+			&json!([id1, id2]).to_string(),
+			"[]",
+		).unwrap();
+		w.store.set_participation(&pid_w, "pending", None, None).unwrap();
+		let wr = w.withdraw_participation(&pid_w).unwrap();
+		assert_eq!(wr["live_again"], json!([]), "swap-held coins must not appear in live_again: {}", wr);
+		assert_eq!(wr["held_for_swap"], json!([id1, id2]), "expected held_for_swap: {}", wr);
+
+		// give_back via progress_participations must also report swap-held coins in held_for_swap, NOT live_again.
+		let pid_g = hex(&[0x55; 32]);
+		w.store.set_coin_state(&id1, "given", &format!("participation {}", pid_g)).unwrap();
+		w.store.set_coin_state(&id2, "given", &format!("participation {}", pid_g)).unwrap();
+		w.store.put_participation(
+			&pid_g,
+			&json!({"inputs": [{"leaf_id": id1}, {"leaf_id": id2}], "outputs": [{"leaf": {}}]}).to_string(),
+			&json!([id1, id2]).to_string(),
+			"[]",
+		).unwrap();
+		w.store.set_participation(&pid_g, "pending", None, None).unwrap();
+		let res = w.progress_participations().unwrap();
+		let gb = res.iter().find(|v| v["participation"] == json!(pid_g)).expect("give_back entry");
+		assert_eq!(gb["live_again"], json!([]), "give_back must not put swap-held coins in live_again: {}", gb);
+		assert_eq!(gb["held_for_swap"], json!([id1, id2]), "expected held_for_swap in give_back: {}", gb);
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `swap_cancel_refresh` matches the real `submit_participation` server
+	/// error codes `"not_live"` and `"in_use"`:
+	/// - `"not_live"` after another device spent a coin triggers catch-up +
+	///   mailbox check and cancels the swap while freeing the unspent sibling.
+	/// - `"in_use"` when the maker completed the swap triggers mailbox read
+	///   and marks the swap `"done"`.
+	/// - `"in_use"` when the coin is merely in a non-final round keeps the
+	///   coin `"offered"` and returns `acceptance_stands: true`.
+	#[test]
+	fn swap_cancel_refresh_handles_not_live_and_in_use_with_catchup_and_mailbox() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[42; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[42; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let chain = arca_covenant::Chain::new(genesis);
+		let (rec_a1, valid_a1, tx_a1, nonce_a1) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 4, 0x10);
+		let (rec_a2, valid_a2, tx_a2, nonce_a2) = make_coin_at_depth(&keys, &op_key, genesis, asset, 80_000, 4, 0x30);
+		let (rec_b1, valid_b1, tx_b1, nonce_b1) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 4, 0x50);
+		let (rec_c1, valid_c1, tx_c1, nonce_c1) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 4, 0x70);
+
+		let id_a1 = valid_a1.id.to_string();
+		let id_a2 = valid_a2.id.to_string();
+		let id_b1 = valid_b1.id.to_string();
+		let id_c1 = valid_c1.id.to_string();
+
+		// Signed checkpoint for a1 so catch-up (`/v1/leaf_data`) sees a1 spent by another device's transfer.
+		let a1_kp = keys.leaf(&nonce_a1).unwrap();
+		let a1_cpv = valid_a1.value - 1_000;
+		let a1_plan = TransferPlan {
+			locks: vec![], checkpoint_exit: false,
+			inputs: vec![(valid_a1.clone(), a1_cpv)], outputs: vec![],
+		};
+		let a1_cp_sig = sign(&a1_kp, &a1_plan.checkpoint_message(0).unwrap().digest);
+		let a1_entry = json!({
+			"cursor": "1",
+			"leaf_id": id_a1,
+			"kind": "transfer",
+			"state": "spent",
+			"owner": hex(&keys.leaf_xonly(&nonce_a1).unwrap().serialize()),
+			"owner_nonce": hex(&nonce_a1),
+			"record": hex(&rec_a1.to_bytes().unwrap()),
+			"given": [{
+				"transfer": {
+					"transfer_id": "t-other-device",
+					"state": "signed",
+					"checkpoint_value": a1_cpv.to_string(),
+					"checkpoint_sig": hex(a1_cp_sig.as_ref()),
+				}
+			}],
+		});
+
+		// Build a valid swap payout record spending b1 so mailbox delivers swap completion for s_b.
+		let b_out_nonce = [0x99; 32];
+		let b_out_leaf = NewLeaf {
+			lock: None, v2: false,
+			owner: keys.leaf_xonly(&b_out_nonce).unwrap(),
+			owner_nonce: b_out_nonce,
+			creator_nonce: [0x9a; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			htlc: None, landing: None,
+		};
+		let b1_kp = keys.leaf(&nonce_b1).unwrap();
+		let b_cpv = valid_b1.value - 1_000;
+		let b_out_val = valid_b1.value - 2_000;
+		let b_explicit = vec![ExplicitOutput::new(asset, b_out_val, b_out_leaf.policy(op, chain).script_pubkey())];
+		let b_plan = TransferPlan {
+			locks: vec![None], checkpoint_exit: false,
+			inputs: vec![(valid_b1.clone(), b_cpv)], outputs: b_explicit.clone(),
+		};
+		let b_pay_rec = CoinRecord::Transfer(Box::new(arca_covenant::Transfer {
+			inputs: vec![arca_covenant::TransferInput {
+				coin: rec_b1.clone(),
+				checkpoint_value: b_cpv,
+				checkpoint: Pair {
+					operator: sign(&op_key, &b_plan.checkpoint_message(0).unwrap().digest),
+					owner: sign(&b1_kp, &b_plan.checkpoint_message(0).unwrap().digest),
+				},
+				reassignment: Pair {
+					operator: sign(&op_key, &b_plan.reassignment_message(0).unwrap().digest),
+					owner: sign(&b1_kp, &b_plan.reassignment_message(0).unwrap().digest),
+				},
+				exit: false,
+				lock: None,
+			}],
+			outputs: b_explicit,
+			index: 0,
+			leaf: b_out_leaf,
+		}));
+		let b_pay_bytes = b_pay_rec.to_bytes().unwrap();
+		let b_pay_valid = b_pay_rec.resolve(
+			std::slice::from_ref(&tx_b1),
+			&WalletPolicy::new(chain, op, arca_covenant::MedianTime::from_consensus(1_800_000_000).unwrap()),
+		).unwrap();
+		let b_pay_id = b_pay_valid.id.to_string();
+
+		let (node, _) = mock_pay_node(vec![tx_a1.clone(), tx_a2.clone(), tx_b1.clone(), tx_c1.clone()], Some((asset, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [{"asset": asset.to_string(), "min_leaf": "1000"}],
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4, "max_margin_multiple": 25,
+				"refresh_ppm": 0, "refresh_base": "0",
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 4,
+			"signer_record": Value::Null,
+		});
+		// 0 => s_a ("not_live", catch-up shows a1 spent, mailbox empty)
+		// 1 => s_b ("in_use", mailbox delivers swap payout b_pay_rec)
+		// 2 => s_c ("in_use", neither catch-up nor mailbox shows spend yet)
+		let mode = Arc::new(AtomicUsize::new(0));
+		let mode_bg = mode.clone();
+		let id_a1_bg = id_a1.clone();
+		let id_b1_bg = id_b1.clone();
+		let id_c1_bg = id_c1.clone();
+		let a1_entry_bg = a1_entry.clone();
+		let b_pay_hex = hex(&b_pay_bytes);
+		let b_pay_id_bg = b_pay_id.clone();
+		let info_bg = info.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let m = mode_bg.load(Ordering::SeqCst);
+				let (status, body) = if first.contains("/v1/info") {
+					("200 OK", info_bg.to_string())
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					("200 OK", json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/challenge") {
+					("200 OK", json!({"challenge": hex(&[0xaa; 32])}).to_string())
+				} else if first.contains("/v1/leaf_data") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let after = req["after"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+					if m == 0 && after == 0 {
+						("200 OK", json!({"leaves": [a1_entry_bg], "receives": [], "next": "1"}).to_string())
+					} else {
+						("200 OK", json!({"leaves": [], "receives": [], "next": Value::Null}).to_string())
+					}
+				} else if first.contains("/v1/mailbox_read") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let after = req["after"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+					if m == 1 && after == 0 {
+						("200 OK", json!({
+							"messages": [{"cursor": "1", "kind": "coin", "leaf_id": b_pay_id_bg, "record": b_pay_hex, "signer_record": Value::Null}],
+							"notices": [],
+							"next_after": "1",
+						}).to_string())
+					} else {
+						("200 OK", json!({"messages": [], "notices": [], "next_after": after.to_string()}).to_string())
+					}
+				} else if first.contains("/v1/cosign_transfer") {
+					("422 Unprocessable Entity", json!({"error": {"code": "depth_limit", "message": "new coins would be 6 deep, limit 5"}}).to_string())
+				} else if first.contains("/v1/submit_participation") {
+					match m {
+						0 => ("409 Conflict", json!({"error": {"code": "not_live", "message": format!("leaf {} is spent, not live", id_a1_bg)}}).to_string()),
+						1 => ("409 Conflict", json!({"error": {"code": "in_use", "message": format!("leaf {} is already spent or given up", id_b1_bg)}}).to_string()),
+						_ => ("409 Conflict", json!({"error": {"code": "in_use", "message": format!("leaf {} is already spent or given up", id_c1_bg)}}).to_string()),
+					}
+				} else {
+					("200 OK", json!({}).to_string())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-refresh-not-live-in-use", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		for (cid, rec, valid, tx, nonce, note) in [
+			(&id_a1, &rec_a1, &valid_a1, &tx_a1, nonce_a1, "swap s_a"),
+			(&id_a2, &rec_a2, &valid_a2, &tx_a2, nonce_a2, "swap s_a"),
+			(&id_b1, &rec_b1, &valid_b1, &tx_b1, nonce_b1, "swap s_b"),
+			(&id_c1, &rec_c1, &valid_c1, &tx_c1, nonce_c1, "swap s_c"),
+		] {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			store.put_nonce(&nonce, &owner.serialize(), "transfer").unwrap();
+			store.use_nonce(&nonce, cid).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: cid.clone(), owner_nonce: nonce, kind: "transfer".into(),
+				asset: asset.to_string(), value: valid.value, record: rec.to_bytes().unwrap(),
+				salt: valid.leaf.salt, state: "offered".into(), note: note.into(),
+				expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		}
+		store.put_nonce(&b_out_nonce, &keys.leaf_xonly(&b_out_nonce).unwrap().serialize(), "swap").unwrap();
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		store.put_swap("s_a", "taker", &offer).unwrap();
+		store.set_swap("s_a", "accepted", Some(&json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": id_a1}, {"leaf_id": id_a2}], "outputs": []}).to_string())).unwrap();
+		store.put_swap("s_b", "taker", &offer).unwrap();
+		store.set_swap("s_b", "accepted", Some(&json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": id_b1}], "outputs": [{"owner_nonce": hex(&b_out_nonce)}]}).to_string())).unwrap();
+		store.put_swap("s_c", "taker", &offer).unwrap();
+		store.set_swap("s_c", "accepted", Some(&json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": id_c1}], "outputs": []}).to_string())).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+
+		// A: submit_participation returns "not_live" -> catch-up marks a1 spent, swap s_a cancels cleanly & frees a2.
+		mode.store(0, Ordering::SeqCst);
+		let ra = w.swap_cancel("s_a").unwrap();
+		assert_eq!(ra["cancelled"], json!(true), "{}", ra);
+		assert_eq!(ra["spent_elsewhere"], json!([id_a1]), "{}", ra);
+		assert_eq!(ra["freed"], json!([id_a2]), "{}", ra);
+		assert_eq!(w.store.swap("s_a").unwrap().unwrap().3, "cancelled");
+		assert_eq!(w.store.coin(&id_a1).unwrap().unwrap().state, "spent");
+		assert_eq!(w.store.coin(&id_a2).unwrap().unwrap().state, "live");
+
+		// B: submit_participation returns "in_use" -> mailbox delivers swap payout -> swap s_b marked "done".
+		mode.store(1, Ordering::SeqCst);
+		let rb = w.swap_cancel("s_b").unwrap();
+		assert_eq!(rb["cancelled"], json!(false), "{}", rb);
+		assert_eq!(rb["done"], json!(true), "{}", rb);
+		assert_eq!(w.store.swap("s_b").unwrap().unwrap().3, "done");
+
+		// C: submit_participation returns "in_use" with no observed spend -> keeps c1 offered and acceptance_stands: true.
+		mode.store(2, Ordering::SeqCst);
+		let rc = w.swap_cancel("s_c").unwrap();
+		assert_eq!(rc["cancelled"], json!(false), "{}", rc);
+		assert_eq!(rc["acceptance_stands"], json!(true), "{}", rc);
+		assert_eq!(w.store.swap("s_c").unwrap().unwrap().3, "accepted");
+		let c1_after = w.store.coin(&id_c1).unwrap().unwrap();
+		assert_eq!((c1_after.state.as_str(), c1_after.note.as_str()), ("offered", "swap s_c"));
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `respend_to_self` and `respend_quote` must NOT silently drop deep coins
+	/// (`prefer_shallow == false`), while `swap_cancel` (`prefer_shallow == true`)
+	/// must enforce `min_leaf` in the shallow branch so a sub-`min_leaf` shallow
+	/// coin + large deep coin falls back cleanly to `swap_cancel_refresh` rather
+	/// than submitting a doomed dust transfer.
+	#[test]
+	fn respend_to_self_keeps_deep_coin_and_swap_cancel_enforces_min_leaf_on_shallow() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::{Arc, Mutex};
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[43; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[43; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (sh_rec, sh_valid, sh_tx, sh_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 0, 0x10);
+		let (dp_rec, dp_valid, dp_tx, dp_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x30);
+		// Shallow coin whose post-margin value is strictly > 0 yet strictly < min_leaf (10_000).
+		let (tiny_rec, tiny_valid, tiny_tx, tiny_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 6_000, 0, 0x50);
+		let (big_dp_rec, big_dp_valid, big_dp_tx, big_dp_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x70);
+
+		let sh_id = sh_valid.id.to_string();
+		let dp_id = dp_valid.id.to_string();
+		let tiny_id = tiny_valid.id.to_string();
+		let big_dp_id = big_dp_valid.id.to_string();
+		let (node, _) = mock_pay_node(vec![sh_tx.clone(), dp_tx.clone(), tiny_tx.clone(), big_dp_tx.clone()], Some((asset, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [{"asset": asset.to_string(), "min_leaf": "10000"}],
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4, "max_margin_multiple": 25,
+				"refresh_ppm": 0, "refresh_base": "0",
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let seen_cosign: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(vec![]));
+		let submit_calls = Arc::new(AtomicUsize::new(0));
+		let seen_bg = seen_cosign.clone();
+		let submit_bg = submit_calls.clone();
+		let dp_id_bg = dp_id.clone();
+		let big_dp_id_bg = big_dp_id.clone();
+		let info_bg = info.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let (status, body) = if first.contains("/v1/info") {
+					("200 OK", info_bg.to_string())
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					("200 OK", json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/challenge") {
+					("200 OK", json!({"challenge": hex(&[0xaa; 32])}).to_string())
+				} else if first.contains("/v1/cosign_transfer") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let ins: Vec<String> = req["inputs"].as_array().into_iter().flatten()
+						.filter_map(|i| i["leaf_id"].as_str().map(str::to_string)).collect();
+					let out_val: u64 = req["outputs"][0]["value"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+					seen_bg.lock().unwrap().push(ins.clone());
+					if out_val < 10_000 {
+						("400 Bad Request", json!({"error": {"code": "value", "message": "output below min_leaf"}}).to_string())
+					} else if ins.contains(&dp_id_bg) || ins.contains(&big_dp_id_bg) {
+						("422 Unprocessable Entity", json!({"error": {"code": "depth_limit", "message": "new coins would be 6 deep, limit 5"}}).to_string())
+					} else {
+						("400 Bad Request", json!({"error": {"code": "malformed", "message": "unexpected"}}).to_string())
+					}
+				} else if first.contains("/v1/submit_participation") {
+					submit_bg.fetch_add(1, Ordering::SeqCst);
+					("200 OK", json!({"state": "pending"}).to_string())
+				} else {
+					("200 OK", json!({}).to_string())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-respend-scope-min-leaf", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		for (cid, rec, valid, tx, nonce, kind, state, note) in [
+			(&sh_id, &sh_rec, &sh_valid, &sh_tx, sh_nonce, "board", "live", ""),
+			(&dp_id, &dp_rec, &dp_valid, &dp_tx, dp_nonce, "transfer", "live", ""),
+			(&tiny_id, &tiny_rec, &tiny_valid, &tiny_tx, tiny_nonce, "board", "offered", "swap s_min"),
+			(&big_dp_id, &big_dp_rec, &big_dp_valid, &big_dp_tx, big_dp_nonce, "transfer", "offered", "swap s_min"),
+		] {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			store.put_nonce(&nonce, &owner.serialize(), kind).unwrap();
+			store.use_nonce(&nonce, cid).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: cid.clone(), owner_nonce: nonce, kind: kind.into(),
+				asset: asset.to_string(), value: valid.value, record: rec.to_bytes().unwrap(),
+				salt: valid.leaf.salt, state: state.into(), note: note.into(),
+				expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		}
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		let accept = json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": tiny_id}, {"leaf_id": big_dp_id}], "outputs": []}).to_string();
+		store.put_swap("s_min", "taker", &offer).unwrap();
+		store.set_swap("s_min", "accepted", Some(&accept)).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+
+		// A: respend_quote & respend_to_self must include BOTH shallow and deep coins (never silently drop deep).
+		let sh_row = w.store.coin(&sh_id).unwrap().unwrap();
+		let dp_row = w.store.coin(&dp_id).unwrap().unwrap();
+		let (_, quoted_val, quoted_fee) = w.respend_quote(vec![sh_row.clone(), dp_row.clone()]).unwrap();
+		assert_eq!(quoted_val + quoted_fee, 200_000, "respend_quote must not silently drop deep coin");
+		let _ = w.respend_to_self(vec![sh_row, dp_row]);
+		assert_eq!(seen_cosign.lock().unwrap()[0], vec![sh_id.clone(), dp_id.clone()],
+			"respend_to_self must submit both shallow and deep coins");
+
+		// B: swap_cancel with sub-min_leaf shallow + large deep coin must NOT submit dust shallow alone;
+		//    it hits depth_limit on [tiny, big_dp] and falls back cleanly to swap_cancel_refresh.
+		let ans = w.swap_cancel("s_min").unwrap();
+		assert_eq!(ans["cancelled"], json!(false), "{}", ans);
+		assert_eq!(ans["acceptance_stands"], json!(true), "{}", ans);
+		assert!(ans.get("refresh").is_some(), "expected fallback to round refresh: {}", ans);
+		assert_eq!(submit_calls.load(Ordering::SeqCst), 1, "expected one round refresh submission");
+		assert_eq!(seen_cosign.lock().unwrap()[1], vec![tiny_id.clone(), big_dp_id.clone()],
+			"must not submit sub-min_leaf shallow coin alone");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `follow_standing_rounds` reviving a `"lost"` accepted-swap coin (both
+	/// a round batch leaf and a transfer coin) must restore it to
+	/// `("offered", "swap <id>")` instead of `"live"`.
+	#[test]
+	fn follow_standing_rounds_revives_lost_accepted_swap_coin_as_offered() {
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+		use elements::hashes::{sha256, Hash};
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[44; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[44; 32]).unwrap();
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let chain = arca_covenant::Chain::new(genesis);
+		let now = arca_covenant::MedianTime::from_consensus(1_800_000_000).unwrap();
+		let delay = RelativeTime::from_units(254).unwrap();
+
+		// 1. Build a batch leaf in a final round transaction.
+		let issuance_in = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x44; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x44; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let expiries = vec![arca_covenant::MedianTime::from_consensus(1_800_000_000 + 28 * 86_400).unwrap()];
+		let schedule = arca_covenant::ClockSchedule::new(token, op, delay, expiries).unwrap();
+		let preimage = [0x66u8; 32];
+		let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+		let leaf_nonce = [0x21u8; 32];
+		let leaf_owner = keys.leaf_xonly(&leaf_nonce).unwrap();
+		let other_owner = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let leaves = vec![
+			LeafSpec {
+				claim: None, template: arca_covenant::Template::Vtxo1, owner: leaf_owner, value: 100_000,
+				owner_nonce: leaf_nonce, operator_nonce: [0x71; 32], exit_delay: delay,
+				unlock_hash, htlc: None, order: None, landing: None, channel: None,
+			},
+			LeafSpec {
+				claim: None, template: arca_covenant::Template::Vtxo1, owner: other_owner(31), value: 100_000,
+				owner_nonce: [0x72; 32], operator_nonce: [0x82; 32], exit_delay: delay,
+				unlock_hash: [0x92; 32], htlc: None, order: None, landing: None, channel: None,
+			},
+		];
+		let tree = Tree::build(TreeParams {
+			asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+			radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+		}, &leaves).unwrap();
+		let round_tx = elements::Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let round_txid = round_tx.txid().to_string();
+		let leaf_rec = tree.record(0);
+		let leaf_valid = leaf_rec.validate(&round_tx, &WalletPolicy::new(chain, op, now), &leaf_owner, &leaf_nonce).unwrap();
+		let leaf_kp = keys.leaf(&leaf_nonce).unwrap();
+		let leaf_auths = super::super::round::NewValid::Tree(leaf_valid.clone()).sign_auths(&leaf_kp, now);
+		let batch_coin_rec = CoinRecord::Leaf { record: leaf_rec, preimage, auths: leaf_auths };
+		let batch_leaf_id = leaf_valid.leaf_id.to_string();
+
+		// 2. Build a transfer coin whose base is final.
+		let (xfer_rec, xfer_valid, xfer_tx, xfer_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 90_000, 1, 0x31);
+		let xfer_id = xfer_valid.id.to_string();
+
+		let (node, _) = mock_pay_node(vec![round_tx.clone(), xfer_tx.clone()], Some((asset, 100_000_000)));
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-follow-standing-swap", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", "http://127.0.0.1:1"), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		store.put_tx(&round_txid, &elements::encode::serialize(&round_tx), "round").unwrap();
+		store.put_tx(&xfer_tx.txid().to_string(), &elements::encode::serialize(&xfer_tx), "board").unwrap();
+
+		store.put_nonce(&leaf_nonce, &leaf_owner.serialize(), "refresh").unwrap();
+		store.use_nonce(&leaf_nonce, &batch_leaf_id).unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: batch_leaf_id.clone(), owner_nonce: leaf_nonce, kind: "batch".into(),
+			asset: asset.to_string(), value: leaf_valid.branch.entry.value, record: batch_coin_rec.to_bytes().unwrap(),
+			salt: leaf_valid.branch.leaf.salt, state: "lost".into(), note: "reorged out".into(),
+			expiry: 1_800_000_000 + 28 * 86_400, bases: vec![round_txid.clone()], spent_by: None,
+		}).unwrap();
+
+		let xfer_owner = keys.leaf_xonly(&xfer_nonce).unwrap();
+		store.put_nonce(&xfer_nonce, &xfer_owner.serialize(), "transfer").unwrap();
+		store.use_nonce(&xfer_nonce, &xfer_id).unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: xfer_id.clone(), owner_nonce: xfer_nonce, kind: "transfer".into(),
+			asset: asset.to_string(), value: xfer_valid.value, record: xfer_rec.to_bytes().unwrap(),
+			salt: xfer_valid.leaf.salt, state: "lost".into(), note: "reorged out".into(),
+			expiry: u32::MAX, bases: vec![xfer_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+
+		// Participation + forfeit pointing to round_txid + unlock_hash so follow_standing_rounds visits batch_leaf_id.
+		let pid = hex(&[0x77; 32]);
+		let old_id = hex(&[0x78; 32]);
+		store.put_participation(&pid, "{}", &json!([old_id]).to_string(), "[]").unwrap();
+		store.set_participation(&pid, "released", Some(&hex(&preimage)), Some(&round_txid)).unwrap();
+		store.put_forfeit(&super::super::store::ForfeitRow {
+			leaf_id: old_id, participation: pid, round: round_txid.clone(),
+			connector_vout: 0, unlock_hash: hex(&unlock_hash),
+			refund_units: 254, margin: 0, from_height: 0,
+			state: "settled".into(), note: String::new(),
+		}).unwrap();
+
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		let accept = json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": batch_leaf_id}, {"leaf_id": xfer_id}], "outputs": []}).to_string();
+		store.put_swap("s_reorg", "taker", &offer).unwrap();
+		store.set_swap("s_reorg", "accepted", Some(&accept)).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		let changes = w.follow_standing_rounds().unwrap();
+		assert!(!changes.is_empty(), "expected revival changes");
+		let b_after = w.store.coin(&batch_leaf_id).unwrap().unwrap();
+		let x_after = w.store.coin(&xfer_id).unwrap().unwrap();
+		assert_eq!((b_after.state.as_str(), b_after.note.as_str()), ("offered", "swap s_reorg"),
+			"lost batch leaf of accepted swap must revive as offered, not live");
+		assert_eq!((x_after.state.as_str(), x_after.note.as_str()), ("offered", "swap s_reorg"),
+			"lost transfer coin of accepted swap must revive as offered, not live");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `withdraw_waited` (and `progress_participations` during `sync`) must
+	/// skip a pending swap-cancel refresh participation even after
+	/// `WITHDRAW_AFTER` seconds have elapsed.
+	#[test]
+	fn withdraw_waited_skips_pending_swap_cancel_refresh() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[45; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[45; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (rec, valid, tx, nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x15);
+		let cid = valid.id.to_string();
+		let (node, _) = mock_pay_node(vec![tx.clone()], Some((asset, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [{"asset": asset.to_string(), "min_leaf": "1000"}],
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4, "max_margin_multiple": 25,
+				"refresh_ppm": 0, "refresh_base": "0",
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let withdraw_calls = Arc::new(AtomicUsize::new(0));
+		let withdraw_bg = withdraw_calls.clone();
+		let info_bg = info.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let body = if first.contains("/v1/info") {
+					info_bg.to_string()
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string()
+				} else if first.contains("/v1/withdraw_participation") {
+					withdraw_bg.fetch_add(1, Ordering::SeqCst);
+					json!({"state": "void", "inputs": []}).to_string()
+				} else if first.contains("/v1/participation_status") {
+					json!({"state": "pending", "waiting": "operator funds"}).to_string()
+				} else {
+					"{}".into()
+				};
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-withdraw-waited-swap", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		store.put_nonce(&nonce, &owner.serialize(), "transfer").unwrap();
+		store.use_nonce(&nonce, &cid).unwrap();
+		let pid = hex(&[0x61; 32]);
+		store.put_coin(&CoinRow {
+			leaf_id: cid.clone(), owner_nonce: nonce, kind: "transfer".into(),
+			asset: asset.to_string(), value: valid.value, record: rec.to_bytes().unwrap(),
+			salt: valid.leaf.salt, state: "given".into(), note: format!("participation {}", pid),
+			expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		store.put_participation(
+			&pid,
+			&json!({"inputs": [{"leaf_id": cid}], "outputs": [{"leaf": {}}]}).to_string(),
+			&json!([cid]).to_string(),
+			"[]",
+		).unwrap();
+		store.set_participation(&pid, "pending", None, None).unwrap();
+		// Mark received timestamp well past WITHDRAW_AFTER so a normal refresh would be withdrawn.
+		store.set_meta(&format!("refresh-received:{}", pid), "1").unwrap();
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		let accept = json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": cid}], "outputs": []}).to_string();
+		store.put_swap("s_wait", "taker", &offer).unwrap();
+		store.set_swap("s_wait", "accepted", Some(&accept)).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		let st = json!({"state": "pending", "waiting": "operator funds"});
+		assert!(w.withdraw_waited(&pid, &st).unwrap().is_none(), "withdraw_waited must skip swap-cancel refresh");
+		let _ = w.progress_participations().unwrap();
+		assert_eq!(withdraw_calls.load(Ordering::SeqCst), 0, "must not call withdraw_participation on swap-cancel refresh");
+		assert_eq!(w.store.coin(&cid).unwrap().unwrap().state, "given");
+		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "pending");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Retrying `swap_cancel` on an acceptance where one coin is already
+	/// `"given"` in a refresh and another coin is `"offered"` (either deep at
+	/// `depth_limit` or dust below margins) must return the idempotent
+	/// `in_flight` answer (`cancelled: false, acceptance_stands: true`) without
+	/// posting a doomed `cosign_transfer`, burning a nonce, or failing with a
+	/// margin error.
+	#[test]
+	fn swap_cancel_retry_with_in_flight_and_deep_or_dust_coin_returns_in_flight_without_cosign() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[46; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[46; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (rec1, valid1, tx1, nonce1) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x10);
+		let (rec2, valid2, tx2, nonce2) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x30);
+		let (rec3, valid3, tx3, nonce3) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x50);
+		let (rec4, valid4, tx4, nonce4) = make_coin_at_depth(&keys, &op_key, genesis, asset, 50, 0, 0x70);
+		let id1 = valid1.id.to_string();
+		let id2 = valid2.id.to_string();
+		let id3 = valid3.id.to_string();
+		let id4 = valid4.id.to_string();
+		let (node, _) = mock_pay_node(vec![tx1.clone(), tx2.clone(), tx3.clone(), tx4.clone()], Some((asset, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [{"asset": asset.to_string(), "min_leaf": "1000"}],
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4, "max_margin_multiple": 25,
+				"refresh_ppm": 0, "refresh_base": "0",
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let cosign_calls = Arc::new(AtomicUsize::new(0));
+		let cosign_bg = cosign_calls.clone();
+		let info_bg = info.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let (status, body) = if first.contains("/v1/info") {
+					("200 OK", info_bg.to_string())
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					("200 OK", json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/cosign_transfer") {
+					cosign_bg.fetch_add(1, Ordering::SeqCst);
+					("422 Unprocessable Entity", json!({"error": {"code": "depth_limit", "message": "deep"}}).to_string())
+				} else {
+					("200 OK", "{}".into())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-in-flight-partial", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		for (cid, rec, valid, tx, nonce, state, note) in [
+			(&id1, &rec1, &valid1, &tx1, nonce1, "given", "participation p1"),
+			(&id2, &rec2, &valid2, &tx2, nonce2, "offered", "swap s_p_deep"),
+			(&id3, &rec3, &valid3, &tx3, nonce3, "given", "participation p2"),
+			(&id4, &rec4, &valid4, &tx4, nonce4, "offered", "swap s_p_dust"),
+		] {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			store.put_nonce(&nonce, &owner.serialize(), "transfer").unwrap();
+			store.use_nonce(&nonce, cid).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: cid.clone(), owner_nonce: nonce, kind: "transfer".into(),
+				asset: asset.to_string(), value: valid.value, record: rec.to_bytes().unwrap(),
+				salt: valid.leaf.salt, state: state.into(), note: note.into(),
+				expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		}
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		store.put_swap("s_p_deep", "taker", &offer).unwrap();
+		store.set_swap("s_p_deep", "accepted", Some(&json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": id1}, {"leaf_id": id2}], "outputs": []}).to_string())).unwrap();
+		store.put_swap("s_p_dust", "taker", &offer).unwrap();
+		store.set_swap("s_p_dust", "accepted", Some(&json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": id3}, {"leaf_id": id4}], "outputs": []}).to_string())).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		let nonces_before = w.store.nonces().unwrap().len();
+
+		let r_deep = w.swap_cancel("s_p_deep").unwrap();
+		assert_eq!(r_deep["cancelled"], json!(false), "{}", r_deep);
+		assert_eq!(r_deep["acceptance_stands"], json!(true), "{}", r_deep);
+		assert!(r_deep.get("error").is_none(), "must not return error: {}", r_deep);
+		assert_eq!(r_deep["coins"], json!([{"leaf_id": id1, "state": "given"}]), "{}", r_deep);
+
+		let r_dust = w.swap_cancel("s_p_dust").unwrap();
+		assert_eq!(r_dust["cancelled"], json!(false), "{}", r_dust);
+		assert_eq!(r_dust["acceptance_stands"], json!(true), "{}", r_dust);
+		assert!(r_dust.get("error").is_none(), "must not fail with margin error: {}", r_dust);
+		assert_eq!(r_dust["coins"], json!([{"leaf_id": id3, "state": "given"}]), "{}", r_dust);
+
+		assert_eq!(cosign_calls.load(Ordering::SeqCst), 0, "must not post doomed cosign_transfer while refresh is in flight");
+		assert_eq!(w.store.nonces().unwrap().len(), nonces_before, "must not burn nonces on idempotent in-flight retry");
+		assert_eq!((w.store.coin(&id2).unwrap().unwrap().state.as_str(), w.store.coin(&id2).unwrap().unwrap().note.as_str()),
+			("offered", "swap s_p_deep"));
+		assert_eq!((w.store.coin(&id4).unwrap().unwrap().state.as_str(), w.store.coin(&id4).unwrap().unwrap().note.as_str()),
+			("offered", "swap s_p_dust"));
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// When `swap_cancel_sending` retries a standing `"requested"`
+	/// transfer after an earlier `Unreachable` and receives `depth_limit`, it
+	/// falls straight into `swap_cancel_refresh` without posting a duplicate
+	/// doomed `cosign_transfer`.
+	#[test]
+	fn swap_cancel_sending_depth_limit_falls_straight_into_refresh() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[47; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[47; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (rec, valid, tx, nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x17);
+		let cid = valid.id.to_string();
+		let (node, _) = mock_pay_node(vec![tx.clone()], Some((asset, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [{"asset": asset.to_string(), "min_leaf": "1000"}],
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4, "max_margin_multiple": 25,
+				"refresh_ppm": 0, "refresh_base": "0",
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let cosign_calls = Arc::new(AtomicUsize::new(0));
+		let submit_calls = Arc::new(AtomicUsize::new(0));
+		let cosign_bg = cosign_calls.clone();
+		let submit_bg = submit_calls.clone();
+		let info_bg = info.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let (status, body) = if first.contains("/v1/info") {
+					("200 OK", info_bg.to_string())
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					("200 OK", json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/cosign_transfer") {
+					cosign_bg.fetch_add(1, Ordering::SeqCst);
+					("422 Unprocessable Entity", json!({"error": {"code": "depth_limit", "message": "new coins would be 6 deep, limit 5"}}).to_string())
+				} else if first.contains("/v1/submit_participation") {
+					submit_bg.fetch_add(1, Ordering::SeqCst);
+					("200 OK", json!({"state": "pending"}).to_string())
+				} else {
+					("200 OK", "{}".into())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-sending-depth", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		store.put_nonce(&nonce, &owner.serialize(), "transfer").unwrap();
+		store.use_nonce(&nonce, &cid).unwrap();
+		let req_id = store.put_transfer(&json!({"inputs": [{"leaf_id": cid}], "outputs": []}).to_string(), &json!([cid]).to_string()).unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: cid.clone(), owner_nonce: nonce, kind: "transfer".into(),
+			asset: asset.to_string(), value: valid.value, record: rec.to_bytes().unwrap(),
+			salt: valid.leaf.salt, state: "sending".into(), note: format!("transfer request {}", req_id),
+			expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		let accept = json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": cid}], "outputs": []}).to_string();
+		store.put_swap("s_send_depth", "taker", &offer).unwrap();
+		store.set_swap("s_send_depth", "accepted", Some(&accept)).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		let ans = w.swap_cancel("s_send_depth").unwrap();
+		assert_eq!(ans["cancelled"], json!(false), "{}", ans);
+		assert_eq!(ans["acceptance_stands"], json!(true), "{}", ans);
+		assert!(ans.get("refresh").is_some(), "expected direct refresh fallback: {}", ans);
+		assert_eq!(cosign_calls.load(Ordering::SeqCst), 1, "must post cosign_transfer only once (no duplicate doomed retry)");
+		assert_eq!(submit_calls.load(Ordering::SeqCst), 1, "expected round refresh submission");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// When `swap_cancel_refresh` submits a multi-coin participation and
+	/// receives a non-spent `Error::Server` refusal (e.g., one coin `lapsed`),
+	/// it restores `"offered"` and falls back to single-coin refresh
+	/// largest-first, succeeding on the valid coin while keeping the refused
+	/// coin `"offered"`.
+	#[test]
+	fn swap_cancel_refresh_multi_coin_server_refusal_falls_back_single_coin_largest_first() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::{Arc, Mutex};
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[48; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[48; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let (rec_bad, valid_bad, tx_bad, nonce_bad) = make_coin_at_depth(&keys, &op_key, genesis, asset, 120_000, 5, 0x18);
+		let (rec_ok, valid_ok, tx_ok, nonce_ok) = make_coin_at_depth(&keys, &op_key, genesis, asset, 80_000, 5, 0x48);
+		let id_bad = valid_bad.id.to_string();
+		let id_ok = valid_ok.id.to_string();
+		let (node, _) = mock_pay_node(vec![tx_bad.clone(), tx_ok.clone()], Some((asset, 100_000_000)));
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"assets": [{"asset": asset.to_string(), "min_leaf": "1000"}],
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4, "max_margin_multiple": 25,
+				"refresh_ppm": 0, "refresh_base": "0",
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+		let attempts: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(vec![]));
+		let attempts_bg = attempts.clone();
+		let id_bad_bg = id_bad.clone();
+		let info_bg = info.clone();
+		let op_key_bg = op_key;
+		let genesis_bg = genesis;
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req_bytes = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut req_bytes);
+				}
+				let (status, body) = if first.contains("/v1/info") {
+					("200 OK", info_bg.to_string())
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end_hash = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis_bg), 0, &end_hash, &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key_bg, &digest, &[1; 32]);
+					("200 OK", json!({
+						"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null,
+					}).to_string())
+				} else if first.contains("/v1/cosign_transfer") {
+					("422 Unprocessable Entity", json!({"error": {"code": "depth_limit", "message": "deep"}}).to_string())
+				} else if first.contains("/v1/submit_participation") {
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let ins: Vec<String> = req["inputs"].as_array().into_iter().flatten()
+						.filter_map(|i| i["leaf_id"].as_str().map(str::to_string)).collect();
+					attempts_bg.lock().unwrap().push(ins.clone());
+					if ins.contains(&id_bad_bg) {
+						("400 Bad Request", json!({"error": {"code": "lapsed", "message": "past exit deadline"}}).to_string())
+					} else {
+						("200 OK", json!({"state": "pending"}).to_string())
+					}
+				} else {
+					("200 OK", "{}".into())
+				};
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-refresh-fallback-single", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		for (cid, rec, valid, tx, nonce) in [
+			(&id_ok, &rec_ok, &valid_ok, &tx_ok, nonce_ok),
+			(&id_bad, &rec_bad, &valid_bad, &tx_bad, nonce_bad),
+		] {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			store.put_nonce(&nonce, &owner.serialize(), "transfer").unwrap();
+			store.use_nonce(&nonce, cid).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: cid.clone(), owner_nonce: nonce, kind: "transfer".into(),
+				asset: asset.to_string(), value: valid.value, record: rec.to_bytes().unwrap(),
+				salt: valid.leaf.salt, state: "offered".into(), note: "swap s_fb".into(),
+				expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		}
+		let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": []}).to_string();
+		let accept = json!({"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": id_ok}, {"leaf_id": id_bad}], "outputs": []}).to_string();
+		store.put_swap("s_fb", "taker", &offer).unwrap();
+		store.set_swap("s_fb", "accepted", Some(&accept)).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		let ans = w.swap_cancel("s_fb").unwrap();
+		assert_eq!(ans["cancelled"], json!(false), "{}", ans);
+		assert_eq!(ans["acceptance_stands"], json!(true), "{}", ans);
+		assert!(ans.get("refresh").is_some(), "expected single-coin fallback refresh to succeed: {}", ans);
+		let log = attempts.lock().unwrap().clone();
+		assert_eq!(log.len(), 3, "expected multi-coin, then largest single (bad), then next single (ok): {:?}", log);
+		assert_eq!(log[0].len(), 2);
+		assert_eq!(log[1], vec![id_bad.clone()]);
+		assert_eq!(log[2], vec![id_ok.clone()]);
+		assert_eq!(w.store.coin(&id_ok).unwrap().unwrap().state, "given");
+		let bad_after = w.store.coin(&id_bad).unwrap().unwrap();
+		assert_eq!((bad_after.state.as_str(), bad_after.note.as_str()), ("offered", "swap s_fb"));
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
 

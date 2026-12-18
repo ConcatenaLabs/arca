@@ -815,8 +815,12 @@ impl Wallet {
 		let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
 		// A settle a person asked for is never taken back: its coins could pay
 		// nothing more as they are ([`Self::keep_settling`]).
+		// Likewise, a refresh cancelling a standing swap acceptance is never
+		// withdrawn automatically: its coins stay held for the swap until the
+		// round completes.
 		let asked = self.settle_asked()?;
-		if given.iter().any(|l| asked.contains(l)) {
+		let swap_held = self.accepted_swap_coins()?;
+		if given.iter().any(|l| asked.contains(l) || swap_held.contains_key(l)) {
 			return Ok(None);
 		}
 		for l in &given {

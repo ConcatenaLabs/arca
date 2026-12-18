@@ -860,11 +860,28 @@ async fn a_coin_forfeited_in_a_round_not_final_keeps_the_acceptance_standing() {
 	proxy.rewrite(None);
 	println!("SYNC POSTS THE RESPEND AGAIN, ANSWERED SPENT: {}", s["transfers"]);
 	println!("THE COIN AFTER IT: {}", st(&b, &coin));
-	assert_eq!(st(&b, &coin), "live", "a double_spend leaves the coin live, for the catch-up");
-	// The wallet's own refresh gives it to a round, and hands over its
-	// forfeit; the round is broadcast and not final.
-	let p = b.ok(&["participate", "--leaf", &coin]);
-	assert_eq!(p["participations"][0]["state"], "pending", "{}", p);
+	assert_eq!(st(&b, &coin), "offered", "a double_spend keeps a standing acceptance's coin offered, never live");
+	// When an out-of-round respend hits depth_limit, swap_cancel falls back to
+	// submitting the offered coin to a round refresh; the round is built and
+	// the coin is forfeited before the round is final.
+	proxy.rewrite_request(Some(Arc::new(|path: &str, body: &mut Value| {
+		if path == "/v1/cosign_transfer" {
+			body["inputs"][0]["checkpoint_sig"] = json!("22".repeat(64));
+		}
+	})));
+	proxy.rewrite(Some(Arc::new(|path: &str, _: &Value, status: u16, v: &mut Value| {
+		if path == "/v1/cosign_transfer" && status != 200 {
+			*v = json!({"error": {"code": "depth_limit", "message": "the transfer would reach 6 reassignments from a round; this operator co-signs 5 at most"}});
+			return Some(422);
+		}
+		None
+	})));
+	let cr = library(&b, "swap_cancel", json!({"swap": id})).unwrap();
+	proxy.rewrite_request(None);
+	proxy.rewrite(None);
+	assert_eq!(cr["cancelled"], false, "{}", cr);
+	assert_eq!(cr["acceptance_stands"], true, "{}", cr);
+	assert_eq!(cr["refresh"]["participations"][0]["state"], "pending", "{}", cr);
 	let (built, failed) = r.server.rounds.run_rounds().await.unwrap();
 	assert!(!built.is_empty() && failed.is_empty(), "{} built, {} failed", built.len(), failed.len());
 	let s = b.ok(&["sync"]);
