@@ -643,8 +643,12 @@ impl Wallet {
 			}
 			if let Some(leaf) = &r.order_leaf {
 				if let Some(s) = served.as_array().into_iter().flatten().find(|s| s["order"].as_str() == Some(leaf)) {
-					v["operator"] = json!({"state": s["state"], "coin": s["coin"], "value": s["value"], "fills_left": s["fills_left"],
+					let mut op = json!({"state": s["state"], "coin": s["coin"], "value": s["value"], "fills_left": s["fills_left"],
 						"fills": s["fills"], "hops": s["hops"], "whole_only": s["whole_only"], "terms": s["terms"]});
+					if let Some(exit) = s["exit_coin"].as_str() {
+						op["exit_coin"] = json!(exit);
+					}
+					v["operator"] = op;
 				}
 			}
 			let mut credits = vec![];
@@ -1442,5 +1446,72 @@ mod test {
 		let many: Vec<(u64, u64)> = (0..10).map(|_| (10, 0)).collect();
 		assert_eq!(least_change(&many, 50, 1, 4, 5), None, "five coins needed, four allowed");
 		assert_eq!(least_change(&many, 40, 1, 4, 4).map(|s| s.len()), Some(4));
+	}
+
+	/// When the operator reports an order `lost` with `exit_coin`,
+	/// `refresh-resting` and `cancel-resting` refuse with the lost message
+	/// naming `exit_coin` (never "has no coin yet"), and `resting_orders`
+	/// surfaces both `state: "lost"` and `exit_coin`.
+	#[test]
+	fn lost_order_surfaces_exit_coin_across_refresh_cancel_and_listing() {
+		use elements::hashes::Hash as _;
+		let exit_coin = "bb".repeat(32);
+		let order_id = "aa".repeat(32);
+		let rem_coin = "cc".repeat(32);
+		let server = super::super::wallet::operator_answering(json!({
+			"orders": [{
+				"order": order_id,
+				"state": "lost",
+				"coin": rem_coin,
+				"value": "700000",
+				"fills_left": 3,
+				"fills": [],
+				"hops": 1,
+				"whole_only": false,
+				"terms": {},
+				"exit_coin": exit_coin,
+			}],
+			"fills": {"refresh_keeps_order": true},
+		}));
+		let dir = std::env::temp_dir().join(format!("arca-resting-unit-{}-lost", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE),
+			"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		let operator = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", "http://127.0.0.1:1/"), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &elements::BlockHash::all_zeros().to_string()), ("chain_name", "elementsregtest"),
+			("operator", &operator.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		// Nonce has no leaf_id (as after the refresh round was lost), so
+		// without the lost_exit check this would fail with "has no coin yet".
+		let nonce = [0x33u8; 32];
+		store.put_nonce(&nonce, &operator.serialize(), "resting order").unwrap();
+		store.put_resting(&super::super::store::RestingRow {
+			id: "rest-1".into(), nonce, terms: "{}".into(), amount: 1_000_000,
+			credit_nonces: vec![], order_leaf: Some(order_id.clone()), state: "published".into(),
+		}).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		let err_cancel = w.order_cancel_resting_quote(&order_id).unwrap_err().to_string();
+		assert!(err_cancel.contains("is lost") && err_cancel.contains(&exit_coin), "cancel refusal: {}", err_cancel);
+		assert!(!err_cancel.contains("has no coin yet"), "cancel refusal: {}", err_cancel);
+
+		let err_refresh = w.order_refresh_plan(&json!({"fills": {"refresh_keeps_order": true}}), &order_id, None)
+			.err().expect("refused").to_string();
+		assert!(err_refresh.contains("is lost") && err_refresh.contains(&exit_coin), "refresh refusal: {}", err_refresh);
+
+		let listed = w.resting_orders(&[], false).unwrap();
+		let op = &listed["orders"][0]["operator"];
+		assert_eq!(op["state"], json!("lost"), "{}", listed);
+		assert_eq!(op["exit_coin"], json!(exit_coin), "operator view must include exit_coin: {}", listed);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
