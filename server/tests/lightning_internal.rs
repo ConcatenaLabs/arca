@@ -459,6 +459,9 @@ async fn an_early_preimage_does_not_settle_a_voided_receive() {
 	let early = post(&g, &w.hash, &w.preimage).ok();
 	assert_eq!((early["state"].as_str(), early["preimage"].as_str()), (Some("accepted"), None));
 	assert_eq!(send_status(&g, &w.hash)["state"], "paying");
+	let row = g.r.server.store.receive(&w.hash).await.unwrap().unwrap();
+	assert_eq!(row.early_preimage, Some(w.preimage));
+	assert!(row.preimage.is_none());
 
 	// Advance past the pending-too-late threshold (`now + exit + window/2 > timeout`)
 	// while still before the leaf's timeout + operator_delay.
@@ -477,6 +480,9 @@ async fn an_early_preimage_does_not_settle_a_voided_receive() {
 		"cancelled receive must never settle or expose preimage: {}", st);
 	let sent = send_status(&g, &w.hash);
 	assert_eq!((sent["state"].as_str(), sent["preimage"].as_str()), (Some("failed"), None), "{}", sent);
+	let row = g.r.server.store.receive(&w.hash).await.unwrap().unwrap();
+	assert!(row.early_preimage.is_none(), "early_preimage must be cleared on cancellation");
+	assert!(row.preimage.is_none(), "preimage must remain None on cancellation");
 	refused("a preimage after cancellation", post(&g, &w.hash, &w.preimage), "htlc");
 
 	// The payer takes its coin back cleanly.
@@ -497,4 +503,152 @@ async fn an_early_preimage_does_not_settle_a_voided_receive() {
 	refused("a preimage for a void participation", post(&g, &w2.hash, &w2.preimage), "htlc");
 	wait_receive(&g, &w2.hash, "second voided receive cancelled", "cancelled").await;
 	assert!(receive_status(&g, &w2.hash)["preimage"].is_null());
+	let row2 = g.r.server.store.receive(&w2.hash).await.unwrap().unwrap();
+	assert!(row2.early_preimage.is_none());
+	assert!(row2.preimage.is_none());
+}
+
+/// An early-posted preimage while the participation is issued must never
+/// settle the payment or expose `preimage` if the participation expires:
+/// both the receive and internal send fail back cleanly with `early_preimage`
+/// cleared, and posting against an expired participation is refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_preimage_does_not_settle_an_expired_receive() {
+	let Some(mut g) = gateway("an_early_preimage_does_not_settle_an_expired_receive", tune).await else { return };
+	let x = g.r.x;
+	let post = |g: &Gateway, hash: &[u8; 32], pre: &[u8; 32]| g.r.http.post("lightning_preimage", &json!({"payment_hash": hex(hash),
+		"preimage": hex(pre)}));
+
+	// Receive 1: post preimage while issued, then expire the participation.
+	let w = Receiving::new(x, 100_000);
+	let r = w.ask(&g).ok();
+	let c = coin(&mut g, x).await;
+	let ahead = g.r.config.lightning.send_timeout_seconds + 600;
+	let p = payment(&g, &c, 100_000 + fee(100_000), send_terms(&g, w.hash, ahead), r["invoice"].as_str().unwrap());
+	let answer = g.r.http.post("lightning_send", &p.body).ok();
+	wait_receive(&g, &w.hash, "held inside the operator", "accepted").await;
+
+	let built = g.r.server.rounds.run_round_of(x).await.unwrap().expect("a round");
+	g.r.produce().await;
+	g.r.bury().await;
+	round_final(&g.r, &built.tx.txid()).await;
+
+	let early = post(&g, &w.hash, &w.preimage).ok();
+	assert_eq!((early["state"].as_str(), early["preimage"].as_str()), (Some("accepted"), None));
+	assert_eq!(send_status(&g, &w.hash)["state"], "paying");
+	let row = g.r.server.store.receive(&w.hash).await.unwrap().unwrap();
+	assert_eq!(row.early_preimage, Some(w.preimage));
+	assert!(row.preimage.is_none());
+
+	let pid: [u8; 32] = unhex(receive_status(&g, &w.hash)["participation_id"].as_str().unwrap()).try_into().unwrap();
+	assert!(g.r.server.store.expire_participation(&pid, u32::MAX).await.unwrap());
+	wait_receive(&g, &w.hash, "expired receive cancelled", "cancelled").await;
+	wait_send(&g, &w.hash, "internal send failed back", "failed").await;
+
+	let st = receive_status(&g, &w.hash);
+	assert_eq!((st["state"].as_str(), st["settled"].as_bool(), st["preimage"].as_str()), (Some("cancelled"), Some(false), None),
+		"expired receive must never settle or expose preimage: {}", st);
+	let sent = send_status(&g, &w.hash);
+	assert_eq!((sent["state"].as_str(), sent["preimage"].as_str()), (Some("failed"), None), "{}", sent);
+	let row = g.r.server.store.receive(&w.hash).await.unwrap().unwrap();
+	assert!(row.early_preimage.is_none(), "early_preimage must be cleared when expired");
+	assert!(row.preimage.is_none(), "preimage must remain None when expired");
+	refused("a preimage after expiration cancellation", post(&g, &w.hash, &w.preimage), "htlc");
+
+	let (ph, pv) = htlc_coin(&g, &c, &p, &answer);
+	let back = take_back(&g, &ph, &pv).ok();
+	assert!(back["outputs"][0]["record"].is_string(), "{}", back);
+
+	// Receive 2: posting `lightning_preimage` directly against an `accepted`
+	// receive whose participation is already `expired` is refused with `htlc`.
+	let w2 = Receiving::new(x, 100_000);
+	let r2 = w2.ask(&g).ok();
+	let c2 = coin(&mut g, x).await;
+	let p2 = payment(&g, &c2, 100_000 + fee(100_000), send_terms(&g, w2.hash, ahead), r2["invoice"].as_str().unwrap());
+	g.r.http.post("lightning_send", &p2.body).ok();
+	wait_receive(&g, &w2.hash, "second receive held", "accepted").await;
+	let built2 = g.r.server.rounds.run_round_of(x).await.unwrap().expect("a round");
+	g.r.produce().await;
+	g.r.bury().await;
+	round_final(&g.r, &built2.tx.txid()).await;
+	let pid2: [u8; 32] = unhex(receive_status(&g, &w2.hash)["participation_id"].as_str().unwrap()).try_into().unwrap();
+	assert!(g.r.server.store.expire_participation(&pid2, u32::MAX).await.unwrap());
+	refused("a preimage for an expired participation", post(&g, &w2.hash, &w2.preimage), "htlc");
+	wait_receive(&g, &w2.hash, "second expired receive cancelled", "cancelled").await;
+	let row2 = g.r.server.store.receive(&w2.hash).await.unwrap().unwrap();
+	assert!(row2.early_preimage.is_none());
+	assert!(row2.preimage.is_none());
+}
+
+/// An early-posted preimage whose participation is released only after the
+/// claim deadline (`timeout + operator_delay`) must NOT promote to `claimed`
+/// or expose `preimage`, and is eventually cancelled without settling.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_early_preimage_is_not_promoted_when_released_after_deadline() {
+	let Some(mut g) = gateway("an_early_preimage_is_not_promoted_when_released_after_deadline", tune).await else { return };
+	let x = g.r.x;
+	let post = |g: &Gateway, hash: &[u8; 32], pre: &[u8; 32]| g.r.http.post("lightning_preimage", &json!({"payment_hash": hex(hash),
+		"preimage": hex(pre)}));
+
+	let w = Receiving::new(x, 100_000);
+	let r = w.ask(&g).ok();
+	let c = coin(&mut g, x).await;
+	let ahead = g.r.config.lightning.send_timeout_seconds + 600;
+	let p = payment(&g, &c, 100_000 + fee(100_000), send_terms(&g, w.hash, ahead), r["invoice"].as_str().unwrap());
+	let answer = g.r.http.post("lightning_send", &p.body).ok();
+	wait_receive(&g, &w.hash, "held inside the operator", "accepted").await;
+
+	// Post early preimage while pending, well within the claim deadline.
+	let early = post(&g, &w.hash, &w.preimage).ok();
+	assert_eq!((early["state"].as_str(), early["preimage"].as_str()), (Some("accepted"), None));
+	let row = g.r.server.store.receive(&w.hash).await.unwrap().unwrap();
+	assert_eq!(row.early_preimage, Some(w.preimage));
+	assert!(row.preimage.is_none());
+
+	let built = g.r.server.rounds.run_round_of(x).await.unwrap().expect("a round");
+	g.r.produce().await;
+	g.r.bury().await;
+	round_final(&g.r, &built.tx.txid()).await;
+
+	// Advance past `timeout + operator_delay` (512 s), still before the
+	// cancellation grace period (`+ 3600 s`) and forfeit deadline (86400 s).
+	let timeout = receive_status(&g, &w.hash)["timeout"].as_u64().unwrap() as u32;
+	let cur = mtp(&g.r).to_consensus_u32();
+	advance_mtp(&g.r, (timeout + 512).saturating_sub(cur) + 300).await;
+	g.r.synced().await;
+
+	// Release the participation after the claim deadline: neither `pass()` nor
+	// `lightning_receive_status` may promote it or expose `preimage`.
+	let (held, _, round) = take_leaf(&g, &w).await;
+	g.r.server.receives.pass().await.unwrap();
+	let st = receive_status(&g, &w.hash);
+	assert_eq!((st["state"].as_str(), st["preimage"].as_str()), (Some("accepted"), None),
+		"late release must not promote or expose preimage: {}", st);
+	assert_eq!(send_status(&g, &w.hash)["state"], "paying", "internal send must not settle on late release");
+	let row = g.r.server.store.receive(&w.hash).await.unwrap().unwrap();
+	assert_eq!(row.state, server::store::ReceiveState::Accepted);
+	assert!(row.preimage.is_none());
+	refused("a preimage posted past the claim deadline", post(&g, &w.hash, &w.preimage), "htlc");
+
+	// Advance past the cancellation threshold (`timeout + operator_delay + 3600`):
+	// the receive and internal send fail back cleanly without settling.
+	advance_mtp(&g.r, 3_700).await;
+	g.r.synced().await;
+	wait_receive(&g, &w.hash, "late-released receive cancelled", "cancelled").await;
+	wait_send(&g, &w.hash, "internal send failed back", "failed").await;
+
+	let st = receive_status(&g, &w.hash);
+	assert_eq!((st["state"].as_str(), st["settled"].as_bool(), st["preimage"].as_str()), (Some("cancelled"), Some(false), None),
+		"cancelled receive must never settle or expose preimage: {}", st);
+	let sent = send_status(&g, &w.hash);
+	assert_eq!((sent["state"].as_str(), sent["preimage"].as_str()), (Some("failed"), None), "{}", sent);
+	let row = g.r.server.store.receive(&w.hash).await.unwrap().unwrap();
+	assert!(row.early_preimage.is_none(), "early_preimage must be cleared on cancellation");
+	assert!(row.preimage.is_none(), "preimage must remain None on cancellation");
+
+	let (ph, pv) = htlc_coin(&g, &c, &p, &answer);
+	let back = take_back(&g, &ph, &pv).ok();
+	assert!(back["outputs"][0]["record"].is_string(), "{}", back);
+	refused("the receiver's claim once failed back", g.r.http.post("lightning_receive_claim", &claim_body(&g, &w, &held, &round,
+		&w.preimage)), "htlc");
 }

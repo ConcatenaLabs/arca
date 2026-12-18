@@ -840,9 +840,11 @@ While the participation is `pending` or `issued`, the operator stores the
 preimage privately without claiming or settling the payment and omits
 `preimage` from status responses; if the participation becomes `void` or
 `expired`, the payment is failed back without settling and the stored
-preimage is cleared. Once the participation is `released`, the payment is
+preimage is cleared. Once the participation is `released` within the claim deadline, the payment is
 `claimed` with the preimage, settled (or the internal send decided), its
-status serves `preimage`, and its owner can still claim the leaf.
+status serves `preimage`, and its owner can still claim the leaf; if the leaf
+is released only after its claim deadline, the early-posted preimage is dropped
+and the payment is failed back.
 
 A leaf's timeout is computed at the block interval the operator publishes:
 a chain running twice as fast would let a claim on the chain come after the
@@ -4173,7 +4175,10 @@ request in Y with Y served by no node. A leaf taken on-chain and never
 claimed is refunded by the watcher once its timeout has passed, not before,
 and its payment failed back to the payer, a late claim refused; a leaf
 claimed on the chain by its owner settles its payment from the preimage the
-claim reveals.
+claim reveals. A preimage posted to `lightning_preimage` while a node-held
+receive's participation is `pending` or `issued` leaves the node's hold
+invoice `accepted` until release, when it settles; if voided instead, the
+hold invoice is cancelled and the early preimage cleared.
 
 `tests/lightning_internal.rs` pays a receive's invoice from a leaf of the same
 operator: the payment is held by the send leaf (`held_by: send`), the node's
@@ -4192,8 +4197,8 @@ receives under (`unknown_payment`); posted while the participation is
 `preimage` in status and without settling), and once the leaf is released it
 promotes to `claimed`, serves `preimage`, decides the send `paid`, and the
 owner still claims; if the participation instead becomes `void` or
-`expired`, the receive and internal send fail back without settling or
-exposing `preimage`.
+`expired`, or if the leaf is released only after its claim deadline, the
+receive and internal send fail back without settling or exposing `preimage`.
 
 `tests/e2e.rs` runs the server as an operator runs it: `arca-signer` in its own
 process holding the operator key, `Server::start` with its tasks and its HTTP
