@@ -1351,12 +1351,12 @@ pub struct LightningReceived {
 	/// For a payment held by a send: that send leaf's timeout, a median time.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub send_timeout: Option<u32>,
-	/// The preimage, once the operator knows it.
+	/// The preimage, once the payment is claimed.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub preimage: Option<String>,
 }
 
-/// `POST /v1/lightning_preimage`: the preimage of a payment into the tree,
+/// `POST /v1/lightning_preimage`: the preimage of a held payment into the tree,
 /// from anyone who has it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LightningPreimage {

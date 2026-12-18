@@ -4252,4 +4252,487 @@ mod tests {
 		assert!(unheld.is_empty(), "settle_held_history must match held round leaf with different auths");
 		assert_eq!(w2.store.coin(&id_0).unwrap().unwrap().state, "spent");
 	}
+
+	/// Encode a minimal valid SeqLN BOLT11 invoice readable by `parse_invoice`.
+	fn test_bolt11(asset: AssetId, amount_atoms: u64, payment_hash: &[u8; 32]) -> String {
+		const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+		fn polymod(values: &[u8]) -> u32 {
+			const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+			let mut chk: u32 = 1;
+			for v in values {
+				let b = chk >> 25;
+				chk = ((chk & 0x1ffffff) << 5) ^ (*v as u32);
+				for (i, g) in GEN.iter().enumerate() {
+					if (b >> i) & 1 == 1 {
+						chk ^= g;
+					}
+				}
+			}
+			chk
+		}
+		fn to_groups(bytes: &[u8]) -> Vec<u8> {
+			let mut out = vec![];
+			let (mut acc, mut bits) = (0u32, 0u32);
+			for &b in bytes {
+				acc = (acc << 8) | b as u32;
+				bits += 8;
+				while bits >= 5 {
+					bits -= 5;
+					out.push(((acc >> bits) & 31) as u8);
+				}
+			}
+			if bits > 0 {
+				out.push(((acc << (5 - bits)) & 31) as u8);
+			}
+			out
+		}
+		assert_eq!(amount_atoms % 100, 0, "amount must be a multiple of 100 atoms for u-multiplier");
+		let hrp = format!("lnsqrt{}u", amount_atoms / 100);
+		let mut data: Vec<u8> = vec![];
+		let ts: u64 = 1_800_000_000;
+		for shift in (0..7).rev() {
+			data.push(((ts >> (shift * 5)) & 31) as u8);
+		}
+		// Tag 1: payment_hash (52 groups).
+		data.extend_from_slice(&[1, 1, 20]); // 1*32 + 20 = 52
+		data.extend(to_groups(payment_hash));
+		// Tag 29: Sequentia asset id (52 groups, display-order bytes).
+		let asset_bytes = unhex(&asset.to_string()).unwrap();
+		data.extend_from_slice(&[29, 1, 20]);
+		data.extend(to_groups(&asset_bytes));
+		// 104-group signature placeholder.
+		data.extend(std::iter::repeat_n(0u8, 104));
+		let mut chk: Vec<u8> = hrp.bytes().map(|b| b >> 5).collect();
+		chk.push(0);
+		chk.extend(hrp.bytes().map(|b| b & 31));
+		chk.extend(&data);
+		chk.extend_from_slice(&[0; 6]);
+		let pm = polymod(&chk) ^ 1;
+		for shift in (0..6).rev() {
+			data.push(((pm >> (shift * 5)) & 31) as u8);
+		}
+		let encoded: String = data.into_iter().map(|g| CHARSET[g as usize] as char).collect();
+		format!("{}1{}", hrp, encoded)
+	}
+
+	/// End-to-end wallet flow for an early-posted Lightning receive preimage:
+	/// Wallet 1 posts `lightning_preimage` while the receive's participation is
+	/// `issued` (operator responds `200 OK` with `state: "accepted"` and no
+	/// `preimage`) and then closes permanently; Wallet 2 (same mnemonic, fresh
+	/// store with no local preimage) restores the receive, completes
+	/// `forfeit_leaves` to release the `htlc-1` leaf, immediately observes
+	/// `state: "claimed"` with `preimage` from `lightning_receive_status`, and
+	/// claims the leaf cleanly into a live coin of its own.
+	#[test]
+	fn early_posted_preimage_is_recovered_and_claimed_by_second_wallet_after_release() {
+		let _serial = super::super::chain::gap_serial();
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::sync::{Arc, Mutex};
+		use arca_covenant::encode::Encoding;
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use arca_covenant::{ExplicitOutput, HtlcDirection, HtlcTerms, NewLeaf, Pair, Transfer, TransferInput};
+		use elements::confidential;
+
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[201; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let chain = arca_covenant::Chain::new(genesis);
+		let asset = AssetId::from_slice(&[11; 32]).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let exit_delay = RelativeTime::from_units(254).unwrap();
+		let op_delay = RelativeTime::from_units(1).unwrap();
+		let htlc_timeout = MedianTime::from_consensus(1_800_000_000 + 7 * 86_400).unwrap();
+		let expiries = vec![MedianTime::from_consensus(1_800_000_000 + 28 * 86_400).unwrap()];
+
+		// External preimage not derived from Wallet 1's mnemonic (`hash_given = true`).
+		let swap_preimage = [0x99u8; 32];
+		let payment_hash = sha256::Hash::hash(&swap_preimage).to_byte_array();
+		let hash_hex = hex(&payment_hash);
+		let pid = super::super::lightning::receive_participation_id(&payment_hash);
+		let pid_hex = hex(&pid);
+		let unlock_preimage = [0x61u8; 32];
+		let unlock_hash = sha256::Hash::hash(&unlock_preimage).to_byte_array();
+
+		let amount_asked: u64 = 500_000;
+		let fee: u64 = 0;
+		let leaf_value: u64 = amount_asked - fee;
+		let invoice = test_bolt11(asset, amount_asked, &payment_hash);
+		assert_eq!(super::super::lightning::parse_invoice(&invoice).unwrap().payment_hash, payment_hash);
+
+		let recv_nonce = [0x31u8; 32];
+		let recv_owner = keys.leaf_xonly(&recv_nonce).unwrap();
+		let htlc_terms = HtlcTerms { direction: HtlcDirection::Receive, payment_hash, timeout: htlc_timeout, operator_delay: op_delay };
+
+		let issuance_in = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x55; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x17; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let schedule = arca_covenant::ClockSchedule::new(token, op, exit_delay, expiries).unwrap();
+		let other_owner = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let leaves: Vec<LeafSpec> = (0..4u8).map(|i| LeafSpec {
+			claim: None,
+			template: if i == 0 { Template::Htlc1 } else { Template::Vtxo1 },
+			owner: if i == 0 { recv_owner } else { other_owner(60 + i) },
+			value: leaf_value,
+			owner_nonce: if i == 0 { recv_nonce } else { [0xd0 + i; 32] },
+			operator_nonce: [0xe0 + i; 32],
+			exit_delay,
+			unlock_hash: if i == 0 { unlock_hash } else { [0xf0 + i; 32] },
+			htlc: if i == 0 { Some(htlc_terms) } else { None },
+			order: None, landing: None, channel: None,
+		}).collect();
+		let tree = Tree::build(TreeParams {
+			asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+			radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+		}, &leaves).unwrap();
+		let round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let round_txid = round_tx.txid().to_string();
+		let htlc_record = tree.record(0);
+		let htlc_leaf_id = htlc_record.leaf_id().unwrap().to_string();
+
+		let tree_json = json!({
+			"round_txid": round_txid,
+			"batch_vout": 0,
+			"kind": "tree",
+			"asset": asset.to_string(),
+			"genesis_hash": genesis.to_string(),
+			"schedule": hex(&schedule.encode()),
+			"burn": false,
+			"delegated_reclaim": false,
+			"radix": 4,
+			"reserve": {"fixed": {"node": "1000", "entry": "1000"}},
+			"min_leaf": "1000",
+			"leaves": leaves.iter().enumerate().map(|(i, l)| {
+				let mut v = json!({
+					"template": if i == 0 { "htlc-1" } else { "vtxo-1" },
+					"owner": hex(&l.owner.serialize()),
+					"value": l.value.to_string(),
+					"owner_nonce": hex(&l.owner_nonce),
+					"operator_nonce": hex(&l.operator_nonce),
+					"exit_delay_units": l.exit_delay.units(),
+					"unlock_hash": hex(&l.unlock_hash),
+				});
+				if let Some(h) = l.htlc {
+					v["htlc"] = json!({
+						"direction": "receive",
+						"payment_hash": hex(&h.payment_hash),
+						"timeout": h.timeout.to_consensus_u32(),
+						"operator_delay_units": h.operator_delay.units(),
+					});
+				}
+				v
+			}).collect::<Vec<_>>(),
+		});
+		let info_json = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"keepers": {"keys": [], "required": 0},
+			"min_exit_delay_units": 1,
+			"max_exit_delay_units": 500,
+			"assets": [{
+				"asset": asset.to_string(),
+				"min_leaf": "1000",
+				"fees": {"lightning_ppm": 0, "lightning_base": "0"},
+			}],
+			"fees": {
+				"margin_multiple": 1,
+				"max_margin_multiple": 100,
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+			},
+			"lightning": {
+				"receive": {
+					"operator_delay_units": op_delay.units(),
+					"block_seconds": 60,
+					"window_seconds": 6 * 3600,
+				},
+			},
+		});
+
+		#[derive(Default)]
+		struct OpState {
+			participation_released: bool,
+			stored_preimage: Option<[u8; 32]>,
+			receive_claimed: bool,
+			htlc_coin_record: Option<CoinRecord>,
+			claim_called: bool,
+		}
+		let state = Arc::new(Mutex::new(OpState::default()));
+		let state_srv = state.clone();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let server_url = format!("http://{}", listener.local_addr().unwrap());
+		let round_tx_srv = round_tx.clone();
+		let htlc_record_srv = htlc_record.clone();
+		let hash_hex_srv = hash_hex.clone();
+		let pid_hex_srv = pid_hex.clone();
+		let invoice_srv = invoice.clone();
+		let htlc_leaf_id_srv = htlc_leaf_id.clone();
+		let round_txid_srv = round_txid.clone();
+
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let (mut length, mut path) = (0usize, String::new());
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if path.is_empty() {
+						path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let call = path.rsplit('/').next().unwrap_or("");
+				let receive_status_json = |st: &OpState| {
+					let mut v = json!({
+						"payment_hash": hash_hex_srv,
+						"asset": asset.to_string(),
+						"amount": amount_asked.to_string(),
+						"fee": fee.to_string(),
+						"value": leaf_value.to_string(),
+						"invoice": invoice_srv,
+						"expires_at": 1_800_003_600u64,
+						"state": if st.receive_claimed { "claimed" } else { "accepted" },
+						"settled": st.receive_claimed,
+						"participation_id": pid_hex_srv,
+						"timeout": htlc_timeout.to_consensus_u32(),
+						"exit_delay_units": exit_delay.units(),
+						"held_by": "send",
+					});
+					if let (true, Some(p)) = (st.receive_claimed, st.stored_preimage) {
+						v["preimage"] = json!(hex(&p));
+					}
+					v
+				};
+				let out = match call {
+					"info" => info_json.clone(),
+					"challenge" => json!({"challenge": "00".repeat(32)}),
+					"mailbox" => json!({"messages": []}),
+					"plans" => json!({"plans": []}),
+					"bind_mailbox" => json!({}),
+					"witness" => {
+						let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap();
+						let end_h = [0x11u8; 32];
+						let sig = super::super::wallet::sign(&op_kp, &super::super::client::record_end_digest(&chain, 1, &end_h, &nonce));
+						json!({
+							"end": {"entry": 1, "hash": hex(&end_h), "signature": hex(sig.as_ref())},
+							"head": null,
+							"hashes": [],
+						})
+					},
+					"leaf_data" => {
+						let st = state_srv.lock().unwrap();
+						let receives = if !st.receive_claimed {
+							vec![json!({
+								"payment_hash": hash_hex_srv,
+								"asset": asset.to_string(),
+								"amount": amount_asked.to_string(),
+								"fee": fee.to_string(),
+								"invoice": invoice_srv,
+								"owner": hex(&recv_owner.serialize()),
+								"owner_nonce": hex(&recv_nonce),
+								"exit_delay_units": exit_delay.units(),
+								"state": "accepted",
+								"participation_id": pid_hex_srv,
+								"timeout": htlc_timeout.to_consensus_u32(),
+							})]
+						} else {
+							vec![]
+						};
+						json!({"leaves": [], "next": null, "receives": receives, "held": [], "asked": []})
+					},
+					"lightning_preimage" => {
+						let pre = unhex32(req["preimage"].as_str().unwrap()).unwrap();
+						assert_eq!(sha256::Hash::hash(&pre).to_byte_array(), payment_hash);
+						let mut st = state_srv.lock().unwrap();
+						if st.stored_preimage.is_none() {
+							st.stored_preimage = Some(pre);
+						}
+						if st.participation_released {
+							st.receive_claimed = true;
+						}
+						receive_status_json(&st)
+					},
+					"lightning_receive_status" => {
+						let mut st = state_srv.lock().unwrap();
+						if !st.receive_claimed && st.participation_released && st.stored_preimage.is_some() {
+							st.receive_claimed = true;
+						}
+						receive_status_json(&st)
+					},
+					"participation_status" => {
+						let st = state_srv.lock().unwrap();
+						json!({
+							"participation_id": pid_hex_srv,
+							"state": if st.participation_released { "released" } else { "issued" },
+							"unlock_hash": hex(&unlock_hash),
+							"refund_delay_units": 1,
+							"round": {"txid": round_txid_srv, "connector_vout": 1},
+							"outputs": [{
+								"kind": "leaf",
+								"asset": asset.to_string(),
+								"value": leaf_value.to_string(),
+								"batch_vout": 0,
+								"leaf_index": 0,
+								"leaf_id": htlc_leaf_id_srv,
+							}],
+						})
+					},
+					"tree" => tree_json.clone(),
+					"forfeit_leaves" => {
+						let mut st = state_srv.lock().unwrap();
+						let auths: Vec<(Signature, MedianTime)> = req["leaves"][0]["auths"].as_array().unwrap().iter().map(|a| {
+							let s = Signature::from_slice(&unhex(a["signature"].as_str().unwrap()).unwrap()).unwrap();
+							let t = MedianTime::from_consensus(a["time"].as_u64().unwrap() as u32).unwrap();
+							(s, t)
+						}).collect();
+						st.htlc_coin_record = Some(CoinRecord::Leaf {
+							record: htlc_record_srv.clone(),
+							preimage: unlock_preimage,
+							auths,
+						});
+						st.participation_released = true;
+						json!({"state": "released", "preimage": hex(&unlock_preimage)})
+					},
+					"lightning_receive_claim" => {
+						let pre = unhex32(req["preimage"].as_str().unwrap()).unwrap();
+						assert_eq!(pre, swap_preimage);
+						let mut st = state_srv.lock().unwrap();
+						st.receive_claimed = true;
+						st.claim_called = true;
+						let in_rec = st.htlc_coin_record.clone().expect("htlc coin record from forfeit_leaves");
+						let policy = arca_covenant::WalletPolicy {
+							min_exit_delay: RelativeTime::from_units(1).unwrap(),
+							max_exit_delay: RelativeTime::from_units(500).unwrap(),
+							horizon: 0,
+							..arca_covenant::WalletPolicy::new(chain, op, now)
+						};
+						let valid_in = in_rec.resolve(std::slice::from_ref(&round_tx_srv), &policy).unwrap();
+						let cpv: u64 = req["inputs"][0]["checkpoint_value"].as_str().unwrap().parse().unwrap();
+						let owner_cp = Signature::from_slice(&unhex(req["inputs"][0]["checkpoint_sig"].as_str().unwrap()).unwrap()).unwrap();
+						let owner_re = Signature::from_slice(&unhex(req["inputs"][0]["reassignment_sig"].as_str().unwrap()).unwrap()).unwrap();
+
+						let o = &req["outputs"][0];
+						let out_asset = AssetId::from_str(o["asset"].as_str().unwrap()).unwrap();
+						let out_val: u64 = o["value"].as_str().unwrap().parse().unwrap();
+						let out_owner = XOnlyPublicKey::from_slice(&unhex(o["owner"].as_str().unwrap()).unwrap()).unwrap();
+						let out_nonce = unhex32(o["owner_nonce"].as_str().unwrap()).unwrap();
+						let creator_nonce = unhex32(o["creator_nonce"].as_str().unwrap()).unwrap();
+						let out_delay = RelativeTime::from_units(o["exit_delay_units"].as_u64().unwrap() as u16).unwrap();
+						let out_leaf = NewLeaf {
+							lock: None, v2: false, owner: out_owner, owner_nonce: out_nonce, creator_nonce,
+							exit_delay: out_delay, htlc: None, landing: None,
+						};
+						let out_explicit = ExplicitOutput::new(out_asset, out_val, out_leaf.policy(op, chain).script_pubkey());
+						let plan = TransferPlan {
+							locks: vec![None],
+							checkpoint_exit: false,
+							inputs: vec![(valid_in, cpv)],
+							outputs: vec![out_explicit.clone()],
+						};
+						let op_cp = super::super::wallet::sign(&op_kp, &plan.checkpoint_message(0).unwrap().digest);
+						let op_re = super::super::wallet::sign(&op_kp, &plan.reassignment_message(0).unwrap().digest);
+						let out_rec = CoinRecord::Transfer(Box::new(Transfer {
+							inputs: vec![TransferInput {
+								lock: None,
+								exit: plan.exit(0),
+								coin: in_rec,
+								checkpoint_value: cpv,
+								checkpoint: Pair { operator: op_cp, owner: owner_cp },
+								reassignment: Pair { operator: op_re, owner: owner_re },
+							}],
+							outputs: vec![out_explicit.clone()],
+							index: 0,
+							leaf: out_leaf,
+						}));
+						let out_valid = out_rec.validate(std::slice::from_ref(&round_tx_srv), &policy, &out_owner, &out_nonce).unwrap();
+						json!({
+							"cosigned": {
+								"transfer_id": "aa".repeat(32),
+								"outputs": [{
+									"leaf_id": out_valid.id.to_string(),
+									"record": hex(&out_rec.to_bytes().unwrap()),
+								}],
+							},
+							"receive": receive_status_json(&st),
+						})
+					},
+					_ => json!({}),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		let node_url = mock_multi_tx_node(vec![round_tx], asset);
+
+		// Wallet 1: posts the preimage while the receive's participation is
+		// still `issued`, verifies it stays `accepted` without exposing
+		// `preimage`, and closes permanently.
+		{
+			let w1 = test_wallet(&server_url, &node_url, genesis, op);
+			let posted = w1.lightning_post_preimage(&hash_hex, &swap_preimage).unwrap();
+			assert_eq!(posted["state"], "accepted", "early post must keep receive accepted: {}", posted);
+			assert!(posted["preimage"].is_null(), "early post must not expose preimage: {}", posted);
+			let looked = w1.lightning_lookup(&hash_hex).unwrap();
+			assert_eq!(looked["state"], "accepted", "status before release must stay accepted: {}", looked);
+			assert!(looked["preimage"].is_null(), "status before release must omit preimage: {}", looked);
+		}
+
+		// Wallet 2: fresh store from the same mnemonic with NO local preimage.
+		// Restores the accepted receive, completes `forfeit_leaves` (releasing
+		// the leaf), fetches the served preimage from `lightning_receive_status`,
+		// and claims the leaf into a live coin of its own.
+		let mut w2 = test_wallet(&server_url, &node_url, genesis, op);
+		assert!(w2.receives().unwrap().is_empty());
+		let restored = w2.restore().unwrap();
+		assert!(restored["not_recovered"].as_array().unwrap().is_empty(), "restore had unrecovered items: {}", restored);
+
+		let st = state.lock().unwrap();
+		assert!(st.participation_released, "Wallet 2 must have completed forfeit_leaves; restore={}", restored);
+		assert!(st.receive_claimed, "operator must have promoted receive to claimed on release; restore={}", restored);
+		assert!(st.claim_called, "Wallet 2 must have claimed the htlc-1 leaf using the served preimage; restore={}", restored);
+		drop(st);
+
+		let rec = w2.receives().unwrap().get(&hash_hex).cloned().expect("receive recorded in Wallet 2");
+		assert_eq!(rec["state"], "received", "receive must finish in received state: {}", rec);
+		assert_eq!(rec["hash_given"], true);
+		assert_eq!(w2.store.coin(&htlc_leaf_id).unwrap().unwrap().state, "spent", "htlc-1 receive leaf must be spent by claim");
+		let claimed_id = rec["leaf"].as_str().expect("claimed output leaf id");
+		let claimed_coin = w2.store.coin(claimed_id).unwrap().expect("claimed leaf stored in Wallet 2");
+		assert_eq!(claimed_coin.state, "live", "claimed output coin must be live");
+	}
 }
