@@ -2327,6 +2327,20 @@ impl Wallet {
 		Ok(self.store.nonce(&nonce)?.is_some_and(|n| n.state == "pending"))
 	}
 
+	/// Whether a record-less `batch` entry carries a valid `owner_nonce` and
+	/// `owner` key derived from this wallet's mnemonic (an un-released round
+	/// leaf made by another store of the same mnemonic, rather than an unowned
+	/// or forged batch stub).
+	fn is_owned_batch_stub(&self, e: &Value) -> bool {
+		if e["kind"].as_str() != Some("batch") || !e["record"].as_str().unwrap_or("").is_empty() {
+			return false;
+		}
+		let Ok(nonce) = unhex32(e["owner_nonce"].as_str().unwrap_or("")) else { return false };
+		let Ok(owner_bytes) = unhex32(e["owner"].as_str().unwrap_or("")) else { return false };
+		let Ok(owner) = XOnlyPublicKey::from_slice(&owner_bytes) else { return false };
+		self.keys.leaf_xonly(&nonce).is_ok_and(|mine| mine == owner)
+	}
+
 	/// A coin the store holds, checked as held, if it still checks.
 	fn held_valid(&self, c: &super::store::CoinRow, now: MedianTime) -> Option<ValidCoin> {
 		let record = Self::record_of(c).ok()?;
@@ -2677,8 +2691,8 @@ impl Wallet {
 					}
 				} else if settled
 					&& !id.is_empty()
-					&& (!t.batch_stubs.contains(&id) || t.misses.contains_key(&id))
-					&& t.misses.get(&id).is_some_and(|ms| ms.iter().any(|m| m.passing))
+					&& (t.misses.get(&id).is_some_and(|ms| ms.iter().any(|m| m.passing))
+						|| (t.batch_stubs.contains(&id) && self.is_owned_batch_stub(e)))
 					&& !self.drew_nonce_of(e)?
 				{
 					read.insert_untaken(id, now, false);
@@ -7265,17 +7279,34 @@ mod tests {
 		assert!(w.catch_up_read().unwrap().untaken.contains_key(&id_honest));
 		assert_eq!(w.catch_up_read().unwrap().fast_retry.get(&id_honest).copied(), Some(UNTAKEN_FAST_RETRIES));
 
-		// Subcase A: catch-up receives 260 record-less batch stubs -> MUST NOT
-		// insert them into `untaken` or evict `id_honest`.
+		// Subcase A: catch-up receives 260 unowned record-less batch stubs PLUS
+		// 1 mnemonic-owned record-less batch stub (an un-released round leaf
+		// made by another store of the same phrase). Unowned stubs must NOT
+		// enter `untaken` or evict `id_honest`; the owned stub IS queued with
+		// low priority (`fast = false`, no `fast_retry`) so a later catch-up
+		// asks for it by id once its round is final.
+		let owned_stub_nonce = [0x49u8; 32];
+		let owned_stub_owner = w.keys.leaf_xonly(&owned_stub_nonce).unwrap();
+		let owned_stub_id = hex(&[0x4au8; 32]);
+		let mut mixed_stubs = stubs;
+		mixed_stubs.push(json!({
+			"leaf_id": owned_stub_id,
+			"kind": "batch",
+			"record": "",
+			"owner": hex(&owned_stub_owner.serialize()),
+			"owner_nonce": hex(&owned_stub_nonce),
+		}));
 		{
 			let mut st = op_state.lock().unwrap();
-			st.leaf_data_body = json!({"leaves": stubs, "asked": [], "held": [], "next": "ep1:1.2"});
+			st.leaf_data_body = json!({"leaves": mixed_stubs, "asked": [], "held": [], "next": "ep1:1.2"});
 		}
 		w.catch_up().unwrap();
 		let r1 = w.catch_up_read().unwrap();
-		assert_eq!(r1.untaken.len(), 1, "record-less batch stubs must not fill untaken: len={}", r1.untaken.len());
+		assert_eq!(r1.untaken.len(), 2, "only id_honest and the owned batch stub should be in untaken: len={}", r1.untaken.len());
 		assert!(r1.untaken.contains_key(&id_honest));
 		assert!(r1.fast_retry.get(&id_honest).copied().unwrap_or(0) > 0);
+		assert!(r1.untaken.contains_key(&owned_stub_id), "owned un-released batch stub must be queued in untaken for by-id retry");
+		assert!(!r1.fast_retry.contains_key(&owned_stub_id), "owned batch stub must use low-priority untaken without fast_retry");
 
 		// Subcase B: catch-up receives 260 low-priority passing-miss entries ->
 		// MUST NOT evict active `fast_retry` coin `id_honest`, and no orphaned

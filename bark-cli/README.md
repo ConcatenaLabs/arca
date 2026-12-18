@@ -196,9 +196,9 @@ refused once, recorded in the bounded 24-hour `untaken` set (up to 256 ids,
 where low-priority catch-up entries never evict active prompt-retry entries, a
 new mailbox by-id retry evicts the oldest active prompt-retry entry with the
 fewest retries remaining if all slots hold active prompt retries while retaining
-evicted ids in a bounded 24-hour suppression set, and record-less batch stubs
-without a passing miss on the same id are not inserted), and retried promptly on
-subsequent syncs (for a bounded number of prompt retries before falling back to
+evicted ids in a bounded 24-hour suppression set, and unowned record-less batch
+stubs without a passing miss on the same id are not inserted), and retried
+promptly on subsequent syncs (for a bounded number of prompt retries before
 the ten-minute catch-up, with batch-level foreign keeper acknowledgements in
 `info` queued directly on the ten-minute cadence without prompt retries); a
 permanently refused leaf (decode failure, wrong owner, mismatched `leaf_id`, bad
