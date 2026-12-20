@@ -1298,6 +1298,8 @@ impl Wallet {
 				live_again.push(l.clone());
 			}
 		}
+		// A round of it the wallet refused is behind it now: its mark goes.
+		self.store.delete_meta(&round_refused_key(pid))?;
 		self.store.set_participation(pid, "void", None, None)?;
 		let mut out = json!({"participation": pid, "state": "void", "live_again": live_again, "void_reason": st["void_reason"]});
 		if !held_for_swap.is_empty() {

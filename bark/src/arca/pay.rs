@@ -908,6 +908,10 @@ impl Wallet {
 	///   they hold, a channel coin at the wallet's side of it, or one whose
 	///   participation states no value the wallet can read): as named.
 	///
+	/// One given up in a refresh whose round the wallet refused
+	/// ([`Self::in_refused_rounds`]) is not counted, a channel coin among
+	/// them: no round brings it back.
+	///
 	/// However many coins a refresh gives up, it goes in participations of
 	/// at most [`super::round::MAX_GIVEN`] coins of an asset, all at once,
 	/// and the operator builds each round of the asset from every
@@ -915,8 +919,11 @@ impl Wallet {
 	/// and its in-flight cap), whosever it is: more coins make more
 	/// participations, not more rounds, and the time named for them is one
 	/// round's ([`Self::settle_wait`]).
-	fn arriving_of(&self, asset: AssetId, held: Vec<(String, u64, &'static str)>) -> Result<(Vec<(String, u64, &'static str)>, usize), Error> {
+	pub(crate) fn arriving_of(&self, asset: AssetId, held: Vec<(String, u64, &'static str)>)
+		-> Result<(Vec<(String, u64, &'static str)>, usize), Error>
+	{
 		let elsewhere = self.spent_elsewhere()?;
+		let refused = self.in_refused_rounds()?;
 		let mut out: Vec<(String, u64, &'static str)> = Vec::with_capacity(held.len());
 		// Indices into `out` of the live coins a refresh gives up, and of the
 		// coins given up in each participation that waits for a round.
@@ -924,6 +931,11 @@ impl Wallet {
 		let mut given: BTreeMap<String, Vec<usize>> = BTreeMap::new();
 		for (l, v, why) in held {
 			let Some(row) = self.store.coin(&l)? else { continue };
+			// Its round refused: that round makes the wallet no coin, whatever
+			// the coin (a channel's too).
+			if refused.contains_key(&l) {
+				continue;
+			}
 			if elsewhere.contains(&l) {
 				out.push((l, v, why));
 				continue;
@@ -982,7 +994,9 @@ impl Wallet {
 				}
 			}
 		}
-		let giving = live.len() - dropped.len();
+		// Of the live ones, those still given up: `dropped` holds coins of
+		// participations that bring nothing back too, never live.
+		let giving = live.iter().filter(|i| !dropped.contains(i)).count();
 		let out = out.into_iter().enumerate().filter(|(i, _)| !dropped.contains(i)).map(|(_, c)| c).collect();
 		Ok((out, giving))
 	}
@@ -1017,6 +1031,15 @@ impl Wallet {
 	pub(crate) fn settle_first_of(&self, asset: AssetId, live: u64, need: u64, held: Vec<(String, u64, &'static str)>) -> Option<Error> {
 		// When what comes back cannot be read, nothing is said to be coming.
 		let (held, giving) = self.arriving_of(asset, held).ok()?;
+		self.settle_first_counted(asset, live, need, held, giving)
+	}
+
+	/// [`Self::settle_first_of`] of `held` as [`Self::arriving_of`] counts
+	/// it already: each coin at what its round brings back, `giving` of them
+	/// live coins a refresh gives up.
+	pub(crate) fn settle_first_counted(&self, asset: AssetId, live: u64, need: u64, held: Vec<(String, u64, &'static str)>, giving: usize)
+		-> Option<Error>
+	{
 		let more: u64 = held.iter().fold(0u64, |acc, (_, v, _)| acc.saturating_add(*v));
 		let mut whys: Vec<&str> = held.iter().map(|(_, _, w)| *w).collect();
 		whys.dedup();
@@ -10290,6 +10313,61 @@ mod tests {
 		// are no longer held as refused (the mark is read only while open).
 		w.store.set_participation(&refused_pid, "forfeiting", None, Some(&refused_round)).unwrap();
 		assert!(w.in_refused_rounds().unwrap().is_empty());
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// arca #879: how many live coins a refresh gives up is counted from the
+	/// live coins [`Wallet::arriving_of`] keeps, never by taking from them
+	/// the coins it drops of a participation that brings nothing back (an
+	/// offboard's, which leave the Arca). With no live coin and one such
+	/// coin, nothing is named, the count is 0, and nothing panics; with 17
+	/// live coins and two such coins, the 17 are counted, in two
+	/// participations, as the refusal says.
+	#[test]
+	fn arriving_counts_the_live_coins_given_up_apart_from_coins_that_come_back_as_nothing() {
+		let _serial = super::super::chain::gap_serial();
+		const EXPIRY: u32 = 1_900_000_000;
+		let mut coins = vec![(3_000_000u64, EXPIRY), (4_000_000u64, EXPIRY)];
+		coins.extend((0..17u64).map(|k| (2_000_000 + k * 1_000, EXPIRY)));
+		let extra = json!({"fees": {"refresh_ppm": 2_000, "refresh_base": "1000"}});
+		let (w, _info, asset, _, ids, dir) = margin_bound_fixture_with("arriving-giving-879", &coins, 150, None, None, 25, extra);
+		let offboarded: Vec<String> = ids[0..2].to_vec();
+		let live: Vec<String> = ids[2..19].to_vec();
+		// Both given up in an offboard of the wallet's own that waits for a
+		// round: it wants an output on the chain, no coin back.
+		let pid = hex(&[0x0f; 32]);
+		let body = json!({"inputs": offboarded.iter().map(|l| json!({"leaf_id": l})).collect::<Vec<_>>(),
+			"outputs": [{"offboard": {"asset": asset.to_string(), "value": "6990000"}}]});
+		w.store.put_participation(&pid, &body.to_string(), &json!(offboarded).to_string(), "[]").unwrap();
+		w.store.set_participation(&pid, "pending", None, None).unwrap();
+		for l in &offboarded {
+			w.store.set_coin_state(l, "given", &format!("participation {}", pid)).unwrap();
+		}
+		let value = |l: &String| w.store.coin(l).unwrap().unwrap().value;
+		let given: Vec<(String, u64, &'static str)> = offboarded.iter()
+			.map(|l| (l.clone(), value(l), "given up in a round of the wallet's own that settles it")).collect();
+
+		// No live coin, one coin of the offboard: nothing arrives, none given.
+		let (out, giving) = w.arriving_of(asset, given[..1].to_vec()).unwrap();
+		assert!(out.is_empty(), "{:?}", out);
+		assert_eq!(giving, 0);
+		assert!(w.settle_first_of(asset, 0, 1, given[..1].to_vec()).is_none());
+
+		// 17 live coins and both coins of the offboard: the 17, each less its
+		// refresh fee, in two participations.
+		let mut held: Vec<(String, u64, &'static str)> = live.iter().map(|l| (l.clone(), value(l), "arriving")).collect();
+		held.extend(given);
+		let (out, giving) = w.arriving_of(asset, held.clone()).unwrap();
+		assert_eq!(giving, 17);
+		assert_eq!(out.iter().map(|(l, ..)| l.clone()).collect::<BTreeSet<_>>(), live.iter().cloned().collect::<BTreeSet<_>>());
+		assert!(out.iter().all(|(l, v, _)| *v < value(l)), "each less its refresh fee: {:?}", out);
+		match w.settle_first_of(asset, 0, 1, held) {
+			Some(Error::SettleFirst { coins, message, .. }) => {
+				assert_eq!(coins.iter().cloned().collect::<BTreeSet<_>>(), live.iter().cloned().collect::<BTreeSet<_>>());
+				assert!(message.contains("(the 17 a refresh gives up go in 2 participations of at most 16 coins each"), "{}", message);
+			},
+			other => panic!("expected settle_first, got {:?}", other),
+		}
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 

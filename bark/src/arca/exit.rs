@@ -1205,6 +1205,7 @@ impl Wallet {
 			"given" => {
 				for (pid, _, given, _, pstate, _, _) in self.store.participations_in(&["submitting", "pending", "issued"])? {
 					if matches!(pstate.as_str(), "submitting" | "pending" | "issued") && given.contains(&format!("\"{}\"", leaf_id)) {
+						self.store.delete_meta(&super::round::round_refused_key(&pid))?;
 						self.store.set_participation(&pid, "withdrawn", None, None)?;
 					}
 				}
