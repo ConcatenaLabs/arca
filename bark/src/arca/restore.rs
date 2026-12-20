@@ -248,6 +248,41 @@ struct TakenServed {
 	conflicts_resolved: BTreeSet<String>,
 }
 
+/// What a call that completes the participations a restore found read ahead
+/// of the operator ([`Wallet::read_ahead`]), each request once: how each
+/// participation stands (`participation_status`, its answer or why there is
+/// none, as said), and each published batch by round and output (rebuilt,
+/// or why not). A participation's rebuild ([`Wallet::rebuild_participation`])
+/// checks what it uses of them as it checks an answer asked that moment; they
+/// are asked together, before the chain is read, rather than one at a time
+/// between reads of the chain, each of which made the chain looked at again
+/// (arca #860).
+#[derive(Default)]
+pub(crate) struct ReadAhead {
+	statuses: BTreeMap<String, Result<Value, String>>,
+	trees: BTreeMap<(String, u32), Result<(Value, Batch), CoinMiss>>,
+}
+
+/// What taking coins of a restore's history goes on to do beyond their own
+/// checks, guessed before anything is written from what the server served
+/// ([`Wallet::cascade_of`]): each participation they were given up to that
+/// their step completes by rebuilding it (the wallet does not hold its new
+/// leaves), with the round its current forfeit names and the outputs it
+/// wants; each coin of the list such a completion brings in, which the step
+/// settles in turn ([`Wallet::settle_held_history`]), and the same of those;
+/// and every transaction all of them name. What it reads is read ahead, and
+/// how much there is weighs the coin in its slice. Only a guess: the checks
+/// decide, and read as they go what it missed.
+#[derive(Default)]
+struct Cascade {
+	rebuilt: BTreeMap<String, (Option<String>, Vec<Value>)>,
+	named: BTreeSet<Txid>,
+}
+
+/// The most participations a [`Cascade`] follows: past them, the checks read
+/// as they go.
+const CASCADE_MOST: usize = 64;
+
 /// Where the wallet keeps the coins of a restore's history still to be
 /// checked ([`Wallet::restore_history`]): what the server served, as it
 /// served it, for coins it serves as given up for good.
@@ -280,7 +315,10 @@ pub const HISTORY_STEP: usize = 20;
 pub const SYNC_HISTORY_MS: u64 = 1_000;
 
 /// Where the wallet keeps what a coin of a restore's history last cost to
-/// check, in milliseconds: how many coins a slice takes together.
+/// check, in milliseconds: how many coins a slice takes together. A coin
+/// counts once, and once more for each participation its step rebuilds
+/// ([`Cascade`]), so a dear coin teaches no pace the cheap ones would
+/// follow.
 pub(crate) const HISTORY_PACE: &str = "restore_history_pace";
 
 /// Where the wallet keeps the last coin row the last step of a restore's
@@ -1282,14 +1320,60 @@ impl Wallet {
 	{
 		let key = (txid.to_string(), vout);
 		if !trees.contains_key(&key) {
-			let t = self.server.post("tree", &json!({"txid": txid, "vout": vout})).map_err(CoinMiss::from_error)?;
-			if t["round_txid"].as_str() != Some(txid) || t["batch_vout"].as_u64() != Some(vout as u64) {
-				return Err(CoinMiss::passing(format!("the server published the tree of another batch than {}:{}", txid, vout)));
-			}
-			let tree = super::round::rebuild_batch(&t).map_err(|e| CoinMiss::passing(e.to_string()))?;
-			trees.insert(key.clone(), (t, tree));
+			// Asked once in a call that reads ahead ([`ReadAhead`]), answered
+			// or refused.
+			let read = self.read_ahead.borrow().as_ref().and_then(|r| r.trees.get(&key).cloned());
+			let got = match read {
+				Some(got) => got,
+				None => {
+					let got = self.ask_published_tree(txid, vout);
+					if let Some(r) = self.read_ahead.borrow_mut().as_mut() {
+						r.trees.insert(key.clone(), got.clone());
+					}
+					got
+				},
+			};
+			trees.insert(key.clone(), got?);
 		}
 		Ok(&trees[&key])
+	}
+
+	/// The published batch at output `vout` of round `txid`, asked of the
+	/// operator ([`Self::published_tree`]).
+	fn ask_published_tree(&self, txid: &str, vout: u32) -> Result<(Value, Batch), CoinMiss> {
+		let t = self.server.post("tree", &json!({"txid": txid, "vout": vout})).map_err(CoinMiss::from_error)?;
+		if t["round_txid"].as_str() != Some(txid) || t["batch_vout"].as_u64() != Some(vout as u64) {
+			return Err(CoinMiss::passing(format!("the server published the tree of another batch than {}:{}", txid, vout)));
+		}
+		let tree = super::round::rebuild_batch(&t).map_err(|e| CoinMiss::passing(e.to_string()))?;
+		Ok((t, tree))
+	}
+
+	/// How participation `pid` stands at the operator (`participation_status`),
+	/// or why it said nothing: asked once in a call that reads ahead
+	/// ([`ReadAhead`]).
+	fn participation_status(&self, pid: &str) -> Result<Value, String> {
+		if let Some(read) = self.read_ahead.borrow().as_ref().and_then(|r| r.statuses.get(pid).cloned()) {
+			return read;
+		}
+		let st = self.server.post("participation_status", &json!({"participation_id": pid})).map_err(|e| e.to_string());
+		if let Some(r) = self.read_ahead.borrow_mut().as_mut() {
+			r.statuses.insert(pid.to_string(), st.clone());
+		}
+		st
+	}
+
+	/// The published batches the new leaves of a participation are in, by
+	/// output of its round, as its rebuild reads them
+	/// ([`Self::rebuild_participation`]): for each output it wants that is a
+	/// leaf under a nonce, the batch output the status `st` places it in.
+	fn new_leaf_batches(wanted: &[Value], st: &Value) -> BTreeSet<u32> {
+		let status_outputs = st["outputs"].as_array().cloned().unwrap_or_default();
+		wanted.iter().enumerate().filter(|(_, w)| w.get("offboard").is_none_or(|o| !o.is_object())
+			&& unhex32(w["nonce"].as_str().unwrap_or("")).is_ok())
+			.filter_map(|(j, _)| status_outputs.get(j))
+			.filter_map(|o| o["leaf_index"].as_u64().and(o["batch_vout"].as_u64()).map(|v| v as u32))
+			.collect()
 	}
 
 	/// A round's leaf at `index` of the batch at `vout` of round `txid`,
@@ -3265,7 +3349,29 @@ impl Wallet {
 	/// from the wallet runs slices while nobody asks, and the person's ask
 	/// waits at most for the end of one. `sync` runs one slice of
 	/// [`SYNC_HISTORY_MS`].
+	///
+	/// A coin is the least a slice takes. Its step goes on, before the slice
+	/// ends, through what taking it brings in: a participation it was given
+	/// up to completed, whose new leaves may be coins of the list given up in
+	/// turn, settled then, and theirs ([`Self::settle_held_history`]). Ended
+	/// anywhere between, the wallet would count a coin it gave up beside the
+	/// coin it was given up for until the next slice. So a coin is weighed,
+	/// before it is taken, by the participations its step will rebuild
+	/// ([`Cascade`]), and what its step reads of the operator and the node is
+	/// read ahead, the operator first, the node in a few batches (arca #860):
+	/// a dear coin waits for a slice of its own rather than end one late, and
+	/// costs a few round trips rather than a few for each new leaf, one after
+	/// another.
 	pub fn restore_history_within(&mut self, budget_ms: Option<u64>) -> Result<Option<Value>, Error> {
+		// What the step asks the operator is read ahead for the step alone.
+		*self.read_ahead.borrow_mut() = Some(ReadAhead::default());
+		let out = self.history_step(budget_ms);
+		self.read_ahead.borrow_mut().take();
+		out
+	}
+
+	/// One step of a restore's history ([`Self::restore_history_within`]).
+	fn history_step(&mut self, budget_ms: Option<u64>) -> Result<Option<Value>, Error> {
 		let started = web_time::Instant::now();
 		self.backfill_unindexed_fills()?;
 		let all = self.history()?;
@@ -3300,31 +3406,38 @@ impl Wallet {
 		let now = self.now()?.to_consensus_u32() as u64;
 		let mut pace: u64 = self.store.meta(HISTORY_PACE)?.and_then(|v| v.parse().ok()).unwrap_or(0);
 		let mut queue: std::collections::VecDeque<Value> = unheld.into();
+		// The coins of the list by the owner nonce the server names for each:
+		// those a completion brings in ([`Self::cascade_of`]; one held is
+		// never looked for).
+		let listed = Self::listed_by_nonce(&all);
 		let (mut later, mut waiting, mut checked) = (vec![], 0usize, 0usize);
 		let (mut restored, mut not_recovered) = (vec![], vec![]);
 		// A batch grows to at most twice the last: coins that cost little
-		// teach a pace that the next, dearer ones would overrun.
-		let mut last = 1usize;
+		// teach a pace that the next, dearer ones would overrun. Both count
+		// in units: a coin, and each participation its step rebuilds.
+		let mut last = 1u64;
 		while checked < HISTORY_STEP {
 			let room = HISTORY_STEP - checked;
-			let k = match budget_ms {
-				None => room,
+			let spent = started.elapsed().as_millis() as u64;
+			let units = match budget_ms {
+				None => u64::MAX,
 				Some(budget) => {
-					let spent = started.elapsed().as_millis() as u64;
 					// Past the budget, or so close that one more coin at the
 					// pace would overrun it by more than half a coin: the slice
 					// ends. Only a coin dearer than the pace overruns it.
 					if checked > 0 && (spent >= budget || spent + pace / 2 >= budget) {
 						break;
 					}
-					if pace == 0 { 1 } else { ((budget.saturating_sub(spent) / pace) as usize).clamp(1, room.min(2 * last)) }
+					if pace == 0 { 1 } else { (budget.saturating_sub(spent) / pace).clamp(1, 2 * last) }
 				},
 			};
 			let tc = web_time::Instant::now();
-			let ahead: Vec<Txid> = queue.iter().take(2 * k).flat_map(Self::served_bases).filter_map(|t| Txid::from_str(&t).ok()).collect();
+			let ahead: Vec<Txid> = queue.iter().take(2 * room.min(usize::try_from(units).unwrap_or(usize::MAX)))
+				.flat_map(Self::served_bases).filter_map(|t| Txid::from_str(&t).ok()).collect();
 			self.chain.read_ahead_of(&ahead, &[]);
 			let mut batch = vec![];
-			while batch.len() < k {
+			let (mut weight, mut cascade) = (0u64, Cascade::default());
+			while batch.len() < room {
 				let Some(mut e) = queue.pop_front() else { break };
 				if self.base_out_of_chain(&e)? {
 					let since = e[WAITING_SINCE].as_u64().unwrap_or(now);
@@ -3335,6 +3448,23 @@ impl Wallet {
 						continue;
 					}
 				}
+				// What its step goes on to do, guessed before anything is
+				// written. A batch weighs no more than the pace leaves room
+				// for, one coin at least; and once the slice has checked a
+				// coin, one whose step at the pace would overrun the budget
+				// by more than half of it waits, first in the list, for the
+				// next slice, which takes it whatever it weighs.
+				let c = self.cascade_of(std::slice::from_ref(&e), &listed)?;
+				let w = 1 + c.rebuilt.len() as u64;
+				let overruns = budget_ms.is_some_and(|budget| checked > 0 && spent + pace.saturating_mul(w) / 2 >= budget);
+				let waits = if batch.is_empty() { overruns } else { weight + w > units };
+				if waits {
+					queue.push_front(e);
+					break;
+				}
+				weight += w;
+				cascade.rebuilt.extend(c.rebuilt);
+				cascade.named.extend(c.named);
 				batch.push(e);
 			}
 			if batch.is_empty() {
@@ -3342,6 +3472,10 @@ impl Wallet {
 			}
 			parts["chain"] = json!(parts["chain"].as_u64().unwrap_or(0) + tc.elapsed().as_millis() as u64);
 			let t = web_time::Instant::now();
+			// What the batch's step goes on to read, read ahead before anything
+			// is written: a slice that stops at an error here has written
+			// nothing.
+			self.read_ahead_cascade(&cascade)?;
 			let TakenServed { restored: r, not_recovered: n, notes: taken_notes, given_elsewhere: _, misses: _, batch_stubs: _, .. } =
 				self.take_served(&info, &batch, &[], false, None)?;
 			// A coin of the batch that a coin before it brought in (a refresh it
@@ -3351,10 +3485,10 @@ impl Wallet {
 			let (_, settled) = self.settle_held_history(&batch)?;
 			notes.extend(settled);
 			parts["take"] = json!(parts["take"].as_u64().unwrap_or(0) + t.elapsed().as_millis() as u64);
-			let per = t.elapsed().as_millis() as u64 / batch.len() as u64;
-			// The pace rises at once to a dearer coin's cost and falls by halves.
+			let per = t.elapsed().as_millis() as u64 / weight;
+			// The pace rises at once to a dearer unit's cost and falls by halves.
 			pace = if per >= pace { per.max(1) } else { ((pace + per) / 2).max(1) };
-			last = batch.len();
+			last = weight;
 			checked += batch.len();
 			restored.extend(r);
 			not_recovered.extend(n);
@@ -3414,6 +3548,143 @@ impl Wallet {
 			}
 		}
 		Ok(false)
+	}
+
+	/// The coins of `list` (a restore's history) by the owner nonce the server
+	/// names for each, a leaf served without its record too: the coins a
+	/// completion's new leaves may be ([`Self::cascade_of`]).
+	fn listed_by_nonce(list: &[Value]) -> BTreeMap<[u8; 32], Vec<&Value>> {
+		let mut listed: BTreeMap<[u8; 32], Vec<&Value>> = BTreeMap::new();
+		for e in list {
+			if let Ok(n) = unhex32(e["owner_nonce"].as_str().unwrap_or("")) {
+				listed.entry(n).or_default().push(e);
+			}
+		}
+		listed
+	}
+
+	/// The [`Cascade`] of coins `from` of a restore's history, `listed` the
+	/// coins of its list by owner nonce ([`Self::listed_by_nonce`]): read from
+	/// what the server served and from the store, nothing written. A
+	/// participation a coin was given up to is followed in its forfeit step,
+	/// and rebuilt, when the server serves it issued or released with a
+	/// forfeit of the coin for its current attempt
+	/// ([`Self::restore_participation`]), the wallet holds it in no other step
+	/// ([`Self::restore_participations`]), and some new leaf it wants is not
+	/// held (else it is completed from the leaves held). A released one's new
+	/// leaves that are coins of the list are settled in turn once it
+	/// completes, and the same of them.
+	fn cascade_of<'a>(&self, from: &'a [Value], listed: &BTreeMap<[u8; 32], Vec<&'a Value>>) -> Result<Cascade, Error> {
+		let mut c = Cascade::default();
+		let mut seen: BTreeSet<&str> = BTreeSet::new();
+		let mut todo: Vec<&Value> = from.iter().rev().collect();
+		while let Some(e) = todo.pop() {
+			if !seen.insert(e["leaf_id"].as_str().unwrap_or("")) {
+				continue;
+			}
+			c.named.extend(Self::served_bases(e).iter().filter_map(|t| Txid::from_str(t).ok()));
+			for g in e["given"].as_array().into_iter().flatten() {
+				let p = &g["participation"];
+				let forfeits = p["forfeits"].as_array().cloned().unwrap_or_default();
+				c.named.extend(forfeits.iter().filter_map(|f| f["round_txid"].as_str().and_then(|t| Txid::from_str(t).ok())));
+				let pid = p["participation_id"].as_str().unwrap_or("");
+				let current = forfeits.iter().find(|f| f["unlock_hash"].is_string() && f["unlock_hash"] == p["unlock_hash"]);
+				let Some(current) = current else { continue };
+				if !matches!(p["state"].as_str(), Some("issued" | "released")) || pid.is_empty() || c.rebuilt.contains_key(pid)
+					|| c.rebuilt.len() >= CASCADE_MOST || !matches!(self.store.participation_state(pid)?.as_deref(), None | Some("forfeiting"))
+				{
+					continue;
+				}
+				let outputs = p["outputs"].as_array().cloned().unwrap_or_default();
+				let nonces: Vec<Option<[u8; 32]>> = outputs.iter().map(|o| o["leaf"]["owner_nonce"].as_str().and_then(|n| unhex32(n).ok())).collect();
+				let mut unheld = vec![];
+				for n in nonces.iter().flatten() {
+					if !self.store.nonce(n)?.is_some_and(|r| r.leaf_id.is_some()) {
+						unheld.push(*n);
+					}
+				}
+				if !outputs.is_empty() && nonces.iter().all(Option::is_some) && unheld.is_empty() {
+					continue;
+				}
+				// What it wants, as the wallet keeps it once it holds it.
+				let wanted: Vec<Value> = outputs.iter().map(|o| match o.get("offboard") {
+					Some(off) => json!({"offboard": off}),
+					None => json!({"nonce": o["leaf"]["owner_nonce"]}),
+				}).collect();
+				c.rebuilt.insert(pid.to_string(), (current["round_txid"].as_str().map(str::to_string), wanted));
+				if p["state"] == "released" {
+					for n in unheld {
+						todo.extend(listed.get(&n).into_iter().flatten().copied());
+					}
+				}
+			}
+		}
+		Ok(c)
+	}
+
+	/// Reads ahead what the checks of `c` will read ([`Cascade`]): how each
+	/// participation it rebuilds stands, with every one the wallet follows in
+	/// its forfeit step already (which each completion follows too), and the
+	/// published batches of their new leaves, asked of the operator one after
+	/// the other and held for the call ([`ReadAhead`]; not asked outside one,
+	/// where nothing would hold them); then, of the node, in a few batches,
+	/// every transaction `c` names, each round, and the batch outputs the new
+	/// leaves rest on. Hints only: a read that fails here is made again where
+	/// it is used, and says why there.
+	fn read_ahead_cascade(&self, c: &Cascade) -> Result<(), Error> {
+		let mut rounds: BTreeSet<Txid> = BTreeSet::new();
+		let mut outputs: BTreeSet<elements::OutPoint> = BTreeSet::new();
+		if self.read_ahead.borrow().is_some() {
+			let mut rebuilt: BTreeMap<String, (Option<String>, Vec<Value>)> = c.rebuilt.clone();
+			for p in self.store.participations_in(&["forfeiting"])? {
+				let wanted = || serde_json::from_str::<Value>(&p.3).ok().and_then(|w| w.as_array().cloned()).unwrap_or_default();
+				if let Some(r) = rebuilt.get_mut(&p.0) {
+					// The round its forfeit step follows, which the rebuild reads.
+					*r = (p.6.clone().or(r.0.take()), wanted());
+				} else if serde_json::from_str::<Value>(&p.1).is_ok_and(|b| b["restored"] == json!(true)) {
+					let wanted = wanted();
+					let held = wanted.iter().all(|w| unhex32(w["nonce"].as_str().unwrap_or("")).ok()
+						.is_some_and(|n| self.store.nonce(&n).ok().flatten().is_some_and(|r| r.leaf_id.is_some())));
+					if wanted.is_empty() || !held {
+						rebuilt.insert(p.0.clone(), (p.6.clone(), wanted));
+					}
+				}
+			}
+			for (pid, (round, wanted)) in &rebuilt {
+				let st = self.participation_status(pid).ok();
+				let Some(rtx) = round.clone().or_else(|| st.as_ref().and_then(|s| s["round"]["txid"].as_str().map(str::to_string))) else { continue };
+				let Ok(txid) = Txid::from_str(&rtx) else { continue };
+				rounds.insert(txid);
+				let Some(st) = st else { continue };
+				for vout in Self::new_leaf_batches(wanted, &st) {
+					if self.read_tree_ahead(&rtx, vout) {
+						outputs.insert(elements::OutPoint::new(txid, vout));
+					}
+				}
+			}
+		}
+		rounds.extend(c.named.iter().copied());
+		if !rounds.is_empty() || !outputs.is_empty() {
+			self.chain.read_ahead_of(&rounds.into_iter().collect::<Vec<_>>(), &outputs.into_iter().collect::<Vec<_>>());
+		}
+		Ok(())
+	}
+
+	/// Asks the operator for the published batch at output `vout` of round
+	/// `txid` once in a call that reads ahead ([`ReadAhead`]), where
+	/// [`Self::published_tree`] finds it: whether it was published and
+	/// rebuilds.
+	fn read_tree_ahead(&self, txid: &str, vout: u32) -> bool {
+		let key = (txid.to_string(), vout);
+		if let Some(got) = self.read_ahead.borrow().as_ref().and_then(|r| r.trees.get(&key)) {
+			return got.is_ok();
+		}
+		let got = self.ask_published_tree(txid, vout);
+		let ok = got.is_ok();
+		if let Some(r) = self.read_ahead.borrow_mut().as_mut() {
+			r.trees.insert(key, got);
+		}
+		ok
 	}
 
 	/// The coins that held coins' records spend in a transfer or fill, among
@@ -3492,6 +3763,15 @@ impl Wallet {
 			rest = unheld;
 			if held.is_empty() {
 				return Ok((rest, notes));
+			}
+			// What settling them goes on to read (the round of each forfeit,
+			// the participations that complete then and the coins of the list
+			// they bring in), read ahead ([`Cascade`]).
+			let settling: Vec<Value> = held.values().filter(|(_, c)| matches!(c.state.as_str(), "live" | "pending" | "sending"))
+				.map(|(e, _)| e.clone()).collect();
+			if !settling.is_empty() {
+				let c = self.cascade_of(&settling, &Self::listed_by_nonce(&rest))?;
+				self.read_ahead_cascade(&c)?;
 			}
 			let wanted: BTreeSet<[u8; 32]> = held.values().map(|(_, c)| c.owner_nonce).collect();
 			let spenders = self.held_spenders(&wanted, &BTreeSet::new(), now)?;
@@ -4672,6 +4952,22 @@ impl Wallet {
 	pub(crate) fn restore_participations(&mut self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime, restored: &mut Vec<Value>,
 		not_recovered: &mut Vec<Value>) -> Result<Vec<Value>, Error>
 	{
+		// What it asks the operator is read ahead for this call alone, unless
+		// a step of a restore's history holds it for the step.
+		let own = self.read_ahead.borrow().is_none();
+		if own {
+			*self.read_ahead.borrow_mut() = Some(ReadAhead::default());
+		}
+		let out = self.restore_participations_read(trees, now, restored, not_recovered);
+		if own {
+			self.read_ahead.borrow_mut().take();
+		}
+		out
+	}
+
+	fn restore_participations_read(&mut self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime, restored: &mut Vec<Value>,
+		not_recovered: &mut Vec<Value>) -> Result<Vec<Value>, Error>
+	{
 		let mut notes = vec![];
 		let candidates: Vec<_> = self.store.participations()?.into_iter()
 			.filter(|p| matches!(p.4.as_str(), "forfeiting" | "issued")
@@ -4690,22 +4986,37 @@ impl Wallet {
 		if followed.is_empty() {
 			return Ok(notes);
 		}
-		// How each stands, asked of the operator first, then their rounds read
-		// together: the chain is read after the last request to the operator,
-		// rather than looked at again after each one.
+		// How each stands, asked of the operator first (or as read ahead), and
+		// the published batches their new leaves are in; then their rounds,
+		// and the batch outputs those leaves rest on, read together: the chain
+		// is read after the last request to the operator, rather than looked
+		// at again after each one, and each new leaf's checks below find what
+		// they read of it read.
 		let mut statuses = BTreeMap::new();
 		for p in &followed {
-			statuses.insert(p.0.clone(), self.server.post("participation_status", &json!({"participation_id": p.0})));
+			statuses.insert(p.0.clone(), self.participation_status(&p.0));
 		}
-		let rounds: BTreeSet<Txid> = followed.iter().filter_map(|p| p.6.clone()
-			.or_else(|| statuses.get(&p.0).and_then(|s| s.as_ref().ok()).and_then(|s| s["round"]["txid"].as_str().map(str::to_string))))
-			.filter_map(|r| Txid::from_str(&r).ok()).collect();
-		self.chain.read_ahead_of(&rounds.into_iter().collect::<Vec<_>>(), &[]);
+		let mut rounds: BTreeSet<Txid> = BTreeSet::new();
+		let mut outputs: BTreeSet<elements::OutPoint> = BTreeSet::new();
+		for p in &followed {
+			let st = statuses.get(&p.0).and_then(|s| s.as_ref().ok());
+			let Some(rtx) = p.6.clone().or_else(|| st.and_then(|s| s["round"]["txid"].as_str().map(str::to_string))) else { continue };
+			let Ok(txid) = Txid::from_str(&rtx) else { continue };
+			rounds.insert(txid);
+			let Some(st) = st else { continue };
+			let wanted: Vec<Value> = serde_json::from_str::<Value>(&p.3).ok().and_then(|w| w.as_array().cloned()).unwrap_or_default();
+			for vout in Self::new_leaf_batches(&wanted, st) {
+				if trees.contains_key(&(rtx.clone(), vout)) || self.read_tree_ahead(&rtx, vout) {
+					outputs.insert(elements::OutPoint::new(txid, vout));
+				}
+			}
+		}
+		self.chain.read_ahead_of(&rounds.into_iter().collect::<Vec<_>>(), &outputs.into_iter().collect::<Vec<_>>());
 		for (pid, _body, given_json, wanted, _state, _, round) in followed {
 			let st = match statuses.remove(&pid).expect("asked for each") {
 				Ok(st) => st,
 				Err(e) => {
-					notes.push(json!({"participation": pid, "error": e.to_string()}));
+					notes.push(json!({"participation": pid, "error": e}));
 					continue;
 				},
 			};
@@ -4746,6 +5057,15 @@ impl Wallet {
 			},
 			Err(_) => None,
 		};
+		// The round in hand, where the active chain holds it, is the base each
+		// new leaf rests on: taken as a known base ([`Wallet::hint_base`]), so
+		// each leaf's checks here and in `finish` find it at once, rather than
+		// asking the operator where its batch is and the node for it again (or
+		// scanning the node's set of unspent outputs for it), one leaf after
+		// another (arca #860). A hint only, as a served base is.
+		if let Some(tx) = &round_tx {
+			let _ = self.hint_base(tx);
+		}
 		let round_final = Txid::from_str(&rtx).ok().is_some_and(|t| matches!(self.chain.finality(&t), Ok(f) if f.is_final()));
 		let released = st["state"] == "released" && st["round"]["txid"].as_str() == Some(rtx.as_str());
 		let wanted_val: Value = serde_json::from_str(wanted).map_err(|e| Error::Store(e.to_string()))?;
@@ -5132,6 +5452,12 @@ mod tests {
 	/// operator `operator` and genesis `genesis`.
 	fn test_wallet(server: &str, node: &str, genesis: elements::BlockHash, operator: XOnlyPublicKey) -> Wallet {
 		let s = super::super::store::Store::open_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+		set_up_test_store(&s, server, node, genesis, operator);
+		Wallet::open_in(s, TEST_MNEMONIC, Some("p".into())).unwrap()
+	}
+
+	/// What [`test_wallet`] sets up in its store.
+	fn set_up_test_store(s: &super::super::store::Store, server: &str, node: &str, genesis: elements::BlockHash, operator: XOnlyPublicKey) {
 		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
 		let meta = [
 			("server", server.to_string()),
@@ -5153,7 +5479,6 @@ mod tests {
 			("mailbox_key", keys.mailbox().unwrap().x_only_public_key().0.to_string()),
 		];
 		s.set_metas(&meta).unwrap();
-		Wallet::open_in(s, TEST_MNEMONIC, Some("p".into())).unwrap()
 	}
 
 	/// A local JSON-RPC node holding one confirmed, certified board transaction.
@@ -11947,9 +12272,285 @@ mod tests {
 			}
 		}
 
+		/// A history whose one coin brings in a wide cascade when checked
+		/// (arca #860), served in this order:
+		/// - board `light` (1,000,000), refreshed in round 1 into `k0`, which
+		///   is live: its step completes the refresh from the leaf held;
+		/// - board `heavy` (`width` x 1,000,000), refreshed in round 1 into
+		///   `width` new leaves `n_i` of 1,000,000 at once;
+		/// - each `n_i`, served without its record, refreshed in a round of
+		///   its own (`2 + i`) into `m_i`;
+		/// - with `deep`, each `m_i`, served without its record too,
+		///   refreshed in round `2 + width` into `o_i`;
+		/// - `k0`, and the last leaves (`m_i`, or `o_i` with `deep`), live.
+		///
+		/// The step of `heavy` rebuilds its refresh, settles every `n_i` it
+		/// brings in, and (with `deep`) rebuilds each of theirs and settles
+		/// every `m_i` too. `board_ids` is `[light, heavy]`; `round_leaf_ids`
+		/// is `[[k0], n, m, o]`; the leaves served without their record are
+		/// those of `n` (and `m` with `deep`).
+		fn build_wide_cascade(width: usize, deep: bool) -> Self {
+			assert!((1..=5).contains(&width), "a round's tag stays a byte's worth");
+			use arca_covenant::encode::Encoding;
+			use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+			use elements::confidential;
+
+			let genesis = elements::BlockHash::all_zeros();
+			let secp = Secp256k1::new();
+			let op_kp = Keypair::from_seckey_slice(&secp, &[204; 32]).unwrap();
+			let op = op_kp.x_only_public_key().0;
+			let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+			let chain = arca_covenant::Chain::new(genesis);
+			let asset = AssetId::from_slice(&[14; 32]).unwrap();
+			let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+			let exit_delay = RelativeTime::from_units(254).unwrap();
+			let refund_delay = RelativeTime::from_units(10).unwrap();
+			let expiries = vec![MedianTime::from_consensus(1_800_000_000 + 28 * 86_400).unwrap()];
+			let policy = arca_covenant::WalletPolicy {
+				min_exit_delay: RelativeTime::from_units(1).unwrap(),
+				max_exit_delay: RelativeTime::from_units(500).unwrap(),
+				horizon: 0,
+				min_reserve: arca_covenant::ReserveFloor::Atoms(1),
+				..arca_covenant::WalletPolicy::new(chain, op, now)
+			};
+			let auth_t = MedianTime::from_consensus(now.to_consensus_u32() - 3600).unwrap();
+			let other_owner = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+
+			struct Coin {
+				leaf_id: LeafId,
+				nonce: [u8; 32],
+				leaf: arca_covenant::LeafPolicy,
+				value: u64,
+				entry: Value,
+			}
+			let (mut txs, mut trees, mut statuses) = (vec![], BTreeMap::new(), BTreeMap::new());
+
+			let board = |idx: u8, value: u64, txs: &mut Vec<elements::Transaction>| -> Coin {
+				let nonce = [0x10 + idx; 32];
+				let owner = keys.leaf_xonly(&nonce).unwrap();
+				let board = arca_covenant::BoardRecord {
+					template: Template::Board1,
+					owner, owner_nonce: nonce, operator_nonce: [0x20 + idx; 32],
+					exit_delay, asset, value, chain, operator: op, landing: None,
+				};
+				let board_tx = elements::Transaction {
+					version: 2,
+					lock_time: elements::LockTime::ZERO,
+					input: vec![elements::TxIn {
+						previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x30 + idx; 32]), idx as u32),
+						..Default::default()
+					}],
+					output: vec![board.output().txout()],
+				};
+				txs.push(board_tx.clone());
+				Coin {
+					leaf_id: board.leaf_id(), nonce, leaf: board.leaf(), value,
+					entry: json!({
+						"leaf_id": board.leaf_id().to_string(),
+						"kind": "board",
+						"owner": hex(&owner.serialize()),
+						"owner_nonce": hex(&nonce),
+						"record": hex(&CoinRecord::Board(board.clone()).to_bytes().unwrap()),
+						"board": {"txid": board_tx.txid().to_string(), "vout": 0, "state": "credited"},
+						"given": [],
+					}),
+				}
+			};
+
+			// One round: each part a refresh of its inputs into new leaves of
+			// 1,000,000 under `nonces`, opened by one preimage; the new coins
+			// of each part, in order.
+			let round = |tag: u8, parts: Vec<(Vec<&mut Coin>, Vec<[u8; 32]>)>, txs: &mut Vec<elements::Transaction>,
+				trees: &mut BTreeMap<(String, u32), Value>, statuses: &mut BTreeMap<String, Value>| -> Vec<Vec<Coin>>
+			{
+				let issuance_in = elements::TxIn {
+					previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x50 + tag; 32]), 0),
+					asset_issuance: elements::AssetIssuance {
+						asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+						asset_entropy: [0x60 + tag; 32],
+						amount: confidential::Value::Explicit(1),
+						inflation_keys: confidential::Value::Null,
+						..Default::default()
+					},
+					..Default::default()
+				};
+				let token = issuance_in.issuance_ids().0;
+				let schedule = arca_covenant::ClockSchedule::new(token, op, exit_delay, expiries.clone()).unwrap();
+				let preimage = |pi: usize| [tag * 0x20 + pi as u8 + 1; 32];
+				let mut leaves = vec![];
+				let mut placed = vec![];
+				for (pi, (_, nonces)) in parts.iter().enumerate() {
+					for n in nonces {
+						placed.push((pi, *n));
+						leaves.push(LeafSpec {
+							claim: None, template: Template::Vtxo1, owner: keys.leaf_xonly(n).unwrap(), value: 1_000_000, owner_nonce: *n,
+							operator_nonce: [0x70 + tag * 0x10 + leaves.len() as u8; 32], exit_delay,
+							unlock_hash: sha256::Hash::hash(&preimage(pi)).to_byte_array(),
+							htlc: None, order: None, landing: None, channel: None,
+						});
+					}
+				}
+				while leaves.len() < 4 {
+					let i = leaves.len() as u8;
+					leaves.push(LeafSpec {
+						claim: None, template: Template::Vtxo1, owner: other_owner(90 + tag * 8 + i), value: 1_000_000,
+						owner_nonce: [0xa0 + tag * 8 + i; 32], operator_nonce: [0xb0 + tag * 8 + i; 32], exit_delay,
+						unlock_hash: [0xc0 + tag * 8 + i; 32], htlc: None, order: None, landing: None, channel: None,
+					});
+				}
+				let tree = Tree::build(TreeParams {
+					asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+					radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+				}, &leaves).unwrap();
+				let round_tx = elements::Transaction {
+					version: 2,
+					lock_time: elements::LockTime::ZERO,
+					input: vec![issuance_in],
+					output: vec![
+						tree.batch_output().txout(),
+						elements::TxOut {
+							asset: confidential::Asset::Explicit(token), value: confidential::Value::Explicit(1),
+							nonce: confidential::Nonce::Null, script_pubkey: schedule.clock0_script_pubkey(), witness: Default::default(),
+						},
+					],
+				};
+				txs.push(round_tx.clone());
+				let rtx = round_tx.txid();
+				trees.insert((rtx.to_string(), 0), json!({
+					"round_txid": rtx.to_string(), "batch_vout": 0, "kind": "tree", "asset": asset.to_string(),
+					"genesis_hash": genesis.to_string(), "schedule": hex(&schedule.encode()), "burn": false, "delegated_reclaim": false,
+					"radix": 4, "reserve": {"fixed": {"node": "1000", "entry": "1000"}}, "min_leaf": "1000",
+					"leaves": leaves.iter().enumerate().map(|(i, l)| {
+						let mut v = json!({
+							"template": "vtxo-1", "owner": hex(&l.owner.serialize()), "value": l.value.to_string(),
+							"owner_nonce": hex(&l.owner_nonce), "operator_nonce": hex(&l.operator_nonce),
+							"exit_delay_units": l.exit_delay.units(), "unlock_hash": hex(&l.unlock_hash),
+						});
+						if let Some((pi, _)) = placed.get(i) {
+							v["preimage"] = json!(hex(&preimage(*pi)));
+						}
+						v
+					}).collect::<Vec<_>>(),
+				}));
+				let mut made = vec![];
+				for (pi, (ins, nonces)) in parts.into_iter().enumerate() {
+					let uh = sha256::Hash::hash(&preimage(pi)).to_byte_array();
+					let first = placed.iter().position(|(p, _)| *p == pi).unwrap();
+					let input_ids: Vec<LeafId> = ins.iter().map(|c| c.leaf_id).collect();
+					let wanted: Vec<Wanted> = nonces.iter().map(|n| Wanted::Leaf {
+						asset, value: 1_000_000, template: Template::Vtxo1, owner: keys.leaf_xonly(n).unwrap(), owner_nonce: *n,
+						exit_delay, order: None, landing: None, channel: None,
+					}).collect();
+					let pid = hex(&participation_id(&chain, &op, &input_ids, &wanted, &[], None));
+					let mut outputs_json = vec![];
+					let mut status_outputs = vec![];
+					let mut coins = vec![];
+					for (j, n) in nonces.iter().enumerate() {
+						let idx = first + j;
+						let rec = tree.record(idx);
+						let lid = rec.leaf_id().unwrap();
+						let owner = keys.leaf_xonly(n).unwrap();
+						let valid = NewRecord::Tree(rec.clone()).validate(&round_tx, &policy, &owner, n).unwrap();
+						let auths = valid.sign_auths(&keys.leaf(n).unwrap(), auth_t);
+						let coin_rec = CoinRecord::Leaf { record: rec.clone(), preimage: preimage(pi), auths };
+						outputs_json.push(json!({"leaf": {
+							"asset": asset.to_string(), "value": "1000000", "template": "vtxo-1", "owner": hex(&owner.serialize()),
+							"owner_nonce": hex(n), "exit_delay_units": exit_delay.units(), "leaf_id": lid.to_string(),
+						}}));
+						status_outputs.push(json!({"kind": "leaf", "asset": asset.to_string(), "value": "1000000", "batch_vout": 0,
+							"leaf_index": idx, "leaf_id": lid.to_string()}));
+						coins.push(Coin {
+							leaf_id: lid, nonce: *n, leaf: rec.leaf(), value: 1_000_000,
+							entry: json!({
+								"leaf_id": lid.to_string(), "kind": "batch", "owner": hex(&owner.serialize()), "owner_nonce": hex(n),
+								"record": hex(&coin_rec.to_bytes().unwrap()),
+								"batch": {"round_txid": rtx.to_string(), "round_state": "final", "batch_vout": 0, "leaf_index": idx,
+									"participation_id": pid},
+								"given": [],
+							}),
+						});
+					}
+					for c in ins {
+						let key = keys.leaf(&c.nonce).unwrap();
+						let ff = Forfeit::new(c.leaf, (asset, c.value), c.leaf_id, uh, connector_asset(rtx, 1), refund_delay, 1000).unwrap();
+						c.entry["given"].as_array_mut().unwrap().push(json!({"participation": {
+							"participation_id": pid, "state": "released",
+							"attestation": hex(super::super::wallet::sign(&key, &unhex32(&pid).unwrap()).as_ref()),
+							"returned": false, "inputs": input_ids.iter().map(|l| l.to_string()).collect::<Vec<_>>(),
+							"outputs": outputs_json, "fees": [], "not_before": null, "unlock_hash": hex(&uh),
+							"refund_delay_units": refund_delay.units(),
+							"forfeits": [{
+								"participation_id": pid, "round_txid": rtx.to_string(), "connector_vout": 1, "unlock_hash": hex(&uh),
+								"refund_delay_units": refund_delay.units(), "margin": "1000",
+								"owner_sig": hex(super::super::wallet::sign(&key, &ff.message().digest).as_ref()), "cosigned": true,
+							}],
+						}}));
+					}
+					statuses.insert(pid.clone(), json!({
+						"participation_id": pid, "state": "released", "unlock_hash": hex(&uh), "refund_delay_units": refund_delay.units(),
+						"round": {"txid": rtx.to_string(), "connector_vout": 1},
+						"inputs": input_ids.iter().map(|l| json!({"leaf_id": l.to_string(), "margin": "1000", "returned": false})).collect::<Vec<_>>(),
+						"outputs": status_outputs,
+					}));
+					made.push(coins);
+				}
+				made
+			};
+
+			let mut light = board(0, 1_000_000, &mut txs);
+			let mut heavy = board(1, width as u64 * 1_000_000, &mut txs);
+			let board_ids = vec![light.leaf_id.to_string(), heavy.leaf_id.to_string()];
+			let n_nonces: Vec<[u8; 32]> = (0..width).map(|i| [0x40 + i as u8; 32]).collect();
+			let mut r1 = round(1, vec![(vec![&mut light], vec![[0x3f; 32]]), (vec![&mut heavy], n_nonces)], &mut txs, &mut trees, &mut statuses);
+			let mut n = r1.pop().unwrap();
+			let k0 = r1.pop().unwrap().pop().unwrap();
+			// Each `n_i` refreshed in a round of its own, as a long history's
+			// refreshes are.
+			let mut m: Vec<Coin> = vec![];
+			for (i, c) in n.iter_mut().enumerate() {
+				m.extend(round(2 + i as u8, vec![(vec![c], vec![[0x60 + i as u8; 32]])], &mut txs, &mut trees, &mut statuses).into_iter().flatten());
+			}
+			let mut o: Vec<Coin> = vec![];
+			if deep {
+				let last_parts: Vec<(Vec<&mut Coin>, Vec<[u8; 32]>)> = m.iter_mut().enumerate().map(|(i, c)| (vec![c], vec![[0x80 + i as u8; 32]])).collect();
+				o = round(2 + width as u8, last_parts, &mut txs, &mut trees, &mut statuses).into_iter().flatten().collect();
+			}
+			let ids = |cs: &[Coin]| cs.iter().map(|c| c.leaf_id.to_string()).collect::<Vec<_>>();
+			let round_leaf_ids = vec![vec![k0.leaf_id.to_string()], ids(&n), ids(&m), ids(&o)];
+			// Served in this order, each leaf `n_i` (and `m_i` with `deep`)
+			// without its record.
+			let stub = |c: Coin| { let mut e = c.entry; e["record"] = json!(""); e };
+			let mut leaf_entries = vec![light.entry, heavy.entry];
+			leaf_entries.extend(n.into_iter().map(stub));
+			if deep {
+				leaf_entries.extend(m.into_iter().map(stub));
+				leaf_entries.push(k0.entry);
+				leaf_entries.extend(o.into_iter().map(|c| c.entry));
+			} else {
+				leaf_entries.push(k0.entry);
+				leaf_entries.extend(m.into_iter().map(|c| c.entry));
+			}
+			for (i, e) in leaf_entries.iter_mut().enumerate() {
+				e["cursor"] = json!((i + 1).to_string());
+			}
+			Self { genesis, op_kp, op, chain, asset, txs, trees, statuses, leaf_entries, board_ids, round_leaf_ids }
+		}
+
 		fn start_mock_operator(&self, leaves: Vec<Value>, status_503: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+			let (url, forfeit_calls, decline_calls, _) = self.start_counted_operator(leaves, status_503);
+			(url, forfeit_calls, decline_calls)
+		}
+
+		/// [`Self::start_mock_operator`], with how many requests it answered,
+		/// by call.
+		#[allow(clippy::type_complexity)]
+		fn start_counted_operator(&self, leaves: Vec<Value>, status_503: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>,
+			std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::Mutex<BTreeMap<String, usize>>>)
+		{
 			use std::io::{BufRead, BufReader, Read, Write};
 			use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+			let calls: Arc<std::sync::Mutex<BTreeMap<String, usize>>> = Default::default();
+			let calls_srv = calls.clone();
 
 			let forfeit_calls = Arc::new(AtomicUsize::new(0));
 			let forfeit_calls_srv = forfeit_calls.clone();
@@ -12000,6 +12601,7 @@ mod tests {
 					}
 					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 					let call = path.rsplit('/').next().unwrap_or("");
+					*calls_srv.lock().unwrap().entry(call.to_string()).or_default() += 1;
 					let (code, out) = match call {
 						"info" => (200u16, info_json.clone()),
 						"challenge" => (200, json!({"challenge": "00".repeat(32)})),
@@ -12059,7 +12661,7 @@ mod tests {
 						status_line, s.len(), s);
 				}
 			});
-			(url, forfeit_calls, decline_calls)
+			(url, forfeit_calls, decline_calls, calls)
 		}
 	}
 
@@ -14363,5 +14965,260 @@ mod tests {
 			"superseded lost input coin must keep its state");
 		assert_eq!(w.store.coin(&ids[5]).unwrap().unwrap().state, "forfeited",
 			"superseded input coin must not be overwritten even with matching forfeit");
+	}
+
+	/// What a restore's history ends with, to compare two runs of one: each
+	/// coin's state and value, each forfeit's participation, round and state,
+	/// each participation's state, round and whether it holds its preimage,
+	/// and the balance.
+	fn history_end_state(w: &Wallet) -> Value {
+		let coins: BTreeMap<String, Value> = w.store.coins().unwrap().into_iter().map(|c| {
+			let forfeits: Vec<Value> = w.store.forfeits_of(&c.leaf_id).unwrap().into_iter()
+				.map(|f| json!([f.participation, f.round, f.state])).collect();
+			(c.leaf_id.clone(), json!({"state": c.state, "value": c.value, "forfeits": forfeits}))
+		}).collect();
+		let participations: BTreeMap<String, Value> = w.store.participations().unwrap().into_iter()
+			.map(|p| (p.0, json!({"state": p.4, "preimage": p.5.is_some(), "round": p.6}))).collect();
+		json!({"coins": coins, "participations": participations, "held": w.balance().unwrap()["held"],
+			"left": w.history_left().unwrap()})
+	}
+
+	/// The wallet a program opens on the store at `path`: a new process, which
+	/// keeps nothing of the last but the store. `fresh` sets the store up as
+	/// [`test_wallet`] does, the first time.
+	fn wallet_at(path: &std::path::Path, server: &str, node: &str, genesis: elements::BlockHash, operator: XOnlyPublicKey, fresh: bool) -> Wallet {
+		if fresh {
+			set_up_test_store(&super::super::store::Store::open(path).unwrap(), server, node, genesis, operator);
+		}
+		Wallet::open_in(super::super::store::Store::open(path).unwrap(), TEST_MNEMONIC, Some("p".into())).unwrap()
+	}
+
+	/// The checks of a coin of a restore's history whose released refresh
+	/// brings in many new leaves, each given up again and again, each time in
+	/// a round of its own (arca #860), read ahead what they read, the operator
+	/// first and the node in a few batches, from a process that has read
+	/// nothing of the chain yet (a page loaded again): no new leaf asks the
+	/// operator where its batch is, nor the node for it alone or for a scan of
+	/// its set of unspent outputs; each participation rebuilt and each
+	/// published batch is asked once in the step; and the node is asked as
+	/// often for four new leaves, and five rounds, as for one leaf and two
+	/// rounds. The step settles everything the coin brings in, and the
+	/// balance is the lost wallet's before and after it.
+	#[test]
+	fn history_heavy_coin_reads_its_cascade_ahead_not_leaf_by_leaf() {
+		let _serial = super::super::chain::gap_serial();
+		let mut requests = vec![];
+		for width in [1usize, 4] {
+			let fx = RefreshChainFixture::build_wide_cascade(width, true);
+			let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+			let (server_url, _, _, calls) = fx.start_counted_operator(fx.leaf_entries.clone(), false);
+			let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+			w.restore().unwrap();
+			let asset = fx.asset.to_string();
+			let whole = json!(((1 + width) * 1_000_000).to_string());
+			assert_eq!(w.balance().unwrap()["held"][&asset], whole, "width {}: after the restore", width);
+			assert_eq!(w.history_left().unwrap(), 2 + 2 * width, "width {}: light, heavy, and each n_i and m_i", width);
+			// Its weight: the heavy coin's step rebuilds its refresh and each
+			// n_i's; the light coin's completes from the leaf held.
+			let list = w.history().unwrap();
+			let listed = Wallet::listed_by_nonce(&list);
+			assert_eq!(w.cascade_of(&list[0..1], &listed).unwrap().rebuilt.len(), 0, "width {}", width);
+			assert_eq!(w.cascade_of(&list[1..2], &listed).unwrap().rebuilt.len(), 1 + width, "width {}", width);
+
+			// The light coin, in a slice of its own.
+			w.store.set_meta(HISTORY_PACE, "100").unwrap();
+			let light = w.restore_history_within(Some(1)).unwrap().unwrap();
+			assert_eq!(light["checked"], json!(1), "width {}: {}", width, light);
+			assert_eq!(w.balance().unwrap()["held"][&asset], whole, "width {}: after the light coin", width);
+
+			// The heavy coin, in a process that has read nothing of the chain.
+			w.chain = super::super::chain::ChainSource::new(&node_url, Some("u"), None, None);
+			*w.base_index.borrow_mut() = Default::default();
+			w.resolved.borrow_mut().clear();
+			calls.lock().unwrap().clear();
+			let heavy = w.restore_history_within(Some(1)).unwrap().unwrap();
+			let asked = calls.lock().unwrap().clone();
+			assert_eq!(heavy["checked"], json!(1), "width {}: {}", width, heavy);
+			assert_eq!(heavy["left"], json!(0), "width {}: the step settles everything the coin brings in: {}", width, heavy);
+			assert_eq!(asked.get("batch_status"), None, "width {}: a new leaf asked where its batch is: {:?}", width, asked);
+			assert_eq!(asked.get("participation_status"), Some(&(1 + width)), "width {}: each rebuilt once: {:?}", width, asked);
+			assert_eq!(asked.get("tree"), Some(&(1 + width)), "width {}: the batch of each round rebuilt, once: {:?}", width, asked);
+			let alone = w.chain.asked_by_method();
+			assert!(!alone.contains_key("scantxoutset"), "width {}: a new leaf's base looked for in the set of unspent outputs: {:?}", width, alone);
+			assert!(!alone.contains_key("getrawtransaction"), "width {}: a transaction read alone: {:?}", width, alone);
+			requests.push(w.chain.calls().0);
+
+			// Everything settled, as the lost wallet left it.
+			assert_eq!(w.balance().unwrap()["held"][&asset], whole, "width {}: after the heavy coin", width);
+			for id in fx.board_ids.iter().chain(&fx.round_leaf_ids[1]).chain(&fx.round_leaf_ids[2]) {
+				assert_eq!(w.store.coin(id).unwrap().map(|c| c.state), Some("spent".to_string()), "width {}: {}", width, id);
+			}
+			for id in fx.round_leaf_ids[0].iter().chain(&fx.round_leaf_ids[3]) {
+				assert_eq!(w.store.coin(id).unwrap().map(|c| c.state), Some("live".to_string()), "width {}: {}", width, id);
+			}
+			assert!(w.store.participations().unwrap().iter().all(|p| p.4 == "released"), "width {}: every refresh completed", width);
+		}
+		assert_eq!(requests[1], requests[0], "the node is asked as often for four new leaves in four rounds as for one: {:?}", requests);
+		assert!(requests[0] <= 8, "a few batches: the heavy coin's step asked the node {} times", requests[0]);
+	}
+
+	/// A slice takes a coin whose step rebuilds participations only as the
+	/// first of a slice (arca #860): its weight (the coin, and each
+	/// participation its step rebuilds) at the pace would overrun a slice
+	/// that has checked a coin already, so it waits first in the list, with
+	/// nothing of it written, and the next slice takes it whatever it weighs
+	/// and settles everything it brings in before it ends. The balance is the
+	/// lost wallet's at the end of every slice, each participation is asked
+	/// of the operator once in the whole history, and the end is the end of
+	/// the history checked in whole steps.
+	#[test]
+	fn history_heavy_coin_waits_for_a_slice_of_its_own() {
+		let _serial = super::super::chain::gap_serial();
+		let width = 3;
+		let fx = RefreshChainFixture::build_wide_cascade(width, true);
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (server_url, _, _, calls) = fx.start_counted_operator(fx.leaf_entries.clone(), false);
+		let asset = fx.asset.to_string();
+		let whole = json!(((1 + width) * 1_000_000).to_string());
+		let (light, heavy) = (fx.board_ids[0].clone(), fx.board_ids[1].clone());
+
+		let mut reference = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		reference.restore().unwrap();
+		while reference.restore_history().unwrap().is_some() {}
+		let reference = history_end_state(&reference);
+		assert_eq!(reference["left"], json!(0));
+		assert_eq!(reference["held"][&asset], whole);
+
+		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		w.restore().unwrap();
+		calls.lock().unwrap().clear();
+		// A pace a dear coin taught: a slice of half a second has room for a
+		// unit, and a coin of five units would overrun it by far.
+		w.store.set_meta(HISTORY_PACE, "1000").unwrap();
+		let first = w.restore_history_within(Some(500)).unwrap().unwrap();
+		assert_eq!(first["checked"], json!(1), "the light coin alone: {}", first);
+		assert_eq!(w.store.coin(&light).unwrap().map(|c| c.state), Some("spent".to_string()));
+		assert!(w.store.coin(&heavy).unwrap().is_none(), "nothing of the heavy coin is written");
+		assert_eq!(w.history().unwrap()[0]["leaf_id"], json!(heavy), "the heavy coin waits first in the list");
+		assert_eq!(first["left"], json!(1 + 2 * width));
+		assert_eq!(w.balance().unwrap()["held"][&asset], whole, "after the first slice");
+
+		// The coins of the list it brings in may be checked after it in the
+		// slice, as held already; whatever the slice's budget leaves, none is
+		// left unsettled.
+		let second = w.restore_history_within(Some(500)).unwrap().unwrap();
+		assert_eq!(second["restored"][0]["leaf_id"], json!(heavy), "the heavy coin first: {}", second);
+		assert_eq!(second["left"], json!(0), "settled with all it brings in: {}", second);
+		assert_eq!(w.balance().unwrap()["held"][&asset], whole, "after the second slice");
+		assert!(w.restore_history_within(Some(500)).unwrap().is_none());
+
+		let asked = calls.lock().unwrap().clone();
+		assert_eq!(asked.get("participation_status"), Some(&(1 + width)), "each rebuilt participation asked once: {:?}", asked);
+		assert_eq!(asked.get("tree"), Some(&(1 + width)), "each published batch asked once: {:?}", asked);
+		assert_eq!(history_end_state(&w), reference, "a history checked in slices ends as one checked in whole steps");
+	}
+
+	/// A program that closes between two slices of a restore's history, and
+	/// opens the store again (a page loaded again), leaves the store where a
+	/// slice can resume it (arca #860): at the end of every slice nothing is
+	/// half done (no participation left in its forfeit step, no coin of the
+	/// list held, the list and its ids alike) and the balance is the lost
+	/// wallet's; and the history ends as one checked in whole steps in one
+	/// process ends, for a history whose dear coin rebuilds a refresh with
+	/// three new leaves, each given up twice more.
+	#[test]
+	fn history_interrupted_between_slices_resumes_to_the_unsliced_end() {
+		let _serial = super::super::chain::gap_serial();
+		let width = 3;
+		let fx = RefreshChainFixture::build_wide_cascade(width, true);
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (server_url, _, _) = fx.start_mock_operator(fx.leaf_entries.clone(), false);
+		let asset = fx.asset.to_string();
+		let whole = json!(((1 + width) * 1_000_000).to_string());
+
+		let mut reference = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		reference.restore().unwrap();
+		while reference.restore_history().unwrap().is_some() {}
+		let reference = history_end_state(&reference);
+
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("wallet.sqlite");
+		let left = {
+			let mut w = wallet_at(&path, &server_url, &node_url, fx.genesis, fx.op, true);
+			w.restore().unwrap();
+			w.history_left().unwrap()
+		};
+		assert_eq!(left, 2 + 2 * width);
+		let mut slices = 0;
+		loop {
+			// A new process for every slice: the store alone carries on.
+			let mut w = wallet_at(&path, &server_url, &node_url, fx.genesis, fx.op, false);
+			let Some(slice) = w.restore_history_within(Some(1)).unwrap() else {
+				assert_eq!(history_end_state(&w), reference, "the history ends as one checked in whole steps");
+				break;
+			};
+			slices += 1;
+			assert_eq!(slice["checked"], json!(1), "slice {}: {}", slices, slice);
+			assert_eq!(w.balance().unwrap()["held"][&asset], whole, "slice {}: the balance", slices);
+			let ids = w.history_ids().unwrap();
+			let listed: BTreeSet<String> = w.history().unwrap().iter().map(|e| e["leaf_id"].as_str().unwrap().to_string()).collect();
+			assert_eq!(ids, listed, "slice {}: the list and its ids alike", slices);
+			for id in &listed {
+				assert!(w.store.coin(id).unwrap().is_none(), "slice {}: coin {} of the list is held", slices, id);
+			}
+			assert!(w.store.participations().unwrap().iter().all(|p| p.4 == "released"),
+				"slice {}: a participation left half done: {:?}", slices, w.store.participations().unwrap());
+			assert!(slices <= 2, "the light coin, then the heavy one with all it brings in");
+		}
+		assert_eq!(slices, 2);
+	}
+
+	/// What a slice reads ahead for a coin's step, before the coin is taken
+	/// (arca #860), writes nothing: a slice that ends there, or a program
+	/// that closes there, leaves the store as it was. And it holds what it
+	/// read for the step alone: none of it is there for the next.
+	#[test]
+	fn history_read_ahead_writes_nothing_and_ends_with_its_step() {
+		let _serial = super::super::chain::gap_serial();
+		let width = 2;
+		let fx = RefreshChainFixture::build_wide_cascade(width, true);
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (server_url, _, _, calls) = fx.start_counted_operator(fx.leaf_entries.clone(), false);
+		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		w.restore().unwrap();
+		let before = (history_end_state(&w), w.history().unwrap(), w.history_ids().unwrap(), w.store.meta(HISTORY_PACE).unwrap(),
+			w.store.meta(HISTORY_LOOKED).unwrap());
+		calls.lock().unwrap().clear();
+
+		let list = w.history().unwrap();
+		let listed = Wallet::listed_by_nonce(&list);
+		let cascade = w.cascade_of(&list[1..2], &listed).unwrap();
+		assert_eq!(cascade.rebuilt.len(), 1 + width, "the heavy refresh and each n_i's");
+		*w.read_ahead.borrow_mut() = Some(ReadAhead::default());
+		w.read_ahead_cascade(&cascade).unwrap();
+		{
+			let read = w.read_ahead.borrow();
+			let read = read.as_ref().unwrap();
+			assert_eq!(read.statuses.len(), 1 + width);
+			assert!(read.statuses.values().all(|s| s.as_ref().is_ok_and(|s| s["state"] == "released")));
+			assert_eq!(read.trees.len(), 1 + width);
+			assert!(read.trees.values().all(Result::is_ok));
+		}
+		w.read_ahead.borrow_mut().take();
+		let asked = calls.lock().unwrap().clone();
+		assert_eq!(asked.get("participation_status"), Some(&(1 + width)), "{:?}", asked);
+		assert_eq!(asked.get("tree"), Some(&(1 + width)), "{:?}", asked);
+		let after = (history_end_state(&w), w.history().unwrap(), w.history_ids().unwrap(), w.store.meta(HISTORY_PACE).unwrap(),
+			w.store.meta(HISTORY_LOOKED).unwrap());
+		assert_eq!(after, before, "reading ahead wrote to the store");
+
+		// A step holds what it reads for itself alone.
+		w.store.set_meta(HISTORY_PACE, "100").unwrap();
+		w.restore_history_within(Some(1)).unwrap().unwrap();
+		assert!(w.read_ahead.borrow().is_none(), "the step's reads outlive it");
+		calls.lock().unwrap().clear();
+		w.restore_history_within(Some(1)).unwrap().unwrap();
+		assert!(w.read_ahead.borrow().is_none(), "the step's reads outlive it");
+		assert_eq!(calls.lock().unwrap().get("participation_status"), Some(&(1 + width)), "the heavy coin's step asks again what it needs");
 	}
 }

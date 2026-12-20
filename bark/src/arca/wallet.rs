@@ -246,6 +246,12 @@ pub struct Wallet {
 	/// the start and the end of every call, so no slice uses one read in
 	/// another.
 	pub(crate) statuses_read: std::cell::RefCell<std::collections::HashMap<String, Value>>,
+	/// What a call that completes the participations a restore found read
+	/// ahead of the operator ([`super::restore::ReadAhead`]): held for one
+	/// step of a restore's history, or for one call of
+	/// [`Wallet::restore_participations`] outside one, and emptied when it
+	/// ends, so no call, and no slice, uses one read in another.
+	pub(crate) read_ahead: std::cell::RefCell<Option<super::restore::ReadAhead>>,
 	/// What [`CoinRecord::resolve`] answered, by the record, the transactions
 	/// it was resolved against and the policy ([`Wallet::resolve`]).
 	pub(crate) resolved: std::cell::RefCell<Resolved>,
@@ -1035,7 +1041,7 @@ impl Wallet {
 		Ok(Wallet { datadir, store, keys, chain, server, genesis, operator, cfg, secp: Secp256k1::new(),
 			witnessed: std::cell::RefCell::new(None), witness_patience: WITNESS_PATIENCE, pass: Default::default(), change_in_flight: Default::default(),
 			spelling: Spelling::default(), adopting: std::cell::Cell::new(false), locking: std::cell::Cell::new(false), quoting: Default::default(), quote_frees: Default::default(), pay_from: Default::default(), lock_until: Default::default(), exit_watch: Default::default(),
-			exits_done: Default::default(), slice: Default::default(), statuses_read: Default::default(), resolved: Default::default(), rechecked_at: Default::default(), refused_cache: Default::default(), floor_rechecked: Default::default(), base_index: Default::default(), roots_cache: Default::default(),
+			exits_done: Default::default(), slice: Default::default(), statuses_read: Default::default(), read_ahead: Default::default(), resolved: Default::default(), rechecked_at: Default::default(), refused_cache: Default::default(), floor_rechecked: Default::default(), base_index: Default::default(), roots_cache: Default::default(),
 			unlock_cache: Default::default(), expiry_cache: Default::default(), towers_one_at_a_time: Default::default() })
 	}
 
