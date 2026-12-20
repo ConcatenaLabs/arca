@@ -520,6 +520,29 @@ fn opens(p: &[u8; 32], unlock: &[u8; 32]) -> bool {
 	sha256::Hash::hash(p).to_byte_array() == *unlock
 }
 
+const SYNC_TREE_CACHE_MAX: usize = 16;
+
+/// Eviction only discards a memoized read; misses still fetch the tree.
+fn bound_tree_cache(cache: &mut std::collections::HashMap<(String, String), TreeRead>, key: &(String, String)) {
+	if cache.len() >= SYNC_TREE_CACHE_MAX && !cache.contains_key(key) {
+		if let Some(old) = cache.keys().next().cloned() {
+			cache.remove(&old);
+		}
+	}
+}
+
+#[test]
+fn sync_tree_cache_is_bounded() {
+	let mut cache = std::collections::HashMap::new();
+	for n in 0..100 {
+		let key = (n.to_string(), "0".to_string());
+		bound_tree_cache(&mut cache, &key);
+		cache.insert(key.clone(), TreeRead::default());
+		assert!(cache.contains_key(&key));
+		assert!(cache.len() <= SYNC_TREE_CACHE_MAX);
+	}
+}
+
 impl Wallet {
 	/// Batch `vout` of round `txid` as the operator publishes it: read, its
 	/// round checked, its signer's record witnessed and the batch rebuilt,
@@ -541,6 +564,7 @@ impl Wallet {
 		let preimages = tree_preimages(&tree);
 		let batch = std::sync::Arc::new(rebuild_batch(&tree)?);
 		if let Some(kept) = self.trees_read.borrow_mut().as_mut() {
+			bound_tree_cache(kept, &key);
 			kept.insert(key, TreeRead { preimages: preimages.clone(), batch: Some(batch.clone()) });
 		}
 		Ok((batch, preimages))
@@ -565,6 +589,7 @@ impl Wallet {
 		let preimages = tree_preimages(&tree);
 		let found = preimages.iter().copied().find(|p| opens(p, unlock));
 		if let Some(kept) = self.trees_read.borrow_mut().as_mut() {
+			bound_tree_cache(kept, &key);
 			kept.entry(key).or_default().preimages = preimages;
 		}
 		Ok(found)
@@ -4090,6 +4115,11 @@ mod tests {
 			assert_eq!(trees_asked(&asked), 2 + n);
 		}
 		assert!(matches!(w.released_preimage(&"11".repeat(32), 0, &unlock), Err(Error::Refused(m)) if m.contains("another round")));
+		// A full cache must still resolve a missing tree and stay bounded.
+		*w.trees_read.borrow_mut() = Some((0..SYNC_TREE_CACHE_MAX)
+			.map(|n| ((format!("old-{n}"), "0".into()), TreeRead::default())).collect());
+		assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+		assert_eq!(w.trees_read.borrow().as_ref().unwrap().len(), SYNC_TREE_CACHE_MAX);
 		// Outside a call of `sync`: read at every ask.
 		*w.trees_read.borrow_mut() = None;
 		let before = trees_asked(&asked);

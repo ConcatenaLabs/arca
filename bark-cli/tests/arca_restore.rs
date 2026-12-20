@@ -2596,3 +2596,16 @@ async fn a_command_that_writes_megabytes_to_both_pipes_is_read_whole() {
 			"{}", &printed[printed.len().saturating_sub(120)..]);
 	}
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_with_inherited_pipes_has_bounded_cleanup() {
+	let (w, dir) = fake_arca("RUNPIPE", "sleep 10 & exit 0");
+	let started = std::time::Instant::now();
+	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		w.exec_within(&["界".repeat(100).as_str()], std::time::Duration::from_millis(50))
+	}));
+	let why = *result.err().expect("deadline must expire").downcast::<String>().expect("timeout message");
+	assert!(why.contains("past its bound"), "{}", why);
+	assert!(started.elapsed() < std::time::Duration::from_secs(8));
+	let _ = std::fs::remove_dir_all(dir);
+}
