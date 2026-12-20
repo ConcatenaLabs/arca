@@ -156,9 +156,10 @@ of round should be refreshed now, and by which rule: `arriving`, `depth`, `expos
 received coins to give up now, with an instant limit set those the rules name and no other, and `kept_back`, one coin of each asset kept out of the round so the asset is never all in it;
 `exposure` holds whenever the node has no rate for the bond's asset, with or without an instant limit, and names it, `bond_asset`,
 and every received coin, `coins`;
-and, counted by no rule, `home_blocked`: the coins due home, from their `home_from`, that `sync` cannot take home until the
+and, counted by no rule, `home_blocked`: the coins due home (from their `home_from`, or a leaf received over Lightning from its
+claim's home date: `due`, and `claim_home`) that `sync` cannot take home until the
 wallet holds an on-chain coin in an asset the node takes for fees, with those assets, `fee_assets`, and what to show, `why`, or
-`null`),
+`null`, as well while the node does not answer what it reads),
 `settle_first {coins? | asset?, max_fee_ppm?, spread?}` (puts through the next round the coins a `settle_first` refusal names, or
 the `shape` rule's coins, with `spread` cut into a few coins of the asset, at most four with the others the wallet holds; giving up
 nothing twice: `settling`, `waiting`, `done`, `left`, `ready` once the coins their round made can be spent, and while not,

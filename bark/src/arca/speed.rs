@@ -558,12 +558,15 @@ impl Wallet {
 	///
 	/// Beside the rules, `home_blocked` ([`Self::home_blocked`]): the coins
 	/// held off the chain, received or not, that `sync` takes home now (from
-	/// their `home_from`) but cannot, since each one's exit takes a fee coin
-	/// the wallet does not hold, with the assets the node takes for one now
-	/// (`fee_assets`); `null` while there is none. No refresh brings such a
-	/// coin home (from its exit date the operator takes it into no round),
-	/// so `needed` does not count it: its action is an on-chain coin in one
-	/// of those assets.
+	/// their `home_from`; a leaf received over Lightning from its claim's
+	/// home date; after a stop of the operator's signer, from three days
+	/// before their exit date, or at once while they have none) but cannot,
+	/// since each one's exit takes a fee coin the wallet does not hold, with
+	/// the assets the node takes for one now (`fee_assets`); `null` while
+	/// there is none, and when the node does not answer what it reads (the
+	/// answer stands without it). No refresh brings such a coin home (from
+	/// its exit date the operator takes it into no round), so `needed` does
+	/// not count it: its action is an on-chain coin in one of those assets.
 	///
 	/// Asks nothing of the operator but its `info`, and signs nothing.
 	pub fn refresh_needed(&self, idle_seconds: Option<u64>) -> Result<Value, Error> {
@@ -734,7 +737,9 @@ impl Wallet {
 		reasons.retain(|r| r["rule"] != "shape" || r["coins"].as_array().is_some_and(|c| !c.is_empty()));
 		// Not a rule: no refresh brings such a coin home, and `needed` does
 		// not count it. Its action is a fee coin ([`Self::home_blocked`]).
-		let home_blocked = self.home_blocked(now, super::wallet::HOME_FROM)?;
+		// Never in this answer's way: a node that does not answer what it
+		// reads leaves it `null`.
+		let home_blocked = self.home_blocked_beside(now);
 		Ok(json!({
 			"needed": !reasons.is_empty(), "reasons": reasons, "rules": REFRESH_RULES,
 			"received": received_ids,
@@ -996,17 +1001,19 @@ mod tests {
 	use super::super::chain::hex;
 	use super::super::keys::{p2wpkh, RECEIVE};
 	use super::super::store::CoinRow;
-	use super::super::wallet::{operator_answering, wallet_at_for_tests, CoinDates, Wallet, HOME_FROM, LAST_SYNC};
+	use super::super::wallet::{operator_answering, wallet_at_for_tests, CoinDates, Wallet, HOME_FROM, HOME_WINDOW, LAST_SYNC, ROLLED_BACK};
 
 	/// The chain's median time.
 	const NOW: u32 = 1_800_000_000;
 
 	/// What the fake node shows: its fee whitelist (asset id → rate) and the
-	/// transactions of its one block, every output of them unspent.
+	/// transactions of its one block, every output of them unspent; the
+	/// methods it answers with an error (`fail`), as a node that is down.
 	#[derive(Default)]
 	struct Node {
 		rates: BTreeMap<String, u64>,
 		txs: Vec<Transaction>,
+		fail: Vec<&'static str>,
 	}
 
 	/// A node answering from `state`, read at each request: its URL.
@@ -1024,6 +1031,9 @@ mod tests {
 				let s = state.lock().unwrap();
 				let (id, method, params) = (call["id"].clone(), call["method"].as_str().unwrap_or(""), &call["params"]);
 				let tx = |p: &Value| s.txs.iter().find(|t| Some(t.txid().to_string().as_str()) == p.as_str()).cloned();
+				if s.fail.contains(&method) {
+					return json!({"id": id, "result": null, "error": {"code": -1, "message": format!("{} failed", method)}});
+				}
 				let result = match method {
 					"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": 5, "headers": 5, "bestblockhash": block,
 						"mediantime": NOW, "initialblockdownload": false}),
@@ -1155,6 +1165,22 @@ mod tests {
 		}
 	}
 
+	/// A board of the wallet's own of `value` of `asset`, in state `state`,
+	/// of service expiry `expiry` (`u32::MAX` while it is in no block: no
+	/// dates yet).
+	fn board(n: u8, asset: AssetId, value: u64, expiry: u32, state: &str) -> CoinRow {
+		let record = CoinRecord::Board(BoardRecord {
+			template: Template::Board1, owner: xonly(n), owner_nonce: [n; 32], operator_nonce: [3; 32],
+			exit_delay: RelativeTime::from_units(1).unwrap(), asset, value, chain: Chain::new(elements::BlockHash::all_zeros()),
+			operator: xonly(7), landing: None,
+		});
+		CoinRow {
+			leaf_id: format!("{:02x}", n).repeat(32), owner_nonce: [n; 32], kind: "board".into(), asset: asset.to_string(), value,
+			record: record.to_bytes().unwrap(), salt: [n ^ 0xff; 32], state: state.into(), note: String::new(), expiry, bases: vec![],
+			spent_by: None,
+		}
+	}
+
 	/// A service expiry whose exit date is `exit_by`.
 	fn expiry_for(exit_by: u32) -> u32 {
 		exit_by + WalletPolicy::EXIT_DEADLINE
@@ -1221,7 +1247,7 @@ mod tests {
 		let (x, y) = (asset(0x11), asset(0x22));
 		let (b, bond_tx) = bond(x, 10_000_000);
 		let coin = received(0x31, y, 100_000, expiry_for(NOW - 3_600));
-		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000), (y, 100_000_000)]), txs: vec![bond_tx] }));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000), (y, 100_000_000)]), txs: vec![bond_tx], ..Default::default() }));
 		let w = wallet(info(b), &state, std::slice::from_ref(&coin));
 
 		let v = needed(&w);
@@ -1252,32 +1278,93 @@ mod tests {
 	/// #730, with an instant limit: a coin of the bond's asset counted while
 	/// the node priced it stays counted, at nothing once it does not, and the
 	/// limit drops to 0; the half rule then reads 0 of 0 and said nothing.
-	/// The bond's asset without a rate asks for the refresh here too.
+	/// The bond's asset without a rate (none, or a rate of 0) asks for the
+	/// refresh here too.
 	#[test]
 	fn no_rate_for_the_bonds_asset_asks_for_a_refresh_under_an_instant_limit() {
 		let _serial = super::super::chain::gap_serial();
 		let (x, y) = (asset(0x11), asset(0x22));
 		let (b, bond_tx) = bond(x, 10_000_000);
 		let coin = received(0x32, x, 1_000_000, expiry_for(NOW - 3_600));
-		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000), (y, 100_000_000)]), txs: vec![bond_tx] }));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000), (y, 100_000_000)]), txs: vec![bond_tx], ..Default::default() }));
 		let w = wallet(info(b), &state, std::slice::from_ref(&coin));
 		w.set_instant_limit(Some(5_000_000)).unwrap();
 
-		let v = needed(&w);
-		assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(false), vec![]), "counted, a fifth of the limit: {}", v);
-		anew(&w);
-		assert_eq!(w.places().unwrap().of(&coin.leaf_id), Some(super::super::places::Place::Counted));
+		for (label, r) in [("no rate for the bond's asset", rates(&[(y, 100_000_000)])),
+			("a rate of 0 for the bond's asset", rates(&[(x, 0), (y, 100_000_000)]))]
+		{
+			state.lock().unwrap().rates = rates(&[(x, 100_000_000), (y, 100_000_000)]);
+			let v = needed(&w);
+			assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(false), vec![]), "{}: counted, a fifth of the limit: {}", label, v);
+			anew(&w);
+			assert_eq!(w.places().unwrap().of(&coin.leaf_id), Some(super::super::places::Place::Counted), "{}", label);
 
-		state.lock().unwrap().rates = rates(&[(y, 100_000_000)]);
-		let v = needed(&w);
-		assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(true), vec!["exposure".to_string()]), "{}", v);
-		assert_eq!(v["reasons"][0]["unpriced"], json!([x.to_string()]), "{}", v);
-		assert_eq!(v["reasons"][0]["bond_asset"], json!(x.to_string()), "{}", v);
-		assert_eq!(v["reasons"][0]["coins"], json!([coin.leaf_id]), "every received coin, none can be weighed: {}", v);
-		assert_eq!(v["give_up"], json!([coin.leaf_id]), "{}", v);
-		// Past its exit date, in an asset the node no longer takes for fees,
-		// with no fee coin: it cannot come home either, and that is said.
-		assert_eq!(blocked(&v), vec![coin.leaf_id.clone()], "{}", v);
+			state.lock().unwrap().rates = r;
+			let v = needed(&w);
+			assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(true), vec!["exposure".to_string()]), "{}: {}", label, v);
+			assert_eq!(v["reasons"][0]["unpriced"], json!([x.to_string()]), "{}: {}", label, v);
+			assert_eq!(v["reasons"][0]["bond_asset"], json!(x.to_string()), "{}: {}", label, v);
+			assert_eq!(v["reasons"][0]["coins"], json!([coin.leaf_id]), "{}: every received coin, none can be weighed: {}", label, v);
+			assert_eq!(v["give_up"], json!([coin.leaf_id]), "{}: {}", label, v);
+			// Past its exit date, in an asset the node no longer takes for
+			// fees, with no fee coin: it cannot come home either, and that is
+			// said.
+			assert_eq!(blocked(&v), vec![coin.leaf_id.clone()], "{}: {}", label, v);
+		}
+	}
+
+	/// #730, no false alarm: the node's lost rate for the bond's asset asks
+	/// for no refresh of a wallet that holds nothing received out of round
+	/// (with a coin of its own, or none), nor while the bond does not stand
+	/// (the node does not show its coin): `exposure` weighs the bond against
+	/// what was received, and there is then none of either to weigh. With
+	/// and without an instant limit, the rate gone or 0.
+	#[test]
+	fn no_rate_for_the_bonds_asset_asks_nothing_without_a_received_coin_or_a_standing_bond() {
+		let _serial = super::super::chain::gap_serial();
+		let (x, y) = (asset(0x11), asset(0x22));
+		let (b, bond_tx) = bond(x, 10_000_000);
+		let lost = [("no rate for the bond's asset", rates(&[(y, 100_000_000)])),
+			("a rate of 0 for the bond's asset", rates(&[(x, 0), (y, 100_000_000)]))];
+		let own = board(0x37, y, 500_000, expiry_for(NOW + 20 * 86_400), "live");
+		let coin = received(0x38, y, 100_000, expiry_for(NOW - 3_600));
+
+		// The bond stands; the wallet holds no coin, then one it boarded
+		// itself (received from no one).
+		for coins in [vec![], vec![own.clone()]] {
+			let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000), (y, 100_000_000)]), txs: vec![bond_tx.clone()],
+				..Default::default() }));
+			let w = wallet(info(b.clone()), &state, &coins);
+			for limit in [None, Some(5_000_000)] {
+				w.set_instant_limit(limit).unwrap();
+				for (label, r) in &lost {
+					state.lock().unwrap().rates = r.clone();
+					anew(&w);
+					assert!(w.bond_unpriced(&w.server_info().unwrap()).unwrap().is_some(), "the bond stands, unpriced: {}", label);
+					let v = needed(&w);
+					assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(false), vec![]), "{} coins, limit {:?}, {}: {}", coins.len(), limit,
+						label, v);
+					assert_eq!(v["received"], json!([]), "{}", v);
+				}
+			}
+		}
+
+		// The bond named, its coin not on the node's chain: it does not
+		// stand, and a coin received out of round asks for no `exposure`.
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000), (y, 100_000_000)]), ..Default::default() }));
+		let w = wallet(info(b), &state, std::slice::from_ref(&coin));
+		for limit in [None, Some(5_000_000)] {
+			w.set_instant_limit(limit).unwrap();
+			for (label, r) in &lost {
+				state.lock().unwrap().rates = r.clone();
+				anew(&w);
+				assert_eq!(w.bond_unpriced(&w.server_info().unwrap()).unwrap(), None, "the bond does not stand: {}", label);
+				assert!(w.exposure().unwrap().is_none(), "the bond does not stand: {}", label);
+				let v = needed(&w);
+				assert_eq!(v["received"], json!([coin.leaf_id]), "{}", v);
+				assert!(!rules(&v).contains(&"exposure".to_string()), "limit {:?}, {}: {}", limit, label, v);
+			}
+		}
 	}
 
 	/// #736: a coin received out of round, past its exit date, in an asset
@@ -1294,7 +1381,7 @@ mod tests {
 		let (x, y) = (asset(0x11), asset(0x22));
 		let stuck = received(0x33, y, 200_000, expiry_for(NOW - 3_600));
 		let far = received(0x34, y, 300_000, expiry_for(NOW + 20 * 86_400));
-		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), txs: vec![] }));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), txs: vec![], ..Default::default() }));
 		let w = wallet(info(Value::Null), &state, &[stuck.clone(), far.clone()]);
 		let d = CoinDates::of(stuck.expiry).unwrap();
 		assert!(d.exit_by <= NOW && d.home_from <= NOW);
@@ -1346,11 +1433,117 @@ mod tests {
 		let (x, y) = (asset(0x11), asset(0x22));
 		let soon = received(0x35, y, 200_000, expiry_for(NOW + HOME_FROM / 2));
 		let before = received(0x36, y, 200_000, expiry_for(NOW + HOME_FROM + 3_600));
-		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), txs: vec![] }));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), txs: vec![], ..Default::default() }));
 		let w = wallet(info(Value::Null), &state, &[soon.clone(), before.clone()]);
 		let s = schedule(&w);
 		assert_eq!(blocked(&s), vec![soon.leaf_id.clone()], "{}", s);
 		assert_eq!(s["home_blocked"]["coins"][0]["state"], "live", "{}", s);
 		assert!(s["why"].as_str().is_some_and(|w| w.contains("past its home date")), "{}", s);
+	}
+
+	/// The audit of #736: `home_blocked` is said beside `refresh_needed`'s
+	/// rules, never in their way. A node that fails what only it reads (the
+	/// wallet's coins on the chain, for a fee coin) leaves it `null`, and
+	/// the rest of the answer stands; once the node answers again, the coin
+	/// is named.
+	#[test]
+	fn a_node_failing_the_fee_coin_read_leaves_home_blocked_out() {
+		let _serial = super::super::chain::gap_serial();
+		let (x, y) = (asset(0x11), asset(0x22));
+		let stuck = received(0x39, y, 200_000, expiry_for(NOW - 3_600));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), fail: vec!["scantxoutset"], ..Default::default() }));
+		let w = wallet(info(Value::Null), &state, std::slice::from_ref(&stuck));
+
+		anew(&w);
+		assert!(matches!(w.home_blocked(NOW), Err(super::super::Error::Node(_))), "the read itself fails: {:?}", w.home_blocked(NOW));
+		let v = needed(&w);
+		assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(false), vec![]), "{}", v);
+		assert_eq!(v["received"], json!([stuck.leaf_id]), "{}", v);
+		assert!(v.get("home_blocked").is_some_and(Value::is_null), "said null, not left out: {}", v);
+		let s = schedule(&w);
+		assert!(s.get("home_blocked").is_none() && s.get("why").is_none(), "{}", s);
+		assert_eq!(s["due"], true, "the coin past its home date still holds the schedule: {}", s);
+
+		state.lock().unwrap().fail.clear();
+		assert_eq!(blocked(&needed(&w)), vec![stuck.leaf_id.clone()]);
+		assert_eq!(blocked(&schedule(&w)), vec![stuck.leaf_id.clone()]);
+	}
+
+	/// The audit of #736: a leaf received over Lightning whose claim has had
+	/// no co-signed answer is taken home by its claim from its claim's home
+	/// date, whatever its own dates ([`Wallet::home`]). Days from its
+	/// `home_from`, with no fee coin, it is named (`due: claim`, with
+	/// `claim_home`) once that date comes, not before.
+	#[test]
+	fn a_claim_due_home_without_a_fee_coin_is_said() {
+		let _serial = super::super::chain::gap_serial();
+		let (x, y) = (asset(0x11), asset(0x22));
+		// Held as `receiving` while its claim is out.
+		let mut leaf = received(0x3a, y, 200_000, expiry_for(NOW + 20 * 86_400));
+		leaf.state = "receiving".into();
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), ..Default::default() }));
+		let w = wallet(info(Value::Null), &state, std::slice::from_ref(&leaf));
+		let claim = |home_at: u32| {
+			w.set_receive(&"ab".repeat(32), json!({"state": "claiming", "home_at": home_at, "nonce": hex(&leaf.owner_nonce)})).unwrap();
+		};
+
+		claim(NOW + 3_600);
+		assert_eq!(needed(&w)["home_blocked"], Value::Null, "its claim's home date not come yet");
+		assert!(schedule(&w).get("home_blocked").is_none(), "its claim's home date not come yet");
+
+		claim(NOW - 60);
+		let v = needed(&w);
+		assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(false), vec![]), "{}", v);
+		assert_eq!(blocked(&v), vec![leaf.leaf_id.clone()], "{}", v);
+		let c = &v["home_blocked"]["coins"][0];
+		assert_eq!((c["due"].as_str(), c["claim_home"].as_u64()), (Some("claim"), Some((NOW - 60) as u64)), "{}", v);
+		assert_eq!(c["home_from"].as_u64(), Some(CoinDates::of(leaf.expiry).unwrap().home_from as u64), "{}", v);
+		let s = schedule(&w);
+		assert_eq!(blocked(&s), vec![leaf.leaf_id.clone()], "{}", s);
+		assert_eq!(s["exit_due"], true, "{}", s);
+
+		// A fee coin of X on the chain: it comes home by its claim.
+		state.lock().unwrap().txs.push(paying(x, 1_000_000, p2wpkh(&w.keys.onchain(RECEIVE, 0).unwrap())));
+		assert_eq!(needed(&w)["home_blocked"], Value::Null, "a fee coin held");
+	}
+
+	/// The audit of #736: after a stop of the operator's signer, `sync` takes
+	/// home every coin within three days of its exit date ([`HOME_WINDOW`],
+	/// wider than [`HOME_FROM`]) and every coin with no date yet (a board in
+	/// no block). With no fee coin, each is named (`due: stopped`), the
+	/// undated one with `null` dates; one further from its exit date is not.
+	/// `refresh_needed` refuses once the signer is stopped (nothing is
+	/// refreshed then), so the schedule says it.
+	#[test]
+	fn after_a_stop_every_coin_due_home_without_a_fee_coin_is_said() {
+		let _serial = super::super::chain::gap_serial();
+		let (x, y) = (asset(0x11), asset(0x22));
+		// Inside the stop's window, outside the usual one (and before its
+		// refresh window, where no rule reads it).
+		let near = received(0x3b, y, 200_000, expiry_for(NOW + HOME_WINDOW - 3_600));
+		let undated = board(0x3c, x, 300_000, u32::MAX, "pending");
+		let far = received(0x3d, y, 400_000, expiry_for(NOW + HOME_WINDOW + 3_600));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), ..Default::default() }));
+		let w = wallet(info(Value::Null), &state, &[near.clone(), undated.clone(), far.clone()]);
+		let d = CoinDates::of(near.expiry).unwrap();
+		assert!(d.home_from > NOW && d.refresh_from > NOW);
+
+		let v = needed(&w);
+		assert_eq!(v["home_blocked"], Value::Null, "nothing due home while the operator answers: {}", v);
+		assert!(schedule(&w).get("home_blocked").is_none());
+
+		w.store.set_meta(ROLLED_BACK, &json!({"at": 2, "why": "the signer's proof", "proven": true}).to_string()).unwrap();
+		assert!(w.refresh_needed(Some(0)).is_err(), "nothing is refreshed after a stop");
+		let s = schedule(&w);
+		let mut named = blocked(&s);
+		named.sort();
+		assert_eq!(named, vec![near.leaf_id.clone(), undated.leaf_id.clone()], "{}", s);
+		let of = |l: &str| s["home_blocked"]["coins"].as_array().unwrap().iter().find(|c| c["leaf_id"] == l).cloned().unwrap();
+		assert_eq!(of(&near.leaf_id)["due"], "stopped", "{}", s);
+		assert_eq!(of(&near.leaf_id)["exit_by"].as_u64(), Some(CoinDates::of(near.expiry).unwrap().exit_by as u64), "{}", s);
+		let u = of(&undated.leaf_id);
+		assert_eq!((u["due"].as_str(), u["kind"].as_str(), &u["home_from"], &u["exit_by"]), (Some("stopped"), Some("board"), &Value::Null,
+			&Value::Null), "a board takes a fee coin, whatever its asset: {}", s);
+		assert_eq!(s["due"], true, "{}", s);
 	}
 }

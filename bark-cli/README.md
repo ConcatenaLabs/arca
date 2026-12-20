@@ -966,17 +966,26 @@ and is not found this way.
   it reads the notice and at every `sync` after, and one whose transfer the
   server does not show recorded with that coin is dropped with a note
   (`mailbox.dropped`, and `refusals`) and holds nothing. A coin due home
-  (from its `home_from`) whose exit takes a fee coin the wallet does not
-  hold (its asset is one the node does not take for fees, or it is a board,
-  whose conversion carries no reserve, and the wallet holds no on-chain coin
-  in an asset the node takes) cannot be taken home by `sync`, and from its
-  exit date the operator takes it into no round: the schedule names it
-  (`home_blocked`: the coins, each with its `home_from` and `exit_by`; the
-  assets the node takes for fees now, `fee_assets`; and what to show,
+  as `sync` takes it home (from its `home_from`; a leaf received over
+  Lightning whose claim has had no co-signed answer, from its claim's home
+  date; after a stop of the operator's signer, from three days before its
+  exit date, or at once while it has no date yet) whose exit takes a fee
+  coin the wallet does not hold (its asset is one the node does not take
+  for fees, or it is a board, whose conversion carries no reserve, and the
+  wallet holds no on-chain coin in an asset the node takes) cannot be taken
+  home by `sync`, and from its exit date the operator takes it into no
+  round: the schedule names it
+  (`home_blocked`: the coins, each with its `home_from` and `exit_by`,
+  `null` while it has none, its claim's `claim_home` when it goes by its
+  claim, and what makes it due, `due`: `claim`, `home_from` or `stopped`;
+  the assets the node takes for fees now, `fee_assets`; and what to show,
   `why`), and says so in `why` when nothing else holds the time. The
   library's `refresh_needed` names it the same way (`home_blocked`, which no
-  refresh rule counts: `needed` stays as the rules say). Its action is a fee
-  coin: once the wallet holds an on-chain coin in one of `fee_assets`, or
+  refresh rule counts: `needed` stays as the rules say). Neither answer
+  fails for it: while the node does not answer what it reads (its fee
+  rates, the wallet's coins on the chain), it is left out of the schedule
+  and `null` in `refresh_needed`. Its action is a fee coin: once the wallet
+  holds an on-chain coin in one of `fee_assets`, or
   the node takes the coin's own asset for fees, it clears, and the next
   `sync` takes the coin home. A program built on the
   library gets the same from `Wallet::sync_schedule`, which it can call on a
@@ -1046,7 +1055,8 @@ takes it, and otherwise none preferred (the one whose largest coin covers
 the most fees). Its exit says which. A wallet that holds no such coin says
 so when it takes a coin that will need one, and on every listing (`coins`,
 `exit_fee`): that coin cannot come home until the wallet holds one. Once
-such a coin is due home (from its `home_from`), `schedule` and the
+such a coin is due home (from its `home_from`, its claim's home date, or
+after a stop as above), `schedule` and the
 library's `refresh_needed` name it too (`home_blocked`, with the assets the
 node takes for fees now, `fee_assets`). Fee rates are the node's floor in the fee asset's own atoms,
 read when the transaction is built. The transactions a transfer signs in
