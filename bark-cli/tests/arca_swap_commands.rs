@@ -302,7 +302,12 @@ fn live_ids(w: &Arca, asset: &str) -> Vec<String> {
 /// to a round by its second device.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_completion_withdraws_the_offer() {
-	let mut r = Running::start().await;
+	// Exercise refusal by the operator before it publishes the forfeited
+	// boards on-chain. A background watcher can otherwise spend them between
+	// release and our stale-device reads: coins rechecks and catches up, and
+	// swap_read correctly refuses the spent maker board before completion.
+	// Real rounds, finality, release, and operator refusal still run.
+	let mut r = Running::start_with(|c, _, _| c.watcher.enabled = false).await;
 	let (x, y) = (r.x.to_string(), r.y.to_string());
 	let (url, node) = (r.url(), r.node_url());
 	let a = Arca::new("RA");
@@ -474,7 +479,9 @@ fn hex_text(kind: &str, v: &Value) -> String {
 /// taker's own outputs, makes it so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_maker_chosen_nonce_does_not_make_a_swap_done() {
-	let mut r = Running::start().await;
+	// Keep the forfeited boards unspent on-chain so the taker's stale device
+	// actually exercises the spent-elsewhere cancel path against the tampered nonce.
+	let mut r = Running::start_with(|c, _, _| c.watcher.enabled = false).await;
 	let (x, y) = (r.x.to_string(), r.y.to_string());
 	let (url, node) = (r.url(), r.node_url());
 	let a = Arca::new("NA");
