@@ -2258,11 +2258,13 @@ impl Wallet {
 	/// restore, which leaves the history to the syncs after it.
 	pub(crate) fn sync_with(&mut self, catch_up: bool, deposits: bool, history: bool, budget_ms: Option<u64>) -> Result<Value, Error> {
 		self.statuses_read.borrow_mut().clear();
+		*self.trees_read.borrow_mut() = Some(Default::default());
 		self.pass_works(false);
 		let out = self.sync_slice(catch_up, deposits, history, budget_ms);
 		// The pass's work with the operator ends with the call, and with it
 		// what stopped it, if a witness failed while it ran.
 		self.pass_works(false);
+		*self.trees_read.borrow_mut() = None;
 		self.statuses_read.borrow_mut().clear();
 		out
 	}
