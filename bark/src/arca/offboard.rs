@@ -17,6 +17,14 @@
 //! coin's refresh fee, the offboard's fee by the asset's schedule, and the
 //! margin the offboard output holds for its unlock. Where an offboard stands
 //! is read from the chain each time it is asked for ([`Wallet::offboards`]).
+//!
+//! An offboard asked again is the first, not a second payment, while the
+//! wallet has not finished the first. Without a payment id, the same is the
+//! same asset, amount (or coins) and address, whatever payment id the first
+//! was asked with. With one ([`check_payment_id`]), the same is the offboard
+//! asked under that id alone: asked again under it, it goes on with that
+//! offboard, or answers it paid, and never pays twice; another id is another
+//! payment, paid from coins no other offboard gives up.
 
 use std::str::FromStr;
 
@@ -36,9 +44,39 @@ use super::take::offboard_fee;
 use super::wallet::{sign, Wallet};
 use super::Error;
 
-/// The wallet's offboards, each `{offboard, asset, amount, script, at?,
-/// unlock_after?}`, kept beside its participations.
+/// The wallet's offboards, each `{offboard, asset, amount, script,
+/// payment_id?, at?, unlock_after?}`, kept beside its participations.
 const OFFBOARDS: &str = "offboards";
+
+/// The states of an offboard's participation while the wallet has not
+/// finished it: the same offboard asked again goes on with it.
+const UNDER_WAY: [&str; 4] = ["submitting", "pending", "issued", "forfeiting"];
+
+/// The longest payment id an offboard takes, in bytes.
+pub const MAX_PAYMENT_ID: usize = 128;
+
+/// How many times an offboard under a payment id plans again when the coins
+/// it chose turn out given up to another payment the operator still holds.
+const REPLANS: usize = 4;
+
+/// A payment id, as an offboard takes it: the caller's name for one payment,
+/// kept with it, so that the payment asked again under it is that one and
+/// another id is another payment. Refused: empty, longer than
+/// [`MAX_PAYMENT_ID`] bytes, or holding a control character. Compared
+/// exactly, as given.
+pub fn check_payment_id(id: &str) -> Result<(), Error> {
+	if id.is_empty() {
+		return Err(Error::Parse("the payment id is empty: name one, or name none to have the same asset, amount and address taken as \
+			the same payment".into()));
+	}
+	if id.len() > MAX_PAYMENT_ID {
+		return Err(Error::Parse(format!("the payment id is {} bytes, more than the {} an offboard takes", id.len(), MAX_PAYMENT_ID)));
+	}
+	if id.chars().any(char::is_control) {
+		return Err(Error::Parse("the payment id holds a control character".into()));
+	}
+	Ok(())
+}
 
 /// A coin given up in an offboard: for a channel coin, `value` is the
 /// wallet's side (`owner_share`: latest balance plus unfolded credit), not
@@ -790,27 +828,43 @@ impl Wallet {
 	/// change the program showed (an [`Self::offboard_quote`]'s `fee`,
 	/// `gives`, `amount` and `change`). Answers the offboard, named by its
 	/// participation; `sync` completes it, and [`Self::offboards`] says
-	/// where it stands.
+	/// where it stands. Asked again while it is under way, it is that
+	/// offboard (`already`): a second payment of the same amount to the same
+	/// address takes a payment id ([`Self::offboard_of`]).
 	pub fn offboard(&mut self, asset: AssetId, amount: u64, script: &Script, fee_asset: Option<AssetId>, max_fee_ppm: Option<u64>,
 		shown: Option<&Value>) -> Result<Value, Error>
 	{
-		self.offboard_of(asset, OffboardOf::Amount(amount), script, fee_asset, max_fee_ppm, shown)
+		self.offboard_of(asset, OffboardOf::Amount(amount), script, fee_asset, max_fee_ppm, shown, None)
 	}
 
 	/// [`Self::offboard`] of an amount, or of the whole of named coins
 	/// ([`OffboardOf::Coins`]): those coins alone are given up, the amount
 	/// paid is what they hold less the fee, and there is no change.
+	///
+	/// `payment_id` ([`check_payment_id`]) names the payment, and is kept
+	/// with it. Without one, an offboard of the same asset, amount (or coins)
+	/// and address that the wallet has not finished is this one asked again,
+	/// whatever payment id it was asked with, and goes on (`already`). With
+	/// one, only the offboard last asked under that id is: under way, it goes
+	/// on (`already`); paid by its round, it is answered so (`already`) and
+	/// nothing more is paid; over without paying (refused, void, expired), it
+	/// is made anew under the id. An id that names an offboard of another
+	/// asset, amount or address is refused. An id the wallet has not seen is a
+	/// new payment, paid beside every offboard under way, from coins none of
+	/// them gives up.
+	#[allow(clippy::too_many_arguments)]
 	pub fn offboard_of(&mut self, asset: AssetId, of: OffboardOf<'_>, script: &Script, fee_asset: Option<AssetId>,
-		max_fee_ppm: Option<u64>, shown: Option<&Value>) -> Result<Value, Error>
+		max_fee_ppm: Option<u64>, shown: Option<&Value>, payment_id: Option<&str>) -> Result<Value, Error>
 	{
+		if let Some(id) = payment_id {
+			check_payment_id(id)?;
+		}
 		if let Some(f) = fee_asset.filter(|f| *f != asset) {
 			return Err(Error::Refused(format!("an offboard's fee is paid in the asset it moves, {}, as the round that pays it carries that \
 				one asset: asset {} cannot pay it", asset, f)));
 		}
 		self.witnessed_now()?;
 		let info = self.server_info()?;
-		// The same offboard asked again (same asset, amount and address)
-		// while the first is still the wallet's to finish: it goes on.
 		let list: Vec<Value> = self.store.meta(OFFBOARDS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
 		// Of named coins, the same is one that gives up those coins (each as
 		// the wallet holds it now: [`Self::successor`]).
@@ -818,62 +872,104 @@ impl Wallet {
 			OffboardOf::Coins(ids) => ids.iter().map(|i| self.successor(i).map(|s| s.unwrap_or_else(|| i.clone()))).collect::<Result<_, _>>()?,
 			OffboardOf::Amount(_) => vec![],
 		};
-		for e in list.iter().rev() {
-			let pid = e["offboard"].as_str().unwrap_or("");
-			let same = e["asset"] == json!(asset.to_string()) && e["script"] == json!(hex(script.as_bytes())) && e["at"].is_null()
-				&& match of {
-					OffboardOf::Amount(amount) => e["amount"] == json!(amount.to_string()),
-					OffboardOf::Coins(_) => self.store.participation(pid)?.and_then(|p| serde_json::from_str::<Vec<String>>(&p.2).ok())
-						.is_some_and(|mut g| { let mut n = named_now.clone(); g.sort(); n.sort(); g == n }),
-				};
-			let open = self.store.participation_state(pid)?.is_some_and(|s| matches!(s.as_str(), "submitting" | "pending" | "issued" | "forfeiting"));
-			if same && open {
-				if let Some(v) = self.offboard_under_way(pid)? {
-					return Ok(v);
+		match payment_id {
+			// The same offboard asked again (same asset, amount and address)
+			// while the first is still the wallet's to finish: it goes on,
+			// whatever id the first was asked with, so that an unnamed retry
+			// never pays twice.
+			None => for e in list.iter().rev() {
+				let pid = e["offboard"].as_str().unwrap_or("");
+				let open = self.store.participation_state(pid)?.is_some_and(|s| UNDER_WAY.contains(&s.as_str()));
+				if e["at"].is_null() && open && self.same_offboard(e, asset, of, script, &named_now)? {
+					if let Some(mut v) = self.offboard_under_way(pid)? {
+						if let Some(n) = v["note"].as_str() {
+							v["note"] = json!(format!("{}; another payment of the same amount to the same address, while this one is \
+								under way, takes a payment id of its own", n));
+						}
+						return Ok(v);
+					}
 				}
-			}
+			},
+			// The offboard last asked under this id, and no other.
+			Some(id) => if let Some(e) = list.iter().rev().find(|e| e["payment_id"].as_str() == Some(id)) {
+				let pid = e["offboard"].as_str().unwrap_or("").to_string();
+				if !self.same_offboard(e, asset, of, script, &named_now)? {
+					return Err(Error::Refused(format!("payment id {} names offboard {} already, of {} of asset {} to script {}: another \
+						payment takes a payment id of its own", id, pid, e["amount"].as_str().unwrap_or("?"), e["asset"].as_str().unwrap_or("?"),
+						e["script"].as_str().unwrap_or("?"))));
+				}
+				let state = self.store.participation_state(&pid)?.unwrap_or_default();
+				if !e["at"].is_null() || state == "released" {
+					return self.offboard_paid(&pid, e);
+				}
+				// Under way, or refused as the wallet read the operator's answer,
+				// which the operator may hold all the same (an answer misread on
+				// its way back): it goes on while the operator holds it.
+				if UNDER_WAY.contains(&state.as_str()) || state == "refused" {
+					if let Some(v) = self.offboard_under_way(&pid)? {
+						return Ok(v);
+					}
+				}
+				// Over, and the operator holds none of it: nothing was paid, and
+				// it is made anew under the same id.
+			},
 		}
 		let allow_free = shown.is_none_or(|s| s["takes_back"].as_array().is_some_and(|a| !a.is_empty()));
-		let (quote, plan) = self.offboard_plan(&info, asset, of, script, max_fee_ppm, allow_free)?;
-		let amount = plan.amount;
-		if let Some(s) = shown {
-			for k in ["fee", "gives", "amount", "change"] {
-				if s[k] != quote[k] {
-					return Err(Error::Refused(format!("the offboard's {} changed since it was shown: it is now {}", k, quote[k])));
+		let mut replans = 0;
+		let (quote, plan, wanted, wanted_json, fees, not_before) = 'plan: loop {
+			let (quote, plan) = self.offboard_plan(&info, asset, of, script, max_fee_ppm, allow_free)?;
+			if let Some(s) = shown {
+				for k in ["fee", "gives", "amount", "change"] {
+					if s[k] != quote[k] {
+						return Err(Error::Refused(format!("the offboard's {} changed since it was shown: it is now {}", k, quote[k])));
+					}
 				}
 			}
-		}
-		let mut wanted = vec![Wanted::Offboard { asset, value: amount, script: script.clone() }];
-		let mut wanted_json = vec![json!({"offboard": {"asset": asset.to_string(), "value": amount.to_string(),
-			"script": hex(script.as_bytes()), "margin": plan.margin.to_string()}})];
-		if plan.change > 0 {
-			let (w, entry) = self.change_wanted(&info, asset, plan.change, "offboard change")?;
-			wanted.push(w);
-			wanted_json.push(entry);
-		}
-		let fees = vec![(asset, plan.fee)];
+			let mut wanted = vec![Wanted::Offboard { asset, value: plan.amount, script: script.clone() }];
+			let mut wanted_json = vec![json!({"offboard": {"asset": asset.to_string(), "value": plan.amount.to_string(),
+				"script": hex(script.as_bytes()), "margin": plan.margin.to_string()}})];
+			if plan.change > 0 {
+				let (w, entry) = self.change_wanted(&info, asset, plan.change, "offboard change")?;
+				wanted.push(w);
+				wanted_json.push(entry);
+			}
+			let fees = vec![(asset, plan.fee)];
+			let ids: Vec<LeafId> = plan.coins.iter().map(|c| c.id).collect();
+			// The same coins, address and amount make the same participation as
+			// an earlier offboard. One the operator still holds is that offboard,
+			// under way: it goes on, its coins given up again. One the operator
+			// does not hold (refused, void, never received) is over: this one is
+			// made apart from it by a date it may run from, now.
+			let mut not_before = None;
+			loop {
+				let pid = hex(&participation_id(&self.genesis, &self.operator, &ids, &wanted, &fees, not_before));
+				if self.store.participation_state(&pid)?.is_none() {
+					break 'plan (quote, plan, wanted, wanted_json, fees, not_before);
+				}
+				if not_before.is_none() {
+					if let Some(v) = self.offboard_under_way(&pid)? {
+						let theirs = list.iter().find(|e| e["offboard"] == json!(pid)).and_then(|e| e["payment_id"].as_str());
+						if payment_id.is_none() || theirs == payment_id {
+							return Ok(v);
+						}
+						// Another payment's, which the operator holds: its coins
+						// are given up to it again, and this payment is planned
+						// anew from the coins left.
+						replans += 1;
+						if replans > REPLANS {
+							return Err(Error::Refused(format!("the coins chosen for payment id {} were given up to other payments the \
+								operator holds, {} times: ask again", payment_id.unwrap_or(""), replans)));
+						}
+						continue 'plan;
+					}
+				}
+				let t = not_before.map_or(self.now()?.to_consensus_u32(), |t: MedianTime| t.to_consensus_u32() + 1);
+				not_before = Some(MedianTime::from_consensus(t).map_err(|e| Error::Refused(e.to_string()))?);
+			}
+		};
+		let amount = plan.amount;
 		let ids: Vec<LeafId> = plan.coins.iter().map(|c| c.id).collect();
 		let given: Vec<String> = plan.coins.iter().map(|c| c.row.leaf_id.clone()).collect();
-		// The same coins, address and amount make the same participation as
-		// an earlier offboard. One the operator still holds is that offboard,
-		// under way: it goes on, its coins given up again. One the operator
-		// does not hold (refused, void, never received) is over: this one is
-		// made apart from it by a date it may run from, now.
-		let mut not_before = None;
-		loop {
-			let id = participation_id(&self.genesis, &self.operator, &ids, &wanted, &fees, not_before);
-			let pid = hex(&id);
-			if self.store.participation_state(&pid)?.is_none() {
-				break;
-			}
-			if not_before.is_none() {
-				if let Some(v) = self.offboard_under_way(&pid)? {
-					return Ok(v);
-				}
-			}
-			let t = not_before.map_or(self.now()?.to_consensus_u32(), |t: MedianTime| t.to_consensus_u32() + 1);
-			not_before = Some(MedianTime::from_consensus(t).map_err(|e| Error::Refused(e.to_string()))?);
-		}
 		let id = participation_id(&self.genesis, &self.operator, &ids, &wanted, &fees, not_before);
 		let mut inputs = vec![];
 		for c in &plan.coins {
@@ -898,7 +994,10 @@ impl Wallet {
 			body["not_before"] = json!(t.to_consensus_u32());
 		}
 		let pid = hex(&id);
-		let entry = json!({"offboard": pid, "asset": asset.to_string(), "amount": amount.to_string(), "script": hex(script.as_bytes())});
+		let mut entry = json!({"offboard": pid, "asset": asset.to_string(), "amount": amount.to_string(), "script": hex(script.as_bytes())});
+		if let Some(id) = payment_id {
+			entry["payment_id"] = json!(id);
+		}
 		self.store.atomically(|s| {
 			s.put_participation(&pid, &body.to_string(), &serde_json::to_string(&given).expect("strings"),
 				&Value::Array(wanted_json.clone()).to_string())?;
@@ -913,11 +1012,48 @@ impl Wallet {
 		// When the round that pays it is due: within the operator's interval
 		// between rounds while participations wait, when it publishes one.
 		let within = info["fills"]["round_interval_seconds"].as_u64().filter(|s| *s > 0);
-		Ok(json!({"offboard": pid, "state": answer["state"], "asset": asset.to_string(), "amount": amount.to_string(),
+		let mut out = json!({"offboard": pid, "state": answer["state"], "asset": asset.to_string(), "amount": amount.to_string(),
 			"address": quote["address"], "script": quote["script"], "fee": quote["fee"], "gives": given,
 			"change": plan.change.to_string(), "round_within_seconds": within,
 			"note": self.spelling.say("asked: once the operator's round pays the offboard and is final, {sync} hands over the forfeits; \
-				the operator then pays the address on the chain. {offboards} says where it stands")}))
+				the operator then pays the address on the chain. {offboards} says where it stands")});
+		if let Some(id) = payment_id {
+			out["payment_id"] = json!(id);
+		}
+		Ok(out)
+	}
+
+	/// Whether offboard `e`, as the wallet recorded it, pays `asset` to
+	/// `script`, of `of`: the same amount, or the same coins, `named_now`
+	/// being the named coins as the wallet holds them now.
+	fn same_offboard(&self, e: &Value, asset: AssetId, of: OffboardOf<'_>, script: &Script, named_now: &[String]) -> Result<bool, Error> {
+		if e["asset"] != json!(asset.to_string()) || e["script"] != json!(hex(script.as_bytes())) {
+			return Ok(false);
+		}
+		Ok(match of {
+			OffboardOf::Amount(amount) => e["amount"] == json!(amount.to_string()),
+			OffboardOf::Coins(_) => {
+				let pid = e["offboard"].as_str().unwrap_or("");
+				self.store.participation(pid)?.and_then(|p| serde_json::from_str::<Vec<String>>(&p.2).ok())
+					.is_some_and(|mut g| { let mut n = named_now.to_vec(); g.sort(); n.sort(); g == n })
+			},
+		})
+	}
+
+	/// Offboard `pid`, recorded as `e`, asked again under its payment id
+	/// once its round paid it (released, its output recorded or still to
+	/// be): answered as made, and nothing more is paid.
+	fn offboard_paid(&self, pid: &str, e: &Value) -> Result<Value, Error> {
+		let given: Vec<String> = self.store.participation(pid)?.and_then(|p| serde_json::from_str(&p.2).ok()).unwrap_or_default();
+		let mut v = json!({"offboard": pid, "state": "released", "asset": e["asset"], "amount": e["amount"], "script": e["script"],
+			"gives": given, "already": true, "payment_id": e["payment_id"],
+			"note": self.spelling.say("this payment was made already: its round paid it, and nothing more is paid. {offboards} says \
+				where it stands")});
+		// The round's output, once `sync` recorded it.
+		if let Some(at) = e["at"].as_str() {
+			v["output"] = json!(at);
+		}
+		Ok(v)
 	}
 
 	/// The offboard the wallet recorded as participation `pid`, gone on with
@@ -965,10 +1101,14 @@ impl Wallet {
 		})?;
 		let list: Vec<Value> = self.store.meta(OFFBOARDS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
 		let e = list.iter().find(|e| e["offboard"] == json!(pid)).cloned().unwrap_or(Value::Null);
-		Ok(Some(json!({"offboard": pid, "state": now, "asset": e["asset"], "amount": e["amount"], "script": e["script"],
+		let mut v = json!({"offboard": pid, "state": now, "asset": e["asset"], "amount": e["amount"], "script": e["script"],
 			"gives": given, "already": true,
 			"note": self.spelling.say("this payment is already under way: the operator holds it, and {sync} completes it. \
-				{offboards} says where it stands")})))
+				{offboards} says where it stands")});
+		if let Some(id) = e["payment_id"].as_str() {
+			v["payment_id"] = json!(id);
+		}
+		Ok(Some(v))
 	}
 
 	/// Moves each offboard on as far as `sync` takes it: once its
@@ -1051,7 +1191,8 @@ impl Wallet {
 	/// to the address, `paid` (the unlock's txid and whether it is final),
 	/// `reclaimed` (the operator took the output back after its delay), or
 	/// `not_made` (the participation ended without a round: the coins are the
-	/// wallet's again).
+	/// wallet's again). Each carries the `payment_id` it was asked with, if
+	/// any.
 	pub fn offboards(&self) -> Result<Value, Error> {
 		let list: Vec<Value> = self.store.meta(OFFBOARDS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
 		let mut out = vec![];
@@ -1061,6 +1202,9 @@ impl Wallet {
 			let script = Script::from(unhex(e["script"].as_str().unwrap_or(""))?);
 			let mut v = json!({"offboard": id, "asset": e["asset"], "amount": e["amount"], "address": self.chain.address(&script)?,
 				"script": e["script"]});
+			if let Some(p) = e["payment_id"].as_str() {
+				v["payment_id"] = json!(p);
+			}
 			match e["at"].as_str() {
 				None => {
 					v["state"] = json!(match state.as_str() {
@@ -1283,6 +1427,10 @@ mod test {
 		channel_update_calls: AtomicUsize,
 		withdraw_calls: AtomicUsize,
 		submitted: Mutex<Vec<Value>>,
+		/// What `participation_status` answers, for every participation:
+		/// pending at its first attempt unless set.
+		status: Mutex<Option<(u16, Value)>>,
+		status_calls: AtomicUsize,
 	}
 
 	fn mock_info(genesis: BlockHash, asset: AssetId, op: elements::secp256k1_zkp::XOnlyPublicKey) -> Value {
@@ -1371,7 +1519,10 @@ mod test {
 						state.submitted.lock().unwrap().push(req);
 						(200, json!({"state": "pending"}))
 					},
-					"/v1/participation_status" => (200, json!({"state": "pending", "attempt": 0})),
+					"/v1/participation_status" => {
+						state.status_calls.fetch_add(1, Ordering::SeqCst);
+						state.status.lock().unwrap().clone().unwrap_or_else(|| (200, json!({"state": "pending", "attempt": 0})))
+					},
 					"/v1/withdraw_participation" => {
 						state.withdraw_calls.fetch_add(1, Ordering::SeqCst);
 						(200, json!({"state": "void"}))
@@ -1750,7 +1901,7 @@ mod test {
 		let fee: u64 = quote["fee"]["amount"].as_str().unwrap().parse().unwrap();
 		assert_eq!(paid + fee, 750_000);
 
-		let sent = w.offboard_of(asset, OffboardOf::Coins(&ids), &script, None, None, Some(&quote)).unwrap();
+		let sent = w.offboard_of(asset, OffboardOf::Coins(&ids), &script, None, None, Some(&quote), None).unwrap();
 		assert_eq!(sent["amount"], json!(paid.to_string()));
 		assert_eq!(sent["change"], json!("0"));
 		assert_eq!(w.store.coin(&ch.leaf_id).unwrap().unwrap().state, "given");
@@ -2222,7 +2373,7 @@ mod test {
 			assert_eq!(q1["gives"], q2["gives"], "test setup requires identical gives");
 			assert_ne!(q1["amount"], q2["amount"], "test setup requires changed amount");
 
-			let err = w.offboard_of(asset, OffboardOf::Coins(&ids), &script, None, None, Some(&q1)).unwrap_err();
+			let err = w.offboard_of(asset, OffboardOf::Coins(&ids), &script, None, None, Some(&q1), None).unwrap_err();
 			assert!(matches!(err, Error::Refused(_)), "{:?}", err);
 			assert!(err.to_string().contains("amount") && err.to_string().contains("changed since it was shown"), "{}", err);
 			assert_eq!(state.submitted.lock().unwrap().len(), 0);
@@ -2577,5 +2728,355 @@ mod test {
 				}
 			}
 		}
+	}
+
+	/// A wallet of `n` plain coins of `asset`, each holding `value`, against
+	/// a mock operator: its directory, the wallet, the operator's state, and
+	/// the coins' ids.
+	fn wallet_of_coins(tag: &str, key: u8, asset: AssetId, n: u8, value: u64)
+		-> (std::path::PathBuf, Wallet, Arc<MockServerState>, Vec<String>)
+	{
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[key; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let (mut rows, mut txs) = (vec![], vec![]);
+		for i in 0..n {
+			let (row, tx) = make_plain_board(&keys, op, genesis, asset, key.wrapping_add(i), value, "live");
+			rows.push(row);
+			txs.push(tx);
+		}
+		let (node, _) = mock_offboard_node(txs, vec![], asset);
+		let state = Arc::new(MockServerState::default());
+		let server = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, state.clone());
+		let (dir, w) = open_test_wallet(tag, &server, &node, genesis, op, Some(100_000), &rows);
+		(dir, w, state, rows.into_iter().map(|r| r.leaf_id).collect())
+	}
+
+	/// Sets participation `pid` to `state` in the wallet's store, and has
+	/// the operator answer its status the same.
+	fn stands(w: &Wallet, server: &MockServerState, pid: &str, state: &str) {
+		w.store.set_participation(pid, state, None, None).unwrap();
+		*server.status.lock().unwrap() = Some((200, json!({"state": state, "attempt": 0})));
+	}
+
+	fn offboard_ids(w: &Wallet) -> Vec<Value> {
+		w.store.meta(OFFBOARDS).unwrap().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
+	}
+
+	/// arca #688: asked again without a payment id, an offboard of the same
+	/// asset, amount and address that the wallet has not finished (its
+	/// participation submitting, pending, issued or forfeiting) is the first:
+	/// `already`, the same participation and coins, nothing more paid, as
+	/// before payment ids. It is so for one first asked under a payment id
+	/// too: an unnamed retry never pays twice.
+	#[test]
+	fn an_offboard_asked_again_without_a_payment_id_is_the_one_under_way() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[61; 32]).unwrap();
+		let (dir, mut w, server, coins) = wallet_of_coins("688-unnamed", 61, asset, 2, 400_000);
+		let script = offboard_test_script();
+
+		let first = w.offboard(asset, 300_000, &script, None, None, None).unwrap();
+		let pid = first["offboard"].as_str().unwrap().to_string();
+		assert_eq!(first["state"], "pending");
+		assert!(first.get("already").is_none() && first.get("payment_id").is_none(), "{}", first);
+		let gives = first["gives"].clone();
+		assert_eq!(gives.as_array().unwrap().len(), 1);
+		assert_eq!(server.submitted.lock().unwrap().len(), 1);
+
+		// Each state the wallet has not finished it in: the same, nothing
+		// more paid, the coins still given up to it.
+		for state in UNDER_WAY {
+			stands(&w, &server, &pid, state);
+			let posted = server.submitted.lock().unwrap().len();
+			let again = w.offboard(asset, 300_000, &script, None, None, None).unwrap();
+			assert_eq!((&again["offboard"], &again["already"], &again["gives"]), (&json!(pid), &json!(true), &gives), "{}: {}", state, again);
+			assert!(again.get("payment_id").is_none(), "{}", again);
+			assert!(again["note"].as_str().unwrap().contains("payment id of its own"), "{}", again);
+			// Only one the operator never answered is posted again, as it stood.
+			let reposted = server.submitted.lock().unwrap().len() - posted;
+			assert_eq!(reposted, usize::from(state == "submitting"), "{}", state);
+			for g in gives.as_array().unwrap() {
+				assert_eq!(w.store.coin(g.as_str().unwrap()).unwrap().unwrap().state, "given");
+			}
+		}
+		let other: Vec<&String> = coins.iter().filter(|c| json!([c]) != gives).collect();
+		assert_eq!(other.len(), 1);
+		assert_eq!(w.store.coin(other[0]).unwrap().unwrap().state, "live", "no other coin is touched");
+		assert_eq!(offboard_ids(&w).len(), 1);
+
+		// A second payment under an id, beside the first; then an unnamed
+		// retry is the latest of the same offboards under way, named or not.
+		*server.status.lock().unwrap() = None;
+		let named = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some("invoice-2")).unwrap();
+		assert!(named.get("already").is_none(), "{}", named);
+		assert_eq!(named["gives"], json!([other[0]]));
+		let again = w.offboard(asset, 300_000, &script, None, None, None).unwrap();
+		assert_eq!((&again["offboard"], &again["already"], &again["payment_id"]), (&named["offboard"], &json!(true), &json!("invoice-2")),
+			"{}", again);
+		assert_eq!(offboard_ids(&w).len(), 2);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// arca #688: under a payment id, the offboard asked again under that id
+	/// is that one, under way in every state the wallet has not finished it
+	/// in; under another id, while the first is under way in each of those
+	/// states, it is a second payment of the same amount to the same
+	/// address: its own participation, giving up coins no other offboard
+	/// gives up, the first untouched. Once the coins left fall short, another
+	/// is refused and nothing else changes. Each is listed with its id, and
+	/// each is moved on by `sync` on its own.
+	#[test]
+	fn a_payment_id_is_one_payment_and_another_id_is_another_paid_from_other_coins() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[62; 32]).unwrap();
+		let (dir, mut w, server, coins) = wallet_of_coins("688-named", 62, asset, 5, 400_000);
+		let script = offboard_test_script();
+
+		let first = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some("rent-1")).unwrap();
+		let p1 = first["offboard"].as_str().unwrap().to_string();
+		assert_eq!((&first["payment_id"], &first["state"]), (&json!("rent-1"), &json!("pending")), "{}", first);
+		assert!(first.get("already").is_none(), "{}", first);
+		let g1 = first["gives"].as_array().unwrap()[0].as_str().unwrap().to_string();
+
+		// The same id, asked again: the same payment, whatever its state.
+		for state in UNDER_WAY {
+			stands(&w, &server, &p1, state);
+			let again = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some("rent-1")).unwrap();
+			assert_eq!((&again["offboard"], &again["already"], &again["payment_id"], &again["gives"]),
+				(&json!(p1), &json!(true), &json!("rent-1"), &json!([g1])), "{}: {}", state, again);
+		}
+		assert_eq!(offboard_ids(&w).len(), 1);
+
+		// Another id while the first is under way in each state: another
+		// payment each time, from a coin of its own.
+		let mut paid = vec![(p1.clone(), g1.clone())];
+		for state in UNDER_WAY {
+			stands(&w, &server, &p1, state);
+			let posted = server.submitted.lock().unwrap().len();
+			let id = format!("rent-while-{}", state);
+			let next = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some(&id)).unwrap();
+			assert!(next.get("already").is_none(), "{}: {}", state, next);
+			assert_eq!(next["payment_id"], json!(id));
+			let pid = next["offboard"].as_str().unwrap().to_string();
+			let gives: Vec<String> = serde_json::from_value(next["gives"].clone()).unwrap();
+			assert_eq!(gives.len(), 1, "{}", next);
+			assert!(paid.iter().all(|(p, g)| *p != pid && *g != gives[0]), "a participation and a coin of its own: {}", next);
+			assert_eq!(server.submitted.lock().unwrap().len(), posted + 1, "only the new payment is posted");
+			// The first untouched: its state, its coin given up to it.
+			assert_eq!(w.store.participation_state(&p1).unwrap().as_deref(), Some(state));
+			assert_eq!(w.store.coin(&g1).unwrap().unwrap().note, format!("offboard {}", p1));
+			let c = w.store.coin(&gives[0]).unwrap().unwrap();
+			assert_eq!((c.state.as_str(), c.note.as_str()), ("given", format!("offboard {}", pid).as_str()));
+			paid.push((pid, gives[0].clone()));
+		}
+		stands(&w, &server, &p1, "pending");
+		*server.status.lock().unwrap() = None;
+
+		// Every coin is given up, each to one offboard, and the operator was
+		// asked for five participations that give up no coin twice (the
+		// first posted again as it stood once, asked again submitting).
+		assert_eq!(paid.len(), 5);
+		let mut all: Vec<&String> = paid.iter().map(|(_, g)| g).collect();
+		all.sort();
+		let mut held: Vec<&String> = coins.iter().collect();
+		held.sort();
+		assert_eq!(all, held);
+		let mut submitted = server.submitted.lock().unwrap().clone();
+		assert_eq!((submitted.len(), &submitted[1]), (6, &submitted[0]));
+		submitted.remove(1);
+		let mut inputs: Vec<String> = submitted.iter().flat_map(|b| b["inputs"].as_array().unwrap().iter()
+			.map(|i| i["leaf_id"].as_str().unwrap().to_string()).collect::<Vec<_>>()).collect();
+		assert_eq!(inputs.len(), 5);
+		inputs.sort();
+		inputs.dedup();
+		assert_eq!(inputs.len(), 5, "no coin is given up twice");
+
+		// The balance counts each coin once, given up, none live.
+		let balance = w.balance().unwrap();
+		assert_eq!(balance["arca"][asset.to_string()], json!({"given": "2000000"}), "{}", balance);
+		assert_eq!(balance["held"][asset.to_string()], json!("2000000"), "{}", balance);
+
+		// Short now: a sixth is refused, and nothing changes.
+		let before: Vec<(String, Option<String>, String)> = paid.iter().map(|(p, g)| (p.clone(), w.store.participation_state(p).unwrap(),
+			w.store.coin(g).unwrap().unwrap().note)).collect();
+		let err = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some("rent-6")).unwrap_err();
+		assert!(matches!(err, Error::Refused(_) | Error::Short { .. }), "{:?}", err);
+		assert_eq!(server.submitted.lock().unwrap().len(), 6);
+		assert_eq!(offboard_ids(&w).len(), 5);
+		let after: Vec<(String, Option<String>, String)> = paid.iter().map(|(p, g)| (p.clone(), w.store.participation_state(p).unwrap(),
+			w.store.coin(g).unwrap().unwrap().note)).collect();
+		assert_eq!(before, after);
+		// The same coins named for another id: given up already, refused.
+		let named = [g1.clone()];
+		assert!(w.offboard_of(asset, OffboardOf::Coins(&named), &script, None, None, None, Some("rent-7")).is_err());
+		assert_eq!(server.submitted.lock().unwrap().len(), 6);
+
+		// Each listed, with its id.
+		let list = w.offboards().unwrap();
+		let ids: Vec<&str> = list.as_array().unwrap().iter().map(|o| o["payment_id"].as_str().unwrap()).collect();
+		assert_eq!(ids, ["rent-1", "rent-while-submitting", "rent-while-pending", "rent-while-issued", "rent-while-forfeiting"]);
+		assert!(list.as_array().unwrap().iter().all(|o| o["state"] == "waiting"), "{}", list);
+
+		// Two released by one round: `sync` records each one's own output.
+		let round = Txid::from_slice(&[0x68; 32]).unwrap().to_string();
+		for (vout, (pid, _)) in paid.iter().take(2).enumerate() {
+			w.store.set_participation(pid, "released", Some(&hex(&[vout as u8 + 1; 32])), Some(&round)).unwrap();
+			w.store.set_participation_news(pid, &json!({"round": round, "offboards": [{"vout": vout, "reclaim_units": 1}]}).to_string()).unwrap();
+		}
+		let moved = w.progress_offboards().unwrap();
+		assert_eq!(moved.len(), 2, "{:?}", moved);
+		let list = offboard_ids(&w);
+		assert_eq!((list[0]["at"].as_str(), list[1]["at"].as_str()), (Some(format!("{}:0", round).as_str()), Some(format!("{}:1", round).as_str())));
+		assert!(list[2..].iter().all(|e| e["at"].is_null()));
+
+		// Paid: asked again under its id, answered so, nothing more paid.
+		let again = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some("rent-1")).unwrap();
+		assert_eq!((&again["offboard"], &again["already"], &again["state"], &again["output"]),
+			(&json!(p1), &json!(true), &json!("released"), &json!(format!("{}:0", round))), "{}", again);
+		assert_eq!(server.submitted.lock().unwrap().len(), 6);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// arca #688: a payment id names one payment. One that names an offboard
+	/// of another amount or address is refused, nothing asked. One whose
+	/// offboard ended without paying (void) is made anew under it, its coins
+	/// the wallet's again; asked again then, it is the new one.
+	#[test]
+	fn a_payment_id_of_another_payment_is_refused_and_one_not_paid_is_made_anew() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[63; 32]).unwrap();
+		let (dir, mut w, server, _) = wallet_of_coins("688-anew", 63, asset, 2, 400_000);
+		let script = offboard_test_script();
+
+		let first = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some("inv-1")).unwrap();
+		let p1 = first["offboard"].as_str().unwrap().to_string();
+		let g1 = first["gives"][0].as_str().unwrap().to_string();
+
+		let err = w.offboard_of(asset, OffboardOf::Amount(300_001), &script, None, None, None, Some("inv-1")).unwrap_err();
+		assert!(matches!(err, Error::Refused(ref m) if m.contains("payment id inv-1 names offboard") && m.contains(&p1)), "{:?}", err);
+		let mut elsewhere = script.to_bytes();
+		elsewhere[2] ^= 1;
+		let err = w.offboard_of(asset, OffboardOf::Amount(300_000), &Script::from(elsewhere), None, None, None, Some("inv-1")).unwrap_err();
+		assert!(matches!(err, Error::Refused(ref m) if m.contains("names offboard")), "{:?}", err);
+		assert_eq!(server.submitted.lock().unwrap().len(), 1);
+
+		// Void: the operator dropped it, the coin is the wallet's again.
+		w.store.set_participation(&p1, "void", None, None).unwrap();
+		w.store.set_coin_state(&g1, "live", "").unwrap();
+		*server.status.lock().unwrap() = Some((404, json!({"code": "unknown_participation", "message": "unknown"})));
+		let anew = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some("inv-1")).unwrap();
+		assert!(anew.get("already").is_none(), "{}", anew);
+		assert_eq!(anew["payment_id"], "inv-1");
+		let p2 = anew["offboard"].as_str().unwrap().to_string();
+		assert_ne!(p2, p1);
+		assert_eq!(server.submitted.lock().unwrap().len(), 2);
+		*server.status.lock().unwrap() = None;
+		let again = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some("inv-1")).unwrap();
+		assert_eq!((&again["offboard"], &again["already"]), (&json!(p2), &json!(true)), "{}", again);
+		assert_eq!(server.submitted.lock().unwrap().len(), 2);
+		let list = w.offboards().unwrap();
+		let states: Vec<(&str, &str, &str)> = list.as_array().unwrap().iter()
+			.map(|o| (o["offboard"].as_str().unwrap(), o["payment_id"].as_str().unwrap(), o["state"].as_str().unwrap())).collect();
+		assert_eq!(states, [(p1.as_str(), "inv-1", "not_made"), (p2.as_str(), "inv-1", "waiting")]);
+
+		// A payment id is checked before anything is asked.
+		let long = "x".repeat(MAX_PAYMENT_ID + 1);
+		for bad in ["", long.as_str(), "a\nb"] {
+			let err = w.offboard_of(asset, OffboardOf::Amount(300_000), &script, None, None, None, Some(bad)).unwrap_err();
+			assert!(matches!(err, Error::Parse(_)), "{:?}", err);
+		}
+		assert_eq!(server.submitted.lock().unwrap().len(), 2);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// arca #688: an offboard the wallet read as refused that the operator
+	/// holds all the same (its answer misread on its way back) is, asked
+	/// again under its payment id, that one, under way. Under another id, a
+	/// plan whose coins make that very participation (no change) is never
+	/// taken for it: those coins are given up to it again and the payment is
+	/// planned from the coins left, or refused when the named coins were
+	/// those.
+	#[test]
+	fn a_payment_id_never_joins_a_participation_of_another_id_the_operator_holds() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[64; 32]).unwrap();
+		let (dir, mut w, server, coins) = wallet_of_coins("688-misread", 64, asset, 2, 400_000);
+		let script = offboard_test_script();
+
+		// The whole of one coin less the fee, by amount: no change.
+		let whole = w.offboard_quote_of(asset, OffboardOf::Coins(&coins[..1]), &script, None).unwrap();
+		let amount: u64 = whole["amount"].as_str().unwrap().parse().unwrap();
+		let q = w.offboard_quote(asset, amount, &script, None).unwrap();
+		assert_eq!((q["change"].as_str(), q["gives"].as_array().map(Vec::len)), (Some("0"), Some(1)), "{}", q);
+
+		let first = w.offboard_of(asset, OffboardOf::Amount(amount), &script, None, None, None, Some("a")).unwrap();
+		let p1 = first["offboard"].as_str().unwrap().to_string();
+		let g1 = first["gives"][0].as_str().unwrap().to_string();
+		let misread = |w: &Wallet| {
+			w.store.set_participation(&p1, "refused", None, None).unwrap();
+			w.store.set_coin_state(&g1, "live", "").unwrap();
+		};
+
+		// Under its own id: the operator holds it, so it goes on.
+		misread(&w);
+		let again = w.offboard_of(asset, OffboardOf::Amount(amount), &script, None, None, None, Some("a")).unwrap();
+		assert_eq!((&again["offboard"], &again["already"]), (&json!(p1), &json!(true)), "{}", again);
+		assert_eq!(w.store.coin(&g1).unwrap().unwrap().state, "given");
+		assert_eq!(server.submitted.lock().unwrap().len(), 1);
+
+		// Under another id: the same coin would make p1, which is "a"'s.
+		misread(&w);
+		let second = w.offboard_of(asset, OffboardOf::Amount(amount), &script, None, None, None, Some("b")).unwrap();
+		assert!(second.get("already").is_none(), "{}", second);
+		let g2 = second["gives"][0].as_str().unwrap().to_string();
+		assert_ne!(g2, g1);
+		assert_ne!(second["offboard"], json!(p1));
+		assert_eq!(w.store.coin(&g1).unwrap().unwrap().note, format!("offboard {}", p1));
+		assert_eq!(w.store.participation_state(&p1).unwrap().as_deref(), Some("pending"));
+		assert_eq!(server.submitted.lock().unwrap().len(), 2);
+
+		// The whole of that coin named under a third id: refused, the coin
+		// given up to p1 again, nothing posted.
+		misread(&w);
+		let named = [g1.clone()];
+		let err = w.offboard_of(asset, OffboardOf::Coins(&named), &script, None, None, None, Some("c")).unwrap_err();
+		assert!(matches!(err, Error::Refused(_)), "{:?}", err);
+		assert_eq!(w.store.coin(&g1).unwrap().unwrap().note, format!("offboard {}", p1));
+		assert_eq!(server.submitted.lock().unwrap().len(), 2);
+		assert_eq!(offboard_ids(&w).len(), 2);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// arca #688: an offboard's `payment_id` through the commands: kept and
+	/// answered; empty, too long, not text or holding a control character,
+	/// refused before anything is asked.
+	#[test]
+	fn the_offboard_command_takes_a_payment_id() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[65; 32]).unwrap();
+		let (dir, mut w, server, _) = wallet_of_coins("688-command", 65, asset, 2, 400_000);
+		let script = hex(offboard_test_script().as_bytes());
+		let args = |id: Value| json!({"asset": asset.to_string(), "amount": "300000", "script": script, "payment_id": id});
+		for bad in [json!(""), json!("x".repeat(MAX_PAYMENT_ID + 1)), json!(7), json!("tab\there")] {
+			let err = super::super::command::run(&mut w, "offboard", &args(bad.clone())).unwrap_err();
+			assert!(matches!(err, Error::Parse(_)), "{}: {:?}", bad, err);
+		}
+		assert!(server.submitted.lock().unwrap().is_empty());
+		let a = super::super::command::run(&mut w, "offboard", &args(json!("x".repeat(MAX_PAYMENT_ID)))).unwrap()["result"].clone();
+		assert_eq!(a["payment_id"], json!("x".repeat(MAX_PAYMENT_ID)));
+		let b = super::super::command::run(&mut w, "offboard", &args(json!("second"))).unwrap()["result"].clone();
+		assert!(b.get("already").is_none() && b["offboard"] != a["offboard"], "{}", b);
+		let again = super::super::command::run(&mut w, "offboard", &args(json!("second"))).unwrap()["result"].clone();
+		assert_eq!((&again["offboard"], &again["already"]), (&b["offboard"], &json!(true)));
+		// Without one: the latest of the same under way, as before.
+		let mut unnamed = args(Value::Null);
+		unnamed.as_object_mut().unwrap().remove("payment_id");
+		let again = super::super::command::run(&mut w, "offboard", &unnamed).unwrap()["result"].clone();
+		assert_eq!((&again["offboard"], &again["already"]), (&b["offboard"], &json!(true)));
+		assert_eq!(server.submitted.lock().unwrap().len(), 2);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
