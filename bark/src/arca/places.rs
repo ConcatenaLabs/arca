@@ -43,21 +43,31 @@
 //! Received coins are counted oldest first (by the signer's record entry of
 //! the transfer that made them, then by when the wallet stored them), until
 //! the next would pass the limit; that one and every later one are arriving.
+//! The change of the wallet's own payment (a transfer of its own coins
+//! alone) stands where the received coins it was paid out of stood, the
+//! latest of them, when the store holds them or their own payments' records
+//! lead back to them ([`Wallet::arrival`]): paying out of a coin never moves
+//! what is left of it behind a payment that came after it, even in a count
+//! made afresh, with no note of what was counted (a restore into a new
+//! store, or a limit set only now). A restore whose history does not yet
+//! hold the coin paid out of places the change at its own transfer.
 //! Once counted a coin stays counted while the wallet holds it, so a rise in
 //! prices never moves a coin back from counted to arriving. A coin made from
 //! counted coins keeps their place, counted, ahead of every coin arriving:
-//! the change of the wallet's own payment out of one, and what a trade with
-//! its owner's exit on every checkpoint paid for one, which takes the place
-//! of the coin given at that coin's position in the order of arrival. It
-//! does so only when every received coin of the wallet's that went into it
-//! was counted: one that was not (arriving, or never placed) makes what
-//! came out of it a new arrival, last in line, so no trade or payment
-//! carries an arriving coin's value into a counted place. What one trade
-//! pays the wallet counts, all together, at most what the coins given
-//! counted when it took their place (each its worth then, at most its own
-//! bound); what the trade brought beyond that counts nothing against the
-//! limit, and the wallet's own payments and further trades out of such a
-//! coin carry that bound on, so no chain of trades counts more than the
+//! the change of the wallet's own payment out of one, at what is left of it,
+//! and what a trade with its owner's exit on every checkpoint paid for one,
+//! which takes the place of the coin given at that coin's position in the
+//! order of arrival. It does so only when every received coin of the
+//! wallet's that went into it was counted: one that was not (arriving, or
+//! never placed) makes what came out of it a new arrival, judged against
+//! the limit as any payment is (what a trade paid, last in line; the change
+//! of an own payment, where the coin it was paid out of stood), so no trade
+//! or payment carries an arriving coin's value into a counted place. What
+//! one trade pays the wallet counts, all together, at most what the coins
+//! given counted when it took their place (each its worth then, at most its
+//! own bound); what the trade brought beyond that counts nothing against
+//! the limit, and the wallet's own payments and further trades out of such
+//! a coin carry that bound on, so no chain of trades counts more than the
 //! counted coins it started from.
 //!
 //! A chain of trades or payments with no read of the places between its
@@ -76,7 +86,11 @@
 //! paid, or for a coin given for it, what that trade paid the wallet is
 //! arriving and the room the coins given held stays taken; the next read
 //! with rates places it. A coin that arrives is refreshed at the next round
-//! ([`Wallet::refresh_needed`]), and is then `settled`.
+//! ([`Wallet::refresh_needed`]), and is then `settled`. Of the coins such a
+//! refresh gives up, the wallet names to an operator that reads it as
+//! payments arriving only those another paid it ([`Wallet::arriving_names`]),
+//! never its own change, which the operator's records show to be the
+//! wallet's own.
 //!
 //! With a limit set, the wallet spends no `arriving` coin but in a refresh,
 //! and no `proceeds` coin in the leg of a cross-chain swap paid to another
@@ -533,6 +547,77 @@ impl Wallet {
 		below.max(Lineage::Trade)
 	}
 
+	/// Whether `record` names a coin of the wallet's own payment: what a
+	/// transfer of the wallet's coins alone paid it back, its change.
+	fn own_payment(&self, record: &CoinRecord) -> bool {
+		matches!(record, CoinRecord::Transfer(t) if t.inputs.iter().all(|i| self.is_mine(&i.coin)))
+	}
+
+	/// Where the received value in the change of the wallet's own payment
+	/// `record` ([`Self::own_payment`]) stands in the order of arrival: the
+	/// latest of the received coins it was paid out of, each where it stood
+	/// itself (the signer's record entry of the transfer that made it, or,
+	/// for the change of an earlier own payment, where its own coins stood).
+	/// A coin given is found in the store (`by`: leaf ids by record), or read
+	/// back through its record while it is the change of an own payment.
+	/// `None` when a coin given stands nowhere the wallet can tell, as when a
+	/// restore's history does not hold it yet: the change then stands at
+	/// its own transfer.
+	fn arrival(&self, record: &CoinRecord, by: &HashMap<Vec<u8>, String>) -> Result<Option<u64>, Error> {
+		let CoinRecord::Transfer(t) = record else { return Ok(None) };
+		let mut latest: Option<u64> = None;
+		for i in &t.inputs {
+			if self.lineage(&i.coin) != Lineage::Received {
+				continue;
+			}
+			let Ok(bytes) = i.coin.to_bytes() else { return Ok(None) };
+			let entry = match by.get(&bytes) {
+				Some(leaf) => self.store.coin_entry(leaf)?,
+				None => None,
+			};
+			let at = if self.own_payment(&i.coin) {
+				match self.arrival(&i.coin, by)? {
+					Some(a) => Some(entry.map_or(a, |e| e.min(a))),
+					None => entry,
+				}
+			} else {
+				entry
+			};
+			match at {
+				Some(a) => latest = Some(latest.map_or(a, |l| l.max(a))),
+				None => return Ok(None),
+			}
+		}
+		Ok(latest)
+	}
+
+	/// Whether the coin `record` names was paid to the wallet by another:
+	/// made out of round, by a transfer or a fill into which went a coin not
+	/// the wallet's ([`Self::is_mine`]). The change of the wallet's own
+	/// payment was not, whatever the coins it was paid out of were; nor was a
+	/// round's coin or a board.
+	pub(crate) fn paid_by_another(&self, record: &CoinRecord) -> bool {
+		match record {
+			CoinRecord::Transfer(t) => t.inputs.iter().any(|i| !self.is_mine(&i.coin)),
+			CoinRecord::Fill(f) => std::iter::once(&f.fill.order).chain(f.fill.inputs.iter().map(|i| &i.coin)).any(|c| !self.is_mine(c)),
+			_ => false,
+		}
+	}
+
+	/// Of the coins `given` up in a refresh, those the wallet names to its
+	/// operator as payments arriving (a participation's `arriving`), in the
+	/// order given: each `arriving` in `places`, not a channel's, that
+	/// another paid it ([`Self::paid_by_another`]). A coin of the wallet's
+	/// own that arrives is never named: the change of its own payment that
+	/// waits on the coin it was paid out of, or that a restore placed behind
+	/// an older payment. The operator's records show such a coin the
+	/// wallet's own, and it judges it as any coin.
+	pub(crate) fn arriving_names(&self, places: &Places, given: &[String]) -> Vec<String> {
+		given.iter().filter(|l| !places.channels.contains(*l) && places.coins.iter().any(|(c, _, p)| {
+			c.leaf_id == **l && *p == Place::Arriving && Self::record_of(c).is_ok_and(|r| self.paid_by_another(&r))
+		})).cloned().collect()
+	}
+
 	/// Sets the wallet's instant limit, in atoms of the reference unit at its
 	/// node's rates; `None` sets none. See the [module documentation](self).
 	pub fn set_instant_limit(&self, value: Option<u128>) -> Result<Value, Error> {
@@ -670,6 +755,32 @@ impl Wallet {
 		sticky.retain(|id| held.contains(id) || keep.contains(id));
 		caps.retain(|id, _| sticky.contains(id));
 		let pruned = sticky.len() != before || inherited;
+		// The change of the wallet's own payment that no note places, as in a
+		// count made afresh, stands where the coins it was paid out of stood
+		// ([`Self::arrival`]), never behind its own transfer. A coin counted
+		// is counted wherever it stands, and one that waits arrives.
+		let mut by_record: Option<HashMap<Vec<u8>, String>> = None;
+		let mut moved = false;
+		for (entry, i) in received.iter_mut() {
+			let c = &coins[*i].0;
+			if sticky.contains(&c.leaf_id) || deferred.contains(&c.leaf_id) {
+				continue;
+			}
+			let Ok(record) = Self::record_of(c) else { continue };
+			if !self.own_payment(&record) {
+				continue;
+			}
+			if by_record.is_none() {
+				by_record = Some(self.store.coins()?.into_iter().map(|c| (c.record, c.leaf_id)).collect());
+			}
+			if let Some(at) = self.arrival(&record, by_record.as_ref().expect("read above"))?.filter(|at| *at < *entry) {
+				*entry = at;
+				moved = true;
+			}
+		}
+		if moved {
+			received.sort();
+		}
 		let counts = |c: &CoinRow| {
 			let w = worth(c).unwrap_or(0);
 			caps.get(&c.leaf_id).map_or(w, |cap| w.min(*cap))
@@ -1828,6 +1939,9 @@ mod place_tests {
 		let paid = h.reassign(&[(&b, true), (&t, true)], &[(y, 600_000, true), (x, 600_000, false)], 3).remove(0);
 		let p = h.places(lim);
 		assert_eq!((p.of(&paid), p.counted), (Some(Place::Arriving), 600_000), "a new arrival, past the limit");
+		assert!(h.w.paid_by_another(&h.record(&paid)), "another's coin went into the trade");
+		assert_eq!(h.w.arriving_names(&p, &[paid.clone(), first.clone()]), vec![paid.clone()],
+			"what the trade paid is named arriving; the counted first is not");
 
 		// The counted first with that arriving Y, for 1,200,000 X.
 		let (a, w) = (h.record(&first), h.record(&paid));
@@ -2103,6 +2217,141 @@ mod place_tests {
 				assert_eq!(p.of(&change), Some(Place::Arriving), "the room the first held is not counted twice");
 				assert_eq!((p.counted, p.of(&second)), (500_000, Some(Place::Arriving)));
 			}
+		}
+	}
+
+	/// arca #754, as reported. The limit is what 1,000,000 X is worth; the
+	/// wallet receives 600,000 X (counted), then 600,000 X more (arriving),
+	/// and pays another 100,000 X out of the first (a fee of 480, its change
+	/// 499,520). The change was once a new received entry, last in line: the
+	/// older payment took the room, and the user's own money, in the balance
+	/// a moment before, showed as arriving. Now the change keeps the first's
+	/// counted place at what is left of it, and the older payment stays
+	/// arriving: that payment alone arrives, for the `arriving` rule to
+	/// refresh, and is alone named to the operator as a payment arriving.
+	/// Paid out of again, read between the two payments or not, the change
+	/// of the change keeps the place in turn.
+	#[test]
+	fn own_change_of_a_counted_coin_keeps_its_counted_place_beside_an_older_arriving_payment() {
+		let _serial = super::super::chain::gap_serial();
+		for read_between in [true, false] {
+			let mut h = Held::new(if read_between { "places-754-own-change-stepwise" } else { "places-754-own-change" });
+			let x = h.x;
+			let lim = 1_000_000;
+			let s1 = h.theirs(131, x, 600_000);
+			let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+			let s2 = h.theirs(132, x, 600_000);
+			let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+			let p = h.places(lim);
+			assert_eq!((p.of(&first), p.of(&second), p.counted), (Some(Place::Counted), Some(Place::Arriving), 600_000));
+			assert_eq!(Wallet::barred(&p, Spend::Pay), vec![second.clone()]);
+
+			// 100,000 to another out of the first: the payee's, the change, the fee.
+			let a = h.record(&first);
+			let change = h.reassign(&[(&a, false)], &[(x, 100_000, false), (x, 499_520, true), (x, 480, false)], 3).remove(0);
+			assert_eq!(h.w.store.coin(&first).unwrap().unwrap().state, "spent");
+			assert!(!h.w.paid_by_another(&h.record(&change)), "the change of the wallet's own payment");
+			if read_between {
+				let p = h.places(lim);
+				assert_eq!(p.of(&change), Some(Place::Counted), "the user's own change stays in the balance");
+				assert_eq!(p.of(&second), Some(Place::Arriving), "the older payment does not take the room the change holds");
+				assert_eq!((p.counted_of.get(&change), p.counted), (Some(&499_520), 499_520), "what is left of the first, no more");
+				assert_eq!(Wallet::barred(&p, Spend::Pay), vec![second.clone()], "the change pays on at once, and arrives nowhere");
+				assert_eq!(h.w.arriving_names(&p, &[change.clone(), second.clone()]), vec![second.clone()]);
+				let cp = h.w.coin_places_of(p).unwrap();
+				assert_eq!(cp["spendable"][x.to_string()], (3_000_000 + 499_520).to_string(), "the boards and the change: {}", cp);
+			}
+
+			// 50,000 more out of the change.
+			let c = h.record(&change);
+			let end = h.reassign(&[(&c, false)], &[(x, 50_000, false), (x, 449_040, true), (x, 480, false)], 4).remove(0);
+			let p = h.places(lim);
+			assert_eq!((p.of(&end), p.of(&second)), (Some(Place::Counted), Some(Place::Arriving)), "read between: {}", read_between);
+			assert_eq!((p.counted_of.get(&end), p.counted), (Some(&449_040), 449_040), "read between: {}", read_between);
+			assert_eq!(Wallet::barred(&p, Spend::Pay), vec![second.clone()], "read between: {}", read_between);
+			assert_eq!(h.w.arriving_names(&p, &[end.clone(), second.clone()]), vec![second.clone()], "read between: {}", read_between);
+		}
+	}
+
+	/// arca #754: the change of a payment another store of the mnemonic made
+	/// out of a counted coin, caught up before the coin paid out of is marked
+	/// spent, waits, arriving, while that coin counts itself. It is never
+	/// named to the operator as a payment arriving meanwhile: the operator's
+	/// records show it the wallet's own, and would judge it as any coin.
+	/// Once the coin is spent the change takes its place, ahead of the older
+	/// payment still arriving.
+	#[test]
+	fn own_change_caught_up_before_its_coin_is_spent_waits_and_is_never_named_arriving() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-754-own-change-caught-up");
+		let x = h.x;
+		let lim = 1_000_000;
+		let s1 = h.theirs(141, x, 600_000);
+		let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+		let s2 = h.theirs(142, x, 600_000);
+		let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+		assert_eq!(h.places(lim).of(&second), Some(Place::Arriving));
+
+		let a = h.record(&first);
+		let made = h.reassignment(&[(&a, false)], &[(x, 100_000, false), (x, 499_520, true), (x, 480, false)]).remove(0);
+		let change = h.keep(&made, 3);
+		let p = h.places(lim);
+		assert_eq!([p.of(&first), p.of(&change), p.of(&second)], [Some(Place::Counted), Some(Place::Arriving), Some(Place::Arriving)],
+			"the first still counts itself, and the change waits on it");
+		assert_eq!(p.counted, 600_000, "the first's room, once");
+		assert_eq!(h.w.arriving_names(&p, &[change.clone(), second.clone()]), vec![second.clone()],
+			"the waiting change is the wallet's own: never named");
+		assert_eq!(h.w.arriving_names(&p, &[change.clone()]), Vec::<String>::new());
+
+		h.spend(&[&a]);
+		let p = h.places(lim);
+		assert_eq!((p.of(&change), p.of(&second)), (Some(Place::Counted), Some(Place::Arriving)));
+		assert_eq!((p.counted_of.get(&change), p.counted), (Some(&499_520), 499_520));
+	}
+
+	/// arca #754: a count made afresh, with no note of what was counted (a
+	/// restore into a new store, or a limit set only now), places the change
+	/// of the wallet's own payment where the coin it was paid out of stood,
+	/// ahead of the payment that came after that coin, read back through the
+	/// record of a change between them that the store never held. While the
+	/// store does not hold the coin paid out of (a restore whose history is
+	/// still to come), the change stands at its own transfer, behind that
+	/// payment: arriving so, it is still never named to the operator as a
+	/// payment arriving.
+	#[test]
+	fn a_fresh_count_places_own_change_where_the_coin_it_was_paid_out_of_stood() {
+		let _serial = super::super::chain::gap_serial();
+		for history in [true, false] {
+			let mut h = Held::new(if history { "places-754-fresh-count" } else { "places-754-fresh-count-no-history" });
+			let x = h.x;
+			let lim = 1_000_000;
+			let s1 = h.theirs(151, x, 600_000);
+			let paid = h.reassignment(&[(&s1, false)], &[(x, 600_000, true)]).remove(0);
+			if history {
+				h.keep(&paid, 1);
+			}
+			let s2 = h.theirs(152, x, 600_000);
+			let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+			// Paid out of twice, the change between never stored.
+			let mid = h.reassignment(&[(&paid, false)], &[(x, 100_000, false), (x, 499_520, true), (x, 480, false)]).remove(0);
+			let end = h.reassignment(&[(&mid, false)], &[(x, 50_000, false), (x, 449_040, true), (x, 480, false)]).remove(0);
+			let end = h.keep(&end, 4);
+			h.spend(&[&paid]);
+			assert_eq!(h.w.store.meta(INSTANT_COUNTED).unwrap(), None, "no note of what was counted");
+			let p = h.places(lim);
+			if history {
+				assert_eq!((p.of(&end), p.of(&second)), (Some(Place::Counted), Some(Place::Arriving)), "where the first stood, ahead of the second");
+				assert_eq!((p.counted_of.get(&end), p.counted), (Some(&449_040), 449_040));
+				assert_eq!(h.w.arriving_names(&p, &[end.clone(), second.clone()]), vec![second.clone()]);
+			} else {
+				assert_eq!((p.of(&end), p.of(&second)), (Some(Place::Arriving), Some(Place::Counted)), "at its own transfer, behind the second");
+				assert_eq!(p.counted, 600_000);
+				assert_eq!(h.w.arriving_names(&p, &[end.clone(), second.clone()]), Vec::<String>::new(),
+					"the change arrives, and is still the wallet's own");
+			}
+			// Read again, it stays where the first read placed it.
+			let q = h.places(lim);
+			assert_eq!((q.of(&end), q.of(&second), q.counted), (p.of(&end), p.of(&second), p.counted), "history: {}", history);
 		}
 	}
 }
