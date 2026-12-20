@@ -422,7 +422,7 @@ struct Memo {
 #[derive(Debug, Clone, Copy)]
 struct Still {
 	gaps: u64,
-	now: web_time::Instant,
+	now: Option<web_time::Instant>,
 }
 
 impl Memo {
@@ -438,8 +438,8 @@ impl Memo {
 	/// The instant now, on the source's clock.
 	fn now(&self) -> web_time::Instant {
 		#[cfg(test)]
-		if let Some(s) = self.still {
-			return s.now;
+		if let Some(now) = self.still.and_then(|s| s.now) {
+			return now;
 		}
 		web_time::Instant::now()
 	}
@@ -447,8 +447,8 @@ impl Memo {
 	/// How long ago `t` was, on the source's clock.
 	fn since(&self, t: web_time::Instant) -> std::time::Duration {
 		#[cfg(test)]
-		if let Some(s) = self.still {
-			return s.now.saturating_duration_since(t);
+		if let Some(now) = self.still.and_then(|s| s.now) {
+			return now.saturating_duration_since(t);
 		}
 		t.elapsed()
 	}
@@ -852,7 +852,16 @@ impl ChainSource {
 	/// the moment it is held.
 	#[cfg(test)]
 	fn held_still(self) -> Self {
-		self.memo.lock().expect("the chain memo").still = Some(Still { gaps: 0, now: web_time::Instant::now() });
+		self.memo.lock().expect("the chain memo").still = Some(Still { gaps: 0, now: Some(web_time::Instant::now()) });
+		self
+	}
+
+	/// Tests only: isolates this source from process-wide operator gaps while
+	/// keeping the real wall clock running (for tests that verify view-window
+	/// timing against a slow node).
+	#[cfg(test)]
+	fn with_own_gaps(self) -> Self {
+		self.memo.lock().expect("the chain memo").still = Some(Still { gaps: 0, now: None });
 		self
 	}
 
@@ -865,7 +874,9 @@ impl ChainSource {
 	/// Tests only: moves the clock of a source held still on by `d`.
 	#[cfg(test)]
 	fn still_pass(&self, d: std::time::Duration) {
-		self.memo.lock().expect("the chain memo").still.as_mut().expect("a source held still").now += d;
+		let mut m = self.memo.lock().expect("the chain memo");
+		let now = m.still.as_mut().expect("a source held still").now.as_mut().expect("a frozen clock");
+		*now += d;
 	}
 
 	/// The Bitcoin blocks that must bury a certified block's anchor for the
@@ -3365,7 +3376,7 @@ mod test {
 	fn a_burst_of_commands_shares_one_look() {
 		let _serial = serial();
 		let now = web_time::Instant::now();
-		let mut m = Memo { looked: Some(now), still: Some(Still { gaps: 0, now }), ..Default::default() };
+		let mut m = Memo { looked: Some(now), still: Some(Still { gaps: 0, now: Some(now) }), ..Default::default() };
 		m.looked_this_command = true;
 		assert!(!ChainSource::look_due(&m), "this command's own fresh look stands");
 		m.looked_this_command = false;
@@ -4169,7 +4180,7 @@ mod test {
 		}
 		assert!(alone(&before) > 300, "the read ahead lost to the next look: {} asked alone", alone(&before));
 		let (url, counts) = busy_mempool_slow(40);
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).with_own_gaps();
 		chain.new_command();
 		assert!(chain.unspent_many(&ops).unwrap().iter().all(|u| *u));
 		assert_eq!(alone(&chain), 0, "every answer used in the view it was read in");

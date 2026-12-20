@@ -110,7 +110,11 @@ async fn refreshed_in_pieces(r: &mut Running, a: &Arca, leaf: &str, piece: u64, 
 	};
 	assert_eq!(released["state"], "released", "{}", released);
 	let mut v: Vec<u64> = released["new_leaves"].as_array().unwrap_or_else(|| panic!("the new leaves: {}", released)).iter()
-		.map(|n| a.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["leaf_id"] == n["leaf_id"]).map(value).unwrap()).collect();
+		.map(|n| {
+			let c = a.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["leaf_id"] == n["leaf_id"]).unwrap().clone();
+			assert_eq!(c["state"], "live", "{}", c);
+			value(&c)
+		}).collect();
 	v.sort();
 	(q, v)
 }
@@ -144,6 +148,11 @@ async fn a_refresh_in_pieces_gives_leaves_of_the_size_asked_and_a_reserve() {
 	println!("RP2 quote pieces {}; new leaves {:?}", q2["pieces"], got2);
 	assert!(got2.iter().all(|v| *v <= 300_000), "{:?}", got2);
 	assert_eq!(got2.len(), 4, "{:?}", got2);
+	let mut want2: Vec<u64> = q2["pieces"][x.to_string()].as_array().unwrap().iter().map(|v| v.as_str().unwrap().parse().unwrap()).collect();
+	want2.sort();
+	assert_eq!(got2, want2, "{}", q2);
+	let fee2: u64 = q2["coins"][0]["fee"].as_str().unwrap().parse().unwrap();
+	assert_eq!(got2.iter().sum::<u64>(), (1_000_000 - fee) - fee2, "worth the reserve it gave up, less the fee");
 
 	// 3. Refusals, before anything is signed.
 	let small = live(&a, x).iter().min_by_key(|c| value(c)).unwrap()["leaf_id"].as_str().unwrap().to_string();
