@@ -69,6 +69,11 @@ async fn boarded(r: &mut Running, w: &Arca, asset: AssetId, amount: u64) -> Stri
 	coins[0]["leaf_id"].as_str().unwrap().to_string()
 }
 
+/// The entry a sync's answer `s` gives participation `pid`, if it names it.
+fn entry_of(s: &Value, pid: &str) -> Option<Value> {
+	s["participations"].as_array()?.iter().find(|p| p["participation"] == pid).cloned()
+}
+
 /// Gives up `leaf` in a refresh cut into `piece` (`pieces` of them), runs
 /// the round to final, and answers the new leaves' values, largest last.
 async fn refreshed_in_pieces(r: &mut Running, a: &Arca, leaf: &str, piece: u64, pieces: u64) -> (Value, Vec<u64>) {
@@ -79,18 +84,32 @@ async fn refreshed_in_pieces(r: &mut Running, a: &Arca, leaf: &str, piece: u64, 
 	let made = library(a, "participate", p).unwrap();
 	let part = &made["participations"][0];
 	assert_eq!(part["state"], "pending", "{}", made);
+	let pid = part["participation"].as_str().expect("the participation's id").to_string();
 	assert_eq!(part["wants"].as_array().unwrap().len(), q["pieces"].as_object().unwrap().values().next().unwrap().as_array().unwrap().len(),
 		"the participation wants the leaves the quote named: {} {}", q, made);
 	let built = r.server.rounds.run_round().await.unwrap().unwrap();
 	let round = built.tx.txid();
 	println!("RP round {}: {} vB for {} leaves", round, built.tx.vsize(), part["wants"].as_array().unwrap().len());
 	r.produce().await;
-	a.ok(&["sync"]);
+	// At anchor depth 0 a round is final once its block is certified: the
+	// sync right after the block may release the participation already, and
+	// a later sync then no longer names it. That sync's refresh step may also
+	// ask for a refresh of its own (coins the operator names as holding its
+	// node's value back), which the next sync names, `pending`. So the
+	// participation is read by its id, in the sync that released it: this
+	// one, or else the next, once the operator holds the round final.
+	let early = a.ok(&["sync"]);
 	r.bury().await;
 	r.round_state(&round, RoundState::Final).await;
-	let s = a.ok(&["sync"]);
-	assert_eq!(s["participations"][0]["state"], "released", "{}", s);
-	let mut v: Vec<u64> = s["participations"][0]["new_leaves"].as_array().unwrap().iter()
+	let released = match entry_of(&early, &pid) {
+		Some(e) if e["state"] == "released" => e,
+		_ => {
+			let s = a.ok(&["sync"]);
+			entry_of(&s, &pid).unwrap_or_else(|| panic!("participation {} once its round is final: {} (the sync before: {})", pid, s, early))
+		},
+	};
+	assert_eq!(released["state"], "released", "{}", released);
+	let mut v: Vec<u64> = released["new_leaves"].as_array().unwrap_or_else(|| panic!("the new leaves: {}", released)).iter()
 		.map(|n| a.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["leaf_id"] == n["leaf_id"]).map(value).unwrap()).collect();
 	v.sort();
 	(q, v)
@@ -98,9 +117,7 @@ async fn refreshed_in_pieces(r: &mut Running, a: &Arca, leaf: &str, piece: u64, 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_in_pieces_gives_leaves_of_the_size_asked_and_a_reserve() {
-	// At depth 0 its second refresh stays waiting for a round
-	// (ConcatenaLabs/arca#958): run at a deeper depth until that is settled.
-	let mut r = Running::start_with(|c, _, _| c.finality.anchor_depth = common::running::DEEPER_ANCHOR_DEPTH).await;
+	let mut r = Running::start().await;
 	let x = r.x;
 	let a = Arca::new("RP1A");
 	let board = boarded(&mut r, &a, x, 3_000_000).await;
