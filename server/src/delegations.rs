@@ -178,7 +178,7 @@ impl<'a> Reads<'a> {
 		match self.ahead.and_then(|a| a.delegation(leaf)) {
 			Some(r) => r,
 			None => match self.snapshot {
-				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.delegation(leaf).expect("requested coin read"),
+				Some(snapshot) => snapshot.delegation(leaf).await,
 				None => self.store.delegation(leaf).await,
 			},
 		}
@@ -188,7 +188,7 @@ impl<'a> Reads<'a> {
 		match self.ahead.and_then(|a| a.leaf(leaf)) {
 			Some(r) => r,
 			None => match self.snapshot {
-				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.leaf(leaf).expect("requested coin read"),
+				Some(snapshot) => snapshot.leaf(leaf).await,
 				None => self.store.leaf(leaf).await,
 			},
 		}
@@ -198,7 +198,7 @@ impl<'a> Reads<'a> {
 		match self.ahead.and_then(|a| a.holder_releases(leaf, node_hash)) {
 			Some(r) => r,
 			None => match self.snapshot {
-				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.holder_releases(leaf, node_hash).expect("requested coin read"),
+				Some(snapshot) => snapshot.holder_releases(leaf, node_hash).await,
 				None => self.store.holder_releases(leaf, node_hash).await,
 			},
 		}
@@ -208,7 +208,7 @@ impl<'a> Reads<'a> {
 		match self.ahead.and_then(|a| a.paid_send_releases(leaf, node_hash)) {
 			Some(r) => r,
 			None => match self.snapshot {
-				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.paid_send_releases(leaf, node_hash).expect("requested coin read"),
+				Some(snapshot) => snapshot.paid_send_releases(leaf, node_hash).await,
 				None => self.store.paid_send_releases(leaf, node_hash).await,
 			},
 		}
@@ -218,7 +218,7 @@ impl<'a> Reads<'a> {
 		match self.ahead.and_then(|a| a.refresh_open(leaf)) {
 			Some(r) => Ok(r),
 			None => match self.snapshot {
-				Some(snapshot) => Ok(snapshot.coin_reads(&[*leaf]).await?.refresh_open(leaf).expect("requested coin read")),
+				Some(snapshot) => snapshot.refresh_open(leaf).await,
 				None => self.store.refresh_open(leaf).await,
 			},
 		}
@@ -228,7 +228,7 @@ impl<'a> Reads<'a> {
 		match self.ahead.and_then(|a| a.send_of_leaf(leaf)) {
 			Some(r) => r,
 			None => match self.snapshot {
-				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.send_of_leaf(leaf).expect("requested coin read"),
+				Some(snapshot) => snapshot.send_of_leaf(leaf).await,
 				None => self.store.send_of_leaf(leaf).await,
 			},
 		}

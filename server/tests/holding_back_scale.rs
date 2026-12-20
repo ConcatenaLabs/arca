@@ -684,9 +684,25 @@ async fn holding_snapshot_commit_and_drop_leave_the_reader_reusable() {
 		} else {
 			drop(snapshot);
 		}
-		// A new transaction on the very same connection must be usable.
+		// Commit a visible write after the old snapshot has ended or been dropped.
+		let round_id: i64 = if commit { 9001 } else { 9002 };
+		let round_hash = h(&format!("snapshot round {round_id}"));
+		let connector_asset = h(&format!("snapshot connector {round_id}"));
+		c.execute("INSERT INTO round (round_id, txid, tx, state, fee_asset, fee, created_mtp, final_mtp)
+			VALUES ($1, $2, $3, 'final', $2, 1, 1700000000, 1700000000)",
+			&[&round_id, &round_hash.as_slice(), &vec![0u8]]).await.unwrap();
+		c.execute("INSERT INTO connector_output (round_id, vout, asset, value, connector_asset)
+			VALUES ($1, 0, $2, 1, $3)",
+			&[&round_id, &round_hash.as_slice(), &connector_asset.as_slice()]).await.unwrap();
+		// Flush the queued rollback before checking, without opening another transaction.
+		reader.ping().await.unwrap();
+		let idle = c.query_one(
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+			 AND state = 'idle in transaction' AND pid <> pg_backend_pid()", &[]).await.unwrap();
+		assert_eq!(idle.get::<_, i64>(0), 0);
+		// A new transaction on the very same connection sees the newly committed row.
 		let next = reader.snapshot().await.unwrap();
-		assert!(next.rounds(&[]).await.unwrap().is_empty());
+		assert_eq!(next.rounds(&[round_id]).await.unwrap().len(), 1);
 		next.end().await.unwrap();
 		let idle = c.query_one(
 			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()

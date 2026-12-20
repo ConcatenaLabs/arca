@@ -632,7 +632,7 @@ async fn held_back_by(store: &crate::store::Snapshot<'_>, reads: crate::delegati
 	for c in &waits {
 		let leaf = match ahead.coins.leaf(c) {
 			Some(l) => l?,
-			None => store.coin_reads(&[*c]).await?.leaf(c).expect("requested coin read")?,
+			None => store.leaf(c).await?,
 		};
 		waited = waited.saturating_add(leaf.map_or(0, |l| l.value));
 	}
