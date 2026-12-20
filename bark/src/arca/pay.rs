@@ -2626,12 +2626,14 @@ impl Wallet {
 	/// named (`transfer_status`). One it does not show so is dropped, with a
 	/// note, and holds nothing: a transfer unknown or dropped, another coin,
 	/// or one whose transfer is co-signed (its coin comes by the mailbox, and
-	/// one waiting there for its keepers stays pending). One the server shows
-	/// recorded once and then does not answer for stays until it answers.
-	/// Returns those dropped.
-	fn check_pending(&mut self) -> Result<Vec<Value>, Error> {
+	/// one waiting there, for its keepers' acknowledgements or kept for a
+	/// retry, stays pending: `waiting`, the coins this read left waiting, by
+	/// leaf id). One the server shows recorded once and then does not answer
+	/// for stays until it answers. Returns those dropped.
+	fn check_pending(&mut self, waiting: &BTreeSet<String>) -> Result<Vec<Value>, Error> {
 		let mut book = self.pending_book()?;
-		let retry: Vec<String> = self.store.kept_for_retry()?.into_iter().map(|(l, _, _)| l).collect();
+		let mut retry: BTreeSet<String> = self.store.kept_for_retry()?.into_iter().map(|(l, _, _)| l).collect();
+		retry.extend(waiting.iter().cloned());
 		let mut dropped = vec![];
 		let mut changed = false;
 		for (leaf, v) in book.clone() {
@@ -2809,6 +2811,7 @@ impl Wallet {
 		let reread_complete = self.reread_mailbox(home.is_some(), &mut accepted, &mut waiting, &mut notes)?;
 		let from_other_stores = self.take_elsewhere(elsewhere, &mut accepted, &mut refused, &mut notes)?;
 		let complete = read_complete && reread_complete && waiting.is_empty() && self.store.kept_for_retry()?.is_empty();
+		let still_waiting: BTreeSet<String> = waiting.iter().filter_map(|w| w["leaf_id"].as_str().map(String::from)).collect();
 		let mut out = json!({"accepted": accepted, "refused": refused, "waiting": waiting});
 		if let Some(v) = from_other_stores {
 			out["from_other_stores"] = v;
@@ -2827,8 +2830,10 @@ impl Wallet {
 			out["already_held"] = json!(held);
 		}
 		// D69: a notice holds only while the server shows its transfer
-		// recorded, asked when the wallet reads it and at every sync after.
-		let dropped = self.check_pending()?;
+		// recorded, asked when the wallet reads it and at every sync after;
+		// or while its coin, co-signed, waits in the mailbox for its keepers'
+		// acknowledgements or a retry.
+		let dropped = self.check_pending(&still_waiting)?;
 		if !dropped.is_empty() {
 			out["dropped"] = json!(dropped);
 		}
@@ -4407,6 +4412,16 @@ impl Wallet {
 				return Ok(json!({"swap": id, "cancelled": false, "done": true,
 					"note": "the maker completed the swap: what it pays the wallet has arrived"}));
 			}
+			// What the swap pays the wallet pending (its transfer recorded and
+			// not co-signed, or its coin waiting for its keepers): the maker
+			// completed it, and a coin signed into it spent, or given up, is
+			// the swap's doing, never a return.
+			let coming = self.swap_coming(id)?;
+			if !coming.is_empty() {
+				let mut out = self.swap_cancel_pending(id, &signed, coming)?;
+				out["mailbox"] = mailbox;
+				return Ok(out);
+			}
 			if !complete {
 				return Ok(json!({"swap": id, "cancelled": false, "unknown": true, "mailbox": mailbox,
 					"note": "the coins signed into the acceptance are spent, and the mailbox still has waiting or unread messages that may \
@@ -4677,7 +4692,11 @@ impl Wallet {
 	/// already spent: the operator co-signs one spend of a leaf, so either
 	/// the maker completed the swap with it, or something else spent it and
 	/// the acceptance, which spends every one of them, can never complete. The
-	/// mailbox says the first (the swap's coins arrive, and the swap is done);
+	/// mailbox says the first (the swap's coins arrive, and the swap is done;
+	/// before they arrive, a notice of one of them pending, while the
+	/// operator has not co-signed the swap's transfer or its keepers have not
+	/// acknowledged it, and the swap is then never cancelled:
+	/// [`Self::swap_cancel_pending`]);
 	/// the wallet's other stores of the mnemonic say the second, read at once
 	/// when the respend was refused (a catch-up: a second device gave the coin
 	/// to a round or paid with it).
@@ -4717,6 +4736,18 @@ impl Wallet {
 		if self.swap_paid(id)? {
 			return Ok(json!({"swap": id, "cancelled": false, "done": true, "error": message,
 				"note": "the maker completed the swap: what it pays the wallet has arrived"}));
+		}
+		// What the swap pays the wallet pending, its transfer recorded and not
+		// co-signed or its coin waiting in the mailbox for its keepers'
+		// acknowledgements: the maker completed the swap, and spent the coin
+		// with it. Never read as spent elsewhere, whatever the catch-up shows
+		// and however complete the read.
+		let coming = self.swap_coming(id)?;
+		if !coming.is_empty() {
+			let mut out = self.swap_cancel_pending(id, ids, coming)?;
+			out["error"] = json!(message);
+			out["mailbox"] = mailbox;
+			return Ok(out);
 		}
 		// Only on a complete mailbox read: the maker's completion posts what the
 		// swap pays the wallet there as the operator co-signs it, so waiting or
@@ -4795,6 +4826,54 @@ impl Wallet {
 			}
 		}
 		Ok(false)
+	}
+
+	/// The coins pending for the wallet (D61, [`Self::pending_coins`]) that
+	/// are outputs of the wallet's own in swap `id`, which it accepted: each
+	/// notice whose owner key the wallet derives from the owner nonce of one
+	/// of its outputs in the acceptance (those past the offer's: what the
+	/// swap pays it, and its change). The operator records an owner key once,
+	/// so only the swap's own transfer pays one: the maker completed the
+	/// swap, and what it pays the wallet has not come yet (the operator has
+	/// not co-signed it, or its coin waits in the mailbox for its keepers'
+	/// acknowledgements). Read as the last mailbox read left them.
+	fn swap_coming(&self, id: &str) -> Result<Vec<Value>, Error> {
+		let Some((_, offer, Some(accept), _)) = self.store.swap(id)? else { return Ok(vec![]) };
+		let (Ok(offer), Ok(accept)) = (serde_json::from_str::<Value>(&offer), serde_json::from_str::<Value>(&accept)) else {
+			return Ok(vec![]);
+		};
+		let n_out = offer["outputs"].as_array().map_or(0, |a| a.len());
+		let mut owners = BTreeSet::new();
+		for o in accept["outputs"].as_array().into_iter().flatten().skip(n_out) {
+			let Ok(n) = unhex32(o["owner_nonce"].as_str().unwrap_or("")) else { continue };
+			if self.store.nonce(&n)?.is_some() {
+				owners.insert(hex(&self.keys.leaf_xonly(&n)?.serialize()));
+			}
+		}
+		if owners.is_empty() {
+			return Ok(vec![]);
+		}
+		let now = self.now()?.to_consensus_u32();
+		Ok(self.pending_coins(now)?.into_iter().filter(|v| v["owner"].as_str().is_some_and(|o| owners.contains(o))).collect())
+	}
+
+	/// The answer of a cancel of acceptance `id` that found what the swap
+	/// pays the wallet pending (`coming`, [`Self::swap_coming`]): the maker
+	/// completed it, so it is never called cancelled, nothing of it is freed,
+	/// and each coin of `ids` the store holds live is held for the swap
+	/// again; the next cancel, once the coin has come or its notice is
+	/// withdrawn, answers `done` or goes on as before. `unknown` stays set, as
+	/// on every answer that asks for another cancel shortly.
+	fn swap_cancel_pending(&mut self, id: &str, ids: &[String], coming: Vec<Value>) -> Result<Value, Error> {
+		for l in ids {
+			if self.store.coin(l)?.is_some_and(|c| c.state == "live") {
+				self.store.set_coin_state(l, "offered", &format!("swap {}", id))?;
+			}
+		}
+		Ok(json!({"swap": id, "cancelled": false, "unknown": true, "pending": coming,
+			"note": "the maker completed the swap: the operator recorded the transfer that pays the wallet the coins in pending, which \
+			have not come yet (the operator has not co-signed it, or its keepers have not acknowledged it): the swap is not cancelled and \
+			the coins signed into the acceptance stay held for it; read the mailbox, or run swap cancel again, shortly"}))
 	}
 
 	/// Whether `rows` holds a shallow subset that can cancel an acceptance
@@ -8069,6 +8148,397 @@ mod tests {
 		assert_eq!(w.store.swap("s2").unwrap().unwrap().3, "done");
 
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A taker's wallet for the race of arca#814, against a keeper-required
+	/// operator (one keeper, one acknowledgement required). It accepted swap
+	/// `s1`, signing in `spent` (which the maker's completion spent: the
+	/// catch-up after the refused respend shows it spent) and `held` (held
+	/// for the swap), and drew `pay_nonce` for what the swap pays it. The
+	/// maker's completion is `pay` (its leaf id, record and owner key), which
+	/// spends `spent` to the wallet's `pay_nonce`. `other_nonce` is a nonce of
+	/// the wallet's own that no output of the acceptance names. The mock
+	/// operator serves `mailbox` (the messages after the reader's cursor) and
+	/// answers `transfer_status` from `status` (by the leaf asked after); the
+	/// test changes both between steps.
+	struct Taker814 {
+		w: Wallet,
+		dir: std::path::PathBuf,
+		mailbox: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+		status: std::sync::Arc<std::sync::Mutex<BTreeMap<String, Value>>>,
+		asset: AssetId,
+		spent_id: String,
+		held_id: String,
+		pay_id: String,
+		pay_hex: String,
+		pay_owner: String,
+		pay_nonce: [u8; 32],
+		other_owner: String,
+		other_nonce: [u8; 32],
+		acked_head: Value,
+	}
+
+	impl Taker814 {
+		fn new(tag: &str) -> Taker814 {
+			use std::io::{BufRead, BufReader, Read, Write};
+			use std::net::TcpListener;
+			use std::sync::{Arc, Mutex};
+
+			let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+				&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+			let op = op_key.x_only_public_key().0;
+			let keeper_kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+				&elements::secp256k1_zkp::Secp256k1::new(), &[29; 32]).unwrap();
+			let keeper_pk = keeper_kp.x_only_public_key().0;
+			let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+			let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+			let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+			let (_, genesis) = mock_pay_node(vec![], Some((asset, 100_000_000)));
+			let chain = arca_covenant::Chain::new(genesis);
+			let make_board = |nonce: [u8; 32], op_nonce: [u8; 32], value: u64| {
+				let owner = keys.leaf_xonly(&nonce).unwrap();
+				let board = arca_covenant::BoardRecord {
+					template: arca_covenant::Template::Board1,
+					owner, owner_nonce: nonce, operator_nonce: op_nonce,
+					exit_delay: RelativeTime::from_units(254).unwrap(),
+					asset, value, chain, operator: op, landing: None,
+				};
+				let tx = elements::Transaction {
+					version: 2, lock_time: elements::LockTime::ZERO,
+					input: vec![elements::TxIn::default()],
+					output: vec![board.output().txout()],
+				};
+				(board, tx)
+			};
+			let spent_nonce = [0x81; 32];
+			let spent_kp = keys.leaf(&spent_nonce).unwrap();
+			let (spent_board, spent_tx) = make_board(spent_nonce, [0x91; 32], 100_000);
+			let (held_board, held_tx) = make_board([0x82; 32], [0x92; 32], 50_000);
+			let pay_nonce = [0x83; 32];
+			let other_nonce = [0x84; 32];
+			let pay_leaf = NewLeaf {
+				lock: None, v2: false,
+				owner: keys.leaf_xonly(&pay_nonce).unwrap(),
+				owner_nonce: pay_nonce,
+				creator_nonce: [0x93; 32],
+				exit_delay: RelativeTime::from_units(254).unwrap(),
+				htlc: None, landing: None,
+			};
+			let mailbox_key = keys.mailbox().unwrap().x_only_public_key().0;
+			let (_, pay_recs) = build_signed_transfer(
+				&[(&spent_board, &spent_tx, 99_000, &spent_kp)],
+				&[(asset, 98_000, pay_leaf, mailbox_key)],
+				&op_key, genesis,
+			);
+			let (pay_id, pay_bytes) = pay_recs[0].clone();
+			let (node, _) = mock_pay_node(vec![spent_tx.clone(), held_tx.clone()], Some((asset, 100_000_000)));
+
+			let head_hash = [0x85; 32];
+			let ack_nonce = [0x86; 32];
+			let ack_sig = arca_covenant::sign::sign_digest(
+				&keeper_kp, &super::super::client::keeper_ack_digest(&chain, &op, 1, &head_hash, &ack_nonce), &[2; 32]);
+			let head_sig = arca_covenant::sign::sign_digest(&op_key, &head_hash, &[3; 32]);
+			let acked_head = json!({
+				"entry": 1, "hash": hex(&head_hash), "signature": hex(head_sig.as_ref()),
+				"acks": [{"key": hex(&keeper_pk.serialize()), "nonce": hex(&ack_nonce), "signature": hex(ack_sig.as_ref())}],
+			});
+
+			let mailbox: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![]));
+			let status: Arc<Mutex<BTreeMap<String, Value>>> = Arc::new(Mutex::new(BTreeMap::new()));
+			let (mailbox_bg, status_bg) = (mailbox.clone(), status.clone());
+			let info = json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"fees": {
+					"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+					"margin_multiple": 4,
+					"max_margin_multiple": 25,
+				},
+				"depth_limit": 5,
+				"signer_record": Value::Null,
+			});
+			let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+			let server = format!("http://{}", listener.local_addr().unwrap());
+			std::thread::spawn(move || {
+				for stream in listener.incoming().flatten() {
+					let mut stream = stream;
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut first = String::new();
+					let _ = reader.read_line(&mut first);
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut req_bytes = vec![0u8; length];
+					if length > 0 {
+						let _ = reader.read_exact(&mut req_bytes);
+					}
+					let req: Value = serde_json::from_slice(&req_bytes).unwrap_or(Value::Null);
+					let body = if first.contains("/v1/info") {
+						info.to_string()
+					} else if first.contains("/v1/witness") {
+						let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+						let end_hash = [0u8; 32];
+						let digest = super::super::client::record_end_digest(&chain, 0, &end_hash, &nonce);
+						let sig = arca_covenant::sign::sign_digest(&op_key, &digest, &[1; 32]);
+						json!({
+							"end": {"entry": 0, "hash": hex(&end_hash), "signature": hex(sig.as_ref())},
+							"head": Value::Null, "hashes": [], "stopped": Value::Null,
+						}).to_string()
+					} else if first.contains("/v1/challenge") {
+						json!({"challenge": hex(&[0xaa; 32])}).to_string()
+					} else if first.contains("/v1/mailbox_read") {
+						let after: i64 = req["after"].as_str().unwrap_or("0").parse().unwrap_or(0);
+						let msgs: Vec<Value> = mailbox_bg.lock().unwrap().iter()
+							.filter(|m| m["cursor"].as_str().and_then(|c| c.parse::<i64>().ok()).is_some_and(|c| c > after))
+							.cloned().collect();
+						json!({"messages": msgs}).to_string()
+					} else if first.contains("/v1/transfer_status") {
+						let leaf = req["leaf_id"].as_str().unwrap_or("");
+						status_bg.lock().unwrap().get(leaf).cloned()
+							.unwrap_or_else(|| json!({"transfer_id": req["transfer_id"], "state": "unknown"})).to_string()
+					} else {
+						json!({}).to_string()
+					};
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						body.len(), body);
+				}
+			});
+
+			let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-814-{}", std::process::id(), tag));
+			let _ = std::fs::remove_dir_all(&dir);
+			std::fs::create_dir_all(&dir).unwrap();
+			std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+			let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+			for (k, v) in [
+				("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+				("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+				("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+			] {
+				store.set_meta(k, v).unwrap();
+			}
+			store.set_meta("keepers", &json!({"keys": [keeper_pk.to_string()], "required": 1}).to_string()).unwrap();
+			let spent_id = spent_board.leaf_id().to_string();
+			let held_id = held_board.leaf_id().to_string();
+			store.put_nonce(&pay_nonce, &pay_leaf.owner.serialize(), "swap").unwrap();
+			let other_owner = keys.leaf_xonly(&other_nonce).unwrap();
+			store.put_nonce(&other_nonce, &other_owner.serialize(), "swap").unwrap();
+			for (board, tx, state, note) in [
+				(&spent_board, &spent_tx, "spent", "transfer elsewhere"),
+				(&held_board, &held_tx, "offered", "swap s1"),
+			] {
+				let id = board.leaf_id().to_string();
+				store.put_nonce(&board.owner_nonce, &board.owner.serialize(), "board").unwrap();
+				store.use_nonce(&board.owner_nonce, &id).unwrap();
+				store.put_coin(&CoinRow {
+					leaf_id: id, owner_nonce: board.owner_nonce, kind: "board".into(), asset: asset.to_string(),
+					value: board.value, record: CoinRecord::Board(*board).to_bytes().unwrap(), salt: board.salt(), state: state.into(),
+					note: note.into(), expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+				}).unwrap();
+			}
+			let offer = json!({"inputs": [{"leaf_id": "maker-coin"}], "outputs": [{"owner_nonce": hex(&[0x99; 32])}]}).to_string();
+			let accept = json!({
+				"inputs": [{"leaf_id": "maker-coin"}, {"leaf_id": spent_id}, {"leaf_id": held_id}],
+				"outputs": [{"owner_nonce": hex(&[0x99; 32])}, {"owner_nonce": hex(&pay_nonce)}],
+			}).to_string();
+			store.put_swap("s1", "taker", &offer).unwrap();
+			store.set_swap("s1", "accepted", Some(&accept)).unwrap();
+			drop(store);
+
+			let w = Wallet::open(&dir).unwrap();
+			*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+			Taker814 {
+				w, dir, mailbox, status, asset, spent_id, held_id, pay_id, pay_hex: hex(&pay_bytes),
+				pay_owner: hex(&pay_leaf.owner.serialize()), pay_nonce,
+				other_owner: hex(&other_owner.serialize()), other_nonce, acked_head,
+			}
+		}
+
+		/// The operator recorded transfer `tid` paying `value` to the wallet's
+		/// key `owner` (drawn from `nonce`) as coin `leaf`: its notice posted
+		/// at `cursor`, and `transfer_status` showing it recorded.
+		fn recorded(&self, cursor: i64, tid: &str, leaf: &str, owner: &str, nonce: &[u8; 32], value: &str) {
+			let notice = json!({"transfer_id": tid, "leaf_id": leaf, "asset": self.asset.to_string(), "value": value, "owner": owner,
+				"owner_nonce": hex(nonce)});
+			self.mailbox.lock().unwrap().push(json!({"cursor": cursor.to_string(), "kind": "pending", "leaf_id": leaf, "record": "",
+				"signer_record": Value::Null, "notice": notice}));
+			self.status.lock().unwrap().insert(leaf.to_string(), json!({"transfer_id": tid, "state": "recorded",
+				"output": {"leaf_id": leaf, "owner": owner, "asset": self.asset.to_string(), "value": value}}));
+		}
+
+		/// The operator co-signed the maker's completion: its coin posted at
+		/// `cursor` (in place of any message there) with the head `head` of
+		/// the operator's signer's record, and `transfer_status` showing it
+		/// signed.
+		fn signed(&self, cursor: i64, head: Value) {
+			let mut mb = self.mailbox.lock().unwrap();
+			mb.retain(|m| m["cursor"] != json!(cursor.to_string()));
+			mb.push(json!({"cursor": cursor.to_string(), "kind": "coin", "leaf_id": self.pay_id, "record": self.pay_hex,
+				"signer_record": head}));
+			self.status.lock().unwrap().insert(self.pay_id.clone(), json!({"transfer_id": "aa".repeat(32), "state": "signed"}));
+		}
+
+		fn state(&self, leaf: &str) -> String {
+			self.w.store.coin(leaf).unwrap().unwrap().state
+		}
+
+		fn swap_state(&self) -> String {
+			self.w.store.swap("s1").unwrap().unwrap().3
+		}
+	}
+
+	impl Drop for Taker814 {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.dir);
+		}
+	}
+
+	/// arca#814: the maker completed the swap, and what it pays the taker
+	/// has not come yet. First the operator has recorded the completion and
+	/// not co-signed it (only its notice is in the mailbox), then it has
+	/// co-signed it and the coin waits in the mailbox for the keepers'
+	/// acknowledgements of the operator's signer's record. A taker's
+	/// `swap_cancel` in that window, by either path (the coins signed into
+	/// the acceptance already given up, or a respend refused as
+	/// `double_spend`, [`Wallet::swap_cancel_spent`]), never calls the swap
+	/// cancelled, never says the coin was spent elsewhere, and frees nothing:
+	/// it answers `pending`, the coins stay held for the swap, and the swap
+	/// stays accepted. Once the keepers acknowledge, the coin is taken and
+	/// the cancel answers `done`.
+	#[test]
+	fn swap_cancel_waits_while_what_the_swap_pays_is_pending() {
+		let _serial = super::super::chain::gap_serial();
+		let mut t = Taker814::new("pending");
+		let (spent_id, held_id, pay_id) = (t.spent_id.clone(), t.held_id.clone(), t.pay_id.clone());
+		let ids = vec![spent_id.clone(), held_id.clone()];
+		let msg = format!("leaf {} is already spent", spent_id);
+		let tid = "aa".repeat(32);
+		let (pay_owner, pay_nonce) = (t.pay_owner.clone(), t.pay_nonce);
+		let is_pending = |r: &Value, pay_id: &str| {
+			assert_eq!(r["cancelled"], json!(false), "{}", r);
+			assert_eq!(r["unknown"], json!(true), "{}", r);
+			assert!(r["done"].is_null() && r["spent_elsewhere"].is_null() && r["freed"].is_null(), "{}", r);
+			let pending = r["pending"].as_array().unwrap_or_else(|| panic!("no pending in {}", r));
+			assert_eq!(pending.len(), 1, "{}", r);
+			assert_eq!(pending[0]["leaf_id"], json!(pay_id), "{}", r);
+		};
+
+		// The completion recorded, not co-signed: its notice alone. The read
+		// is complete, and the catch-up shows the taker's coin spent, which
+		// read alone said the coin was spent elsewhere ("Returned").
+		t.recorded(1, &tid, &pay_id, &pay_owner, &pay_nonce, "98000");
+		let r = t.w.swap_cancel("s1").unwrap();
+		is_pending(&r, &pay_id);
+		assert_eq!(t.swap_state(), "accepted");
+		assert_eq!(t.state(&held_id), "offered");
+		assert_eq!(t.state(&spent_id), "spent");
+
+		// The respend refused as double_spend, which put the held coin back
+		// live: held for the swap again, never freed.
+		t.w.store.set_coin_state(&held_id, "live", "").unwrap();
+		let r = t.w.swap_cancel_spent("s1", &ids, &msg).unwrap();
+		is_pending(&r, &pay_id);
+		assert_eq!(r["error"], json!(msg), "{}", r);
+		assert_eq!(t.swap_state(), "accepted");
+		assert_eq!(t.state(&held_id), "offered");
+		assert_eq!(t.w.store.coin(&held_id).unwrap().unwrap().note, "swap s1");
+
+		// Co-signed, its coin waiting for the keepers' acknowledgements: the
+		// notice holds while the coin waits, and the cancel still waits.
+		t.signed(2, Value::Null);
+		let mb = t.w.mailbox().unwrap();
+		assert_eq!(mb["waiting"][0]["leaf_id"], json!(pay_id), "{}", mb);
+		assert_eq!(mb["pending"][0]["leaf_id"], json!(pay_id), "{}", mb);
+		assert!(mb["dropped"].is_null(), "the notice of a coin waiting for its keepers is not dropped: {}", mb);
+		let r = t.w.swap_cancel("s1").unwrap();
+		is_pending(&r, &pay_id);
+		let r = t.w.swap_cancel_spent("s1", &ids, &msg).unwrap();
+		is_pending(&r, &pay_id);
+		assert_eq!(t.swap_state(), "accepted");
+		assert_eq!(t.state(&held_id), "offered");
+
+		// The keepers acknowledge: the coin comes, and the swap is done.
+		let head = t.acked_head.clone();
+		t.signed(2, head);
+		let r = t.w.swap_cancel("s1").unwrap();
+		assert_eq!(r["done"], json!(true), "{}", r);
+		assert_eq!(r["cancelled"], json!(false), "{}", r);
+		assert_eq!(t.swap_state(), "done");
+		assert_eq!(t.state(&pay_id), "live");
+		assert!(t.w.pending_book().unwrap().is_empty());
+		assert!(t.w.swap_cancel("s1").is_err(), "a done swap is not cancelled");
+	}
+
+	/// arca#814, the other side: a cancel waits only on what the swap itself
+	/// pays. A notice of a coin pending for another key of the wallet's holds
+	/// no cancel back; and one of the swap's own whose transfer the operator
+	/// dropped (withdrawn) holds it back only until the wallet reads that.
+	#[test]
+	fn swap_cancel_waits_only_on_the_swaps_own_pending_coins() {
+		let _serial = super::super::chain::gap_serial();
+
+		// Another coin of the wallet's pending: the cancel goes ahead.
+		let mut t = Taker814::new("other");
+		let (other_owner, other_nonce) = (t.other_owner.clone(), t.other_nonce);
+		t.recorded(1, &"bb".repeat(32), &"cc".repeat(32), &other_owner, &other_nonce, "5000");
+		let r = t.w.swap_cancel("s1").unwrap();
+		assert_eq!(r["cancelled"], json!(true), "{}", r);
+		assert_eq!(r["freed"], json!([t.held_id]), "{}", r);
+		assert_eq!(t.swap_state(), "cancelled");
+		assert_eq!(t.state(&t.held_id), "live");
+		assert_eq!(t.w.pending_book().unwrap().len(), 1, "the other coin is still pending");
+		drop(t);
+
+		// The swap's own coin pending, then withdrawn: the cancel waits, then
+		// goes on as before.
+		let mut t = Taker814::new("withdrawn");
+		let (spent_id, held_id, pay_id) = (t.spent_id.clone(), t.held_id.clone(), t.pay_id.clone());
+		let (pay_owner, pay_nonce) = (t.pay_owner.clone(), t.pay_nonce);
+		let ids = vec![spent_id.clone(), held_id.clone()];
+		let msg = format!("leaf {} is already spent", spent_id);
+		let tid = "aa".repeat(32);
+		t.recorded(1, &tid, &pay_id, &pay_owner, &pay_nonce, "98000");
+		let r = t.w.swap_cancel_spent("s1", &ids, &msg).unwrap();
+		assert_eq!(r["cancelled"], json!(false), "{}", r);
+		assert_eq!(r["pending"][0]["leaf_id"], json!(pay_id), "{}", r);
+		assert_eq!(t.swap_state(), "accepted");
+		t.mailbox.lock().unwrap().push(json!({"cursor": "2", "kind": "withdrawn", "leaf_id": pay_id, "record": "",
+			"signer_record": Value::Null, "notice": {"transfer_id": tid, "leaf_id": pay_id, "reason": "the signer refused it"}}));
+		t.status.lock().unwrap().remove(&pay_id);
+		let r = t.w.swap_cancel_spent("s1", &ids, &msg).unwrap();
+		assert_eq!(r["cancelled"], json!(true), "{}", r);
+		assert_eq!(r["spent_elsewhere"], json!([spent_id]), "{}", r);
+		assert_eq!(r["freed"], json!([held_id]), "{}", r);
+		assert!(r["pending"].is_null(), "{}", r);
+		assert_eq!(t.swap_state(), "cancelled");
+		assert!(t.w.pending_book().unwrap().is_empty());
+	}
+
+	/// D69 as `check_pending` states it: a notice whose transfer is co-signed
+	/// stays while its coin waits in the mailbox for its keepers'
+	/// acknowledgements, and is dropped once the coin is not waiting there.
+	#[test]
+	fn check_pending_keeps_a_cosigned_notice_while_its_coin_waits_for_keepers() {
+		let _serial = super::super::chain::gap_serial();
+		let mut t = Taker814::new("check");
+		let (pay_owner, pay_nonce, pay_id) = (t.pay_owner.clone(), t.pay_nonce, t.pay_id.clone());
+		t.recorded(1, &"aa".repeat(32), &pay_id, &pay_owner, &pay_nonce, "98000");
+		t.w.mailbox().unwrap();
+		t.status.lock().unwrap().insert(pay_id.clone(), json!({"transfer_id": "aa".repeat(32), "state": "signed"}));
+		let waiting: BTreeSet<String> = [pay_id.clone()].into_iter().collect();
+		assert!(t.w.check_pending(&waiting).unwrap().is_empty());
+		assert!(t.w.pending_book().unwrap().contains_key(&pay_id));
+		let dropped = t.w.check_pending(&BTreeSet::new()).unwrap();
+		assert_eq!(dropped.len(), 1);
+		assert_eq!(dropped[0]["leaf_id"], json!(pay_id));
+		assert!(t.w.pending_book().unwrap().is_empty());
 	}
 
 	/// When `reread_mailbox` has a pending historical range (`after < until`)
