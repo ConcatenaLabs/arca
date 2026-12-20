@@ -1355,8 +1355,6 @@ fn fill_margin(oc: &arca_covenant::ValidCoin, plan: &arca_covenant::order::Order
 	Ok(m.margin(u.tx.vsize()))
 }
 
-// As in choose(), diagnose compatibility only if selection succeeds with
-// the format restriction lifted, including checkpoints, fees and change.
 // Selection uses only the supplied pool and pure margin calculations, including
 // when diagnosing coins an older maker cannot read.
 fn select_fill(pool: &[In], maker_reads: bool, asset_b: AssetId, price: u64, min: u64,
@@ -1369,7 +1367,6 @@ fn select_fill(pool: &[In], maker_reads: bool, asset_b: AssetId, price: u64, min
 	let mut done = None;
 	// An order an older build published names no format it reads: its
 	// maker reads no coin record of the newer format.
-
 	let mut unread = 0u64;
 	let mut too_deep = 0u64;
 	for mut c in pool.iter().cloned() {
@@ -1410,6 +1407,8 @@ fn select_fill(pool: &[In], maker_reads: bool, asset_b: AssetId, price: u64, min
 	Ok((chosen, kept, done, unread, too_deep))
 }
 
+// As in choose(), diagnose compatibility only if selection succeeds with
+// the format restriction lifted, including checkpoints, fees and change.
 fn older_maker_refusal(asset: AssetId, filled: u64, covers: bool) -> Option<Error> {
 	covers.then(|| Error::Refused(format!("the order's maker runs an older build, which reads no coin whose past holds a checkpoint \
 		with its owner's exit, and the wallet's coins of asset {} that would pay this fill of {} are such coins: they pay it \
@@ -1419,7 +1418,6 @@ fn older_maker_refusal(asset: AssetId, filled: u64, covers: bool) -> Option<Erro
 #[cfg(test)]
 mod test {
 	use super::*;
-
 
 	#[test]
 	fn older_maker_reason_requires_real_selection() {
