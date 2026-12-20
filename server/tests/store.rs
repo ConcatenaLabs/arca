@@ -532,3 +532,34 @@ async fn in_flight_slots_of_matches_unfiltered_and_totals() {
 	assert_eq!(derived, expected_totals);
 	assert_eq!(s.in_flight().await.unwrap(), derived);
 }
+
+/// #695: a second writer must not allocate a cursor while an earlier
+/// message for the same mailbox is still invisible.
+#[tokio::test]
+async fn mailbox_cursor_follows_commit_order() {
+	use std::time::Duration;
+	let db = TestDb::new().await;
+	let mailbox = [42u8; 32];
+	let leaf = [43u8; 32];
+	let (mut client, connection) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { connection.await.unwrap(); });
+	let t = client.transaction().await.unwrap();
+	let hash = arca_covenant::script::sha256(&mailbox);
+	let key = i32::from_be_bytes(hash[..4].try_into().unwrap());
+	t.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&0x4D42_4F58i32, &key]).await.unwrap();
+	let first: i64 = t.query_one(
+		"INSERT INTO mailbox_message (mailbox_key, kind, leaf_id, payload) VALUES ($1, 'pending', NULL, $2) RETURNING cursor",
+		&[&&mailbox[..], &&b"{}"[..]],
+	).await.unwrap().get(0);
+	let later = db.store.post_notice_once(&mailbox, &leaf, b"{}");
+	tokio::pin!(later);
+	assert!(tokio::time::timeout(Duration::from_millis(200), &mut later).await.is_err());
+	assert!(db.store.mailbox_read(&mailbox, 0, 10, true).await.unwrap().is_empty());
+	t.commit().await.unwrap();
+	let visible = db.store.mailbox_read(&mailbox, 0, 10, true).await.unwrap();
+	assert_eq!(visible[0].cursor, first);
+	assert!(tokio::time::timeout(Duration::from_secs(5), &mut later).await.unwrap().unwrap());
+	let next = db.store.mailbox_read(&mailbox, first, 10, true).await.unwrap();
+	assert_eq!(next.len(), 1);
+	assert!(next[0].cursor > first);
+}
