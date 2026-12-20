@@ -470,7 +470,7 @@ pub async fn bip321_uri(
 		ark: uri.extensions().ark().first().map(|a| a.inner().to_string()),
 		bolt11: uri.lightning().first().map(|i| i.inner().to_string()),
 		// onchain addresses live in the URI body on mainnet and in `tb=` on test networks
-		onchain: uri.address().map(|a| a.to_string())
+		onchain: uri.address().map(|a| a.assume_checked_ref().to_string())
 			.or_else(|| uri.tb().first().map(|a| a.inner().to_string())),
 		bip321,
 	}))

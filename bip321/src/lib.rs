@@ -14,6 +14,10 @@
 //! instruction is present in query parameters (e.g. `lightning=`, `lno=`,
 //! `sp=`).
 //!
+//! For compatibility, the address body also accepts testnet, signet and regtest
+//! addresses. Body addresses retain their network information; consumers must
+//! validate them against the paying wallet network before use.
+//!
 //! # Standard payment instructions
 //!
 //! The following query parameters are defined in BIP 321 and handled
@@ -182,7 +186,7 @@ impl PopConfig {
 /// Parse via [`FromStr`] and serialize back with [`Display`](fmt::Display).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bip321Uri<E: ExtensionHandler = NoExtensions> {
-	address: Option<Address<NetworkChecked>>,
+	address: Option<Address<NetworkUnchecked>>,
 	amount: Option<Amount>,
 	label: Option<String>,
 	message: Option<String>,
@@ -240,14 +244,13 @@ impl<E: ExtensionHandler> Bip321Uri<E> {
 	}
 
 	/// Get the on-chain address set in the URI.
-	pub fn address(&self) -> Option<&Address<NetworkChecked>> {
+	/// Callers must validate the network before paying this address.
+	pub fn address(&self) -> Option<&Address<NetworkUnchecked>> {
 		self.address.as_ref()
 	}
 
 	/// Set the on-chain address in the URI.
 	pub fn set_address(&mut self, address: Address<NetworkUnchecked>) -> Result<(), Bip321Error> {
-		let address = address.require_network(Network::Bitcoin)
-			.map_err(|_| Bip321Error::NetworkKindMismatch { expected: NetworkKind::Main })?;
 		self.address = Some(address);
 		Ok(())
 	}
@@ -508,8 +511,6 @@ impl<E: ExtensionHandler> FromStr for Bip321Uri<E> {
 		if !address_str.is_empty() {
 			let addr = Address::from_str(address_str)
 				.map_err(|_| Bip321Error::InvalidAddress(address_str.to_string()))?;
-			let addr = addr.require_network(Network::Bitcoin)
-				.map_err(|_| Bip321Error::NetworkKindMismatch { expected: NetworkKind::Main })?;
 			uri.address = Some(addr);
 		}
 
@@ -707,7 +708,7 @@ impl<E: ExtensionHandler> Bip321Uri<E> {
 			&& self.custom.values().all(|v| v.iter().all(|s| {
 				!s.inner().chars().any(|c| c.is_lowercase())
 			}))
-			&& self.address.as_ref().map_or(true, |a| a.is_uppercasable())
+			&& self.address.as_ref().map_or(true, |a| a.assume_checked_ref().is_uppercasable())
 			&& self.bc.iter().all(|f| f.inner().is_uppercasable())
 			&& self.tb.iter().all(|f| f.inner().is_uppercasable())
 	}
@@ -734,7 +735,7 @@ impl<E: ExtensionHandler> fmt::Display for Bip321Uri<E> {
 		write!(f, "bitcoin:")?;
 
 		if let Some(addr) = &self.address {
-			write!(f, "{}", addr)?;
+			write!(f, "{}", addr.assume_checked_ref())?;
 		}
 
 		let mut query_buf = String::new();
@@ -1265,10 +1266,15 @@ mod tests {
 	// ── Network validation ──────────────────────────────────────────
 
 	#[test]
-	fn reject_testnet_address_in_body() {
-		let err = parse_no_ext("bitcoin:tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg")
-			.unwrap_err();
-		assert_eq!(err, Bip321Error::NetworkKindMismatch { expected: NetworkKind::Main });
+	fn accept_testnet_address_in_body() {
+		let input = "bitcoin:tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg?ark=tark1example&sequentia=example";
+		let uri = parse_no_ext(input).unwrap();
+		let address = uri.address().unwrap();
+		assert!(address.is_valid_for_network(Network::Testnet));
+		assert!(address.is_valid_for_network(Network::Signet));
+		assert!(!address.is_valid_for_network(Network::Bitcoin));
+		assert!(!address.is_valid_for_network(Network::Regtest));
+		assert_eq!(parse_no_ext(&uri.to_string()).unwrap(), uri);
 	}
 
 	#[cfg(feature = "lightning")]

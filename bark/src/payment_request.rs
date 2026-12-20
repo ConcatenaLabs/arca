@@ -575,7 +575,7 @@ impl Wallet {
 
 		if let Some(address) = uri.address() {
 			let details = Self::details_for_bitcoin_address(
-				address.as_unchecked(), network
+				address, network
 			);
 			options.push(details);
 		}
@@ -705,8 +705,8 @@ impl Wallet {
 			PaymentMethod::LightningAddress(_) => self.estimate_lightning_send_fee(amount).await,
 			PaymentMethod::Lnurl(_) => self.estimate_lightning_send_fee(amount).await,
 			PaymentMethod::Bitcoin(address) => {
-				let addr = address.assume_checked_ref();
-				self.estimate_send_onchain(addr, amount).await
+				let addr = address.clone().require_network(self.network().await?)?;
+				self.estimate_send_onchain(&addr, amount).await
 			},
 			PaymentMethod::Ark(_) => self.estimate_arkoor_payment_fee(amount).await,
 			PaymentMethod::OutputScript(_) => bail!("Sending to output scripts is not supported yet"),
@@ -908,6 +908,28 @@ mod test {
 		let option = Wallet::details_for_lnurl(&parsed).unwrap();
 		assert!(matches!(option.method, PaymentMethod::Lnurl(_)));
 		assert!(option.errors.is_empty());
+	}
+
+	#[test]
+	fn body_address_network_validation() {
+		let ark = ArkAddressType::Bark(dummy_ark_address(true));
+		let testnet = bitcoin::Address::from_str(
+			"tb1qghfhmd4zh7ncpmxl3qzhmq566jk8ckq4gafnmg"
+		).unwrap().require_network(Network::Testnet).unwrap();
+		for network in [Network::Bitcoin, Network::Testnet, Network::Signet, Network::Regtest] {
+			let address = bitcoin::Address::from_script(&testnet.script_pubkey(), network).unwrap();
+			let input = format!("BITCOIN:{}?ark={}&sequentia=example",
+				address.to_string().to_uppercase(), ark);
+			let uri = BarkBip321Uri::from_str(&input).unwrap();
+			assert_eq!(uri.extensions().ark()[0].inner(), &ark);
+			let body = uri.address().unwrap();
+			assert!(Wallet::details_for_bitcoin_address(body, network).errors.is_empty());
+			let wrong = if network == Network::Bitcoin { Network::Testnet } else { Network::Bitcoin };
+			let option = Wallet::details_for_bitcoin_address(body, wrong);
+			assert_eq!(option.errors, vec![PaymentMethodParsingError::NetworkMismatch]);
+			assert!(body.clone().require_network(wrong).is_err());
+			assert!(request(vec![option]).default_option().is_none());
+		}
 	}
 
 	/// The upper-cased URI must parse back to an equal URI, which only holds
