@@ -663,3 +663,50 @@ async fn a_round_ending_is_seen_whole_or_not_at_all() {
 	assert!(mixed.is_empty(), "{} of {} reads answered neither as before nor as after the round ended: {:?}", mixed.len(), reads,
 		mixed.first());
 }
+
+/// Snapshot completion and early return both leave the reader reusable.
+#[tokio::test]
+async fn holding_snapshot_commit_and_drop_leave_the_reader_reusable() {
+	let db = TestDb::new().await;
+	let c = session(&db.url).await;
+	let mut reader = db.store.reader().await.unwrap();
+	for commit in [true, false] {
+		let snapshot = reader.snapshot().await.unwrap();
+		// Establish the snapshot, including the ownership query used after
+		// the read-ahead by holding_back.
+		assert!(snapshot.served_among(&[h("snapshot key")], &[h("snapshot coin")]).await.unwrap().is_empty());
+		let modes = c.query(
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+			 AND state = 'idle in transaction' AND pid <> pg_backend_pid()", &[]).await.unwrap();
+		assert_eq!(modes[0].get::<_, i64>(0), 1);
+		if commit {
+			snapshot.end().await.unwrap();
+		} else {
+			drop(snapshot);
+		}
+		// Commit a visible write after the old snapshot has ended or been dropped.
+		let round_id: i64 = if commit { 9001 } else { 9002 };
+		let round_hash = h(&format!("snapshot round {round_id}"));
+		let connector_asset = h(&format!("snapshot connector {round_id}"));
+		c.execute("INSERT INTO round (round_id, txid, tx, state, fee_asset, fee, created_mtp, final_mtp)
+			VALUES ($1, $2, $3, 'final', $2, 1, 1700000000, 1700000000)",
+			&[&round_id, &round_hash.as_slice(), &vec![0u8]]).await.unwrap();
+		c.execute("INSERT INTO connector_output (round_id, vout, asset, value, connector_asset)
+			VALUES ($1, 0, $2, 1, $3)",
+			&[&round_id, &round_hash.as_slice(), &connector_asset.as_slice()]).await.unwrap();
+		// Flush the queued rollback before checking, without opening another transaction.
+		reader.ping().await.unwrap();
+		let idle = c.query_one(
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+			 AND state = 'idle in transaction' AND pid <> pg_backend_pid()", &[]).await.unwrap();
+		assert_eq!(idle.get::<_, i64>(0), 0);
+		// A new transaction on the very same connection sees the newly committed row.
+		let next = reader.snapshot().await.unwrap();
+		assert_eq!(next.rounds(&[round_id]).await.unwrap().len(), 1);
+		next.end().await.unwrap();
+		let idle = c.query_one(
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+			 AND state = 'idle in transaction' AND pid <> pg_backend_pid()", &[]).await.unwrap();
+		assert_eq!(idle.get::<_, i64>(0), 0);
+	}
+}

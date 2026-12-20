@@ -477,6 +477,12 @@ pub struct Reader<'a> {
 }
 
 impl Reader<'_> {
+	/// Completes a round-trip, including any rollback queued by a dropped snapshot.
+	pub async fn ping(&self) -> Result<(), StoreError> {
+		self.conn.simple_query("SELECT 1").await?;
+		Ok(())
+	}
+
 	/// Opens a read-only transaction at `REPEATABLE READ`: every read of the
 	/// [`Snapshot`] sees the store as it stood at its first statement, none
 	/// a write committed after it. Dropped unended, it is rolled back.
@@ -514,6 +520,46 @@ impl Snapshot<'_> {
 	pub async fn coin_reads(&self, ids: &[[u8; 32]]) -> Result<CoinReads, StoreError> {
 		self.counters.read_ahead.fetch_add(ids.len() as u64, std::sync::atomic::Ordering::SeqCst);
 		delegations::coin_reads_on(&self.tx, ids).await
+	}
+
+	/// [`Store::leaf`] within this snapshot.
+	pub async fn leaf(&self, leaf: &[u8; 32]) -> Result<Option<LeafRow>, StoreError> {
+		coins::leaf_on(&self.tx, leaf).await
+	}
+
+	/// [`Store::delegation`] within this snapshot.
+	pub async fn delegation(&self, leaf: &[u8; 32]) -> Result<Option<DelegationRow>, StoreError> {
+		delegations::delegation_on(&self.tx, leaf).await
+	}
+
+	/// [`Store::holder_releases`] within this snapshot.
+	pub async fn holder_releases(&self, leaf: &[u8; 32], node_hash: &[u8; 32]) -> Result<Vec<HolderReleaseRow>, StoreError> {
+		delegations::holder_releases_on(&self.tx, leaf, node_hash).await
+	}
+
+	/// [`Store::paid_send_releases`] within this snapshot.
+	pub async fn paid_send_releases(&self, leaf: &[u8; 32], node_hash: &[u8; 32]) -> Result<Vec<HolderReleaseRow>, StoreError> {
+		delegations::paid_send_releases_on(&self.tx, leaf, node_hash).await
+	}
+
+	/// [`Store::refresh_open`] within this snapshot.
+	pub async fn refresh_open(&self, leaf: &[u8; 32]) -> Result<bool, StoreError> {
+		delegations::refresh_open_on(&self.tx, leaf).await
+	}
+
+	/// [`Store::send_of_leaf`] within this snapshot.
+	pub async fn send_of_leaf(&self, leaf: &[u8; 32]) -> Result<Option<SendRow>, StoreError> {
+		lightning::send_of_leaf_on(&self.tx, leaf).await
+	}
+
+	/// The spending read, including inconsistent rows that must return a database error.
+	pub(crate) async fn spent_by(&self, leaf_id: &[u8; 32]) -> Result<SpentBy, StoreError> {
+		delegations::spent_by_on(&self.tx, leaf_id).await
+	}
+
+	/// Coins served to these keys within this snapshot.
+	pub async fn served_among(&self, keys: &[[u8; 32]], ids: &[[u8; 32]]) -> Result<Vec<[u8; 32]>, StoreError> {
+		reserving::served_among_on(&self.tx, keys, ids).await
 	}
 
 	/// Ends the snapshot.

@@ -290,27 +290,7 @@ impl Store {
 	/// outputs; or something else; or nothing.
 	pub async fn spent_by(&self, leaf_id: &[u8; 32]) -> Result<SpentBy, StoreError> {
 		let conn = self.conn().await?;
-		let t = conn.query_opt(
-			"SELECT ti.transfer_id FROM transfer_input ti JOIN transfer t USING (transfer_id)
-			 WHERE ti.leaf_id = $1 AND (t.state = 'signed'
-			   OR EXISTS (SELECT 1 FROM order_fill f WHERE f.transfer_id = ti.transfer_id AND f.signature IS NOT NULL))
-			 UNION
-			 SELECT f.transfer_id FROM order_fill f WHERE f.order_leaf = $1 AND f.signature IS NOT NULL",
-			&[&&leaf_id[..]]).await?;
-		if let Some(t) = t {
-			let transfer_id = array32(t.get(0), "transfer id")?;
-			let rows = conn.query(
-				"SELECT o.leaf_id, l.owner_key FROM transfer_output o JOIN leaf l USING (leaf_id) WHERE o.transfer_id = $1 ORDER BY o.idx",
-				&[&&transfer_id[..]]).await?;
-			let outputs = rows.iter().map(|r| Ok((array32(r.get(0), "leaf id")?, array32(r.get(1), "owner key")?)))
-				.collect::<Result<Vec<_>, StoreError>>()?;
-			return Ok(SpentBy::Reassignment { transfer_id, outputs });
-		}
-		let r = conn.query_opt("SELECT state::TEXT FROM leaf WHERE leaf_id = $1", &[&&leaf_id[..]]).await?;
-		Ok(match r.map(|r| r.get::<_, String>(0)) {
-			Some(s) if s == "spent" => SpentBy::Other,
-			_ => SpentBy::Nothing,
-		})
+		spent_by_on(&**conn, leaf_id).await
 	}
 
 	/// The releases `leaf_id`'s holder signed of the lowest node whose
@@ -549,4 +529,29 @@ pub(crate) async fn refresh_open_on(conn: &(impl GenericClient + Sync), leaf_id:
 		 WHERE pi.leaf_id = $1 AND pi.active AND p.state IN ('pending', 'issued'))",
 		&[&&leaf_id[..]]).await?;
 	Ok(r.get(0))
+}
+
+/// The ordinary spending read on a connection or snapshot.
+pub(super) async fn spent_by_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<SpentBy, StoreError> {
+	let t = conn.query_opt(
+		"SELECT ti.transfer_id FROM transfer_input ti JOIN transfer t USING (transfer_id)
+		 WHERE ti.leaf_id = $1 AND (t.state = 'signed'
+		   OR EXISTS (SELECT 1 FROM order_fill f WHERE f.transfer_id = ti.transfer_id AND f.signature IS NOT NULL))
+		 UNION
+		 SELECT f.transfer_id FROM order_fill f WHERE f.order_leaf = $1 AND f.signature IS NOT NULL",
+		&[&&leaf_id[..]]).await?;
+	if let Some(t) = t {
+		let transfer_id = array32(t.get(0), "transfer id")?;
+		let rows = conn.query(
+			"SELECT o.leaf_id, l.owner_key FROM transfer_output o JOIN leaf l USING (leaf_id) WHERE o.transfer_id = $1 ORDER BY o.idx",
+			&[&&transfer_id[..]]).await?;
+		let outputs = rows.iter().map(|r| Ok((array32(r.get(0), "leaf id")?, array32(r.get(1), "owner key")?)))
+			.collect::<Result<Vec<_>, StoreError>>()?;
+		return Ok(SpentBy::Reassignment { transfer_id, outputs });
+	}
+	let r = conn.query_opt("SELECT state::TEXT FROM leaf WHERE leaf_id = $1", &[&&leaf_id[..]]).await?;
+	Ok(match r.map(|r| r.get::<_, String>(0)) {
+		Some(s) if s == "spent" => SpentBy::Other,
+		_ => SpentBy::Nothing,
+	})
 }
