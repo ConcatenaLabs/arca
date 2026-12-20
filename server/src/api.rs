@@ -22,6 +22,17 @@ pub struct ErrorDetail {
 	pub message: String,
 }
 
+/// One entry of a batched read's answer (`trees`, `participation_statuses`):
+/// exactly what the call made alone answers for that item, its answer or its
+/// refusal (an [`ErrorBody`], `{"error": …}`), so an item the server refuses
+/// fails its own entry alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Each<T> {
+	Refused(ErrorBody),
+	Answered(Box<T>),
+}
+
 /// Every code a refusal carries (`ErrorDetail::code`), each answered with
 /// the status `crate::http::status_of` gives it: a 4xx says the request was
 /// not taken, and nothing it asked for was done; a 5xx (`internal`,
@@ -249,6 +260,11 @@ pub struct Info {
 	/// whose wallets read each key's mailbox with `mailbox_read`.
 	#[serde(default)]
 	pub mailbox_reads: u32,
+	/// The most items one `trees` or `participation_statuses` names; 0 for a
+	/// server without them, whose wallets ask for each item alone (`tree`,
+	/// `participation_status`), as they do when one answers them 404.
+	#[serde(default)]
+	pub batched_reads: u32,
 	/// What `leaf_data` reads past a settled cursor (`since`) take; zeros
 	/// for a server without such reads, whose wallets read every leaf served
 	/// to their mailbox key from the first page to catch up.
@@ -2508,6 +2524,29 @@ pub struct ParticipationStatusRequest {
 	pub participation_id: String,
 }
 
+/// `POST /v1/participation_statuses`: how several participations stand at
+/// once, each named by its id as `participation_status` names it, at most
+/// `info.batched_reads` of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticipationStatusesRequest {
+	pub ids: Vec<String>,
+}
+
+/// The answer to a [`ParticipationStatusesRequest`]: for each id, in the
+/// order asked, what `participation_status` answers for it alone ([`Each`]).
+/// Entries are serialized from the first id until they reach the answer's
+/// bound on bytes (`crate::http::BATCHED_READ_BYTES`), the first always
+/// answered, or until the ids the reads' tokens taken for it pay for are
+/// read; the answer stops before the entry that would pass either bound.
+/// The ids left out, that entry's among them (it may have been read), are
+/// asked for again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticipationStatuses {
+	pub statuses: Vec<Each<ParticipationStatus>>,
+}
+
 /// A participation: `pending` until a round takes it, `issued` once it is in
 /// a round, `released` once its forfeits are in and its preimage handed over,
 /// `void` if it will not run, `expired` if its forfeits did not come within a
@@ -2609,6 +2648,28 @@ pub struct ParticipationOutputStatus {
 pub struct TreeRequest {
 	pub txid: String,
 	pub vout: u32,
+}
+
+/// `POST /v1/trees`: the published trees of several batches at once, each
+/// named as `tree` names it, at most `info.batched_reads` of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreesRequest {
+	pub batches: Vec<TreeRequest>,
+}
+
+/// The answer to a [`TreesRequest`]: for each batch, in the order asked,
+/// what `tree` answers for it alone ([`Each`]). Entries are serialized from
+/// the first batch until they reach the answer's bound on bytes
+/// (`crate::http::BATCHED_READ_BYTES`), the first always answered, or until
+/// the batches the reads' tokens taken for it pay for are read; the answer
+/// stops before the entry that would pass either bound. The batches left
+/// out, that entry's among them (it may have been read), are asked for
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trees {
+	pub trees: Vec<Each<PublishedTree>>,
 }
 
 /// A batch as the operator publishes it: its kind and everything its builder

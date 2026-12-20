@@ -597,7 +597,7 @@ fn scan_too_large(e: &RpcError) -> bool {
 /// makes of the request: a gateway or a proxy restarting or out of upstream
 /// slots (5xx), a rate limit (429), a request that ran out of time (408), a
 /// credential refused while a restarted node's cookie is read again (401).
-fn transient_status(status: i32) -> bool {
+pub(crate) fn transient_status(status: i32) -> bool {
 	status >= 500 || matches!(status, 401 | 408 | 429)
 }
 
