@@ -2007,15 +2007,16 @@ impl Wallet {
 	}
 
 	/// The reach of a check of `coin`'s path for a final spend that cut it
-	/// ([`Self::final_cut`]): the coin's exit window of blocks
-	/// ([`exit_window_blocks`]), and the spenders where its path stands now
-	/// names ([`Self::named_spenders`]).
-	fn reach_of(&self, coin: &ValidCoin) -> Result<Reach, Error> {
+	/// ([`Self::final_cut_in`]): `blocks` of the chain from where each search
+	/// starts (the coin's exit window, [`exit_window_blocks`]), or every block
+	/// to the tip without them; and the spenders where its path stands now
+	/// names ([`Self::named_spenders`]), read by their ids in either.
+	fn reach_of(&self, coin: &ValidCoin, blocks: Option<u64>) -> Result<Reach, Error> {
 		let mut path = vec![];
 		Self::path_outputs(coin, &mut path);
 		let at = self.chain.locate(&path)?;
 		let named = self.named_spenders(&path, &at, &coin.roots())?;
-		Ok(Reach { blocks: Some(exit_window_blocks(coin)), named, short: Cell::new(false) })
+		Ok(Reach { blocks, named, short: Cell::new(false) })
 	}
 
 	/// Whether a spend that is no step of `coin`'s exit, and is final, has cut
@@ -2023,27 +2024,43 @@ impl Wallet {
 	/// ([`Self::swept`]), or another spend the operator co-signed of a coin it
 	/// rests on ([`Self::paid_elsewhere`]). While it has, the coin is lost,
 	/// whatever round it rests on stands; a rollback that leaves that spend
-	/// not final makes it the wallet's again. Read as [`Self::final_cut`]
-	/// reads it: a spend it did not read is no cut.
+	/// not final makes it the wallet's again.
+	///
+	/// This is what decides whether a lost coin is the wallet's again (a
+	/// round or a board it rests on final in the chain again), so it reads
+	/// the whole answer, as an exit does: nothing while every output the coin
+	/// rests on stands; a spend the path names where it stands now (a board's
+	/// conversion into the coin's leaf, a checkpoint of it) by its id, no
+	/// block read ([`Self::named_spenders`]); any other in every block from
+	/// where it can be to the tip, never within a window of them alone
+	/// ([`Self::final_cut`]). A search cut short would be held a cut: a coin
+	/// is never made spendable again past a spend the wallet did not read.
 	pub(crate) fn cut_by_final_spend(&self, coin: &ValidCoin) -> Result<bool, Error> {
-		Ok(self.final_cut(coin)?.cut)
+		let cut = self.final_cut_in(coin, None)?;
+		Ok(cut.cut || cut.short)
 	}
 
-	/// [`Self::cut_by_final_spend`], and whether its search was cut short.
-	/// Nothing is read while every output the coin rests on on the chain
-	/// stands ([`ValidCoin::roots`]); a spend the path names where it stands
-	/// now (a board's conversion into the coin's leaf, a checkpoint of it) is
-	/// read by its id ([`Self::named_spenders`]); any other is looked for in
-	/// the coin's exit window of blocks from where it can be
-	/// ([`exit_window_blocks`]), never every block to the tip. A search that
-	/// stops there, below the tip, says so (`short`), and the spend above
+	/// [`Self::cut_by_final_spend`] as a mailbox read asks it, and whether its
+	/// search was cut short. Nothing is read while every output the coin rests
+	/// on on the chain stands ([`ValidCoin::roots`]); a spend the path names
+	/// where it stands now is read by its id ([`Self::named_spenders`]); any
+	/// other is looked for in the coin's exit window of blocks from where it
+	/// can be ([`exit_window_blocks`]), never every block to the tip. A search
+	/// that stops there, below the tip, says so (`short`), and the spend above
 	/// those blocks it did not read is not called a cut: a final cut is only
-	/// ever one the wallet saw.
+	/// ever one the wallet saw. A coin kept so is held out of every spend and
+	/// its exit, which reads to the tip, taken at once.
 	pub(crate) fn final_cut(&self, coin: &ValidCoin) -> Result<Cut, Error> {
+		self.final_cut_in(coin, Some(exit_window_blocks(coin)))
+	}
+
+	/// [`Self::final_cut`], each search reading at most `blocks` blocks, or to
+	/// the tip without them ([`Self::reach_of`]).
+	fn final_cut_in(&self, coin: &ValidCoin, blocks: Option<u64>) -> Result<Cut, Error> {
 		if self.chain.descendants_from(&coin.roots(), 0)?.is_none() {
 			return Ok(Cut::default());
 		}
-		let reach = self.reach_of(coin)?;
+		let reach = self.reach_of(coin, blocks)?;
 		let mut cut = false;
 		if let Some((_, by)) = self.swept_in(coin, &reach)? {
 			cut = self.chain.finality(&by)?.is_final();

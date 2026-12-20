@@ -890,7 +890,7 @@ impl Wallet {
 	/// against the chain as of its expiry, as any leaf read again, and left
 	/// lost when a final sweep or another spend has cut its path. Whether the
 	/// wallet holds it now.
-	fn revive_step_leaf(&mut self, leaf: &str, round: &str) -> Result<bool, Error> {
+	pub(crate) fn revive_step_leaf(&mut self, leaf: &str, round: &str) -> Result<bool, Error> {
 		let Some(c) = self.store.coin(leaf)? else { return Ok(false) };
 		if matches!(c.state.as_str(), "live" | "pending") {
 			return Ok(true);

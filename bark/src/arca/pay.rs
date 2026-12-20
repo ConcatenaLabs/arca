@@ -2474,7 +2474,8 @@ impl Wallet {
 		// nothing left to take home. That spend is read where the path names
 		// it, or looked for within the coin's exit window of blocks
 		// ([`Wallet::final_cut`]); one the search did not reach is no cut,
-		// and the coin is kept and taken home, its note saying so.
+		// and the coin is kept and taken home, its note saying so, held
+		// out of every spend until its exit is done (below).
 		let mut answer = false;
 		let mut cut_short = false;
 		if let Some(e) = &boards_spent && !home && !late && !due {
@@ -2537,6 +2538,23 @@ impl Wallet {
 			(true, false) => super::lock::LOCK_IN,
 			(true, true) => super::lock::LOCK_OUT,
 			_ => state,
+		};
+		// A coin whose check for a final cut stopped at its exit window
+		// (`cut_short`) may rest on a path a spend above those blocks has
+		// cut: it is never held spendable. It is kept as the exit taken at
+		// once below holds it, `exiting`, in the same write that keeps it, so
+		// should that exit fail (the node not answering, say) or the wallet
+		// stop before it, `sync` moves the exit on ([`Wallet::progress_exits`]),
+		// reading the chain to the tip, until it brings the coin home or
+		// holds it lost; it is never `live` meanwhile. A lock is held
+		// apart already, its lineage watched; a leaf received under a hash is
+		// held `receiving`, as a round's are, so no exit brings it on the
+		// chain before the wallet holds the hash's preimage, and the lineage
+		// watch takes it home from there.
+		let state = match state {
+			s if !cut_short || s == super::lock::LOCK_IN || s == super::lock::LOCK_OUT => s,
+			_ if matches!(htlc_of(&record), Some(arca_covenant::HtlcDirection::Receive)) => "receiving",
+			_ => "exiting",
 		};
 		// A coin received out of round from an operator with no keeper rests
 		// on the operator's machine alone until it is refreshed.
@@ -2610,7 +2628,8 @@ impl Wallet {
 				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default(),
 				if cut_short {
 					format!("; a spend that could have cut its path was looked for within its exit window of {} blocks from where the \
-						path is on the chain, not above them: the wallet calls it lost only for a spend it has seen, and its exit looks again",
+						path is on the chain, not above them: the wallet calls it lost only for a spend it has seen, holds it out of every \
+						spend meanwhile, and its exit, which sync moves on until it is done, looks to the tip",
 						super::exit::exit_window_blocks(&a.valid))
 				} else {
 					String::new()
@@ -12839,11 +12858,15 @@ mod tests {
 
 		/// A node holding a chain of blocks `0..=TIP`, which counts every
 		/// request by method and keeps the highest height of a block any
-		/// request named (by its height or its hash).
+		/// request named (by its height or its hash). It serves no block
+		/// above `serves_to` (by default all of them): such a request fails
+		/// as a node that is not ready to answer fails it, an answer no view
+		/// keeps (-28, warming up).
 		struct Node {
 			url: String,
 			asked: Arc<Mutex<HashMap<String, u64>>>,
 			top_read: Arc<AtomicU64>,
+			serves_to: Arc<AtomicU64>,
 		}
 
 		impl Node {
@@ -12858,6 +12881,11 @@ mod tests {
 
 			fn top_read(&self) -> u64 {
 				self.top_read.load(Ordering::SeqCst)
+			}
+
+			/// Serves no block above `height` from now on.
+			fn serve_to(&self, height: u64) {
+				self.serves_to.store(height, Ordering::SeqCst);
 			}
 		}
 
@@ -12938,12 +12966,21 @@ mod tests {
 			let tip_hash = hashes[TIP as usize].to_string();
 			let asked = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
 			let top_read = Arc::new(AtomicU64::new(0));
-			let (asked_srv, top_srv) = (asked.clone(), top_read.clone());
+			let serves_to = Arc::new(AtomicU64::new(u64::MAX));
+			let (asked_srv, top_srv, serves_srv) = (asked.clone(), top_read.clone(), serves_to.clone());
 			let answer = move |call: &Value| -> Value {
 				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or("").to_string());
 				*asked_srv.lock().unwrap().entry(method.clone()).or_default() += 1;
 				let p = &call["params"];
 				let not_found = |code: i64, message: &str| json!({"id": id, "result": null, "error": {"code": code, "message": message}});
+				let named = match method.as_str() {
+					"getblockhash" => p[0].as_u64(),
+					"getblock" => p[0].as_str().and_then(|h| height_of.get(h).copied()),
+					_ => None,
+				};
+				if named.is_some_and(|h| h > serves_srv.load(Ordering::SeqCst)) {
+					return not_found(-28, "Loading block index...");
+				}
 				let result = match method.as_str() {
 					"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": TIP, "headers": TIP, "bestblockhash": tip_hash,
 						"mediantime": time_of[TIP as usize], "initialblockdownload": false}),
@@ -13035,7 +13072,7 @@ mod tests {
 						out.len(), out);
 				}
 			});
-			Node { url, asked, top_read }
+			Node { url, asked, top_read, serves_to }
 		}
 
 		/// A sender's board at `BOARD_AT`, and a transfer out of round from it
@@ -13058,6 +13095,11 @@ mod tests {
 		}
 
 		fn paid(owner: XOnlyPublicKey, nonce: [u8; 32], mailbox: XOnlyPublicKey) -> Paid {
+			paid_with(owner, nonce, mailbox, None)
+		}
+
+		/// [`paid`], to a leaf under `htlc` when given.
+		fn paid_with(owner: XOnlyPublicKey, nonce: [u8; 32], mailbox: XOnlyPublicKey, htlc: Option<arca_covenant::HtlcTerms>) -> Paid {
 			let secp = Secp256k1::new();
 			let op_key = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
 			let op = op_key.x_only_public_key().0;
@@ -13078,7 +13120,7 @@ mod tests {
 			};
 			let leaf = NewLeaf {
 				lock: None, v2: false, owner, owner_nonce: nonce, creator_nonce: [0xe2; 32],
-				exit_delay: RelativeTime::from_units(254).unwrap(), htlc: None, landing: None,
+				exit_delay: RelativeTime::from_units(254).unwrap(), htlc, landing: None,
 			};
 			let (_, records) = build_signed_transfer(&[(&board, &board_tx, 99_000, &sender)], &[(asset, 98_000, leaf, mailbox)], &op_key,
 				genesis.block_hash());
@@ -13251,7 +13293,8 @@ mod tests {
 		/// of the path, final: beyond the exit window. The search reads the
 		/// window's blocks and stops there, never the rest to the tip; it says
 		/// it was cut short, and calls nothing a cut. The whole search an exit
-		/// makes still finds the spend.
+		/// makes still finds the spend, and so does the check that decides a
+		/// revival, which reads to the tip and calls it a cut.
 		#[test]
 		fn a_competing_spend_past_the_window_is_cut_short_not_called_a_cut() {
 			let p = coin();
@@ -13263,9 +13306,10 @@ mod tests {
 			assert_eq!(w.final_cut(&p.coin).unwrap(), Cut { cut: false, short: true });
 			assert_eq!(n.top_read(), BOARD_AT + window - 1, "the window's blocks are read, none above them");
 			assert!(n.asked("getblock") <= window, "{} blocks read for a window of {}", n.asked("getblock"), window);
-			assert!(!w.cut_by_final_spend(&p.coin).unwrap());
 			let (_, by) = w.paid_elsewhere(&p.coin).unwrap().expect("the whole search finds the spend");
 			assert_eq!(by, forfeit.txid());
+			assert!(w.cut_by_final_spend(&p.coin).unwrap(), "the revival check reads past the window, and the spend there cuts the path");
+			assert!(n.top_read() >= 5_000, "read up to {}", n.top_read());
 		}
 
 		const BATCH_MOST_780: u64 = crate::arca::chain::BATCH_MOST as u64;
@@ -13287,7 +13331,7 @@ mod tests {
 			let conv = spend(&[p.board_at, OutPoint::new(fee.txid(), 0)], vec![p.leaf.clone()]);
 			let _serial = crate::arca::chain::gap_serial();
 			let n = node(&p.genesis, vec![(99, fee), (BOARD_AT, p.board_tx.clone()), (3_900, conv)], true, p.asset);
-			let (mut w, out) = read(&p, &n, owner, nonce);
+			let (w, out) = read(&p, &n, owner, nonce);
 			let note = out["note"].as_str().unwrap_or("");
 			assert!(note.contains("takes it home at once"), "{}", out);
 			assert!(!note.contains("exit window"), "nothing was cut short: {}", out);
@@ -13295,7 +13339,10 @@ mod tests {
 			// where the operator names its transaction.
 			assert_eq!(n.asked("getblock"), 0, "the mailbox read reads no block: {:?}; {}", n.asked.lock().unwrap(), out);
 			assert!(n.asked("getblockhash") <= 1 && n.top_read() <= BOARD_AT, "{:?} up to {}", n.asked.lock().unwrap(), n.top_read());
+			// The check that decides a revival, which reads to the tip what it
+			// does not read by id, finds the conversion by its id: no block.
 			assert!(!w.cut_by_final_spend(&p.coin).unwrap());
+			assert_eq!(n.asked("getblock"), 0, "the revival check reads no block for a spend the path names: {:?}", n.asked.lock().unwrap());
 		}
 
 		/// The coin read from the mailbox, its board spent 4,900 blocks above
@@ -13343,6 +13390,144 @@ mod tests {
 			assert!(e.contains("a final spend that is no step of the coin's path has cut it"), "{}", e);
 			assert!(w.store.coin(&p.id).unwrap().is_none());
 			assert!(n.top_read() < 300 + BATCH_MOST_780, "read up to {}", n.top_read());
+		}
+
+		/// The coin read from the mailbox, its board spent 4,900 blocks above
+		/// it by a final spend beyond its exit window, held lost once its exit
+		/// found that spend: when a round or board it rests on is final again,
+		/// the check that decides whether it is the wallet's again reads the
+		/// chain to the tip, not the window alone, finds the spend, and leaves
+		/// it lost. A search cut short at the window would have found nothing,
+		/// and made it live.
+		#[test]
+		fn a_coin_cut_past_its_window_is_never_revived() {
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let nonce = [0xc4; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let p = paid(owner, nonce, mailbox);
+			let forfeit = spend(&[p.board_at], vec![elsewhere(p.asset, 99_000, 0x3a)]);
+			let _serial = crate::arca::chain::gap_serial();
+			let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone()), (5_000, forfeit.clone())], true, p.asset);
+			let (mut w, out) = read(&p, &n, owner, nonce);
+			assert_eq!(w.store.coin(&p.id).unwrap().unwrap().state, "lost", "{}", out);
+			// The window alone finds nothing: what a revival must not go by.
+			assert_eq!(w.final_cut(&p.coin).unwrap(), Cut { cut: false, short: true });
+			assert!(w.cut_by_final_spend(&p.coin).unwrap());
+			assert!(!w.revive_step_leaf(&p.id, &"ab".repeat(32)).unwrap(), "a coin a final spend cut is not the wallet's again");
+			let c = w.store.coin(&p.id).unwrap().unwrap();
+			assert_eq!(c.state, "lost", "{}", c.note);
+			assert!(c.note.contains(&forfeit.txid().to_string()), "{}", c.note);
+			assert!(w.store.coins_in("live").unwrap().is_empty());
+		}
+
+		/// The coin read from the mailbox, its board spent beyond its exit
+		/// window by a final spend, the node serving the window's blocks and
+		/// none above them: the exit taken at once, which reads to the tip,
+		/// fails. The coin was kept `exiting`, in the write that kept it, and
+		/// stays so, out of every spend, while its exit fails; once the node
+		/// answers, `sync`'s exit step finds the spend final and holds it lost.
+		/// It is never `live`.
+		#[test]
+		fn a_mailbox_coin_cut_short_whose_exit_fails_is_never_live() {
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let nonce = [0xc5; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let p = paid(owner, nonce, mailbox);
+			let forfeit = spend(&[p.board_at], vec![elsewhere(p.asset, 99_000, 0x3b)]);
+			let _serial = crate::arca::chain::gap_serial();
+			let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone()), (5_000, forfeit.clone())], true, p.asset);
+			n.serve_to(BOARD_AT + exit_window_blocks(&p.coin) - 1);
+			let (mut w, out) = read(&p, &n, owner, nonce);
+			assert!(out["exit"]["error"].as_str().is_some_and(|e| e.contains("Loading block index")), "the exit fails: {}", out);
+			assert_eq!(out["state"], json!("exiting"), "{}", out);
+			let held = |w: &Wallet| {
+				let c = w.store.coin(&p.id).unwrap().expect("the coin is kept");
+				assert!(w.store.coins_in("live").unwrap().iter().all(|l| l.leaf_id != p.id), "never live");
+				c
+			};
+			let c = held(&w);
+			assert_eq!(c.state, "exiting");
+			assert!(c.note.contains("exit window") && c.note.contains("holds it out of every spend"), "{}", c.note);
+			// `sync`'s exit step, the node still failing: the coin waits.
+			let again = w.progress_exits().unwrap();
+			assert!(again.iter().any(|v| v["leaf_id"] == json!(p.id) && v["error"].is_string()), "{:?}", again);
+			assert_eq!(held(&w).state, "exiting");
+			// The node answers, at the next `sync`: the exit reads to the tip,
+			// and the spend there, final, has the coin lost.
+			n.serve_to(u64::MAX);
+			crate::arca::chain::gap();
+			w.chain.new_command();
+			let done = w.progress_exits().unwrap();
+			let c = held(&w);
+			assert_eq!(c.state, "lost", "{:?}", done);
+			assert!(c.note.contains(&forfeit.txid().to_string()) && c.note.contains("that spend is final"), "{}", c.note);
+		}
+
+		/// The wallet stopping between the write that keeps a coin cut short
+		/// and the exit taken at once: the coin is `exiting` already, and the
+		/// next `sync`'s exit step takes that exit, which finds the spend
+		/// beyond the window and holds the coin lost.
+		#[test]
+		fn a_mailbox_coin_cut_short_is_kept_exiting_before_its_exit_runs() {
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let nonce = [0xc6; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let p = paid(owner, nonce, mailbox);
+			let forfeit = spend(&[p.board_at], vec![elsewhere(p.asset, 99_000, 0x3c)]);
+			let _serial = crate::arca::chain::gap_serial();
+			let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone()), (5_000, forfeit.clone())], true, p.asset);
+			let mut w = wallet(&p, &n, owner, nonce);
+			let mut prepared = w.prepare_coin_as(&p.bytes, &p.id, "mailbox", false).unwrap();
+			w.store.atomically(|s| Wallet::commit_accepted_coin(s, &mut prepared)).unwrap();
+			drop(prepared);
+			let c = w.store.coin(&p.id).unwrap().expect("the coin is kept");
+			assert_eq!(c.state, "exiting", "{}", c.note);
+			assert!(w.store.coins_in("live").unwrap().is_empty());
+			w.progress_exits().unwrap();
+			let c = w.store.coin(&p.id).unwrap().unwrap();
+			assert_eq!(c.state, "lost", "{}", c.note);
+			assert!(c.note.contains(&forfeit.txid().to_string()), "{}", c.note);
+		}
+
+		/// A leaf received under a hash the wallet did not make, read from the
+		/// mailbox, its board spent beyond its exit window: kept `receiving`,
+		/// as a round's received leaves are, never `live`. Its exit, taken at
+		/// once, is refused while the wallet does not hold the preimage (no
+		/// leaf brought on the chain with nothing to claim it by), and the
+		/// coin waits so, out of every spend.
+		#[test]
+		fn a_received_leaf_cut_short_waits_for_its_preimage_never_live() {
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let nonce = [0xc7; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let hash = arca_covenant::script::sha256(&[0x77; 32]);
+			let terms = arca_covenant::HtlcTerms {
+				direction: arca_covenant::HtlcDirection::Receive,
+				payment_hash: hash,
+				timeout: arca_covenant::MedianTime::from_consensus(1_900_000_000).unwrap(),
+				operator_delay: RelativeTime::from_units(100).unwrap(),
+			};
+			let p = paid_with(owner, nonce, mailbox, Some(terms));
+			let forfeit = spend(&[p.board_at], vec![elsewhere(p.asset, 99_000, 0x3d)]);
+			let _serial = crate::arca::chain::gap_serial();
+			let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone()), (5_000, forfeit)], true, p.asset);
+			let mut w = wallet(&p, &n, owner, nonce);
+			w.set_receive(&hex(&hash), json!({"state": "issuing", "hash_given": true, "preimage": null, "nonce": hex(&nonce)})).unwrap();
+			let out = w.accept_coin(&p.bytes, &p.id, "mailbox").unwrap();
+			assert!(out["exit"]["error"].as_str().is_some_and(|e| e.contains("preimage")), "the exit waits for the preimage: {}", out);
+			let c = w.store.coin(&p.id).unwrap().expect("the coin is kept");
+			assert_eq!(c.state, "receiving", "{}", out);
+			assert!(c.note.contains("exit window"), "{}", c.note);
+			assert!(w.store.coins_in("live").unwrap().is_empty());
+			assert!(w.awaiting_preimage().unwrap().contains(&p.id));
 		}
 
 		/// The wallet of these tests, on `n`'s chain, its operator naming the
