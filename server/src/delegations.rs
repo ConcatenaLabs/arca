@@ -145,65 +145,92 @@ pub fn check(coin: &ValidCoin, chain: Chain, outputs: &[ExplicitOutput], leaves:
 pub struct Reads<'a> {
 	store: &'a Store,
 	ahead: Option<&'a CoinReads>,
+	snapshot: Option<&'a crate::store::Snapshot<'a>>,
 }
 
 impl<'a> Reads<'a> {
 	/// Reads of `store`, a coin at a time.
 	pub fn of(store: &'a Store) -> Reads<'a> {
-		Reads { store, ahead: None }
+		Reads { store, ahead: None, snapshot: None }
 	}
 
 	/// Reads from `ahead`, and of `store` for what it does not hold.
 	pub fn ahead(store: &'a Store, ahead: &'a CoinReads) -> Reads<'a> {
-		Reads { store, ahead: Some(ahead) }
+		Reads { store, ahead: Some(ahead), snapshot: None }
+	}
+
+	/// Read-ahead with every cache miss served by the same database snapshot.
+	pub(crate) fn snapshot(store: &'a Store, ahead: &'a CoinReads, snapshot: &'a crate::store::Snapshot<'a>) -> Self {
+		Reads { store, ahead: Some(ahead), snapshot: Some(snapshot) }
 	}
 
 	async fn spent_by(&self, leaf: &[u8; 32]) -> Result<SpentBy, StoreError> {
 		match self.ahead.and_then(|a| a.spent_by(leaf)) {
 			Some(r) => r,
-			None => self.store.spent_by(leaf).await,
+			None => match self.snapshot {
+				Some(snapshot) => snapshot.spent_by(leaf).await,
+				None => self.store.spent_by(leaf).await,
+			},
 		}
 	}
 
 	async fn delegation(&self, leaf: &[u8; 32]) -> Result<Option<DelegationRow>, StoreError> {
 		match self.ahead.and_then(|a| a.delegation(leaf)) {
 			Some(r) => r,
-			None => self.store.delegation(leaf).await,
+			None => match self.snapshot {
+				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.delegation(leaf).expect("requested coin read"),
+				None => self.store.delegation(leaf).await,
+			},
 		}
 	}
 
 	async fn leaf(&self, leaf: &[u8; 32]) -> Result<Option<LeafRow>, StoreError> {
 		match self.ahead.and_then(|a| a.leaf(leaf)) {
 			Some(r) => r,
-			None => self.store.leaf(leaf).await,
+			None => match self.snapshot {
+				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.leaf(leaf).expect("requested coin read"),
+				None => self.store.leaf(leaf).await,
+			},
 		}
 	}
 
 	async fn holder_releases(&self, leaf: &[u8; 32], node_hash: &[u8; 32]) -> Result<Vec<HolderReleaseRow>, StoreError> {
 		match self.ahead.and_then(|a| a.holder_releases(leaf, node_hash)) {
 			Some(r) => r,
-			None => self.store.holder_releases(leaf, node_hash).await,
+			None => match self.snapshot {
+				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.holder_releases(leaf, node_hash).expect("requested coin read"),
+				None => self.store.holder_releases(leaf, node_hash).await,
+			},
 		}
 	}
 
 	async fn paid_send_releases(&self, leaf: &[u8; 32], node_hash: &[u8; 32]) -> Result<Vec<HolderReleaseRow>, StoreError> {
 		match self.ahead.and_then(|a| a.paid_send_releases(leaf, node_hash)) {
 			Some(r) => r,
-			None => self.store.paid_send_releases(leaf, node_hash).await,
+			None => match self.snapshot {
+				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.paid_send_releases(leaf, node_hash).expect("requested coin read"),
+				None => self.store.paid_send_releases(leaf, node_hash).await,
+			},
 		}
 	}
 
 	async fn refresh_open(&self, leaf: &[u8; 32]) -> Result<bool, StoreError> {
 		match self.ahead.and_then(|a| a.refresh_open(leaf)) {
 			Some(r) => Ok(r),
-			None => self.store.refresh_open(leaf).await,
+			None => match self.snapshot {
+				Some(snapshot) => Ok(snapshot.coin_reads(&[*leaf]).await?.refresh_open(leaf).expect("requested coin read")),
+				None => self.store.refresh_open(leaf).await,
+			},
 		}
 	}
 
 	async fn send_of_leaf(&self, leaf: &[u8; 32]) -> Result<Option<SendRow>, StoreError> {
 		match self.ahead.and_then(|a| a.send_of_leaf(leaf)) {
 			Some(r) => r,
-			None => self.store.send_of_leaf(leaf).await,
+			None => match self.snapshot {
+				Some(snapshot) => snapshot.coin_reads(&[*leaf]).await?.send_of_leaf(leaf).expect("requested coin read"),
+				None => self.store.send_of_leaf(leaf).await,
+			},
 		}
 	}
 }

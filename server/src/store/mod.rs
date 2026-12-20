@@ -516,6 +516,16 @@ impl Snapshot<'_> {
 		delegations::coin_reads_on(&self.tx, ids).await
 	}
 
+	/// The spending read, including inconsistent rows that must return a database error.
+	pub(crate) async fn spent_by(&self, leaf_id: &[u8; 32]) -> Result<SpentBy, StoreError> {
+		delegations::spent_by_on(&self.tx, leaf_id).await
+	}
+
+	/// Coins served to these keys within this snapshot.
+	pub async fn served_among(&self, keys: &[[u8; 32]], ids: &[[u8; 32]]) -> Result<Vec<[u8; 32]>, StoreError> {
+		reserving::served_among_on(&self.tx, keys, ids).await
+	}
+
 	/// Ends the snapshot.
 	pub async fn end(self) -> Result<(), StoreError> {
 		Ok(self.tx.commit().await?)

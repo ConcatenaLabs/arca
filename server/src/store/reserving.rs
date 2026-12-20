@@ -118,15 +118,7 @@ impl Store {
 			return Ok(vec![]);
 		}
 		let conn = self.conn().await?;
-		let keys: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
-		let ids: Vec<&[u8]> = ids.iter().map(|i| &i[..]).collect();
-		let rows = conn.query(
-			"SELECT l.leaf_id FROM leaf l WHERE l.leaf_id = ANY($2) AND (l.owner_key = ANY($1)
-			   OR l.owner_key IN (SELECT owner_key FROM leaf_mailbox WHERE mailbox_key = ANY($1))
-			   OR l.leaf_id IN (SELECT leaf_id FROM transfer_output WHERE mailbox_key = ANY($1)))",
-			&[&keys, &ids],
-		).await?;
-		rows.iter().map(|r| array32(r.get(0), "leaf id")).collect()
+		served_among_on(&**conn, keys, ids).await
 	}
 
 	/// The round whose batch output a round leaf `id` lies at, with that
@@ -491,4 +483,19 @@ async fn served_rows(conn: &tokio_postgres::Client, rows: &[tokio_postgres::Row]
 		out.push(ServedLeaf { seq, leaf, batch, board, made_by, transfers, participations, forfeits });
 	}
 	Ok(out)
+}
+
+pub(super) async fn served_among_on(conn: &(impl tokio_postgres::GenericClient + Sync), keys: &[[u8; 32]], ids: &[[u8; 32]]) -> Result<Vec<[u8; 32]>, StoreError> {
+	if keys.is_empty() || ids.is_empty() {
+		return Ok(vec![]);
+	}
+	let keys: Vec<&[u8]> = keys.iter().map(|k| &k[..]).collect();
+	let ids: Vec<&[u8]> = ids.iter().map(|i| &i[..]).collect();
+	let rows = conn.query(
+		"SELECT l.leaf_id FROM leaf l WHERE l.leaf_id = ANY($2) AND (l.owner_key = ANY($1)
+		   OR l.owner_key IN (SELECT owner_key FROM leaf_mailbox WHERE mailbox_key = ANY($1))
+		   OR l.leaf_id IN (SELECT leaf_id FROM transfer_output WHERE mailbox_key = ANY($1)))",
+		&[&keys, &ids],
+	).await?;
+	rows.iter().map(|r| array32(r.get(0), "leaf id")).collect()
 }

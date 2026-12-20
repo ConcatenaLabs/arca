@@ -446,9 +446,9 @@ pub async fn holding_back(store: &Store, leaf_ids: &[[u8; 32]], active: &ActiveC
 		lowest.entry(bl.leaf_id).or_insert_with(|| lowest_of(&bl.record));
 	}
 	let ahead = HoldingReads::read(&snapshot, &under, &mut lowest).await?;
-	snapshot.end().await?;
-	drop(reader);
-	let reads = crate::delegations::Reads::ahead(store, &ahead.coins);
+	// Keep ownership checks and cache misses in this read-only transaction too.
+	// Its RAII guard rolls back on errors or cancellation; no session settings change.
+	let reads = crate::delegations::Reads::snapshot(store, &ahead.coins, &snapshot);
 	let mut served: HashMap<Vec<[u8; 32]>, bool> = HashMap::new();
 	let mut nodes: BTreeMap<[u8; 32], Option<(Vec<[u8; 32]>, u64)>> = BTreeMap::new();
 	let mut seen: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
@@ -456,7 +456,7 @@ pub async fn holding_back(store: &Store, leaf_ids: &[[u8; 32]], active: &ActiveC
 	for (id, bl) in under {
 		let Some(h) = lowest[&bl.leaf_id] else { continue };
 		if !nodes.contains_key(&h) {
-			let held = held_back_by(store, reads, &ahead, &lowest, &bl, h, leaf_ids, &asked, active, &mut served).await?;
+			let held = held_back_by(&snapshot, reads, &ahead, &lowest, &bl, h, leaf_ids, &asked, active, &mut served).await?;
 			nodes.insert(h, held);
 		}
 		if let Some(Some((waits, b))) = nodes.get(&h) {
@@ -465,6 +465,7 @@ pub async fn holding_back(store: &Store, leaf_ids: &[[u8; 32]], active: &ActiveC
 			}
 		}
 	}
+	snapshot.end().await?;
 	Ok(leaf_ids.iter().filter_map(|id| back.get(id).map(|b| (*id, *b))).collect())
 }
 
@@ -486,7 +487,7 @@ pub async fn holding_back(store: &Store, leaf_ids: &[[u8; 32]], active: &ActiveC
 /// each step of each walk, each on a connection of its own, cost several
 /// hundred. A row a walk needs and that is not here is read by the walk
 /// itself, so the answer never depends on what was read ahead; and every
-/// row read ahead is of the one snapshot, so a write committed while it
+/// row, including a fallback read, is of the one snapshot, so a write committed while it
 /// reads (a round ending, a delegation signed) is seen whole or not at all.
 struct HoldingReads {
 	rounds: HashMap<i64, crate::store::RoundRow>,
@@ -596,7 +597,7 @@ impl HoldingReads {
 /// more ([`holding_back`]). Reads by `reads` and from `ahead`, each round,
 /// batch and coin as the store holds it.
 #[allow(clippy::too_many_arguments)]
-async fn held_back_by(store: &Store, reads: crate::delegations::Reads<'_>, ahead: &HoldingReads,
+async fn held_back_by(store: &crate::store::Snapshot<'_>, reads: crate::delegations::Reads<'_>, ahead: &HoldingReads,
 	lowest: &HashMap<[u8; 32], Option<[u8; 32]>>, bl: &crate::store::BatchLeafRow, h: [u8; 32], leaf_ids: &[[u8; 32]],
 	asked: &HashSet<[u8; 32]>, active: &ActiveCoins, served: &mut HashMap<Vec<[u8; 32]>, bool>)
 	-> Result<Option<(Vec<[u8; 32]>, u64)>, StoreError>
@@ -631,7 +632,7 @@ async fn held_back_by(store: &Store, reads: crate::delegations::Reads<'_>, ahead
 	for c in &waits {
 		let leaf = match ahead.coins.leaf(c) {
 			Some(l) => l?,
-			None => store.leaf(c).await?,
+			None => store.coin_reads(&[*c]).await?.leaf(c).expect("requested coin read")?,
 		};
 		waited = waited.saturating_add(leaf.map_or(0, |l| l.value));
 	}
@@ -691,7 +692,7 @@ impl ActiveCoins {
 /// together, never one without the other.
 /// `served` keeps the answer for each set of keys, `asked` being the same
 /// throughout one read.
-async fn at_hand(store: &Store, active: &ActiveCoins, c: &[u8; 32], asked: &[[u8; 32]], served: &mut HashMap<Vec<[u8; 32]>, bool>)
+async fn at_hand(store: &crate::store::Snapshot<'_>, active: &ActiveCoins, c: &[u8; 32], asked: &[[u8; 32]], served: &mut HashMap<Vec<[u8; 32]>, bool>)
 	-> Result<bool, StoreError>
 {
 	match active.keys_of(c) {
