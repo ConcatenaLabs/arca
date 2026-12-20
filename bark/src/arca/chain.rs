@@ -1,18 +1,18 @@
 //! The wallet's chain source: a `sequentiad` reached over JSON-RPC.
 //!
 //! The wallet never counts confirmations. A transaction it relies on (a round,
-//! a board) is **final** when its block is in the node's active chain,
-//! certified by the committee (the node reports the certificate for that block
-//! or for one above it), and its Bitcoin anchor is buried: the anchor height of
-//! the tip less the block's is at least the anchor depth, while the node
-//! reports its tip's anchor as validated and `ok`. That is the server's rule
-//! and SeqLN's. Sequentia reorganises whenever its anchor does, with no depth
-//! limit, so finality is read from the node in every view it is asked in
-//! (below), and never remembered past it. Only a block's certificate is
-//! kept, by the block's hash: the committee's countersignatures for a block
-//! are only added, so a block certified stays certified. Whether it is still
-//! in the active chain, how deep its anchor is buried and the node's anchor
-//! status are read again in every view.
+//! a board) is **final** when the active chain holds its block, the block
+//! has the required PoS evidence and its Bitcoin anchor is buried.
+//! A header reporting `posfinal` needs its own final proof, a standing
+//! anchor, no unresolved conflict, an operational chain and an integer
+//! `anchordepth` of at least 1. For a legacy block, a committee certificate
+//! on it or a descendant suffices, as does a live final proof on the first
+//! explicit descendant. Burial is the difference in anchor heights from the tip, capped by the node's
+//! reported depth. The tip's anchor must also be validated and `ok`.
+//! Sequentia follows Bitcoin reorganisations without a depth limit.
+//! Only legacy certificates are kept by block hash. Explicit proofs are
+//! read again at every look and command. The active chain, anchor burial
+//! and the anchor status are checked in each view.
 //!
 //! **The anchor depth** is the operator's: the wallet judges finality as the
 //! operator it uses does, from the `finality.anchor_depth` its `info`
@@ -46,15 +46,16 @@
 //! is never used. At most [`SEEN_MOST`] are kept, the lowest heights dropped
 //! first.
 //!
-//! **The view.** Every answer the wallet reads of the chain is fixed by three
+//! **The view.** Most answers the wallet reads of the chain is fixed by three
 //! things: the tip of the active chain (`bestblockhash`), the node's view of
 //! its anchors (`getanchorstatus`), and the transactions in its mempool
 //! (`getrawmempool`). A reorganisation of any depth, an anchor-driven one
 //! included, changes the tip; a parent chain the node can no longer follow
 //! changes the anchor status; a broadcast, a replacement or an eviction
 //! changes the mempool. While those three stand, the node gives the same
-//! answer to the same read, so the source keeps each read's answer for the
-//! view it was read in ([`ChainSource::new_command`]): the reads of a block
+//! answer for most reads. Explicit proofs can change even at a fixed tip,
+//! so they expire at each look and command. Other answers are kept for the
+//! view they were read in ([`ChainSource::new_command`]): the reads of a block
 //! header, a transaction, an output, a scan of the set of unspent outputs, a
 //! block, an address. It looks at the three again before it answers anything
 //! at the start of every command, after anything else may have moved the
@@ -108,7 +109,7 @@ use serde_json::{json, Value};
 
 use serde::de::DeserializeOwned;
 
-use sequentia_ext::rpc::{Auth, BlockchainInfo, Client, Error as RpcError};
+use sequentia_ext::rpc::{Auth, BlockchainInfo, Client, Error as RpcError, HeaderFinality};
 use sequentia_ext::{Block, BlockHeader, BlockHeaderExt};
 
 use super::Error;
@@ -327,7 +328,7 @@ struct Memo {
 	/// The requests made of the node one read at a time, by method: what a
 	/// command's cost names when it made many ([`ChainSource::asked_by_method`]).
 	alone: BTreeMap<String, u64>,
-	/// Blocks the node reported certified by the committee, by hash. A block's
+	/// Legacy blocks the node reported certified by the committee, by hash. A block's
 	/// certificate is judged against the stake state its parent leaves, so every
 	/// node answers alike for that hash, and the committee's countersignatures
 	/// it counts are only ever added: once certified, a block of that hash stays
@@ -526,6 +527,13 @@ impl SeenRow {
 			d.windows(2).all(|w| w[0] < w[1]).then(|| d.into())
 		};
 		Some(BlockSeen { prev: self.prev, height: self.height, pays: digests(&self.pays)?, spends: digests(&self.spends)? })
+	}
+}
+
+impl Memo {
+	// A conflict can arise or clear without a change of tip or anchor.
+	fn forget_proofs(&mut self) {
+		self.view.retain(|k, a| !(k.starts_with("getblockheader ") && matches!(a, Ok(v) if !v["posfinal"].is_null())));
 	}
 }
 
@@ -804,6 +812,7 @@ impl ChainSource {
 	pub fn new_command(&self) {
 		let mut m = self.memo.lock().expect("the chain memo");
 		m.looked_this_command = false;
+		m.forget_proofs();
 		m.shared = false;
 		m.last_command = std::mem::take(&mut m.command);
 	}
@@ -970,6 +979,7 @@ impl ChainSource {
 				m.gone.clear();
 			},
 		}
+		m.forget_proofs();
 		m.key = Some(key);
 		m.view.insert(Self::read_key("getblockchaininfo", &[]), info);
 		m.view.insert(Self::read_key("getanchorstatus", &[]), anchors);
@@ -1507,19 +1517,45 @@ impl ChainSource {
 		Ok(Some((hash, h["height"].as_u64().unwrap_or(0))))
 	}
 
-	fn header(&self, hash: &BlockHash) -> Result<(u64, Option<bool>), Error> {
-		let hex: String = self.call("getblockheader", &[json!(hash.to_string()), json!(false)]).map_err(node)?;
-		let raw: BlockHeader = decode("block header", &hex).map_err(node)?;
-		// A block found certified stays so ([`Memo::certified`]).
+	fn header_finality(&self, hash: &BlockHash) -> Result<HeaderFinality, Error> {
+		// A legacy certificate persists by block hash. Explicit proofs never enter this set.
 		if self.memo.lock().expect("the chain memo").certified.contains(hash) {
-			return Ok((raw.bitcoin_anchor().height as u64, Some(true)));
+			return Ok(HeaderFinality::Legacy(Some(true)));
 		}
 		let v: Value = self.call("getblockheader", &[json!(hash.to_string()), json!(true)]).map_err(node)?;
-		let certified = v["poscertified"].as_bool();
-		if certified == Some(true) {
+		let proof = HeaderFinality::from_header(&v);
+		if proof == HeaderFinality::Legacy(Some(true)) {
 			self.memo.lock().expect("the chain memo").certified.insert(*hash);
 		}
-		Ok((raw.bitcoin_anchor().height as u64, certified))
+		Ok(proof)
+	}
+
+	pub(super) fn explicit_finality(&self, hash: &BlockHash) -> Result<bool, Error> {
+		Ok(matches!(self.header_finality(hash)?, HeaderFinality::Explicit { .. }))
+	}
+
+	fn header(&self, hash: &BlockHash) -> Result<(u64, HeaderFinality), Error> {
+		let hex: String = self.call("getblockheader", &[json!(hash.to_string()), json!(false)]).map_err(node)?;
+		let raw: BlockHeader = decode("block header", &hex).map_err(node)?;
+		Ok((raw.bitcoin_anchor().height as u64, self.header_finality(hash)?))
+	}
+
+	/// An explicit verdict is conclusive even if a descendant has a proof.
+	fn certified(&self, proof: HeaderFinality, height: u64, tip: u64) -> Result<bool, Error> {
+		match proof {
+			HeaderFinality::Explicit { finalized, .. } => return Ok(finalized),
+			HeaderFinality::Legacy(None | Some(true)) => return Ok(true),
+			HeaderFinality::Legacy(Some(false)) => {},
+		}
+		for h in (height + 1)..=tip.min(height + CERT_LOOKAHEAD) {
+			let Some(hash) = self.block_hash(h)? else { break };
+			match self.header_finality(&hash)? {
+				HeaderFinality::Legacy(Some(true)) => return Ok(true),
+				HeaderFinality::Explicit { finalized, .. } => return Ok(finalized),
+				_ => {},
+			}
+		}
+		Ok(false)
 	}
 
 	/// Where `txid` stands now. See the [module documentation](self).
@@ -1528,30 +1564,14 @@ impl ChainSource {
 			return Ok(Finality::NotInChain { in_mempool: self.in_mempool(txid)? });
 		};
 		let tip = self.tip()?;
-		let (anchor, certified) = self.header(&block)?;
-		// A chain without a committee reports no certificate at all; on a
-		// committee chain a block is certified when it or a block above it is.
-		let certified = match certified {
-			None => true,
-			Some(true) => true,
-			Some(false) => {
-				let mut found = false;
-				let top = tip.height.min(height + CERT_LOOKAHEAD);
-				for h in (height + 1)..=top {
-					let Some(hash) = self.block_hash(h)? else { break };
-					if self.header(&hash)?.1 == Some(true) {
-						found = true;
-						break;
-					}
-				}
-				found
-			},
-		};
-		if !certified {
+		let (anchor, proof) = self.header(&block)?;
+		if !self.certified(proof, height, tip.height)? {
 			return Ok(Finality::Unsettled { height });
 		}
 		let (tip_anchor, _) = self.header(&tip.hash)?;
-		let depth = tip_anchor.saturating_sub(anchor);
+		let Some(depth) = proof.depth(tip_anchor.saturating_sub(anchor)) else {
+			return Ok(Finality::Unsettled { height });
+		};
 		let anchor_ok = {
 			let v: Value = self.call("getanchorstatus", &[]).map_err(node)?;
 			v["validateanchor"].as_bool().unwrap_or(false) && v["anchorstatus"].as_str() == Some("ok")
@@ -2794,6 +2814,157 @@ mod test {
 	}
 
 	#[test]
+	fn posfinal_requires_the_blocks_own_standing_proof() {
+		let _serial = serial();
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		let check = |v: &Value| {
+			let proof = HeaderFinality::from_header(v);
+			if !v["posfinal"].is_null() {
+				// A lookup of a descendant would reach the unavailable node.
+				assert_eq!(chain.certified(proof, 1, 2).unwrap(), proof.certified().unwrap());
+			}
+			proof.certified()
+		};
+		assert_eq!(check(&json!({"poscertified": true})), Some(true));
+		assert_eq!(check(&json!({"poscertified": true, "posfinal": null})), Some(true));
+		assert_eq!(check(&json!({"poscertified": false})), Some(false));
+		assert_eq!(check(&json!({})), None);
+		let mut header = json!({
+			"poscertified": false, "posfinal": false, "anchorstatus": "standing",
+			"unresolvedconflict": false, "chain_operational": true, "anchordepth": 1
+		});
+		assert_eq!(check(&header), Some(false));
+		header["posfinal"] = json!(true);
+		assert_eq!(check(&header), Some(true));
+		header["poscertified"] = json!(true);
+		for (field, bad) in [
+			("posfinal", json!(false)),
+			("chain_operational", json!(false)),
+			("unresolvedconflict", json!(true)),
+			("anchorstatus", json!("undecided")),
+			("anchorstatus", json!("replaced")),
+		] {
+			let mut v = header.clone();
+			v[field] = bad;
+			assert_eq!(check(&v), Some(false), "{}", v);
+			v[field] = json!(1);
+			assert_eq!(check(&v), Some(false), "{}", v);
+			if field != "posfinal" {
+				v.as_object_mut().unwrap().remove(field);
+				assert_eq!(check(&v), Some(false), "{}", v);
+			}
+		}
+	}
+
+	#[test]
+	fn legacy_tail_uses_the_live_activation_proof() {
+		let _serial = serial();
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		let hash = json!("01".repeat(32));
+		let key = ChainSource::read_key("getblockheader", &[hash.clone(), json!(true)]);
+		for operational in [true, false, true] {
+			chain.new_command();
+			{
+				let mut m = chain.memo.lock().unwrap();
+				assert!(!m.view.contains_key(&key));
+				m.looked = Some(web_time::Instant::now());
+				m.looked_this_command = true;
+				m.gaps = GAPS.load(Ordering::SeqCst);
+				m.view.insert(ChainSource::read_key("getblockhash", &[json!(11)]), Ok(hash.clone()));
+				m.view.insert(key.clone(), Ok(json!({
+					"posfinal": true, "anchorstatus": "standing", "anchordepth": 2,
+					"chain_operational": operational, "unresolvedconflict": false
+				})));
+			}
+			let legacy = HeaderFinality::Legacy(Some(false));
+			assert_eq!(chain.certified(legacy, 10, 11).unwrap(), operational);
+		}
+	}
+
+	#[test]
+	fn invalid_activation_depth_cannot_release_the_legacy_tail_at_zero() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		assert_eq!(chain.follow_anchor_depth(Some(0)), 0);
+		let mut prev = BlockHash::all_zeros();
+		let headers: Vec<_> = (1..=3).map(|height| {
+			let header = BlockHeader {
+				version: 0x20000000, prev_blockhash: prev, merkle_root: elements::TxMerkleNode::all_zeros(),
+				time: 0, height, bitcoin_anchor: Some((100, BlockHash::all_zeros())),
+				ext: elements::BlockExtData::Proof { challenge: Script::new(), solution: Script::new() },
+			};
+			prev = header.block_hash();
+			header
+		}).collect();
+		let hashes: Vec<_> = headers.iter().map(|h| json!(h.block_hash())).collect();
+		let txids = [Txid::from_byte_array([1; 32]), Txid::from_byte_array([2; 32])];
+		let mut first = json!({"height": 2, "confirmations": 2, "posfinal": true, "anchorstatus": "standing",
+			"unresolvedconflict": false, "chain_operational": true});
+		for depth in [None, Some(Value::Null), Some(json!("1")), Some(json!(true)),
+			Some(json!(1.5)), Some(json!(0)), Some(json!(-1)), Some(json!(1)), Some(json!(2))] {
+			if let Some(depth) = &depth {
+				first["anchordepth"] = depth.clone();
+			} else {
+				first.as_object_mut().unwrap().remove("anchordepth");
+			}
+			chain.new_command();
+			{
+				let mut m = chain.memo.lock().unwrap();
+				m.looked = Some(web_time::Instant::now());
+				m.looked_this_command = true;
+				m.gaps = GAPS.load(Ordering::SeqCst);
+				m.view.insert(ChainSource::read_key("getblockchaininfo", &[]), Ok(json!({
+					"chain": "test", "blocks": 3, "headers": 3, "bestblockhash": hashes[2], "mediantime": 0,
+					"initialblockdownload": false
+				})));
+				m.view.insert(ChainSource::read_key("getanchorstatus", &[]), Ok(json!({
+					"validateanchor": true, "anchorstatus": "ok"
+				})));
+				for (i, header) in headers.iter().enumerate() {
+					let hash = hashes[i].clone();
+					let verbose = match i {
+						0 => json!({"height": 1, "confirmations": 3, "poscertified": false}),
+						1 => first.clone(),
+						_ => json!({"height": 3, "confirmations": 1, "posfinal": true, "anchorstatus": "standing",
+							"unresolvedconflict": false, "chain_operational": true, "anchordepth": 1}),
+					};
+					m.view.insert(ChainSource::read_key("getblockhash", &[json!(header.height)]), Ok(hash.clone()));
+					m.view.insert(ChainSource::read_key("getblockheader", &[hash.clone(), json!(true)]), Ok(verbose));
+					m.named.insert(ChainSource::read_key("getblockheader", &[hash, json!(false)]),
+						json!(hex(&elements::encode::serialize(header))));
+				}
+				for (i, txid) in txids.iter().enumerate() {
+					m.view.insert(ChainSource::read_key("getrawtransaction", &[json!(txid), json!(true)]),
+						Ok(json!({"blockhash": hashes[i]})));
+				}
+			}
+			let valid = first["anchordepth"].as_i64().is_some_and(|d| d >= 1);
+			for (i, txid) in txids.iter().enumerate() {
+				let height = i as u64 + 1;
+				let expected = if valid { Finality::Final { height, depth: 0 } }
+					else { Finality::Unsettled { height } };
+				assert_eq!(chain.finality(txid).unwrap(), expected, "{depth:?} at height {height}");
+			}
+		}
+	}
+
+	#[test]
+	fn posfinal_expires_even_when_the_tip_stands() {
+		let mut memo = Memo::default();
+		for (key, value) in [
+			("getblockheader legacy", json!({"poscertified": true})),
+			("getblockheader explicit", json!({"posfinal": true})),
+		] {
+			ChainSource::keep(&mut memo, &Keep::View, key.into(), &Ok(value));
+		}
+		memo.forget_proofs();
+		assert!(memo.view.contains_key("getblockheader legacy"));
+		assert!(!memo.view.contains_key("getblockheader explicit"));
+	}
+
+	#[test]
 	fn the_anchor_depth_is_the_operators_on_every_chain_and_zero_when_it_publishes_none() {
 		assert_eq!(ANCHOR_DEPTH, 0, "a block is final once certified unless the operator asks for more");
 		assert_eq!(anchor_depth_of(None), 0, "an operator that publishes none is held to 0");
@@ -3787,8 +3958,8 @@ mod test {
 		let before = chain.asked_by_method();
 		for _ in 0..3 {
 			chain.new_command();
-			assert_eq!(chain.header(&yes).unwrap().1, Some(true));
-			assert_eq!(chain.header(&no).unwrap().1, Some(false));
+			assert_eq!(chain.header(&yes).unwrap().1, HeaderFinality::Legacy(Some(true)));
+			assert_eq!(chain.header(&no).unwrap().1, HeaderFinality::Legacy(Some(false)));
 		}
 		assert!(asked("getblockchaininfo") >= 3, "a look in each command, at a new tip each time");
 		assert_eq!(asked("getblockheader"), 2, "each header's bytes once: named by its hash");
@@ -4047,7 +4218,7 @@ mod test {
 		r.node.client().send_raw_transaction(&t).unwrap();
 		let b = r.produce_block().unwrap();
 		let (b_anchor, b_cert) = a.header(&b).unwrap();
-		assert_eq!(b_cert, Some(true), "the committee certified it");
+		assert_eq!(b_cert, HeaderFinality::Legacy(Some(true)), "the committee certified it");
 		r.mine_parent(3).unwrap();
 		r.anchor_to_parent_tip().unwrap();
 		// Reads `t` in the open source A (memo kept), and in one closed and

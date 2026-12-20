@@ -286,11 +286,23 @@ operator publishes, on every chain. At any depth a Bitcoin reorganisation of the
 takes the block, and every round built on it, out of the chain: the service
 disconnects it as below, and the rounds return or are run again.
 
-A block counts as certified when the node reports the committee's certificate
-for it or for any block above it. The anchor's burial is the anchor height of
-the tip less the anchor height of the block, as SeqLN counts it, so many
-Sequentia blocks on one Bitcoin block bury nothing. Nothing becomes final
-while the node reports its tip's anchor as anything but `ok`.
+For a header with `posfinal`, certification requires that block's own
+final proof, a standing anchor, no unresolved conflict, an operational
+chain, and an integer `anchordepth` of at least 1. The service checks the
+header at each decision, since a conflict can change the answer even at a
+fixed tip. For a legacy header, a committee
+certificate on it or a later legacy block suffices. If neither has one, the
+service checks the first explicit descendant's live verdict. It never stores
+that verdict as a certificate.
+
+Burial is the tip's anchor height less the block's anchor height. A reported
+`anchordepth` caps that count. On explicit headers a missing, malformed,
+zero or negative depth prevents certification and release, including release
+of a legacy block that requires the first explicit descendant's proof.
+A reported depth of 1 means the anchor is at the Bitcoin tip, with zero
+additional blocks above it.
+Nothing becomes final while the node reports its tip's anchor as anything
+but `ok`.
 
 Sequentia reorganises whenever its Bitcoin anchor does, with no depth limit,
 so the service disconnects, tip first, every block the node no longer holds,

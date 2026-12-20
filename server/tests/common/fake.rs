@@ -10,12 +10,16 @@ use elements::confidential::{Asset, Nonce, Value};
 use elements::hashes::{sha256d, Hash};
 use elements::{AssetId, BlockHash, LockTime, OutPoint, Script, Transaction, TxIn, TxOut, TxOutWitness, Txid};
 
+use serde_json::{json, Value as Json};
+
+use sequentia_ext::rpc::HeaderFinality;
 use sequentia_ext::BitcoinAnchor;
 use server::chain::{AnchorStatus, ChainError, ChainSource, HeaderInfo};
 
 #[derive(Clone)]
 pub struct FakeBlock {
 	pub header: HeaderInfo,
+	explicit: Option<HeaderFinality>,
 	pub txs: Vec<Transaction>,
 }
 
@@ -92,6 +96,20 @@ impl FakeChain {
 		i.blocks.get_mut(hash).unwrap().header.certified = Some(true);
 	}
 
+	pub fn set_explicit(&self, hash: &BlockHash, finalized: bool, depth: i64) {
+		self.set_explicit_header(hash, &json!({"posfinal": finalized, "anchorstatus": "standing",
+			"unresolvedconflict": false, "chain_operational": true, "anchordepth": depth}));
+	}
+
+	pub fn set_explicit_header(&self, hash: &BlockHash, header: &Json) {
+		let mut i = self.inner.lock().unwrap();
+		let block = i.blocks.get_mut(hash).unwrap();
+		let proof = HeaderFinality::from_header(header);
+		assert!(matches!(proof, HeaderFinality::Explicit { .. }));
+		block.explicit = Some(proof);
+		block.header.certified = proof.certified();
+	}
+
 	pub fn set_anchor_status(&self, validated: bool, status: &str) {
 		self.inner.lock().unwrap().anchor = AnchorStatus { validated, status: status.into() };
 	}
@@ -125,7 +143,7 @@ impl Inner {
 			median_time: 1_700_000_000 + height * 60,
 			certified: if self.committee { Some(certified) } else { None },
 		};
-		self.blocks.insert(hash, FakeBlock { header, txs });
+		self.blocks.insert(hash, FakeBlock { header, txs, explicit: None });
 		self.active.push(hash);
 		hash
 	}
@@ -139,6 +157,12 @@ impl ChainSource for FakeChain {
 	fn header(&self, hash: &BlockHash) -> Result<HeaderInfo, ChainError> {
 		self.inner.lock().unwrap().blocks.get(hash).map(|b| b.header.clone())
 			.ok_or_else(|| ChainError::Refused("Block not found".into()))
+	}
+
+	fn header_with_finality(&self, hash: &BlockHash) -> Result<(HeaderInfo, HeaderFinality), ChainError> {
+		let i = self.inner.lock().unwrap();
+		let b = i.blocks.get(hash).ok_or_else(|| ChainError::Refused("Block not found".into()))?;
+		Ok((b.header.clone(), b.explicit.unwrap_or(HeaderFinality::Legacy(b.header.certified))))
 	}
 
 	fn block_txs(&self, hash: &BlockHash) -> Result<Vec<Transaction>, ChainError> {

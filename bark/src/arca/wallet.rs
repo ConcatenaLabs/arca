@@ -3255,8 +3255,9 @@ impl Wallet {
 	/// chain first: when another transaction now pays a batch output the
 	/// wallet's coin rests on, the checks run on that one, and a coin that
 	/// fails them on a base the chain holds goes into its exit at once. Run on
-	/// start and after any reorganisation. While the chain has only grown
-	/// since the last re-check (the tip it ran at still in the active chain,
+	/// start and after any reorganisation. Explicit proofs can change at a
+	/// fixed tip, so every base is checked each time. On a legacy chain
+	/// that has only grown since the last re-check (the previous tip active,
 	/// the node's anchor status the same), a live coin is read again only when
 	/// an output it descends from no longer stands (one `gettxout` batch for
 	/// every coin) or its exit date is near; every other coin is read again
@@ -3289,14 +3290,15 @@ impl Wallet {
 			_ => false,
 		};
 		let anchors = self.chain.anchor_word()?;
-		// Since the tip the last complete re-check ran at, the chain has only
+		// On a legacy chain, since the last re-check the chain has only
 		// grown: no base left it, no final block stopped being final (its
 		// certificate stands and its anchor only gets deeper while the node's
 		// anchor status is as it was). A live coin can then change only by a
 		// spend of an output it descends from, or by its exit date coming; the
 		// others are read again in full. After a rollback, a changed anchor
 		// status or with no earlier re-check, every coin is.
-		let grown = last_h.is_some() && !reorg && self.store.meta("tip_anchors")?.as_deref() == Some(anchors.as_str());
+		let grown = last_h.is_some() && !reorg && self.store.meta("tip_anchors")?.as_deref() == Some(anchors.as_str())
+			&& !self.chain.explicit_finality(&tip.hash)?;
 		let now_s = tip.median_time;
 		// Only the coins the checks below can concern (a spent coin's record is never read).
 		let coins = self.store.coins_in_states(Self::HOMEWARD)?;
