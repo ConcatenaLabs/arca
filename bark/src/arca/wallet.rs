@@ -5393,6 +5393,25 @@ mod tests {
 		assert_eq!(returns[0]["step"], "checkpoint");
 		assert!(returns[0].get("claim_from_estimated").is_none());
 		assert!(returns[0].get("claim_from").is_none());
+		w.store.put_nonce(&[8; 32], &key(9).x_only_public_key().0.serialize(), "receive").unwrap();
+		for (id, state, expected) in [("stored-return", "live", "returning"), ("stored-exited", "exited", "returned"),
+			("stored-spent", "spent", "open")] {
+			let mut coin = row(id, "transfer", state, [8; 32]);
+			coin.salt = [if state == "live" { 8 } else if state == "exited" { 9 } else { 10 }; 32];
+			w.store.put_coin(&coin).unwrap();
+			w.store.set_exit(id, "checkpoint", &json!({"via": "trade-leaf", "claim_from": 123456,
+				"exit_delay_seconds": 512}).to_string(), None).unwrap();
+			w.store.put_swap(id, "maker", &json!({"coin": id, "give": "1000", "want": "2000"}).to_string()).unwrap();
+			let swaps = w.swaps_of(Some(&[id.to_string()])).unwrap();
+			assert_eq!(swaps[0]["state"], expected);
+			if state == "spent" {
+				assert!(swaps[0].get("return").is_none());
+			} else {
+				assert_eq!(swaps[0]["return"]["claim_from"], 123456);
+				assert!(swaps[0]["return"].get("claim_from_estimated").is_none());
+			}
+		}
+
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 

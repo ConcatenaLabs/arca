@@ -721,12 +721,6 @@ impl Wallet {
 	fn resting_fill_plan(&mut self, info: &Value, order: &str, o: &Value, amount: Option<u64>, got: &NewLeaf, change_leaf: &NewLeaf)
 		-> Result<RestingFill, Error>
 	{
-		self.resting_fill_plan_for(info, order, o, amount, got, change_leaf, false)
-	}
-
-	fn resting_fill_plan_for(&mut self, info: &Value, order: &str, o: &Value, amount: Option<u64>, got: &NewLeaf,
-		change_leaf: &NewLeaf, reads_all: bool) -> Result<RestingFill, Error>
-	{
 		// The order's coin, from its record, checked against its round as a
 		// coin received is: the fill rests on it.
 		let asset_a = AssetId::from_str(o["asset"].as_str().unwrap_or("")).map_err(|e| Error::Parse(e.to_string()))?;
@@ -778,50 +772,16 @@ impl Wallet {
 		// A coin given up in a refresh that waits is taken back first when
 		// the live coins fall short.
 		self.free_when_short(asset_b, price)?;
-		let mut chosen: Vec<In> = vec![];
-		let mut kept = 0u64;
-		let mut done = None;
-		// An order an older build published names no format it reads: its
-		// maker reads no coin record of the newer format.
-		let maker_reads = reads_all || Self::reads_exit_format(&json!({"reads": o["maker_reads"]}));
-		let mut unread = 0u64;
-		let mut too_deep = 0u64;
-		for mut c in self.coins_to_give(asset_b, super::places::Spend::Trade)? {
-			if c.row.expiry < order_expiry {
-				continue;
-			}
-			// A coin that would put the fill's coins past the depth limit (or,
-			// for a part fill, what rests at it) is left out.
-			let fits = if partial { part_fill_allowed(oc.hops, c.coin.hops, limit) } else { limit.is_none_or(|l| 1 + c.coin.hops <= l) };
-			if !fits {
-				too_deep = too_deep.saturating_add(c.coin.value);
-				continue;
-			}
-			if !maker_reads && c.row.record.first() == Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT) {
-				unread = unread.saturating_add(c.coin.value);
-				continue;
-			}
-			if chosen.len() == super::round::MAX_GIVEN {
-				return Err(Self::too_many_coins(asset_b, kept, price));
-			}
-			let cp = self.checkpoint_margin_of(&c.coin, &m)?;
-			let Some(v) = c.coin.value.checked_sub(cp).filter(|v| *v > 0) else { continue };
-			c.checkpoint_value = v;
-			kept = kept.saturating_add(v);
-			chosen.push(c);
-			// Priced only once the coins hold the price: a fill of fewer does
-			// not balance, and the next coin is taken first.
-			if kept <= price {
-				continue;
-			}
-			let outs = fill_outputs(&plan, &policy, (got, filled), Some((change_leaf, asset_b, 1)), self);
-			let fee = fill_margin(&oc, &plan, &chosen, &outs, &m)?;
-			let need = price.saturating_add(fee);
-			if let Some(change) = kept.checked_sub(need).filter(|c| *c == 0 || *c >= min) {
-				done = Some((fee, change));
-				break;
-			}
-		}
+		let pool = self.coins_to_give(asset_b, super::places::Spend::Trade)?;
+		let select = |maker_reads: bool| -> Result<_, Error> {
+			select_fill(&pool, maker_reads, asset_b, price, min, order_expiry, oc.hops, partial, limit,
+				|coin| self.checkpoint_margin_of(coin, &m),
+				|chosen| {
+					let outs = fill_outputs(&plan, &policy, (got, filled), Some((change_leaf, asset_b, 1)), self);
+					fill_margin(&oc, &plan, chosen, &outs, &m)
+				})
+		};
+		let (chosen, kept, done, unread, too_deep) = select(Self::reads_exit_format(&json!({"reads": o["maker_reads"]})))?;
 		let Some((fee, change)) = done else {
 			if too_deep > 0 && partial && kept.saturating_add(too_deep) > price {
 				return Err(Error::Refused(format!("the wallet's coins of asset {} that would pay this part fill are so many reassignments \
@@ -832,7 +792,7 @@ impl Wallet {
 			// Coins enough, but of a format the order's maker cannot read:
 			// say so, as a payment or a swap with an older build does.
 			if unread > 0 {
-				let covers = self.resting_fill_plan_for(info, order, o, amount, got, change_leaf, true).is_ok();
+				let covers = select(true)?.2.is_some();
 				if let Some(reason) = older_maker_refusal(asset_b, filled, covers) {
 					return Err(reason);
 				}
@@ -1397,6 +1357,59 @@ fn fill_margin(oc: &arca_covenant::ValidCoin, plan: &arca_covenant::order::Order
 
 // As in choose(), diagnose compatibility only if selection succeeds with
 // the format restriction lifted, including checkpoints, fees and change.
+// Selection uses only the supplied pool and pure margin calculations, including
+// when diagnosing coins an older maker cannot read.
+fn select_fill(pool: &[In], maker_reads: bool, asset_b: AssetId, price: u64, min: u64,
+	order_expiry: u32, order_hops: usize, partial: bool, limit: Option<usize>,
+	checkpoint: impl Fn(&arca_covenant::transfer::ValidCoin) -> Result<u64, Error>,
+	fee_of: impl Fn(&[In]) -> Result<u64, Error>,
+) -> Result<(Vec<In>, u64, Option<(u64, u64)>, u64, u64), Error> {
+	let mut chosen: Vec<In> = vec![];
+	let mut kept = 0u64;
+	let mut done = None;
+	// An order an older build published names no format it reads: its
+	// maker reads no coin record of the newer format.
+
+	let mut unread = 0u64;
+	let mut too_deep = 0u64;
+	for mut c in pool.iter().cloned() {
+		if c.row.expiry < order_expiry {
+			continue;
+		}
+		// A coin that would put the fill's coins past the depth limit (or,
+		// for a part fill, what rests at it) is left out.
+		let fits = if partial { part_fill_allowed(order_hops, c.coin.hops, limit) } else { limit.is_none_or(|l| 1 + c.coin.hops <= l) };
+		if !fits {
+			too_deep = too_deep.saturating_add(c.coin.value);
+			continue;
+		}
+		if !maker_reads && c.row.record.first() == Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT) {
+			unread = unread.saturating_add(c.coin.value);
+			continue;
+		}
+		if chosen.len() == super::round::MAX_GIVEN {
+			return Err(Wallet::too_many_coins(asset_b, kept, price));
+		}
+		let cp = checkpoint(&c.coin)?;
+		let Some(v) = c.coin.value.checked_sub(cp).filter(|v| *v > 0) else { continue };
+		c.checkpoint_value = v;
+		kept = kept.saturating_add(v);
+		chosen.push(c);
+		// Priced only once the coins hold the price: a fill of fewer does
+		// not balance, and the next coin is taken first.
+		if kept <= price {
+			continue;
+		}
+		let fee = fee_of(&chosen)?;
+		let need = price.saturating_add(fee);
+		if let Some(change) = kept.checked_sub(need).filter(|c| *c == 0 || *c >= min) {
+			done = Some((fee, change));
+			break;
+		}
+	}
+	Ok((chosen, kept, done, unread, too_deep))
+}
+
 fn older_maker_refusal(asset: AssetId, filled: u64, covers: bool) -> Option<Error> {
 	covers.then(|| Error::Refused(format!("the order's maker runs an older build, which reads no coin whose past holds a checkpoint \
 		with its owner's exit, and the wallet's coins of asset {} that would pay this fill of {} are such coins: they pay it \
@@ -1407,15 +1420,49 @@ fn older_maker_refusal(asset: AssetId, filled: u64, covers: bool) -> Option<Erro
 mod test {
 	use super::*;
 
+
 	#[test]
-	fn older_maker_reason_requires_a_fill_that_can_be_funded() {
+	fn older_maker_reason_requires_real_selection() {
 		use elements::hashes::Hash as _;
+		use arca_covenant::{Chain, LeafPolicy, MedianTime};
+		use arca_covenant::transfer::ValidOrigin;
 		let asset = AssetId::from_slice(&[7; 32]).unwrap();
-		let reason = older_maker_refusal(asset, 1000, true).unwrap().to_string();
-		assert!(reason.contains("older build"));
-		assert!(reason.contains("refresh-received") && reason.contains("maker updates"));
-		assert!(!reason.contains("keep 0 past their checkpoints"));
-		assert!(older_maker_refusal(asset, 1000, false).is_none());
+		let key = elements::secp256k1_zkp::Keypair::from_secret_key(
+			&elements::secp256k1_zkp::Secp256k1::new(),
+			&elements::secp256k1_zkp::SecretKey::from_slice(&[1; 32]).unwrap()).x_only_public_key().0;
+		let leaf = LeafPolicy { owner: key, operator: key, salt: [0; 32],
+			chain: Chain::new(elements::BlockHash::all_zeros()), exit_delay: RelativeTime::from_units(1).unwrap(),
+			htlc: None, order: None, landing: None, channel: None, v2: false, claim: None, lock: None };
+		for (value, covers) in [(1400, true), (1050, false), (1150, false), (1250, false), (900, false)] {
+			let coin = In {
+				row: super::super::store::CoinRow { leaf_id: "test".into(), owner_nonce: [0; 32],
+					kind: "transfer".into(), asset: asset.to_string(), value,
+					record: vec![arca_covenant::transfer::COIN_RECORD_VERSION_EXIT], salt: [0; 32],
+					state: "live".into(), note: String::new(), expiry: 2000, bases: vec![], spent_by: None },
+				coin: arca_covenant::transfer::ValidCoin { id: LeafId::compute(&[1; 32], &[], &[2; 32]), leaf: leaf.clone(),
+					asset, value, sweep: None, expiry: MedianTime::from_consensus(2_000_000_000).unwrap(), hops: 1,
+					origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 } },
+				checkpoint_value: 0, lock: None,
+			};
+			// Use the production selection loop with fixed checkpoint and fill fees.
+			// 1050 fails the checkpoint, 1150 the fee, 1250 the minimum change.
+			let pool = [coin];
+			let select = |reads| select_fill(&pool, reads, asset, 1000, 100, 1500, 0, false, Some(4),
+				|_| Ok(100), |_| Ok(100)).unwrap();
+			let restricted = select(Wallet::reads_exit_format(&json!({"reads": [1]})));
+			assert!(restricted.2.is_none());
+			assert_eq!(restricted.3, value);
+			let unrestricted = select(true);
+			assert_eq!(unrestricted.2.is_some(), covers, "value {value}");
+			let refusal = older_maker_refusal(asset, 1000, unrestricted.2.is_some());
+			if covers {
+				let reason = refusal.unwrap().to_string();
+				assert!(reason.contains("older build"));
+				assert!(!reason.contains("keep 0 past their checkpoints"));
+			} else {
+				assert!(refusal.is_none(), "insufficient funds must not blame the maker: {value}");
+			}
+		}
 	}
 
 	#[test]
