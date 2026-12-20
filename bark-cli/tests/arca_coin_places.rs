@@ -13,9 +13,9 @@
 //!    counts every payment, as before.
 //! 5. A trade's proceeds, every checkpoint with its owner's exit: of
 //!    `trade` lineage, counting nothing against the limit or the bond,
-//!    traded on at once; never paid out of the Arca. The coin given held
-//!    exactly the amount, shaped by a payment to itself first, so no change
-//!    of the wallet's rode in the trade.
+//!    traded on at once, and paid on the chain at once (#757). The coin
+//!    given held exactly the amount, shaped by a payment to itself first,
+//!    so no change of the wallet's rode in the trade.
 //! 6. A restore from the mnemonic alone gives the same places.
 //! 7. An anchor rollback under the coins: every coin not final again
 //!    arrives, and counts again once final.

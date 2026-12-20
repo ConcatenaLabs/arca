@@ -351,9 +351,12 @@ impl Wallet {
 
 	/// [`Self::lightning_pay_shown`] for a spend of `spend`: the leg of a
 	/// cross-chain swap paid to another party takes no trade proceeds while
-	/// the wallet sets an instant limit ([`super::places`]). When proceeds
-	/// would have paid it, they go into the next round at once, and the
-	/// payment is refused, saying so: it goes ahead once that round has made
+	/// the wallet sets an instant limit ([`super::places`]); a payment
+	/// ([`super::places::Spend::Pay`]) takes them as any coin. When proceeds
+	/// would have paid the leg, the refusal names them
+	/// ([`Error::SettleFirst`]) and they go into the next round at once
+	/// ([`Self::settle_proceeds`]: never a resting order's coin, nor one held
+	/// out as spent elsewhere): the leg goes ahead once that round has made
 	/// them the wallet's own.
 	pub(crate) fn lightning_pay_spend(&mut self, invoice: &str, from: Option<AssetId>, max_fee_ppm: Option<u64>, timeout: Option<u32>,
 		shown: Option<&Value>, spend: super::places::Spend) -> Result<Value, Error>
@@ -378,11 +381,24 @@ impl Wallet {
 		let outlive = super::pay::lock_outlives(at, exit_delay);
 		// Proceeds a cross-chain leg may not spend are named by the
 		// selection ([`Error::SettleFirst`]); the leg's swap goes on asking
-		// until it lapses, so they go into the next round now, and it goes
-		// ahead once that round has made them the wallet's own.
+		// until it lapses, so those named go into the next round now, and it
+		// goes ahead once that round has made them the wallet's own. The
+		// refusal is the answer whatever that refresh meets: what it waits
+		// for is the round, and a refresh that could not be made is noted.
 		let (inputs, margin, change) = match self.choose_coins_alone_first(info, asset, value + fee, &htlc_out, min, spend, outlive) {
 			Err(e @ Error::SettleFirst { .. }) if spend == super::places::Spend::CrossChain => {
-				self.settle_proceeds(asset)?;
+				let named = match &e {
+					Error::SettleFirst { coins, .. } => coins.clone(),
+					_ => vec![],
+				};
+				let what = format!("putting the trade proceeds of asset {} a cross-chain leg waits for through the next round", asset);
+				// Logging never replaces the refusal.
+				match self.settle_proceeds(asset, &named) {
+					Err(why) => { let _ = self.store.refused(&what, &why.to_string()); },
+					Ok((_, failed)) => for (coin, why) in failed {
+						let _ = self.store.refused(&format!("{} (coin {})", what, coin), &why);
+					},
+				}
 				return Err(e);
 			},
 			Err(e) => return Err(invoice_short(info, asset, max_fee_ppm.unwrap_or(super::DEFAULT_MAX_FEE_PPM), e)),
