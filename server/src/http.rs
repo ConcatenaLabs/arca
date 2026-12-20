@@ -23,9 +23,11 @@
 //! | `lock_preimage` | POST | by the preimage, which opens the hash |
 //! | `submit_participation` | POST | by each owner's attestation over the participation |
 //! | `participation_status` | POST | no: the id is the hash of the request |
+//! | `participation_statuses` | POST | no, as `participation_status`; at the reads' rate, a token for each [`STATUSES_PER_TOKEN`] ids |
 //! | `transfer_status` | POST | no: the transfer's id names it; at the reads' rate |
 //! | `take_order` | POST | by each owner's attestation over the take ([`arca_covenant::Take::id`]) |
 //! | `tree`, `rounds` | POST | no: the operator publishes every tree, and the list of its rounds; at the reads' rate |
+//! | `trees` | POST | no, as `tree`; at the reads' rate, a token for each batch read |
 //! | `forfeit_leaves` | POST | by each owner's signatures over the forfeits themselves |
 //! | `release_leaves` | POST | by each owner's signature over the release itself |
 //! | `mailbox_read`, `mailbox_reads`, `leaf_data` | POST | by a challenge signed with the key, or with each key read ([`crate::auth`]); answered at a bounded rate of their own ([`Limiter`]) |
@@ -33,7 +35,8 @@
 //! | `holding_back` | POST | by a challenge signed with each key named, answering only for the coins served to them ([`crate::auth`]); at the reads' rate |
 //! | `witness` | POST | no: the heads it hands over are the signer's, signed, and at most four without a valid signature; answered at a bounded rate of its own, for each source and overall ([`Limiter`]) |
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -585,6 +588,47 @@ impl Limiter {
 	/// full.
 	pub fn take_n(&self, source: IpAddr, n: f64) -> Result<(), Duration> {
 		let n = n.min(self.burst).min(self.source_burst);
+		self.with_buckets(source, |mine, all| {
+			if mine.tokens < n {
+				return Err(mine.wait_for(self.source_per_second, n));
+			}
+			if all.tokens < n {
+				return Err(all.wait_for(self.per_second, n));
+			}
+			mine.tokens -= n;
+			all.tokens -= n;
+			Ok(())
+		})
+	}
+
+	/// Takes, for a request that does as much work as both buckets pay for,
+	/// as many whole tokens as both hold, at least `least` (the work of the
+	/// least it does) and at most `most` (the work of all it is asked), and
+	/// says how many it took; or how long until both hold `least`. A batched
+	/// read does only the work of what it took ([`read_each`]): a bucket that
+	/// holds less than the whole request, its burst set smaller or spent in
+	/// part, serves the part it pays for, never more, and serves it whenever
+	/// it holds what the least part takes.
+	pub fn take_up_to(&self, source: IpAddr, least: f64, most: f64) -> Result<f64, Duration> {
+		let least = least.min(most);
+		self.with_buckets(source, |mine, all| {
+			if mine.tokens < least {
+				return Err(mine.wait_for(self.source_per_second, least));
+			}
+			if all.tokens < least {
+				return Err(all.wait_for(self.per_second, least));
+			}
+			let n = mine.tokens.min(all.tokens).floor().clamp(least, most);
+			mine.tokens -= n;
+			all.tokens -= n;
+			Ok(n)
+		})
+	}
+
+	/// `take` with `source`'s bucket and everyone's, each refilled to now.
+	fn with_buckets<T>(&self, source: IpAddr, take: impl FnOnce(&mut Bucket, &mut Bucket) -> Result<T, Duration>)
+		-> Result<T, Duration>
+	{
 		let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
 		let now = Instant::now();
 		let (all, sources) = &mut *s;
@@ -602,15 +646,25 @@ impl Limiter {
 		}
 		let mine = sources.entry(key).or_insert(Bucket { tokens: self.source_burst, at: now });
 		mine.refill(self.source_per_second, self.source_burst, now);
-		if mine.tokens < n {
-			return Err(mine.wait_for(self.source_per_second, n));
+		take(mine, all)
+	}
+
+	/// Gives back what a request that took `taken` tokens
+	/// ([`Self::take_up_to`], what it says it took) did not use of them,
+	/// `used` the work it did: an answer that stopped short of what it paid
+	/// for. Exactly `taken - used`, never past a bucket's burst; a source
+	/// whose bucket was forgotten meanwhile is given nothing back.
+	pub fn give_back(&self, source: IpAddr, taken: f64, used: f64) {
+		let back = taken - used;
+		if back <= 0.0 {
+			return;
 		}
-		if all.tokens < n {
-			return Err(all.wait_for(self.per_second, n));
+		let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+		let (all, sources) = &mut *s;
+		all.tokens = (all.tokens + back).min(self.burst);
+		if let Some(mine) = sources.get_mut(&source_key(source)) {
+			mine.tokens = (mine.tokens + back).min(self.source_burst);
 		}
-		mine.tokens -= n;
-		all.tokens -= n;
-		Ok(())
 	}
 
 	fn refusal(&self, call: &str, source: IpAddr) -> Result<(), Refusal> {
@@ -618,9 +672,17 @@ impl Limiter {
 	}
 
 	fn refusal_n(&self, call: &str, source: IpAddr, n: f64) -> Result<(), Refusal> {
-		self.take_n(source, n).map_err(|wait| Refusal::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited",
+		self.take_n(source, n).map_err(|wait| Self::rate_limited(call, wait))
+	}
+
+	fn refusal_up_to(&self, call: &str, source: IpAddr, least: f64, most: f64) -> Result<f64, Refusal> {
+		self.take_up_to(source, least, most).map_err(|wait| Self::rate_limited(call, wait))
+	}
+
+	fn rate_limited(call: &str, wait: Duration) -> Refusal {
+		Refusal::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited",
 			format!("{} is handed out at a bounded rate to each source, within a high bound overall; try again in {} ms", call,
-				wait.as_millis().max(1))))
+				wait.as_millis().max(1)))
 	}
 }
 
@@ -1202,6 +1264,7 @@ async fn info(State(app): State<Arc<App>>) -> Json<api::Info> {
 		watchtowers: app.params.watchtowers.clone(),
 		batches: api::BatchesInfo { no_sweep: app.params.no_sweep, collect_after_seconds: app.params.collect_after_seconds },
 		mailbox_reads: MAX_MAILBOX_READS as u32,
+		batched_reads: MAX_BATCHED_READS as u32,
 		leaf_data: api::LeafDataInfo { page: LEAF_PAGE, held: LEAF_HELD, leaf_ids: LEAF_PAGE,
 			epoch: cursor_epoch },
 		checkpoint_exit: app.params.checkpoint_exit,
@@ -1841,8 +1904,43 @@ async fn participation_status_call(State(app): State<Arc<App>>, body: Result<Byt
 	-> Result<Json<api::ParticipationStatus>, Refusal>
 {
 	let req: api::ParticipationStatusRequest = parse(body, app.max_request)?;
-	let id = unhex32(&req.participation_id).map_err(Refusal::malformed)?;
-	Ok(Json(participation_status(&app.participations.status(&id).await?)))
+	Ok(Json(participation_status_of(&app, &req.participation_id).await?))
+}
+
+/// How the participation of id `id` (hex) stands: what `participation_status`
+/// answers for it, and each entry of `participation_statuses`.
+async fn participation_status_of(app: &App, id: &str) -> Result<api::ParticipationStatus, Refusal> {
+	let id = unhex32(id).map_err(Refusal::malformed)?;
+	Ok(participation_status(&app.participations.status(&id).await?))
+}
+
+/// `POST /v1/participation_statuses`: how up to [`MAX_BATCHED_READS`]
+/// participations stand, each answered as `participation_status` answers it
+/// alone ([`read_each`]). A status read alone is not bounded (a participant
+/// polls its own, named by a hash of its request); a batch is a restore's
+/// read of many, at the reads' rate, a token for each
+/// [`STATUSES_PER_TOKEN`] ids, and never more ids read than the tokens taken
+/// pay for.
+async fn participation_statuses(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap,
+	body: Result<Bytes, BytesRejection>) -> Result<Json<api::ParticipationStatuses>, Refusal>
+{
+	let budget = ReadBudget { reads: &app.reads, source: app.source(peer.ip(), &headers), call: "a batch of participation statuses" };
+	statuses_with(body, app.max_request, &budget, |id| {
+		let (app, id) = (app.clone(), id.clone());
+		async move { participation_status_of(&app, &id).await }
+	}).await
+}
+
+/// `participation_statuses` for `body`, each id read by `one`
+/// ([`participation_status_of`] for the server).
+async fn statuses_with<Fut>(body: Result<Bytes, BytesRejection>, limit: usize, budget: &(dyn Budget + Sync),
+	one: impl FnMut(&String) -> Fut) -> Result<Json<api::ParticipationStatuses>, Refusal>
+where
+	Fut: Future<Output = Result<api::ParticipationStatus, Refusal>>,
+{
+	let req: api::ParticipationStatusesRequest = parse(body, limit)?;
+	let statuses = read_each("ids", &req.ids, String::clone, |n| n.div_ceil(STATUSES_PER_TOKEN) as f64, budget, one).await?;
+	Ok(Json(api::ParticipationStatuses { statuses }))
 }
 
 /// `POST /v1/holding_back`: of the coins asked after, the ones that alone
@@ -1922,6 +2020,40 @@ async fn tree(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Socket
 {
 	let req: api::TreeRequest = parse(body, app.max_request)?;
 	app.reads.refusal("a published tree", app.source(peer.ip(), &headers))?;
+	Ok(Json(published_tree(&app, &req).await?))
+}
+
+/// `POST /v1/trees`: the published trees of up to [`MAX_BATCHED_READS`]
+/// batches, each answered as `tree` answers it alone ([`read_each`]).
+/// Public, at the reads' rate: a token for each batch read, as each read
+/// alone takes, and never more batches read than the tokens taken pay for
+/// (a budget holding fewer answers that many, the rest left out); what the
+/// batches an answer leaves out unread would have taken is given back.
+async fn trees(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap,
+	body: Result<Bytes, BytesRejection>) -> Result<Json<api::Trees>, Refusal>
+{
+	let budget = ReadBudget { reads: &app.reads, source: app.source(peer.ip(), &headers), call: "a batch of published trees" };
+	trees_with(body, app.max_request, &budget, |b| {
+		let (app, b) = (app.clone(), b.clone());
+		async move { published_tree(&app, &b).await }
+	}).await
+}
+
+/// `trees` for `body`, each batch read by `one` ([`published_tree`] for the
+/// server).
+async fn trees_with<Fut>(body: Result<Bytes, BytesRejection>, limit: usize, budget: &(dyn Budget + Sync),
+	one: impl FnMut(&api::TreeRequest) -> Fut) -> Result<Json<api::Trees>, Refusal>
+where
+	Fut: Future<Output = Result<api::PublishedTree, Refusal>>,
+{
+	let req: api::TreesRequest = parse(body, limit)?;
+	let trees = read_each("batches", &req.batches, |b| (b.txid.clone(), b.vout), |n| n as f64, budget, one).await?;
+	Ok(Json(api::Trees { trees }))
+}
+
+/// The published tree of the batch `req` names: what `tree` answers for it,
+/// and each entry of `trees`.
+async fn published_tree(app: &App, req: &api::TreeRequest) -> Result<api::PublishedTree, Refusal> {
 	let txid = elements::Txid::from_str(&req.txid).map_err(|e| Refusal::malformed(format!("txid: {}", e)))?;
 	let t = app.rounds.tree(&txid, req.vout).await?
 		.ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "unknown_batch", format!("no batch is paid by {}:{}", txid, req.vout)))?;
@@ -1948,7 +2080,7 @@ async fn tree(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Socket
 		}).collect()).collect(),
 		arca_covenant::Batch::Accumulator(_) => vec![],
 	};
-	Ok(Json(api::PublishedTree {
+	Ok(api::PublishedTree {
 		kind: t.kind.as_str().into(),
 		round_txid: t.round_txid.to_string(),
 		batch_vout: t.batch_vout,
@@ -1970,7 +2102,7 @@ async fn tree(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Socket
 		},
 		min_leaf: t.params.min_leaf.to_string(),
 		signer_record: match t.signer_head {
-			Some((entry, h, sig)) => Some(head_with_acks(&app, entry, &h, sig.as_ref()).await?),
+			Some((entry, h, sig)) => Some(head_with_acks(app, entry, &h, sig.as_ref()).await?),
 			None => None,
 		},
 		leaves: t.leaves.iter().zip(&records).zip(&t.preimages).map(|((l, r), p)| api::TreeLeaf {
@@ -1992,7 +2124,7 @@ async fn tree(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<Socket
 		}).collect(),
 		round_state: Some(t.round_state.as_str().into()),
 		nodes,
-	}))
+	})
 }
 
 /// The rounds after a cursor, oldest first, each with its transaction, its
@@ -2265,6 +2397,144 @@ pub const MAX_BINDINGS: usize = 64;
 /// The most record format names a participation names
 /// (`SubmitParticipation::record_formats`).
 pub const MAX_RECORD_FORMATS: usize = 16;
+
+/// The most items one batched read names (`trees`, `participation_statuses`;
+/// `info.batched_reads` publishes it): a request naming more is refused as a
+/// whole, and the wallet asks in parts.
+pub const MAX_BATCHED_READS: usize = 64;
+
+/// The most bytes of entries a batched read's answer carries beyond its
+/// first: it stops before the entry that would take it past this, as a
+/// `leaf_data` page does ([`LEAF_PAGE_BYTES`]), and the wallet asks again for
+/// the items left out. One tree can be large (every leaf and node of a
+/// round's batch), and a wallet in a browser reads the whole answer before it
+/// takes any of it.
+pub const BATCHED_READ_BYTES: usize = 1 << 20;
+
+/// The ids one token of the reads' budget pays for in a
+/// `participation_statuses`: a full batch takes four. A status reads a few
+/// rows, a published tree every leaf of its batch.
+pub const STATUSES_PER_TOKEN: usize = 16;
+
+/// What a batched read takes of a budget before it reads, and gives back of
+/// what it did not use ([`read_each`]): the reads' ([`ReadBudget`]), or a
+/// test's.
+trait Budget {
+	/// Takes as many tokens as the budget holds, at least `least` and at most
+	/// `most`, and says how many it took; or refuses the request as a whole
+	/// when it holds fewer than `least`.
+	fn take(&self, least: f64, most: f64) -> Result<f64, Refusal>;
+	/// Gives back what was `taken` and not `used`.
+	fn give_back(&self, taken: f64, used: f64);
+}
+
+/// The reads' budget ([`App::reads`]) of one source, for one call.
+struct ReadBudget<'a> {
+	reads: &'a Limiter,
+	source: IpAddr,
+	call: &'static str,
+}
+
+impl Budget for ReadBudget<'_> {
+	fn take(&self, least: f64, most: f64) -> Result<f64, Refusal> {
+		self.reads.refusal_up_to(self.call, self.source, least, most)
+	}
+
+	fn give_back(&self, taken: f64, used: f64) {
+		self.reads.give_back(self.source, taken, used)
+	}
+}
+
+/// The entries of a batched read's answer ([`trees`],
+/// [`participation_statuses`]): each of `items` (the request's `what`)
+/// answered as the call alone answers it (`one`), in the order asked, an
+/// item's refusal in its place ([`api::Each`]), so an item the server does
+/// not know fails its own entry alone.
+///
+/// - More than [`MAX_BATCHED_READS`] items are refused as a whole
+///   (`malformed`), and the wallet asks in parts; none is answered with none.
+/// - Each distinct item (by `key`) is read once, and its answer stands again
+///   wherever the request names it again.
+/// - The budget is taken first: `cost` of the distinct items, or as much of
+///   it as the budget holds, down to what one item costs (refused as a
+///   whole, nothing read, when it holds less, as a batch of that one item
+///   would be). Only the distinct items what was taken pays for are read,
+///   `cost` of them never more than it: a budget whose burst is smaller
+///   than the request, or that is spent in part, has the answer stop before
+///   the first entry of an item it does not pay for, and the wallet asks
+///   again for the items left out. What the items not read would have cost
+///   of what was taken is given back, exactly.
+/// - Entries are serialized in the order asked until they reach
+///   [`BATCHED_READ_BYTES`], the first always answered however large: the
+///   answer stops before the entry that would take it past the bound. That
+///   entry's item was read (what it cost is kept), and it and every entry
+///   after it are left out; the wallet asks again for them.
+/// - A refusal that says nothing of the item (a 5xx: the database busy or
+///   failing, the server's own fault) refuses the whole request, as it
+///   refuses the call alone: the wallet asks again as it would for that call.
+async fn read_each<I, K, T, Fut>(what: &str, items: &[I], key: impl Fn(&I) -> K, cost: impl Fn(usize) -> f64,
+	budget: &(dyn Budget + Sync), mut one: impl FnMut(&I) -> Fut) -> Result<Vec<api::Each<T>>, Refusal>
+where
+	K: Ord,
+	T: Clone + serde::Serialize,
+	Fut: Future<Output = Result<T, Refusal>>,
+{
+	if items.len() > MAX_BATCHED_READS {
+		return Err(Refusal::malformed(format!("{} {}; one call names at most {}", items.len(), what, MAX_BATCHED_READS)));
+	}
+	let distinct = items.iter().map(&key).collect::<BTreeSet<K>>().len();
+	// What the budget gave, from one item's cost to every item's, and the
+	// distinct items that pays for (at least one).
+	let (taken, paid) = match distinct {
+		0 => (0.0, 0),
+		_ => {
+			let taken = budget.take(cost(1), cost(distinct))?;
+			(taken, (1..=distinct).take_while(|&m| cost(m) <= taken).count())
+		},
+	};
+	debug_assert!(distinct == 0 || paid > 0, "a budget takes at least one item's cost");
+	// Each item read, by the place of its first entry in the answer.
+	let mut first: BTreeMap<K, usize> = BTreeMap::new();
+	let mut out: Vec<api::Each<T>> = Vec::with_capacity(items.len());
+	let mut sizes: Vec<usize> = Vec::with_capacity(items.len());
+	let (mut bytes, mut read, mut failed) = (0usize, 0usize, None);
+	for item in items {
+		let k = key(item);
+		let (entry, size) = match first.get(&k) {
+			Some(&i) => (out[i].clone(), sizes[i]),
+			// What was taken is spent: the answer stops before this item,
+			// which is not read.
+			None if read == paid => break,
+			None => {
+				read += 1;
+				let entry = match one(item).await {
+					Ok(t) => api::Each::Answered(Box::new(t)),
+					Err(r) if r.status.is_server_error() => {
+						failed = Some(r);
+						break;
+					},
+					Err(r) => api::Each::Refused(api::ErrorBody { error: api::ErrorDetail { code: r.code, message: r.message } }),
+				};
+				let size = serde_json::to_vec(&entry).map_or(0, |v| v.len());
+				(entry, size)
+			},
+		};
+		if !out.is_empty() && bytes + size > BATCHED_READ_BYTES {
+			break;
+		}
+		first.entry(k).or_insert(out.len());
+		bytes += size;
+		sizes.push(size);
+		out.push(entry);
+	}
+	if taken > 0.0 {
+		budget.give_back(taken, cost(read));
+	}
+	match failed {
+		Some(r) => Err(r),
+		None => Ok(out),
+	}
+}
 
 /// A txid in internal byte order, as RPCs print it.
 fn txid_hex(t: &[u8; 32]) -> String {
@@ -2730,6 +3000,7 @@ pub fn router(app: Arc<App>) -> Router {
 		.route("/v1/lock_preimage", post(lock_preimage))
 		.route("/v1/submit_participation", post(submit_participation))
 		.route("/v1/participation_status", post(participation_status_call))
+		.route("/v1/participation_statuses", post(participation_statuses))
 		.route("/v1/holding_back", post(holding_back))
 		.route("/v1/withdraw_participation", post(withdraw_participation))
 		.route("/v1/decline_participation", post(decline_participation))
@@ -2754,6 +3025,7 @@ pub fn router(app: Arc<App>) -> Router {
 		.route("/v1/order_fill_delegation", post(orders::order_fill_delegation))
 		.route("/v1/order_state", post(orders::order_state))
 		.route("/v1/tree", post(tree))
+		.route("/v1/trees", post(trees))
 		.route("/v1/rounds", post(rounds))
 		.route("/v1/forfeit_leaves", post(forfeit_leaves))
 		.route("/v1/release_leaves", post(release_leaves))
@@ -3088,5 +3360,519 @@ mod tests {
 		}).await;
 		assert_eq!(r5, None);
 		assert!(started3.elapsed() < Duration::from_millis(120), "Turn::Pending bounded wait: {:?}", started3.elapsed());
+	}
+
+	/// A budget that keeps what a batched read takes of it and gives back,
+	/// and refuses every take once `spent`.
+	#[derive(Default)]
+	struct TestBudget {
+		spent: bool,
+		taken: std::sync::Mutex<Vec<f64>>,
+		given: std::sync::Mutex<Vec<(f64, f64)>>,
+	}
+
+	impl Budget for TestBudget {
+		fn take(&self, _: f64, most: f64) -> Result<f64, Refusal> {
+			if self.spent {
+				return Err(Refusal::new(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "the test's budget is spent"));
+			}
+			self.taken.lock().unwrap().push(most);
+			Ok(most)
+		}
+
+		fn give_back(&self, taken: f64, used: f64) {
+			self.given.lock().unwrap().push((taken, used));
+		}
+	}
+
+	/// A budget without a bound, for the routes the wire test serves.
+	struct Unbounded;
+
+	impl Budget for Unbounded {
+		fn take(&self, _: f64, most: f64) -> Result<f64, Refusal> {
+			Ok(most)
+		}
+
+		fn give_back(&self, _: f64, _: f64) {}
+	}
+
+	const LIMIT: usize = 64 * 1024;
+
+	fn txid_of(i: u8) -> String {
+		use elements::hashes::Hash as _;
+		elements::Txid::from_byte_array([i; 32]).to_string()
+	}
+
+	/// A published tree as `tree` answers it, of `leaves` leaves each
+	/// carrying `pad` bytes of terms, for the batch `txid:vout`.
+	fn a_tree(txid: &str, vout: u32, leaves: usize, pad: usize) -> api::PublishedTree {
+		api::PublishedTree {
+			kind: "tree".into(), round_txid: txid.into(), batch_vout: vout, token_vout: 0, connector_vout: 1,
+			asset: "aa".repeat(32), genesis_hash: "00".repeat(32), schedule: "01".into(), burn: false, delegated_reclaim: false,
+			radix: 4, reserve: api::TreeReserve::FeeRate(api::FeeRateReserve { floor_per_kvb: "1000".into(), multiple: "2".into() }),
+			min_leaf: "1000".into(), signer_record: None, round_state: Some("final".into()), nodes: vec![],
+			leaves: (0..leaves).map(|i| api::TreeLeaf {
+				template: "plain-1".into(), owner: "11".repeat(32), owner_nonce: format!("{:064x}", i), operator_nonce: "22".repeat(32),
+				exit_delay_units: 254, value: "5000".into(), unlock_hash: "33".repeat(32), leaf_id: None, script_pubkey: None,
+				preimage: None, htlc: None, order: Some(serde_json::json!({"pad": "x".repeat(pad)})), landing: None, channel: None,
+				claim: None,
+			}).collect(),
+		}
+	}
+
+	/// The trees a fake operator publishes, read as [`published_tree`] reads
+	/// one: a txid that does not read is `malformed`, a batch it does not
+	/// know `unknown_batch`, `broken` its own fault (a 5xx); every read kept
+	/// in `reads`.
+	struct FakeTrees {
+		known: BTreeMap<(String, u32), api::PublishedTree>,
+		broken: Option<(String, u32)>,
+		reads: std::sync::Mutex<Vec<(String, u32)>>,
+	}
+
+	impl FakeTrees {
+		fn new(known: Vec<api::PublishedTree>) -> FakeTrees {
+			FakeTrees { known: known.into_iter().map(|t| ((t.round_txid.clone(), t.batch_vout), t)).collect(), broken: None,
+				reads: Default::default() }
+		}
+
+		fn read(&self, b: &api::TreeRequest) -> std::future::Ready<Result<api::PublishedTree, Refusal>> {
+			self.reads.lock().unwrap().push((b.txid.clone(), b.vout));
+			std::future::ready((|| {
+				let txid = elements::Txid::from_str(&b.txid).map_err(|e| Refusal::malformed(format!("txid: {}", e)))?;
+				if self.broken.as_ref() == Some(&(b.txid.clone(), b.vout)) {
+					return Err(Refusal::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "the batch's own tree does not build"));
+				}
+				self.known.get(&(b.txid.clone(), b.vout)).cloned()
+					.ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "unknown_batch", format!("no batch is paid by {}:{}", txid, b.vout)))
+			})())
+		}
+	}
+
+	/// The participations a fake operator holds, read as
+	/// [`participation_status_of`] reads one.
+	struct FakeStatuses {
+		known: BTreeMap<String, api::ParticipationStatus>,
+		reads: std::sync::Mutex<Vec<String>>,
+	}
+
+	impl FakeStatuses {
+		fn new(ids: &[String]) -> FakeStatuses {
+			FakeStatuses {
+				known: ids.iter().enumerate().map(|(i, id)| (id.clone(), api::ParticipationStatus {
+					participation_id: id.clone(), state: if i % 2 == 0 { "released" } else { "pending" }.into(), attempt: i as u32,
+					unlock_hash: "44".repeat(32), refund_delay_units: 10, round: None, inputs: vec![], outputs: vec![], fees: vec![],
+					waiting: None, void_reason: None, fill: None,
+				})).collect(),
+				reads: Default::default(),
+			}
+		}
+
+		fn read(&self, id: &String) -> std::future::Ready<Result<api::ParticipationStatus, Refusal>> {
+			self.reads.lock().unwrap().push(id.clone());
+			std::future::ready((|| {
+				let raw = unhex32(id).map_err(Refusal::malformed)?;
+				self.known.get(id).cloned().ok_or_else(|| Refusal::new(StatusCode::NOT_FOUND, "unknown_participation",
+					format!("no participation {} is known", hex(&raw))))
+			})())
+		}
+	}
+
+	/// What a route answers for `r`, as the wallet reads it: its status and
+	/// its JSON body.
+	async fn rendered<T: IntoResponse>(r: T) -> (StatusCode, serde_json::Value) {
+		let resp = r.into_response();
+		let status = resp.status();
+		let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+		(status, serde_json::from_slice(&body).unwrap())
+	}
+
+	fn body_of(v: serde_json::Value) -> Result<Bytes, BytesRejection> {
+		Ok(Bytes::from(v.to_string()))
+	}
+
+	/// `trees` answers each batch, in the order asked, with exactly what
+	/// `tree` answers for it alone (the body of that call, its refusal
+	/// included), so a batch it does not know, or a txid that does not
+	/// read, fails its own entry alone; each batch named twice is read once,
+	/// its answer in each place; and it takes a token for each batch read.
+	#[tokio::test]
+	async fn trees_answers_each_batch_as_tree_alone_in_the_order_asked() {
+		let (a, b) = (txid_of(1), txid_of(2));
+		let fake = FakeTrees::new(vec![a_tree(&a, 0, 3, 0), a_tree(&a, 2, 1, 0), a_tree(&b, 0, 2, 0)]);
+		let asked = vec![
+			(b.clone(), 0), (a.clone(), 9), (a.clone(), 0), ("not a txid".to_string(), 0), (b.clone(), 0), (a.clone(), 2), (a.clone(), 9),
+		];
+		let budget = TestBudget::default();
+		let body = serde_json::json!({"batches": asked.iter().map(|(t, v)| serde_json::json!({"txid": t, "vout": v})).collect::<Vec<_>>()});
+		let answer = trees_with(body_of(body), LIMIT, &budget, |r| fake.read(r)).await;
+		let (status, v) = rendered(answer).await;
+		assert_eq!(status, StatusCode::OK, "{}", v);
+		let entries = v["trees"].as_array().unwrap();
+		assert_eq!(entries.len(), asked.len(), "one entry for each batch asked: {}", v);
+		for ((t, vout), entry) in asked.iter().zip(entries) {
+			let alone = rendered(fake.read(&api::TreeRequest { txid: t.clone(), vout: *vout }).await.map(Json)).await;
+			assert_eq!(*entry, alone.1, "{}:{} as `tree` answers it alone ({})", t, vout, alone.0);
+		}
+		assert_eq!(entries[1]["error"]["code"], "unknown_batch");
+		assert_eq!(entries[3]["error"]["code"], "malformed");
+		assert_eq!(entries[2]["round_txid"], a.as_str());
+		assert_eq!(entries[2]["leaves"].as_array().unwrap().len(), 3);
+		assert_eq!(entries[0], entries[4], "a batch named twice: its answer in each place");
+		// The reads the batch made (before the single reads above): each
+		// distinct batch once, in the order first named.
+		let reads = fake.reads.lock().unwrap()[..5].to_vec();
+		assert_eq!(reads, vec![(b.clone(), 0), (a.clone(), 9), (a.clone(), 0), ("not a txid".to_string(), 0), (a.clone(), 2)]);
+		assert_eq!(*budget.taken.lock().unwrap(), vec![5.0], "a token for each batch read");
+		assert_eq!(*budget.given.lock().unwrap(), vec![(5.0, 5.0)], "nothing to give back");
+		// The answer reads as the interface describes it.
+		let typed: api::Trees = serde_json::from_value(v.clone()).unwrap();
+		assert!(matches!(&typed.trees[1], api::Each::Refused(e) if e.error.code == "unknown_batch"));
+		assert!(matches!(&typed.trees[5], api::Each::Answered(t) if t.batch_vout == 2));
+	}
+
+	/// `participation_statuses` answers each id, in the order asked, with
+	/// exactly what `participation_status` answers for it alone; an id it
+	/// does not know, or one that does not read, fails its own entry alone;
+	/// an id named twice is read once; and it takes a token for each sixteen
+	/// ids.
+	#[tokio::test]
+	async fn participation_statuses_answers_each_as_participation_status_alone_in_the_order_asked() {
+		let ids: Vec<String> = (0..20u8).map(|i| hex(&[i + 1; 32])).collect();
+		let fake = FakeStatuses::new(&ids);
+		let unknown = hex(&[0xee; 32]);
+		let mut asked: Vec<String> = ids.iter().rev().cloned().collect();
+		asked.insert(3, unknown.clone());
+		asked.insert(7, "zz".into());
+		asked.push(ids[0].clone());
+		asked.push(unknown.clone());
+		let budget = TestBudget::default();
+		let answer = statuses_with(body_of(serde_json::json!({"ids": asked})), LIMIT, &budget, |id| fake.read(id)).await;
+		let (status, v) = rendered(answer).await;
+		assert_eq!(status, StatusCode::OK, "{}", v);
+		let entries = v["statuses"].as_array().unwrap();
+		assert_eq!(entries.len(), asked.len());
+		let read = fake.reads.lock().unwrap().len();
+		assert_eq!(read, 22, "each distinct id read once: 20 known, one unknown, one that does not read");
+		for (id, entry) in asked.iter().zip(entries) {
+			let alone = rendered(fake.read(id).await.map(Json)).await;
+			assert_eq!(*entry, alone.1, "{} as `participation_status` answers it alone ({})", id, alone.0);
+			if let Some(known) = fake.known.get(id) {
+				assert_eq!(entry["participation_id"], known.participation_id.as_str(), "in the order asked");
+			}
+		}
+		assert_eq!(entries[3]["error"]["code"], "unknown_participation");
+		assert_eq!(entries[7]["error"]["code"], "malformed");
+		assert_eq!(entries[asked.len() - 1], entries[3]);
+		assert_eq!(*budget.taken.lock().unwrap(), vec![2.0], "22 ids, a token for each sixteen");
+		let typed: api::ParticipationStatuses = serde_json::from_value(v).unwrap();
+		assert!(matches!(&typed.statuses[0], api::Each::Answered(s) if s.participation_id == ids[19]));
+	}
+
+	/// None asked is answered with none, nothing read and no budget taken;
+	/// 64 are answered; 65 are refused as a whole (400, `malformed`), before
+	/// any is read or any budget taken; a request that does not read is
+	/// refused as every call's is.
+	#[tokio::test]
+	async fn a_batched_read_of_none_answers_none_and_of_more_than_64_is_refused_whole() {
+		let txids: Vec<String> = (0..65u8).map(txid_of).collect();
+		let fake = FakeTrees::new(txids.iter().map(|t| a_tree(t, 0, 1, 0)).collect());
+		let statuses = FakeStatuses::new(&txids);
+		let batches = |n: usize| serde_json::json!({"batches": txids[..n].iter().map(|t| serde_json::json!({"txid": t, "vout": 0}))
+			.collect::<Vec<_>>()});
+		let budget = TestBudget::default();
+
+		let (status, v) = rendered(trees_with(body_of(batches(0)), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!((status, v), (StatusCode::OK, serde_json::json!({"trees": []})));
+		let (status, v) = rendered(statuses_with(body_of(serde_json::json!({"ids": []})), LIMIT, &budget, |id| statuses.read(id)).await).await;
+		assert_eq!((status, v), (StatusCode::OK, serde_json::json!({"statuses": []})));
+		assert!(budget.taken.lock().unwrap().is_empty() && fake.reads.lock().unwrap().is_empty());
+
+		let (status, v) = rendered(trees_with(body_of(batches(64)), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(v["trees"].as_array().unwrap().len(), 64);
+		let (status, v) = rendered(statuses_with(body_of(serde_json::json!({"ids": txids[..64]})), LIMIT, &budget, |id| statuses.read(id))
+			.await).await;
+		assert_eq!(status, StatusCode::OK);
+		assert_eq!(v["statuses"].as_array().unwrap().len(), 64);
+		assert_eq!(*budget.taken.lock().unwrap(), vec![64.0, 4.0]);
+
+		let (reads, taken) = (fake.reads.lock().unwrap().len(), budget.taken.lock().unwrap().len());
+		let (status, v) = rendered(trees_with(body_of(batches(65)), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!(status, StatusCode::BAD_REQUEST, "{}", v);
+		assert_eq!(v["error"]["code"], "malformed");
+		assert!(v["error"]["message"].as_str().unwrap().contains("at most 64"), "{}", v);
+		let (status, v) = rendered(statuses_with(body_of(serde_json::json!({"ids": txids})), LIMIT, &budget, |id| statuses.read(id))
+			.await).await;
+		assert_eq!(status, StatusCode::BAD_REQUEST, "{}", v);
+		assert_eq!(v["error"]["code"], "malformed");
+		assert_eq!(fake.reads.lock().unwrap().len(), reads, "nothing read");
+		assert_eq!(budget.taken.lock().unwrap().len(), taken, "no budget taken");
+
+		// The shape of every request, as every call's: unknown fields, or a
+		// batch without its output, refuse it whole.
+		for bad in [serde_json::json!({"batches": [], "more": 1}), serde_json::json!({"batches": [{"txid": txids[0]}]}),
+			serde_json::json!({"ids": []})]
+		{
+			let (status, v) = rendered(trees_with(body_of(bad.clone()), LIMIT, &budget, |r| fake.read(r)).await).await;
+			assert_eq!((status, v["error"]["code"].clone()), (StatusCode::BAD_REQUEST, serde_json::json!("malformed")), "{}", bad);
+		}
+		let (status, _) = rendered(statuses_with(body_of(serde_json::json!({"participation_ids": []})), LIMIT, &budget,
+			|id| statuses.read(id)).await).await;
+		assert_eq!(status, StatusCode::BAD_REQUEST);
+	}
+
+	/// A spent budget refuses the batch as a whole (429), nothing read; a
+	/// refusal of the server's own for one item (a 5xx) refuses the whole
+	/// request as it refuses that call alone, and gives back what the items
+	/// after it would have taken.
+	#[tokio::test]
+	async fn a_batch_is_refused_whole_on_a_spent_budget_or_a_fault_of_the_server() {
+		let txids: Vec<String> = (1..=4u8).map(txid_of).collect();
+		let mut fake = FakeTrees::new(txids.iter().map(|t| a_tree(t, 0, 1, 0)).collect());
+		let body = || body_of(serde_json::json!({"batches": txids.iter().map(|t| serde_json::json!({"txid": t, "vout": 0}))
+			.collect::<Vec<_>>()}));
+		let spent = TestBudget { spent: true, ..Default::default() };
+		let (status, v) = rendered(trees_with(body(), LIMIT, &spent, |r| fake.read(r)).await).await;
+		assert_eq!((status, v["error"]["code"].clone()), (StatusCode::TOO_MANY_REQUESTS, serde_json::json!("rate_limited")));
+		assert!(fake.reads.lock().unwrap().is_empty(), "nothing read");
+
+		fake.broken = Some((txids[1].clone(), 0));
+		let budget = TestBudget::default();
+		let (status, v) = rendered(trees_with(body(), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!((status, v["error"]["code"].clone()), (StatusCode::INTERNAL_SERVER_ERROR, serde_json::json!("internal")), "{}", v);
+		assert_eq!(fake.reads.lock().unwrap().len(), 2, "no item read past the fault");
+		assert_eq!(*budget.given.lock().unwrap(), vec![(4.0, 2.0)], "the two items not read given back");
+	}
+
+	/// An answer stops before the entry that would take it past
+	/// [`BATCHED_READ_BYTES`], the first always answered however large, and
+	/// gives back what the items it did not read would have taken; the
+	/// items it holds are a prefix of those asked, each whole.
+	#[tokio::test]
+	async fn a_batched_answer_stops_at_its_bound_on_bytes_and_gives_back_the_rest() {
+		let txids: Vec<String> = (1..=10u8).map(txid_of).collect();
+		// About 300 kB a tree: three fit the bound, the fourth does not.
+		let fake = FakeTrees::new(txids.iter().map(|t| a_tree(t, 0, 3, 100_000)).collect());
+		let one = serde_json::to_vec(&api::Each::Answered(Box::new(a_tree(&txids[0], 0, 3, 100_000)))).unwrap().len();
+		assert!(3 * one <= BATCHED_READ_BYTES && 4 * one > BATCHED_READ_BYTES, "{}", one);
+		let body = serde_json::json!({"batches": txids.iter().map(|t| serde_json::json!({"txid": t, "vout": 0})).collect::<Vec<_>>()});
+		let budget = TestBudget::default();
+		let (status, v) = rendered(trees_with(body_of(body), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!(status, StatusCode::OK);
+		let entries = v["trees"].as_array().unwrap();
+		assert_eq!(entries.len(), 3, "the batches that fit");
+		for (t, e) in txids.iter().zip(entries) {
+			assert_eq!(e["round_txid"], t.as_str(), "a prefix of those asked");
+			assert_eq!(e["leaves"].as_array().unwrap().len(), 3, "each whole");
+		}
+		assert_eq!(fake.reads.lock().unwrap().len(), 4, "the fourth read, and left out");
+		assert_eq!(*budget.given.lock().unwrap(), vec![(10.0, 4.0)], "the six not read given back");
+
+		// One tree past the bound alone is answered, as `tree` answers it.
+		let huge = FakeTrees::new(vec![a_tree(&txids[0], 0, 12, 100_000), a_tree(&txids[1], 0, 1, 0)]);
+		let body = serde_json::json!({"batches": [{"txid": txids[0], "vout": 0}, {"txid": txids[1], "vout": 0}]});
+		let (_, v) = rendered(trees_with(body_of(body), LIMIT, &TestBudget::default(), |r| huge.read(r)).await).await;
+		assert_eq!(v["trees"].as_array().unwrap().len(), 1);
+		assert_eq!(v["trees"][0]["leaves"].as_array().unwrap().len(), 12);
+	}
+
+	/// A take up to a request's cost takes as many whole tokens as both
+	/// buckets hold, at least the least asked and at most the most, and
+	/// says how many; what a request did not use of what it took is given
+	/// back exactly, never past a bucket's burst.
+	#[test]
+	fn the_limiter_takes_what_it_holds_up_to_a_cost_and_gives_back_what_a_short_answer_did_not_use() {
+		let a = ip("203.0.113.7");
+		let l = Limiter::new(0, 100, 0, 20);
+		assert_eq!(l.take_up_to(a, 1.0, 10.0), Ok(10.0));
+		l.give_back(a, 10.0, 4.0);
+		assert_eq!(l.take_up_to(a, 1.0, 64.0), Ok(16.0), "six given back: 16 left");
+		assert!(l.take(a).is_err());
+		// More than the source's burst: the burst alone taken, and given back
+		// of it exactly what was not used.
+		let l = Limiter::new(0, 100, 0, 20);
+		assert_eq!(l.take_up_to(a, 1.0, 64.0), Ok(20.0));
+		l.give_back(a, 20.0, 5.0);
+		assert_eq!(l.take_up_to(a, 1.0, 64.0), Ok(15.0), "fifteen of the twenty taken given back");
+		assert!(l.take(a).is_err());
+		// More than the overall burst: that burst alone, for every source.
+		let l = Limiter::new(0, 3, 0, 20);
+		assert_eq!(l.take_up_to(a, 1.0, 64.0), Ok(3.0));
+		assert!(l.take_up_to(ip("198.51.100.1"), 1.0, 64.0).is_err(), "the overall burst spent");
+		// A bucket spent in part: what is left, down to the least; below it,
+		// a wait for the least, as `take` waits for one.
+		let l = Limiter::new(0, 100, 0, 20);
+		assert!(l.take_n(a, 17.0).is_ok());
+		assert_eq!(l.take_up_to(a, 1.0, 64.0), Ok(3.0));
+		assert_eq!(l.take_up_to(a, 1.0, 64.0), l.take(a).map(|_| 0.0), "refused as one token is");
+		let l = Limiter::new(0, 100, 1, 1);
+		assert_eq!(l.take_up_to(a, 1.0, 64.0), Ok(1.0));
+		let wait = l.take_up_to(a, 1.0, 64.0).unwrap_err();
+		assert!(wait > Duration::ZERO && wait <= Duration::from_secs(1), "the least refilled at one a second: {:?}", wait);
+		// Whole tokens only, and never fewer than the least nor more than the
+		// most.
+		let l = Limiter::new(0, 100, 0, 20);
+		assert!(l.take_n(a, 15.5).is_ok());
+		assert_eq!(l.take_up_to(a, 1.0, 64.0), Ok(4.0), "four of 4.5");
+		assert_eq!(l.take_up_to(a, 2.0, 64.0).unwrap_err(), Duration::from_secs(60), "0.5 held, two asked, none refilled");
+		assert_eq!(l.take_up_to(a, 0.5, 64.0), Ok(0.5), "the least, though not whole");
+		let l = Limiter::new(0, 100, 0, 20);
+		assert_eq!(l.take_up_to(a, 1.0, 4.0), Ok(4.0));
+		// Nothing given back past a bucket's burst.
+		let l = Limiter::new(0, 100, 0, 20);
+		assert_eq!(l.take_up_to(a, 1.0, 2.0), Ok(2.0));
+		l.give_back(a, 50.0, 0.0);
+		assert_eq!(l.take_up_to(a, 1.0, 64.0), Ok(20.0));
+		assert!(l.take(a).is_err());
+	}
+
+	/// A reads' budget smaller than what a batch costs (its burst set
+	/// smaller, or spent in part) serves the part its tokens pay for and
+	/// never more: `trees` reads as many distinct batches as the tokens it
+	/// took, answers each in its place (a batch named again among them) and
+	/// stops before the first it did not pay for, the wallet asking again for
+	/// the rest; a budget holding one token serves one batch, as it serves a
+	/// `tree` asked alone; what the bound on bytes leaves unread is given back
+	/// exactly; and a spent budget refuses the batch whole, nothing read. The
+	/// same holds for `participation_statuses`, sixteen ids a token.
+	#[tokio::test]
+	async fn a_batched_read_reads_no_more_than_a_small_burst_pays_for() {
+		let a = ip("203.0.113.9");
+		let txids: Vec<String> = (1..=12u8).map(txid_of).collect();
+		let batches = |names: &[String]| body_of(serde_json::json!({"batches": names.iter()
+			.map(|t| serde_json::json!({"txid": t, "vout": 0})).collect::<Vec<_>>()}));
+		let answered = |v: &serde_json::Value| -> Vec<String> {
+			v["trees"].as_array().unwrap().iter().map(|e| e["round_txid"].as_str().unwrap().to_string()).collect()
+		};
+		// Twelve distinct batches, the first named again third.
+		let mut asked = txids.clone();
+		asked.insert(2, txids[0].clone());
+
+		// A source's burst of five, nothing refilled while the test runs, under
+		// a large overall one.
+		let fake = FakeTrees::new(txids.iter().map(|t| a_tree(t, 0, 1, 0)).collect());
+		let reads = Limiter::new(0, 1_000, 0, 5);
+		let budget = ReadBudget { reads: &reads, source: a, call: "a batch of published trees" };
+		let (status, v) = rendered(trees_with(batches(&asked), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!(status, StatusCode::OK, "{}", v);
+		assert_eq!(answered(&v), asked[..6].to_vec(), "the five batches paid for, in their places, the one named again among them");
+		assert_eq!(*fake.reads.lock().unwrap(), txids[..5].iter().map(|t| (t.clone(), 0)).collect::<Vec<_>>(),
+			"five read, each once: no more than the five tokens paid for");
+		assert!(reads.take(a).is_err(), "the five taken, every one used, none given back");
+		// The rest, asked again of the spent budget: refused whole, nothing read.
+		let (status, v) = rendered(trees_with(batches(&asked[6..]), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!((status, v["error"]["code"].clone()), (StatusCode::TOO_MANY_REQUESTS, serde_json::json!("rate_limited")), "{}", v);
+		assert_eq!(fake.reads.lock().unwrap().len(), 5, "nothing read of a spent budget");
+
+		// A budget spent in part to one token serves one batch, as it serves a
+		// `tree` asked alone.
+		let fake = FakeTrees::new(txids.iter().map(|t| a_tree(t, 0, 1, 0)).collect());
+		let reads = Limiter::new(0, 1_000, 0, 5);
+		assert!(reads.take_n(a, 4.0).is_ok());
+		let budget = ReadBudget { reads: &reads, source: a, call: "a batch of published trees" };
+		let (status, v) = rendered(trees_with(batches(&txids), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!(status, StatusCode::OK, "{}", v);
+		assert_eq!(answered(&v), txids[..1].to_vec());
+		assert_eq!(fake.reads.lock().unwrap().len(), 1);
+		assert!(reads.take(a).is_err());
+
+		// The overall burst smaller than the batch: the same, for every source.
+		let fake = FakeTrees::new(txids.iter().map(|t| a_tree(t, 0, 1, 0)).collect());
+		let reads = Limiter::new(0, 3, 0, 1_000);
+		let budget = ReadBudget { reads: &reads, source: a, call: "a batch of published trees" };
+		let (_, v) = rendered(trees_with(batches(&txids), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!(answered(&v), txids[..3].to_vec());
+		assert_eq!(fake.reads.lock().unwrap().len(), 3);
+		assert!(reads.take(ip("198.51.100.2")).is_err(), "the overall burst spent");
+
+		// The bound on bytes within what was paid for: the fourth batch read
+		// and left out, the fifth not read, and its token alone given back.
+		let fake = FakeTrees::new(txids.iter().map(|t| a_tree(t, 0, 3, 100_000)).collect());
+		let reads = Limiter::new(0, 1_000, 0, 5);
+		let budget = ReadBudget { reads: &reads, source: a, call: "a batch of published trees" };
+		let (_, v) = rendered(trees_with(batches(&txids[..10]), LIMIT, &budget, |r| fake.read(r)).await).await;
+		assert_eq!(answered(&v), txids[..3].to_vec(), "the batches that fit");
+		assert_eq!(fake.reads.lock().unwrap().len(), 4, "the fourth read, and left out");
+		assert!(reads.take(a).is_ok(), "the fifth batch's token given back");
+		assert!(reads.take(a).is_err(), "and no more");
+
+		// `participation_statuses`: a burst of two tokens reads 32 ids of 40.
+		let ids: Vec<String> = (1..=40u8).map(|i| hex(&[i; 32])).collect();
+		let statuses = FakeStatuses::new(&ids);
+		let reads = Limiter::new(0, 1_000, 0, 2);
+		let budget = ReadBudget { reads: &reads, source: a, call: "a batch of participation statuses" };
+		let (status, v) = rendered(statuses_with(body_of(serde_json::json!({"ids": ids})), LIMIT, &budget, |id| statuses.read(id))
+			.await).await;
+		assert_eq!(status, StatusCode::OK, "{}", v);
+		let got: Vec<&str> = v["statuses"].as_array().unwrap().iter().map(|e| e["participation_id"].as_str().unwrap()).collect();
+		assert_eq!(got, ids[..32].iter().map(String::as_str).collect::<Vec<_>>(), "sixteen ids a token");
+		assert_eq!(statuses.reads.lock().unwrap().len(), 32);
+		assert!(reads.take(a).is_err());
+	}
+
+	/// The two calls on the wire, as a wallet meets them: `POST` only, a
+	/// list in the order asked with an item's refusal in its place, none
+	/// for none, more than 64 refused with 400; and a route the server does
+	/// not have answered 404, as a server that predates them answers.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn the_batched_reads_on_the_wire() {
+		let (a, b) = (txid_of(7), txid_of(8));
+		let trees = Arc::new(FakeTrees::new(vec![a_tree(&a, 1, 2, 0), a_tree(&b, 0, 1, 0)]));
+		let ids: Vec<String> = (1..=3u8).map(|i| hex(&[i; 32])).collect();
+		let statuses = Arc::new(FakeStatuses::new(&ids));
+		let routes = Router::new()
+			.route("/v1/trees", post({
+				let trees = trees.clone();
+				move |body: Result<Bytes, BytesRejection>| {
+					let trees = trees.clone();
+					async move { trees_with(body, LIMIT, &Unbounded, |r| trees.read(r)).await }
+				}
+			}))
+			.route("/v1/participation_statuses", post({
+				let statuses = statuses.clone();
+				move |body: Result<Bytes, BytesRejection>| {
+					let statuses = statuses.clone();
+					async move { statuses_with(body, LIMIT, &Unbounded, |id| statuses.read(id)).await }
+				}
+			}))
+			.layer(DefaultBodyLimit::max(LIMIT));
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+		let (a2, ids2) = (a.clone(), ids.clone());
+		tokio::task::spawn_blocking(move || {
+			let post = |call: &str, body: serde_json::Value| {
+				let r = minreq::post(format!("{}/v1/{}", url, call)).with_header("Content-Type", "application/json")
+					.with_body(body.to_string()).send().unwrap();
+				(r.status_code, serde_json::from_str::<serde_json::Value>(r.as_str().unwrap()).unwrap_or(serde_json::Value::Null))
+			};
+			let (st, v) = post("trees", serde_json::json!({"batches": [{"txid": b, "vout": 0}, {"txid": a2, "vout": 0}, {"txid": a2, "vout": 1}]}));
+			assert_eq!(st, 200, "{}", v);
+			assert_eq!(v["trees"][0]["round_txid"], b.as_str());
+			assert_eq!(v["trees"][1]["error"]["code"], "unknown_batch");
+			assert_eq!(v["trees"][2]["batch_vout"], 1);
+			let (st, v) = post("trees", serde_json::json!({"batches": []}));
+			assert_eq!((st, v), (200, serde_json::json!({"trees": []})));
+			let many: Vec<serde_json::Value> = (0..65).map(|i| serde_json::json!({"txid": a2, "vout": i})).collect();
+			let (st, v) = post("trees", serde_json::json!({"batches": many}));
+			assert_eq!((st, v["error"]["code"].clone()), (400, serde_json::json!("malformed")), "{}", v);
+
+			let (st, v) = post("participation_statuses", serde_json::json!({"ids": [ids2[2], hex(&[9; 32]), ids2[0]]}));
+			assert_eq!(st, 200, "{}", v);
+			assert_eq!(v["statuses"][0]["participation_id"], ids2[2].as_str());
+			assert_eq!(v["statuses"][1]["error"]["code"], "unknown_participation");
+			assert_eq!(v["statuses"][2]["participation_id"], ids2[0].as_str());
+			let (st, v) = post("participation_statuses", serde_json::json!({"ids": []}));
+			assert_eq!((st, v), (200, serde_json::json!({"statuses": []})));
+			let (st, _) = post("participation_statuses", serde_json::json!({"ids": vec![ids2[0].clone(); 65]}));
+			assert_eq!(st, 400);
+
+			let got = minreq::get(format!("{}/v1/trees", url)).send().unwrap();
+			assert_eq!(got.status_code, 405, "POST only");
+			let (st, _) = post("no_such_call", serde_json::json!({}));
+			assert_eq!(st, 404, "a route the server does not have");
+		}).await.unwrap();
+		assert_eq!(trees.reads.lock().unwrap().len(), 3, "each batch asked read once, the 65 refused before any read");
 	}
 }
