@@ -1265,6 +1265,22 @@ fn given_assets(chosen: &[ParticipationRow]) -> BTreeSet<AssetId> {
 		.collect()
 }
 
+/// The coins `row` names as payments arriving that it still gives up, each
+/// once, in the order named. A name that is no leaf id, or names no input of
+/// it still given up, is dropped on its own and takes nothing from the
+/// others; each kept is then read in the operator's records
+/// ([`Rounds::arriving_coins`]).
+fn named_arriving(row: &ParticipationRow) -> Vec<[u8; 32]> {
+	let mut out: Vec<[u8; 32]> = vec![];
+	for named in &row.arriving {
+		let Ok(id) = crate::signer::unhex32(named) else { continue };
+		if row.inputs.iter().any(|i| i.leaf_id == id && !i.returned) && !out.contains(&id) {
+			out.push(id);
+		}
+	}
+	out
+}
+
 /// The members of each of `sets` some member of which is not among `ids`
 /// ([`Rounds::whole_sets`]).
 fn broken_sets(ids: &HashSet<[u8; 32]>, sets: &[Vec<[u8; 32]>]) -> HashSet<[u8; 32]> {
@@ -3378,18 +3394,15 @@ impl Rounds {
 	}
 
 	/// The coins `row` names as payments arriving (`arriving`) that the
-	/// operator's own records bear out, each on its own: one of its inputs,
-	/// out of round (a reassignment's or a fill's coin), that a transfer
-	/// paid to it from another's mailbox ([`Store::paid_by_another`]). A name
-	/// they do not bear out is logged and judged as any coin; it takes
-	/// nothing from the others.
+	/// operator's own records bear out, each on its own: one of its inputs
+	/// ([`named_arriving`]), out of round (a reassignment's or a fill's
+	/// coin), that a transfer paid to it from another's mailbox
+	/// ([`Store::paid_by_another`]). A name they do not bear out (the
+	/// wallet's own change, a round's coin) is logged and judged as any coin;
+	/// it takes nothing from the others, which keep their lane.
 	async fn arriving_coins(&self, row: &ParticipationRow) -> Result<HashSet<[u8; 32]>, RoundError> {
 		let mut out = HashSet::new();
-		for named in &row.arriving {
-			let Ok(id) = crate::signer::unhex32(named) else { continue };
-			if !row.inputs.iter().any(|i| i.leaf_id == id && !i.returned) {
-				continue;
-			}
+		for id in named_arriving(row) {
 			let out_of_round = match self.store.leaf(&id).await? {
 				Some(l) => CoinRecord::from_bytes(&l.record).is_ok_and(|r| matches!(r, CoinRecord::Transfer(_) | CoinRecord::Fill(_))),
 				None => false,
@@ -3398,7 +3411,7 @@ impl Rounds {
 				out.insert(id);
 			} else {
 				log::warn!("participation {} names {} as arriving, which the operator's records do not show paid to it by another: \
-					judged as any coin", crate::signer::hex(&row.id), named);
+					judged as any coin", crate::signer::hex(&row.id), crate::signer::hex(&id));
 			}
 		}
 		Ok(out)
@@ -5588,6 +5601,114 @@ mod tests {
 			a.exempt = true;
 			assert_eq!(judge(&[(1, &[11])], 0, &[a, ask(&[], &[])]), vec![true, true]);
 		}
+
+		/// A refresh giving up fresh coins of 10: `arriving`, those it names
+		/// that the operator's records bear out as payments arriving
+		/// ([`Rounds::arriving_coins`]), and `other`, those judged as any coin
+		/// (a name the records do not bear out, as the wallet's own change,
+		/// and a coin not named).
+		fn lane_ask(arriving: &[u8], other: &[u8]) -> CapAsk {
+			let mut a = ask(&[], &[arriving, other].concat());
+			if !arriving.is_empty() {
+				a.arriving.insert(x(), V * arriving.len() as u64);
+			}
+			a
+		}
+
+		/// The cap of 15 with `in_flight` in flight on a node none of `asks`
+		/// brings back, and payments arriving given a lane of `lane` (none for 0).
+		fn judge_lane(in_flight: u64, lane: u64, asks: &[CapAsk]) -> Vec<CapVerdict> {
+			let caps = BTreeMap::from([(x(), 15)]);
+			let coins = BTreeMap::from([(id(250), (x(), in_flight, vec![Some(id(251))]))]);
+			let lanes = if lane > 0 { BTreeMap::from([(x(), lane)]) } else { BTreeMap::new() };
+			CapJudge::new(&caps, BTreeMap::from([(x(), in_flight)]), &coins, &BTreeMap::new()).with_lanes(lanes).judge(asks)
+		}
+
+		#[test]
+		fn payments_arriving_the_records_bear_out_run_past_the_cap_within_the_lane() {
+			// 10 in flight: a coin of 10 takes it to 20, past the cap of 15.
+			assert_eq!(judge_lane(10, 10, &[lane_ask(&[20], &[])]), vec![CapVerdict::Runs], "within the cap and the lane of 10");
+			assert_eq!(judge_lane(10, 10, &[lane_ask(&[], &[20])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 20 }],
+				"the same coin, not borne out: the cap alone");
+			assert_eq!(judge_lane(10, 0, &[lane_ask(&[20], &[])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 20 }],
+				"no lane: the cap alone");
+			// Two coins of payments arriving take it to 30, past the lane too.
+			assert_eq!(judge_lane(10, 10, &[lane_ask(&[20, 21], &[])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 30 }]);
+			// The lane is shared: what one refresh of payments arriving took
+			// counts in flight for the next.
+			assert_eq!(judge_lane(10, 10, &[lane_ask(&[20], &[]), lane_ask(&[21], &[])]),
+				vec![CapVerdict::Runs, CapVerdict::Waits { asset: x(), in_flight: 20, would: 30 }]);
+		}
+
+		/// arca #754: a refresh names a payment arriving that the operator's
+		/// records bear out, and the wallet's own change, which they show the
+		/// wallet's own. The change's name is dropped alone: the payment keeps
+		/// its lane, where judging the whole refresh as any refresh would hold
+		/// it at the cap. What the refresh opens beside the payment stays
+		/// within the cap, so no lane is had by naming one payment beside
+		/// coins of any size.
+		#[test]
+		fn a_name_the_records_do_not_bear_out_takes_nothing_from_the_others() {
+			// 5 in flight, a lane of 20: the payment and the change open 20.
+			assert_eq!(judge_lane(5, 20, &[lane_ask(&[20], &[21])]), vec![CapVerdict::Runs],
+				"the payment in the lane, the change within the cap (5 + 10)");
+			assert_eq!(judge_lane(5, 20, &[lane_ask(&[], &[20, 21])]), vec![CapVerdict::Waits { asset: x(), in_flight: 5, would: 25 }],
+				"the whole refresh judged as any: what it would be had the change's name cost the payment its lane");
+			// 10 in flight: the change alone would take it past the cap (10 +
+			// 10), so the refresh waits whatever the lane; the payment alone runs.
+			assert_eq!(judge_lane(10, 20, &[lane_ask(&[20], &[21])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 30 }]);
+			assert_eq!(judge_lane(10, 20, &[lane_ask(&[20], &[])]), vec![CapVerdict::Runs]);
+			// Nothing borne out, nothing in the lane: a refresh naming only
+			// its own change is judged as any.
+			assert_eq!(judge_lane(10, 20, &[lane_ask(&[], &[21])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 20 }]);
+		}
+
+		/// arca #754 as reported, at a cap of 1,000,000 with 900,000 in flight
+		/// and a lane of 1,000,000: the refresh of the wallet's own change of
+		/// 499,520, which the wallet once named arriving, is judged as any and
+		/// waits (the operator's message, "900000 of a cap of 1000000 in
+		/// flight; this refresh would take it to 1399520"), while the refresh
+		/// of the older payment of 600,000, which the records bear out, runs.
+		#[test]
+		fn the_reported_refresh_of_own_change_waits_and_the_older_payment_runs() {
+			let caps = BTreeMap::from([(x(), 1_000_000)]);
+			let coins = BTreeMap::from([(id(250), (x(), 900_000, vec![Some(id(251))]))]);
+			let refresh = |leaf: u8, value: u64, borne_out: bool| {
+				let mut a = CapAsk::default();
+				a.adds.insert(x(), value);
+				a.opens.insert(x(), value);
+				a.given.insert(id(leaf));
+				if borne_out {
+					a.arriving.insert(x(), value);
+				}
+				a
+			};
+			let judge = |a: CapAsk| CapJudge::new(&caps, BTreeMap::from([(x(), 900_000)]), &coins, &BTreeMap::new())
+				.with_lanes(BTreeMap::from([(x(), 1_000_000)])).judge(&[a]);
+			assert_eq!(judge(refresh(30, 499_520, false)), vec![CapVerdict::Waits { asset: x(), in_flight: 900_000, would: 1_399_520 }]);
+			assert_eq!(judge(refresh(31, 600_000, true)), vec![CapVerdict::Runs]);
+		}
+	}
+
+	/// arca #754: each name of a participation's `arriving` is taken or
+	/// dropped on its own. A name that is no leaf id, names no input, or
+	/// names an input given back is dropped, and the others are kept, each
+	/// once, in the order named, for the operator's records to judge.
+	#[test]
+	fn each_arriving_name_is_dropped_on_its_own() {
+		let input = |n: u8, returned: bool| crate::store::ParticipationInput { leaf_id: [n; 32], asset: [9; 32], value: 10, margin: 0,
+			attestation: [0; 64], returned };
+		let hex = |n: u8| crate::signer::hex(&[n; 32]);
+		let row = |arriving: Vec<String>| ParticipationRow {
+			record_formats: vec![], arriving,
+			id: [1; 32], unlock_hash: [0; 32], preimage: [0; 32], attempt: 0, round_id: None, state: ParticipationState::Pending,
+			not_before: None, refund_delay_units: 1, inputs: vec![input(11, false), input(12, false), input(13, true)], outputs: vec![],
+			fees: vec![], waiting: None, void_reason: None, fill: None,
+		};
+		let named = named_arriving(&row(vec!["not hex".into(), hex(12), hex(40), hex(13), hex(11), hex(12), hex(11)[..62].to_string()]));
+		assert_eq!(named, vec![[12; 32], [11; 32]], "the two inputs still given up, once each, in the order named");
+		assert!(named_arriving(&row(vec![hex(13), hex(40)])).is_empty(), "nothing left to judge: no coin in the lane");
+		assert!(named_arriving(&row(vec![])).is_empty());
 	}
 
 	#[test]

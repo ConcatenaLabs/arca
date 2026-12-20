@@ -566,8 +566,9 @@ pub struct ParticipationsInfo {
 	#[serde(default)]
 	pub record_formats: bool,
 	/// The operator reads `arriving` on a participation: a refresh of
-	/// payments arriving, as its records bear them out, runs ahead of other
-	/// refreshes and past the in-flight cap, up to twice it.
+	/// payments arriving, as its records bear them out coin by coin, runs
+	/// ahead of other refreshes, and what those coins open may run past the
+	/// in-flight cap within the asset's lane (`assets[].arriving_lane`).
 	#[serde(default)]
 	pub arriving: bool,
 }
@@ -2167,10 +2168,14 @@ pub struct SubmitParticipation {
 	pub record_formats: Vec<String>,
 	/// The coins among `inputs` the wallet names as payments arriving
 	/// (received out of round, past what it counts as its own at once), by
-	/// leaf id, when the operator reads them (`info.participations.arriving`):
-	/// a refresh whose names the operator's records bear out runs ahead of
-	/// other refreshes and past the in-flight cap, up to twice it. Not part
-	/// of the participation's id.
+	/// leaf id, when the operator reads them (`info.participations.arriving`).
+	/// Each name is judged on its own: one the operator's records bear out
+	/// runs its refresh ahead of other refreshes, and what that coin opens
+	/// may run past the in-flight cap within the asset's lane
+	/// (`assets[].arriving_lane`); one they do not (the wallet's own change,
+	/// a round's coin) is judged as any coin, and takes nothing from the
+	/// others. A name that is not one of `inputs` is refused. Not part of the
+	/// participation's id.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub arriving: Vec<String>,
 }

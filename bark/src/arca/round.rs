@@ -1758,14 +1758,15 @@ impl Wallet {
 		//
 		// And, to an operator that reads it (`info.participations.arriving`),
 		// which coins it gives up are payments arriving
-		// ([`super::places`]): an operator whose records bear the names out
-		// runs that refresh ahead of the others, and past its in-flight cap up
-		// to twice it.
+		// ([`super::places`]): those another paid it, never its own change
+		// ([`Wallet::arriving_names`]). An operator runs a refresh with a name
+		// its records bear out ahead of the others, and the coins so named
+		// past its in-flight cap within the asset's lane; a name they do not
+		// bear out is judged as any coin, and takes nothing from the others.
 		let told;
 		let reads = |key: &str| info.as_ref().is_some_and(|i| i["participations"][key].as_bool() == Some(true));
 		let arriving: Vec<String> = if reads("arriving") && call == "submit_participation" && self.own_instant_limit()?.is_some() {
-			let p = self.places()?;
-			given.iter().filter(|l| p.of(l) == Some(super::places::Place::Arriving)).cloned().collect()
+			self.arriving_names(&self.places()?, given)
 		} else {
 			vec![]
 		};
