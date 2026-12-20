@@ -408,6 +408,50 @@ struct Memo {
 	/// scripts' answers it carried into a later view ([`ChainSource::scans`]).
 	scans: u64,
 	carried_count: u64,
+	/// Tests only: the source is held still ([`ChainSource::held_still`]).
+	#[cfg(test)]
+	still: Option<Still>,
+}
+
+/// Tests only: what holds a source still ([`ChainSource::held_still`]). It
+/// counts only the gaps its own test calls for, never those other tests'
+/// requests to an operator count in the process ([`GAPS`]), and its clock
+/// stands until its test moves it. A test that counts a source's requests
+/// then counts the same whatever else runs and however loaded the machine.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct Still {
+	gaps: u64,
+	now: web_time::Instant,
+}
+
+impl Memo {
+	/// The gaps come so far ([`gaps`]); a source held still counts its own.
+	fn gaps_now(&self) -> u64 {
+		#[cfg(test)]
+		if let Some(s) = self.still {
+			return s.gaps;
+		}
+		GAPS.load(Ordering::SeqCst)
+	}
+
+	/// The instant now, on the source's clock.
+	fn now(&self) -> web_time::Instant {
+		#[cfg(test)]
+		if let Some(s) = self.still {
+			return s.now;
+		}
+		web_time::Instant::now()
+	}
+
+	/// How long ago `t` was, on the source's clock.
+	fn since(&self, t: web_time::Instant) -> std::time::Duration {
+		#[cfg(test)]
+		if let Some(s) = self.still {
+			return s.now.saturating_duration_since(t);
+		}
+		t.elapsed()
+	}
 }
 
 /// What a view scanned, kept past it ([`Memo::carried`]): its tip, that
@@ -804,6 +848,26 @@ impl ChainSource {
 		self
 	}
 
+	/// Tests only: the source held still ([`Still`]), its clock standing at
+	/// the moment it is held.
+	#[cfg(test)]
+	fn held_still(self) -> Self {
+		self.memo.lock().expect("the chain memo").still = Some(Still { gaps: 0, now: web_time::Instant::now() });
+		self
+	}
+
+	/// Tests only: a gap ([`gap`]) for a source held still.
+	#[cfg(test)]
+	fn still_gap(&self) {
+		self.memo.lock().expect("the chain memo").still.as_mut().expect("a source held still").gaps += 1;
+	}
+
+	/// Tests only: moves the clock of a source held still on by `d`.
+	#[cfg(test)]
+	fn still_pass(&self, d: std::time::Duration) {
+		self.memo.lock().expect("the chain memo").still.as_mut().expect("a source held still").now += d;
+	}
+
 	/// The Bitcoin blocks that must bury a certified block's anchor for the
 	/// wallet to call it final: the operator's, once
 	/// [`ChainSource::follow_anchor_depth`] has read it, and [`ANCHOR_DEPTH`]
@@ -890,7 +954,7 @@ impl ChainSource {
 	/// since the command's look.
 	fn look_due(m: &Memo) -> bool {
 		let window = if m.looked_this_command { VIEW_FOR } else if m.shared { BURST_VIEW_FOR } else { return true };
-		!(m.gaps == GAPS.load(Ordering::SeqCst) && m.looked.is_some_and(|t| t.elapsed() < window))
+		!(m.gaps == m.gaps_now() && m.looked.is_some_and(|t| m.since(t) < window))
 	}
 
 	/// Looks at the view again when it is due ([`Self::look_due`]): the tip,
@@ -911,7 +975,7 @@ impl ChainSource {
 		if !Self::look_due(m) {
 			return Ok(None);
 		}
-		let gaps = GAPS.load(Ordering::SeqCst);
+		let gaps = m.gaps_now();
 		if m.gaps != gaps {
 			m.command.clear();
 		}
@@ -949,14 +1013,14 @@ impl ChainSource {
 					m.asked += 1;
 					if reads.len() == 1 {
 						m.unbatched.insert(reads[0].0.clone());
-						m.refused_batch = Some(web_time::Instant::now());
+						m.refused_batch = Some(m.now());
 					}
 					return self.look_with(m, &[]).map(|_| None);
 				},
 				_ => {
 					m.asked += 1;
 					m.batch = Some(false);
-					m.refused_batch = Some(web_time::Instant::now());
+					m.refused_batch = Some(m.now());
 					None
 				},
 			},
@@ -1005,7 +1069,7 @@ impl ChainSource {
 		m.view.insert(Self::read_key("getblockchaininfo", &[]), info);
 		m.view.insert(Self::read_key("getanchorstatus", &[]), anchors);
 		m.pool.insert(Self::read_key("getrawmempool", &[]), pool);
-		m.looked = Some(web_time::Instant::now());
+		m.looked = Some(m.now());
 		m.looked_this_command = true;
 		m.gaps = gaps;
 		Ok(extra)
@@ -1122,7 +1186,7 @@ impl ChainSource {
 			// What is kept within a command needs no look either, only that
 			// no gap came since it was read.
 			if matches!(keep, Keep::Command) {
-				if m.gaps != GAPS.load(Ordering::SeqCst) {
+				if m.gaps != m.gaps_now() {
 					m.command.clear();
 				}
 				if let Some(a) = m.command.get(&k).cloned() {
@@ -1275,7 +1339,7 @@ impl ChainSource {
 				Err(e) if !refuses_batch(&e) => return,
 				Err(_) => {
 					m.batch = Some(false);
-					m.refused_batch = Some(web_time::Instant::now());
+					m.refused_batch = Some(m.now());
 					return;
 				},
 			}
@@ -1285,7 +1349,7 @@ impl ChainSource {
 	/// Forgets a route's refusal of batches, and of methods in one, once it
 	/// is [`BATCH_AGAIN_AFTER`] old: the next look tries a batch again.
 	fn batch_again(m: &mut Memo) {
-		if m.refused_batch.is_some_and(|t| t.elapsed() >= BATCH_AGAIN_AFTER) {
+		if m.refused_batch.is_some_and(|t| m.since(t) >= BATCH_AGAIN_AFTER) {
 			m.refused_batch = None;
 			m.unbatched.clear();
 			if m.batch == Some(false) {
@@ -1990,7 +2054,7 @@ impl ChainSource {
 				// of commands shares.
 				if k > 0 {
 					let mut m = self.memo.lock().expect("the chain memo");
-					if m.looked.is_none_or(|t| t.elapsed() > VIEW_FOR / 2) {
+					if m.looked.is_none_or(|t| m.since(t) > VIEW_FOR / 2) {
 						m.looked = None;
 					}
 				}
@@ -2966,7 +3030,7 @@ mod test {
 	#[test]
 	fn legacy_tail_uses_the_live_activation_proof() {
 		let _serial = serial();
-		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None).held_still();
 		let hash = json!("01".repeat(32));
 		let key = ChainSource::read_key("getblockheader", &[hash.clone(), json!(true)]);
 		for operational in [true, false, true] {
@@ -2974,9 +3038,9 @@ mod test {
 			{
 				let mut m = chain.memo.lock().unwrap();
 				assert!(!m.view.contains_key(&key));
-				m.looked = Some(web_time::Instant::now());
+				m.looked = Some(m.now());
 				m.looked_this_command = true;
-				m.gaps = GAPS.load(Ordering::SeqCst);
+				m.gaps = m.gaps_now();
 				m.view.insert(ChainSource::read_key("getblockhash", &[json!(11)]), Ok(hash.clone()));
 				m.view.insert(key.clone(), Ok(json!({
 					"posfinal": true, "anchorstatus": "standing", "anchordepth": 2,
@@ -2993,7 +3057,7 @@ mod test {
 		let _serial = serial();
 		use elements::hashes::Hash;
 
-		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None).held_still();
 		assert_eq!(chain.follow_anchor_depth(Some(0)), 0);
 		let mut prev = BlockHash::all_zeros();
 		let headers: Vec<_> = (1..=3).map(|height| {
@@ -3019,9 +3083,9 @@ mod test {
 			chain.new_command();
 			{
 				let mut m = chain.memo.lock().unwrap();
-				m.looked = Some(web_time::Instant::now());
+				m.looked = Some(m.now());
 				m.looked_this_command = true;
-				m.gaps = GAPS.load(Ordering::SeqCst);
+				m.gaps = m.gaps_now();
 				m.view.insert(ChainSource::read_key("getblockchaininfo", &[]), Ok(json!({
 					"chain": "test", "blocks": 3, "headers": 3, "bestblockhash": hashes[2], "mediantime": 0,
 					"initialblockdownload": false
@@ -3300,22 +3364,29 @@ mod test {
 	#[test]
 	fn a_burst_of_commands_shares_one_look() {
 		let _serial = serial();
-		let mut m = Memo { looked: Some(web_time::Instant::now()), gaps: GAPS.load(Ordering::SeqCst), ..Default::default() };
+		let now = web_time::Instant::now();
+		let mut m = Memo { looked: Some(now), still: Some(Still { gaps: 0, now }), ..Default::default() };
 		m.looked_this_command = true;
 		assert!(!ChainSource::look_due(&m), "this command's own fresh look stands");
 		m.looked_this_command = false;
 		assert!(ChainSource::look_due(&m), "a command that does not share the view looks when it starts");
 		m.shared = true;
 		assert!(!ChainSource::look_due(&m), "the next command that shares it answers from it");
-		m.looked = Some(web_time::Instant::now() - BURST_VIEW_FOR - std::time::Duration::from_millis(1));
+		m.looked = Some(now - BURST_VIEW_FOR - std::time::Duration::from_millis(1));
 		assert!(ChainSource::look_due(&m), "a look older than the burst window is not shared");
-		m.looked = Some(web_time::Instant::now() - VIEW_FOR - std::time::Duration::from_millis(1));
+		m.looked = Some(now - VIEW_FOR - std::time::Duration::from_millis(1));
 		m.looked_this_command = true;
 		assert!(ChainSource::look_due(&m), "within a command, a view stands a second at most");
-		m.looked = Some(web_time::Instant::now());
+		m.looked = Some(now);
 		m.looked_this_command = false;
-		gap();
+		assert!(!ChainSource::look_due(&m));
+		m.still.as_mut().unwrap().gaps += 1;
 		assert!(ChainSource::look_due(&m), "a gap calls for a look at once");
+		// A source not held still counts the process's gaps: every request
+		// to the operator is one.
+		let m = Memo { looked: Some(web_time::Instant::now()), gaps: gaps(), looked_this_command: true, ..Default::default() };
+		gap();
+		assert!(ChainSource::look_due(&m), "a request to the operator calls for a look at once");
 	}
 
 	/// A broadcast calls for a look before the next read, within a command
@@ -3325,7 +3396,7 @@ mod test {
 	fn a_broadcast_calls_for_a_look_before_the_next_read() {
 		let _serial = serial();
 		let (url, requests) = picky_proxy();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let sent = || requests.load(Ordering::SeqCst);
 		assert!(chain.validates_anchors().unwrap());
 		let n = sent();
@@ -3344,7 +3415,7 @@ mod test {
 	fn a_burst_shares_the_rates_read_with_its_look() {
 		let _serial = serial();
 		let (url, requests) = picky_proxy();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let sent = || requests.load(Ordering::SeqCst);
 		chain.new_command();
 		chain.fee_rates().unwrap();
@@ -3359,7 +3430,7 @@ mod test {
 		chain.fee_rates().unwrap();
 		assert!(sent() > n, "a command that does not share the view reads them again");
 		let m = sent();
-		gap();
+		chain.still_gap();
 		chain.new_command();
 		chain.share_view();
 		chain.fee_rates().unwrap();
@@ -3534,7 +3605,7 @@ mod test {
 	fn a_new_tip_scans_again() {
 		let _serial = serial();
 		let (url, counts) = moving_tip();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let asked = |m: &str| counts.lock().unwrap().get(m).copied().unwrap_or(0);
 		let a = Script::from(vec![0x51]);
 		for n in 1..=3 {
@@ -3719,7 +3790,7 @@ mod test {
 			// The read ahead of the mempool's 40 transactions fails once.
 			let first = failure.clone();
 			let (url, _, alone) = mempool_route(txs.clone(), Arc::new(move |big, n| (big == 0 && n > LOOK.len()).then(|| first.clone())));
-			let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+			let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 			let asked = |m: &str| alone.lock().unwrap().get(m).copied().unwrap_or(0);
 			assert_eq!(chain.locate(std::slice::from_ref(&wanted)).unwrap(), vec![Some(OutPoint::new(txs[17].txid(), 0))], "{}", what);
 			let (lone, outputs) = (asked("getrawtransaction"), asked("gettxout"));
@@ -3735,7 +3806,7 @@ mod test {
 			// A look carrying one read fails once: the method stays batched.
 			let first = failure.clone();
 			let (url, _, alone) = mempool_route(txs.clone(), Arc::new(move |big, n| (big == 0 && n > LOOK.len()).then(|| first.clone())));
-			let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+			let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 			let asked = |m: &str| alone.lock().unwrap().get(m).copied().unwrap_or(0);
 			assert!(chain.validates_anchors().unwrap(), "{}", what);
 			chain.new_command();
@@ -3763,7 +3834,7 @@ mod test {
 		];
 		for (what, refusal) in refusals {
 			let (url, requests, alone) = mempool_route(txs.clone(), Arc::new(move |_, _| Some(refusal.clone())));
-			let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+			let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 			let asked = |m: &str| alone.lock().unwrap().get(m).copied().unwrap_or(0);
 			assert_eq!(chain.mempool_txs().unwrap().len(), 10, "{}", what);
 			chain.new_command();
@@ -3772,7 +3843,7 @@ mod test {
 			assert_eq!((asked("getrawtransaction"), asked("gettxout")), (10, 20), "{}: each read alone", what);
 			let n = requests.load(Ordering::SeqCst);
 			// Ten minutes on, a batch is tried once again.
-			chain.memo.lock().unwrap().refused_batch = Some(web_time::Instant::now() - BATCH_AGAIN_AFTER);
+			chain.still_pass(BATCH_AGAIN_AFTER);
 			chain.new_command();
 			assert!(chain.unspent_many(&ops).unwrap().iter().all(|u| *u), "{}", what);
 			assert_eq!(asked("batch"), 2, "{}: tried again after a while", what);
@@ -3814,7 +3885,7 @@ mod test {
 			asset, 100_000, Script::from(vec![0x51, i]))).collect();
 		let wanted = txs[17].output[0].clone();
 		let (url, requests, alone) = mempool_node(txs.clone());
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let found = chain.locate(std::slice::from_ref(&wanted)).unwrap();
 		assert_eq!(found, vec![Some(OutPoint::new(txs[17].txid(), 0))]);
 		let alone = alone.lock().unwrap().clone();
@@ -3885,7 +3956,7 @@ mod test {
 	fn a_look_rides_with_a_read_and_a_refused_method_is_asked_alone() {
 		let _serial = serial();
 		let (url, requests) = picky_proxy();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let sent = || requests.load(Ordering::SeqCst);
 		// The first look learns that the node takes a batch: one request.
 		assert!(chain.validates_anchors().unwrap());
@@ -3977,7 +4048,7 @@ mod test {
 	fn a_change_of_the_mempool_keeps_what_the_tip_fixes() {
 		let _serial = serial();
 		let (url, counts) = busy_mempool();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let asked = |m: &str| counts.lock().unwrap().get(m).copied().unwrap_or(0);
 		let hash = BlockHash::from_str(&"22".repeat(32)).unwrap();
 		let op = OutPoint::new(Txid::from_str(&"33".repeat(32)).unwrap(), 0);
@@ -4059,7 +4130,7 @@ mod test {
 	fn a_certified_block_is_not_asked_again() {
 		let _serial = serial();
 		let (url, counts) = moving_tip();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let asked = |m: &str| counts.lock().unwrap().get(m).copied().unwrap_or(0);
 		let (yes, no) = (BlockHash::from_str(CERTIFIED).unwrap(), BlockHash::from_str(&"bb".repeat(32)).unwrap());
 		let before = chain.asked_by_method();
@@ -4098,7 +4169,7 @@ mod test {
 		}
 		assert!(alone(&before) > 300, "the read ahead lost to the next look: {} asked alone", alone(&before));
 		let (url, counts) = busy_mempool_slow(40);
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		chain.new_command();
 		assert!(chain.unspent_many(&ops).unwrap().iter().all(|u| *u));
 		assert_eq!(alone(&chain), 0, "every answer used in the view it was read in");
