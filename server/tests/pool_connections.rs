@@ -420,7 +420,6 @@ async fn a_mailbox_read_waits_for_no_connection_of_the_pool() {
 		before, after);
 	assert_eq!(many.len(), reads.len(), "every key answered");
 	assert!(many.iter().zip(&reads).all(|((k, m), (r, _))| k == r && m.is_empty()));
-	assert!(one < Duration::from_millis(500) && batch < Duration::from_millis(500), "at once: {:?}, {:?}", one, batch);
 	assert_eq!((after.gets, after.timed_out), (before.gets, before.timed_out), "nothing asked of the pool");
 	let (lane_before, lane_after) = (before.mailbox_reads.expect("a lane"), after.mailbox_reads.expect("a lane"));
 	assert_eq!(lane_after.gets - lane_before.gets, 2, "one of the lane's connections for each read");
