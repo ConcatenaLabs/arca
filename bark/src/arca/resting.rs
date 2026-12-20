@@ -721,6 +721,12 @@ impl Wallet {
 	fn resting_fill_plan(&mut self, info: &Value, order: &str, o: &Value, amount: Option<u64>, got: &NewLeaf, change_leaf: &NewLeaf)
 		-> Result<RestingFill, Error>
 	{
+		self.resting_fill_plan_for(info, order, o, amount, got, change_leaf, false)
+	}
+
+	fn resting_fill_plan_for(&mut self, info: &Value, order: &str, o: &Value, amount: Option<u64>, got: &NewLeaf,
+		change_leaf: &NewLeaf, reads_all: bool) -> Result<RestingFill, Error>
+	{
 		// The order's coin, from its record, checked against its round as a
 		// coin received is: the fill rests on it.
 		let asset_a = AssetId::from_str(o["asset"].as_str().unwrap_or("")).map_err(|e| Error::Parse(e.to_string()))?;
@@ -777,7 +783,7 @@ impl Wallet {
 		let mut done = None;
 		// An order an older build published names no format it reads: its
 		// maker reads no coin record of the newer format.
-		let maker_reads = Self::reads_exit_format(&json!({"reads": o["maker_reads"]}));
+		let maker_reads = reads_all || Self::reads_exit_format(&json!({"reads": o["maker_reads"]}));
 		let mut unread = 0u64;
 		let mut too_deep = 0u64;
 		for mut c in self.coins_to_give(asset_b, super::places::Spend::Trade)? {
@@ -825,10 +831,11 @@ impl Wallet {
 			}
 			// Coins enough, but of a format the order's maker cannot read:
 			// say so, as a payment or a swap with an older build does.
-			if unread > 0 && kept.saturating_add(unread) > price {
-				return Err(Error::Refused(format!("the order's maker runs an older build, which reads no coin whose past holds a checkpoint \
-					with its owner's exit, and the wallet's coins of asset {} that would pay this fill of {} are such coins: they pay it \
-					once a round refreshes them (refresh-received), or once the maker updates; nothing was signed", asset_b, filled)));
+			if unread > 0 {
+				let covers = self.resting_fill_plan_for(info, order, o, amount, got, change_leaf, true).is_ok();
+				if let Some(reason) = older_maker_refusal(asset_b, filled, covers) {
+					return Err(reason);
+				}
 			}
 			// Coins a round must refresh or make final first (the fill pays out
 			// of round, so the operator's depth limit counts too): said so,
@@ -1388,9 +1395,28 @@ fn fill_margin(oc: &arca_covenant::ValidCoin, plan: &arca_covenant::order::Order
 	Ok(m.margin(u.tx.vsize()))
 }
 
+// As in choose(), diagnose compatibility only if selection succeeds with
+// the format restriction lifted, including checkpoints, fees and change.
+fn older_maker_refusal(asset: AssetId, filled: u64, covers: bool) -> Option<Error> {
+	covers.then(|| Error::Refused(format!("the order's maker runs an older build, which reads no coin whose past holds a checkpoint \
+		with its owner's exit, and the wallet's coins of asset {} that would pay this fill of {} are such coins: they pay it \
+		once a round refreshes them (refresh-received), or once the maker updates; nothing was signed", asset, filled)))
+}
+
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	#[test]
+	fn older_maker_reason_requires_a_fill_that_can_be_funded() {
+		use elements::hashes::Hash as _;
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let reason = older_maker_refusal(asset, 1000, true).unwrap().to_string();
+		assert!(reason.contains("older build"));
+		assert!(reason.contains("refresh-received") && reason.contains("maker updates"));
+		assert!(!reason.contains("keep 0 past their checkpoints"));
+		assert!(older_maker_refusal(asset, 1000, false).is_none());
+	}
 
 	#[test]
 	fn order_states_are_read_once_each_in_reads_of_at_most_a_hundred() {
