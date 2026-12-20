@@ -547,6 +547,17 @@ impl Wallet {
 	///   [`Self::settle_first`] with `spread` ([`Self::spread_of`]), so the
 	///   next trades from them go at once.
 	///
+	/// Trade proceeds ([`super::places`]) are received coins to these rules:
+	/// `depth` and `expiry` name them, and `idle` gives them up. No rule
+	/// gives them up while the person uses the wallet otherwise, as none
+	/// needs to: they pay at once inside the Arca, over Lightning and on the
+	/// chain, and trade on at once, so an upkeep refresh would hold them in
+	/// a round nobody asked for. The one spend that waits for their round,
+	/// the leg of a cross-chain swap paid to another party, names them in its
+	/// refusal ([`Error::SettleFirst`], which `settle_first` puts through),
+	/// and a leg the wallet locks over Lightning puts them through the next
+	/// round itself ([`Self::settle_proceeds`]).
+	///
 	/// What goes now (`give_up`): while the wallet sets an instant limit,
 	/// the coins the rules name and no other (each rule's own: the arriving
 	/// coins, those near the depth limit or their expiry, the counted coins

@@ -738,8 +738,10 @@ impl Wallet {
 	/// names ([`super::plan`]). While a quote runs, the coins it counts in
 	/// refreshes that wait as well ([`Self::counted_given`]). While the
 	/// wallet sets an instant limit, no coin its place bars from `spend`
-	/// ([`super::places`]): an arriving coin, and trade proceeds for a
-	/// payment that leaves the Arca. While the call names the coins it pays
+	/// ([`super::places`]): an arriving coin, and trade proceeds for the leg
+	/// of a cross-chain swap paid to another party (a payment inside the
+	/// Arca, over Lightning or on the chain takes them at once). While the
+	/// call names the coins it pays
 	/// from ([`Self::paying_from`]), none but those; and while a payment
 	/// under a hash chooses its coins, none its lock would outlive
 	/// ([`Self::choose_coins_alone_first`]).

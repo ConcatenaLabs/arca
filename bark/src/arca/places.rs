@@ -999,22 +999,66 @@ impl Wallet {
 		places.coins.iter().filter(|(_, _, p)| barred(*p)).map(|(c, ..)| c.leaf_id.clone()).collect()
 	}
 
-	/// Gives up in the next round every live coin of `asset` placed as trade
-	/// proceeds, so that a payment only settled coins may make goes ahead
-	/// after it; answers what it gave up (0 when none, or with no limit set).
-	pub(crate) fn settle_proceeds(&mut self, asset: AssetId) -> Result<u64, Error> {
+	/// The coins of `places` placed as trade proceeds that a refresh may
+	/// give up, of `asset` when named, by leaf id: live, and none of a
+	/// resting order (a fill that rests the order again is of `trade`
+	/// lineage, and refreshing its coin cancels the order), of a channel, or
+	/// held out as spent by another device of the wallet (`elsewhere`,
+	/// [`Wallet::spent_elsewhere`]), which is not the wallet's to move.
+	fn live_proceeds(places: &Places, asset: Option<AssetId>, elsewhere: &BTreeSet<String>) -> Vec<String> {
+		let asset = asset.map(|a| a.to_string());
+		places.coins.iter()
+			.filter(|(c, _, pl)| *pl == Place::Proceeds && c.state == "live" && asset.as_ref().is_none_or(|a| c.asset == *a))
+			.filter(|(c, ..)| !super::resting::is_order_coin(c) && !places.channels.contains(&c.leaf_id) && !elsewhere.contains(&c.leaf_id))
+			.map(|(c, ..)| c.leaf_id.clone()).collect()
+	}
+
+	/// The trade proceeds of `asset` that [`Self::settle_proceeds`] gives up
+	/// for a cross-chain leg whose refusal names `named`
+	/// ([`Error::SettleFirst`]): those of them [`Self::live_proceeds`]
+	/// allows. None with no limit set: nothing bars proceeds then.
+	pub(crate) fn proceeds_to_settle(&self, asset: AssetId, named: &[String]) -> Result<Vec<String>, Error> {
 		if self.own_instant_limit()?.is_none() {
-			return Ok(0);
+			return Ok(vec![]);
 		}
 		let p = self.places()?;
-		let ids: Vec<String> = p.coins.iter().filter(|(c, _, pl)| *pl == Place::Proceeds && c.state == "live" && c.asset == asset.to_string())
-			.map(|(c, ..)| c.leaf_id.clone()).collect();
-		let value: u64 = p.coins.iter().filter(|(c, ..)| ids.contains(&c.leaf_id)).map(|(c, ..)| c.value).sum();
+		Ok(Self::live_proceeds(&p, Some(asset), &self.spent_elsewhere()?).into_iter().filter(|l| named.contains(l)).collect())
+	}
+
+	/// Gives up in the next round the trade proceeds of `asset` that the
+	/// refusal of a cross-chain leg names (`named`, [`Error::SettleFirst`]),
+	/// as [`Self::proceeds_to_settle`] sorts them, so that the leg, which
+	/// only settled and counted coins may pay, goes ahead after it: all in
+	/// one refresh when the operator takes them so, else each alone, so one
+	/// it refuses (above the wallet's fee bound, past its exit deadline)
+	/// holds back no other. Their refresh is the wallet's own, so a payment
+	/// that needs them takes it back while it waits, as any. Answers what it
+	/// gave up (0 when none, or with no limit set).
+	pub(crate) fn settle_proceeds(&mut self, asset: AssetId, named: &[String]) -> Result<u64, Error> {
+		let ids = self.proceeds_to_settle(asset, named)?;
 		if ids.is_empty() {
 			return Ok(0);
 		}
-		let quote = self.refresh_quote(&ids, None)?;
-		self.participate(quote, None)?;
+		let given = match self.refresh_quote(&ids, None) {
+			Ok(quote) => {
+				self.participate(quote, None)?;
+				ids
+			},
+			Err(_) => {
+				let mut given = vec![];
+				for id in ids {
+					if let Ok(quote) = self.refresh_quote(std::slice::from_ref(&id), None) {
+						self.participate(quote, None)?;
+						given.push(id);
+					}
+				}
+				given
+			},
+		};
+		let mut value = 0u64;
+		for l in &given {
+			value = value.saturating_add(self.store.coin(l)?.map_or(0, |c| c.value));
+		}
 		Ok(value)
 	}
 
@@ -1600,6 +1644,28 @@ mod place_tests {
 			made
 		}
 
+		/// A resting order of the wallet's own, made in a round: an `order-3`
+		/// leaf of `value` of `asset`, selling it for `wants`. Its record.
+		fn order(&mut self, asset: AssetId, wants: AssetId, value: u64) -> CoinRecord {
+			use arca_covenant::order::{OrderLeafTerms, OrderTerms, SeqdexOrder, SeqdexVersion};
+			use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+			let n = self.nonce();
+			let delay = RelativeTime::from_units(254).unwrap();
+			let terms = OrderLeafTerms {
+				landed: SeqdexOrder { terms: OrderTerms { asset_a: asset, asset_b: wants, rate_num: 1, rate_den: 1, min_lot: 1_000 },
+					maker: [0x61; 32], expiry: FAR, refund_key: party(62), version: SeqdexVersion::V2 },
+				credits: [71u8, 72, 73, 74].map(|k| party(k).serialize()),
+			};
+			let schedule = arca_covenant::ClockSchedule::new(AssetId::from_slice(&[0x41; 32]).unwrap(), self.w.operator, delay,
+				vec![arca_covenant::MedianTime::from_consensus(FAR).unwrap()]).unwrap();
+			let leaf = LeafSpec { claim: None, template: Template::Order3, owner: self.w.keys.leaf_xonly(&n).unwrap(), value,
+				owner_nonce: n, operator_nonce: n, exit_delay: delay, unlock_hash: [0x44; 32], htlc: None, order: Some(terms),
+				landing: None, channel: None };
+			let tree = Tree::build(TreeParams { asset, chain: self.w.genesis, schedule, burn: false, delegated_reclaim: false, radix: 4,
+				reserve: ReserveRule::Fixed { node: 1_000, entry: 1_000 }, min_leaf: 1_000 }, &[leaf]).unwrap();
+			CoinRecord::Leaf { record: tree.record(0), preimage: [0x44; 32], auths: vec![] }
+		}
+
 		/// Keeps the wallet's coin `record` live, its transfer recorded by the
 		/// operator's signer at `entry`: its leaf id.
 		fn keep(&mut self, record: &CoinRecord, entry: u64) -> String {
@@ -1711,6 +1777,117 @@ mod place_tests {
 			let c = cp["coins"].as_array().unwrap().iter().find(|c| c["leaf_id"] == leaf.as_str()).unwrap();
 			assert_eq!((c["state"].as_str(), c["place"].as_str()), (Some("live"), Some(place)), "{}", c);
 		}
+	}
+
+	/// arca #757: trade proceeds the wallet receives while the person uses it
+	/// (not left alone, far from the depth limit and from their expiry) can
+	/// leave the Arca at once. A payment over Lightning, an offboard and an
+	/// order on the chain are each a payment ([`Spend::Pay`]). No place bars
+	/// proceeds from one, and no refusal names them as waiting for a round.
+	/// They were once barred, and every such payment from them was refused
+	/// until a round that no rule asked for. Only the leg of a cross-chain
+	/// swap paid to another party waits for their round, and its refusal
+	/// names them as proceeds. So the upkeep holds them in no round while
+	/// the person uses the wallet: `refresh_needed` names no rule for them
+	/// then, and they stay spendable.
+	#[test]
+	fn trade_proceeds_received_in_use_leave_the_arca_at_once() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-757-in-use");
+		let (x, y) = (h.x, h.y);
+		let lim = 1_000_000;
+		// The wallet's settled board of X traded for 400,000 Y, every
+		// checkpoint with its owner's exit.
+		let board = h.record(&h.boards[0]);
+		let t = h.theirs(131, y, 400_000);
+		let proceeds = h.reassign(&[(&board, true), (&t, true)], &[(y, 400_000, true), (x, 1_000_000, false)], 1).remove(0);
+		let p = h.places(lim);
+		assert_eq!(p.of(&proceeds), Some(Place::Proceeds));
+		assert!(Wallet::barred(&p, Spend::Pay).is_empty(), "a payment out of the Arca takes them");
+		assert!(Wallet::barred(&p, Spend::Trade).is_empty(), "so does a trade");
+		assert_eq!(Wallet::barred(&p, Spend::CrossChain), vec![proceeds.clone()], "a leg paid to another party does not");
+		let cp = h.w.coin_places_of(p).unwrap();
+		assert_eq!(cp["spendable"][y.to_string()], "400000", "{}", cp);
+
+		// The selection as a payment reads it: nothing bars them, and nothing
+		// waits for their round; a cross-chain leg names them, as proceeds.
+		let info = h.w.server_info().unwrap();
+		let (deep, reads) = (super::super::pay::depth_limit(&info), super::super::pay::Reads::ALL);
+		assert!(!h.w.unspendable(Spend::Pay).unwrap().contains(&proceeds));
+		let pay = h.w.round_first(&info, y, Spend::Pay, deep, reads).unwrap();
+		assert!(pay.is_empty(), "no payment out of the Arca waits for their round: {:?}", pay);
+		let leg = h.w.round_first(&info, y, Spend::CrossChain, deep, reads).unwrap();
+		assert_eq!(leg.iter().map(|(l, v, _)| (l.as_str(), *v)).collect::<Vec<_>>(), [(proceeds.as_str(), 400_000)]);
+		assert!(leg[0].2.contains("trade proceeds"), "{}", leg[0].2);
+
+		// In use, no upkeep refresh holds them in a round nobody asked for.
+		let rates = h.rates.clone();
+		let need = h.w.refresh_needed_in(None, |w| w.places_under(Some(limit(lim)), || rates)).unwrap();
+		assert_eq!(need["received"], json!([proceeds]), "{}", need);
+		assert_eq!((&need["needed"], &need["give_up"]), (&json!(false), &json!([])), "{}", need);
+	}
+
+	/// arca #757: a cross-chain leg that waits for proceeds gives up, in the
+	/// next round, the live proceeds of its asset that its refusal names, and
+	/// nothing else ([`Wallet::proceeds_to_settle`]). It never gives up the
+	/// coin of a resting order of the wallet's that a fill rested again: that
+	/// coin is of `trade` lineage, and refreshing it cancels the order. Nor a
+	/// coin held out as spent by another device of the wallet, nor one in a
+	/// round already, nor one of another asset, nor one the refusal does not
+	/// name, nor anything but proceeds; and nothing with no instant limit
+	/// set, as nothing bars proceeds then.
+	#[test]
+	fn a_cross_chain_leg_puts_through_a_round_the_proceeds_it_names_and_no_resting_order() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-757-leg");
+		let (x, y) = (h.x, h.y);
+		// The first board for 600,000 Y in two coins, the second for 100,000 Y.
+		let b0 = h.record(&h.boards[0]);
+		let t = h.theirs(141, y, 600_000);
+		let made = h.reassign(&[(&b0, true), (&t, true)], &[(y, 400_000, true), (y, 200_000, true), (x, 1_000_000, false)], 1);
+		let (named_one, held_elsewhere) = (made[0].clone(), made[1].clone());
+		let b1 = h.record(&h.boards[1]);
+		let t = h.theirs(142, y, 100_000);
+		let in_a_round = h.reassign(&[(&b1, true), (&t, true)], &[(y, 100_000, true), (x, 2_000_000, false)], 2).remove(0);
+		// A resting order of the wallet's selling Y, filled in part: the
+		// maker's credit in X, and the order resting again in Y.
+		let order = h.order(y, x, 1_000_000);
+		let taker = h.theirs(143, x, 300_000);
+		let outs: Vec<ExplicitOutput> = [(x, 300_000), (y, 700_000), (y, 300_000)].iter()
+			.map(|(a, v)| ExplicitOutput::new(*a, *v, Script::new())).collect();
+		let ins = vec![TransferInput { coin: taker, checkpoint_value: 1, checkpoint: pair(), reassignment: pair(), exit: true,
+			lock: None }];
+		let fill = OrderFill { order, signature: Signature::from_slice(&[1; 64]).unwrap(), partial: true, inputs: ins, outputs: outs };
+		let (cn, rn) = (h.nonce(), h.nonce());
+		let credit = FillCoin { fill: fill.clone(), index: 0, leaf: FillLeaf::Credit { owner_nonce: cn } };
+		let credit = h.keep(&CoinRecord::Fill(Box::new(credit)), 3);
+		let rest = h.keep(&CoinRecord::Fill(Box::new(FillCoin { fill, index: 1, leaf: FillLeaf::Rest { owner_nonce: rn } })), 3);
+		// A payment of Y from another: received, not proceeds.
+		let s = h.theirs(144, y, 50_000);
+		let paid = h.reassign(&[(&s, false)], &[(y, 50_000, true)], 4).remove(0);
+		h.w.store.set_coin_state(&in_a_round, "given", "participation of a refresh").unwrap();
+		h.w.store.set_meta("spent_elsewhere", &json!({ held_elsewhere.clone(): NOW + 3_600 }).to_string()).unwrap();
+
+		let p = h.w.places().unwrap();
+		for (l, place) in [(&named_one, Place::Proceeds), (&held_elsewhere, Place::Proceeds), (&in_a_round, Place::Proceeds),
+			(&credit, Place::Proceeds), (&rest, Place::Proceeds), (&paid, Place::Arriving)]
+		{
+			assert_eq!(p.of(l), Some(place), "{}", l);
+		}
+		assert!(super::super::resting::is_order_coin(&h.w.store.coin(&rest).unwrap().unwrap()), "the order, resting again");
+
+		let named = [&named_one, &held_elsewhere, &in_a_round, &credit, &rest, &paid].map(|l| l.to_string());
+		assert_eq!(h.w.proceeds_to_settle(y, &named).unwrap(), [named_one.clone()]);
+		assert_eq!(h.w.proceeds_to_settle(x, &named).unwrap(), [credit.clone()], "the maker's credit is proceeds of its own asset");
+		assert!(h.w.proceeds_to_settle(y, &named[1..]).unwrap().is_empty(), "only what the refusal names");
+		// No refresh can be quoted for these coins written by hand: none goes,
+		// and the leg's refusal stands as it is.
+		assert_eq!(h.w.settle_proceeds(y, &named).unwrap(), 0);
+		for l in [&named_one, &held_elsewhere, &rest] {
+			assert_eq!(h.w.store.coin(l).unwrap().unwrap().state, "live", "{}", l);
+		}
+		h.w.set_instant_limit(None).unwrap();
+		assert!(h.w.proceeds_to_settle(y, &named).unwrap().is_empty(), "with no limit set nothing bars proceeds");
 	}
 
 	/// arca #769, review RV35-4: what a trade buys with counted money takes
