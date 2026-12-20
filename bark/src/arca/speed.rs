@@ -65,6 +65,28 @@ pub const REFRESH_IDLE: u64 = 120;
 /// The rules [`Wallet::refresh_needed`] weighs, by name, in its order.
 pub const REFRESH_RULES: [&str; 6] = ["arriving", "depth", "exposure", "expiry", "idle", "shape"];
 
+/// The received coins [`Wallet::refresh_needed`] gives up for `reasons`
+/// (the rules that hold, each with the coins it names), before any is kept
+/// back, sorted and each once. While the wallet sets an instant limit
+/// (`limit`), the coins each rule names and no other, and every received
+/// coin (`received`) only for `idle`: a counted coin or trade proceeds no
+/// rule names stay spendable. Without one, every received coin with any
+/// rule but `shape`, whose coins go apart.
+pub(crate) fn give_up_of(reasons: &[Value], received: &[String], limit: bool) -> Vec<String> {
+	let others: Vec<&Value> = reasons.iter().filter(|r| r["rule"] != "shape").collect();
+	let named = |r: &Value| r["coins"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect::<Vec<_>>();
+	let mut give: Vec<String> = if others.is_empty() {
+		vec![]
+	} else if limit {
+		others.iter().flat_map(|r| if r["rule"] == "idle" { received.to_vec() } else { named(r) }).collect()
+	} else {
+		received.to_vec()
+	};
+	give.sort();
+	give.dedup();
+	give
+}
+
 /// The wall-clock time, in seconds.
 fn wall_now() -> u64 {
 	web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -476,11 +498,12 @@ impl Wallet {
 	/// - `depth`: a received coin one reassignment short of the operator's
 	///   depth limit, which cannot be paid on again out of round;
 	/// - `exposure`: more than half of what the wallet may hold out of round
-	///   (its instant limit while it sets one, counting its counted coins;
-	///   else [`Self::exposure`]: its instant budget, else the bond), over
-	///   every asset at the node's rates; or, without an instant limit, when
-	///   the node does not price an asset held out of round or the bond's
-	///   own, always: what cannot be valued is refreshed;
+	///   (its instant limit while it sets one, counting its counted coins,
+	///   which the rule then names; else [`Self::exposure`]: its instant
+	///   budget, else the bond), over every asset at the node's rates; or,
+	///   without an instant limit, when the node does not price an asset held
+	///   out of round or the bond's own, always: what cannot be valued is
+	///   refreshed;
 	/// - `expiry`: a received coin inside its refresh window
 	///   ([`CoinDates`]: from `refresh_from` until its exit deadline);
 	/// - `idle`: the person has left the wallet alone `idle_seconds` of at
@@ -500,8 +523,25 @@ impl Wallet {
 	///   [`Self::settle_first`] with `spread` ([`Self::spread_of`]), so the
 	///   next trades from them go at once.
 	///
+	/// What goes now (`give_up`): while the wallet sets an instant limit,
+	/// the coins the rules name and no other (each rule's own: the arriving
+	/// coins, those near the depth limit or their expiry, the counted coins
+	/// `exposure` weighs), and every received coin only for `idle`; so a
+	/// counted coin or trade proceeds no rule names stay spendable while an
+	/// arriving payment is refreshed. Without a limit, every received coin
+	/// with any rule but `shape`. To those, the `shape` rule's coins; and one
+	/// coin of an asset is kept back as [`Self::kept_back`] says.
+	///
 	/// Asks nothing of the operator but its `info`, and signs nothing.
 	pub fn refresh_needed(&self, idle_seconds: Option<u64>) -> Result<Value, Error> {
+		self.refresh_needed_in(idle_seconds, |w| w.places())
+	}
+
+	/// [`Self::refresh_needed`], reading the coins' places with `places`
+	/// while the wallet sets an instant limit.
+	pub(crate) fn refresh_needed_in(&self, idle_seconds: Option<u64>, places: impl FnOnce(&Self) -> Result<super::places::Places, Error>)
+		-> Result<Value, Error>
+	{
 		let info = self.server_info()?;
 		let now = self.now()?.to_consensus_u32();
 		// The coins the upkeep may reason about: the wallet's live coins, less
@@ -522,7 +562,7 @@ impl Wallet {
 			}
 		}
 		let mut reasons = vec![];
-		let places = if self.own_instant_limit()?.is_some() { Some(self.places()?) } else { None };
+		let places = if self.own_instant_limit()?.is_some() { Some(places(self)?) } else { None };
 		if let Some(p) = &places {
 			let arriving: Vec<String> = p.coins.iter()
 				.filter(|(c, _, pl)| *pl == super::places::Place::Arriving && c.state == "live" && !elsewhere.contains(&c.leaf_id))
@@ -545,10 +585,16 @@ impl Wallet {
 			let held_counts = |p: &super::places::Places| -> u128 {
 				elsewhere.iter().filter_map(|l| p.counted_of.get(l)).sum()
 			};
-			if let Some(l) = places.as_ref().and_then(|p| p.limit.as_ref().map(|l| (l, p.counted.saturating_sub(held_counts(p))))) {
-				let (limit, counted) = l;
+			if let Some((p, limit)) = places.as_ref().and_then(|p| p.limit.as_ref().map(|l| (p, l))) {
+				let counted = p.counted.saturating_sub(held_counts(p));
 				if counted.saturating_mul(2) > limit.value {
-					reasons.push(json!({"rule": "exposure", "held": counted.to_string(), "limit": limit.value.to_string(),
+					// The coins it weighs: the received coins counted, live. Trade
+					// proceeds and arriving coins count nothing toward it.
+					let ids: std::collections::BTreeSet<&String> = received.iter().map(|(c, _)| &c.leaf_id).collect();
+					let coins: Vec<String> = p.coins.iter()
+						.filter(|(c, _, pl)| *pl == super::places::Place::Counted && c.state == "live" && ids.contains(&c.leaf_id))
+						.map(|(c, ..)| c.leaf_id.clone()).collect();
+					reasons.push(json!({"rule": "exposure", "held": counted.to_string(), "limit": limit.value.to_string(), "coins": coins,
 						"why": format!("the wallet counts {} of its instant limit of {} (reference atoms at its node's rates), past half", counted,
 						limit.value)}));
 				}
@@ -626,22 +672,15 @@ impl Wallet {
 				reasons.push(rule);
 			}
 		}
-		// What goes now: the received coins the rules name (those `arriving`
-		// alone when it is the only rule; every received coin with any other
-		// but `shape`) and the `shape` rule's coins; and, so no asset is all
-		// in a round at once, one coin of each asset kept back when they
-		// would be every coin of it the wallet can spend now and it can
-		// spend more than one (one with room to shape first, the largest).
-		let others: Vec<&Value> = reasons.iter().filter(|r| r["rule"] != "shape").collect();
-		let mut give: Vec<String> = if others.is_empty() {
-			vec![]
-		} else if others.iter().all(|r| r["rule"] == "arriving") {
-			others.iter().flat_map(|r| r["coins"].as_array().cloned().unwrap_or_default()).filter_map(|c| c.as_str().map(String::from)).collect()
-		} else {
-			received.iter().map(|(c, _)| c.leaf_id.clone()).collect()
-		};
-		give.sort();
-		give.dedup();
+		// What goes now: the received coins the rules name (with an instant
+		// limit, each rule's own coins and no other, every received coin only
+		// for `idle`; without one, every received coin with any rule but
+		// `shape`) and the `shape` rule's coins; and, so no asset is all in a
+		// round at once, one coin of each asset kept back when they would be
+		// every coin of it the wallet can spend now and it can spend more
+		// than one (one with room to shape first, the largest).
+		let received_ids: Vec<String> = received.iter().map(|(c, _)| c.leaf_id.clone()).collect();
+		let mut give = give_up_of(&reasons, &received_ids, places.as_ref().is_some_and(|p| p.limit.is_some()));
 		let shaped: Vec<String> = reasons.iter().filter(|r| r["rule"] == "shape")
 			.flat_map(|r| r["coins"].as_array().cloned().unwrap_or_default()).filter_map(|c| c.as_str().map(String::from)).collect();
 		// A coin inside its refresh window goes whatever else does.
@@ -657,7 +696,7 @@ impl Wallet {
 		reasons.retain(|r| r["rule"] != "shape" || r["coins"].as_array().is_some_and(|c| !c.is_empty()));
 		Ok(json!({
 			"needed": !reasons.is_empty(), "reasons": reasons, "rules": REFRESH_RULES,
-			"received": received.iter().map(|(c, _)| c.leaf_id.clone()).collect::<Vec<_>>(),
+			"received": received_ids,
 			"give_up": give, "kept_back": kept,
 		}))
 	}
@@ -718,8 +757,9 @@ impl Wallet {
 	}
 
 	/// [`Self::refresh_received`], of the coins `only` names alone when it
-	/// names any: what one rule of [`Self::refresh_needed`] asks for (its
-	/// `arriving` coins), the rest staying live to pay with.
+	/// names any: what [`Self::refresh_needed`] gives up now (its
+	/// `give_up`), or what one of its rules names (as its `arriving`
+	/// coins), the rest staying live to pay with.
 	pub fn refresh_received_of(&mut self, max_fee_ppm: Option<u64>, only: Option<&[String]>) -> Result<Value, Error> {
 		let info = self.server_info()?;
 		let withdraws = Self::operator_withdraws(&info);
@@ -849,5 +889,37 @@ impl Wallet {
 		}
 		self.store.delete_meta(&received_key(pid))?;
 		Ok(Some(v))
+	}
+}
+
+#[cfg(test)]
+mod give_up_tests {
+	use super::*;
+
+	/// arca #756: while the wallet sets an instant limit, each rule gives up
+	/// the coins it names and no other, and only `idle` every received coin;
+	/// so the arriving rule beside another never takes a counted coin or
+	/// trade proceeds no rule names. Without a limit, any rule but `shape`
+	/// gives up every received coin.
+	#[test]
+	fn each_rule_gives_up_its_own_coins_under_an_instant_limit() {
+		let received: Vec<String> = ["counted", "proceeds", "arriving", "deep"].map(String::from).to_vec();
+		let arriving = json!({"rule": "arriving", "coins": ["arriving"]});
+		let expiry = json!({"rule": "expiry", "coins": ["arriving"]});
+		let depth = json!({"rule": "depth", "coins": ["deep"]});
+		let exposure = json!({"rule": "exposure", "held": "600", "limit": "1000", "coins": ["counted"]});
+		let idle = json!({"rule": "idle"});
+		let shape = json!({"rule": "shape", "coins": ["proceeds"], "spread": true});
+		let give = |rules: &[&Value], limit: bool| give_up_of(&rules.iter().map(|r| (*r).clone()).collect::<Vec<_>>(), &received, limit);
+		assert_eq!(give(&[&arriving], true), ["arriving"]);
+		assert_eq!(give(&[&arriving, &expiry], true), ["arriving"], "a second rule naming the same coin gives up nothing more");
+		assert_eq!(give(&[&arriving, &depth], true), ["arriving", "deep"]);
+		assert_eq!(give(&[&arriving, &exposure], true), ["arriving", "counted"], "the counted coins exposure weighs, never the proceeds");
+		assert_eq!(give(&[&arriving, &shape], true), ["arriving"], "the shape rule's coins go apart");
+		assert_eq!(give(&[&arriving, &idle], true), ["arriving", "counted", "deep", "proceeds"]);
+		assert!(give(&[&shape], true).is_empty());
+		assert!(give(&[], true).is_empty());
+		assert_eq!(give(&[&depth], false), ["arriving", "counted", "deep", "proceeds"]);
+		assert!(give(&[&shape], false).is_empty());
 	}
 }
