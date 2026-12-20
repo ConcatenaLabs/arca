@@ -483,6 +483,11 @@ enum Cmd {
 		/// The most the refresh may cost, in millionths of each coin.
 		#[arg(long)]
 		max_fee_ppm: Option<u64>,
+		/// Gives up these received coins alone (what one rule of
+		/// `refresh-needed` names, as its `arriving` coins or its `give_up`),
+		/// leaving every other one live to pay with. Repeat for each coin.
+		#[arg(long = "leaf")]
+		leaves: Vec<String>,
 	},
 	/// Takes back a participation of the wallet's that the operator holds
 	/// pending, before a round takes it: its coins are live again.
@@ -1807,7 +1812,8 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 			let txid = bark::arca::elements::Txid::from_str(&txid).map_err(|e| bark::arca::Error::Parse(format!("the transaction: {}", e)))?;
 			w.speed_up(txid, fee_asset.as_deref().map(asset).transpose()?, rate, max_fee)
 		},
-		Cmd::RefreshReceived { max_fee_ppm } => w.refresh_received(max_fee_ppm),
+		Cmd::RefreshReceived { max_fee_ppm, leaves } if leaves.is_empty() => w.refresh_received(max_fee_ppm),
+		Cmd::RefreshReceived { max_fee_ppm, leaves } => w.refresh_received_of(max_fee_ppm, Some(&leaves)),
 		Cmd::WithdrawParticipation { participation } => w.withdraw_participation(&participation),
 		Cmd::Exit { leaf_id, fee_asset, quote: true, .. } => w.exit_quote(&leaf_id, fee_asset.as_deref().map(asset).transpose()?),
 		Cmd::Exit { leaf_id, fee_asset, quote: false, shown } => {

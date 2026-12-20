@@ -1227,12 +1227,14 @@ mod place_tests {
 	use elements::secp256k1_zkp::{Keypair, Secp256k1, XOnlyPublicKey};
 	use elements::Script;
 
-	use arca_covenant::{BoardRecord, ExplicitOutput, NewLeaf, Pair, RelativeTime, Template, Transfer, TransferInput};
+	use arca_covenant::{BoardRecord, ExplicitOutput, NewLeaf, Pair, RelativeTime, Template, Transfer, TransferInput, WalletPolicy};
 
 	use super::*;
 	use super::super::chain::hex;
 
-	/// An expiry far from the median time the mock node serves.
+	/// The median time the mock node serves.
+	const NOW: u32 = 1_800_000_000;
+	/// An expiry far from it.
 	const FAR: u32 = 1_900_000_000;
 
 	/// Another party's key.
@@ -1342,6 +1344,74 @@ mod place_tests {
 				}
 			}
 			made
+		}
+	}
+
+	/// The leaf ids an answer of `refresh_received` names under `key`.
+	fn named(v: &Value, key: &str) -> BTreeSet<String> {
+		v[key].as_array().unwrap().iter().map(|l| l["leaf_id"].as_str().unwrap().to_string()).collect()
+	}
+
+	/// arca #756: the `arriving` rule's refresh gives up the arriving coins
+	/// alone. The wallet holds a counted payment of Y and trade proceeds in
+	/// Y, and a payment of X past its instant limit inside its refresh
+	/// window, so that `expiry` names it beside `arriving` (a second rule
+	/// once gave up every received coin). What goes now is that coin alone;
+	/// acting on it gives up that coin alone, where the unscoped refresh
+	/// would give up all three; and while its round has it, the counted
+	/// coin and the proceeds are live and spendable still.
+	#[test]
+	fn the_arriving_rules_refresh_gives_up_the_arriving_coins_alone() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-756-arriving-alone");
+		let (x, y) = (h.x, h.y);
+		let lim = 1_000_000;
+		// A payment of 300,000 Y: counted.
+		let s1 = h.theirs(31, y, 400_000);
+		let counted = h.reassign(&[(&s1, false)], &[(y, 300_000, true), (y, 100_000, false)], 1).remove(0);
+		// The wallet's settled board of X traded for 200,000 Y, every
+		// checkpoint with its owner's exit: proceeds.
+		let board = h.record(&h.boards[0]);
+		let t = h.theirs(32, y, 200_000);
+		let proceeds = h.reassign(&[(&board, true), (&t, true)], &[(y, 200_000, true), (x, 1_000_000, false)], 2).remove(0);
+		// A payment of 900,000 X, past the limit, an hour before its exit deadline.
+		h.expiry = NOW + WalletPolicy::EXIT_DEADLINE + 3_600;
+		let s2 = h.theirs(33, x, 900_000);
+		let arriving = h.reassign(&[(&s2, false)], &[(x, 900_000, true)], 3).remove(0);
+		let p = h.places(lim);
+		assert_eq!([p.of(&counted), p.of(&proceeds), p.of(&arriving)], [Some(Place::Counted), Some(Place::Proceeds), Some(Place::Arriving)]);
+		assert_eq!(p.counted, 300_000, "under half the limit: no exposure");
+
+		let rates = h.rates.clone();
+		let need = h.w.refresh_needed_in(None, |w| w.places_under(Some(limit(lim)), || rates)).unwrap();
+		let rules: BTreeMap<String, Value> = need["reasons"].as_array().unwrap().iter()
+			.map(|r| (r["rule"].as_str().unwrap().to_string(), r["coins"].clone())).collect();
+		assert_eq!(rules, [("arriving".to_string(), json!([arriving])), ("expiry".to_string(), json!([arriving]))].into_iter().collect(),
+			"{}", need);
+		let received: BTreeSet<String> = need["received"].as_array().unwrap().iter().map(|l| l.as_str().unwrap().to_string()).collect();
+		assert_eq!(received, [counted.clone(), proceeds.clone(), arriving.clone()].into_iter().collect(), "{}", need);
+		assert_eq!(need["give_up"], json!([arriving]), "the counted coin and the proceeds are no rule's: {}", need);
+		assert_eq!(need["kept_back"], json!([]), "{}", need);
+
+		// Acting on it. This operator takes back no refresh that waits, so
+		// each coin a refresh would give up is left as it is, named with why:
+		// the scoped refresh names the arriving coin alone, the unscoped one
+		// every received coin.
+		let give: Vec<String> = serde_json::from_value(need["give_up"].clone()).unwrap();
+		let scoped = h.w.refresh_received_of(None, Some(&give)).unwrap();
+		assert_eq!(named(&scoped, "left"), [arriving.clone()].into_iter().collect(), "{}", scoped);
+		let every = h.w.refresh_received_of(None, None).unwrap();
+		assert_eq!(named(&every, "left"), received, "{}", every);
+
+		// Its round has it (`participate` gives it up): the counted coin and
+		// the proceeds stay live, in their places, and spendable.
+		h.w.store.set_coin_state(&arriving, "given", "participation of the arriving coin").unwrap();
+		let cp = h.w.coin_places_of(h.places(lim)).unwrap();
+		assert_eq!(cp["spendable"][y.to_string()], "500000", "{}", cp);
+		assert_eq!(cp["spendable"][x.to_string()], "2000000", "the settled board left, not the arriving X: {}", cp);
+		for (leaf, place) in [(&counted, "counted"), (&proceeds, "proceeds")] {
+			let c = cp["coins"].as_array().unwrap().iter().find(|c| c["leaf_id"] == leaf.as_str()).unwrap();
+			assert_eq!((c["state"].as_str(), c["place"].as_str()), (Some("live"), Some(place)), "{}", c);
 		}
 	}
 
