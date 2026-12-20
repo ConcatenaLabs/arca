@@ -2621,56 +2621,66 @@ impl Wallet {
 
 	/// D69: every coin pending for the wallet, checked with the server: a
 	/// notice is the operator's statement, not a payment, and holds the
-	/// wallet only while the server shows its transfer recorded with that
-	/// coin among its outputs, of the owner key, asset and value the notice
-	/// named (`transfer_status`). One it does not show so is dropped, with a
-	/// note, and holds nothing: a transfer unknown or dropped, another coin,
-	/// or one whose transfer is co-signed (its coin comes by the mailbox, and
-	/// one waiting there, for its keepers' acknowledgements or kept for a
-	/// retry, stays pending: `waiting`, the coins this read left waiting, by
-	/// leaf id). One the server shows recorded once and then does not answer
-	/// for stays until it answers. Returns those dropped.
-	fn check_pending(&mut self, waiting: &BTreeSet<String>) -> Result<Vec<Value>, Error> {
+	/// wallet only while the server shows its transfer recorded, or
+	/// co-signed, with that coin among its outputs, of the owner key, asset
+	/// and value the notice named (`transfer_status`). One it does not show
+	/// so is dropped, with a note, and holds nothing: a transfer unknown or
+	/// dropped, or another coin. A co-signed transfer is never withdrawn: its
+	/// coin comes by the mailbox, where it may wait for its keepers'
+	/// acknowledgements or a retry, so its notice stays until the coin comes,
+	/// whatever the last read of the mailbox found (the operator may co-sign
+	/// it, and post its coin, after that read and before this check). A
+	/// notice whose coin the wallet holds (it came, by the mailbox or any
+	/// other way), or whose time to complete has passed (`until`, at median
+	/// time `now`), is pending no more: it leaves the book without a
+	/// question. One the server shows recorded or co-signed once and then
+	/// does not answer for stays until it answers. Returns those dropped.
+	fn check_pending(&mut self, now: u32) -> Result<Vec<Value>, Error> {
 		let mut book = self.pending_book()?;
-		let mut retry: BTreeSet<String> = self.store.kept_for_retry()?.into_iter().map(|(l, _, _)| l).collect();
-		retry.extend(waiting.iter().cloned());
+		let retry: BTreeSet<String> = self.store.kept_for_retry()?.into_iter().map(|(l, _, _)| l).collect();
 		let mut dropped = vec![];
 		let mut changed = false;
 		for (leaf, v) in book.clone() {
+			if self.store.coin(&leaf)?.is_some() || v["until"].as_u64().is_some_and(|u| now as u64 >= u) {
+				book.remove(&leaf);
+				changed = true;
+				continue;
+			}
 			let tid = v["transfer_id"].as_str().unwrap_or("").to_string();
 			let st = self.server.post("transfer_status", &json!({"transfer_id": tid, "leaf_id": leaf}));
 			let why = match &st {
-				Ok(st) if st["state"] == "recorded" => {
+				Ok(st) if st["state"] == "recorded" || st["state"] == "signed" => {
 					let o = &st["output"];
 					let same = o["leaf_id"].as_str() == Some(leaf.as_str()) && o["asset"] == v["asset"] && o["value"] == v["value"]
 						&& (v["owner"].is_null() || o["owner"] == v["owner"]);
 					if same {
 						if v["checked_at"].is_null() {
 							let mut w = v.clone();
-							w["checked_at"] = json!(self.now()?.to_consensus_u32());
+							w["checked_at"] = json!(now);
 							book.insert(leaf.clone(), w);
 							changed = true;
 						}
 						continue;
 					}
-					format!("the server shows transfer {} recorded, and not with this coin of the owner key, asset and value the notice \
-						named", tid)
-				},
-				Ok(st) if st["state"] == "signed" => {
-					if retry.contains(&leaf) {
+					// The coin of a co-signed transfer, kept for a retry, is
+					// in hand already.
+					if st["state"] == "signed" && retry.contains(&leaf) {
 						continue;
 					}
-					format!("its transfer {} is co-signed: the coin itself comes by the mailbox", tid)
+					let shown = if st["state"] == "signed" { "co-signed" } else { "recorded" };
+					format!("the server shows transfer {} {}, and not with this coin of the owner key, asset and value the notice named",
+						tid, shown)
 				},
 				Ok(st) => format!("the server does not show its transfer {} recorded (it says {})", tid, st["state"]),
-				// Shown recorded before: asked again at the next sync.
+				// Shown recorded or co-signed before: asked again at the next
+				// sync.
 				Err(Error::Unreachable(_)) if !v["checked_at"].is_null() => continue,
 				Err(e) => format!("the server does not show its transfer {} recorded ({})", tid, e),
 			};
 			book.remove(&leaf);
 			changed = true;
 			let note = format!("dropped: {}; a notice is the operator's statement, not a payment, and holds the wallet only while its \
-				transfer stands recorded", why);
+				transfer stands recorded or co-signed with that coin", why);
 			self.store.refused(&format!("the notice of pending coin {}", leaf), &note)?;
 			dropped.push(json!({"leaf_id": leaf, "transfer_id": tid, "reason": note}));
 		}
@@ -2722,10 +2732,11 @@ impl Wallet {
 	/// or withdrawn, is taken as [`Self::take_notice`] says: the coins still
 	/// pending are listed (`pending`), counted nowhere, those withdrawn in
 	/// this read with their reasons (`withdrawn`), and those whose transfer
-	/// the server no longer shows recorded, dropped (`dropped`,
+	/// the server no longer shows recorded or co-signed, dropped (`dropped`,
 	/// [`Self::check_pending`]). A pending coin is the operator's statement,
 	/// not a payment: it is announced by the operator, never counted or
-	/// spent, and holds the wallet only while its transfer stands recorded.
+	/// spent, and holds the wallet only while its transfer stands recorded,
+	/// or co-signed until the coin comes.
 	/// The cursor of a
 	/// mailbox never moves back: a message at or before it is not read
 	/// again, a page with nothing past it ends the read, and one read takes
@@ -2811,7 +2822,6 @@ impl Wallet {
 		let reread_complete = self.reread_mailbox(home.is_some(), &mut accepted, &mut waiting, &mut notes)?;
 		let from_other_stores = self.take_elsewhere(elsewhere, &mut accepted, &mut refused, &mut notes)?;
 		let complete = read_complete && reread_complete && waiting.is_empty() && self.store.kept_for_retry()?.is_empty();
-		let still_waiting: BTreeSet<String> = waiting.iter().filter_map(|w| w["leaf_id"].as_str().map(String::from)).collect();
 		let mut out = json!({"accepted": accepted, "refused": refused, "waiting": waiting});
 		if let Some(v) = from_other_stores {
 			out["from_other_stores"] = v;
@@ -2830,10 +2840,10 @@ impl Wallet {
 			out["already_held"] = json!(held);
 		}
 		// D69: a notice holds only while the server shows its transfer
-		// recorded, asked when the wallet reads it and at every sync after;
-		// or while its coin, co-signed, waits in the mailbox for its keepers'
-		// acknowledgements or a retry.
-		let dropped = self.check_pending(&still_waiting)?;
+		// recorded, or co-signed until its coin comes, asked when the wallet
+		// reads it and at every sync after. Never by what this read found: the
+		// operator may co-sign the transfer, and post its coin, after it.
+		let dropped = self.check_pending(now)?;
 		if !dropped.is_empty() {
 			out["dropped"] = json!(dropped);
 		}
@@ -4413,9 +4423,9 @@ impl Wallet {
 					"note": "the maker completed the swap: what it pays the wallet has arrived"}));
 			}
 			// What the swap pays the wallet pending (its transfer recorded and
-			// not co-signed, or its coin waiting for its keepers): the maker
-			// completed it, and a coin signed into it spent, or given up, is
-			// the swap's doing, never a return.
+			// not co-signed, or co-signed and its coin not taken yet): the
+			// maker completed it, and a coin signed into it spent, or given
+			// up, is the swap's doing, never a return.
 			let coming = self.swap_coming(id)?;
 			if !coming.is_empty() {
 				let mut out = self.swap_cancel_pending(id, &signed, coming)?;
@@ -4738,10 +4748,10 @@ impl Wallet {
 				"note": "the maker completed the swap: what it pays the wallet has arrived"}));
 		}
 		// What the swap pays the wallet pending, its transfer recorded and not
-		// co-signed or its coin waiting in the mailbox for its keepers'
-		// acknowledgements: the maker completed the swap, and spent the coin
-		// with it. Never read as spent elsewhere, whatever the catch-up shows
-		// and however complete the read.
+		// co-signed, or co-signed and its coin not taken yet: the maker
+		// completed the swap, and spent the coin with it. Never read as spent
+		// elsewhere, whatever the catch-up shows and however complete the
+		// read.
 		let coming = self.swap_coming(id)?;
 		if !coming.is_empty() {
 			let mut out = self.swap_cancel_pending(id, ids, coming)?;
@@ -4835,8 +4845,9 @@ impl Wallet {
 	/// swap pays it, and its change). The operator records an owner key once,
 	/// so only the swap's own transfer pays one: the maker completed the
 	/// swap, and what it pays the wallet has not come yet (the operator has
-	/// not co-signed it, or its coin waits in the mailbox for its keepers'
-	/// acknowledgements). Read as the last mailbox read left them.
+	/// not co-signed it, or has and its coin waits in the mailbox for its
+	/// keepers' acknowledgements, or came after the last read). Read as the
+	/// last mailbox read left them ([`Self::check_pending`]).
 	fn swap_coming(&self, id: &str) -> Result<Vec<Value>, Error> {
 		let Some((_, offer, Some(accept), _)) = self.store.swap(id)? else { return Ok(vec![]) };
 		let (Ok(offer), Ok(accept)) = (serde_json::from_str::<Value>(&offer), serde_json::from_str::<Value>(&accept)) else {
@@ -4872,8 +4883,9 @@ impl Wallet {
 		}
 		Ok(json!({"swap": id, "cancelled": false, "unknown": true, "pending": coming,
 			"note": "the maker completed the swap: the operator recorded the transfer that pays the wallet the coins in pending, which \
-			have not come yet (the operator has not co-signed it, or its keepers have not acknowledged it): the swap is not cancelled and \
-			the coins signed into the acceptance stay held for it; read the mailbox, or run swap cancel again, shortly"}))
+			have not come yet (the operator has not co-signed it, or its keepers have not acknowledged it, or its coin is not read yet): \
+			the swap is not cancelled and the coins signed into the acceptance stay held for it; read the mailbox, or run swap cancel \
+			again, shortly"}))
 	}
 
 	/// Whether `rows` holds a shallow subset that can cancel an acceptance
@@ -8373,16 +8385,42 @@ mod tests {
 				"output": {"leaf_id": leaf, "owner": owner, "asset": self.asset.to_string(), "value": value}}));
 		}
 
-		/// The operator co-signed the maker's completion: its coin posted at
-		/// `cursor` (in place of any message there) with the head `head` of
-		/// the operator's signer's record, and `transfer_status` showing it
-		/// signed.
+		/// The operator co-signed the maker's completion, and has not posted
+		/// its coin yet: `transfer_status` shows it signed, with the coin
+		/// among its outputs as the server holds it.
+		fn cosigned(&self) {
+			self.status.lock().unwrap().insert(self.pay_id.clone(), json!({"transfer_id": "aa".repeat(32), "state": "signed",
+				"output": {"leaf_id": self.pay_id, "owner": self.pay_owner, "asset": self.asset.to_string(), "value": "98000"}}));
+		}
+
+		/// The operator co-signed the maker's completion ([`Self::cosigned`])
+		/// and posted its coin at `cursor` (in place of any message there)
+		/// with the head `head` of the operator's signer's record.
 		fn signed(&self, cursor: i64, head: Value) {
 			let mut mb = self.mailbox.lock().unwrap();
 			mb.retain(|m| m["cursor"] != json!(cursor.to_string()));
 			mb.push(json!({"cursor": cursor.to_string(), "kind": "coin", "leaf_id": self.pay_id, "record": self.pay_hex,
 				"signer_record": head}));
-			self.status.lock().unwrap().insert(self.pay_id.clone(), json!({"transfer_id": "aa".repeat(32), "state": "signed"}));
+			drop(mb);
+			self.cosigned();
+		}
+
+		/// Asserts that `r`, a cancel's answer, waits on what the swap pays
+		/// the wallet: not cancelled, nothing freed or called spent
+		/// elsewhere, and the coin `pay_id` alone listed pending.
+		fn answers_pending(&self, r: &Value) {
+			assert_eq!(r["cancelled"], json!(false), "{}", r);
+			assert_eq!(r["unknown"], json!(true), "{}", r);
+			assert!(r["done"].is_null() && r["spent_elsewhere"].is_null() && r["freed"].is_null(), "{}", r);
+			let pending = r["pending"].as_array().unwrap_or_else(|| panic!("no pending in {}", r));
+			assert_eq!(pending.len(), 1, "{}", r);
+			assert_eq!(pending[0]["leaf_id"], json!(self.pay_id), "{}", r);
+		}
+
+		/// The notes the wallet keeps of a notice of coin `leaf` it dropped.
+		fn notes_of(&self, leaf: &str) -> usize {
+			let what = format!("the notice of pending coin {}", leaf);
+			self.w.store.refusals().unwrap().iter().filter(|(_, w, _)| *w == what).count()
 		}
 
 		fn state(&self, leaf: &str) -> String {
@@ -8421,21 +8459,13 @@ mod tests {
 		let msg = format!("leaf {} is already spent", spent_id);
 		let tid = "aa".repeat(32);
 		let (pay_owner, pay_nonce) = (t.pay_owner.clone(), t.pay_nonce);
-		let is_pending = |r: &Value, pay_id: &str| {
-			assert_eq!(r["cancelled"], json!(false), "{}", r);
-			assert_eq!(r["unknown"], json!(true), "{}", r);
-			assert!(r["done"].is_null() && r["spent_elsewhere"].is_null() && r["freed"].is_null(), "{}", r);
-			let pending = r["pending"].as_array().unwrap_or_else(|| panic!("no pending in {}", r));
-			assert_eq!(pending.len(), 1, "{}", r);
-			assert_eq!(pending[0]["leaf_id"], json!(pay_id), "{}", r);
-		};
 
 		// The completion recorded, not co-signed: its notice alone. The read
 		// is complete, and the catch-up shows the taker's coin spent, which
 		// read alone said the coin was spent elsewhere ("Returned").
 		t.recorded(1, &tid, &pay_id, &pay_owner, &pay_nonce, "98000");
 		let r = t.w.swap_cancel("s1").unwrap();
-		is_pending(&r, &pay_id);
+		t.answers_pending(&r);
 		assert_eq!(t.swap_state(), "accepted");
 		assert_eq!(t.state(&held_id), "offered");
 		assert_eq!(t.state(&spent_id), "spent");
@@ -8444,7 +8474,7 @@ mod tests {
 		// live: held for the swap again, never freed.
 		t.w.store.set_coin_state(&held_id, "live", "").unwrap();
 		let r = t.w.swap_cancel_spent("s1", &ids, &msg).unwrap();
-		is_pending(&r, &pay_id);
+		t.answers_pending(&r);
 		assert_eq!(r["error"], json!(msg), "{}", r);
 		assert_eq!(t.swap_state(), "accepted");
 		assert_eq!(t.state(&held_id), "offered");
@@ -8458,9 +8488,9 @@ mod tests {
 		assert_eq!(mb["pending"][0]["leaf_id"], json!(pay_id), "{}", mb);
 		assert!(mb["dropped"].is_null(), "the notice of a coin waiting for its keepers is not dropped: {}", mb);
 		let r = t.w.swap_cancel("s1").unwrap();
-		is_pending(&r, &pay_id);
+		t.answers_pending(&r);
 		let r = t.w.swap_cancel_spent("s1", &ids, &msg).unwrap();
-		is_pending(&r, &pay_id);
+		t.answers_pending(&r);
 		assert_eq!(t.swap_state(), "accepted");
 		assert_eq!(t.state(&held_id), "offered");
 
@@ -8521,24 +8551,123 @@ mod tests {
 		assert!(t.w.pending_book().unwrap().is_empty());
 	}
 
-	/// D69 as `check_pending` states it: a notice whose transfer is co-signed
-	/// stays while its coin waits in the mailbox for its keepers'
-	/// acknowledgements, and is dropped once the coin is not waiting there.
+	/// The signing race of arca#814's audit: the operator co-signs the
+	/// maker's completion after the taker's mailbox read found its notice
+	/// and no coin (nothing waiting, the read complete) and before the
+	/// wallet asks after the transfer (`check_pending`). The co-signed notice
+	/// stays, whatever that read found: the cancel the race falls in, and
+	/// every one after it, answers `pending` and frees nothing; the reads
+	/// that then find its coin waiting for the keepers keep it; and the coin,
+	/// once acknowledged, ends it, and the cancel answers `done`.
 	#[test]
-	fn check_pending_keeps_a_cosigned_notice_while_its_coin_waits_for_keepers() {
+	fn check_pending_keeps_a_cosigned_notice_until_its_coin_comes() {
 		let _serial = super::super::chain::gap_serial();
-		let mut t = Taker814::new("check");
-		let (pay_owner, pay_nonce, pay_id) = (t.pay_owner.clone(), t.pay_nonce, t.pay_id.clone());
+		let mut t = Taker814::new("cosigned");
+		let (spent_id, held_id, pay_id) = (t.spent_id.clone(), t.held_id.clone(), t.pay_id.clone());
+		let (pay_owner, pay_nonce) = (t.pay_owner.clone(), t.pay_nonce);
+		let ids = vec![spent_id.clone(), held_id.clone()];
+		let msg = format!("leaf {} is already spent", spent_id);
+
+		// The cancel's own read takes the notice and finds no coin; by the
+		// time the wallet asks after it, the transfer is co-signed and its
+		// coin not posted yet.
 		t.recorded(1, &"aa".repeat(32), &pay_id, &pay_owner, &pay_nonce, "98000");
-		t.w.mailbox().unwrap();
-		t.status.lock().unwrap().insert(pay_id.clone(), json!({"transfer_id": "aa".repeat(32), "state": "signed"}));
-		let waiting: BTreeSet<String> = [pay_id.clone()].into_iter().collect();
-		assert!(t.w.check_pending(&waiting).unwrap().is_empty());
-		assert!(t.w.pending_book().unwrap().contains_key(&pay_id));
-		let dropped = t.w.check_pending(&BTreeSet::new()).unwrap();
-		assert_eq!(dropped.len(), 1);
-		assert_eq!(dropped[0]["leaf_id"], json!(pay_id));
+		t.cosigned();
+		let r = t.w.swap_cancel("s1").unwrap();
+		t.answers_pending(&r);
+		assert_eq!(r["mailbox"]["waiting"], json!([]), "the read found nothing waiting: {}", r);
+		assert!(r["mailbox"]["dropped"].is_null(), "{}", r);
+		assert_eq!(t.swap_state(), "accepted");
+		assert_eq!(t.state(&held_id), "offered");
+		assert!(t.w.pending_book().unwrap()[&pay_id]["checked_at"].is_u64(), "shown co-signed, it outlasts a server that does not answer");
+		t.w.store.set_coin_state(&held_id, "live", "").unwrap();
+		let r = t.w.swap_cancel_spent("s1", &ids, &msg).unwrap();
+		t.answers_pending(&r);
+		assert_eq!(t.swap_state(), "accepted");
+		assert_eq!(t.state(&held_id), "offered");
+
+		// Its coin posted, waiting for the keepers' acknowledgements: each
+		// read finds it waiting and keeps the notice, and the cancel waits.
+		t.signed(2, Value::Null);
+		for _ in 0..2 {
+			let mb = t.w.mailbox().unwrap();
+			assert_eq!(mb["waiting"][0]["leaf_id"], json!(pay_id), "{}", mb);
+			assert_eq!(mb["pending"][0]["leaf_id"], json!(pay_id), "{}", mb);
+			assert!(mb["dropped"].is_null(), "{}", mb);
+		}
+		let r = t.w.swap_cancel("s1").unwrap();
+		t.answers_pending(&r);
+
+		// The keepers acknowledge: the coin comes, its notice ends with it,
+		// and the cancel answers done.
+		let head = t.acked_head.clone();
+		t.signed(2, head);
+		let r = t.w.swap_cancel("s1").unwrap();
+		assert_eq!(r["done"], json!(true), "{}", r);
+		assert_eq!(t.swap_state(), "done");
+		assert_eq!(t.state(&pay_id), "live");
 		assert!(t.w.pending_book().unwrap().is_empty());
+		assert_eq!(t.notes_of(&pay_id), 0, "no notice of it was dropped");
+	}
+
+	/// The other end of a co-signed notice: `check_pending` lets it go once
+	/// its coin is held (here come while the notice stayed in the book, as
+	/// by another way than the mailbox) or its time to complete has passed,
+	/// without asking the server and without a note; past its time it holds
+	/// no cancel back. One the server shows co-signed with another coin than
+	/// the notice named is dropped, with a note.
+	#[test]
+	fn check_pending_lets_a_cosigned_notice_go_once_its_coin_is_held_or_its_time_passes() {
+		let _serial = super::super::chain::gap_serial();
+		let mut t = Taker814::new("ends");
+		let (pay_owner, pay_nonce, pay_id) = (t.pay_owner.clone(), t.pay_nonce, t.pay_id.clone());
+		let now = t.w.now().unwrap().to_consensus_u32();
+		let book_of = |v: &Value| -> BTreeMap<String, Value> { [(pay_id.clone(), v.clone())].into_iter().collect() };
+		t.recorded(1, &"aa".repeat(32), &pay_id, &pay_owner, &pay_nonce, "98000");
+		t.cosigned();
+		t.w.mailbox().unwrap();
+		let notice = t.w.pending_book().unwrap()[&pay_id].clone();
+
+		// Co-signed with this coin, neither held nor past its time: it stays.
+		assert!(t.w.check_pending(now).unwrap().is_empty());
+		assert!(t.w.pending_book().unwrap().contains_key(&pay_id));
+
+		// Shown co-signed with another coin: dropped, with a note.
+		t.status.lock().unwrap().get_mut(&pay_id).unwrap()["output"]["value"] = json!("97000");
+		let dropped = t.w.check_pending(now).unwrap();
+		assert_eq!(dropped.len(), 1, "{:?}", dropped);
+		assert!(dropped[0]["reason"].as_str().is_some_and(|r| r.contains("co-signed, and not with this coin")), "{}", dropped[0]);
+		assert!(t.w.pending_book().unwrap().is_empty());
+		assert_eq!(t.notes_of(&pay_id), 1);
+
+		// From here the server knows no such transfer, so a notice asked
+		// after would be dropped with a note: one let go without a question
+		// leaves none.
+		t.status.lock().unwrap().remove(&pay_id);
+
+		// Past its time: let go, and the cancel goes on as before.
+		let mut late = notice.clone();
+		late["until"] = json!(now);
+		t.w.set_pending_book(&book_of(&late)).unwrap();
+		assert!(t.w.check_pending(now).unwrap().is_empty());
+		assert!(t.w.pending_book().unwrap().is_empty());
+		t.w.set_pending_book(&book_of(&late)).unwrap();
+		let r = t.w.swap_cancel("s1").unwrap();
+		assert!(r["pending"].is_null(), "{}", r);
+		assert_eq!(r["cancelled"], json!(true), "{}", r);
+		assert!(t.w.pending_book().unwrap().is_empty());
+		assert_eq!(t.notes_of(&pay_id), 1);
+
+		// Its coin held: let go likewise.
+		let head = t.acked_head.clone();
+		t.signed(2, head);
+		let mb = t.w.mailbox().unwrap();
+		assert!(t.w.store.coin(&pay_id).unwrap().is_some(), "{}", mb);
+		t.status.lock().unwrap().remove(&pay_id);
+		t.w.set_pending_book(&book_of(&notice)).unwrap();
+		assert!(t.w.check_pending(now).unwrap().is_empty());
+		assert!(t.w.pending_book().unwrap().is_empty());
+		assert_eq!(t.notes_of(&pay_id), 1);
 	}
 
 	/// When `reread_mailbox` has a pending historical range (`after < until`)
