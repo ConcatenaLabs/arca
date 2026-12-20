@@ -521,7 +521,12 @@ and is not found this way.
   that counts nothing against the limit, and the wallet's own payments and
   further trades out of such a coin carry that bound on. What a received
   coin that was not counted (arriving) went into takes no counted place:
-  it arrives as any payment does. While the
+  it arrives as any payment does. A chain of trades with no read between
+  its hops (or one a restore brings the end of alone) is read back to the
+  counted coins it started from, and its end takes the place and bound a
+  read after each hop would have given it. The coins one transfer pays share
+  the room of the coins given; a coin of that transfer the wallet first holds
+  after a read has placed the others arrives as any payment does. While the
   node gives no rate for what a trade paid, or for a coin given for it,
   what it paid is arriving and the room the coins given held stays taken,
   until a read with rates places it. A channel coin counts the wallet's side of it

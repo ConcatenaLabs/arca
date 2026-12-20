@@ -58,11 +58,25 @@
 //! bound); what the trade brought beyond that counts nothing against the
 //! limit, and the wallet's own payments and further trades out of such a
 //! coin carry that bound on, so no chain of trades counts more than the
-//! counted coins it started from. While the node gives no rate for a coin
-//! a trade paid, or for a coin given for it, what that trade paid the
-//! wallet is arriving and the room the coins given held stays taken; the
-//! next read with rates places it. A coin that arrives is refreshed at the
-//! next round ([`Wallet::refresh_needed`]), and is then `settled`.
+//! counted coins it started from.
+//!
+//! A chain of trades or payments with no read of the places between its
+//! hops ends where a read after each hop would have placed it. A coin of
+//! the chain that was spent before a read placed it, or never stored (a
+//! restore may bring only the end of a chain), is read back through its
+//! record, hop by hop, to the counted coins the chain started from. Any
+//! received coin along the chain that was not counted makes its end a new
+//! arrival. The coins one transfer pays the wallet share the room of the
+//! coins given. Once a read has placed them, that room is given up: a coin
+//! of the same transfer the wallet first holds after that read arrives as
+//! any payment does, so no room is counted twice. A coin made from a
+//! counted coin the wallet still holds (one no catch-up has marked spent
+//! yet) waits, arriving, while that coin counts itself; it takes the place
+//! once the coin is spent. While the node gives no rate for a coin a trade
+//! paid, or for a coin given for it, what that trade paid the wallet is
+//! arriving and the room the coins given held stays taken; the next read
+//! with rates places it. A coin that arrives is refreshed at the next round
+//! ([`Wallet::refresh_needed`]), and is then `settled`.
 //!
 //! With a limit set, the wallet spends no `arriving` coin but in a refresh,
 //! and no `proceeds` coin in the leg of a cross-chain swap paid to another
@@ -76,7 +90,7 @@
 //!
 //! The limit is the wallet's product setting: the library sets none.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::str::FromStr;
 
 use elements::AssetId;
@@ -387,6 +401,92 @@ impl Places {
 	}
 }
 
+/// What `value` atoms of `asset` are worth in atoms of the reference unit
+/// at the node's `rates`; `None` while it gives no rate for the asset.
+fn worth_at(rates: &BTreeMap<AssetId, u64>, asset: AssetId, value: u64) -> Option<u128> {
+	rates.get(&asset).filter(|r| **r > 0).map(|r| value as u128 * *r as u128 / 100_000_000)
+}
+
+/// A coin's index among the outputs of the transfer or fill that made it
+/// (0 for any other coin).
+fn output_index(r: &CoinRecord) -> u8 {
+	match r {
+		CoinRecord::Transfer(t) => t.index,
+		CoinRecord::Fill(f) => f.index,
+		_ => 0,
+	}
+}
+
+/// The asset and value of a coin a transfer or fill made, read from its
+/// record alone.
+fn output_of(r: &CoinRecord) -> Option<(AssetId, u64)> {
+	let (outputs, index) = match r {
+		CoinRecord::Transfer(t) => (&t.outputs, t.index),
+		CoinRecord::Fill(f) => (&f.fill.outputs, f.index),
+		_ => return None,
+	};
+	outputs.get(index as usize).map(|o| (o.asset, o.value))
+}
+
+/// What [`Wallet::inherit`] answers [`Wallet::places_under`].
+#[derive(Default)]
+struct Heirs {
+	/// Whether a coin took a counted place.
+	inherited: bool,
+	/// The coins that wait, arriving, for a read that places them.
+	deferred: BTreeSet<String>,
+	/// The spent counted coins given for them, which stay noted until then.
+	keep: BTreeSet<String>,
+	/// What the coins kept count meanwhile.
+	reserved: u128,
+	/// Whether the node gives no rate for one of them.
+	reserve_unknown: bool,
+}
+
+/// A coin [`Wallet::inherit`] reads. Either a received coin the wallet
+/// holds unplaced, or a coin given in a transfer that made one, which the
+/// wallet does not hold: spent before a read placed it, or never stored.
+struct Line {
+	/// For a coin the wallet holds, its index among the places' coins.
+	held: Option<usize>,
+	worth: Option<u128>,
+	/// Where it falls among the coins of its transfer: the signer's record
+	/// entry of the transfer, the store's order, its index among the outputs.
+	order: (u64, usize, u8),
+	/// The transfer that made it, among [`Wallet::inherit`]'s.
+	from: Option<usize>,
+	/// What it counts toward the coins made from it, once placed: its worth,
+	/// at most its cap.
+	room: Option<u128>,
+}
+
+/// A coin of the wallet's, given in a transfer, that brings received value in.
+enum Given {
+	/// A counted coin, noted. Carries its leaf id, whether the wallet still
+	/// holds it in a place, and what it counts (its worth, at most its cap).
+	Counted { leaf: String, held: bool, room: Option<u128> },
+	/// A coin the wallet no longer holds, read in turn: a [`Line`].
+	Line(usize),
+}
+
+/// A transfer, or a fill, that made coins [`Wallet::inherit`] reads.
+struct Made {
+	given: Vec<Given>,
+	/// A trade, not the wallet's own payment.
+	trade: bool,
+	/// The coins it made that are read.
+	lines: Vec<usize>,
+	/// Its reassignments since a round ([`record_hops`]). A transfer that
+	/// made a coin given has fewer.
+	hops: usize,
+	/// Received value that never passed the limit went in.
+	uncounted: bool,
+	/// What it paid carries a bound: a trade made it, or a coin given has one.
+	capped: bool,
+	/// It is not placed in this read.
+	wait: bool,
+}
+
 impl Wallet {
 	/// Whether `record` names a coin of the wallet's own key.
 	pub(crate) fn is_mine(&self, record: &CoinRecord) -> bool {
@@ -551,119 +651,21 @@ impl Wallet {
 		let held: BTreeSet<String> = received.iter().map(|(_, i)| coins[*i].0.leaf_id.clone()).collect();
 		let mut sticky: BTreeSet<String> = self.store.meta(INSTANT_COUNTED)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
 		let rates = rates();
-		let worth = |c: &CoinRow| AssetId::from_str(&c.asset).ok().and_then(|a| rates.get(&a)).filter(|r| **r > 0)
-			.map(|r| c.value as u128 * *r as u128 / 100_000_000);
+		let worth = |c: &CoinRow| AssetId::from_str(&c.asset).ok().and_then(|a| worth_at(&rates, a, c.value));
 		// The most a counted coin bought in a trade counts, by leaf id: what the
 		// counted coins given for it counted when it took their place.
 		let mut caps: BTreeMap<String, u128> = self.store.meta(INSTANT_COUNTED_CAPS)?
 			.and_then(|v| serde_json::from_str::<BTreeMap<String, String>>(&v).ok()).unwrap_or_default()
 			.into_iter().filter_map(|(k, v)| v.parse::<u128>().ok().map(|v| (k, v))).collect();
 		// A coin made from counted coins of the wallet's keeps their place,
-		// ahead of every coin arriving: read while the parents, spent now, are
-		// still in the note.
-		// - The change of the wallet's own payment out of one.
-		// - What a trade with its owner's exit on every checkpoint paid the
-		//   wallet for one: it takes the place of the coin given, and counts at
-		//   most what that coin counted then; what it brought beyond that
-		//   counts nothing against the limit (the trade's gain, which a dead
-		//   trade takes back with the coin given coming home).
-		// Only when every received coin of the wallet's that went in was
-		// counted: one that was not makes what came out a new arrival.
-		let mut inherited = false;
-		// What one transfer paid the wallet out of counted coins is placed
-		// whole or not at all: while the node gives no rate for a coin it
-		// paid, or for a coin given for it, those coins arrive, the coins
-		// given stay noted so that a later read places them, and the room
-		// the coins given held stays taken, so no payment counts in it
-		// meanwhile. A cap is never written from a missing rate.
-		let mut deferred: BTreeSet<String> = BTreeSet::new();
-		let mut keep: BTreeSet<String> = BTreeSet::new();
-		let mut reserved = 0u128;
-		let mut reserve_unknown = false;
+		// ahead of every coin arriving: read while the coins given, spent now,
+		// are still in the note ([`Self::inherit`]).
 		let unplaced: Vec<usize> = received.iter().map(|(_, i)| *i).filter(|i| !sticky.contains(&coins[*i].0.leaf_id)).collect();
-		if !unplaced.is_empty() && !sticky.is_empty() {
-			let by_record: std::collections::HashMap<Vec<u8>, CoinRow> = self.store.coins()?.into_iter().map(|c| (c.record.clone(), c)).collect();
-			// Each unplaced coin made from counted coins: the coins given (by
-			// leaf id, sorted), and whether it takes a cap (a trade made it, or
-			// a coin given has one).
-			let mut from: Vec<(usize, Vec<&CoinRow>, Vec<String>, bool)> = vec![];
-			for i in unplaced {
-				let Ok(record) = Self::record_of(&coins[i].0) else { continue };
-				let inputs: Vec<(&CoinRecord, Option<bool>)> = match &record {
-					CoinRecord::Transfer(t) => t.inputs.iter().map(|x| (&x.coin, Some(x.exit))).collect(),
-					CoinRecord::Fill(f) => std::iter::once((&f.fill.order, None)).chain(f.fill.inputs.iter().map(|x| (&x.coin, Some(x.exit)))).collect(),
-					_ => continue,
-				};
-				let mine: Vec<&CoinRecord> = inputs.iter().filter(|(c, _)| self.is_mine(c)).map(|(c, _)| *c).collect();
-				let own_payment = mine.len() == inputs.len();
-				let trade = !own_payment && !mine.is_empty() && inputs.iter().all(|(_, e)| e.unwrap_or(true));
-				if !own_payment && !trade {
-					continue;
-				}
-				// The counted coins given. A coin of the wallet's own lineage, or
-				// a trade's, brings no received value in; a received one that is
-				// not counted (arriving, never placed, or no longer noted) would
-				// bring in value that never passed the limit, so the coins made
-				// take no place of anything and arrive as any payment does.
-				let mut given: Vec<&CoinRow> = vec![];
-				let mut uncounted = false;
-				for c in &mine {
-					match c.to_bytes().ok().and_then(|b| by_record.get(&b)) {
-						Some(row) if sticky.contains(&row.leaf_id) => given.push(row),
-						_ if self.lineage(c) == Lineage::Received => uncounted = true,
-						_ => {},
-					}
-				}
-				if uncounted || given.is_empty() {
-					continue;
-				}
-				let capped = trade || given.iter().any(|g| caps.contains_key(&g.leaf_id));
-				let mut key: Vec<String> = given.iter().map(|g| g.leaf_id.clone()).collect();
-				key.sort();
-				from.push((i, given, key, capped));
-			}
-			// What a coin given counts toward the coins made from it, by a trade
-			// or by an own payment alike: what it counts itself, its worth then
-			// at most its own cap. So a trade of a coin a trade bought carries
-			// that coin's bound on, and no chain of trades counts more than the
-			// counted coins it started from.
-			let room = |g: &CoinRow, caps: &BTreeMap<String, u128>| worth(g).map(|w| caps.get(&g.leaf_id).map_or(w, |c| w.min(*c)));
-			let mut waits: BTreeMap<Vec<String>, Vec<&CoinRow>> = BTreeMap::new();
-			for (i, given, key, capped) in &from {
-				if *capped && (worth(&coins[*i].0).is_none() || given.iter().any(|g| worth(g).is_none())) {
-					waits.insert(key.clone(), given.clone());
-				}
-			}
-			for given in waits.values() {
-				keep.extend(given.iter().map(|g| g.leaf_id.clone()));
-				match given.iter().map(|g| room(g, &caps)).sum::<Option<u128>>() {
-					Some(v) => reserved += v,
-					None => reserve_unknown = true,
-				}
-			}
-			let mut budget: BTreeMap<Vec<String>, u128> = BTreeMap::new();
-			for (i, given, key, capped) in from {
-				if waits.contains_key(&key) {
-					deferred.insert(coins[i].0.leaf_id.clone());
-					continue;
-				}
-				sticky.insert(coins[i].0.leaf_id.clone());
-				// The coins one transfer pays the wallet out of counted coins
-				// share what those coins counted: each counts at most what is
-				// left of it, in the order the wallet holds them. A trade's, and
-				// an own payment's out of a capped coin, carry on the caps of the
-				// coins given, so neither paying itself nor trading on ever
-				// turns a trade's gain into counted value. Every coin here is
-				// valued: one that is not waits above.
-				if capped {
-					let left = budget.entry(key).or_insert_with(|| given.iter().map(|g| room(g, &caps).unwrap_or(0)).sum());
-					let cap = worth(&coins[i].0).unwrap_or(0).min(*left);
-					*left -= cap;
-					caps.insert(coins[i].0.leaf_id.clone(), cap);
-				}
-				inherited = true;
-			}
-		}
+		let Heirs { inherited, deferred, keep, reserved, reserve_unknown } = if !unplaced.is_empty() && !sticky.is_empty() {
+			self.inherit(&coins, &unplaced, &mut sticky, &mut caps, &rates)?
+		} else {
+			Heirs::default()
+		};
 		let before = sticky.len();
 		sticky.retain(|id| held.contains(id) || keep.contains(id));
 		caps.retain(|id, _| sticky.contains(id));
@@ -724,6 +726,250 @@ impl Wallet {
 				(INSTANT_COUNTED_CAPS, serde_json::to_string(&caps).expect("a map"))])?;
 		}
 		Ok(Places { limit: Some(limit), coins, counted, counted_of, unvalued: unvalued.into_iter().collect(), channels })
+	}
+
+	/// The counted places that coins made from counted coins take, read
+	/// before any coin arriving is admitted ([`Self::places_under`]). Each
+	/// received coin the wallet holds unplaced (`unplaced`, indices into
+	/// `coins`, in the order of arrival) and made from counted coins
+	/// (`sticky`) is noted counted, with the most it counts in `caps`:
+	///
+	/// - the change of the wallet's own payment out of one;
+	/// - what a trade with its owner's exit on every checkpoint paid the
+	///   wallet for one. It takes the place of the coin given, and counts at
+	///   most what that coin counted then. What it brought beyond that counts
+	///   nothing against the limit: it is the trade's gain, which a dead
+	///   trade takes back as the coin given comes home.
+	///
+	/// This holds only when every received coin of the wallet's that went in
+	/// was counted. One that was not makes what came out a new arrival.
+	///
+	/// A coin given that no read placed is read in turn, back through the
+	/// transfers that made it, each before any transfer that spends what it
+	/// paid. Such a coin was traded or paid on before the next read, or was
+	/// never stored (a restore may bring only the end of a chain). Each is
+	/// placed as a read after its own transfer would have placed it. So a
+	/// chain of trades between two reads ends in the place and with the
+	/// bound it would have had read hop by hop. Any received coin along the
+	/// chain that was not counted makes its end a new arrival.
+	///
+	/// The coins one transfer pays the wallet share the room of the coins
+	/// given. Every coin drawing on one counted coin's room, through any
+	/// chain, is placed in the same read or waits with the others. The coin
+	/// given then leaves the note, and its room with it. A coin of the same
+	/// transfer the wallet first holds after that read finds it gone, and
+	/// arrives as any payment does, so no room is counted twice.
+	fn inherit(&self, coins: &[(CoinRow, Lineage, Place)], unplaced: &[usize], sticky: &mut BTreeSet<String>,
+		caps: &mut BTreeMap<String, u128>, rates: &BTreeMap<AssetId, u64>) -> Result<Heirs, Error> {
+		let store = self.store.coins()?;
+		let at: HashMap<&[u8], usize> = store.iter().enumerate().map(|(k, c)| (c.record.as_slice(), k)).collect();
+		let worth = |c: &CoinRow| AssetId::from_str(&c.asset).ok().and_then(|a| worth_at(rates, a, c.value));
+		let mut lines: Vec<Line> = vec![];
+		let mut line_of: HashMap<Vec<u8>, usize> = HashMap::new();
+		let mut made: Vec<Made> = vec![];
+		let mut made_of: HashMap<Vec<Vec<u8>>, usize> = HashMap::new();
+		let mut todo: Vec<(usize, CoinRecord)> = vec![];
+		for &i in unplaced {
+			let c = &coins[i].0;
+			let Ok(record) = Self::record_of(c) else { continue };
+			let entry = self.store.coin_entry(&c.leaf_id)?.unwrap_or(u64::MAX);
+			let order = (entry, at.get(c.record.as_slice()).copied().unwrap_or(usize::MAX), output_index(&record));
+			line_of.insert(c.record.clone(), lines.len());
+			todo.push((lines.len(), record));
+			lines.push(Line { held: Some(i), worth: worth(c), order, from: None, room: None });
+		}
+		// Each coin's transfer, and the coins of the wallet's given in it. A
+		// received coin given that is no longer held is read in turn.
+		while let Some((l, record)) = todo.pop() {
+			let inputs: Vec<(&CoinRecord, Option<bool>)> = match &record {
+				CoinRecord::Transfer(t) => t.inputs.iter().map(|x| (&x.coin, Some(x.exit))).collect(),
+				CoinRecord::Fill(f) => std::iter::once((&f.fill.order, None)).chain(f.fill.inputs.iter().map(|x| (&x.coin, Some(x.exit)))).collect(),
+				_ => continue,
+			};
+			// The coins of one transfer spend the same inputs.
+			let Ok(key) = inputs.iter().map(|(c, _)| c.to_bytes()).collect::<Result<Vec<_>, _>>() else { continue };
+			if let Some(&m) = made_of.get(&key) {
+				made[m].lines.push(l);
+				lines[l].from = Some(m);
+				continue;
+			}
+			let mine: Vec<(&CoinRecord, &[u8])> = inputs.iter().zip(&key).filter(|((c, _), _)| self.is_mine(c))
+				.map(|((c, _), b)| (*c, b.as_slice())).collect();
+			let own_payment = mine.len() == inputs.len();
+			let trade = !own_payment && !mine.is_empty() && inputs.iter().all(|(_, e)| e.unwrap_or(true));
+			// The coins given that bring received value in. A coin of the
+			// wallet's own lineage, or a trade's, brings none. A received one
+			// that is held and not counted (arriving, or never placed) brings
+			// value that never passed the limit, so the coins made take no
+			// place of anything and arrive as any payment does. A counted one
+			// still held waits until it is spent: until then it counts itself.
+			let mut uncounted = !own_payment && !trade;
+			let mut given: Vec<Given> = vec![];
+			let mut walk: Vec<(&CoinRecord, &[u8], Option<(usize, &CoinRow)>)> = vec![];
+			for &(c, bytes) in &mine {
+				let row = at.get(bytes).map(|k| (*k, &store[*k]));
+				let holds = row.is_some_and(|(_, r)| PLACED.contains(&r.state.as_str()));
+				match row {
+					Some((_, r)) if sticky.contains(&r.leaf_id) => given.push(Given::Counted { leaf: r.leaf_id.clone(), held: holds,
+						room: worth(r).map(|w| caps.get(&r.leaf_id).map_or(w, |cap| w.min(*cap))) }),
+					_ if self.lineage(c) != Lineage::Received => {},
+					_ if holds => uncounted = true,
+					_ => walk.push((c, bytes, row)),
+				}
+			}
+			if !uncounted {
+				for (c, bytes, row) in walk {
+					let n = match line_of.get(bytes) {
+						Some(n) => *n,
+						None => {
+							let (w, entry, pos) = match row {
+								Some((k, r)) => (worth(r), self.store.coin_entry(&r.leaf_id)?.unwrap_or(u64::MAX), k),
+								None => (output_of(c).and_then(|(a, v)| worth_at(rates, a, v)), u64::MAX, usize::MAX),
+							};
+							let n = lines.len();
+							lines.push(Line { held: None, worth: w, order: (entry, pos, output_index(c)), from: None, room: None });
+							line_of.insert(bytes.to_vec(), n);
+							todo.push((n, c.clone()));
+							n
+						},
+					};
+					given.push(Given::Line(n));
+				}
+			}
+			lines[l].from = Some(made.len());
+			made_of.insert(key, made.len());
+			made.push(Made { given, trade, lines: vec![l], hops: record_hops(&record), uncounted, capped: false, wait: false });
+		}
+		// Each transfer in turn, before any that spends what it paid: whether
+		// received value that never passed the limit went in, whether what it
+		// paid carries a bound (a trade, or a coin given has one), and whether
+		// it waits. It waits while a counted coin given is still held, or
+		// while the node gives no rate for a coin it paid, or for a coin
+		// given, that a bound is read from. A cap is never written from a
+		// missing rate.
+		let mut order: Vec<usize> = (0..made.len()).collect();
+		order.sort_by_key(|m| made[*m].hops);
+		for &m in &order {
+			let (mut uncounted, mut capped, mut counted, mut held, mut unvalued) = (made[m].uncounted, made[m].trade, false, false, false);
+			for g in &made[m].given {
+				match g {
+					Given::Counted { leaf, held: h, room } => {
+						counted = true;
+						capped |= caps.contains_key(leaf);
+						held |= *h;
+						unvalued |= room.is_none();
+					},
+					Given::Line(n) => match lines[*n].from.map(|f| &made[f]) {
+						Some(f) if !f.uncounted => {
+							counted = true;
+							capped |= f.capped;
+							unvalued |= lines[*n].worth.is_none();
+						},
+						_ => uncounted = true,
+					},
+				}
+			}
+			let uncounted = uncounted || !counted;
+			unvalued |= made[m].lines.iter().any(|l| lines[*l].worth.is_none());
+			let mk = &mut made[m];
+			mk.uncounted = uncounted;
+			mk.capped = capped;
+			mk.wait = !uncounted && (held || (capped && unvalued));
+		}
+		// The transfers drawing on one counted coin's room, through any chain,
+		// are placed together or wait together: a read that placed some and
+		// kept the coin given for the others would give its room twice.
+		fn top(up: &mut [usize], mut x: usize) -> usize {
+			while up[x] != x {
+				up[x] = up[up[x]];
+				x = up[x];
+			}
+			x
+		}
+		let mut up: Vec<usize> = (0..made.len()).collect();
+		let mut first: HashMap<&str, usize> = HashMap::new();
+		for (m, mk) in made.iter().enumerate() {
+			if mk.uncounted {
+				continue;
+			}
+			for g in &mk.given {
+				let other = match g {
+					Given::Counted { leaf, .. } => Some(*first.entry(leaf.as_str()).or_insert(m)),
+					Given::Line(n) => lines[*n].from,
+				};
+				if let Some(o) = other {
+					let (a, b) = (top(&mut up, m), top(&mut up, o));
+					up[a] = b;
+				}
+			}
+		}
+		let waits: BTreeSet<usize> = (0..made.len()).filter(|m| made[*m].wait).map(|m| top(&mut up, m)).collect();
+		let mut heirs = Heirs::default();
+		// What is left of each coin given's room, by leaf id for a counted
+		// coin noted and by line for one read in turn.
+		let mut left_of: HashMap<&str, u128> = HashMap::new();
+		let mut left_line: HashMap<usize, u128> = HashMap::new();
+		for &m in &order {
+			if made[m].uncounted {
+				continue;
+			}
+			// While it waits, its coins arrive, and the counted coins given that
+			// are spent stay noted so that a later read places them. The room
+			// they held stays taken, so no payment counts in it meanwhile.
+			if waits.contains(&top(&mut up, m)) {
+				for l in &made[m].lines {
+					if let Some(i) = lines[*l].held {
+						heirs.deferred.insert(coins[i].0.leaf_id.clone());
+					}
+				}
+				for g in &made[m].given {
+					if let Given::Counted { leaf, held: false, room } = g && heirs.keep.insert(leaf.clone()) {
+						match room {
+							Some(v) => heirs.reserved += v,
+							None => heirs.reserve_unknown = true,
+						}
+					}
+				}
+				continue;
+			}
+			// The coins one transfer pays the wallet share what the coins given
+			// counted: each counts at most what is left of it, in the order the
+			// wallet holds them. A trade's coins, and those of an own payment
+			// out of a capped coin, carry on the caps of the coins given. So
+			// neither paying itself nor trading on ever turns a trade's gain
+			// into counted value. Every coin here is valued: one that is not
+			// waits above.
+			let mut sibs = made[m].lines.clone();
+			sibs.sort_by_key(|l| lines[*l].order);
+			for l in sibs {
+				let worth = lines[l].worth;
+				let room = if made[m].capped {
+					let mut want = worth.unwrap_or(0);
+					for g in &made[m].given {
+						let left = match g {
+							Given::Counted { leaf, room, .. } => left_of.entry(leaf.as_str()).or_insert(room.unwrap_or(0)),
+							Given::Line(n) => left_line.entry(*n).or_insert(lines[*n].room.unwrap_or(0)),
+						};
+						let take = want.min(*left);
+						*left -= take;
+						want -= take;
+					}
+					Some(worth.unwrap_or(0) - want)
+				} else {
+					worth
+				};
+				lines[l].room = room;
+				if let Some(i) = lines[l].held {
+					let leaf = &coins[i].0.leaf_id;
+					if made[m].capped {
+						caps.insert(leaf.clone(), room.unwrap_or(0));
+					}
+					sticky.insert(leaf.clone());
+					heirs.inherited = true;
+				}
+			}
+		}
+		Ok(heirs)
 	}
 
 	/// The coins a selection for `spend` may not take, by leaf id: none
@@ -1227,6 +1473,7 @@ mod place_tests {
 	use elements::secp256k1_zkp::{Keypair, Secp256k1, XOnlyPublicKey};
 	use elements::Script;
 
+	use arca_covenant::transfer::{FillCoin, FillLeaf, OrderFill};
 	use arca_covenant::{BoardRecord, ExplicitOutput, NewLeaf, Pair, RelativeTime, Template, Transfer, TransferInput, WalletPolicy};
 
 	use super::*;
@@ -1307,6 +1554,84 @@ mod place_tests {
 			Wallet::record_of(&self.w.store.coin(leaf).unwrap().unwrap()).unwrap()
 		}
 
+		/// A new leaf of the wallet's, under a nonce of its own.
+		fn leaf(&mut self) -> NewLeaf {
+			let n = self.nonce();
+			NewLeaf { owner: self.w.keys.leaf_xonly(&n).unwrap(), owner_nonce: n, creator_nonce: n,
+				exit_delay: RelativeTime::from_units(254).unwrap(), htlc: None, landing: None, v2: false, lock: None }
+		}
+
+		/// What a reassignment of `inputs`, each with whether its checkpoint has
+		/// its owner's exit, into `outputs` pays the wallet: the record of each
+		/// output marked `true`, in the order of `outputs`. Nothing is stored.
+		fn reassignment(&mut self, inputs: &[(&CoinRecord, bool)], outputs: &[(AssetId, u64, bool)]) -> Vec<CoinRecord> {
+			let outs: Vec<ExplicitOutput> = outputs.iter().map(|(a, v, _)| ExplicitOutput::new(*a, *v, Script::new())).collect();
+			let ins: Vec<TransferInput> = inputs.iter().map(|(c, exit)| TransferInput { coin: (*c).clone(), checkpoint_value: 1,
+				checkpoint: pair(), reassignment: pair(), exit: *exit, lock: None }).collect();
+			let mut made = vec![];
+			for (k, (_, _, mine)) in outputs.iter().enumerate() {
+				if *mine {
+					let leaf = self.leaf();
+					made.push(CoinRecord::Transfer(Box::new(Transfer { inputs: ins.clone(), outputs: outs.clone(), index: k as u8, leaf })));
+				}
+			}
+			made
+		}
+
+		/// What a fill of another party's resting order `order`, the wallet
+		/// taking it with `inputs` (each with whether its checkpoint has its
+		/// owner's exit), pays the wallet. `outputs` are the fill's: the
+		/// maker's credit, for a partial fill the order resting again, then
+		/// the taker's leaves, each marked `true` the wallet's. The record of
+		/// each of the wallet's, in the order of `outputs`. Nothing is stored.
+		fn fill(&mut self, order: &CoinRecord, inputs: &[(&CoinRecord, bool)], outputs: &[(AssetId, u64, bool)]) -> Vec<CoinRecord> {
+			let outs: Vec<ExplicitOutput> = outputs.iter().map(|(a, v, _)| ExplicitOutput::new(*a, *v, Script::new())).collect();
+			let ins: Vec<TransferInput> = inputs.iter().map(|(c, exit)| TransferInput { coin: (*c).clone(), checkpoint_value: 1,
+				checkpoint: pair(), reassignment: pair(), exit: *exit, lock: None }).collect();
+			let fill = OrderFill { order: order.clone(), signature: Signature::from_slice(&[1; 64]).unwrap(), partial: true, inputs: ins,
+				outputs: outs };
+			let mut made = vec![];
+			for (k, (_, _, mine)) in outputs.iter().enumerate() {
+				if *mine {
+					let leaf = FillLeaf::New(self.leaf());
+					made.push(CoinRecord::Fill(Box::new(FillCoin { fill: fill.clone(), index: k as u8, leaf })));
+				}
+			}
+			made
+		}
+
+		/// Keeps the wallet's coin `record` live, its transfer recorded by the
+		/// operator's signer at `entry`: its leaf id.
+		fn keep(&mut self, record: &CoinRecord, entry: u64) -> String {
+			let (asset, value) = output_of(record).unwrap();
+			let n = match record {
+				CoinRecord::Transfer(t) => t.leaf.owner_nonce,
+				CoinRecord::Fill(f) => f.leaf.owner_nonce(),
+				_ => unreachable!("a coin a transfer made"),
+			};
+			let kind = if matches!(record, CoinRecord::Fill(_)) { "fill" } else { "transfer" };
+			let id = hex(&n);
+			self.w.store.put_nonce(&n, &self.w.keys.leaf_xonly(&n).unwrap().serialize(), "receive").unwrap();
+			self.w.store.use_nonce(&n, &id).unwrap();
+			self.w.store.put_coin(&CoinRow { leaf_id: id.clone(), owner_nonce: n, kind: kind.into(), asset: asset.to_string(), value,
+				record: record.to_bytes().unwrap(), salt: n, state: "live".into(), note: String::new(), expiry: self.expiry, bases: vec![],
+				spent_by: None }).unwrap();
+			self.w.store.put_coin_entry(&id, entry).unwrap();
+			id
+		}
+
+		/// Spends the wallet's coins among `inputs`, as a transfer's answer or a
+		/// receipt spends them.
+		fn spend(&self, inputs: &[&CoinRecord]) {
+			let rows = self.w.store.coins().unwrap();
+			for c in inputs {
+				let bytes = c.to_bytes().unwrap();
+				if let Some(row) = rows.iter().find(|r| r.record == bytes) {
+					self.w.store.set_coin_spent(&row.leaf_id, "the reassignment").unwrap();
+				}
+			}
+		}
+
 		/// A reassignment of `inputs`, each with whether its checkpoint has its
 		/// owner's exit, into `outputs`: each marked `true` pays the wallet, and
 		/// is kept live as a coin whose transfer the operator's signer recorded
@@ -1314,35 +1639,8 @@ mod place_tests {
 		/// answer or a receipt keeps them, all at once. The wallet's coins, by
 		/// leaf id, in the order of `outputs`.
 		fn reassign(&mut self, inputs: &[(&CoinRecord, bool)], outputs: &[(AssetId, u64, bool)], entry: u64) -> Vec<String> {
-			let outs: Vec<ExplicitOutput> = outputs.iter().map(|(a, v, _)| ExplicitOutput::new(*a, *v, Script::new())).collect();
-			let ins: Vec<TransferInput> = inputs.iter().map(|(c, exit)| TransferInput { coin: (*c).clone(), checkpoint_value: 1,
-				checkpoint: pair(), reassignment: pair(), exit: *exit, lock: None }).collect();
-			let mut made = vec![];
-			for (k, (asset, value, mine)) in outputs.iter().enumerate() {
-				if !mine {
-					continue;
-				}
-				let n = self.nonce();
-				let owner = self.w.keys.leaf_xonly(&n).unwrap();
-				let leaf = NewLeaf { owner, owner_nonce: n, creator_nonce: n, exit_delay: RelativeTime::from_units(254).unwrap(), htlc: None,
-					landing: None, v2: false, lock: None };
-				let record = CoinRecord::Transfer(Box::new(Transfer { inputs: ins.clone(), outputs: outs.clone(), index: k as u8, leaf }));
-				let id = hex(&n);
-				self.w.store.put_nonce(&n, &owner.serialize(), "receive").unwrap();
-				self.w.store.use_nonce(&n, &id).unwrap();
-				self.w.store.put_coin(&CoinRow { leaf_id: id.clone(), owner_nonce: n, kind: "transfer".into(), asset: asset.to_string(),
-					value: *value, record: record.to_bytes().unwrap(), salt: n, state: "live".into(), note: String::new(), expiry: self.expiry,
-					bases: vec![], spent_by: None }).unwrap();
-				self.w.store.put_coin_entry(&id, entry).unwrap();
-				made.push(id);
-			}
-			let rows = self.w.store.coins().unwrap();
-			for (c, _) in inputs {
-				let bytes = c.to_bytes().unwrap();
-				if let Some(row) = rows.iter().find(|r| r.record == bytes) {
-					self.w.store.set_coin_spent(&row.leaf_id, "the reassignment").unwrap();
-				}
-			}
+			let made: Vec<String> = self.reassignment(inputs, outputs).iter().map(|r| self.keep(r, entry)).collect();
+			self.spend(&inputs.iter().map(|(c, _)| *c).collect::<Vec<_>>());
 			made
 		}
 	}
@@ -1547,5 +1845,264 @@ mod place_tests {
 		// Once the limit has room for it, it counts as any payment does.
 		let p = h.places(1_200_000);
 		assert_eq!((p.of(&mixed), p.counted), (Some(Place::Counted), 1_200_000));
+	}
+
+	/// arca #769: a chain of trades with no read between its hops keeps the
+	/// counted place, and the bound, it would have had read hop by hop. The
+	/// limit is what 1,000,000 X is worth. The wallet receives 600,000 X
+	/// (counted), then 600,000 X more (arriving). It trades the first for
+	/// 900,000 Y (a gain), and the Y for 1,000,000 X. Read only at the end,
+	/// the Y in the middle is spent before any read placed it, and was once
+	/// taken for a received coin never counted: the X at the end arrived
+	/// behind the older payment. Now it takes the first's place ahead of
+	/// that payment, counting 600,000, as a wallet read after each hop
+	/// counts it, and it trades on at once.
+	#[test]
+	fn a_chain_of_trades_between_two_reads_keeps_its_counted_place_and_bound() {
+		let _serial = super::super::chain::gap_serial();
+		for read_between in [true, false] {
+			let mut h = Held::new(if read_between { "places-769-chain-stepwise" } else { "places-769-chain" });
+			let (x, y) = (h.x, h.y);
+			let lim = 1_000_000;
+			let s1 = h.theirs(71, x, 600_000);
+			let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+			let s2 = h.theirs(72, x, 600_000);
+			let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+			let p = h.places(lim);
+			assert_eq!((p.of(&first), p.of(&second)), (Some(Place::Counted), Some(Place::Arriving)));
+
+			let a = h.record(&first);
+			let t = h.theirs(73, y, 900_000);
+			let mid = h.reassign(&[(&a, true), (&t, true)], &[(y, 900_000, true), (x, 600_000, false)], 3).remove(0);
+			if read_between {
+				let p = h.places(lim);
+				assert_eq!((p.of(&mid), p.counted_of.get(&mid)), (Some(Place::Counted), Some(&600_000)));
+			}
+			let b = h.record(&mid);
+			let t2 = h.theirs(74, x, 1_000_000);
+			let end = h.reassign(&[(&b, true), (&t2, true)], &[(x, 1_000_000, true), (y, 900_000, false)], 4).remove(0);
+			assert_eq!(h.w.store.coin(&mid).unwrap().unwrap().state, "spent");
+			let p = h.places(lim);
+			assert_eq!(p.of(&end), Some(Place::Counted), "read between: {}; the end keeps the first's place", read_between);
+			assert_eq!(p.of(&second), Some(Place::Arriving), "read between: {}; the older payment does not take its room", read_between);
+			assert_eq!(p.counted_of.get(&end), Some(&600_000), "read between: {}; the first's bound, carried down the chain", read_between);
+			assert_eq!(p.counted, 600_000, "read between: {}", read_between);
+			assert_eq!(Wallet::barred(&p, Spend::Trade), vec![second.clone()], "read between: {}; it trades on at once", read_between);
+			let cp = h.w.coin_places_of(p).unwrap();
+			assert_eq!(cp["spendable"][x.to_string()], (3_000_000 + 1_000_000).to_string(), "the boards and the end: {}", cp);
+		}
+	}
+
+	/// arca #769: a chain read at once takes no counted place when any hop
+	/// along it took in a received coin that was not counted. The limit is
+	/// what 1,000,000 X is worth, the first payment of 600,000 X counted and
+	/// the second arriving, and two hops run with no read between:
+	/// - the first and the second traded together, and what that bought
+	///   traded on;
+	/// - the first traded alone, and what that bought traded on together
+	///   with the second.
+	///
+	/// Either way the end arrives, last in line, and the first's room is
+	/// freed (1,200,000 does not fit in it).
+	#[test]
+	fn a_chain_read_at_once_that_took_in_an_arriving_coin_arrives() {
+		let _serial = super::super::chain::gap_serial();
+		for mixed_first in [true, false] {
+			let mut h = Held::new(if mixed_first { "places-769-chain-mixed-first" } else { "places-769-chain-mixed-last" });
+			let (x, y) = (h.x, h.y);
+			let lim = 1_000_000;
+			let s1 = h.theirs(81, x, 600_000);
+			let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+			let s2 = h.theirs(82, x, 600_000);
+			let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+			let p = h.places(lim);
+			assert_eq!((p.of(&first), p.of(&second)), (Some(Place::Counted), Some(Place::Arriving)));
+
+			let (a, b) = (h.record(&first), h.record(&second));
+			let end = if mixed_first {
+				let t = h.theirs(83, y, 1_200_000);
+				let mid = h.reassign(&[(&a, true), (&b, true), (&t, true)], &[(y, 1_200_000, true), (x, 1_200_000, false)], 3).remove(0);
+				let m = h.record(&mid);
+				let t2 = h.theirs(84, x, 1_200_000);
+				h.reassign(&[(&m, true), (&t2, true)], &[(x, 1_200_000, true), (y, 1_200_000, false)], 4).remove(0)
+			} else {
+				let t = h.theirs(83, y, 600_000);
+				let mid = h.reassign(&[(&a, true), (&t, true)], &[(y, 600_000, true), (x, 600_000, false)], 3).remove(0);
+				let m = h.record(&mid);
+				let t2 = h.theirs(84, x, 1_200_000);
+				h.reassign(&[(&m, true), (&b, true), (&t2, true)], &[(x, 1_200_000, true), (y, 600_000, false), (x, 600_000, false)], 4).remove(0)
+			};
+			let p = h.places(lim);
+			assert_eq!(p.of(&end), Some(Place::Arriving), "mixed first: {}; no counted place for what an arriving coin went into", mixed_first);
+			assert!(!p.counted_of.contains_key(&end), "mixed first: {}", mixed_first);
+			assert_eq!(p.counted, 0, "mixed first: {}; the first's room is freed", mixed_first);
+			assert_eq!(Wallet::barred(&p, Spend::Trade), vec![end.clone()], "mixed first: {}", mixed_first);
+		}
+	}
+
+	/// arca #769: a chain whose middle the store never held is read through
+	/// the record. A restore may bring the end of a chain alone. The end
+	/// takes the place and bound of the counted coin the chain started
+	/// from. While that coin is still held (no catch-up has marked it spent
+	/// yet), it counts itself and the end waits, arriving, so its room is
+	/// not counted twice. Once it is spent, the end takes its place ahead of
+	/// the older payment.
+	#[test]
+	fn a_chain_whose_middle_the_store_never_held_takes_the_place_of_the_coin_given_once_it_is_spent() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-769-chain-restored");
+		let (x, y) = (h.x, h.y);
+		let lim = 1_000_000;
+		let s1 = h.theirs(91, x, 600_000);
+		let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+		let s2 = h.theirs(92, x, 600_000);
+		let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+		let p = h.places(lim);
+		assert_eq!((p.of(&first), p.of(&second)), (Some(Place::Counted), Some(Place::Arriving)));
+
+		// The first for 900,000 Y, and the Y for 1,000,000 X: only the X is stored.
+		let a = h.record(&first);
+		let t = h.theirs(93, y, 900_000);
+		let mid = h.reassignment(&[(&a, true), (&t, true)], &[(y, 900_000, true), (x, 600_000, false)]).remove(0);
+		let t2 = h.theirs(94, x, 1_000_000);
+		let end = h.reassignment(&[(&mid, true), (&t2, true)], &[(x, 1_000_000, true), (y, 900_000, false)]).remove(0);
+		let end = h.keep(&end, 4);
+		let p = h.places(lim);
+		assert_eq!([p.of(&first), p.of(&end), p.of(&second)], [Some(Place::Counted), Some(Place::Arriving), Some(Place::Arriving)],
+			"the first is still held: it counts, and the end waits");
+		assert_eq!(p.counted, 600_000, "the first's room, once");
+
+		h.spend(&[&a]);
+		let p = h.places(lim);
+		assert_eq!((p.of(&end), p.of(&second)), (Some(Place::Counted), Some(Place::Arriving)));
+		assert_eq!(p.counted_of.get(&end), Some(&600_000), "the first's bound, through the record of the middle");
+		assert_eq!(p.counted, 600_000);
+	}
+
+	/// arca #769: the coins one transfer pays the wallet share the room of
+	/// the counted coin given, read together or not. The limit is what
+	/// 1,200,000 X is worth. The wallet holds two counted payments of
+	/// 600,000 X and a third, arriving. Each counted payment is traded for
+	/// two coins of 500,000 Y (a gain).
+	/// - The first trade's coins, read together, count 600,000 between
+	///   them.
+	/// - Of the second trade's, one is read first and counts 500,000. The
+	///   other comes after that read: the 100,000 left of the payment's
+	///   room was freed then, and the other does not take the 600,000 again.
+	///   It arrives as any payment does, behind the older payment still
+	///   arriving.
+	/// - The same with one coin traded on before the first read, and the
+	///   other coming after it.
+	#[test]
+	fn the_coins_of_one_transfer_share_the_room_of_the_coin_given_across_reads() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-769-siblings");
+		let (x, y) = (h.x, h.y);
+		let lim = 1_200_000;
+		let mut paid = vec![];
+		for (k, entry) in [(101, 1), (102, 2), (103, 3)] {
+			let s = h.theirs(k, x, 600_000);
+			paid.push(h.reassign(&[(&s, false)], &[(x, 600_000, true)], entry).remove(0));
+		}
+		let p = h.places(lim);
+		assert_eq!(paid.iter().map(|c| p.of(c)).collect::<Vec<_>>(), [Some(Place::Counted), Some(Place::Counted), Some(Place::Arriving)]);
+		let third = paid[2].clone();
+
+		// Read together.
+		let a = h.record(&paid[0]);
+		let t = h.theirs(104, y, 1_000_000);
+		let both = h.reassign(&[(&a, true), (&t, true)], &[(y, 500_000, true), (y, 500_000, true), (x, 600_000, false)], 4);
+		let p = h.places(lim);
+		assert_eq!(both.iter().map(|c| p.of(c)).collect::<Vec<_>>(), [Some(Place::Counted), Some(Place::Counted)]);
+		assert_eq!(both.iter().map(|c| p.counted_of[c]).sum::<u128>(), 600_000, "{:?}", p.counted_of);
+		assert_eq!((p.counted, p.of(&third)), (1_200_000, Some(Place::Arriving)));
+
+		// One read first, the other after.
+		let b = h.record(&paid[1]);
+		let t = h.theirs(105, y, 1_000_000);
+		let made = h.reassignment(&[(&b, true), (&t, true)], &[(y, 500_000, true), (y, 500_000, true), (x, 600_000, false)]);
+		let one = h.keep(&made[0], 5);
+		h.spend(&[&b]);
+		let p = h.places(lim);
+		assert_eq!((p.of(&one), p.counted_of.get(&one)), (Some(Place::Counted), Some(&500_000)));
+		assert_eq!((p.counted, p.of(&third)), (1_100_000, Some(Place::Arriving)));
+		let other = h.keep(&made[1], 5);
+		let p = h.places(lim);
+		assert_eq!(p.of(&other), Some(Place::Arriving), "the room the payment held is not counted twice");
+		assert!(!p.counted_of.contains_key(&other));
+		assert_eq!((p.counted, p.of(&third)), (1_100_000, Some(Place::Arriving)));
+		assert!(p.counted <= lim);
+
+		// The same, with the coin read first traded on before that read: its
+		// end takes the room, and the other coin does not take it again.
+		let mut h = Held::new("places-769-siblings-chain");
+		let (x, y) = (h.x, h.y);
+		let lim = 1_000_000;
+		let s1 = h.theirs(111, x, 600_000);
+		let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+		let s2 = h.theirs(112, x, 600_000);
+		let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+		assert_eq!(h.places(lim).of(&second), Some(Place::Arriving));
+		let a = h.record(&first);
+		let t = h.theirs(113, y, 1_000_000);
+		let made = h.reassignment(&[(&a, true), (&t, true)], &[(y, 500_000, true), (y, 500_000, true), (x, 600_000, false)]);
+		let one = h.keep(&made[0], 3);
+		h.spend(&[&a]);
+		let t2 = h.theirs(114, x, 500_000);
+		let end = h.reassign(&[(&made[0], true), (&t2, true)], &[(x, 500_000, true), (y, 500_000, false)], 4).remove(0);
+		assert_eq!(h.w.store.coin(&one).unwrap().unwrap().state, "spent");
+		let p = h.places(lim);
+		assert_eq!((p.of(&end), p.counted_of.get(&end)), (Some(Place::Counted), Some(&500_000)));
+		assert_eq!((p.counted, p.of(&second)), (500_000, Some(Place::Arriving)));
+		let other = h.keep(&made[1], 3);
+		let p = h.places(lim);
+		assert_eq!(p.of(&other), Some(Place::Arriving), "the room the first held is not counted twice");
+		assert_eq!((p.counted, p.of(&second)), (500_000, Some(Place::Arriving)));
+	}
+
+	/// arca #769: the coins a partial fill pays the wallet as its taker share
+	/// the room of the counted coin given, read together or not. The limit is
+	/// what 1,000,000 X is worth, a payment of 600,000 X counted and another
+	/// arriving. The wallet takes another's resting order with the first,
+	/// and the fill pays it 500,000 Y and 200,000 X (a gain), beside the
+	/// maker's credit and the order resting again.
+	/// - Read together, the two count 600,000 between them.
+	/// - Read one after the other, the first counts 500,000 and the second
+	///   arrives, behind the older payment: the room left was freed at the
+	///   first read.
+	#[test]
+	fn the_coins_of_one_partial_fill_share_the_room_of_the_coin_given_across_reads() {
+		let _serial = super::super::chain::gap_serial();
+		for together in [true, false] {
+			let mut h = Held::new(if together { "places-769-fill-together" } else { "places-769-fill-apart" });
+			let (x, y) = (h.x, h.y);
+			let lim = 1_000_000;
+			let s1 = h.theirs(121, x, 600_000);
+			let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+			let s2 = h.theirs(122, x, 600_000);
+			let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+			assert_eq!(h.places(lim).of(&second), Some(Place::Arriving));
+
+			let a = h.record(&first);
+			let order = h.theirs(123, y, 1_500_000);
+			let made = h.fill(&order, &[(&a, true)], &[(x, 400_000, false), (y, 1_000_000, false), (y, 500_000, true), (x, 200_000, true)]);
+			let bought = h.keep(&made[0], 3);
+			if together {
+				let change = h.keep(&made[1], 3);
+				h.spend(&[&a]);
+				let p = h.places(lim);
+				assert_eq!((p.of(&bought), p.of(&change)), (Some(Place::Counted), Some(Place::Counted)));
+				assert_eq!((p.counted_of[&bought], p.counted_of[&change]), (500_000, 100_000));
+				assert_eq!((p.counted, p.of(&second)), (600_000, Some(Place::Arriving)));
+			} else {
+				h.spend(&[&a]);
+				let p = h.places(lim);
+				assert_eq!((p.of(&bought), p.counted_of.get(&bought)), (Some(Place::Counted), Some(&500_000)));
+				let change = h.keep(&made[1], 3);
+				let p = h.places(lim);
+				assert_eq!(p.of(&change), Some(Place::Arriving), "the room the first held is not counted twice");
+				assert_eq!((p.counted, p.of(&second)), (500_000, Some(Place::Arriving)));
+			}
+		}
 	}
 }
