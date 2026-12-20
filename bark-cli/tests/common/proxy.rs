@@ -1,6 +1,8 @@
 //! A proxy between a wallet and the server that can rewrite any answer the
 //! server gives (a rewrite of `/v1/mailbox_read` covers each mailbox of a
-//! `/v1/mailbox_reads` too), or a request on its way to it, or hold a call unanswered: an operator lying to one wallet,
+//! `/v1/mailbox_reads` too, and one of `/v1/tree` or `/v1/participation_status`
+//! each entry of a `/v1/trees` or `/v1/participation_statuses`), or a request
+//! on its way to it, or hold a call unanswered: an operator lying to one wallet,
 //! or gone mid-call. It logs every call as the wallet saw it. In front of a
 //! node's RPC (it passes the request's credentials on) it is another node,
 //! one that answers some calls otherwise.
@@ -115,6 +117,17 @@ fn serve(mut s: TcpStream, target: &str, p: &Proxy) -> std::io::Result<()> {
 				v = one;
 			}
 		}
+		let batched = match path.as_str() {
+			"/v1/trees" => Some(("/v1/tree", "batches", "trees")),
+			"/v1/participation_statuses" => Some(("/v1/participation_status", "ids", "statuses")),
+			_ => None,
+		};
+		if let (Some((single, list, answers)), 200) = (batched, status) {
+			if let Some((st, one)) = each_alone(&f, single, &req[list], answers, &mut v) {
+				status = st;
+				v = one;
+			}
+		}
 		if let Some(st) = f(&path, &req, status, &mut v) {
 			status = st;
 		}
@@ -143,6 +156,31 @@ fn each_mailbox(f: &Rewrite, req: &Value, v: &mut Value) -> Option<(u16, Value)>
 			}
 		}
 		b["messages"] = one["messages"].take();
+	}
+	None
+}
+
+/// A batched read (`trees`, `participation_statuses`) rewritten as each of
+/// its items would be alone: `f` is called with the call alone (`single`),
+/// the request that call would carry for the item and the item's entry, with
+/// the status the server answers it with alone, once for each entry of
+/// `answers`, so a test that rewrites the call alone covers a wallet reading
+/// in batches. A rewrite to a refusal (4xx) puts it in the item's place, as
+/// the server refuses an item; any other status fails the batch, its status
+/// and answer, as the server's own fault for one item does.
+fn each_alone(f: &Rewrite, single: &str, items: &Value, answers: &str, v: &mut Value) -> Option<(u16, Value)> {
+	let items = items.as_array().cloned().unwrap_or_default();
+	for (item, entry) in items.iter().zip(v[answers].as_array_mut().into_iter().flatten()) {
+		let alone = if single == "/v1/tree" { item.clone() } else { json!({"participation_id": item}) };
+		let status = match entry["error"]["code"].as_str() {
+			Some(code) => server::http::status_of(code).as_u16(),
+			None => 200,
+		};
+		let mut one = entry.take();
+		match f(single, &alone, status, &mut one) {
+			Some(st) if st != 200 && !(400..500).contains(&st) => return Some((st, one)),
+			_ => *entry = one,
+		}
 	}
 	None
 }

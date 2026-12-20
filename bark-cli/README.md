@@ -319,6 +319,16 @@ and every record that spends a coin taken at once. `restore` says how many are l
 each `sync` whose step ran answers it under `history`. A catch-up leaves
 those coins to the steps.
 
+The restore and each step of its history ask the operator for every
+published tree and every participation's status they need together: up to 64
+in one request (`trees`, `participation_statuses`), each round and each
+participation once, where a restore once asked each alone, a round trip each.
+Each tree and each status is checked as one asked alone is (the tree against
+its round on the chain, the status against the participation the wallet
+holds), and one the operator does not know fails alone. From an operator that
+answers those calls 404 (one that predates them) the wallet asks each alone,
+as before, and tries a batch again after ten minutes.
+
 The restore does not wait for the watchtowers: it notes their deposits as
 owed (`deposits.owed`), `arca` makes them as soon as the restore's answer is
 out, and while they are owed every `sync` makes them first, before it asks

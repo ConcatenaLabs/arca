@@ -39,6 +39,17 @@ fn the_wallet_knows_every_refusal_the_server_answers_with() {
 	println!("the wallet takes {} of the server's {} codes for refusals", REFUSALS.len(), REFUSAL_CODES.len());
 }
 
+/// An item's refusal in a batched read's answer carries its code alone: the
+/// wallet gives it the status the server answers that code with alone, so
+/// the item comes back as the call alone would have (arca #784).
+#[test]
+fn the_wallet_knows_the_status_of_every_refusal() {
+	use server::api::REFUSAL_CODES;
+	for code in REFUSAL_CODES.iter().chain(&["policy", "policy_unavailable", "a code nobody knows"]) {
+		assert_eq!(bark::arca::client::refusal_status(code), i32::from(server::http::status_of(code).as_u16()), "{}", code);
+	}
+}
+
 #[test]
 fn the_wallets_owed_claim_is_the_servers() {
 	let chain = Chain::new(BlockHash::from_str("3ce8ab6c8f9836c0cebca304f3cbed3e824e6c53f4cacd2822f6f8441eed1a3e").unwrap());

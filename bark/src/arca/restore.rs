@@ -1341,12 +1341,74 @@ impl Wallet {
 	/// The published batch at output `vout` of round `txid`, asked of the
 	/// operator ([`Self::published_tree`]).
 	fn ask_published_tree(&self, txid: &str, vout: u32) -> Result<(Value, Batch), CoinMiss> {
-		let t = self.server.post("tree", &json!({"txid": txid, "vout": vout})).map_err(CoinMiss::from_error)?;
+		Self::checked_tree(txid, vout, self.server.post("tree", &json!({"txid": txid, "vout": vout})))
+	}
+
+	/// The operator's answer for the published batch at output `vout` of
+	/// round `txid`, asked alone or with others ([`Self::ask_trees`]),
+	/// checked alike: refused unless it is that batch's and lists what its
+	/// parts build ([`super::round::rebuild_batch`]). Each leaf taken of it is
+	/// checked against the round on the chain where it is used
+	/// ([`Self::leaf_from_tree`], [`Self::rebuild_participation`]).
+	fn checked_tree(txid: &str, vout: u32, answer: Result<Value, Error>) -> Result<(Value, Batch), CoinMiss> {
+		let t = answer.map_err(CoinMiss::from_error)?;
 		if t["round_txid"].as_str() != Some(txid) || t["batch_vout"].as_u64() != Some(vout as u64) {
 			return Err(CoinMiss::passing(format!("the server published the tree of another batch than {}:{}", txid, vout)));
 		}
 		let tree = super::round::rebuild_batch(&t).map_err(|e| CoinMiss::passing(e.to_string()))?;
 		Ok((t, tree))
+	}
+
+	/// Asks the operator at once for the published batches of `keys` (round
+	/// and output) that this call has not read ahead yet
+	/// ([`super::client::ServerClient::trees`]: up to 64 a request where the
+	/// operator takes it, each alone where it does not), and answers each as
+	/// [`Self::ask_published_tree`] answers it alone: checked alike
+	/// ([`Self::checked_tree`]), nothing taken on the batch's word. In a call
+	/// that reads ahead ([`ReadAhead`]) each is held there, answered or
+	/// refused, as [`Self::published_tree`] holds one.
+	fn ask_trees(&self, keys: impl IntoIterator<Item = (String, u32)>) -> BTreeMap<(String, u32), Result<(Value, Batch), CoinMiss>> {
+		let ask: Vec<(String, u32)> = {
+			let read = self.read_ahead.borrow();
+			keys.into_iter().filter(|k| !read.as_ref().is_some_and(|r| r.trees.contains_key(k))).collect()
+		};
+		if ask.is_empty() {
+			return BTreeMap::new();
+		}
+		let got: BTreeMap<(String, u32), Result<(Value, Batch), CoinMiss>> = self.server.trees(&ask).into_iter()
+			.map(|(k, answer)| {
+				let checked = Self::checked_tree(&k.0, k.1, answer);
+				(k, checked)
+			})
+			.collect();
+		if let Some(r) = self.read_ahead.borrow_mut().as_mut() {
+			r.trees.extend(got.iter().map(|(k, c)| (k.clone(), c.clone())));
+		}
+		got
+	}
+
+	/// Asks the operator at once how each participation of `pids` that this
+	/// call has not read ahead yet stands
+	/// ([`super::client::ServerClient::participation_statuses`]: up to 64 a
+	/// request where the operator takes it, each alone where it does not),
+	/// held for the call ([`ReadAhead`]) as [`Self::participation_status`]
+	/// holds one asked alone: its answer, or why there is none. Each is
+	/// checked against the participation the wallet holds where it is used
+	/// ([`Self::rebuild_participation`]), as one asked alone is. Not asked
+	/// outside a call that reads ahead, where nothing would hold them.
+	fn read_statuses_ahead(&self, pids: impl IntoIterator<Item = String>) {
+		let ask: Vec<String> = {
+			let read = self.read_ahead.borrow();
+			let Some(r) = read.as_ref() else { return };
+			pids.into_iter().filter(|p| !r.statuses.contains_key(p)).collect()
+		};
+		if ask.is_empty() {
+			return;
+		}
+		let got = self.server.participation_statuses(&ask);
+		if let Some(r) = self.read_ahead.borrow_mut().as_mut() {
+			r.statuses.extend(got.into_iter().map(|(pid, st)| (pid, st.map_err(|e| e.to_string()))));
+		}
 	}
 
 	/// How participation `pid` stands at the operator (`participation_status`),
@@ -1914,8 +1976,19 @@ impl Wallet {
 				}
 			}
 		}
-		for (t, v) in &batches {
-			let _ = self.published_tree(&mut trees, t, *v);
+		// Asked together (arca #784), each answer checked as one asked alone.
+		for (key, got) in self.ask_trees(batches.iter().filter(|k| !trees.contains_key(*k)).cloned()) {
+			if let Ok(t) = got {
+				trees.insert(key, t);
+			}
+		}
+		if self.read_ahead.borrow().is_some() {
+			// Those this call read ahead before, kept as a use keeps them.
+			for (t, v) in &batches {
+				if !trees.contains_key(&(t.clone(), *v)) {
+					let _ = self.published_tree(&mut trees, t, *v);
+				}
+			}
 		}
 		self.chain.read_ahead_of(&named.into_iter().collect::<Vec<_>>(), &[]);
 
@@ -3650,15 +3723,23 @@ impl Wallet {
 					}
 				}
 			}
+			// The statuses, and then the batches, each asked together (arca
+			// #784).
+			self.read_statuses_ahead(rebuilt.keys().cloned());
+			let mut placed: Vec<(Txid, String, BTreeSet<u32>)> = vec![];
 			for (pid, (round, wanted)) in &rebuilt {
 				let st = self.participation_status(pid).ok();
 				let Some(rtx) = round.clone().or_else(|| st.as_ref().and_then(|s| s["round"]["txid"].as_str().map(str::to_string))) else { continue };
 				let Ok(txid) = Txid::from_str(&rtx) else { continue };
 				rounds.insert(txid);
 				let Some(st) = st else { continue };
-				for vout in Self::new_leaf_batches(wanted, &st) {
-					if self.read_tree_ahead(&rtx, vout) {
-						outputs.insert(elements::OutPoint::new(txid, vout));
+				placed.push((txid, rtx, Self::new_leaf_batches(wanted, &st)));
+			}
+			self.ask_trees(placed.iter().flat_map(|(_, rtx, vouts)| vouts.iter().map(move |v| (rtx.clone(), *v))));
+			for (txid, rtx, vouts) in &placed {
+				for &vout in vouts {
+					if self.read_tree_ahead(rtx, vout) {
+						outputs.insert(elements::OutPoint::new(*txid, vout));
 					}
 				}
 			}
@@ -4992,12 +5073,14 @@ impl Wallet {
 		// is read after the last request to the operator, rather than looked
 		// at again after each one, and each new leaf's checks below find what
 		// they read of it read.
+		// The statuses, and then the batches, each asked together (arca #784).
+		self.read_statuses_ahead(followed.iter().map(|p| p.0.clone()));
 		let mut statuses = BTreeMap::new();
 		for p in &followed {
 			statuses.insert(p.0.clone(), self.participation_status(&p.0));
 		}
 		let mut rounds: BTreeSet<Txid> = BTreeSet::new();
-		let mut outputs: BTreeSet<elements::OutPoint> = BTreeSet::new();
+		let mut placed: Vec<(Txid, String, BTreeSet<u32>)> = vec![];
 		for p in &followed {
 			let st = statuses.get(&p.0).and_then(|s| s.as_ref().ok());
 			let Some(rtx) = p.6.clone().or_else(|| st.and_then(|s| s["round"]["txid"].as_str().map(str::to_string))) else { continue };
@@ -5005,9 +5088,15 @@ impl Wallet {
 			rounds.insert(txid);
 			let Some(st) = st else { continue };
 			let wanted: Vec<Value> = serde_json::from_str::<Value>(&p.3).ok().and_then(|w| w.as_array().cloned()).unwrap_or_default();
-			for vout in Self::new_leaf_batches(&wanted, st) {
-				if trees.contains_key(&(rtx.clone(), vout)) || self.read_tree_ahead(&rtx, vout) {
-					outputs.insert(elements::OutPoint::new(txid, vout));
+			placed.push((txid, rtx, Self::new_leaf_batches(&wanted, st)));
+		}
+		self.ask_trees(placed.iter().flat_map(|(_, rtx, vouts)| vouts.iter().map(move |v| (rtx.clone(), *v)))
+			.filter(|k| !trees.contains_key(k)));
+		let mut outputs: BTreeSet<elements::OutPoint> = BTreeSet::new();
+		for (txid, rtx, vouts) in &placed {
+			for &vout in vouts {
+				if trees.contains_key(&(rtx.clone(), vout)) || self.read_tree_ahead(rtx, vout) {
+					outputs.insert(elements::OutPoint::new(*txid, vout));
 				}
 			}
 		}
@@ -11682,9 +11771,24 @@ mod tests {
 		assert_eq!(claimed_coin.state, "live", "claimed output coin must be live");
 	}
 
+	/// How a [`RefreshChainFixture`]'s mock operator answers the batched
+	/// reads (`trees`, `participation_statuses`).
+	#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+	enum MockBatches {
+		/// As every call it does not know: `200 {}`, no list.
+		Unknown,
+		/// As a server that predates them: 404, without a body.
+		Missing,
+		/// As the server: each entry what the call alone answers (an item's
+		/// refusal in its place, `{"error": …}`), a 5xx for one item refusing
+		/// the whole request.
+		Served,
+	}
+
 	/// Fixture for multi-round refresh restore tests: builds boards, rounds,
 	/// signed participations, and verified forfeits against an in-memory mock
 	/// node and configurable mock operator.
+	#[derive(Clone)]
 	struct RefreshChainFixture {
 		genesis: elements::BlockHash,
 		op_kp: Keypair,
@@ -12547,6 +12651,18 @@ mod tests {
 		fn start_counted_operator(&self, leaves: Vec<Value>, status_503: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>,
 			std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::Mutex<BTreeMap<String, usize>>>)
 		{
+			self.start_operator_with(leaves, status_503, MockBatches::Unknown)
+		}
+
+		/// [`Self::start_counted_operator`], answering the batched reads as
+		/// `batches` says. Besides each call, it counts the items the batched
+		/// reads named (`trees items`, `participation_statuses items`) and
+		/// those named twice in one request (`… named twice`).
+		#[allow(clippy::type_complexity)]
+		fn start_operator_with(&self, leaves: Vec<Value>, status_503: bool, batches: MockBatches) -> (String,
+			std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>,
+			std::sync::Arc<std::sync::Mutex<BTreeMap<String, usize>>>)
+		{
 			use std::io::{BufRead, BufReader, Read, Write};
 			use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 			let calls: Arc<std::sync::Mutex<BTreeMap<String, usize>>> = Default::default();
@@ -12602,6 +12718,65 @@ mod tests {
 					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 					let call = path.rsplit('/').next().unwrap_or("");
 					*calls_srv.lock().unwrap().entry(call.to_string()).or_default() += 1;
+					// The calls a batched read batches, as each is answered alone.
+					let one = |call: &str, req: &Value| -> (u16, Value) {
+						match call {
+							"participation_status" => {
+								if status_503 {
+									(503, json!({"code": "unavailable", "message": "status temporarily unavailable"}))
+								} else {
+									let pid = req["participation_id"].as_str().unwrap_or("");
+									match statuses.get(pid) {
+										Some(v) => (200, v.clone()),
+										None => (404, json!({"code": "unknown", "message": "unknown participation"})),
+									}
+								}
+							},
+							_ => {
+								let txid = req["txid"].as_str().unwrap_or("").to_string();
+								let vout = req["vout"].as_u64().unwrap_or(0) as u32;
+								match trees.get(&(txid, vout)) {
+									Some(v) => (200, v.clone()),
+									None => (404, json!({"code": "unknown", "message": "unknown tree"})),
+								}
+							},
+						}
+					};
+					let batched = match call {
+						"trees" => Some(("tree", "batches", "trees")),
+						"participation_statuses" => Some(("participation_status", "ids", "statuses")),
+						_ => None,
+					};
+					if let (Some((single, list, answers)), MockBatches::Missing | MockBatches::Served) = (batched, batches) {
+						let (code, text) = if batches == MockBatches::Missing {
+							(404, String::new())
+						} else {
+							let items = req[list].as_array().cloned().unwrap_or_default();
+							let distinct = items.iter().map(Value::to_string).collect::<BTreeSet<_>>().len();
+							let mut c = calls_srv.lock().unwrap();
+							*c.entry(format!("{} items", call)).or_default() += items.len();
+							*c.entry(format!("{} named twice", call)).or_default() += items.len() - distinct;
+							drop(c);
+							let mut entries = vec![];
+							let mut failed = None;
+							for item in items {
+								let alone = if single == "tree" { item } else { json!({"participation_id": item}) };
+								match one(single, &alone) {
+									(200, v) => entries.push(v),
+									(code, v) if code >= 500 => {
+										failed = Some((code, v.to_string()));
+										break;
+									},
+									(_, v) => entries.push(json!({"error": v})),
+								}
+							}
+							failed.unwrap_or_else(|| (200, json!({ answers: entries }).to_string()))
+						};
+						let status_line = match code { 200 => "200 OK", 404 => "404 Not Found", _ => "503 Service Unavailable" };
+						let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+							status_line, text.len(), text);
+						continue;
+					}
 					let (code, out) = match call {
 						"info" => (200u16, info_json.clone()),
 						"challenge" => (200, json!({"challenge": "00".repeat(32)})),
@@ -12626,25 +12801,7 @@ mod tests {
 							let next = page.last().and_then(|l| l["cursor"].as_str().map(str::to_string));
 							(200, json!({"leaves": page, "next": next, "receives": [], "held": [], "asked": []}))
 						},
-						"participation_status" => {
-							if status_503 {
-								(503, json!({"code": "unavailable", "message": "status temporarily unavailable"}))
-							} else {
-								let pid = req["participation_id"].as_str().unwrap_or("");
-								match statuses.get(pid) {
-									Some(v) => (200, v.clone()),
-									None => (404, json!({"code": "unknown", "message": "unknown participation"})),
-								}
-							}
-						},
-						"tree" => {
-							let txid = req["txid"].as_str().unwrap_or("").to_string();
-							let vout = req["vout"].as_u64().unwrap_or(0) as u32;
-							match trees.get(&(txid, vout)) {
-								Some(v) => (200, v.clone()),
-								None => (404, json!({"code": "unknown", "message": "unknown tree"})),
-							}
-						},
+						"participation_status" | "tree" => one(call, &req),
 						"forfeit_leaves" => {
 							forfeit_calls_srv.fetch_add(1, Ordering::SeqCst);
 							(200, json!({"state": "released"}))
@@ -15274,5 +15431,201 @@ mod tests {
 		assert_eq!(pages(&|s| format!("e:W7:{}", seq(s) + 1)), LEAF_DATA_PAGES, "pages without end");
 		assert_eq!(pages(&|s| if s.starts_with("e:") { "f:1.1".into() } else { "e:1.1".into() }), LEAF_DATA_PAGES,
 			"two epochs in turn without end");
+	}
+
+	/// A restore and up to forty steps of its history against `fx`'s
+	/// operator, answering the batched reads as `batches`: how the wallet
+	/// ends, and the requests the operator answered, by call.
+	fn restored_against(fx: &RefreshChainFixture, batches: MockBatches) -> (Value, BTreeMap<String, usize>) {
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (server_url, _, _, calls) = fx.start_operator_with(fx.leaf_entries.clone(), false, batches);
+		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		w.restore().unwrap();
+		for _ in 0..40 {
+			if w.restore_history().unwrap().is_none() {
+				break;
+			}
+		}
+		let asked = calls.lock().unwrap().clone();
+		(history_end_state(&w), asked)
+	}
+
+	fn count(asked: &BTreeMap<String, usize>, call: &str) -> usize {
+		asked.get(call).copied().unwrap_or(0)
+	}
+
+	/// A restore reads the published trees and the participations' statuses
+	/// its steps need in batches (arca #784), and ends exactly as the restore
+	/// that asks each alone, against an operator that answers what it does
+	/// not know with no list, or one that predates the batched reads (404:
+	/// one request of each, then each alone for the rest of the restore). The
+	/// batches name the very trees and statuses asked alone, each once a
+	/// request, in fewer requests, and nothing is asked alone beside them.
+	#[test]
+	fn a_restore_reads_trees_and_statuses_in_batches_and_ends_as_one_that_asks_each_alone() {
+		let _serial = super::super::chain::gap_serial();
+		let fx = RefreshChainFixture::build_wide_cascade(4, true);
+		let (alone, asked_alone) = restored_against(&fx, MockBatches::Unknown);
+		let (old, asked_old) = restored_against(&fx, MockBatches::Missing);
+		let (batched, asked) = restored_against(&fx, MockBatches::Served);
+		println!("asked alone {:?}\nof an operator without batches {:?}\nin batches {:?}", asked_alone, asked_old, asked);
+		assert_eq!(alone["left"], json!(0), "the history is checked to its end: {}", alone);
+		assert_eq!(batched, alone, "a restore that reads in batches ends as one that asks each alone");
+		assert_eq!(old, alone, "against an operator without the batched reads");
+
+		assert_eq!((count(&asked, "tree"), count(&asked, "participation_status")), (0, 0), "nothing asked alone: {:?}", asked);
+		assert_eq!(count(&asked, "trees items"), count(&asked_alone, "tree"), "the trees asked alone, each in a batch");
+		assert_eq!(count(&asked, "participation_statuses items"), count(&asked_alone, "participation_status"));
+		assert!(count(&asked, "trees") < count(&asked_alone, "tree"), "fewer requests: {:?}", asked);
+		assert!(count(&asked, "participation_statuses") < count(&asked_alone, "participation_status"), "fewer requests: {:?}", asked);
+		assert_eq!(count(&asked, "trees named twice") + count(&asked, "participation_statuses named twice"), 0, "{:?}", asked);
+
+		assert_eq!((count(&asked_old, "trees"), count(&asked_old, "participation_statuses")), (1, 1),
+			"one batch of each, answered 404, and none asked again: {:?}", asked_old);
+		assert_eq!(count(&asked_old, "tree"), count(&asked_alone, "tree"));
+		assert_eq!(count(&asked_old, "participation_status"), count(&asked_alone, "participation_status"));
+	}
+
+	/// The trees and statuses a step reads ahead, however many, are asked in
+	/// ⌈N / 64⌉ requests, each item once, none named twice in a request;
+	/// each tree is checked as one asked alone is, and held for the step with
+	/// each status, so that nothing is asked again in it; and an item the
+	/// operator does not know fails alone, as one asked alone fails (passing:
+	/// a later pass asks again).
+	#[test]
+	fn a_step_asks_n_trees_and_statuses_in_ceil_n_over_64_requests() {
+		let _serial = super::super::chain::gap_serial();
+		let fx = RefreshChainFixture::build_wide_cascade(2, true);
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (server_url, _, _, calls) = fx.start_operator_with(fx.leaf_entries.clone(), false, MockBatches::Served);
+		let w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let known: Vec<(String, u32)> = fx.trees.keys().cloned().collect();
+		let unknown: Vec<(String, u32)> = (0..150u32).map(|i| (format!("{:064x}", i + 1), i % 3)).collect();
+		let mut keys: Vec<(String, u32)> = known.iter().chain(&unknown).cloned().collect();
+		keys.extend(known.iter().cloned());
+		keys.extend(unknown[..40].iter().cloned());
+		let distinct = known.len() + unknown.len();
+
+		*w.read_ahead.borrow_mut() = Some(ReadAhead::default());
+		let got = w.ask_trees(keys.clone());
+		let asked = calls.lock().unwrap().clone();
+		assert_eq!(count(&asked, "trees"), distinct.div_ceil(64), "{} trees: {:?}", distinct, asked);
+		assert_eq!(count(&asked, "trees items"), distinct, "each once");
+		assert_eq!((count(&asked, "trees named twice"), count(&asked, "tree")), (0, 0));
+		assert_eq!(got.len(), distinct);
+		for k in &known {
+			let (t, tree) = got[k].as_ref().expect("a tree the operator publishes, checked");
+			assert_eq!(t, &fx.trees[k]);
+			let (_, alone) = w.ask_published_tree(&k.0, k.1).unwrap();
+			assert_eq!(tree.len(), alone.len(), "rebuilt as one asked alone");
+		}
+		for k in &unknown {
+			let miss = got[k].as_ref().err().expect("unknown to the operator");
+			assert!(miss.passing, "{}", miss.why);
+			assert_eq!(miss.passing, w.ask_published_tree(&k.0, k.1).unwrap_err().passing, "as one asked alone");
+		}
+		calls.lock().unwrap().clear();
+		for k in &keys {
+			assert_eq!(w.read_tree_ahead(&k.0, k.1), known.contains(k));
+		}
+		assert!(w.ask_trees(keys.clone()).is_empty(), "held for the step");
+		assert!(calls.lock().unwrap().is_empty(), "nothing asked again in the step: {:?}", calls.lock().unwrap());
+
+		let pids: Vec<String> = fx.statuses.keys().cloned().collect();
+		let strangers: Vec<String> = (0..100u32).map(|i| format!("{:064x}", 1000 + i)).collect();
+		let mut ids: Vec<String> = strangers.iter().chain(&pids).cloned().collect();
+		ids.extend(pids.iter().cloned());
+		w.read_statuses_ahead(ids.clone());
+		let asked = calls.lock().unwrap().clone();
+		let distinct = pids.len() + strangers.len();
+		assert_eq!(count(&asked, "participation_statuses"), distinct.div_ceil(64), "{:?}", asked);
+		assert_eq!(count(&asked, "participation_statuses items"), distinct);
+		assert_eq!(count(&asked, "participation_status"), 0);
+		for pid in &pids {
+			assert_eq!(w.participation_status(pid).unwrap(), fx.statuses[pid]);
+		}
+		for pid in &strangers {
+			assert!(w.participation_status(pid).is_err());
+		}
+		assert_eq!(*calls.lock().unwrap(), asked, "held for the step");
+		w.read_ahead.borrow_mut().take();
+	}
+
+	/// The round of `fx`'s first participation, and the batch output its
+	/// new leaf is in.
+	fn first_batch(fx: &RefreshChainFixture) -> (String, (String, u32)) {
+		let (pid, st) = fx.statuses.iter().next().unwrap();
+		let key = (st["round"]["txid"].as_str().unwrap().to_string(), st["outputs"][0]["batch_vout"].as_u64().unwrap() as u32);
+		assert!(fx.trees.contains_key(&key));
+		(pid.clone(), key)
+	}
+
+	/// A tree or a status the operator does not know fails its own item
+	/// alone in a batch: the restore ends short of one against an operator
+	/// that knows them all, and exactly as the restore that asks each alone.
+	#[test]
+	fn an_item_the_operator_does_not_know_fails_alone_in_a_batch() {
+		let _serial = super::super::chain::gap_serial();
+		let fx = RefreshChainFixture::build_wide_cascade(3, true);
+		let (whole, _) = restored_against(&fx, MockBatches::Served);
+		let (pid, key) = first_batch(&fx);
+		for (what, lost) in [("tree", { let mut f = fx.clone(); f.trees.remove(&key); f }),
+			("status", { let mut f = fx.clone(); f.statuses.remove(&pid); f })]
+		{
+			let (alone, _) = restored_against(&lost, MockBatches::Unknown);
+			let (batched, asked) = restored_against(&lost, MockBatches::Served);
+			assert_ne!(batched, whole, "without the {}, its item is not recovered", what);
+			assert_eq!(batched, alone, "without the {}: as the restore that asks each alone", what);
+			assert!(count(&asked, "trees") > 0 && count(&asked, "participation_statuses") > 0, "{:?}", asked);
+			// Every other coin the operator served is restored as before.
+			let held = |v: &Value| v["coins"].as_object().unwrap().iter().filter(|(_, c)| c["state"] == "live").count();
+			assert!(held(&batched) > 0, "the other items are answered: {}", batched);
+		}
+	}
+
+	/// What a batch says is checked as what a call alone says: a published
+	/// tree whose leaves are not those of the round on the chain, or a status
+	/// that places the participation's new leaf where the tree holds no leaf
+	/// of the wallet's, is refused when it comes in a batch exactly as when it
+	/// comes alone, and the restore ends as the one that asks each alone;
+	/// nothing of it is taken on the batch's word.
+	#[test]
+	fn every_tree_and_status_in_a_batch_is_checked_as_one_asked_alone() {
+		let _serial = super::super::chain::gap_serial();
+		let fx = RefreshChainFixture::build_wide_cascade(3, true);
+		let (whole, _) = restored_against(&fx, MockBatches::Served);
+		let (pid, key) = first_batch(&fx);
+		let mut forged_tree = fx.clone();
+		for l in forged_tree.trees.get_mut(&key).unwrap()["leaves"].as_array_mut().unwrap() {
+			let v: u64 = l["value"].as_str().unwrap().parse().unwrap();
+			l["value"] = json!((v + 1).to_string());
+		}
+		let mut forged_status = fx.clone();
+		let placed = &mut forged_status.statuses.get_mut(&pid).unwrap()["outputs"][0]["leaf_index"];
+		*placed = json!(placed.as_u64().unwrap() + 1);
+		for (what, forged) in [("tree", forged_tree), ("status", forged_status)] {
+			let (alone, _) = restored_against(&forged, MockBatches::Unknown);
+			let (batched, asked) = restored_against(&forged, MockBatches::Served);
+			println!("a forged {}: asked {:?}", what, asked);
+			assert_ne!(batched, whole, "the forged {} is refused", what);
+			assert_eq!(batched, alone, "the forged {}: refused in a batch as alone", what);
+			assert!(count(&asked, "trees items") > 0 && count(&asked, "participation_statuses items") > 0, "{:?}", asked);
+		}
+
+		// The checks themselves: a tree of another batch than the one asked,
+		// or one that does not rebuild, is refused whichever way it came.
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let mut moved = fx.clone();
+		let t = moved.trees.get_mut(&key).unwrap();
+		t["batch_vout"] = json!(key.1 + 1);
+		let (server_url, _, _, calls) = moved.start_operator_with(moved.leaf_entries.clone(), false, MockBatches::Served);
+		let w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		*w.read_ahead.borrow_mut() = Some(ReadAhead::default());
+		let got = w.ask_trees([key.clone()]);
+		let alone = w.ask_published_tree(&key.0, key.1).unwrap_err();
+		assert_eq!(got[&key].as_ref().unwrap_err().why, alone.why, "a tree of another batch, refused as alone");
+		assert!(alone.why.contains("another batch"), "{}", alone.why);
+		assert_eq!(count(&calls.lock().unwrap(), "tree"), 2, "in its batch's place, asked alone; then alone");
+		w.read_ahead.borrow_mut().take();
 	}
 }
