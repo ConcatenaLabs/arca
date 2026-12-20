@@ -520,6 +520,14 @@ pub(crate) const FEE_COIN_MISSING: &str = "this coin cannot come home until the 
 	accepts for fees (send one to {address}): its exit takes a fee coin, which the wallet chooses (the moved asset \
 	first, where the node takes it)";
 
+/// What the wallet says of the coins `sync` would take home now and cannot,
+/// for want of a fee coin ([`Wallet::home_blocked`]).
+pub(crate) const HOME_BLOCKED_NOTE: &str = "a coin past its home date (home_from; for a leaf received over Lightning whose claim \
+	has had no co-signed answer, its claim's home date, claim_home; after a stop of the operator's signer, three days before its exit \
+	date, or at once while it has none) cannot come home until the wallet holds an on-chain coin in an asset the node accepts for \
+	fees (one of fee_assets; send one to {address}): its exit takes such a fee coin, sync's attempt to take it home is refused until \
+	then, and from the coin's exit date (exit_by) the operator takes it into no round, so its exit is the only way left to it";
+
 /// An asset the node takes for fees that the wallet holds on the chain: its
 /// largest coin there, and the fee of 1,000 vbytes in it.
 #[derive(Debug, Clone, Copy)]
@@ -584,7 +592,7 @@ const UNREACHABLE: &str = "operator_unreachable";
 
 /// Where the wallet keeps a rollback of the operator's signer's record it
 /// found: `{"at": <the highest entry the record still agrees with>, "why"}`.
-const ROLLED_BACK: &str = "operator_rolled_back";
+pub(crate) const ROLLED_BACK: &str = "operator_rolled_back";
 
 /// The states of a coin the wallet holds, or may still hold, off the chain.
 const HELD: [&str; 6] = ["live", "pending", "sending", "offered", "given", "forfeited"];
@@ -2031,13 +2039,25 @@ impl Wallet {
 		self.home_where(true, &Home::Answering, true)
 	}
 
+	/// D57, D62: whether `sync` takes a coin home at `now`, as
+	/// [`Self::home`] does, of exit date `exit_by` (none for a board not in
+	/// a block) and, for a leaf received over Lightning whose claim has had
+	/// no co-signed answer, of claim home date `claim_home` once it has come
+	/// ([`Self::receive_home_dates`]): such a leaf always; a coin with dates
+	/// once its exit date is within [`HOME_FROM`], or [`HOME_WINDOW`] after
+	/// a stop of the operator's signer (`stopped`); one with no date yet
+	/// only after such a stop, as every coin then.
+	fn due_home(now: u64, exit_by: Option<u32>, claim_home: Option<u32>, stopped: bool) -> bool {
+		let window = if stopped { HOME_WINDOW } else { HOME_FROM };
+		claim_home.is_some() || match exit_by {
+			Some(b) => now + window as u64 >= b as u64,
+			None => stopped,
+		}
+	}
+
 	fn home_where(&mut self, exit: bool, why: &Home, received_only: bool) -> Result<Vec<Value>, Error> {
 		let now = self.now()?.to_consensus_u32() as u64;
 		let refused = self.refused_refreshes()?;
-		let window = match why {
-			Home::Stopped => HOME_WINDOW,
-			_ => HOME_FROM,
-		};
 		let mut out = vec![];
 		// D62: a leaf received over Lightning whose claim went out with its
 		// preimage, and has no co-signed answer, goes home by its claim at
@@ -2062,12 +2082,7 @@ impl Wallet {
 			if received_only && claim_home.is_none() {
 				continue;
 			}
-			// A coin with no date yet (a board not in a block) goes only after
-			// a stop, as every coin then.
-			let due = claim_home.is_some() || match by {
-				Some(b) => now + window as u64 >= b as u64,
-				None => matches!(why, Home::Stopped),
-			};
+			let due = Self::due_home(now, by, claim_home, matches!(why, Home::Stopped));
 			let near = dates.is_some_and(|d| now >= d.sync_daily_from as u64);
 			if !due && !near && matches!(why, Home::Answering) {
 				continue;
@@ -2413,7 +2428,10 @@ impl Wallet {
 	/// `null` when nothing waits, and now for a wallet that has never synced
 	/// (`create` leaves it due, so a client's first wake syncs). `due` says
 	/// whether it is now;
-	/// `why` says what holds the time back; `receive_requests` lists every
+	/// `why` says what holds the time back; `home_blocked` lists the coins
+	/// due home that `sync` cannot take home for want of a fee coin, with the
+	/// assets the node takes for one ([`Self::home_blocked`]), and `why`
+	/// says so when nothing else holds the time; `receive_requests` lists every
 	/// unpaid request, waiting or lapsed, with its dates
 	/// ([`Self::receive_requests`]), and `pending_coins` every coin pending
 	/// for the wallet, counted nowhere. `next_exit_at` (and `exit_due`) is
@@ -2422,7 +2440,9 @@ impl Wallet {
 	/// exit's next step; [`Self::sync_exits`] takes those steps and asks the
 	/// operator nothing, and `sync` takes them before it asks the operator
 	/// anything.
-	/// Asks nothing of the operator or the node but the tip.
+	/// Asks nothing of the operator, and nothing of the node but the tip and,
+	/// while a coin is due home, its fee rates and the wallet's coins on the
+	/// chain (`home_blocked`, left out when the node does not answer them).
 	pub fn sync_schedule(&self) -> Result<Value, Error> {
 		let now = self.now()?.to_consensus_u32();
 		// The times named relative to now are relative to the last sync: they
@@ -2559,6 +2579,17 @@ impl Wallet {
 		let plans = self.plans()?["plans"].clone();
 		if plans.as_array().is_some_and(|p| !p.is_empty()) {
 			out["plans"] = plans;
+		}
+		// A coin due home whose exit takes a fee coin the wallet does not
+		// hold keeps the schedule due, and sync cannot take it home: what it
+		// waits for is said, in `why` when nothing else is. Read only once a
+		// coin is due home, and never in the schedule's way: a node that
+		// cannot answer leaves it out.
+		if let Some(b) = self.home_blocked_beside(now) {
+			if out.get("why").is_none() {
+				out["why"] = b["why"].clone();
+			}
+			out["home_blocked"] = b;
 		}
 		out["next_sync_at"] = json!(next);
 		out["due"] = json!(next.is_some_and(|n| n <= now));
@@ -4134,6 +4165,71 @@ impl Wallet {
 				asset {}", why, a)}),
 			Err(_) => json!({"fee_coin": "missing", "note": format!("{}: {}", why, self.spelling.say(FEE_COIN_MISSING))}),
 		}))
+	}
+
+	/// The coins `sync` takes on the chain now and cannot: every coin held
+	/// off the chain that [`Self::home`] takes home at `now`
+	/// ([`Self::due_home`]: a leaf received over Lightning from its claim's
+	/// home date; a coin from its `home_from`, or after a stop of the
+	/// operator's signer within [`HOME_WINDOW`] of its exit date, or at
+	/// once while it has no date yet), whose exit takes a fee coin the
+	/// wallet does not hold ([`Self::exit_fee`] says `missing`: an asset the
+	/// node does not take for fees now, or a board's conversion, and no
+	/// on-chain coin of the wallet's in an asset it takes). Each with its
+	/// dates (`home_from` and `exit_by`, `null` while it has none), its
+	/// claim's home date when it goes by its claim (`claim_home`), and what
+	/// makes it due (`due`: `claim`, `home_from`, or `stopped`); the assets
+	/// the node takes for fees now (`fee_assets`: an on-chain coin in any of
+	/// them lets each such coin come home); and what to show (`why`). `None`
+	/// while there is none: it clears once the wallet holds such a coin, or
+	/// the node takes the coin's own asset for fees. Reads the node (its fee
+	/// rates, and the wallet's coins on the chain) only once a coin is due
+	/// home. Said beside another answer, [`Self::home_blocked_beside`].
+	pub(crate) fn home_blocked(&self, now: u32) -> Result<Option<Value>, Error> {
+		let stopped = self.rolled_back()?.is_some();
+		let claims = self.receive_home_dates()?;
+		let given_up = self.given_up_set()?;
+		let mut view: Option<Vec<FeeHolding>> = None;
+		let mut coins = vec![];
+		for c in self.store.coins_in_states(Self::HOMEWARD)? {
+			if !Self::homeward(&c.state) || (c.state == "forfeited" && given_up.contains(&c.leaf_id)) {
+				continue;
+			}
+			let dates = CoinDates::of(c.expiry);
+			let claim_home = claims.get(&c.leaf_id).filter(|h| now >= **h).copied();
+			if !Self::due_home(now as u64, dates.map(|d| d.exit_by), claim_home, stopped) {
+				continue;
+			}
+			if self.exit_fee(&c, &mut view)?.is_some_and(|f| f["fee_coin"] == "missing") {
+				let due = if claim_home.is_some() { "claim" } else if stopped { "stopped" } else { "home_from" };
+				let mut v = json!({"leaf_id": c.leaf_id, "kind": c.kind, "asset": c.asset, "value": c.value.to_string(), "state": c.state,
+					"home_from": dates.map(|d| d.home_from), "exit_by": dates.map(|d| d.exit_by), "due": due});
+				if let Some(h) = claim_home {
+					v["claim_home"] = json!(h);
+				}
+				coins.push(v);
+			}
+		}
+		if coins.is_empty() {
+			return Ok(None);
+		}
+		let fee_assets: Vec<String> = self.chain.fee_rates()?.into_iter().filter(|(_, r)| *r > 0).map(|(a, _)| a.to_string()).collect();
+		let mut why = self.spelling.say(HOME_BLOCKED_NOTE);
+		if fee_assets.is_empty() {
+			why.push_str("; the node accepts no asset for fees now, so no coin can pay one until it does");
+		}
+		Ok(Some(json!({"coins": coins, "fee_assets": fee_assets, "why": why})))
+	}
+
+	/// [`Self::home_blocked`] said beside another answer
+	/// ([`Self::sync_schedule`], [`Self::refresh_needed`]), never in that
+	/// answer's way: `None` as well when what it reads does not answer (the
+	/// node's fee rates, the wallet's coins on the chain; a node down, a scan
+	/// refused). Each such answer reads the wallet's store itself first, so
+	/// a store that fails fails it there; what fails here alone is left out
+	/// rather than failing an answer that holds without it.
+	pub(crate) fn home_blocked_beside(&self, now: u32) -> Option<Value> {
+		self.home_blocked(now).ok().flatten()
 	}
 
 	/// What the wallet holds, per asset: off-chain coins by state (a coin

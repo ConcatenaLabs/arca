@@ -164,6 +164,9 @@ pub(crate) struct Exposure {
 	pub limit: u128,
 	/// The assets held out of round that the node does not price.
 	pub unpriced: Vec<String>,
+	/// The bond's own asset when the node does not price it (it is then
+	/// among `unpriced`, and `limit` is 0): the bond cannot be weighed.
+	pub bond_unpriced: Option<String>,
 }
 
 impl Standing {
@@ -536,12 +539,12 @@ impl Wallet {
 	/// What the wallet holds out of round against the most it may hold, both
 	/// in the reference unit at its node's rates, over every asset: its
 	/// instant budget when it sets one, else the bond's whole value. The
-	/// assets the node does not price are named apart (`unpriced`), the
-	/// bond's own among them when the node has no rate for it (then `limit`
-	/// is 0): they cannot be weighed, so a caller treats them as past any
-	/// share. `None` while the operator posts no bond, or its bond does not
-	/// stand (`sync` then refreshes every such coin by itself,
-	/// [`Self::uncovered`]).
+	/// assets the node does not price (no rate, or a rate of 0) are named
+	/// apart (`unpriced`), the bond's own among them when the node has no
+	/// rate for it (`bond_unpriced`; then `limit` is 0): they cannot be
+	/// weighed, so a caller treats them as past any share. `None` while the
+	/// operator posts no bond, or its bond does not stand (`sync` then
+	/// refreshes every such coin by itself, [`Self::uncovered`]).
 	pub(crate) fn exposure(&self) -> Result<Option<Exposure>, Error> {
 		let info = self.server_info()?;
 		let s = self.bond_standing(&info)?;
@@ -549,12 +552,14 @@ impl Wallet {
 			return Ok(None);
 		}
 		let (asset, value) = (s.asset.expect("bonded"), s.value.expect("bonded"));
-		let rates = self.chain.fee_rates()?;
+		let rates: BTreeMap<AssetId, u64> = self.chain.fee_rates()?.into_iter().filter(|(_, r)| *r > 0).collect();
 		let mut unpriced = vec![];
+		let mut bond_unpriced = None;
 		let bond = match rates.get(&asset) {
 			Some(rate) => value as u128 * *rate as u128 / 100_000_000,
 			None => {
 				unpriced.push(asset.to_string());
+				bond_unpriced = Some(asset.to_string());
 				0
 			},
 		};
@@ -571,7 +576,22 @@ impl Wallet {
 				None => {},
 			}
 		}
-		Ok(Some(Exposure { held, limit, unpriced }))
+		Ok(Some(Exposure { held, limit, unpriced, bond_unpriced }))
+	}
+
+	/// The bond's asset while the operator's bond stands and the wallet's
+	/// node has no rate for it (none, or 0): the bond then backs nothing the
+	/// wallet can weigh, whatever it holds out of round and whether it sets
+	/// an instant limit or not (that limit is then 0,
+	/// [`Self::instant_limit`]). `None` otherwise, and while the bond does
+	/// not stand.
+	pub(crate) fn bond_unpriced(&self, info: &Value) -> Result<Option<AssetId>, Error> {
+		let s = self.bond_standing(info)?;
+		if s.state != "bonded" {
+			return Ok(None);
+		}
+		let asset = s.asset.expect("bonded");
+		Ok((!self.chain.fee_rates()?.get(&asset).is_some_and(|r| *r > 0)).then_some(asset))
 	}
 
 	/// The coins that rest on an out-of-round lineage while the operator's

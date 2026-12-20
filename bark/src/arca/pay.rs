@@ -5620,9 +5620,10 @@ pub(crate) mod tests {
 	/// filled either way.
 	#[test]
 	fn a_spelling_names_the_command_line_or_the_act() {
-		use super::super::wallet::{Spelling, SYNC_NOTE, HOME_NOTE, UNREACHABLE_NOTE, REFUSED_NOTE, EXPIRED_NOTE, FEE_COIN_MISSING};
+		use super::super::wallet::{Spelling, SYNC_NOTE, HOME_NOTE, UNREACHABLE_NOTE, REFUSED_NOTE, EXPIRED_NOTE, FEE_COIN_MISSING,
+			HOME_BLOCKED_NOTE};
 		let (neutral, cli) = (Spelling::default(), Spelling::command_line("arca"));
-		for note in [SYNC_NOTE, HOME_NOTE, UNREACHABLE_NOTE, REFUSED_NOTE, EXPIRED_NOTE, FEE_COIN_MISSING, FORFEIT_HELD_NOTE] {
+		for note in [SYNC_NOTE, HOME_NOTE, UNREACHABLE_NOTE, REFUSED_NOTE, EXPIRED_NOTE, FEE_COIN_MISSING, HOME_BLOCKED_NOTE, FORFEIT_HELD_NOTE] {
 			for s in [&neutral, &cli] {
 				assert!(!s.say(note).contains('{'), "a slot left: {}", s.say(note));
 			}
@@ -5637,6 +5638,8 @@ pub(crate) mod tests {
 			for a payment, whatever next_sync_at says; `arca exit` takes the coin now"));
 		assert!(neutral.say(FEE_COIN_MISSING).contains("(send one to the wallet's address)"));
 		assert!(cli.say(FEE_COIN_MISSING).contains("(send one to an address of `arca address`)"));
+		assert!(neutral.say(HOME_BLOCKED_NOTE).contains("send one to the wallet's address"));
+		assert!(cli.say(HOME_BLOCKED_NOTE).contains("send one to an address of `arca address`"));
 		assert!(neutral.say(FORFEIT_HELD_NOTE).ends_with("(an exit takes it now)"));
 		assert_eq!((neutral.request.as_str(), neutral.offer.as_str(), neutral.accept.as_str()), ("request:", "swap-offer:", "swap-accept:"));
 		assert_eq!((cli.request.as_str(), cli.offer.as_str(), cli.accept.as_str()), ("arca:", "arca-offer:", "arca-accept:"));
