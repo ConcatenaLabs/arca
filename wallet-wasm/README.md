@@ -170,8 +170,12 @@ waits for; a `settle_first` refusal carries the same three),
 what is spendable now, and the limit),
 `withdraw_participation {participation}`, `refusals`; a payment to an address on the chain from leaves
 (`offboard_quote {asset, amount | coins | value + expiry, address | script, max_fee_ppm?}`, `offboard
-{asset, amount | coins, address | script, fee_asset?, max_fee_ppm?, shown?}`,
-`offboards`; `coins` moves the whole of the named coins and no other, with no change, a coin settled first
+{asset, amount | coins, address | script, fee_asset?, max_fee_ppm?, shown?, payment_id?}`,
+`offboards`; `payment_id` names a payment (at most 128 bytes, not empty or white space alone, asked by `amount`
+or by `coins` alone): asked again under it, it is that payment, never paid twice; under another, another
+payment, even of the same amount to the same address while the first is under way; without one, the same
+asset, amount and address under way, or read as refused while the operator holds it, is that one (`already`);
+`coins` moves the whole of the named coins and no other, with no change, a coin settled first
 still named by its old id, and `value` with `expiry` prices that move for a coin before the wallet
 holds it, the round it goes through first counted when it would arrive past the instant limit: `fee.amount` is
 then the whole fee, `fee.settle` its part, and `max_fee_ppm` bounds the settle and the move each on its own); a take of an on-chain order and an order placed from

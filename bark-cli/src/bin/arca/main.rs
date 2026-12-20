@@ -579,6 +579,15 @@ enum Cmd {
 		/// ahead only on that very fee and those coins.
 		#[arg(long)]
 		shown: Option<String>,
+		/// The caller's name for this payment, kept with it (at most 128
+		/// bytes, not white space alone). Asked again under it, the same way
+		/// (`--amount` or `--coins`), it is the same payment, never paid
+		/// twice; under another, it is another payment, even of the same
+		/// amount to the same address while the first is under way. Without
+		/// it, the same asset, amount and address the wallet has not finished
+		/// paying is the same payment.
+		#[arg(long, conflicts_with = "quote")]
+		payment_id: Option<String>,
 	},
 	/// Every offboard the wallet asked for, and where it stands on the
 	/// chain. Asks the node only.
@@ -1893,7 +1902,7 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 			w.order_refresh_resting(&order, max_fee_ppm, shown.as_ref())
 		},
 		Cmd::Orders => w.orders(),
-		Cmd::Offboard { asset: a, amount, coins, value, expiry, address, script, fee_asset, max_fee_ppm, quote, shown } => {
+		Cmd::Offboard { asset: a, amount, coins, value, expiry, address, script, fee_asset, max_fee_ppm, quote, shown, payment_id } => {
 			let a = asset(&a)?;
 			let script = w.offboard_script(address.as_deref(), script.as_deref())?;
 			if let (Some(value), Some(expiry)) = (value, expiry) {
@@ -1909,7 +1918,7 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 			}
 			let shown = shown.map(|s| serde_json::from_str::<Value>(&s)
 				.map_err(|e| bark::arca::Error::Parse(format!("the offboard shown: {}", e)))).transpose()?;
-			w.offboard_of(a, of, &script, fee_asset.as_deref().map(asset).transpose()?, max_fee_ppm, shown.as_ref())
+			w.offboard_of(a, of, &script, fee_asset.as_deref().map(asset).transpose()?, max_fee_ppm, shown.as_ref(), payment_id.as_deref())
 		},
 		Cmd::Offboards => w.offboards(),
 		Cmd::Swap(SwapCmd::Offer { give_asset, give, want_asset, want, leaves }) => {

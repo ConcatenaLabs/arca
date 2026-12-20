@@ -50,7 +50,7 @@ pub const COMMANDS: &str = "info, address, openamp_key, balance, coins {held?, b
 	bond, bond_evidence, watch_bond {evidence?: [line], fee_asset?}, instant_budget {share}, instant_limit {value}, coin_places, settle_first {coins? | asset?, max_fee_ppm?}, supervised_check {txid, vout}, channels, channel_open {leaves?, \
 	capacity, keep?, max_fee_ppm?}, channel_sync {leaf_id?}, channel_pay {leaf_id, to, amount}, channel_fold {leaf_id}, channel_exit {leaf_id, \
 	fee_asset?}, channel_code {address?}, leaf_template {template?}, require_checkpoint_exit {on?}, offboard_quote {asset, amount | coins | value + expiry, address | script, max_fee_ppm?}, \
-	offboard {asset, amount | coins, address | script, fee_asset?, max_fee_ppm?, shown?}, offboards";
+	offboard {asset, amount | coins, address | script, fee_asset?, max_fee_ppm?, shown?, payment_id?}, offboards";
 
 /// A refusal as the command line prints it.
 pub fn refusal(e: &Error) -> Value {
@@ -525,7 +525,11 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 			// With `shown`, the offboard goes ahead only on the fee, coins,
 			// amount and change the program showed (an `offboard_quote`'s).
 			let shown = Some(&a["shown"]).filter(|v| !v.is_null());
-			w.offboard_of(asset, of, &script, opt_asset(&a["fee_asset"])?, max_fee_ppm, shown)
+			// With `payment_id`, the payment of that id: asked again under it,
+			// the same one; under another, another payment, even of the same
+			// amount to the same address while the first is under way.
+			let payment_id = payment_id(&a["payment_id"])?;
+			w.offboard_of(asset, of, &script, opt_asset(&a["fee_asset"])?, max_fee_ppm, shown, payment_id)
 		},
 		"offboards" => w.offboards(),
 		// An order resting in the tree (`super::resting`): its terms as an
@@ -752,6 +756,19 @@ fn opt_u64(v: &Value, what: &str) -> Result<Option<u64>, Error> {
 	}
 }
 
+/// An offboard's `payment_id`, as [`super::offboard::check_payment_id`]
+/// takes it, or none. Unlike other optional arguments, an empty one (or one
+/// of white space alone) is refused, not read as none: none asks for the
+/// retry of an offboard of the same asset, amount and address, which an id
+/// left empty by mistake would silently ask for.
+fn payment_id(v: &Value) -> Result<Option<&str>, Error> {
+	match v {
+		Value::Null => Ok(None),
+		Value::String(s) => super::offboard::check_payment_id(s).map(|_| Some(s.as_str())),
+		other => Err(Error::Parse(format!("the payment id is not text: {}", other))),
+	}
+}
+
 /// A resting order's terms, as an object: those of an order placed on the
 /// chain, without a credit program (a resting order credits its own keys).
 fn rest_ask(a: &Value) -> Result<super::resting::RestAsk, Error> {
@@ -826,6 +843,36 @@ mod test {
 		assert_eq!(order(&json!({"order": "{\"covenant_txid\": \"a\"}"})).unwrap(), "{\"covenant_txid\": \"a\"}");
 		assert_eq!(order(&json!({"order": {"covenant_txid": "a"}})).unwrap(), "{\"covenant_txid\":\"a\"}");
 		assert_eq!(order(&json!({})).unwrap_err().to_string(), "cannot parse the order is missing");
+	}
+
+	/// arca #688: an offboard's payment id, or none; an empty one, or one of
+	/// white space alone, is refused (none asks for the retry of the same
+	/// asset, amount and address), as is one longer than the bound, not
+	/// text, or holding a control character.
+	#[test]
+	fn a_payment_id_is_text_of_at_most_its_bound() {
+		use super::super::offboard::MAX_PAYMENT_ID;
+		assert_eq!(payment_id(&Value::Null).unwrap(), None);
+		assert_eq!(payment_id(&json!("invoice 42")).unwrap(), Some("invoice 42"));
+		let most = "x".repeat(MAX_PAYMENT_ID);
+		assert_eq!(payment_id(&json!(most)).unwrap(), Some(most.as_str()));
+		assert!(payment_id(&json!("")).unwrap_err().to_string().contains("the payment id is empty"));
+		for blank in [" ", "   ", "\u{a0}", "\u{3000}\u{2003}"] {
+			assert_eq!(payment_id(&json!(blank)).unwrap_err().to_string(), "cannot parse the payment id is empty or white space alone: name \
+				one, or name none to have the same asset, amount and address taken as the same payment", "{:?}", blank);
+		}
+		// White space around an id is part of it, compared exactly.
+		assert_eq!(payment_id(&json!(" a ")).unwrap(), Some(" a "));
+		assert_eq!(payment_id(&json!("x".repeat(MAX_PAYMENT_ID + 1))).unwrap_err().to_string(),
+			format!("cannot parse the payment id is {} bytes, more than the {} an offboard takes", MAX_PAYMENT_ID + 1, MAX_PAYMENT_ID));
+		// Bytes, not characters: 65 two-byte characters are 130 bytes.
+		assert!(payment_id(&json!("é".repeat(65))).is_err());
+		assert!(payment_id(&json!("é".repeat(64))).is_ok());
+		assert_eq!(payment_id(&json!("a\u{0}b")).unwrap_err().to_string(), "cannot parse the payment id holds a control character");
+		assert!(payment_id(&json!("a\nb")).is_err());
+		assert_eq!(payment_id(&json!(42)).unwrap_err().to_string(), "cannot parse the payment id is not text: 42");
+		assert!(payment_id(&json!(["a"])).is_err());
+		assert!(payment_id(&json!({"id": "a"})).is_err());
 	}
 
 	#[test]

@@ -1625,14 +1625,39 @@ refuses an offboard paying one of its own Arca scripts (`script_reused`), and
 each of its refusals is final: the wallet puts the coins back and posts nothing
 again. The same offboard asked again (the same asset, amount and address, or
 the same coins to the same address) goes on with the first while the wallet
-has not finished it: one the operator never answered is posted again as it
-stood, one the operator holds is answered as under way (`already`), its coins
-given up to it again, and `sync` completes it. Only one the operator does not
-hold is made anew, as a participation of its own.
+has not finished it, or while the operator holds a first the wallet read as
+refused (its answer misread on the way back): one the operator never answered
+is posted again as it stood, one the operator holds is answered as under way
+(`already`), its coins given up to it again, and `sync` completes it. The
+operator is asked about each such offboard before anything is planned, so a
+retry never pays twice whatever coins and change it would take now, and it
+stops there while that answer is not had. Only one the operator does not hold
+is made anew, as a participation of its own.
+
+`--payment-id ID` (`payment_id` to a program) names the payment, and is kept
+with it (`arca offboards` shows it). Asked again under the same id, it is that
+payment: under way, it goes on (`already`); paid by its round, it is answered
+so (`already`, `state` `released`) and nothing more is paid; ended without
+paying (refused, void, expired), it is made anew under the id. An id that
+names an offboard of another asset, amount or address is refused, as is one
+asked the other way (`--coins` under an id first asked with `--amount`, or the
+other way round: they pay out differently), whatever the first stands at. Under
+another id it is another payment, even of the same amount to the same address
+while the first is under way (two invoices of equal value take two ids): it
+gives up coins of its own, never one another offboard gives up, and is refused
+when the coins left fall short, the first untouched. Without an id, an
+offboard of the same asset, amount and address the wallet has not finished is
+that one, whatever id it was asked with, so an unnamed retry never pays twice;
+its note says a second payment takes an id of its own. An id is not empty or
+white space alone, at most 128 bytes, holds no control character, and is
+compared exactly. It is the wallet's own, never sent to the operator, and kept
+in its store beside the offboard (with whether it was asked by amount or of
+named coins): a wallet restored from its words does not know it.
 
     arca offboard --asset X --amount 300000 --address ADDR --quote   # fee, coins, change
     arca offboard --asset X --coins ID --address ADDR --quote        # that coin, whole
     arca offboard … --shown '<the quote>'                            # paid in the next round
+    arca offboard … --payment-id invoice-41                          # that payment, never paid twice
     arca offboards                                                   # where each stands
 
 ### Placing an order on the chain
