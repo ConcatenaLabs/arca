@@ -225,6 +225,20 @@ standby. The slowest reads the server makes take a few seconds on a store of
 some 50,000 batch leaves (the in-flight reads of a round's cap, the pool's
 flow), well within it.
 
+The wallets' mailbox reads (`mailbox_read`, `mailbox_reads`) draw from
+connections of their own, `mailbox_reads` of them beside the pool (4 by
+default; 0 reads mailboxes from the pool). Wallets poll their mailboxes, and
+most reads find nothing: each is one indexed statement, answered in a
+millisecond or two, plus one more for the keepers' acknowledgements of the
+heads the coins it serves carry, on the same connection. In the pool a read
+waited behind every round, transfer and task holding a connection, and the
+pool hands a connection coming free to whichever task asks first, not to the
+one that waited longest, so under load a read could wait out the whole
+`wait_seconds` and be answered `busy`, to be answered only when the wallet
+asked again: the reads of 10.4 to 12.8 s on the public testnet in arca#690,
+with several wallets and the trade checks at once, match that wait and a
+second ask. The server holds at most `size` plus `mailbox_reads` connections.
+
 A connection can come back to the pool with a statement still running on it:
 when the task that sent it is dropped halfway, as an HTTP handler is when its
 client closes the connection, PostgreSQL goes on running the statement, and
@@ -258,7 +272,9 @@ PostgreSQL cancelled (`statements_cancelled`). `timed_out` above zero means
 the pool was full for a whole wait; `waited` climbing toward `gets` says it
 is getting there; `set_aside` standing above zero says statements are stuck
 (a stalled standby, a lock held); `statements_cancelled` rising says a
-statement has reached the limit, and the log says which.
+statement has reached the limit, and the log says which. Its `mailbox_reads`
+counts the connections kept for mailbox reads the same way (absent when there
+are none): its `timed_out` above zero means mailbox reads were refused `busy`.
 
 ## Finality
 

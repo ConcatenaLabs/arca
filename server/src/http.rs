@@ -1105,6 +1105,11 @@ async fn chain_progress(State(app): State<Arc<App>>) -> Result<Json<api::ChainPr
 				size: p.size, wait_ms: p.wait_ms, statement_timeout_ms: p.statement_timeout_ms, connections: p.connections, idle: p.idle,
 				gets: p.gets, waited: p.waited, timed_out: p.timed_out, wait_ms_total: p.wait_ms_total, closed_stuck: p.closed_stuck,
 				set_aside: p.set_aside, statements_cancelled: p.statements_cancelled, closed_broken: p.closed_broken, created: p.created,
+				mailbox_reads: p.mailbox_reads.map(|l| api::DatabaseLaneInfo {
+					size: l.size, connections: l.connections, idle: l.idle, gets: l.gets, waited: l.waited, timed_out: l.timed_out,
+					wait_ms_total: l.wait_ms_total, closed_stuck: l.closed_stuck, set_aside: l.set_aside, closed_broken: l.closed_broken,
+					created: l.created,
+				}),
 			}
 		}),
 		rounds_waiting: waiting.iter().take(20).map(|(t, f)| {
@@ -2279,11 +2284,15 @@ async fn mailbox_read(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
 	let k = authenticate(&app, "mailbox_read", &req.auth, &auth::mailbox_read_request(after as u64, req.limit)).await?;
 	let limit = req.limit.clamp(1, MAILBOX_PAGE) as i64;
 	let msgs = app.store.mailbox_read(&k.serialize(), after, limit, req.notices).await?;
-	Ok(Json(api::Mailbox { messages: wire_messages(&app, msgs).await? }))
+	Ok(Json(api::Mailbox { messages: wire_messages(msgs)? }))
 }
 
-/// A mailbox's messages as `mailbox_read` and `mailbox_reads` serve them.
-async fn wire_messages(app: &App, msgs: Vec<crate::store::MailboxMessage>) -> Result<Vec<api::MailboxMessage>, Refusal> {
+/// A mailbox's messages as `mailbox_read` and `mailbox_reads` serve them,
+/// each coin's head of the signer's record with the keepers'
+/// acknowledgements the store read with it ([`head_with_acks`] as it
+/// would build it): nothing more is asked of the database, where a read
+/// once took a connection of the pool again for each coin (arca#690).
+fn wire_messages(msgs: Vec<crate::store::MailboxMessage>) -> Result<Vec<api::MailboxMessage>, Refusal> {
 	let mut messages = Vec::with_capacity(msgs.len());
 	for m in msgs {
 		if m.kind != "coin" {
@@ -2299,10 +2308,9 @@ async fn wire_messages(app: &App, msgs: Vec<crate::store::MailboxMessage>) -> Re
 			});
 			continue;
 		}
-		let signer_record = match m.signer_head {
-			Some((entry, h, s)) => Some(head_with_acks(&app, entry, &h, Some(&s)).await?),
-			None => None,
-		};
+		let signer_record = m.signer_head.map(|(entry, h, s)| api::RecordHead {
+			entry, hash: hex(&h), signature: Some(hex(&s)), acks: m.acks,
+		});
 		messages.push(api::MailboxMessage {
 			cursor: m.cursor.to_string(),
 			kind: m.kind,
@@ -2379,7 +2387,7 @@ async fn mailbox_reads(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectIn
 	let found = app.store.mailbox_read_many(&keys, limit, req.notices, mailbox_reads_rows(keys.len())).await?;
 	let mut mailboxes = Vec::with_capacity(found.len());
 	for (k, msgs) in found {
-		mailboxes.push(api::MailboxOf { key: hex(&k), messages: wire_messages(&app, msgs).await? });
+		mailboxes.push(api::MailboxOf { key: hex(&k), messages: wire_messages(msgs)? });
 	}
 	Ok(Json(api::Mailboxes { mailboxes }))
 }
@@ -3045,6 +3053,47 @@ pub fn router(app: Arc<App>) -> Router {
 mod tests {
 	use super::*;
 
+	/// A mailbox's messages go out as the store read them, the database
+	/// asked nothing more (`wire_messages` takes no store): a coin with the
+	/// head of the signer's record its transfer was recorded as, signed, and
+	/// the keepers' acknowledgements read with it, as `head_with_acks`
+	/// builds a head; a coin no transfer made without one; a notice as its
+	/// JSON, with an empty record. A stored notice that does not read is the
+	/// server's fault, never the wallet's.
+	#[test]
+	fn mailbox_messages_go_out_as_read() {
+		use crate::store::MailboxMessage;
+		let ack = |k: &str| crate::keeper::WireAck { key: k.repeat(32), nonce: "bb".repeat(32), signature: "cc".repeat(64) };
+		let coin = MailboxMessage {
+			cursor: 7, kind: "coin".into(), leaf_id: Some([1; 32]), payload: vec![0xde, 0xad],
+			signer_head: Some((12, [2; 32], [3; 64])), acks: vec![ack("a1"), ack("a2")],
+		};
+		let boarded = MailboxMessage { cursor: 8, signer_head: None, acks: vec![], ..coin.clone() };
+		let notice = serde_json::json!({"leaf_id": "44".repeat(32), "transfer_id": "55".repeat(32)});
+		let pending = MailboxMessage {
+			cursor: 9, kind: "pending".into(), leaf_id: None, payload: notice.to_string().into_bytes(), signer_head: None, acks: vec![],
+		};
+		let out = wire_messages(vec![coin, boarded, pending.clone()]).unwrap();
+		assert_eq!(out.len(), 3);
+		assert_eq!(out[0], api::MailboxMessage {
+			cursor: "7".into(), kind: "coin".into(), leaf_id: "01".repeat(32), record: "dead".into(),
+			signer_record: Some(api::RecordHead {
+				entry: 12, hash: "02".repeat(32), signature: Some("03".repeat(64)), acks: vec![ack("a1"), ack("a2")],
+			}),
+			notice: None,
+		});
+		assert_eq!(out[1], api::MailboxMessage { cursor: "8".into(), signer_record: None, ..out[0].clone() });
+		assert_eq!(out[2], api::MailboxMessage {
+			cursor: "9".into(), kind: "pending".into(), leaf_id: "44".repeat(32), record: String::new(), signer_record: None,
+			notice: Some(serde_json::from_value(notice).unwrap()),
+		});
+		assert!(wire_messages(vec![]).unwrap().is_empty());
+
+		let bad = MailboxMessage { payload: b"not json".to_vec(), ..pending };
+		let e = wire_messages(vec![bad]).expect_err("refused");
+		assert_eq!((e.status, e.code.as_str()), (StatusCode::INTERNAL_SERVER_ERROR, "internal"));
+	}
+
 	/// A transfer output naming `enclave`, the reserved key of the retired
 	/// `enclave-1`, is refused as malformed with the retirement's sentence;
 	/// the same output without it reads.
@@ -3114,6 +3163,31 @@ mod tests {
 		assert!(l.take(ip("2001:db8:1:2::ffff")).is_err());
 		assert!(l.take(ip("2001:db8:1:3::1")).is_err(), "another /64 of the same /48");
 		assert!(l.take(ip("2001:db8:2::1")).is_ok(), "another /48");
+	}
+
+	/// A `mailbox_reads` costs a token of the reads' budget for each 25 keys,
+	/// eight for the most it reads. A source whose burst is smaller than
+	/// that is charged its whole burst: served when its bucket is full, and
+	/// told a wait it can meet, never refused for good.
+	#[test]
+	fn a_batch_of_mailbox_reads_costs_its_keys_within_a_burst() {
+		let tokens = |keys: usize| keys.div_ceil(MAILBOX_READS_PER_TOKEN) as f64;
+		assert_eq!((tokens(1), tokens(25), tokens(26), tokens(MAX_MAILBOX_READS)), (1.0, 1.0, 2.0, 8.0));
+		let a = ip("203.0.113.7");
+		let l = Limiter::new(0, 1_000, 0, 10);
+		assert!(l.take_n(a, tokens(MAX_MAILBOX_READS)).is_ok());
+		assert!(l.take_n(a, tokens(MAX_MAILBOX_READS)).is_err(), "two tokens left of ten");
+		assert!(l.take_n(a, tokens(50)).is_ok(), "the two left serve fifty keys");
+
+		let l = Limiter::new(0, 1_000, 1, 5);
+		assert!(l.take_n(a, tokens(MAX_MAILBOX_READS)).is_ok(), "a full bucket of five serves the batch of eight");
+		let wait = l.take_n(a, tokens(MAX_MAILBOX_READS)).expect_err("and is empty after");
+		assert!(wait > Duration::from_secs(4) && wait <= Duration::from_secs(5), "a wait for five tokens at one a second: {:?}", wait);
+		assert!(l.take_n(ip("198.51.100.9"), tokens(MAX_MAILBOX_READS)).is_ok(), "another source's bucket is its own");
+
+		let l = Limiter::new(0, 3, 0, 200);
+		assert!(l.take_n(a, tokens(MAX_MAILBOX_READS)).is_ok(), "the overall burst of three too: charged whole");
+		assert!(l.take(a).is_err());
 	}
 
 	/// `chain`'s reads: one read however many callers find nothing read yet,

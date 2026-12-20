@@ -53,7 +53,7 @@ use std::time::Duration;
 
 use std::sync::Arc;
 
-use bb8::{Pool, PooledConnection};
+use bb8::PooledConnection;
 use tokio_postgres::error::SqlState;
 
 mod boards;
@@ -429,14 +429,39 @@ pub struct PoolStatus {
 	pub statements_cancelled: u64,
 	pub closed_broken: u64,
 	pub created: u64,
+	/// The connections kept for mailbox reads
+	/// ([`PoolSettings::mailbox_reads`]), counted as the pool's are; `None`
+	/// when the reads draw from the pool, and are counted in it.
+	pub mailbox_reads: Option<LaneStatus>,
+}
+
+/// The connections kept for mailbox reads ([`PoolStatus::mailbox_reads`]):
+/// each count as the pool's of the same name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneStatus {
+	pub size: u32,
+	pub connections: u32,
+	pub idle: u32,
+	pub gets: u64,
+	pub waited: u64,
+	pub timed_out: u64,
+	pub wait_ms_total: u64,
+	pub closed_stuck: u64,
+	pub set_aside: u64,
+	pub closed_broken: u64,
+	pub created: u64,
 }
 
 /// The server's database.
 #[derive(Clone)]
 pub struct Store {
-	pool: Pool<connections::Manager>,
+	/// The pool every task and request shares, and the connections kept for
+	/// mailbox reads ([`PoolSettings::mailbox_reads`]).
+	lanes: connections::Lanes<connections::Manager>,
 	settings: PoolSettings,
 	counters: Arc<connections::Counters>,
+	/// The mailbox lane's own: its connections open and set aside.
+	mailbox_counters: Arc<connections::Counters>,
 	/// The latest head of the signer's record this process gave the
 	/// database or read from it ([`Store::signer_head_latest`]).
 	head_seen: std::sync::Arc<std::sync::Mutex<Option<HeadSeen>>>,
@@ -520,18 +545,19 @@ impl Store {
 		without_jit(&mut config);
 		with_statement_timeout(&mut config, settings.statement_timeout);
 		let counters = Arc::new(connections::Counters::default());
-		let manager = connections::Manager::new(config, CHECK_WITHIN, settings.size.max(1), counters.clone());
-		let pool = Pool::builder()
-			.max_size(settings.size.max(1))
-			.connection_timeout(if settings.wait.is_zero() { Duration::from_millis(1) } else { settings.wait })
-			.error_sink(Box::new(connections::LogSink))
-			.build(manager)
-			.await
-			.map_err(|e| StoreError::Pool(e.to_string()))?;
+		let mailbox_counters = Arc::new(connections::Counters::default());
+		let lanes = connections::Lanes::build(&settings, |lane, size| {
+			let counters = match lane {
+				connections::Lane::Shared => counters.clone(),
+				connections::Lane::Mailbox => mailbox_counters.clone(),
+			};
+			connections::Manager::new(config.clone(), CHECK_WITHIN, size, counters)
+		}, || Box::new(connections::LogSink)).await.map_err(|e| StoreError::Pool(e.to_string()))?;
 		let store = Store {
-			pool,
+			lanes,
 			settings,
 			counters,
+			mailbox_counters,
 			head_seen: Default::default(),
 			node_step_locks: Arc::new(crate::delegations::NodeStepLocks::new()),
 		};
@@ -540,7 +566,14 @@ impl Store {
 	}
 
 	async fn conn(&self) -> Result<Conn<'_>, StoreError> {
-		self.pool.get().await.map_err(|e| StoreError::from_pool(e, self.settings.wait))
+		self.lanes.shared.get().await.map_err(|e| StoreError::from_pool(e, self.settings.wait))
+	}
+
+	/// A connection for a mailbox read: one of those kept for the reads
+	/// ([`PoolSettings::mailbox_reads`]), which no round, transfer or task
+	/// holds, or the pool's when none are kept.
+	async fn mailbox_conn(&self) -> Result<Conn<'_>, StoreError> {
+		self.lanes.mailbox().get().await.map_err(|e| StoreError::from_pool(e, self.settings.wait))
 	}
 
 	/// A connection for a read from one snapshot of the store
@@ -566,11 +599,30 @@ impl Store {
 	/// started: how many tasks waited for a connection, how many waited in
 	/// vain ([`StoreError::Busy`]), how many connections were set aside for
 	/// not answering their check ([`CHECK_WITHIN`]) and how many still are,
-	/// and how many statements PostgreSQL cancelled.
+	/// and how many statements PostgreSQL cancelled; and the same of the
+	/// connections kept for mailbox reads.
 	pub fn pool_status(&self) -> PoolStatus {
-		let state = self.pool.state();
+		let state = self.lanes.shared.state();
 		let s = &state.statistics;
+		let mailbox_reads = self.lanes.mailbox.as_ref().map(|pool| {
+			let state = pool.state();
+			let s = &state.statistics;
+			LaneStatus {
+				size: self.settings.mailbox_reads,
+				connections: state.connections,
+				idle: state.idle_connections,
+				gets: s.get_started,
+				waited: s.get_waited,
+				timed_out: s.get_timed_out,
+				wait_ms_total: s.get_wait_time.as_millis() as u64,
+				closed_stuck: self.mailbox_counters.stuck.load(std::sync::atomic::Ordering::SeqCst),
+				set_aside: self.mailbox_counters.set_aside.load(std::sync::atomic::Ordering::SeqCst),
+				closed_broken: s.connections_closed_broken,
+				created: s.connections_created,
+			}
+		});
 		PoolStatus {
+			mailbox_reads,
 			size: self.settings.size,
 			wait_ms: self.settings.wait.as_millis() as u64,
 			statement_timeout_ms: self.settings.statement_timeout.as_millis() as u64,
@@ -763,10 +815,7 @@ impl Store {
 		let n = i64::try_from(entry).map_err(|_| StoreError::Corrupt(format!("entry {}", entry)))?;
 		let rows = conn.query("SELECT keeper, nonce, signature FROM record_head_ack WHERE entry = $1 AND hash = $2 ORDER BY keeper",
 			&[&n, &&hash[..]]).await?;
-		Ok(rows.iter().map(|r| {
-			let (k, nonce, s): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(0), r.get(1), r.get(2));
-			crate::keeper::WireAck { key: crate::signer::hex(&k), nonce: crate::signer::hex(&nonce), signature: crate::signer::hex(&s) }
-		}).collect())
+		Ok(rows.iter().map(|r| ack_of(r, 0)).collect())
 	}
 
 	/// Which of `messages` (the leaf's owner key, its salt, the digest) the
@@ -788,6 +837,13 @@ impl Store {
 		let conn = self.conn().await?;
 		Ok(conn.query_one("SELECT coalesce(max(version), 0) FROM arca_schema", &[]).await?.get(0))
 	}
+}
+
+/// A keeper's acknowledgement of a head from its row, its keeper, nonce
+/// and signature from column `at`, as it travels with the head.
+fn ack_of(r: &tokio_postgres::Row, at: usize) -> crate::keeper::WireAck {
+	let (k, nonce, s): (Vec<u8>, Vec<u8>, Vec<u8>) = (r.get(at), r.get(at + 1), r.get(at + 2));
+	crate::keeper::WireAck { key: crate::signer::hex(&k), nonce: crate::signer::hex(&nonce), signature: crate::signer::hex(&s) }
 }
 
 /// Reads a fixed-length byte column.
