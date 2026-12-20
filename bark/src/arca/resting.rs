@@ -67,7 +67,10 @@
 //! coin into a leaf of its own ([`Wallet::order_cancel_resting`]). An order's
 //! coin is never paid on, nor refreshed but by naming it: a named refresh
 //! ([`Wallet::order_refresh_resting`]) keeps the order, a plain refresh of
-//! the coin (`refresh <coin>`) cancels it into a leaf of the wallet's own.
+//! the coin (`refresh --leaf <coin>`) cancels it into a leaf of the wallet's
+//! own, paying the round's fee from the coin. That is the way out for an
+//! order at the depth limit whose kept refresh finds no other coin for its
+//! fee: the operator co-signs no cancel of it out of a round there.
 //! Brought on the chain (`exit`), it comes home by its landing: after its
 //! exit delay the whole of it becomes SeqDEX's own order for the same terms,
 //! which any taker fills on the chain.
@@ -1088,10 +1091,9 @@ impl Wallet {
 				let (rc, h) = self.held(&c.row)?;
 				priced.push((c.coin.value, refresh_fee(&schedule, c.coin.value, self.service_expiry(&rc, &h)?, now)));
 			}
-			let pick = least_change(&priced, order_fee, min, super::round::MAX_GIVEN - 1, 0).ok_or_else(|| Error::Refused(format!("refreshing \
-				order {} costs a round's fee of {} of asset {}, which the wallet pays from another coin of the asset so the order keeps its \
-				whole amount, and its live coins of the asset hold none that pays it with change of none or at least {}: receive some, or \
-				cancel the order (cancel-resting)", order, order_fee, a, min)))?;
+			let Some(pick) = least_change(&priced, order_fee, min, super::round::MAX_GIVEN - 1, 0) else {
+				return Err(self.refresh_fee_uncovered(info, order, &row, oc.hops, order_fee, a, min, max_fee_ppm));
+			};
 			fee = order_fee + pick.iter().map(|&i| priced[i].1).sum::<u64>();
 			change = pick.iter().map(|&i| priced[i].0).sum::<u64>() - fee;
 			let mut coins: Vec<Option<In>> = coins.into_iter().map(Some).collect();
@@ -1111,6 +1113,45 @@ impl Wallet {
 			"fee": {"asset": a.to_string(), "amount": fee.to_string()}, "gives": gives, "change": change.to_string(),
 		});
 		Ok((q, OrderRefresh { row: r, order_coin, policy, others, fee, change }))
+	}
+
+	/// The refusal of a refresh of the wallet's resting order `order`, at
+	/// coin `row` `hops` reassignments from a round, whose round's `fee` of
+	/// `asset` no other live coin pays with change of none or at least
+	/// `min`. Short of the operator's depth limit the order can be
+	/// cancelled (`cancel-resting`). At it the operator co-signs no cancel
+	/// out of a round (`depth_limit`), and a refresh that keeps the order
+	/// cannot take the fee from the order's own coin (the operator goes on
+	/// with the order only at a coin of the same value), so the way named is
+	/// the plain refresh of that coin alone: it pays the fee from the coin
+	/// and cancels the order into a leaf of the wallet's own, in a round.
+	/// It is checked as that refresh checks it ([`Self::refresh_quote`]),
+	/// and when it cannot go either the refusal says why.
+	#[allow(clippy::too_many_arguments)]
+	fn refresh_fee_uncovered(&self, info: &Value, order: &str, row: &CoinRow, hops: usize, fee: u64, asset: AssetId, min: u64,
+		max_fee_ppm: Option<u64>) -> Error
+	{
+		let short = format!("refreshing order {} costs a round's fee of {} of asset {}, which the wallet pays from another coin of the asset \
+			so the order keeps its whole amount, and its live coins of the asset hold none that pays it with change of none or at least {}",
+			order, fee, asset, min);
+		// The operator co-signs no spend out of a round whose new coin would
+		// lie past its limit, as a cancel's would from a coin at it.
+		let Some(limit) = super::pay::depth_limit(info).filter(|l| hops >= *l) else {
+			return Error::Refused(format!("{}: receive some, or cancel the order (cancel-resting)", short));
+		};
+		let at = format!("the order's coin {} rests {} reassignments from a round, {} the operator's depth limit of {}, so the operator \
+			co-signs no cancel of it out of a round", row.leaf_id, hops, if hops == limit { "at" } else { "past" }, limit);
+		match self.refresh_quote_rows(vec![row.clone()], max_fee_ppm, false) {
+			Ok(q) => {
+				let paid = q.coins().first().and_then(|c| c["fee"].as_str()).unwrap_or("0").to_string();
+				let after = q.after(&asset).unwrap_or(0);
+				Error::Refused(format!("{}; {}: receive some, or cancel the order in the operator's next round with {}, which gives up \
+					that coin alone, pays the round's fee of {} from it and leaves the wallet a leaf of its own of {}", short, at,
+					self.spelling.refresh_of(&row.leaf_id, max_fee_ppm), paid, after))
+			},
+			Err(e) => Error::Refused(format!("{}; {}, and a refresh of that coin alone in the operator's next round, which would cancel \
+				the order into a leaf of the wallet's own, is refused too ({}): receive some", short, at, e)),
+		}
 	}
 
 	/// Refreshes the wallet's resting order `order` in the operator's next
@@ -1589,5 +1630,284 @@ mod test {
 		assert_eq!(op["state"], json!("lost"), "{}", listed);
 		assert_eq!(op["exit_coin"], json!(exit_coin), "operator view must include exit_coin: {}", listed);
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A wallet whose one coin is its resting order, four reassignments from
+	/// a round ([`order_at_depth`]).
+	struct DeepOrder {
+		w: Wallet,
+		/// The order's id: its round leaf.
+		order: String,
+		/// The coin the order rests at now.
+		coin: String,
+		asset: AssetId,
+		/// Each participation posted to the operator, as posted.
+		posted: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+		dir: std::path::PathBuf,
+	}
+
+	/// A wallet holding resting order `order` of 10,000,000 of X for Y, made
+	/// in a round, filled in part (4,000,000) by a taker whose coin of Y lay
+	/// three reassignments from its board, so that what rests again
+	/// (6,000,000 of X) is four from a round. The wallet holds no other coin.
+	/// Its operator publishes `depth_limit` and a refresh fee of 1,000 ppm
+	/// (6,000 for the order's coin), keeps an order through a refresh, and
+	/// takes every participation posted to it. Every coin's record is
+	/// signed and checked as the operator's would be.
+	fn order_at_depth(tag: &str, depth_limit: usize) -> DeepOrder {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use elements::confidential;
+		use elements::hashes::Hash as _;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		use arca_covenant::order::SeqdexVersion;
+		use arca_covenant::transfer::{FillCoin, FillLeaf, OrderFill};
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use arca_covenant::{MedianTime, TransferInput};
+		use super::super::pay::tests::{make_coin_at_depth, mock_pay_node};
+
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let op_kp = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let (x, y) = (AssetId::from_slice(&[9; 32]).unwrap(), AssetId::from_slice(&[10; 32]).unwrap());
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let chain = arca_covenant::Chain::new(genesis);
+		let now = 1_800_000_000u32;
+		let delay = RelativeTime::from_units(254).unwrap();
+		let policy = arca_covenant::WalletPolicy::new(chain, op, MedianTime::from_consensus(now).unwrap());
+
+		// The taker's coin of Y, three reassignments from its board.
+		let (taker_rec, taker, board_tx, taker_nonce) = make_coin_at_depth(&keys, &op_kp, genesis, y, 30_000_000, 3, 0x40);
+		let taker_kp = keys.leaf(&taker_nonce).unwrap();
+
+		// The order's leaf in its round.
+		let order_nonce = [0xa2; 32];
+		let maker_kp = keys.leaf(&order_nonce).unwrap();
+		let maker = maker_kp.x_only_public_key().0;
+		let refund_key = keys.leaf_xonly(&[0xa7; 32]).unwrap();
+		let refund_spk = elements::script::Builder::new().push_int(1).push_slice(&refund_key.serialize()).into_script();
+		let terms = OrderLeafTerms {
+			landed: SeqdexOrder { terms: OrderTerms { asset_a: x, asset_b: y, rate_num: 2, rate_den: 1, min_lot: 1_000_000 },
+				maker: sha256(refund_spk.as_bytes()), expiry: now + 30 * 86_400, refund_key, version: SeqdexVersion::V2 },
+			credits: [[0xa3u8; 32], [0xa4; 32], [0xa5; 32], [0xa6; 32]].map(|n| keys.leaf_xonly(&n).unwrap().serialize()),
+		};
+		let issuance = elements::TxIn {
+			previous_output: OutPoint::new(elements::Txid::from_byte_array([0xa8; 32]), 0),
+			asset_issuance: elements::AssetIssuance { asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK, asset_entropy: [0xa9; 32],
+				amount: confidential::Value::Explicit(1), inflation_keys: confidential::Value::Null, ..Default::default() },
+			..Default::default()
+		};
+		let token = issuance.issuance_ids().0;
+		let schedule = arca_covenant::ClockSchedule::new(token, op, delay, vec![MedianTime::from_consensus(now + 29 * 86_400).unwrap()]).unwrap();
+		let preimage = [0xaa; 32];
+		let tree = Tree::build(TreeParams { asset: x, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 1_000, entry: 1_000 }, min_leaf: 1_000 },
+			&[LeafSpec { claim: None, template: Template::Order3, owner: maker, value: 10_000_000, owner_nonce: order_nonce,
+				operator_nonce: [0xab; 32], exit_delay: delay, unlock_hash: sha256(&preimage), htlc: None, order: Some(terms), landing: None,
+				channel: None }]).unwrap();
+		let round_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![issuance], output: vec![
+			tree.batch_output().txout(),
+			elements::TxOut { asset: confidential::Asset::Explicit(token), value: confidential::Value::Explicit(1),
+				nonce: confidential::Nonce::Null, script_pubkey: schedule.clock0_script_pubkey(), witness: Default::default() },
+		] };
+		let leaf = tree.record(0);
+		let valid_leaf = leaf.validate(&round_tx, &policy, &maker, &order_nonce).unwrap();
+		let auth_at = MedianTime::from_consensus(leaf.schedule.expiries()[0].to_consensus_u32().min(now) - 3_600).unwrap();
+		let auths = super::super::round::NewValid::Tree(valid_leaf).sign_auths(&maker_kp, auth_at);
+		let order_rec = CoinRecord::Leaf { record: leaf, preimage, auths };
+		let order_coin = order_rec.validate(std::slice::from_ref(&round_tx), &policy, &maker, &order_nonce).unwrap();
+		assert_eq!(order_coin.hops, 0, "a round's leaf");
+
+		// The taker's part fill, which the operator signs: the maker's
+		// credit, the order resting again, the taker's X and change of Y.
+		let op_policy = order_coin.leaf.order_policy().unwrap();
+		let plan = op_policy.plan(order_coin.value, 4_000_000).unwrap();
+		let theirs = |n: u8| NewLeaf { lock: None, v2: false, owner: keys.leaf_xonly(&[n; 32]).unwrap(), owner_nonce: [n; 32],
+			creator_nonce: [n.wrapping_add(1); 32], exit_delay: delay, htlc: None, landing: None };
+		let outputs = vec![plan.credit.clone(), plan.rest.clone().expect("a part fill"),
+			ExplicitOutput::new(x, 4_000_000, theirs(0xb1).policy(op, chain).script_pubkey()),
+			ExplicitOutput::new(y, taker.value - plan.credit.value - 2_000, theirs(0xb3).policy(op, chain).script_pubkey())];
+		let txouts: Vec<_> = outputs.iter().map(|o| o.txout()).collect();
+		let digest = op_policy.fill_digest(order_coin.value, &txouts).unwrap();
+		let cp = taker.checkpoint();
+		let cp_out = ExplicitOutput::new(taker.asset, taker.value, cp.script_pubkey());
+		let m_cp = taker.leaf.collab_message(taker.asset, taker.value, std::slice::from_ref(&cp_out)).unwrap();
+		let m_fill = cp.collab_message(taker.asset, taker.value, &outputs).unwrap();
+		let rest_rec = CoinRecord::Fill(Box::new(FillCoin {
+			fill: OrderFill { order: order_rec, signature: sign(&op_kp, &digest), partial: true, outputs,
+				inputs: vec![TransferInput { lock: None, exit: false, coin: taker_rec, checkpoint_value: taker.value,
+					checkpoint: Pair { operator: sign(&op_kp, &m_cp.digest), owner: sign(&taker_kp, &m_cp.digest) },
+					reassignment: Pair { operator: sign(&op_kp, &m_fill.digest), owner: sign(&taker_kp, &m_fill.digest) } }] },
+			index: 1, leaf: FillLeaf::Rest { owner_nonce: order_nonce },
+		}));
+		let rest = rest_rec.validate(&[round_tx.clone(), board_tx.clone()], &policy, &maker, &order_nonce).unwrap();
+		assert_eq!((rest.hops, rest.value), (4, 6_000_000), "one past the taker's coin");
+
+		let (node, _) = mock_pay_node(vec![round_tx.clone(), board_tx.clone()], Some((x, 100_000_000)));
+		let floors: Vec<Value> = [x, y].iter().map(|a| json!({"asset": a.to_string(), "floor_per_kvb": "1000"})).collect();
+		let info = json!({
+			"genesis_hash": genesis.to_string(), "operator": op.to_string(),
+			"assets": [{"asset": x.to_string(), "min_leaf": "1000"}, {"asset": y.to_string(), "min_leaf": "1000"}],
+			"fees": {"floors": floors, "margin_multiple": 4, "max_margin_multiple": 25, "refresh_ppm": 1_000, "refresh_base": "0"},
+			"fills": {"refresh_keeps_order": true},
+			"depth_limit": depth_limit,
+			"signer_record": Value::Null,
+		});
+		let posted: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+		let (posted_bg, op_bg) = (posted.clone(), op_kp);
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				let _ = reader.read_exact(&mut body);
+				let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let answer = if first.contains("/v1/info") {
+					info.clone()
+				} else if first.contains("/v1/witness") {
+					let nonce = unhex32(body["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis), 0, &end, &nonce);
+					json!({"end": {"entry": 0, "hash": hex(&end), "signature": hex(arca_covenant::sign::sign_digest(&op_bg, &digest, &[1; 32]).as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null})
+				} else if first.contains("/v1/challenge") {
+					json!({"challenge": hex(&[0xaa; 32])})
+				} else if first.contains("/v1/mailbox_read") {
+					json!({"messages": [], "notices": [], "next_after": "0"})
+				} else if first.contains("/v1/order_state") {
+					json!({"orders": []})
+				} else if first.contains("/v1/submit_participation") {
+					posted_bg.lock().unwrap().push(body);
+					json!({"state": "pending"})
+				} else {
+					json!({})
+				};
+				let answer = answer.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					answer.len(), answer);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-resting-unit-{}-{}", std::process::id(), tag));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let coin = rest.id.to_string();
+		store.put_nonce(&order_nonce, &maker.serialize(), "resting order").unwrap();
+		store.use_nonce(&order_nonce, &coin).unwrap();
+		store.put_coin(&CoinRow { leaf_id: coin.clone(), owner_nonce: order_nonce, kind: "fill".into(), asset: x.to_string(),
+			value: rest.value, record: rest_rec.to_bytes().unwrap(), salt: rest.leaf.salt, state: "live".into(), note: String::new(),
+			expiry: rest.expiry.to_consensus_u32(), bases: vec![round_tx.txid().to_string(), board_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		let order = order_coin.id.to_string();
+		store.put_resting(&RestingRow { id: format!("rest-{}", tag), nonce: order_nonce, terms: "{}".into(), amount: 10_000_000,
+			credit_nonces: vec![], order_leaf: Some(order.clone()), state: "published".into() }).unwrap();
+		drop(store);
+		let w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		assert!(is_order_coin(&w.store.coin(&coin).unwrap().unwrap()), "the order's coin");
+		DeepOrder { w, order, coin, asset: x, posted, dir }
+	}
+
+	/// arca #957: a resting order whose coin is at the operator's depth limit
+	/// (an operator that lowered its limit to where the order rests, as the
+	/// testnet's run lowers it from 5 to 4), whose refresh that keeps it
+	/// finds no other coin of the asset to pay the round's fee. The operator
+	/// co-signs no cancel of it out of a round there (`depth_limit`), so the
+	/// refusal never sends the maker to `cancel-resting`: it names the plain
+	/// refresh of the order's coin, by its id and as the command line takes
+	/// it (`arca refresh --leaf <coin>`), with what it costs and leaves. And
+	/// that refresh goes: the command's own calls (a quote of the coin
+	/// named, then the participation) give up the order's coin alone for a
+	/// plain leaf of the wallet's own, the fee paid from it, in a round,
+	/// where no depth limit counts. Where that refresh cannot go either (a
+	/// fee above the bound asked), the refusal says why and names neither.
+	#[test]
+	fn an_order_at_the_depth_limit_short_of_a_fee_coin_is_told_to_refresh_its_coin() {
+		let _serial = super::super::chain::gap_serial();
+		let mut d = order_at_depth("957-at-limit", 4);
+		let (order, coin) = (d.order.clone(), d.coin.clone());
+		let quoted = d.w.order_refresh_resting_quote(&order, None).unwrap_err().to_string();
+		assert!(!quoted.contains("cancel-resting"), "never the cancel the operator refuses here: {}", quoted);
+		assert!(quoted.contains(&format!("refreshing order {} costs a round's fee of 6000 of asset {}", order, d.asset)), "{}", quoted);
+		assert!(quoted.contains(&format!("the order's coin {} rests 4 reassignments from a round, at the operator's depth limit of 4", coin)),
+			"{}", quoted);
+		assert!(quoted.contains(&format!("receive some, or cancel the order in the operator's next round with a refresh naming coin {}, \
+			which gives up that coin alone, pays the round's fee of 6000 from it and leaves the wallet a leaf of its own of 5994000",
+			coin)), "{}", quoted);
+
+		// The command line names the command it takes, with the coin's id;
+		// the refresh itself refuses as its quote does, posting nothing.
+		d.w.spell(super::super::wallet::Spelling::command_line("arca"));
+		let refused = d.w.order_refresh_resting(&order, None, None).unwrap_err().to_string();
+		assert!(refused.contains(&format!("with `arca refresh --leaf {}`, which gives up that coin alone", coin)), "{}", refused);
+		assert!(!refused.contains("cancel-resting"), "{}", refused);
+		assert!(d.posted.lock().unwrap().is_empty(), "nothing posted");
+		assert_eq!(d.w.store.coin(&coin).unwrap().unwrap().state, "live");
+
+		// A bound below what that refresh costs: it is refused too, and said
+		// so, with no way named that cannot go.
+		let bound = d.w.order_refresh_resting_quote(&order, Some(500)).unwrap_err().to_string();
+		assert!(bound.contains("is refused too") && bound.contains("1000 ppm") && bound.ends_with(": receive some"), "{}", bound);
+		assert!(!bound.contains("cancel-resting") && !bound.contains("refresh --leaf"), "{}", bound);
+
+		// `arca refresh --leaf <coin>` (`Cmd::Participate`): the quote of the
+		// coin named, then the participation. It gives up the order's coin
+		// alone for a plain leaf of 5,994,000, the fee of 6,000 paid from it.
+		let q = d.w.refresh_quote(std::slice::from_ref(&coin), None).unwrap();
+		assert_eq!((q.coins().len(), q.coins()[0]["leaf_id"].as_str(), q.coins()[0]["fee"].as_str()), (1, Some(coin.as_str()), Some("6000")));
+		let made = d.w.participate(q, None).unwrap();
+		let posted = d.posted.lock().unwrap().clone();
+		assert_eq!(posted.len(), 1, "one participation: {}", made);
+		let p = &posted[0];
+		let gives: Vec<&str> = p["inputs"].as_array().unwrap().iter().map(|i| i["leaf_id"].as_str().unwrap()).collect();
+		assert_eq!(gives, [coin.as_str()], "the order's coin alone: {}", p);
+		let wants = p["outputs"].as_array().unwrap();
+		assert_eq!(wants.len(), 1, "{}", p);
+		assert_eq!((wants[0]["leaf"]["asset"].as_str(), wants[0]["leaf"]["value"].as_str()), (Some(d.asset.to_string().as_str()), Some("5994000")),
+			"{}", p);
+		assert!(wants[0]["leaf"].get("order").is_none() && wants[0]["leaf"]["template"] != "order-3", "a plain leaf: {}", p);
+		assert_eq!(p["fees"], json!([{"asset": d.asset.to_string(), "amount": "6000"}]), "{}", p);
+		assert_eq!(made["participations"][0]["state"], "pending", "{}", made);
+		assert_eq!(d.w.store.coin(&coin).unwrap().unwrap().state, "given", "the order's coin, in the round");
+		let _ = std::fs::remove_dir_all(&d.dir);
+	}
+
+	/// arca #957: one reassignment short of the operator's depth limit the
+	/// same order can still be cancelled out of a round (its cancel's coin
+	/// lands at the limit, which the operator co-signs), and the refusal of
+	/// its refresh says so as it always has.
+	#[test]
+	fn an_order_short_of_the_depth_limit_short_of_a_fee_coin_is_told_to_cancel() {
+		let _serial = super::super::chain::gap_serial();
+		let mut d = order_at_depth("957-short", 5);
+		let quoted = d.w.order_refresh_resting_quote(&d.order, None).unwrap_err().to_string();
+		assert_eq!(quoted, format!("refused: refreshing order {} costs a round's fee of 6000 of asset {}, which the wallet pays from another \
+			coin of the asset so the order keeps its whole amount, and its live coins of the asset hold none that pays it with change of \
+			none or at least 1000: receive some, or cancel the order (cancel-resting)", d.order, d.asset));
+		assert!(d.posted.lock().unwrap().is_empty());
+		let _ = std::fs::remove_dir_all(&d.dir);
 	}
 }

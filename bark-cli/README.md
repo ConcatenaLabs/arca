@@ -1798,8 +1798,13 @@ cancel of it names the coin whose exit (`arca exit COIN`) brings its value
 home whole, as SeqDEX's order for the same terms. `--quote`
 and `--shown` work as for a cancel. The operator says it keeps an order
 through a refresh in its `info` (`fills.refresh_keeps_order`); a plain
-`arca refresh` of the order's coin cancels the order instead, into a leaf
-of the wallet's own.
+`arca refresh --leaf COIN` of the order's coin cancels the order instead,
+into a leaf of the wallet's own, the round's fee paid from the coin. An
+order whose coin sits at the depth limit (an operator that lowered its
+limit) cannot be cancelled out of a round (`depth_limit`), so when no other
+coin of the asset pays its `refresh-resting` fee, the refusal names that
+plain refresh of its coin, with the fee and what the new leaf holds, and
+never `cancel-resting`.
 
 `arca order fill-resting ORDER` fills another maker's order by its id. The
 wallet reads the order, rebuilds the coin's script from its terms and checks
