@@ -137,6 +137,8 @@ pub struct ChainReads {
 /// their statement to end (each keeps a place of `size`), and
 /// `statements_cancelled` the statements PostgreSQL cancelled: past the
 /// statement limit, unless an administrator cancelled them.
+/// `mailbox_reads` is the same of the connections kept for mailbox reads,
+/// apart from the pool's; absent when the reads draw from the pool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DatabasePoolInfo {
@@ -154,6 +156,28 @@ pub struct DatabasePoolInfo {
 	pub set_aside: u64,
 	#[serde(default)]
 	pub statements_cancelled: u64,
+	pub closed_broken: u64,
+	pub created: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mailbox_reads: Option<DatabaseLaneInfo>,
+}
+
+/// The connections kept for mailbox reads ([`DatabasePoolInfo::mailbox_reads`]),
+/// each count as the pool's of the same name. `timed_out` above zero says
+/// mailbox reads were refused `busy` for want of one; `waited` climbing
+/// toward `gets` says the lane is near full.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseLaneInfo {
+	pub size: u32,
+	pub connections: u32,
+	pub idle: u32,
+	pub gets: u64,
+	pub waited: u64,
+	pub timed_out: u64,
+	pub wait_ms_total: u64,
+	pub closed_stuck: u64,
+	pub set_aside: u64,
 	pub closed_broken: u64,
 	pub created: u64,
 }

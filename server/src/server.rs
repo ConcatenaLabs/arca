@@ -676,8 +676,9 @@ pub struct FeesSection {
 }
 
 /// The database's connection pool: how many connections it keeps, how long a
-/// task waits for one, and the longest a statement may run
-/// ([`crate::store::PoolSettings`], whose defaults these are).
+/// task waits for one, the longest a statement may run, and the connections
+/// kept for mailbox reads beside it ([`crate::store::PoolSettings`], whose
+/// defaults these are).
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields, default)]
 pub struct DatabasePool {
@@ -689,12 +690,19 @@ pub struct DatabasePool {
 	/// The longest a statement may run, in seconds, before PostgreSQL
 	/// cancels it; 0 for no limit. Migrations run without one.
 	pub statement_timeout_seconds: u64,
+	/// The connections kept for the wallets' mailbox reads, beside `size`,
+	/// which nothing else draws from, so a read waits behind no round,
+	/// transfer or task; 0 reads mailboxes from the pool.
+	pub mailbox_reads: u32,
 }
 
 impl Default for DatabasePool {
 	fn default() -> DatabasePool {
 		let d = crate::store::PoolSettings::DEFAULT;
-		DatabasePool { size: d.size, wait_seconds: d.wait.as_secs(), statement_timeout_seconds: d.statement_timeout.as_secs() }
+		DatabasePool {
+			size: d.size, wait_seconds: d.wait.as_secs(), statement_timeout_seconds: d.statement_timeout.as_secs(),
+			mailbox_reads: d.mailbox_reads,
+		}
 	}
 }
 
@@ -704,6 +712,7 @@ impl DatabasePool {
 			size: self.size.max(1),
 			wait: Duration::from_secs(self.wait_seconds.max(1)),
 			statement_timeout: Duration::from_secs(self.statement_timeout_seconds),
+			mailbox_reads: self.mailbox_reads,
 		}
 	}
 }
@@ -2373,6 +2382,22 @@ mod tests {
 		let d = super::LimitsSection::default();
 		assert_eq!((c.limits.witness_per_second, c.limits.witness_burst, c.limits.witness_source_per_second, c.limits.witness_source_burst),
 			(d.witness_per_second, d.witness_burst, d.witness_source_per_second, d.witness_source_burst), "the example names the defaults");
+		assert_eq!(c.database_pool, super::DatabasePool::default(), "the example names the pool's defaults");
+	}
+
+	/// Mailbox reads keep connections of their own unless the operator sets
+	/// none, and a configuration written before them reads with the
+	/// default; the pool's settings carry them to the store.
+	#[test]
+	fn mailbox_reads_keep_connections_of_their_own() {
+		let pool = |toml: &str| -> super::DatabasePool { toml::from_str(toml).expect("parses") };
+		let before = pool("size = 32\nwait_seconds = 10\nstatement_timeout_seconds = 30\n");
+		assert_eq!(before.mailbox_reads, 4, "a configuration that names none keeps four");
+		assert_eq!(before.settings(), crate::store::PoolSettings::DEFAULT);
+		assert_eq!(pool("mailbox_reads = 0").settings().mailbox_reads, 0, "none: the reads draw from the pool");
+		let s = pool("size = 8\nmailbox_reads = 2").settings();
+		assert_eq!((s.size, s.mailbox_reads), (8, 2));
+		assert!(toml::from_str::<super::DatabasePool>("mailbox_read = 2").is_err(), "a misspelt setting is refused");
 	}
 
 	/// An operator that names no anchor depth calls a block final once it is

@@ -152,7 +152,7 @@ async fn a_statement_abandoned_on_a_connection_fails_no_later_request() {
 	let name = db_name(&db.url);
 	// The connections of the test database's own store, left out below.
 	let others = store_backends(&admin, &name).await;
-	let store = Store::connect_with(&db.url, PoolSettings { size: 4, wait, statement_timeout: Duration::from_secs(60) }).await.unwrap();
+	let store = Store::connect_with(&db.url, PoolSettings { size: 4, wait, statement_timeout: Duration::from_secs(60), mailbox_reads: 0 }).await.unwrap();
 	warm(&store, 4).await;
 
 	// A read of the pool's flow, stuck behind a lock on `batch`, given up by
@@ -228,7 +228,7 @@ async fn a_commit_waiting_for_its_standby_is_never_forced_through() {
 	let limit = Duration::from_secs(2);
 	// The store's sessions ask for the standby, as the operator's role does.
 	let url = format!("{}?options=-c%20synchronous_commit%3Don", db.url);
-	let store = Store::connect_with(&url, PoolSettings { size: 4, wait, statement_timeout: limit }).await.unwrap();
+	let store = Store::connect_with(&url, PoolSettings { size: 4, wait, statement_timeout: limit, mailbox_reads: 0 }).await.unwrap();
 	warm(&store, 4).await;
 	let admin = session(&db.url).await;
 	let name = db_name(&db.url);
@@ -279,7 +279,7 @@ async fn connections_set_aside_count_toward_the_pool() {
 	let admin = session(&db.url).await;
 	let name = db_name(&db.url);
 	let others = store_backends(&admin, &name).await;
-	let store = Store::connect_with(&db.url, PoolSettings { size: 2, wait: Duration::from_secs(3), statement_timeout: Duration::from_secs(60) })
+	let store = Store::connect_with(&db.url, PoolSettings { size: 2, wait: Duration::from_secs(3), statement_timeout: Duration::from_secs(60), mailbox_reads: 0 })
 		.await.unwrap();
 	warm(&store, 2).await;
 	let lock = locked(&db.url, "batch").await;
@@ -313,7 +313,7 @@ async fn connections_set_aside_count_toward_the_pool() {
 async fn the_rewrite_after_a_restore_runs_without_the_statement_limit() {
 	let db = TestDb::new().await;
 	let limit = Duration::from_secs(1);
-	let store = Store::connect_with(&db.url, PoolSettings { size: 2, wait: Duration::from_secs(5), statement_timeout: limit })
+	let store = Store::connect_with(&db.url, PoolSettings { size: 2, wait: Duration::from_secs(5), statement_timeout: limit, mailbox_reads: 0 })
 		.await.unwrap();
 	let admin = session(&db.url).await;
 	// A leaf served at a transaction the database's counter is behind: a
@@ -341,7 +341,7 @@ async fn the_rewrite_after_a_restore_runs_without_the_statement_limit() {
 async fn a_statement_over_the_limit_is_cancelled() {
 	let db = TestDb::new().await;
 	let limit = Duration::from_secs(1);
-	let store = Store::connect_with(&db.url, PoolSettings { size: 2, wait: Duration::from_secs(5), statement_timeout: limit })
+	let store = Store::connect_with(&db.url, PoolSettings { size: 2, wait: Duration::from_secs(5), statement_timeout: limit, mailbox_reads: 0 })
 		.await.unwrap();
 	let lock = locked(&db.url, "batch").await;
 	let t = Instant::now();
@@ -364,7 +364,7 @@ async fn a_statement_over_the_limit_is_cancelled() {
 async fn a_pool_with_every_connection_held_answers_busy() {
 	let db = TestDb::new().await;
 	let wait = Duration::from_secs(1);
-	let store = Store::connect_with(&db.url, PoolSettings { size: 1, wait, statement_timeout: Duration::from_secs(60) }).await.unwrap();
+	let store = Store::connect_with(&db.url, PoolSettings { size: 1, wait, statement_timeout: Duration::from_secs(60), mailbox_reads: 0 }).await.unwrap();
 	let lock = locked(&db.url, "batch").await;
 	// The only connection, held by a read that waits on the lock and whose
 	// caller still waits for it.
@@ -390,4 +390,50 @@ async fn a_pool_with_every_connection_held_answers_busy() {
 	drop(lock);
 	held.await.unwrap().expect("the held read ends once the lock goes");
 	store.leaf(&[1; 32]).await.expect("and the pool serves again");
+}
+
+/// arca#690: every connection of the pool held, as a loaded operator's
+/// rounds, transfers and tasks hold them, a mailbox read of one key and one
+/// of two hundred are answered at once from the connections kept for
+/// mailbox reads, and ask the pool for none; without them the same read
+/// waits out the pool's whole wait and is refused `busy`, as every mailbox
+/// read on the public testnet waited then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mailbox_read_waits_for_no_connection_of_the_pool() {
+	let db = TestDb::new().await;
+	let wait = Duration::from_secs(3);
+	let settings = PoolSettings { size: 2, wait, statement_timeout: Duration::from_secs(60), mailbox_reads: 2 };
+	let store = Store::connect_with(&db.url, settings).await.unwrap();
+	let reads: Vec<([u8; 32], i64)> = (0..200u8).map(|i| ([i; 32], 0)).collect();
+	// The lane's connection opened before the measure.
+	assert!(store.mailbox_read(&[1; 32], 0, 100, true).await.unwrap().is_empty());
+	let held = (store.reader().await.unwrap(), store.reader().await.unwrap());
+	let before = store.pool_status();
+	let t = Instant::now();
+	assert!(store.mailbox_read(&[1; 32], 0, 100, true).await.unwrap().is_empty());
+	let one = t.elapsed();
+	let t = Instant::now();
+	let many = store.mailbox_read_many(&reads, 100, true, server::http::mailbox_reads_rows(reads.len())).await.unwrap();
+	let batch = t.elapsed();
+	let after = store.pool_status();
+	println!("the pool's every connection held: an empty read in {:?}, of 200 keys in {:?}; before {:?}, after {:?}", one, batch,
+		before, after);
+	assert_eq!(many.len(), reads.len(), "every key answered");
+	assert!(many.iter().zip(&reads).all(|((k, m), (r, _))| k == r && m.is_empty()));
+	assert_eq!((after.gets, after.timed_out), (before.gets, before.timed_out), "nothing asked of the pool");
+	let (lane_before, lane_after) = (before.mailbox_reads.expect("a lane"), after.mailbox_reads.expect("a lane"));
+	assert_eq!(lane_after.gets - lane_before.gets, 2, "one of the lane's connections for each read");
+	assert_eq!((lane_after.size, lane_after.timed_out), (2, 0));
+	drop(held);
+
+	let shared = Store::connect_with(&db.url, PoolSettings { mailbox_reads: 0, ..settings }).await.unwrap();
+	assert!(shared.pool_status().mailbox_reads.is_none(), "no lane: the reads draw from the pool");
+	let held = (shared.reader().await.unwrap(), shared.reader().await.unwrap());
+	let t = Instant::now();
+	let e = shared.mailbox_read(&[1; 32], 0, 100, true).await.expect_err("no connection of the pool comes free");
+	println!("the same read from the pool: refused after {:?}: {}", t.elapsed(), e);
+	assert!(e.is_busy(), "{}", e);
+	assert!(t.elapsed() >= wait, "it waited the whole of the wait");
+	drop(held);
+	assert!(shared.mailbox_read(&[1; 32], 0, 100, true).await.unwrap().is_empty(), "and is answered once one is");
 }

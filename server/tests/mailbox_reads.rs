@@ -145,6 +145,95 @@ async fn a_batch_reads_each_key_as_reading_it_alone() {
 	println!("read to the end in {} statements", calls);
 }
 
+/// arca#690: a read takes one connection, of those kept for mailbox reads,
+/// whatever it serves, and none of the pool's: each coin's head of the
+/// signer's record comes with the keepers' acknowledgements `head_acks`
+/// holds of it, read with the messages, where the call once asked the pool
+/// again for each coin. A batch answers each key with what reading it alone
+/// answers, acknowledgements and all.
+#[tokio::test]
+async fn a_read_takes_one_connection_whatever_it_serves() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (admin, conn) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move {
+		let _ = conn.await;
+	});
+	let (k, l, empty) = ([0x31; 32], [0x32; 32], [0x33; 32]);
+	let mut coins = vec![];
+	for i in 0..26 {
+		coins.push(coin(i, s.issue_nonce().await.unwrap()));
+	}
+	s.insert_coins(&coins).await.unwrap();
+	// Eight transfers of three coins each, two to k and one to l, recorded
+	// as heads 1 to 4 of the signer's record, two transfers a head.
+	for t in 0..8u8 {
+		let (id, entry) = ([0x70 + t; 32], i64::from(t / 2 + 1));
+		admin.execute(
+			"INSERT INTO transfer (transfer_id, request_hash, state, signer_entry, signer_hash, signer_sig) VALUES ($1, $2, 'signed', $3, $4, $5)",
+			&[&&id[..], &&[0x90 + t; 32][..], &entry, &&[entry as u8; 32][..], &&[0x5eu8; 64][..]],
+		).await.unwrap();
+		for o in 0..3u8 {
+			let c = &coins[usize::from(t * 3 + o)];
+			let to = if o == 2 { l } else { k };
+			admin.execute("INSERT INTO transfer_output (transfer_id, idx, leaf_id, mailbox_key) VALUES ($1, $2, $3, $4)",
+				&[&&id[..], &i16::from(o), &&c.leaf_id[..], &&to[..]]).await.unwrap();
+			s.mailbox_post(&to, &c.leaf_id, &c.leaf_id).await.unwrap();
+		}
+	}
+	// Head n acknowledged by n - 1 keepers, kept out of the keepers' order.
+	for entry in 1..=4u8 {
+		let acks: Vec<_> = (1..entry).rev().map(|n| server::keeper::WireAck {
+			key: format!("{:02x}", n).repeat(32), nonce: "22".repeat(32), signature: "33".repeat(64),
+		}).collect();
+		s.put_head_acks(u64::from(entry), &[entry; 32], &acks).await.unwrap();
+	}
+	// Two coins no transfer made, and a notice.
+	s.mailbox_post(&k, &coins[24].leaf_id, b"boarded").await.unwrap();
+	s.mailbox_post(&l, &coins[25].leaf_id, b"boarded").await.unwrap();
+	let notice = json!({"leaf_id": hex(&[0x44; 32]), "transfer_id": hex(&[0x45; 32])}).to_string();
+	assert!(s.post_notice_once(&k, &[0x44; 32], notice.as_bytes()).await.unwrap());
+
+	let lane = |p: server::store::PoolStatus| p.mailbox_reads.expect("the default keeps connections for mailbox reads");
+	let before = s.pool_status();
+	let alone = s.mailbox_read(&k, 0, 100, true).await.unwrap();
+	let between = s.pool_status();
+	let batch = s.mailbox_read_many(&[(k, 0), (l, 0), (empty, 0)], 100, true, 1_000).await.unwrap();
+	let after = s.pool_status();
+	println!("{} messages read on {} connection, a batch of three keys on {}; the pool asked {} times", alone.len(),
+		lane(between).gets - lane(before).gets, lane(after).gets - lane(between).gets, after.gets - before.gets);
+	assert_eq!(alone.len(), 18, "sixteen coins of transfers, one boarded, one notice");
+	assert_eq!(lane(between).gets - lane(before).gets, 1, "one connection for a read of eighteen messages");
+	assert_eq!(lane(after).gets - lane(between).gets, 1, "and one for a batch");
+	assert_eq!(after.gets, before.gets, "none of the pool's");
+
+	let mut with_head = 0;
+	for m in alone.iter().chain(batch.iter().flat_map(|(_, m)| m)) {
+		match m.signer_head {
+			Some((entry, hash, _)) => {
+				with_head += 1;
+				assert_eq!(m.acks, s.head_acks(entry, &hash).await.unwrap(), "cursor {}: its head's acknowledgements, by keeper", m.cursor);
+				assert_eq!(m.acks.len(), entry as usize - 1);
+			},
+			None => assert!(m.acks.is_empty(), "cursor {}: no head, no acknowledgement", m.cursor),
+		}
+	}
+	assert_eq!(with_head, 16 + 16 + 8, "every coin of a transfer, alone and in the batch");
+	assert!(alone.iter().any(|m| m.acks.len() == 3) && alone.iter().any(|m| m.signer_head.is_some() && m.acks.is_empty()));
+	assert_eq!(batch.iter().map(|(key, _)| *key).collect::<Vec<_>>(), vec![k, l, empty]);
+	assert_eq!(batch[0].1, alone, "the batch answers k as reading it alone, acknowledgements and all");
+	assert_eq!(batch[1].1, s.mailbox_read(&l, 0, 100, true).await.unwrap());
+	assert_eq!(batch[1].1.len(), 9);
+	assert!(batch[2].1.is_empty());
+	// Read on from a cursor, and a page shorter than the mailbox: the same.
+	let from = alone[5].cursor;
+	let page = s.mailbox_read_many(&[(k, from), (l, 0)], 4, true, 6).await.unwrap();
+	assert_eq!(page.len(), 2);
+	assert_eq!(page[0].1, s.mailbox_read(&k, from, 4, true).await.unwrap());
+	let l_page = s.mailbox_read(&l, 0, 4, true).await.unwrap();
+	assert_eq!(page[1].1, l_page[..2].to_vec(), "the last key cut where the rows ran out");
+}
+
 fn proof(r: &Running, challenge: &[u8; 32], key: &elements::secp256k1_zkp::Keypair, after: i64, limit: u32) -> Value {
 	let request = server::auth::mailbox_read_request(after as u64, limit);
 	let digest = server::auth::auth_digest(&r.chain, "mailbox_read", challenge, &xonly(key), &request);

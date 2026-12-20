@@ -89,12 +89,17 @@ checkpoint_exit = false
 # connection handed back with a statement still running on it (its caller
 # gone) is set aside at its next checkout, never cancelled, and closed once
 # the statement ends; it keeps its place of `size` until then, so `size` is
-# the most connections the server ever holds. `chain` reports the pool's use
-# (`database_pool`).
+# the most connections the pool ever holds. The wallets' mailbox reads draw
+# from `mailbox_reads` connections of their own beside it, kept the same way,
+# so that a read (one indexed statement) never waits behind the rounds,
+# transfers and tasks holding the pool; 0 reads mailboxes from the pool. The
+# server holds at most `size` plus `mailbox_reads`. `chain` reports both
+# (`database_pool`, and in it `mailbox_reads`).
 [database_pool]
 size = 32
 wait_seconds = 10
 statement_timeout_seconds = 30
+mailbox_reads = 4
 
 [node]
 # sequentiad, with -txindex and -validateanchor.
