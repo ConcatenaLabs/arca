@@ -246,6 +246,14 @@ pub struct Wallet {
 	/// the start and the end of every call, so no slice uses one read in
 	/// another.
 	pub(crate) statuses_read: std::cell::RefCell<std::collections::HashMap<String, Value>>,
+	/// The batches the operator published, as one call of `sync` read them
+	/// ([`super::round::TreeRead`]), by round and batch output: a refresh of
+	/// hundreds of coins has them all in one round, whose tree is read,
+	/// witnessed and rebuilt once for the call, not once for each of its
+	/// participations (arca #946: that took minutes a `sync`). `None` outside
+	/// a call of `sync`, which keeps none; set at the start and dropped at the
+	/// end of every call, so no call, and no slice, uses one read in another.
+	pub(crate) trees_read: std::cell::RefCell<Option<std::collections::HashMap<(String, String), super::round::TreeRead>>>,
 	/// What a call that completes the participations a restore found read
 	/// ahead of the operator ([`super::restore::ReadAhead`]): held for one
 	/// step of a restore's history, or for one call of
@@ -1049,7 +1057,7 @@ impl Wallet {
 		Ok(Wallet { datadir, store, keys, chain, server, genesis, operator, cfg, secp: Secp256k1::new(),
 			witnessed: std::cell::RefCell::new(None), witness_patience: WITNESS_PATIENCE, pass: Default::default(), change_in_flight: Default::default(),
 			spelling: Spelling::default(), adopting: std::cell::Cell::new(false), locking: std::cell::Cell::new(false), quoting: Default::default(), quote_frees: Default::default(), pay_from: Default::default(), lock_until: Default::default(), exit_watch: Default::default(),
-			exits_done: Default::default(), slice: Default::default(), statuses_read: Default::default(), read_ahead: Default::default(), resolved: Default::default(), rechecked_at: Default::default(), refused_cache: Default::default(), floor_rechecked: Default::default(), base_index: Default::default(), roots_cache: Default::default(),
+			exits_done: Default::default(), slice: Default::default(), statuses_read: Default::default(), trees_read: Default::default(), read_ahead: Default::default(), resolved: Default::default(), rechecked_at: Default::default(), refused_cache: Default::default(), floor_rechecked: Default::default(), base_index: Default::default(), roots_cache: Default::default(),
 			unlock_cache: Default::default(), expiry_cache: Default::default(), towers_one_at_a_time: Default::default() })
 	}
 
@@ -5101,9 +5109,18 @@ pub(crate) fn lock_status_for_tests(hash: &str, states: &[&str], preimage: Optio
 /// address. Its thread ends with the test process.
 #[cfg(test)]
 pub(crate) fn operator_answering(body: Value) -> String {
+	operator_counting(body).0
+}
+
+/// [`operator_answering`], with the path of every request it answered
+/// (`/v1/tree`, say), in the order they came.
+#[cfg(test)]
+pub(crate) fn operator_counting(body: Value) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
 	use std::io::{Read, Write};
 	let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 	let addr = l.local_addr().unwrap();
+	let asked: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+	let paths = asked.clone();
 	std::thread::spawn(move || {
 		for c in l.incoming() {
 			let Ok(mut c) = c else { continue };
@@ -5126,11 +5143,14 @@ pub(crate) fn operator_answering(body: Value) -> String {
 					}
 				}
 			}
+			// Noted before the answer goes, so a caller that has it sees it.
+			let path = String::from_utf8_lossy(&got).split_whitespace().nth(1).unwrap_or("").to_string();
+			paths.lock().unwrap_or_else(|e| e.into_inner()).push(path);
 			let b = body.to_string();
 			let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", b.len(), b);
 		}
 	});
-	format!("http://{}", addr)
+	(format!("http://{}", addr), asked)
 }
 
 #[cfg(test)]

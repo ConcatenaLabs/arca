@@ -15221,4 +15221,58 @@ mod tests {
 		assert!(w.read_ahead.borrow().is_none(), "the step's reads outlive it");
 		assert_eq!(calls.lock().unwrap().get("participation_status"), Some(&(1 + width)), "the heavy coin's step asks again what it needs");
 	}
+
+	/// The guard that ends a catch-up's read past a settled cursor (arca
+	/// #946 asked whether `CUL`'s catch-up could read on for good): a cursor
+	/// the operator names is read on from only when it is past the one asked,
+	/// so an operator that names the same cursor again, or one behind it, is
+	/// read no further at once, and one that names a cursor further on
+	/// without end is read for at most `LEAF_DATA_PAGES` pages, the cap the
+	/// read applies beside it.
+	#[test]
+	fn a_settled_cursor_is_read_on_from_only_past_the_one_asked() {
+		// From the first read: any cursor the operator can name; nothing that
+		// is not one.
+		for n in ["e:5.1", "e:W5:1", "e:0.0"] {
+			assert!(settled_advances("0", n), "{}", n);
+		}
+		for n in ["", "0", "e", "e:5", "e:W5", "e:x.1", "e:5.y", "e:W5:z", "e:Wx:1"] {
+			assert!(!settled_advances("0", n), "{:?} is no cursor", n);
+		}
+		// The same cursor again, and one behind it: no further.
+		for (since, next) in [("e:5.3", "e:5.3"), ("e:5.3", "e:5.2"), ("e:5.3", "e:4.9"), ("e:W5:3", "e:W5:3"), ("e:W5:3", "e:W5:2"),
+			// A read from the first leaf under way goes on from its own start
+			// alone, and never from a settled cursor back into one.
+			("e:W5:3", "e:W6:4"), ("e:W5:3", "e:W4:4"), ("e:5.3", "e:W5:9"), ("e:5.3", "e:W9:9")]
+		{
+			assert!(!settled_advances(since, next), "{} then {}", since, next);
+		}
+		// Past it: a later `seq` or transaction, the end of a read from the
+		// first leaf, or another epoch (the operator's database restored).
+		for (since, next) in [("e:5.3", "e:5.4"), ("e:5.3", "e:6.0"), ("e:W5:3", "e:W5:4"), ("e:W5:3", "e:1.0"), ("e:5.3", "f:1.1"),
+			("e:5.3", "f:W1:1")]
+		{
+			assert!(settled_advances(since, next), "{} then {}", since, next);
+		}
+		// Operators that would hold a read for good, read as the catch-up
+		// reads them: on while the cursor named is past the one asked, to at
+		// most `LEAF_DATA_PAGES` pages.
+		let pages = |next: &dyn Fn(&str) -> String| {
+			let (mut since, mut pages) = ("0".to_string(), 0usize);
+			loop {
+				let n = next(&since);
+				pages += 1;
+				if !settled_advances(&since, &n) || pages >= LEAF_DATA_PAGES {
+					return pages;
+				}
+				since = n;
+			}
+		};
+		let seq = |c: &str| c.rsplit(['.', ':']).next().and_then(|q| q.parse::<i64>().ok()).unwrap_or(0);
+		assert_eq!(pages(&|_| "e:5.3".to_string()), 2, "the cursor named again: the second page ends the read");
+		assert_eq!(pages(&|s| if s == "0" { "e:5.3".into() } else { format!("e:5.{}", seq(s) - 1) }), 2, "a cursor behind");
+		assert_eq!(pages(&|s| format!("e:W7:{}", seq(s) + 1)), LEAF_DATA_PAGES, "pages without end");
+		assert_eq!(pages(&|s| if s.starts_with("e:") { "f:1.1".into() } else { "e:1.1".into() }), LEAF_DATA_PAGES,
+			"two epochs in turn without end");
+	}
 }

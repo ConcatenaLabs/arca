@@ -493,6 +493,109 @@ pub fn rebuild_batch(t: &Value) -> Result<Batch, Error> {
 	Ok(batch)
 }
 
+/// A batch the operator published for a round, as one call of `sync` read
+/// it ([`Wallet::trees_read`]). The batch of a round's output never changes:
+/// the round commits to it, and each leaf taken from it is validated against
+/// the round. Its preimages do: the operator publishes each as it releases
+/// the participation it opens, so a read may lack one released since; and a
+/// preimage opens only the leaves whose unlock hash is its hash, whenever it
+/// was read.
+#[derive(Default)]
+pub(crate) struct TreeRead {
+	/// The preimages its leaves carried when it was last read.
+	preimages: Vec<[u8; 32]>,
+	/// The batch rebuilt from a read of it whose signer's record was
+	/// witnessed ([`Wallet::batch_read`]); none while it was read only for a
+	/// preimage ([`Wallet::released_preimage`]).
+	batch: Option<std::sync::Arc<Batch>>,
+}
+
+/// The preimages published tree `t` carries.
+fn tree_preimages(t: &Value) -> Vec<[u8; 32]> {
+	t["leaves"].as_array().into_iter().flatten().filter_map(|l| l["preimage"].as_str().and_then(|p| unhex32(p).ok())).collect()
+}
+
+/// Whether preimage `p` opens the leaves locked to `unlock`.
+fn opens(p: &[u8; 32], unlock: &[u8; 32]) -> bool {
+	sha256::Hash::hash(p).to_byte_array() == *unlock
+}
+
+const SYNC_TREE_CACHE_MAX: usize = 16;
+
+/// Eviction only discards a memoized read; misses still fetch the tree.
+fn bound_tree_cache(cache: &mut std::collections::HashMap<(String, String), TreeRead>, key: &(String, String)) {
+	if cache.len() >= SYNC_TREE_CACHE_MAX && !cache.contains_key(key) {
+		if let Some(old) = cache.keys().next().cloned() {
+			cache.remove(&old);
+		}
+	}
+}
+
+#[test]
+fn sync_tree_cache_is_bounded() {
+	let mut cache = std::collections::HashMap::new();
+	for n in 0..100 {
+		let key = (n.to_string(), "0".to_string());
+		bound_tree_cache(&mut cache, &key);
+		cache.insert(key.clone(), TreeRead::default());
+		assert!(cache.contains_key(&key));
+		assert!(cache.len() <= SYNC_TREE_CACHE_MAX);
+	}
+}
+
+impl Wallet {
+	/// Batch `vout` of round `txid` as the operator publishes it: read, its
+	/// round checked, its signer's record witnessed and the batch rebuilt,
+	/// with the preimages it carried. In a call of `sync` it is read once and
+	/// kept for the rest of the call ([`Self::trees_read`]), unless `fresh`;
+	/// outside one it is read at every ask.
+	pub(crate) fn batch_read(&self, txid: &str, vout: &Value, fresh: bool) -> Result<(std::sync::Arc<Batch>, Vec<[u8; 32]>), Error> {
+		let key = (txid.to_string(), vout.to_string());
+		if !fresh {
+			if let Some(TreeRead { preimages, batch: Some(batch) }) = self.trees_read.borrow().as_ref().and_then(|m| m.get(&key)) {
+				return Ok((batch.clone(), preimages.clone()));
+			}
+		}
+		let tree = self.server.post("tree", &json!({"txid": txid, "vout": vout}))?;
+		if tree["round_txid"].as_str() != Some(txid) {
+			return Err(Error::Refused("the server published the tree of another round".into()));
+		}
+		self.witness_record(&tree["signer_record"], false)?;
+		let preimages = tree_preimages(&tree);
+		let batch = std::sync::Arc::new(rebuild_batch(&tree)?);
+		if let Some(kept) = self.trees_read.borrow_mut().as_mut() {
+			bound_tree_cache(kept, &key);
+			kept.insert(key, TreeRead { preimages: preimages.clone(), batch: Some(batch.clone()) });
+		}
+		Ok((batch, preimages))
+	}
+
+	/// The preimage batch `vout` of round `txid` publishes for the leaves
+	/// locked to `unlock`, if it publishes one: from the read of it this call
+	/// of `sync` kept when that carries it, else from the tree read again, its
+	/// round checked. Nothing else of the tree is taken: the preimage proves
+	/// itself against `unlock`.
+	pub(crate) fn released_preimage(&self, txid: &str, vout: u64, unlock: &[u8; 32]) -> Result<Option<[u8; 32]>, Error> {
+		let key = (txid.to_string(), json!(vout).to_string());
+		let kept = self.trees_read.borrow().as_ref().and_then(|m| m.get(&key))
+			.and_then(|t| t.preimages.iter().copied().find(|p| opens(p, unlock)));
+		if kept.is_some() {
+			return Ok(kept);
+		}
+		let tree = self.server.post("tree", &json!({"txid": txid, "vout": vout}))?;
+		if tree["round_txid"].as_str() != Some(txid) {
+			return Err(Error::Refused("the server published the tree of another round".into()));
+		}
+		let preimages = tree_preimages(&tree);
+		let found = preimages.iter().copied().find(|p| opens(p, unlock));
+		if let Some(kept) = self.trees_read.borrow_mut().as_mut() {
+			bound_tree_cache(kept, &key);
+			kept.entry(key).or_default().preimages = preimages;
+		}
+		Ok(found)
+	}
+}
+
 /// What a published batch is built from: its parameters (the radix read by
 /// a tree alone) and its leaves.
 fn published_parts(t: &Value) -> Result<(TreeParams, Vec<LeafSpec>), Error> {
@@ -2177,8 +2280,12 @@ impl Wallet {
 		let mut offboards: Vec<(OffboardPolicy, u32)> = vec![];
 		// Each batch's published tree, read, witnessed and rebuilt once for
 		// every new leaf it holds: a refresh of many coins has all its new
-		// leaves in one batch, and the tree is the whole batch's.
-		let mut batches: std::collections::HashMap<String, Batch> = std::collections::HashMap::new();
+		// leaves in one batch, and the tree is the whole batch's. In a call of
+		// `sync`, once for every participation in the round too
+		// ([`Self::batch_read`]).
+		let mut batches: std::collections::HashMap<String, std::sync::Arc<Batch>> = std::collections::HashMap::new();
+		// The batch outputs they were read at, as the status names them.
+		let mut vouts: Vec<Value> = vec![];
 		// Whether the wallet itself holds a forfeit it signed, for this
 		// round, of every coin it gives up (as after a forfeit step that
 		// completed before, or a restore that found its own signed
@@ -2209,15 +2316,12 @@ impl Wallet {
 			let nonce = unhex32(w["nonce"].as_str().unwrap_or(""))?;
 			let vout = o["batch_vout"].to_string();
 			if !batches.contains_key(&vout) {
-				let tree = self.server.post("tree", &json!({"txid": round_txid.to_string(), "vout": o["batch_vout"]}))?;
-				if tree["round_txid"].as_str() != Some(&round_txid.to_string()) {
-					return Err(Error::Refused("the server published the tree of another round".into()));
-				}
-				self.witness_record(&tree["signer_record"], false)?;
-				preimages.extend(tree["leaves"].as_array().into_iter().flatten().filter_map(|l| l["preimage"].as_str().and_then(|p| unhex32(p).ok())));
-				batches.insert(vout.clone(), rebuild_batch(&tree)?);
+				let (batch, published) = self.batch_read(&rtx, &o["batch_vout"], false)?;
+				preimages.extend(published);
+				batches.insert(vout.clone(), batch);
+				vouts.push(o["batch_vout"].clone());
 			}
-			let batch = &batches[&vout];
+			let batch: &Batch = &batches[&vout];
 			let index = o["leaf_index"].as_u64().ok_or_else(|| Error::Parse("no leaf_index".into()))? as usize;
 			if index >= batch.len() {
 				return Err(Error::Refused("the server names a leaf the published batch does not have".into()));
@@ -2328,6 +2432,15 @@ impl Wallet {
 			return Err(Error::Refused("the participation has no new leaf".into()));
 		}
 		if !short.is_empty() {
+			// A batch kept for this call of `sync` carries the preimages the
+			// operator had released when it was read: when none opens these
+			// new leaves, each batch is read again, as the operator publishes
+			// it now.
+			if self.trees_read.borrow().is_some() && !preimages.iter().any(|p| opens(p, &unlock_hash)) {
+				for v in &vouts {
+					preimages.extend(self.batch_read(&rtx, v, true)?.1);
+				}
+			}
 			return self.take_unsigned(pid, &round_txid, &round, &news, &claim_leaf, &preimages, &unlock_hash, &offboards, &short, now);
 		}
 		// Every forfeit's refund must run out before the new leaves' exit
@@ -2617,16 +2730,9 @@ impl Wallet {
 			// An offboard pays the chain and sits in no batch: no tree of its
 			// carries the preimage, and asking for one with no vout is refused.
 			let Some(vout) = o["batch_vout"].as_u64() else { continue };
-			let tree = self.server.post("tree", &json!({"txid": round, "vout": vout}))?;
-			if tree["round_txid"].as_str() != Some(round.as_str()) {
-				return Err(Error::Refused("the server published the tree of another round".into()));
-			}
-			for l in tree["leaves"].as_array().cloned().unwrap_or_default() {
-				let Some(p) = l["preimage"].as_str().and_then(|p| unhex32(p).ok()) else { continue };
-				if sha256::Hash::hash(&p).to_byte_array() == unlock {
-					preimage = Some(p);
-				}
-			}
+			// From the tree read for another participation of the round in
+			// this call of `sync` when that read carries it.
+			preimage = self.released_preimage(&round, vout, &unlock)?;
 			if preimage.is_some() {
 				break;
 			}
@@ -3900,5 +4006,139 @@ mod tests {
 		assert!(fee > 2_000_000);
 		assert!(!fee_within(fee, 2_000_000, DEFAULT_MAX_FEE_PPM));
 		assert!(2_000_000u64.checked_sub(fee).is_none());
+	}
+
+	/// The tree of round 58140a07… as the testnet's operator published it,
+	/// its signer's record without the signer's signature (no test wallet's
+	/// signer made it), and the round's txid.
+	fn published_tree() -> (Value, String) {
+		let mut t: Value = serde_json::from_str(include_str!("testdata/round_58140a07_batch0.json")).unwrap();
+		t["signer_record"].as_object_mut().unwrap().remove("signature");
+		let txid = t["round_txid"].as_str().unwrap().to_string();
+		(t, txid)
+	}
+
+	/// How many times the operator was asked for a tree, of the requests it
+	/// answered (`asked`).
+	fn trees_asked(asked: &std::sync::Mutex<Vec<String>>) -> usize {
+		asked.lock().unwrap().iter().filter(|p| p.as_str() == "/v1/tree").count()
+	}
+
+	/// Each leaf of `batch`, as its record encodes it.
+	fn records(batch: &Batch) -> Vec<Vec<u8>> {
+		(0..batch.len()).map(|i| NewRecord::of(batch, i).to_bytes().unwrap()).collect()
+	}
+
+	/// A call of `sync` reads, witnesses and rebuilds a round's batch once
+	/// for all the participations in the round, and outside one at every ask
+	/// (arca #946: a refresh of hundreds of coins in one round read and
+	/// rebuilt the round's whole tree once for each of its participations,
+	/// minutes a `sync`, and half an hour of the catch-up scenario). A read
+	/// again on purpose (`fresh`) asks the operator again; a tree of another
+	/// round is refused, and nothing of it is kept.
+	#[test]
+	fn a_rounds_batch_is_read_once_a_call_of_sync_and_at_every_ask_outside_one() {
+		let (t, txid) = published_tree();
+		let built = records(&rebuild_batch(&t).unwrap());
+		let (url, asked) = super::super::wallet::operator_counting(t.clone());
+		let w = super::super::wallet::wallet_for_tests(&url);
+		let vout = json!(0);
+		// Outside a call of `sync`: read at every ask, nothing kept.
+		for n in 1..=2 {
+			let (batch, preimages) = w.batch_read(&txid, &vout, false).unwrap();
+			assert_eq!(records(&batch), built);
+			assert_eq!(preimages, tree_preimages(&t));
+			assert_eq!(trees_asked(&asked), n);
+		}
+		assert!(w.trees_read.borrow().is_none());
+		// In a call of `sync`, which keeps the reads for the call: the batch
+		// of a round of a hundred participations is read once.
+		*w.trees_read.borrow_mut() = Some(Default::default());
+		for _ in 0..100 {
+			let (batch, preimages) = w.batch_read(&txid, &vout, false).unwrap();
+			assert_eq!(records(&batch), built);
+			assert_eq!(preimages, tree_preimages(&t));
+		}
+		assert_eq!(trees_asked(&asked), 3, "one read for the call");
+		w.batch_read(&txid, &vout, true).unwrap();
+		assert_eq!(trees_asked(&asked), 4, "a read again on purpose");
+		w.batch_read(&txid, &vout, false).unwrap();
+		assert_eq!(trees_asked(&asked), 4, "and kept");
+		// Another batch of the round is read for itself.
+		w.batch_read(&txid, &json!(1), false).unwrap();
+		assert_eq!(trees_asked(&asked), 5);
+		// The tree served is of another round than the one asked.
+		let other = "11".repeat(32);
+		for n in 1..=2 {
+			match w.batch_read(&other, &vout, false) {
+				Err(Error::Refused(m)) => assert!(m.contains("another round"), "{}", m),
+				r => panic!("a tree of another round taken: {:?}", r.map(|_| ())),
+			}
+			assert_eq!(trees_asked(&asked), 5 + n, "nothing kept of a refused read");
+		}
+	}
+
+	/// A participation the operator released takes its preimage from the
+	/// round's tree as read for another participation in the same call of
+	/// `sync` when that read carries it, and reads the tree again when it
+	/// does not (it was read before the operator released this one): a kept
+	/// read never hides a preimage the operator publishes now, and lends
+	/// none that does not open the leaves. Outside a call of `sync` the tree
+	/// is read at every ask.
+	#[test]
+	fn a_released_preimage_comes_from_a_kept_read_that_carries_it_or_a_read_again() {
+		let (t, txid) = published_tree();
+		let preimage = unhex32(t["leaves"][0]["preimage"].as_str().unwrap()).unwrap();
+		let unlock = sha256::Hash::hash(&preimage).to_byte_array();
+		assert_eq!(hex(&unlock), t["leaves"][0]["unlock_hash"].as_str().unwrap(), "the published leaf's own unlock hash");
+		let (url, asked) = super::super::wallet::operator_counting(t.clone());
+		let w = super::super::wallet::wallet_for_tests(&url);
+		*w.trees_read.borrow_mut() = Some(Default::default());
+		// Kept from a read before the operator released this participation:
+		// another's preimage alone.
+		w.trees_read.borrow_mut().as_mut().unwrap().insert((txid.clone(), "0".into()), TreeRead { preimages: vec![[7; 32]], batch: None });
+		assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+		assert_eq!(trees_asked(&asked), 1, "read again: the kept read lacks it");
+		assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+		assert_eq!(trees_asked(&asked), 1, "the read kept now carries it");
+		// A read for a preimage alone is neither witnessed nor rebuilt: the
+		// batch is read for the forfeits all the same, then kept.
+		w.batch_read(&txid, &json!(0), false).unwrap();
+		w.batch_read(&txid, &json!(0), false).unwrap();
+		assert_eq!(trees_asked(&asked), 2);
+		assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+		assert_eq!(trees_asked(&asked), 2);
+		// Leaves no published preimage opens: read again at every ask, and
+		// nothing taken.
+		for n in 1..=2 {
+			assert_eq!(w.released_preimage(&txid, 0, &[9; 32]).unwrap(), None);
+			assert_eq!(trees_asked(&asked), 2 + n);
+		}
+		assert!(matches!(w.released_preimage(&"11".repeat(32), 0, &unlock), Err(Error::Refused(m)) if m.contains("another round")));
+		// A full cache must still resolve a missing tree and stay bounded.
+		*w.trees_read.borrow_mut() = Some((0..SYNC_TREE_CACHE_MAX)
+			.map(|n| ((format!("old-{n}"), "0".into()), TreeRead::default())).collect());
+		assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+		assert_eq!(w.trees_read.borrow().as_ref().unwrap().len(), SYNC_TREE_CACHE_MAX);
+		// Outside a call of `sync`: read at every ask.
+		*w.trees_read.borrow_mut() = None;
+		let before = trees_asked(&asked);
+		for n in 1..=2 {
+			assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+			assert_eq!(trees_asked(&asked), before + n);
+		}
+	}
+
+	/// A call of `sync` keeps no read of a batch past its end, however it
+	/// ended (here, an operator and a node it cannot reach): the next call,
+	/// the next slice of the same pass, or another command reads the batch
+	/// again.
+	#[test]
+	fn a_call_of_sync_keeps_no_read_of_a_batch_past_its_end() {
+		let mut w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
+		w.witness_patience = std::time::Duration::ZERO;
+		*w.trees_read.borrow_mut() = Some([(("aa".repeat(32), "0".to_string()), TreeRead::default())].into_iter().collect());
+		let _ = w.sync_parts(false, false);
+		assert!(w.trees_read.borrow().is_none());
 	}
 }

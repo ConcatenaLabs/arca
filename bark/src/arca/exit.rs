@@ -2257,14 +2257,11 @@ impl Wallet {
 	/// restore's history ([`Self::restore_history`]): the sync that ends a
 	/// restore, which leaves the history to the syncs after it.
 	pub(crate) fn sync_with(&mut self, catch_up: bool, deposits: bool, history: bool, budget_ms: Option<u64>) -> Result<Value, Error> {
-		self.statuses_read.borrow_mut().clear();
-		self.pass_works(false);
-		let out = self.sync_slice(catch_up, deposits, history, budget_ms);
-		// The pass's work with the operator ends with the call, and with it
-		// what stopped it, if a witness failed while it ran.
-		self.pass_works(false);
-		self.statuses_read.borrow_mut().clear();
-		out
+		let guard = SyncGuard(self);
+		guard.0.statuses_read.borrow_mut().clear();
+		*guard.0.trees_read.borrow_mut() = Some(Default::default());
+		guard.0.pass_works(false);
+		guard.0.sync_slice(catch_up, deposits, history, budget_ms)
 	}
 
 	/// Whether a step of `sync` works with the operator now: the pass's
@@ -2860,4 +2857,26 @@ impl Steps {
 	pub(crate) fn done(self) -> Value {
 		Value::Object(self.out)
 	}
+}
+
+struct SyncGuard<'a>(&'a mut Wallet);
+impl Drop for SyncGuard<'_> {
+	fn drop(&mut self) {
+		*self.0.trees_read.borrow_mut() = None;
+		self.0.statuses_read.borrow_mut().clear();
+		self.0.pass_works(false);
+	}
+}
+#[test]
+fn sync_guard_clears_caches_on_unwind() {
+	let mut wallet = super::wallet::wallet_for_tests("http://127.0.0.1:1");
+	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let guard = SyncGuard(&mut wallet);
+		*guard.0.trees_read.borrow_mut() = Some(Default::default());
+		guard.0.statuses_read.borrow_mut().insert("test".into(), Value::Null);
+		panic!("sync interrupted");
+	}));
+	assert!(result.is_err());
+	assert!(wallet.trees_read.borrow().is_none());
+	assert!(wallet.statuses_read.borrow().is_empty());
 }
