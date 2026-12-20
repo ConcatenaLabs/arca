@@ -352,7 +352,14 @@ and its exit is never barred; a `swap_cancel` that meets such a coin cancels the
 acceptance without a respend. A `swap_cancel` whose respend went unanswered
 never calls the acceptance cancelled until the operator has answered it: the
 next one posts the respend again and answers `cancelled`, `done`, or, while
-the operator cannot be reached, `cancelled: false` with `unknown: true`.
+the operator cannot be reached, `cancelled: false` with `unknown: true`. Nor
+does a `swap_cancel` while what the swap pays the wallet is pending (the
+maker's completion recorded and not co-signed yet, or co-signed and its coin
+not taken yet, as while it waits in the mailbox for the operator's keepers'
+acknowledgements): it answers
+`cancelled: false` with `unknown: true` and `pending` (the coins the swap pays,
+as `mailbox` lists them), frees nothing, and never calls the wallet's coins in
+it spent elsewhere; a cancel after the coin comes answers `done`.
 
 `quote` is the refresh fee, coin by coin, that `participate` would pay; the page
 shows it, and `participate` goes ahead only when `shown` equals the fees it
