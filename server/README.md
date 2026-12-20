@@ -3314,8 +3314,8 @@ distinct batch it names, as many as asking each alone takes; a
 the overall budget holds fewer tokens than that (a burst set smaller, or a
 budget spent in part) takes what it holds and reads only the batches or ids
 those pay for, the rest left out of its answer and asked again; it is
-refused (429) only when the budget holds less than one token, what one item
-takes (a `tree` asked alone is refused then too). What the items an answer
+refused (429) only when a single-item read would be refused (less than one
+token available, or the source table at capacity). What the items an answer
 leaves out unread would have taken is given back.
 The witness's overall budget is set well
 under what the signer answers: it keeps the signature of every head it made
