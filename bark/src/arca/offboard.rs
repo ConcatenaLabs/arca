@@ -151,6 +151,15 @@ pub(crate) fn whole_amount(schedule: &Value, total: u64, refresh: u64, margin: u
 	Some((a, total - a))
 }
 
+/// The least coins must hold for [`whole_amount`] of them to pay `min`,
+/// the operator's smallest output (an atom at least), at refresh fees
+/// `refresh` and margin `margin`: that output, the offboard's fee on it by
+/// `schedule`, and the rest. `None` when it overflows `u64`.
+pub(crate) fn least_whole(schedule: &Value, min: u64, refresh: u64, margin: u64) -> Option<u64> {
+	let min = min.max(1);
+	min.checked_add(refresh)?.checked_add(offboard_fee(schedule, min))?.checked_add(margin)
+}
+
 fn parse_outpoint(s: &str) -> Result<OutPoint, Error> {
 	let (t, v) = s.split_once(':').ok_or_else(|| Error::Store(format!("an outpoint {:?}", s)))?;
 	Ok(OutPoint::new(Txid::from_str(t).map_err(|e| Error::Store(e.to_string()))?,
@@ -461,15 +470,18 @@ impl Wallet {
 
 	/// Channel coins of `asset` waiting on finality, another device's round,
 	/// or a settle-first refresh that an offboard cannot give up directly
-	/// yet, formatted for [`Self::settle_first_of`].
+	/// yet, formatted for [`Self::settle_first_of`]. None given up in a
+	/// refresh whose round the wallet refused ([`Self::in_refused_rounds`]):
+	/// no round brings it back, so `settle_first` leaves it.
 	fn pending_channels_for_offboard(&self, asset: AssetId, now: u32) -> Result<Vec<(String, u64, &'static str)>, Error> {
 		let elsewhere = self.spent_elsewhere()?;
 		let planned = self.planned_coins()?;
 		let settling = self.settle_asked()?;
+		let refused = self.in_refused_rounds()?;
 		let mut out = vec![];
 		for row in self.store.coins_in_states(&["live", "pending", "given"])?.into_iter().filter(|c| c.asset == asset.to_string()) {
 			let Some(worth) = self.channel_worth(&row)? else { continue };
-			if worth == 0 || planned.contains(&row.leaf_id) {
+			if worth == 0 || planned.contains(&row.leaf_id) || refused.contains_key(&row.leaf_id) {
 				continue;
 			}
 			if self.pay_from.borrow().as_ref().is_some_and(|named| !named.contains(&row.leaf_id)) {
@@ -503,9 +515,15 @@ impl Wallet {
 
 	/// The named coins of `asset`, each a live coin (plain or channel) the
 	/// wallet can give up now, with their refresh fees. A named coin a round
-	/// must refresh or finalize first is [`Error::SettleFirst`] naming it; any
-	/// other is refused, named.
-	fn named_coins(&self, info: &Value, asset: AssetId, ids: &[String], schedule: &Value, now: u32) -> Result<(Vec<OffboardCoin>, u64), Error> {
+	/// must refresh or finalize first is [`Error::SettleFirst`] naming it,
+	/// when what each such coin's round brings back ([`Self::arriving_of`])
+	/// and the live ones together hold what their whole offboard takes at
+	/// least ([`least_whole`], `margin` its output's); any other is refused,
+	/// named, as are the named coins when a round would bring back too little
+	/// of them, or none of one of them.
+	fn named_coins(&self, info: &Value, asset: AssetId, ids: &[String], schedule: &Value, now: u32, margin: u64)
+		-> Result<(Vec<OffboardCoin>, u64), Error>
+	{
 		if ids.is_empty() {
 			return Err(Error::Refused("an offboard of named coins names none".into()));
 		}
@@ -520,6 +538,7 @@ impl Wallet {
 		let elsewhere = self.spent_elsewhere()?;
 		let planned = self.planned_coins()?;
 		let settling = self.settle_asked()?;
+		let refused = self.in_refused_rounds()?;
 		let mut chosen = vec![];
 		let mut first = vec![];
 		let mut refresh = 0u64;
@@ -527,6 +546,13 @@ impl Wallet {
 			// A coin settled first is named by its old id: the coin its
 			// refresh made goes in its place.
 			let id = &self.successor(named)?.unwrap_or_else(|| named.clone());
+			// Given up in a refresh whose round the wallet refused, a channel
+			// coin too: no round brings it back, so no settle makes it one to
+			// move.
+			if let Some(round) = refused.get(id) {
+				return Err(Error::Refused(format!("coin {} is given up in a refresh whose round {} the wallet refused: no round brings it \
+					back; it is live again once the operator voids that refresh or lets it expire", named, round)));
+			}
 			if let Some(k) = can.iter().position(|c| &c.row.leaf_id == id) {
 				let c = can.swap_remove(k);
 				let (record, held) = self.held(&c.row)?;
@@ -620,15 +646,35 @@ impl Wallet {
 			return Err(Error::Refused(format!("coin {} is not a live coin of asset {} the wallet can give up now", named, asset)));
 		}
 		if !first.is_empty() {
-			let more = first.iter().try_fold(0u64, |acc, (_, v, _)| acc.checked_add(*v))
-				.ok_or_else(|| Error::Refused("the named coins' total overflows u64".into()))?;
-			let live = chosen.iter().try_fold(0u64, |acc, c| acc.checked_add(c.value))
-				.ok_or_else(|| Error::Refused("the named coins' total overflows u64".into()))?;
-			let need = live.checked_add(more)
-				.ok_or_else(|| Error::Refused("the named coins' total overflows u64".into()))?;
-			if let Some(e) = self.settle_first_of(asset, live, need, first) {
-				return Err(e);
+			let overflow = || Error::Refused("the named coins' total overflows u64".into());
+			let live = chosen.iter().try_fold(0u64, |acc, c| acc.checked_add(c.value)).ok_or_else(overflow)?;
+			// Once settled, each is given up again in the offboard, at a
+			// refresh fee of at most the full one on what it is named at:
+			// what a round makes of it is worth no more, and a coin a round
+			// makes is asked the full fee.
+			let later = first.iter().try_fold(0u64, |acc, (_, v, _)| acc.checked_add(refresh_fee(schedule, *v, u32::MAX, now)))
+				.ok_or_else(overflow)?;
+			let refresh_all = refresh.checked_add(later).ok_or_else(overflow)?;
+			let min = Self::min_leaf(info, asset)?;
+			let need = least_whole(schedule, min, refresh_all, margin).ok_or_else(overflow)?;
+			// Each counted at what its round brings back: one no round makes
+			// the wallet's to move (its refresh refused, or given up in a
+			// participation that brings none of it back) is not counted, and
+			// the named coins are not moved whole without it.
+			let names: Vec<String> = first.iter().map(|(l, ..)| l.clone()).collect();
+			let (arriving, giving) = self.arriving_of(asset, first)?;
+			let lost: Vec<&str> = names.iter().filter(|l| !arriving.iter().any(|(a, ..)| a == *l)).map(String::as_str).collect();
+			if !lost.is_empty() {
+				return Err(Error::Refused(format!("coin(s) {} of asset {} named: no round makes them the wallet's to move as they stand \
+					(a refresh of them is refused now, or they are given up in a participation that brings none of them back); nothing \
+					was signed", lost.join(", "), asset)));
 			}
+			let more = arriving.iter().try_fold(0u64, |acc, (_, v, _)| acc.checked_add(*v)).ok_or_else(overflow)?;
+			let short = Error::Refused(format!("the named coins of asset {} hold {} the wallet can give up now, and {} more once a round \
+				has settled the rest ({}), each at what its round brings back: short of the {} their whole offboard takes at least (the \
+				operator's smallest output of {}, refresh {}, offboard {}, unlock margin {}); nothing was signed", asset, live, more,
+				names.join(", "), need, min, refresh_all, offboard_fee(schedule, min), margin));
+			return Err(self.settle_first_counted(asset, live, need, arriving, giving).unwrap_or(short));
 		}
 		Ok((chosen, refresh))
 	}
@@ -644,7 +690,7 @@ impl Wallet {
 				// The whole of the named coins, less the fee: no change, and
 				// no other coin of the wallet's touched.
 				let margin = self.offboard_margin(info, asset, script)?;
-				let (chosen, refresh) = self.named_coins(info, asset, ids, &schedule, now)?;
+				let (chosen, refresh) = self.named_coins(info, asset, ids, &schedule, now, margin)?;
 				let total = chosen.iter().try_fold(0u64, |acc, c| acc.checked_add(c.value))
 					.ok_or_else(|| Error::Refused("the named coins' total overflows u64".into()))?;
 				let (amount, fee) = whole_amount(&schedule, total, refresh, margin).ok_or_else(|| Error::Refused(format!("the named coins \
@@ -2341,6 +2387,173 @@ mod test {
 			assert!(msg.contains(&ch_unfinal.leaf_id) && msg.contains("not final"), "too_many_coins must mention skipped non-final channel: {}", msg);
 			let _ = std::fs::remove_dir_all(&dir);
 		}
+	}
+
+	/// arca #879: a channel coin given up in a refresh a settle asked for,
+	/// whose round the wallet refused in its forfeit step and could not
+	/// decline, is no coin an offboard waits for. Before the refusal an
+	/// offboard its owner share covers waits for it (`SettleFirst`); after,
+	/// the same offboard is refused, never told to wait for a round that
+	/// brings nothing back, naming it is refused with the round, and it is
+	/// not counted as arriving. When the operator gives its coins back on a
+	/// withdrawal, the refused round's mark goes with the participation.
+	#[test]
+	fn a_refused_rounds_channel_refresh_is_never_waited_for_by_an_offboard() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[29; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[30; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let script = offboard_test_script();
+		let expiry = TEST_NOW + 20 * 86_400;
+
+		let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 87, 2_000_000, 1_500_000, expiry, "given");
+		let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+		let info = mock_info(genesis, asset, op);
+		let mut cs = HashMap::new();
+		cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, None, 0, false));
+		let state = Arc::new(MockServerState { channel_states: Mutex::new(cs), ..Default::default() });
+		let server = mock_offboard_server(info, genesis, op_key, state.clone());
+		let (dir, mut w) = open_test_wallet("refused-round-ch", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+		let pid = hex(&[0x79; 32]);
+		let pbody = json!({"inputs": [{"leaf_id": ch.leaf_id}], "outputs": [{"leaf": {"asset": asset.to_string()}}]});
+		w.store.put_participation(&pid, &pbody.to_string(), &json!([ch.leaf_id]).to_string(), "[]").unwrap();
+		w.store.set_participation(&pid, "pending", None, None).unwrap();
+		w.store.set_coin_state(&ch.leaf_id, "given", &format!("participation {}", pid)).unwrap();
+		w.keep_settling(std::slice::from_ref(&ch.leaf_id)).unwrap();
+		let named = vec![(ch.leaf_id.clone(), 500_000u64, "given up in a round of the wallet's own that settles it")];
+
+		// Its refresh waits for a round: an offboard its owner share covers
+		// waits for it.
+		let before = w.offboard_quote(asset, 400_000, &script, None).unwrap_err();
+		assert!(matches!(before, Error::SettleFirst { ref coins, .. } if coins == std::slice::from_ref(&ch.leaf_id)), "{:?}", before);
+
+		// The wallet refuses that refresh's round, by an operator that takes
+		// no decline: the coin stays given up, and no round brings it back.
+		let round = hex(&[0x97; 32]);
+		let r = w.refused_round(&pid, &json!({"state": "issued", "round": {"txid": round}}), std::slice::from_ref(&ch.leaf_id),
+			Error::Refused("the operator's round fails the wallet's checks".into())).unwrap();
+		assert!(r.get("declined").is_none(), "nothing declined: {}", r);
+		assert_eq!(w.in_refused_rounds().unwrap().get(&ch.leaf_id), Some(&round));
+		assert_eq!(w.store.coin(&ch.leaf_id).unwrap().unwrap().state, "given");
+
+		let after = w.offboard_quote(asset, 400_000, &script, None).unwrap_err();
+		assert!(matches!(after, Error::Refused(_)), "a refused round's channel coin is waited for: {:?}", after);
+		let ids = vec![ch.leaf_id.clone()];
+		let e_named = w.offboard_quote_of(asset, OffboardOf::Coins(&ids), &script, None).unwrap_err();
+		assert!(matches!(e_named, Error::Refused(ref m) if m.contains(&ch.leaf_id) && m.contains(&round) && m.contains("the wallet refused")),
+			"{:?}", e_named);
+		let (counted, giving) = w.arriving_of(asset, named.clone()).unwrap();
+		assert!(counted.is_empty() && giving == 0, "{:?}", counted);
+		assert!(w.settle_first_of(asset, 0, 1, named).is_none());
+
+		// The operator gives the coin back on a withdrawal: live again, and
+		// the round's mark is gone, not left behind in the store.
+		let key = super::super::round::round_refused_key(&pid);
+		assert_eq!(w.store.meta(&key).unwrap(), Some(round.clone()));
+		let back = w.withdraw_participation(&pid).unwrap();
+		assert_eq!(back["state"], json!("void"), "{}", back);
+		assert_eq!(state.withdraw_calls.load(Ordering::SeqCst), 1);
+		assert_eq!(w.store.coin(&ch.leaf_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.meta(&key).unwrap(), None, "the refused round's mark outlives the participation");
+		assert!(w.in_refused_rounds().unwrap().is_empty());
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// arca #879: an offboard of named coins, one of them given up in a
+	/// refresh a settle asked for whose round waits, under a positive refresh
+	/// fee. That coin is counted at what its round brings back (its value
+	/// less the fee), never its value, against what the whole offboard of
+	/// the named coins takes at least once settled (the operator's smallest
+	/// output, its offboard fee, its margin, and each coin's refresh fee in
+	/// it): the offboard waits for the round (`SettleFirst`) when that
+	/// covers it, to the atom, and is refused when the fees leave too little,
+	/// as it is when a named coin's round brings none of it back. Named
+	/// coins are never dropped from the offboard in silence.
+	#[test]
+	fn a_named_coin_offboard_waits_for_what_its_round_brings_back_under_a_refresh_fee() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[31; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[32; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let script = offboard_test_script();
+
+		let (live_row, live_tx) = make_plain_board(&keys, op, genesis, asset, 91, 300_000, "live");
+		let (given_row, given_tx) = make_plain_board(&keys, op, genesis, asset, 92, 400_000, "given");
+		let (exact_row, exact_tx) = make_plain_board(&keys, op, genesis, asset, 93, 50_000, "given");
+		let (short_row, short_tx) = make_plain_board(&keys, op, genesis, asset, 94, 50_000, "given");
+		let (gone_row, gone_tx) = make_plain_board(&keys, op, genesis, asset, 95, 50_000, "given");
+		let (node, _) = mock_offboard_node(vec![live_tx, given_tx, exact_tx, short_tx, gone_tx], vec![], asset);
+		let info = mock_info(genesis, asset, op);
+		let state = Arc::new(MockServerState::default());
+		let server = mock_offboard_server(info.clone(), genesis, op_key, state.clone());
+		let rows = [live_row.clone(), given_row.clone(), exact_row.clone(), short_row.clone(), gone_row.clone()];
+		let (dir, mut w) = open_test_wallet("named-refresh-fee", &server, &node, genesis, op, Some(100_000), &rows);
+		let schedule = schedule_of(&info, asset);
+		let now = w.now().unwrap().to_consensus_u32();
+		let margin = w.offboard_margin(&info, asset, &script).unwrap();
+		let min = Wallet::min_leaf(&info, asset).unwrap();
+		// What the whole offboard of one such coin alone takes at least once
+		// settled: its refresh fee in it is at most the full fee on its value.
+		let need = least_whole(&schedule, min, refresh_fee(&schedule, 50_000, u32::MAX, now), margin).unwrap();
+		assert!(need > min + margin, "the offboard's fees count: {}", need);
+
+		// Each given up in a refresh of its own that waits for a round, a
+		// settle asking for it: what it wants back is `wants`.
+		let give_up = |w: &Wallet, row: &CoinRow, tag: u8, out: Value| {
+			let pid = hex(&[tag; 32]);
+			let body = json!({"inputs": [{"leaf_id": row.leaf_id}], "outputs": [out]});
+			w.store.put_participation(&pid, &body.to_string(), &json!([row.leaf_id]).to_string(), "[]").unwrap();
+			w.store.set_participation(&pid, "pending", None, None).unwrap();
+			w.store.set_coin_state(&row.leaf_id, "given", &format!("participation {}", pid)).unwrap();
+		};
+		let leaf = |v: u64| json!({"leaf": {"asset": asset.to_string(), "value": v.to_string()}});
+		let fee = refresh_fee(&schedule, 400_000, given_row.expiry, now);
+		assert!(fee > 0, "a positive refresh fee");
+		let net = 400_000 - fee;
+		give_up(&w, &given_row, 0xa1, leaf(net));
+		give_up(&w, &exact_row, 0xa2, leaf(need));
+		give_up(&w, &short_row, 0xa3, leaf(need - 1));
+		// Given up in an offboard: its round brings none of it back.
+		give_up(&w, &gone_row, 0xa4, json!({"offboard": {"asset": asset.to_string(), "value": "49000"}}));
+		w.keep_settling(&[given_row.leaf_id.clone(), exact_row.leaf_id.clone(), short_row.leaf_id.clone(), gone_row.leaf_id.clone()])
+			.unwrap();
+
+		// The given coin alone, and with a live one: the offboard waits for
+		// its round, counting it at its value less the fee.
+		for (named, live) in [(vec![given_row.leaf_id.clone()], 0u64), (vec![live_row.leaf_id.clone(), given_row.leaf_id.clone()], 300_000)] {
+			match w.offboard_quote_of(asset, OffboardOf::Coins(&named), &script, None).unwrap_err() {
+				Error::SettleFirst { coins, message, .. } => {
+					assert_eq!(coins, vec![given_row.leaf_id.clone()], "{}", message);
+					assert!(message.contains(&format!("hold {}, short of", live)), "{}", message);
+					assert!(message.contains(&format!("{} more are given up in a round of the wallet's own that settles it", net)), "{}",
+						message);
+				},
+				other => panic!("{:?}: expected settle_first, got {:?}", named, other),
+			}
+		}
+		// What its round brings back covers the whole offboard to the atom:
+		// it waits; an atom short, it is refused, saying why.
+		let exact = vec![exact_row.leaf_id.clone()];
+		match w.offboard_quote_of(asset, OffboardOf::Coins(&exact), &script, None).unwrap_err() {
+			Error::SettleFirst { coins, .. } => assert_eq!(coins, exact),
+			other => panic!("expected settle_first, got {:?}", other),
+		}
+		let short = vec![short_row.leaf_id.clone()];
+		let e = w.offboard_quote_of(asset, OffboardOf::Coins(&short), &script, None).unwrap_err();
+		assert!(matches!(e, Error::Refused(ref m) if m.contains(&format!("{} more once a round", need - 1))
+			&& m.contains(&format!("short of the {} their whole offboard takes at least", need)) && m.contains(&short_row.leaf_id)), "{:?}", e);
+		// A coin no round brings back is refused, named, never left out.
+		let gone = vec![live_row.leaf_id.clone(), gone_row.leaf_id.clone()];
+		let e = w.offboard_quote_of(asset, OffboardOf::Coins(&gone), &script, None).unwrap_err();
+		assert!(matches!(e, Error::Refused(ref m) if m.contains(&gone_row.leaf_id) && m.contains("no round makes them")), "{:?}", e);
+		assert!(state.submitted.lock().unwrap().is_empty(), "nothing was submitted");
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	/// The amount of a whole move: the fee is the schedule's, or one atom

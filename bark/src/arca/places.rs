@@ -233,6 +233,10 @@ struct Sorted {
 	/// elsewhere ([`Wallet::spent_elsewhere`]), when one is waiting: such a
 	/// coin waits for no round of this store's, only for its hold to end.
 	held_left: Option<u64>,
+	/// Each coin given up in a refresh whose round the wallet refused
+	/// ([`Wallet::in_refused_rounds`]), with that round: it waits for no
+	/// round, and is counted in no wait.
+	refused: Vec<(String, String)>,
 }
 
 /// What [`Wallet::final_within`] answers: the most seconds a round still
@@ -743,7 +747,9 @@ impl Wallet {
 	/// spent yet: their round not final, or final with the operator's
 	/// preimage for them still to come. One the wallet no longer holds and
 	/// whose round left it coins it can spend is through (`done`); one the
-	/// operator would not take now stays live, with why (`left`). Asked again
+	/// operator would not take now stays live, with why (`left`), and one
+	/// given up in a refresh whose round the wallet refused is left too, with
+	/// why: no round brings it back, and no wait counts it. Asked again
 	/// it gives up nothing twice, so a program asks it again while it waits.
 	/// `ready` once nothing named is settling or waiting: the spend can be
 	/// asked again, and pays. While not ready, `final_in_seconds` is the
@@ -787,7 +793,9 @@ impl Wallet {
 		} else if let Some(a) = asset {
 			let mut ids: Vec<String> = self.round_first(&info, a, Spend::Pay, super::pay::depth_limit(&info), super::pay::Reads::ALL)?.into_iter().map(|(l, ..)| l).collect();
 			// And every coin of it the wallet's own rounds hold now (given up in a
-			// refresh, or not final yet), which a spend waits for as it is.
+			// refresh, or not final yet), which a spend waits for as it is (one
+			// given up in a refresh whose round the wallet refused is left,
+			// saying why: [`Self::sorted`]).
 			for c in self.store.coins_in_states(&["given", "pending"])? {
 				// A board the operator holds lost waits for no round.
 				let lost_board = c.kind == "board" && c.note.contains(super::wallet::BOARD_LOST);
@@ -799,8 +807,12 @@ impl Wallet {
 		} else {
 			return Err(Error::Parse("name the coins to settle, or the asset".into()));
 		};
-		let Sorted { give, waiting, done, mut rounds, held_left } = self.sorted(ids)?;
-		let mut left = vec![];
+		let Sorted { give, waiting, done, mut rounds, held_left, refused } = self.sorted(ids)?;
+		// A coin of a refresh whose round the wallet refused waits for no
+		// round: it is the wallet's again once the operator gives it back.
+		let mut left: Vec<Value> = refused.into_iter().map(|(id, round)| json!({"leaf_id": id, "why": format!("given up in a refresh \
+			whose round {} the wallet refused: no round brings it back; it is live again once the operator voids that refresh or lets \
+			it expire, and goes into a round anew then", round)})).collect();
 		let mut settling = vec![];
 		// With `spread`, each asset on its own, so each is cut by its own
 		// plan; else all together.
@@ -913,11 +925,19 @@ impl Wallet {
 		let elsewhere = self.spent_elsewhere_until()?;
 		let now = if elsewhere.is_empty() { 0 } else { self.now()?.to_consensus_u32() };
 		let mut held_left: Option<u64> = None;
+		let refused_rounds = self.in_refused_rounds()?;
+		let mut refused = vec![];
 		for id in ids {
 			let Some(c) = self.store.coin(&id)? else {
 				done.push(id);
 				continue;
 			};
+			// Given up in a refresh whose round the wallet refused: no round
+			// brings it back, so it waits for none.
+			if let Some(round) = refused_rounds.get(&id) {
+				refused.push((id, round.clone()));
+				continue;
+			}
 			// Another store's round spends it: never given up here; it waits
 			// for that round, which this store learns of only once a
 			// catch-up finds it released, or for its hold to end, whichever
@@ -962,7 +982,7 @@ impl Wallet {
 				_ => done.push(id),
 			}
 		}
-		Ok(Sorted { give, waiting, done, rounds, held_left })
+		Ok(Sorted { give, waiting, done, rounds, held_left, refused })
 	}
 
 	/// The wait of `rounds` together: the round furthest from done names the
