@@ -1033,33 +1033,42 @@ impl Wallet {
 	/// it refuses (above the wallet's fee bound, past its exit deadline)
 	/// holds back no other. Their refresh is the wallet's own, so a payment
 	/// that needs them takes it back while it waits, as any. Answers what it
-	/// gave up (0 when none, or with no limit set).
-	pub(crate) fn settle_proceeds(&mut self, asset: AssetId, named: &[String]) -> Result<u64, Error> {
+	/// gave up (0 when none, or with no limit set) and each coin it could
+	/// not, with why: a coin that fails holds back none of the others.
+	pub(crate) fn settle_proceeds(&mut self, asset: AssetId, named: &[String]) -> Result<(u64, Vec<(String, String)>), Error> {
 		let ids = self.proceeds_to_settle(asset, named)?;
 		if ids.is_empty() {
-			return Ok(0);
+			return Ok((0, vec![]));
 		}
-		let given = match self.refresh_quote(&ids, None) {
+		let (given, failed) = match self.refresh_quote(&ids, None) {
+			// Once the whole is submitted nothing falls back to each alone.
 			Ok(quote) => {
 				self.participate(quote, None)?;
-				ids
+				(ids, vec![])
 			},
-			Err(_) => {
-				let mut given = vec![];
-				for id in ids {
-					if let Ok(quote) = self.refresh_quote(std::slice::from_ref(&id), None) {
-						self.participate(quote, None)?;
-						given.push(id);
-					}
-				}
-				given
-			},
+			Err(_) => Self::give_each(ids, |id| {
+				let quote = self.refresh_quote(&[id.to_string()], None)?;
+				self.participate(quote, None).map(|_| ())
+			}),
 		};
 		let mut value = 0u64;
 		for l in &given {
 			value = value.saturating_add(self.store.coin(l)?.map_or(0, |c| c.value));
 		}
-		Ok(value)
+		Ok((value, failed))
+	}
+
+	/// Gives up each of `ids` alone by `give`, every one whatever another
+	/// met: those given up, and those not with why (leaf id, reason).
+	fn give_each(ids: Vec<String>, mut give: impl FnMut(&str) -> Result<(), Error>) -> (Vec<String>, Vec<(String, String)>) {
+		let (mut given, mut failed) = (vec![], vec![]);
+		for id in ids {
+			match give(&id) {
+				Ok(()) => given.push(id),
+				Err(e) => failed.push((id, e.to_string())),
+			}
+		}
+		(given, failed)
 	}
 
 	/// `settle_first`: puts through the operator's next round the coins a
@@ -1882,12 +1891,28 @@ mod place_tests {
 		assert!(h.w.proceeds_to_settle(y, &named[1..]).unwrap().is_empty(), "only what the refusal names");
 		// No refresh can be quoted for these coins written by hand: none goes,
 		// and the leg's refusal stands as it is.
-		assert_eq!(h.w.settle_proceeds(y, &named).unwrap(), 0);
+		let (value, failed) = h.w.settle_proceeds(y, &named).unwrap();
+		assert_eq!((value, failed.len()), (0, 1), "the coin it could not give up is reported");
 		for l in [&named_one, &held_elsewhere, &rest] {
 			assert_eq!(h.w.store.coin(l).unwrap().unwrap().state, "live", "{}", l);
 		}
 		h.w.set_instant_limit(None).unwrap();
 		assert!(h.w.proceeds_to_settle(y, &named).unwrap().is_empty(), "with no limit set nothing bars proceeds");
+	}
+
+	/// arca #757: each coin is tried alone whatever another met, and each
+	/// failure is reported, never a silent nothing.
+	#[test]
+	fn give_each_goes_on_and_reports() {
+		let ids = || vec!["a".to_string(), "b".to_string()];
+		let (given, failed) = Wallet::give_each(ids(), |id| if id == "a" { Err(Error::Refused("no quote".into())) } else { Ok(()) });
+		assert_eq!(given, ["b"]);
+		assert_eq!(failed.len(), 1);
+		assert_eq!(failed[0].0, "a");
+		assert!(failed[0].1.contains("no quote"));
+		let (given, failed) = Wallet::give_each(ids(), |_| Err(Error::Refused("down".into())));
+		assert!(given.is_empty());
+		assert_eq!(failed.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["a", "b"]);
 	}
 
 	/// arca #769, review RV35-4: what a trade buys with counted money takes

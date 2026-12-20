@@ -391,9 +391,13 @@ impl Wallet {
 					Error::SettleFirst { coins, .. } => coins.clone(),
 					_ => vec![],
 				};
-				if let Err(why) = self.settle_proceeds(asset, &named) {
-					self.store.refused(&format!("putting the trade proceeds of asset {} a cross-chain leg waits for through the next round",
-						asset), &why.to_string())?;
+				let what = format!("putting the trade proceeds of asset {} a cross-chain leg waits for through the next round", asset);
+				// Logging never replaces the refusal.
+				match self.settle_proceeds(asset, &named) {
+					Err(why) => { let _ = self.store.refused(&what, &why.to_string()); },
+					Ok((_, failed)) => for (coin, why) in failed {
+						let _ = self.store.refused(&format!("{} (coin {})", what, coin), &why);
+					},
 				}
 				return Err(e);
 			},

@@ -632,8 +632,10 @@ and is not found this way.
   asked meanwhile goes at once; a coin inside its refresh window always
   goes. Trade proceeds have no rule of their own. They pay at once inside
   the Arca, over Lightning and on the chain, and trade on at once, so no
-  upkeep refresh holds them in a round while the wallet is in use. `depth`
-  and `expiry` name them as any received coin, and `idle` gives them up. The
+  upkeep refresh holds them in a round while the wallet is in use. `depth`,
+  `expiry` and `shape` (a coin within 3 reassignments of the depth limit,
+  while a suitable sibling remains) name them as any received coin, and
+  `idle` gives them up. The
   one spend that waits for their round is the leg of a cross-chain swap
   paid to another party. Its refusal names them (`settle_first`), and a leg
   the wallet locks over Lightning puts them through the next round itself.

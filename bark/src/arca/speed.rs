@@ -548,9 +548,10 @@ impl Wallet {
 	///   next trades from them go at once.
 	///
 	/// Trade proceeds ([`super::places`]) are received coins to these rules:
-	/// `depth` and `expiry` name them, and `idle` gives them up. No rule
-	/// gives them up while the person uses the wallet otherwise, as none
-	/// needs to: they pay at once inside the Arca, over Lightning and on the
+	/// `depth`, `expiry` and `shape` (a coin within 3 reassignments of the
+	/// depth limit, while a suitable sibling remains) name them, and `idle`
+	/// gives them up. No other rule gives them up while the person uses
+	/// the wallet otherwise, as none needs to: they pay at once inside the Arca, over Lightning and on the
 	/// chain, and trade on at once, so an upkeep refresh would hold them in
 	/// a round nobody asked for. The one spend that waits for their round,
 	/// the leg of a cross-chain swap paid to another party, names them in its
