@@ -542,7 +542,13 @@ and is not found this way.
   chain at once); gives into a swap a coin of exactly its amount, paying itself one first
   when it holds none, so no change of its own rides in it; and never refuses
   a payment for its bond (one it cannot value, or past what the bond covers,
-  arrives instead). A wallet sets no limit unless its owner sets one;
+  arrives instead). While its node has no rate for the bond's asset (an
+  empty fee whitelist, a price source down, or a rate of 0), the bond backs
+  nothing the wallet can weigh, and the limit is zero: `refresh-needed`
+  then asks for the refresh of what the wallet received out of round, with
+  or without a limit (rule `exposure`, naming that asset as `bond_asset`
+  and among `unpriced`, and every received coin as `coins`), as for any
+  asset held out of round that its node does not price. A wallet sets no limit unless its owner sets one;
   without one every received coin counts at once and nothing above applies.
   A wallet that should trade only with its owner's exit on every checkpoint
   says so apart (`require-checkpoint-exit on`), as a wallet with an instant
@@ -959,7 +965,20 @@ and is not found this way.
   wallet asks the server for the transfer it names (`transfer_status`) when
   it reads the notice and at every `sync` after, and one whose transfer the
   server does not show recorded with that coin is dropped with a note
-  (`mailbox.dropped`, and `refusals`) and holds nothing. A program built on the
+  (`mailbox.dropped`, and `refusals`) and holds nothing. A coin due home
+  (from its `home_from`) whose exit takes a fee coin the wallet does not
+  hold (its asset is one the node does not take for fees, or it is a board,
+  whose conversion carries no reserve, and the wallet holds no on-chain coin
+  in an asset the node takes) cannot be taken home by `sync`, and from its
+  exit date the operator takes it into no round: the schedule names it
+  (`home_blocked`: the coins, each with its `home_from` and `exit_by`; the
+  assets the node takes for fees now, `fee_assets`; and what to show,
+  `why`), and says so in `why` when nothing else holds the time. The
+  library's `refresh_needed` names it the same way (`home_blocked`, which no
+  refresh rule counts: `needed` stays as the rules say). Its action is a fee
+  coin: once the wallet holds an on-chain coin in one of `fee_assets`, or
+  the node takes the coin's own asset for fees, it clears, and the next
+  `sync` takes the coin home. A program built on the
   library gets the same from `Wallet::sync_schedule`, which it can call on a
   timer (a program that runs `arca` asks `arca schedule`), and runs
   `Wallet::sync` when it says so.
@@ -1026,7 +1045,10 @@ those the node takes for fees now: the asset moved first, where the node
 takes it, and otherwise none preferred (the one whose largest coin covers
 the most fees). Its exit says which. A wallet that holds no such coin says
 so when it takes a coin that will need one, and on every listing (`coins`,
-`exit_fee`): that coin cannot come home until the wallet holds one. Fee rates are the node's floor in the fee asset's own atoms,
+`exit_fee`): that coin cannot come home until the wallet holds one. Once
+such a coin is due home (from its `home_from`), `schedule` and the
+library's `refresh_needed` name it too (`home_blocked`, with the assets the
+node takes for fees now, `fee_assets`). Fee rates are the node's floor in the fee asset's own atoms,
 read when the transaction is built. The transactions a transfer signs in
 advance (the checkpoint, the reassignment) leave a margin in the asset moved,
 which the operator bounds: at least four times its own node's floor, or one
@@ -2576,7 +2598,7 @@ with its preimage, a failed one's leaf taken back), moves every payment it
 asked to receive on (the operator's participation for its leaf taken up,
 the leaf claimed with the preimage once held), takes on the chain every coin whose refresh has not completed a day before its exit date, and moves every exit on; every exit step whose date has come is taken first, before the operator is asked anything, and again whenever one comes while it asks; it says when it must run next (`schedule`). Run it at least once a day while the wallet holds a coin off the chain or waits for a payment. `sync --exits-only` takes the exit steps whose date has come and nothing else, asking the operator nothing |
 | `hand-over-forfeits` | Hands over the forfeits of every round the operator holds for them before it broadcasts it (a round of batches without a sweep, or one that fills on-chain orders), once a witness of the operator's signer's record succeeds, and does nothing else: no re-check against the chain, no other step of `sync`. Forfeits the operator already holds for that round are not sent again. A held round is dropped, and the participation voided, when its forfeits have not come within the operator's window (`info.fills.forfeit_window_seconds`), so a program whose `sync` runs longer or comes less often than that window runs this on a short timer of its own; `sync` does it first, before any slower step (`held` in its answer) |
-| `schedule` | When `sync` must next run (`next_sync_at`, a median time, and `due`), when the next exit step is due (`next_exit_at` and `exit_due`, which `sync --exits-only` takes), what holds it back (`why`), the dates of every coin held off the chain (the current coin of an open offline-refresh plan with its `plan` and `sync_by`, the date it wakes for) and the unpaid receive requests, every plan as `plans` shows it, asking nothing of the operator: for a program that runs `sync` on a timer |
+| `schedule` | When `sync` must next run (`next_sync_at`, a median time, and `due`), when the next exit step is due (`next_exit_at` and `exit_due`, which `sync --exits-only` takes), what holds it back (`why`), the dates of every coin held off the chain (the current coin of an open offline-refresh plan with its `plan` and `sync_by`, the date it wakes for) and the unpaid receive requests, every plan as `plans` shows it, the coins due home that `sync` cannot take home until the wallet holds an on-chain fee coin, with the assets the node takes for one (`home_blocked`, `fee_assets`), asking nothing of the operator: for a program that runs `sync` on a timer |
 | `recheck` | Re-checks every coin against the chain as it is now (while a legacy chain has only grown since the last re-check, a live coin is read again only when an output it descends from no longer stands or its exit date is near). After a rollback or with explicit finality it reads every coin again. It starts the exit of any coin whose round or board the chain holds fails the wallet's checks, whose lineage shows on the chain, or that is past its exit date, and reports what changed and whether the tip it last saw was reorganised away |
 | `channel list` | Every channel leaf the wallet holds: its latest state, its balance (the latest state's and every credit not folded), its credit and what of it is not folded, the operator's side, and whether a state waits for the operator's answer (see Channel leaves) |
 | `channel open [--leaf LEAF]… --capacity N [--keep K] [--max-fee-ppm P]` | Gives up the coins named (every live coin of one asset when none is) in the operator's next round for a channel leaf: what they hold, less the refresh fee (and less `K`, kept in a plain leaf of the wallet's beside it), on the wallet's side and `N` on the operator's, at most the capacity `info` publishes; `sync` takes it once the round is final |

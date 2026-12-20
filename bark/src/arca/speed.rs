@@ -87,6 +87,28 @@ pub(crate) fn give_up_of(reasons: &[Value], received: &[String], limit: bool) ->
 	give
 }
 
+/// [`Wallet::refresh_needed`]'s `exposure` rule when the node does not price
+/// `unpriced` (asset ids), `bond` among them when it is the bond's own asset
+/// (named apart, `bond_asset`): what cannot be valued is refreshed, every
+/// received coin (`coins`, by leaf id), since none can be weighed.
+fn unpriced_reason(unpriced: Vec<String>, bond: Option<String>, coins: Vec<String>) -> Value {
+	let why = match &bond {
+		Some(b) => {
+			let others: Vec<&str> = unpriced.iter().map(String::as_str).filter(|a| *a != b.as_str()).collect();
+			format!("the wallet's node has no rate for the bond's asset {}{}: the bond cannot be weighed against what the wallet holds \
+				out of round, so what it holds out of round is refreshed", b,
+				if others.is_empty() { String::new() } else { format!(", nor for {}", others.join(", ")) })
+		},
+		None => format!("the wallet's node does not price {}: what it holds out of round cannot be weighed against what it may hold, \
+			so it is refreshed", unpriced.join(", ")),
+	};
+	let mut r = json!({"rule": "exposure", "unpriced": unpriced, "coins": coins, "why": why});
+	if let Some(b) = bond {
+		r["bond_asset"] = json!(b);
+	}
+	r
+}
+
 /// The wall-clock time, in seconds.
 fn wall_now() -> u64 {
 	web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -501,9 +523,11 @@ impl Wallet {
 	///   (its instant limit while it sets one, counting its counted coins,
 	///   which the rule then names; else [`Self::exposure`]: its instant
 	///   budget, else the bond), over every asset at the node's rates; or,
-	///   without an instant limit, when the node does not price an asset held
-	///   out of round or the bond's own, always: what cannot be valued is
-	///   refreshed;
+	///   always, when the node has no rate for the bond's own asset (named as
+	///   `bond_asset`, with or without an instant limit: the bond backs
+	///   nothing the wallet can weigh), or, without an instant limit, for an
+	///   asset held out of round (`unpriced` names every such asset): what
+	///   cannot be valued is refreshed, every received coin (`coins`);
 	/// - `expiry`: a received coin inside its refresh window
 	///   ([`CoinDates`]: from `refresh_from` until its exit deadline);
 	/// - `idle`: the person has left the wallet alone `idle_seconds` of at
@@ -531,6 +555,15 @@ impl Wallet {
 	/// arriving payment is refreshed. Without a limit, every received coin
 	/// with any rule but `shape`. To those, the `shape` rule's coins; and one
 	/// coin of an asset is kept back as [`Self::kept_back`] says.
+	///
+	/// Beside the rules, `home_blocked` ([`Self::home_blocked`]): the coins
+	/// held off the chain, received or not, that `sync` takes home now (from
+	/// their `home_from`) but cannot, since each one's exit takes a fee coin
+	/// the wallet does not hold, with the assets the node takes for one now
+	/// (`fee_assets`); `null` while there is none. No refresh brings such a
+	/// coin home (from its exit date the operator takes it into no round),
+	/// so `needed` does not count it: its action is an on-chain coin in one
+	/// of those assets.
 	///
 	/// Asks nothing of the operator but its `info`, and signs nothing.
 	pub fn refresh_needed(&self, idle_seconds: Option<u64>) -> Result<Value, Error> {
@@ -581,13 +614,19 @@ impl Wallet {
 						"why": format!("a received coin is one reassignment short of the operator's depth limit, {}", limit)}));
 				}
 			}
+			let received_ids = || -> Vec<String> { received.iter().map(|(c, _)| c.leaf_id.clone()).collect() };
 			// What a held coin counts is not the wallet's exposure here.
 			let held_counts = |p: &super::places::Places| -> u128 {
 				elsewhere.iter().filter_map(|l| p.counted_of.get(l)).sum()
 			};
 			if let Some((p, limit)) = places.as_ref().and_then(|p| p.limit.as_ref().map(|l| (p, l))) {
 				let counted = p.counted.saturating_sub(held_counts(p));
-				if counted.saturating_mul(2) > limit.value {
+				// A bond the node cannot value makes the limit 0, and a coin
+				// counted while it could still counts: what the wallet counts
+				// may then read 0 of 0. It cannot be weighed, so it is refreshed.
+				if let Some(a) = self.bond_unpriced(&info)? {
+					reasons.push(unpriced_reason(vec![a.to_string()], Some(a.to_string()), received_ids()));
+				} else if counted.saturating_mul(2) > limit.value {
 					// The coins it weighs: the received coins counted, live. Trade
 					// proceeds and arriving coins count nothing toward it.
 					let ids: std::collections::BTreeSet<&String> = received.iter().map(|(c, _)| &c.leaf_id).collect();
@@ -607,8 +646,7 @@ impl Wallet {
 					e.held = e.held.saturating_sub(held);
 				}
 				if !e.unpriced.is_empty() {
-					reasons.push(json!({"rule": "exposure", "unpriced": e.unpriced, "why": format!("the wallet's node does not price {}: what it holds \
-						out of round cannot be weighed against what it may hold, so it is refreshed", e.unpriced.join(", "))}));
+					reasons.push(unpriced_reason(e.unpriced, e.bond_unpriced, received_ids()));
 				} else if e.held.saturating_mul(2) > e.limit {
 					reasons.push(json!({"rule": "exposure", "held": e.held.to_string(), "limit": e.limit.to_string(),
 						"why": format!("the wallet holds out of round {} of the {} it may hold (reference atoms at its node's rates), past half", e.held, e.limit)}));
@@ -694,10 +732,13 @@ impl Wallet {
 			r["coins"] = json!(coins);
 		}
 		reasons.retain(|r| r["rule"] != "shape" || r["coins"].as_array().is_some_and(|c| !c.is_empty()));
+		// Not a rule: no refresh brings such a coin home, and `needed` does
+		// not count it. Its action is a fee coin ([`Self::home_blocked`]).
+		let home_blocked = self.home_blocked(now, super::wallet::HOME_FROM)?;
 		Ok(json!({
 			"needed": !reasons.is_empty(), "reasons": reasons, "rules": REFRESH_RULES,
 			"received": received_ids,
-			"give_up": give, "kept_back": kept,
+			"give_up": give, "kept_back": kept, "home_blocked": home_blocked,
 		}))
 	}
 
@@ -921,5 +962,395 @@ mod give_up_tests {
 		assert!(give(&[], true).is_empty());
 		assert_eq!(give(&[&depth], false), ["arriving", "counted", "deep", "proceeds"]);
 		assert!(give(&[&shape], false).is_empty());
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	//! What `refresh_needed` and `schedule` say, on a wallet in memory whose
+	//! operator and node are faked: of a node with no rate for the bond's
+	//! asset, and of a coin due home whose exit takes a fee coin the wallet
+	//! does not hold.
+	//!
+	//! The received coins here rest on another's board and carry no valid
+	//! signatures, which nothing read here checks. Where `refresh_needed` is
+	//! asked with a rule speaking, a coin of the asset kept back is chosen
+	//! among those the wallet can spend, which reads each one's record
+	//! against the chain; a coin past its exit date is none of those, so the
+	//! coins `refresh_needed` is asked of here are past it, which also keeps
+	//! the `expiry` rule silent.
+
+	use std::collections::BTreeMap;
+	use std::io::{BufRead, BufReader, Read, Write};
+	use std::sync::{Arc, Mutex};
+
+	use arca_covenant::bond::BondPolicy;
+	use arca_covenant::{BoardRecord, Chain, CoinRecord, ExplicitOutput, NewLeaf, Pair, RelativeTime, Template, Transfer, TransferInput,
+		WalletPolicy};
+	use elements::hashes::Hash as _;
+	use elements::secp256k1_zkp::schnorr::Signature;
+	use elements::secp256k1_zkp::{Keypair, Secp256k1, XOnlyPublicKey};
+	use elements::{AssetId, Transaction, TxOut};
+	use serde_json::{json, Value};
+
+	use super::super::chain::hex;
+	use super::super::keys::{p2wpkh, RECEIVE};
+	use super::super::store::CoinRow;
+	use super::super::wallet::{operator_answering, wallet_at_for_tests, CoinDates, Wallet, HOME_FROM, LAST_SYNC};
+
+	/// The chain's median time.
+	const NOW: u32 = 1_800_000_000;
+
+	/// What the fake node shows: its fee whitelist (asset id → rate) and the
+	/// transactions of its one block, every output of them unspent.
+	#[derive(Default)]
+	struct Node {
+		rates: BTreeMap<String, u64>,
+		txs: Vec<Transaction>,
+	}
+
+	/// A node answering from `state`, read at each request: its URL.
+	fn node(state: Arc<Mutex<Node>>) -> String {
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		let header = elements::BlockHeader {
+			version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(), merkle_root: elements::TxMerkleNode::all_zeros(),
+			time: NOW, height: 5, ext: Default::default(), bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+		};
+		let block = header.block_hash().to_string();
+		let header_hex = hex(&elements::encode::serialize(&header));
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let s = state.lock().unwrap();
+				let (id, method, params) = (call["id"].clone(), call["method"].as_str().unwrap_or(""), &call["params"]);
+				let tx = |p: &Value| s.txs.iter().find(|t| Some(t.txid().to_string().as_str()) == p.as_str()).cloned();
+				let result = match method {
+					"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": 5, "headers": 5, "bestblockhash": block,
+						"mediantime": NOW, "initialblockdownload": false}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" | "getsupervisedassets" => json!([]),
+					"getfeeexchangerates" => json!(s.rates),
+					"dumpassetlabels" => json!({}),
+					"getmempoolinfo" => json!({"mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}),
+					"getblockhash" => json!(block),
+					"getblockheader" if params[1] == json!(false) => json!(header_hex),
+					"getblockheader" => json!({"hash": block, "confirmations": 1, "height": 5, "mediantime": NOW, "poscertified": true}),
+					"getrawtransaction" => match tx(&params[0]) {
+						Some(t) if params[1] == json!(true) => json!({"txid": t.txid().to_string(), "hex": hex(&elements::encode::serialize(&t)),
+							"blockhash": block, "confirmations": 1}),
+						Some(t) => json!(hex(&elements::encode::serialize(&t))),
+						None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such transaction"}}),
+					},
+					"gettxout" => match tx(&params[0]) {
+						Some(_) => json!({"value": 1}),
+						None => Value::Null,
+					},
+					"scantxoutset" => {
+						let wanted: Vec<String> = params[1].as_array().cloned().unwrap_or_default().iter()
+							.filter_map(|d| d.as_str().and_then(|d| d.strip_prefix("raw(")).and_then(|d| d.strip_suffix(')')).map(String::from))
+							.collect();
+						let mut unspents = vec![];
+						for t in &s.txs {
+							for (i, o) in t.output.iter().enumerate() {
+								let script = hex(o.script_pubkey.as_bytes());
+								if wanted.contains(&script) {
+									unspents.push(json!({"txid": t.txid().to_string(), "vout": i, "scriptPubKey": script, "height": 5}));
+								}
+							}
+						}
+						json!({"success": true, "bestblock": block, "unspents": unspents})
+					},
+					other => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", other)}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		url
+	}
+
+	fn xonly(b: u8) -> XOnlyPublicKey {
+		Keypair::from_seckey_slice(&Secp256k1::new(), &[b; 32]).unwrap().x_only_public_key().0
+	}
+
+	fn asset(b: u8) -> AssetId {
+		AssetId::from_slice(&[b; 32]).unwrap()
+	}
+
+	/// A transaction of the node's block paying `value` of `asset` to `script`.
+	fn paying(asset: AssetId, value: u64, script: elements::Script) -> Transaction {
+		Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![Default::default()], output: vec![TxOut {
+			asset: elements::confidential::Asset::Explicit(asset), value: elements::confidential::Value::Explicit(value),
+			nonce: elements::confidential::Nonce::Null, script_pubkey: script, witness: Default::default(),
+		}] }
+	}
+
+	/// The operator's bond of `value` of `asset`, as its `info` names it, and
+	/// its coin, which the node shows unspent and final.
+	fn bond(asset: AssetId, value: u64) -> (Value, Transaction) {
+		let policy = BondPolicy::new(Chain::new(elements::BlockHash::all_zeros()), xonly(7), xonly(3), RelativeTime::from_units(6_000).unwrap())
+			.unwrap();
+		let tx = paying(asset, value, policy.script_pubkey());
+		(json!({"withdraw_key": xonly(3).to_string(), "notice_units": 6_000, "script_pubkey": hex(policy.script_pubkey().as_bytes()),
+			"outpoint": format!("{}:0", tx.txid())}), tx)
+	}
+
+	/// The operator's `info`, of the chain and key [`wallet_at_for_tests`]
+	/// pins, naming `bond` (or none).
+	fn info(bond: Value) -> Value {
+		json!({"genesis_hash": elements::BlockHash::all_zeros().to_string(), "operator": xonly(7).to_string(), "signer_record": null,
+			"finality": {"anchor_depth": 0}, "bond": bond})
+	}
+
+	/// A coin of `value` of `asset` the wallet received out of round, of
+	/// service expiry `expiry`: a sender's board reassigned to it.
+	fn received(n: u8, asset: AssetId, value: u64, expiry: u32) -> CoinRow {
+		let sig = Signature::from_slice(&[1u8; 64]).unwrap();
+		let board = BoardRecord {
+			template: Template::Board1, owner: xonly(2), owner_nonce: [n; 32], operator_nonce: [3; 32],
+			exit_delay: RelativeTime::from_units(1).unwrap(), asset, value: value + 200,
+			chain: Chain::new(elements::BlockHash::all_zeros()), operator: xonly(7), landing: None,
+		};
+		let leaf = NewLeaf {
+			lock: None, owner: xonly(5), owner_nonce: [5; 32], creator_nonce: [6; 32],
+			exit_delay: RelativeTime::from_units(1).unwrap(), htlc: None, landing: None, v2: false,
+		};
+		let record = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: CoinRecord::Board(board), checkpoint_value: value + 100,
+				checkpoint: Pair { operator: sig, owner: sig }, reassignment: Pair { operator: sig, owner: sig },
+				exit: false, lock: None,
+			}],
+			outputs: vec![ExplicitOutput::new(asset, value, elements::Script::new())],
+			index: 0, leaf,
+		}));
+		CoinRow {
+			leaf_id: format!("{:02x}", n).repeat(32), owner_nonce: [n; 32], kind: "transfer".into(), asset: asset.to_string(), value,
+			record: record.to_bytes().unwrap(), salt: [n ^ 0xff; 32], state: "live".into(), note: String::new(), expiry, bases: vec![],
+			spent_by: None,
+		}
+	}
+
+	/// A service expiry whose exit date is `exit_by`.
+	fn expiry_for(exit_by: u32) -> u32 {
+		exit_by + WalletPolicy::EXIT_DEADLINE
+	}
+
+	/// A wallet whose operator answers `info` and whose node shows `node`,
+	/// holding `coins`, synced last now.
+	fn wallet(info: Value, node_state: &Arc<Mutex<Node>>, coins: &[CoinRow]) -> Wallet {
+		let w = wallet_at_for_tests(&operator_answering(info), &node(node_state.clone()));
+		for c in coins {
+			// The request the coin paid, used: no request waits.
+			w.store.put_nonce(&c.owner_nonce, &xonly(c.owner_nonce[0]).serialize(), "receive").unwrap();
+			w.store.use_nonce(&c.owner_nonce, &c.leaf_id).unwrap();
+			w.store.put_coin(c).unwrap();
+		}
+		w.store.set_meta(LAST_SYNC, &NOW.to_string()).unwrap();
+		w
+	}
+
+	/// What a command starting now reads: the operator's record taken as
+	/// witnessed, and the node read anew.
+	fn anew(w: &Wallet) {
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		w.chain.new_command();
+		w.chain.drop_view();
+	}
+
+	fn rates(pairs: &[(AssetId, u64)]) -> BTreeMap<String, u64> {
+		pairs.iter().map(|(a, r)| (a.to_string(), *r)).collect()
+	}
+
+	fn needed(w: &Wallet) -> Value {
+		anew(w);
+		let v = w.refresh_needed(Some(0)).unwrap();
+		println!("refresh_needed: {}", v);
+		v
+	}
+
+	fn schedule(w: &Wallet) -> Value {
+		anew(w);
+		let v = w.sync_schedule().unwrap();
+		println!("schedule: {}", v);
+		v
+	}
+
+	fn rules(v: &Value) -> Vec<String> {
+		v["reasons"].as_array().unwrap().iter().map(|r| r["rule"].as_str().unwrap().to_string()).collect()
+	}
+
+	fn blocked(v: &Value) -> Vec<String> {
+		v["home_blocked"]["coins"].as_array().cloned().unwrap_or_default().iter()
+			.map(|c| c["leaf_id"].as_str().unwrap().to_string()).collect()
+	}
+
+	/// #730: a wallet holding a received coin out of round, whose node loses
+	/// its rate for the bond's asset (an empty whitelist, a price feed down,
+	/// or a rate of 0), is told to refresh it, by the `exposure` rule naming
+	/// that asset, as for any asset held out of round the node does not
+	/// price. With every rate it holds far less than half the bond, and
+	/// nothing is needed.
+	#[test]
+	fn no_rate_for_the_bonds_asset_asks_for_a_refresh() {
+		let _serial = super::super::chain::gap_serial();
+		let (x, y) = (asset(0x11), asset(0x22));
+		let (b, bond_tx) = bond(x, 10_000_000);
+		let coin = received(0x31, y, 100_000, expiry_for(NOW - 3_600));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000), (y, 100_000_000)]), txs: vec![bond_tx] }));
+		let w = wallet(info(b), &state, std::slice::from_ref(&coin));
+
+		let v = needed(&w);
+		assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(false), vec![]), "every rate, a small coin: {}", v);
+		assert_eq!(v["received"], json!([coin.leaf_id]), "{}", v);
+		assert_eq!(v["home_blocked"], Value::Null, "the node takes the coin's asset for fees: {}", v);
+
+		for (label, r) in [("no rate for the bond's asset", rates(&[(y, 100_000_000)])),
+			("a rate of 0 for the bond's asset", rates(&[(x, 0), (y, 100_000_000)]))]
+		{
+			state.lock().unwrap().rates = r;
+			let v = needed(&w);
+			assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(true), vec!["exposure".to_string()]), "{}: {}", label, v);
+			let reason = &v["reasons"][0];
+			assert_eq!(reason["unpriced"], json!([x.to_string()]), "{}: {}", label, v);
+			assert_eq!(reason["bond_asset"], json!(x.to_string()), "{}: {}", label, v);
+			assert_eq!(reason["coins"], json!([coin.leaf_id]), "{}: {}", label, v);
+			assert!(reason["why"].as_str().unwrap().contains(&format!("no rate for the bond's asset {}", x)), "{}: {}", label, v);
+			assert_eq!(v["give_up"], json!([coin.leaf_id]), "{}: {}", label, v);
+			assert_eq!(v["home_blocked"], Value::Null, "{}: {}", label, v);
+		}
+
+		// The rate back: nothing needed again.
+		state.lock().unwrap().rates = rates(&[(x, 100_000_000), (y, 100_000_000)]);
+		assert_eq!(needed(&w)["needed"], false);
+	}
+
+	/// #730, with an instant limit: a coin of the bond's asset counted while
+	/// the node priced it stays counted, at nothing once it does not, and the
+	/// limit drops to 0; the half rule then reads 0 of 0 and said nothing.
+	/// The bond's asset without a rate asks for the refresh here too.
+	#[test]
+	fn no_rate_for_the_bonds_asset_asks_for_a_refresh_under_an_instant_limit() {
+		let _serial = super::super::chain::gap_serial();
+		let (x, y) = (asset(0x11), asset(0x22));
+		let (b, bond_tx) = bond(x, 10_000_000);
+		let coin = received(0x32, x, 1_000_000, expiry_for(NOW - 3_600));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000), (y, 100_000_000)]), txs: vec![bond_tx] }));
+		let w = wallet(info(b), &state, std::slice::from_ref(&coin));
+		w.set_instant_limit(Some(5_000_000)).unwrap();
+
+		let v = needed(&w);
+		assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(false), vec![]), "counted, a fifth of the limit: {}", v);
+		anew(&w);
+		assert_eq!(w.places().unwrap().of(&coin.leaf_id), Some(super::super::places::Place::Counted));
+
+		state.lock().unwrap().rates = rates(&[(y, 100_000_000)]);
+		let v = needed(&w);
+		assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(true), vec!["exposure".to_string()]), "{}", v);
+		assert_eq!(v["reasons"][0]["unpriced"], json!([x.to_string()]), "{}", v);
+		assert_eq!(v["reasons"][0]["bond_asset"], json!(x.to_string()), "{}", v);
+		assert_eq!(v["reasons"][0]["coins"], json!([coin.leaf_id]), "every received coin, none can be weighed: {}", v);
+		assert_eq!(v["give_up"], json!([coin.leaf_id]), "{}", v);
+		// Past its exit date, in an asset the node no longer takes for fees,
+		// with no fee coin: it cannot come home either, and that is said.
+		assert_eq!(blocked(&v), vec![coin.leaf_id.clone()], "{}", v);
+	}
+
+	/// #736: a coin received out of round, past its exit date, in an asset
+	/// the node does not take for fees, while the wallet holds no on-chain
+	/// coin in an asset it takes: no rule asks for its refresh (the operator
+	/// takes it into no round), and `sync` cannot take it home. Both
+	/// `refresh_needed` and `schedule` name it (`home_blocked`, with the fee
+	/// assets that would bring it home), and `schedule` says why it is due.
+	/// It clears once the wallet holds a fee coin, or once the node takes the
+	/// coin's asset for fees. A coin far from its home date is not named.
+	#[test]
+	fn a_coin_due_home_without_a_fee_coin_is_said() {
+		let _serial = super::super::chain::gap_serial();
+		let (x, y) = (asset(0x11), asset(0x22));
+		let stuck = received(0x33, y, 200_000, expiry_for(NOW - 3_600));
+		let far = received(0x34, y, 300_000, expiry_for(NOW + 20 * 86_400));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), txs: vec![] }));
+		let w = wallet(info(Value::Null), &state, &[stuck.clone(), far.clone()]);
+		let d = CoinDates::of(stuck.expiry).unwrap();
+		assert!(d.exit_by <= NOW && d.home_from <= NOW);
+
+		let v = needed(&w);
+		assert_eq!((v["needed"].as_bool(), rules(&v)), (Some(false), vec![]), "no rule speaks past the exit date: {}", v);
+		assert_eq!(blocked(&v), vec![stuck.leaf_id.clone()], "{}", v);
+		let b = &v["home_blocked"];
+		assert_eq!(b["fee_assets"], json!([x.to_string()]), "{}", v);
+		assert_eq!((b["coins"][0]["home_from"].as_u64(), b["coins"][0]["exit_by"].as_u64()),
+			(Some(d.home_from as u64), Some(d.exit_by as u64)), "{}", v);
+		assert!(b["why"].as_str().unwrap().contains("cannot come home until the wallet holds an on-chain coin in an asset the node \
+			accepts for fees"), "{}", v);
+		// What was there before is all there.
+		for k in ["needed", "reasons", "rules", "received", "give_up", "kept_back"] {
+			assert!(v.get(k).is_some(), "{} missing: {}", k, v);
+		}
+
+		let s = schedule(&w);
+		assert_eq!(blocked(&s), vec![stuck.leaf_id.clone()], "{}", s);
+		assert_eq!(s["due"], true, "{}", s);
+		assert_eq!(s["why"], b["why"], "the schedule says why it is due: {}", s);
+
+		// A fee coin of X on the chain at the wallet's first receive key.
+		let script = p2wpkh(&w.keys.onchain(RECEIVE, 0).unwrap());
+		state.lock().unwrap().txs.push(paying(x, 1_000_000, script));
+		let v = needed(&w);
+		assert_eq!(v["home_blocked"], Value::Null, "a fee coin held: {}", v);
+		let s = schedule(&w);
+		assert!(s.get("home_blocked").is_none() && s.get("why").is_none(), "a fee coin held: {}", s);
+
+		// No fee coin, but the node takes the coin's own asset for fees.
+		state.lock().unwrap().txs.clear();
+		anew(&w);
+		assert_eq!(needed(&w)["home_blocked"]["coins"].as_array().map(|c| c.len()), Some(1), "the fee coin gone again");
+		state.lock().unwrap().rates = rates(&[(x, 100_000_000), (y, 100_000_000)]);
+		let v = needed(&w);
+		assert_eq!(v["home_blocked"], Value::Null, "the node takes the coin's asset for fees: {}", v);
+		let s = schedule(&w);
+		assert!(s.get("home_blocked").is_none(), "the node takes the coin's asset for fees: {}", s);
+	}
+
+	/// #736, from the coin's home date, before its exit date: `sync` takes
+	/// the coin home from then on, so the schedule names it already, though
+	/// the operator could still refresh it.
+	#[test]
+	fn the_schedule_names_a_blocked_coin_from_its_home_date() {
+		let _serial = super::super::chain::gap_serial();
+		let (x, y) = (asset(0x11), asset(0x22));
+		let soon = received(0x35, y, 200_000, expiry_for(NOW + HOME_FROM / 2));
+		let before = received(0x36, y, 200_000, expiry_for(NOW + HOME_FROM + 3_600));
+		let state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), txs: vec![] }));
+		let w = wallet(info(Value::Null), &state, &[soon.clone(), before.clone()]);
+		let s = schedule(&w);
+		assert_eq!(blocked(&s), vec![soon.leaf_id.clone()], "{}", s);
+		assert_eq!(s["home_blocked"]["coins"][0]["state"], "live", "{}", s);
+		assert!(s["why"].as_str().is_some_and(|w| w.contains("past its home date")), "{}", s);
 	}
 }

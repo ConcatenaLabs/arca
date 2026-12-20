@@ -153,7 +153,12 @@ value, expiry}`, `sync {catch_up?, deposits?, budget_ms?}`, `deposits {budget_ms
 shown?}`, `speed_up {txid, fee_asset?, rate?, max_fee?}`, `refresh_received
 {max_fee_ppm?, leaves?}` (`leaves`: those coins alone), `refresh_needed {idle_seconds?}` (whether what the wallet received out
 of round should be refreshed now, and by which rule: `arriving`, `depth`, `exposure`, `expiry`, `idle`, `shape`; `give_up`, the
-received coins to give up now, with an instant limit set those the rules name and no other, and `kept_back`, one coin of each asset kept out of the round so the asset is never all in it),
+received coins to give up now, with an instant limit set those the rules name and no other, and `kept_back`, one coin of each asset kept out of the round so the asset is never all in it;
+`exposure` holds whenever the node has no rate for the bond's asset, with or without an instant limit, and names it, `bond_asset`,
+and every received coin, `coins`;
+and, counted by no rule, `home_blocked`: the coins due home, from their `home_from`, that `sync` cannot take home until the
+wallet holds an on-chain coin in an asset the node takes for fees, with those assets, `fee_assets`, and what to show, `why`, or
+`null`),
 `settle_first {coins? | asset?, max_fee_ppm?, spread?}` (puts through the next round the coins a `settle_first` refusal names, or
 the `shape` rule's coins, with `spread` cut into a few coins of the asset, at most four with the others the wallet holds; giving up
 nothing twice: `settling`, `waiting`, `done`, `left`, `ready` once the coins their round made can be spent, and while not,
@@ -407,7 +412,10 @@ broadcasts only on those fees. A quote signs, asks and broadcasts nothing, and a
 `shown` that no longer holds is refused before anything is written or
 broadcast. `schedule` is
 `Wallet::sync_schedule`: when `sync` must run next and why. A page runs `sync`
-when it is due. `hand_over_forfeits` hands over the forfeits of every round
+when it is due. A coin due home that `sync` cannot take home for want of an
+on-chain fee coin is named in it (`home_blocked`, with the assets the node takes
+for fees, `fee_assets`), and in `why` when nothing else holds the time: a page
+shows it as an action, to fund a fee coin by sending one to the wallet's address. `hand_over_forfeits` hands over the forfeits of every round
 the operator holds for them before broadcasting it, and does nothing else (the
 CLI README's `hand-over-forfeits`): a held round is dropped, and the
 participation voided, when they have not come within the operator's window
