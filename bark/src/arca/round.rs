@@ -1167,12 +1167,18 @@ impl Wallet {
 	/// round is held for its forfeits; expired when the round is out. Any
 	/// other refusal, or an operator that takes no decline, is recorded, and
 	/// the step is tried again at the next sync until the operator's
-	/// forfeit deadline.
+	/// forfeit deadline. Until a later step completes it, the participation
+	/// is marked as in a round the wallet refused ([`round_refused_key`]):
+	/// its coins come back from no round, and no spend counts them as
+	/// arriving ([`Self::in_refused_rounds`]).
 	pub(crate) fn refused_round(&mut self, pid: &str, st: &Value, given: &[String], e: Error) -> Result<Value, Error> {
 		let why = e.to_string();
 		self.store.refused(&format!("participation {}", pid), &why)?;
 		let refused = json!({"participation": pid, "state": st["state"], "refused": why});
 		let round = st["round"]["txid"].as_str().unwrap_or("").to_string();
+		if !round.is_empty() {
+			self.store.set_meta(&round_refused_key(pid), &round)?;
+		}
 		if !matches!(&e, Error::Refused(m) if m.starts_with(LEAF_REFUSED) && super::wallet::is_reserve_refusal(m)) || round.is_empty() {
 			return Ok(refused);
 		}
@@ -1342,9 +1348,18 @@ impl Wallet {
 	///   by `given_back_key`): the coins themselves, the wallet's again once
 	///   that round can no longer confirm. A coin the operator keeps under a
 	///   forfeit is not among them: no round returns it.
+	///
+	/// What comes back of one waiting for a round again is what it wants,
+	/// its fee taken, as [`Self::news_value`] counts it ([`plain_wanted`]).
+	/// A participation whose round the wallet refused
+	/// ([`Self::in_refused_rounds`]) owes nothing: that round makes the
+	/// wallet no coin.
 	pub(crate) fn owed_by_own_rounds(&self, asset: AssetId) -> Result<Vec<(String, Vec<String>, u64)>, Error> {
 		let mut out = vec![];
-		for (pid, _, given, _, state, _, _) in self.store.participations_in(&["issued", "forfeiting", "pending", "void", "expired"])? {
+		for (pid, body, given, _, state, _, _) in self.store.participations_in(&["issued", "forfeiting", "pending", "void", "expired"])? {
+			if self.round_refused(&pid, &state)?.is_some() {
+				continue;
+			}
 			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
 			let mut held = vec![];
 			let mut value = 0u64;
@@ -1366,9 +1381,45 @@ impl Wallet {
 			if held.is_empty() {
 				continue;
 			}
-			let back = if matches!(state.as_str(), "issued" | "forfeiting") { self.news_value(&pid, asset)? } else { value };
+			let back = match state.as_str() {
+				"issued" | "forfeiting" => self.news_value(&pid, asset)?,
+				"pending" => plain_wanted(&serde_json::from_str(&body).map_err(|e| Error::Store(e.to_string()))?, asset).unwrap_or(value),
+				_ => value,
+			};
 			if back > 0 {
 				out.push((pid, held, back));
+			}
+		}
+		Ok(out)
+	}
+
+	/// The round the wallet refused for participation `pid`, in `state`,
+	/// while it is still open before its forfeits ([`round_refused_key`]).
+	pub(crate) fn round_refused(&self, pid: &str, state: &str) -> Result<Option<String>, Error> {
+		if !matches!(state, "pending" | "issued") {
+			return Ok(None);
+		}
+		self.store.meta(&round_refused_key(pid))
+	}
+
+	/// The coins given up in participations of the wallet's own whose round
+	/// it refused in the forfeit step and has not completed since
+	/// ([`Self::refused_round`]), by leaf id, each with that round: still
+	/// given (or held under a forfeit signed for an earlier round of it that
+	/// was dropped) while the wallet tries the step again at each sync, until
+	/// the operator voids the participation or lets it expire and gives them
+	/// back. No round brings them back as new coins, so no spend counts
+	/// them as arriving ([`Self::round_first`], [`Self::owed_by_own_rounds`]),
+	/// and `settle_first` leaves them, saying why.
+	pub(crate) fn in_refused_rounds(&self) -> Result<BTreeMap<String, String>, Error> {
+		let mut out = BTreeMap::new();
+		for (pid, _, given, _, state, _, _) in self.store.participations_in(&["pending", "issued"])? {
+			let Some(round) = self.round_refused(&pid, &state)? else { continue };
+			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
+			for l in given {
+				if self.store.coin(&l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
+					out.insert(l, round.clone());
+				}
 			}
 		}
 		Ok(out)
@@ -1982,6 +2033,7 @@ impl Wallet {
 						the coin's exit or this forfeit's refund is final")?;
 				}
 			}
+			s.delete_meta(&round_refused_key(pid))?;
 			s.set_participation(pid, why, None, None)
 		})?;
 		let mut out_held = vec![];
@@ -2463,6 +2515,8 @@ impl Wallet {
 				}
 			}
 			s.set_participation_news(pid, &news_json.to_string())?;
+			// A round of it the wallet refused before is behind it now.
+			s.delete_meta(&round_refused_key(pid))?;
 			s.set_participation(pid, "forfeiting", None, Some(&round_txid.to_string()))
 		})?;
 		let done = match self.server.post("forfeit_leaves", &json!({"participation_id": pid, "forfeits": forfeits, "leaves": leaves})) {
@@ -3512,6 +3566,42 @@ const SETTLE_ASKED: &str = "settle_asked";
 /// the round of that forfeit is gone. The value is the participation.
 pub(crate) fn given_back_key(leaf_id: &str) -> String {
 	format!("given_back_{}", leaf_id)
+}
+
+/// What participation `body` wants of `asset` in plain leaves of the
+/// wallet's own, which pay anything once taken (not an order's or a
+/// channel's): a refresh's new value after its fee; nothing for an
+/// offboard's outputs, which leave the Arca. `None` when an output of
+/// `asset` states no value the wallet can read.
+pub(crate) fn plain_wanted(body: &Value, asset: AssetId) -> Option<u64> {
+	let asset = asset.to_string();
+	let plain = |l: &Value| ["order", "channel"].iter().all(|k| l.get(*k).is_none_or(Value::is_null));
+	let value = |o: &Value| o["value"].as_str().and_then(|v| v.parse::<u64>().ok()).or_else(|| o["value"].as_u64());
+	let mut wanted = 0u64;
+	for o in body["outputs"].as_array().into_iter().flatten() {
+		let (out, leaf) = match (o.get("leaf"), o.get("offboard")) {
+			(Some(l), _) => (l, true),
+			(None, Some(f)) => (f, false),
+			_ => continue,
+		};
+		if out["asset"].as_str() != Some(asset.as_str()) {
+			continue;
+		}
+		let v = value(out)?;
+		if leaf && plain(out) {
+			wanted = wanted.saturating_add(v);
+		}
+	}
+	Some(wanted)
+}
+
+/// Where the wallet marks a participation of its own whose round it refused
+/// in the forfeit step ([`Wallet::refused_round`]): the round's txid. Read
+/// only while the participation is still open before its forfeits
+/// (`pending`, or `issued` as a restore records it); the step that
+/// completes it takes the mark away.
+pub(crate) fn round_refused_key(pid: &str) -> String {
+	format!("round_refused_{}", pid)
 }
 
 /// The states of a forfeit decided by a final spend of its output, which the

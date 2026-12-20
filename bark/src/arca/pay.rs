@@ -808,6 +808,11 @@ impl Wallet {
 	/// the next sync takes them once the operator releases them. Coins an
 	/// offline-refresh plan keeps, a resting order's coin, a channel's and
 	/// one past its exit deadline are not among them: each has its own way.
+	/// Nor is a coin given up in a refresh whose round the wallet refused
+	/// ([`Self::in_refused_rounds`]), nor a coin held for a preimage another
+	/// party holds (`receiving`): no round makes either the wallet's without
+	/// something further from someone else. A coin is named at its own value;
+	/// [`Self::settle_first_of`] counts what its round brings back.
 	/// None is named for a side that reads no `landing-2` when `asset` is
 	/// supervised (`info`): a round makes the wallet's leaf of it a
 	/// `landing-2` leaf, so settling would never let it pay that side.
@@ -824,9 +829,15 @@ impl Wallet {
 		// Coins a settle gave up ([`Self::settle_first`]): no spend takes
 		// them back, so one that needs them waits for their round.
 		let settling = self.settle_asked()?;
+		// Coins of a refresh whose round the wallet refused: that round makes
+		// it no coin, and they come back only once the operator gives them back.
+		let refused = self.in_refused_rounds()?;
 		let mut out = vec![];
 		for row in self.store.coins_in_states(&["live", "given", "pending"])?.into_iter().filter(|c| c.asset == asset.to_string()) {
 			if self.channel_worth(&row)?.is_some() {
+				continue;
+			}
+			if row.state == "given" && refused.contains_key(&row.leaf_id) {
 				continue;
 			}
 			if elsewhere.contains(&row.leaf_id) {
@@ -878,10 +889,134 @@ impl Wallet {
 		Ok(out)
 	}
 
+	/// Of `held` ([`Self::round_first`]'s coins of `asset`), those a round
+	/// makes coins the wallet can spend as `settle_first` asked for them
+	/// would put them through it, each at what it brings back then, and how
+	/// many of them `settle_first` gives up in a refresh:
+	/// - a live coin, given up in a refresh: its value less the operator's
+	///   refresh fee for it, as one refresh of them all quotes it, or each
+	///   alone when that one is refused, as `settle_first` gives them up. One
+	///   no refresh can be quoted for now (above the wallet's fee bound, a new
+	///   leaf below the operator's smallest, not final) is not counted: no
+	///   round takes it so. While the operator cannot be reached, as named;
+	/// - the coins given up in a participation that waits for a round: their
+	///   share, by value among its coins of `asset`, of the plain leaves of
+	///   `asset` it wants (a refresh's new leaves after its fee; nothing for
+	///   an offboard's, which leave the Arca), counted once, with the first;
+	/// - any other (not final yet, held out as spent elsewhere, given up in a
+	///   round whose new leaves are still to be taken, counted once at what
+	///   they hold, a channel coin at the wallet's side of it, or one whose
+	///   participation states no value the wallet can read): as named.
+	///
+	/// However many coins a refresh gives up, it goes in participations of
+	/// at most [`super::round::MAX_GIVEN`] coins of an asset, all at once,
+	/// and the operator builds each round of the asset from every
+	/// participation of it that waits (within its batch's leaves, its pool
+	/// and its in-flight cap), whosever it is: more coins make more
+	/// participations, not more rounds, and the time named for them is one
+	/// round's ([`Self::settle_wait`]).
+	fn arriving_of(&self, asset: AssetId, held: Vec<(String, u64, &'static str)>) -> Result<(Vec<(String, u64, &'static str)>, usize), Error> {
+		let elsewhere = self.spent_elsewhere()?;
+		let mut out: Vec<(String, u64, &'static str)> = Vec::with_capacity(held.len());
+		// Indices into `out` of the live coins a refresh gives up, and of the
+		// coins given up in each participation that waits for a round.
+		let mut live: Vec<usize> = vec![];
+		let mut given: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+		for (l, v, why) in held {
+			let Some(row) = self.store.coin(&l)? else { continue };
+			if elsewhere.contains(&l) {
+				out.push((l, v, why));
+				continue;
+			}
+			// A channel coin, named at the wallet's side of it, waits as named.
+			let channel = self.channel_worth(&row)?.is_some();
+			match (row.state.as_str(), Self::participation_of(&row)) {
+				("live", _) if !channel => live.push(out.len()),
+				("given", Some(pid)) if !channel => given.entry(pid).or_default().push(out.len()),
+				_ => {},
+			}
+			out.push((l, v, why));
+		}
+		let mut dropped: BTreeSet<usize> = BTreeSet::new();
+		// What each participation brings back, counted once, with the first
+		// of its coins named: its plain leaves of `asset`, in the share of its
+		// coins of `asset` that are named.
+		for (pid, idx) in given {
+			let Some((wanted, gross)) = self.participation_brings_back(&pid, asset)? else { continue };
+			let named: u64 = idx.iter().fold(0u64, |a, i| a.saturating_add(out[*i].1));
+			let back = if gross == 0 { 0 } else { (wanted as u128 * named.min(gross) as u128 / gross as u128) as u64 };
+			if back == 0 {
+				dropped.extend(idx);
+				continue;
+			}
+			for (k, i) in idx.iter().enumerate() {
+				out[*i].1 = if k == 0 { back } else { 0 };
+			}
+		}
+		// The live ones as `settle_first` gives them up: in one refresh when
+		// it quotes them together, else each alone. Its fee, `None` for one
+		// refused; one the operator's terms cannot be read for now (it is not
+		// reached) stays as named.
+		let fee_of = |q: &super::round::RefreshQuote, l: &str| -> Option<u64> {
+			q.coins().iter().find(|c| c["leaf_id"].as_str() == Some(l)).and_then(|c| c["fee"].as_str()?.parse::<u64>().ok())
+		};
+		if !live.is_empty() {
+			let ids: Vec<String> = live.iter().map(|i| out[*i].0.clone()).collect();
+			let together = self.refresh_quote(&ids, None);
+			for i in &live {
+				let l = out[*i].0.clone();
+				let fee = match &together {
+					Ok(q) => fee_of(q, &l),
+					Err(Error::Unreachable(_)) => continue,
+					Err(_) => match self.refresh_quote(std::slice::from_ref(&l), None) {
+						Ok(q) => fee_of(&q, &l),
+						Err(Error::Unreachable(_)) => continue,
+						Err(_) => None,
+					},
+				};
+				match fee {
+					Some(fee) => out[*i].1 = out[*i].1.saturating_sub(fee),
+					None => {
+						dropped.insert(*i);
+					},
+				}
+			}
+		}
+		let giving = live.len() - dropped.len();
+		let out = out.into_iter().enumerate().filter(|(i, _)| !dropped.contains(i)).map(|(_, c)| c).collect();
+		Ok((out, giving))
+	}
+
+	/// What participation `pid` of the wallet's own, waiting for a round,
+	/// brings back of `asset` once that round is through, and what the coins
+	/// of `asset` it gives up hold: the plain leaves of `asset` it wants
+	/// ([`super::round::plain_wanted`]: a refresh's new value after its fee,
+	/// nothing for an offboard). `None` when the wallet holds no such
+	/// participation, or cannot read what it wants.
+	fn participation_brings_back(&self, pid: &str, asset: AssetId) -> Result<Option<(u64, u64)>, Error> {
+		let Some((_, body, given, ..)) = self.store.participation(pid)? else { return Ok(None) };
+		let body: Value = serde_json::from_str(&body).map_err(|e| Error::Store(e.to_string()))?;
+		let Some(wanted) = super::round::plain_wanted(&body, asset) else { return Ok(None) };
+		let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
+		let mut gross = 0u64;
+		for l in given {
+			if let Some(c) = self.store.coin(&l)?.filter(|c| c.asset == asset.to_string()) {
+				gross = gross.saturating_add(c.value);
+			}
+		}
+		Ok(Some((wanted, gross)))
+	}
+
 	/// [`Error::SettleFirst`] for a spend of `asset` that `live` of the
 	/// coins it may take now does not cover, needing `need`, when the coins
-	/// [`Self::round_first`] names would: `None` when they would not.
+	/// [`Self::round_first`] names would: `None` when they would not. Each
+	/// is counted at what its round brings back, and only one a round will
+	/// make the wallet's as `settle_first` would put it through
+	/// ([`Self::arriving_of`]); the time named is that round's
+	/// ([`Self::settle_wait`]).
 	pub(crate) fn settle_first_of(&self, asset: AssetId, live: u64, need: u64, held: Vec<(String, u64, &'static str)>) -> Option<Error> {
+		// When what comes back cannot be read, nothing is said to be coming.
+		let (held, giving) = self.arriving_of(asset, held).ok()?;
 		let more: u64 = held.iter().fold(0u64, |acc, (_, v, _)| acc.saturating_add(*v));
 		let mut whys: Vec<&str> = held.iter().map(|(_, _, w)| *w).collect();
 		whys.dedup();
@@ -894,10 +1029,19 @@ impl Wallet {
 		let coins: Vec<String> = held.into_iter().map(|(l, ..)| l).collect();
 		let wait = self.settle_wait(&coins);
 		let when = wait.map(|(most, usual, _)| format!(", usually within {} s and at most {} s", usual, most)).unwrap_or_default();
+		// More coins than one participation gives up go in several, which one
+		// round takes together.
+		let parts = giving.div_ceil(super::round::MAX_GIVEN);
+		let split = if parts > 1 {
+			format!(" (the {} a refresh gives up go in {} participations of at most {} coins each, which the operator's next round \
+				takes together)", giving, parts, super::round::MAX_GIVEN)
+		} else {
+			String::new()
+		};
 		Some(Error::SettleFirst { asset: asset.to_string(), coins, wait,
-			message: format!("the wallet's coins of asset {} that pay this now hold {}, short of the {} it takes; {} more are {}, and pay it once \
-				a round has made them coins the wallet can spend{}: settle them first (settle_first), which puts through a round those that \
-				need one and waits for the rest, then ask again; nothing was signed", asset, live, need, more, why, when) })
+			message: format!("the wallet's coins of asset {} that pay this now hold {}, short of the {} it takes; {} more are {}{}, and pay it \
+				once a round has made them coins the wallet can spend{}: settle them first (settle_first), which puts through a round those \
+				that need one and waits for the rest, then ask again; nothing was signed", asset, live, need, more, why, split, when) })
 	}
 
 	/// The checkpoint transaction vsize of `coin`, sized as the operator sizes it.
@@ -9435,6 +9579,21 @@ mod tests {
 		instant_limit: Option<u64>,
 		max_margin_multiple: u64,
 	) -> (Wallet, Value, AssetId, AssetId, Vec<String>, std::path::PathBuf) {
+		margin_bound_fixture_with(tag, coins, floor_per_kvb, depth_limit, instant_limit, max_margin_multiple, json!({}))
+	}
+
+	/// [`margin_bound_fixture`], the operator's `info` taking `extra` too:
+	/// each of its objects merged into the one of that key (`fees`, `fills`,
+	/// …), anything else set.
+	fn margin_bound_fixture_with(
+		tag: &str,
+		coins: &[(u64, u32)],
+		floor_per_kvb: u64,
+		depth_limit: Option<usize>,
+		instant_limit: Option<u64>,
+		max_margin_multiple: u64,
+		extra: Value,
+	) -> (Wallet, Value, AssetId, AssetId, Vec<String>, std::path::PathBuf) {
 		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
 			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
 		let op = op_key.x_only_public_key().0;
@@ -9499,6 +9658,12 @@ mod tests {
 		});
 		if let Some(limit) = depth_limit {
 			info["depth_limit"] = json!(limit);
+		}
+		for (k, v) in extra.as_object().into_iter().flatten() {
+			match (info[k.as_str()].as_object_mut(), v.as_object()) {
+				(Some(have), Some(more)) => have.extend(more.clone()),
+				_ => info[k.as_str()] = v.clone(),
+			}
 		}
 		let server = super::super::wallet::operator_answering(info.clone());
 
@@ -9956,6 +10121,175 @@ mod tests {
 				other => panic!("amount {}: expected Error::SettleFirst, got {:?}", amount, other),
 			}
 		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// arca #879: what a spend names as arriving "in a round of the wallet's
+	/// own", and when, holds. The wallet holds one coin that pays now; 17
+	/// coins held for a preimage another party holds (`receiving`, #876); two
+	/// coins given up in a refresh a settle asked for, whose round the wallet
+	/// refused (#868) and could not decline; and 40 received coins of the
+	/// same asset given up in the refresh a settle asked for, which the
+	/// wallet cuts into participations of 16, 16 and 8 coins.
+	/// - Only the 40 are named, counted at what their refresh brings back
+	///   (its fee taken), never the preimage's coins or the refused round's,
+	///   and the time named is one round's, not one per participation.
+	/// - A payment the 40 cover waits for them (`settle_first`); one only
+	///   the others would cover is refused, never ticketed as waiting.
+	/// - `settle_first` waits for the 40 and leaves the refused round's
+	///   coins, saying why.
+	/// - The 40 live again and to be given up: counted less the refresh
+	///   fee each, in three participations, one round's time.
+	#[test]
+	fn arriving_counts_only_what_a_round_makes_the_wallets_and_names_one_rounds_time() {
+		let _serial = super::super::chain::gap_serial();
+		const EXPIRY: u32 = 1_900_000_000;
+		let mut coins = vec![(1_000_000u64, EXPIRY)];
+		coins.extend(std::iter::repeat_n((9_000_000u64, EXPIRY), 17));
+		coins.extend(std::iter::repeat_n((50_000_000u64, EXPIRY), 2));
+		coins.extend((0..40u64).map(|k| (2_000_000 + k * 1_000, EXPIRY)));
+		// The testnet's timings: a round a minute, blocks a minute apart,
+		// rounds held ten minutes for their forfeits; a refresh fee of 0.2 %
+		// and 1,000 atoms a coin.
+		let extra = json!({"fees": {"refresh_ppm": 2_000, "refresh_base": "1000"},
+			"fills": {"round_interval_seconds": 60, "block_seconds": 60, "forfeit_window_seconds": 600},
+			"batches": {"no_sweep": true}});
+		let (mut w, info, asset, _, ids, dir) = margin_bound_fixture_with("arriving-879", &coins, 150, None, None, 25, extra);
+		let receiving: Vec<String> = ids[1..18].to_vec();
+		let refused: Vec<String> = ids[18..20].to_vec();
+		let received: Vec<String> = ids[20..60].to_vec();
+		let value_of: BTreeMap<String, u64> = ids.iter().map(|l| (l.clone(), w.store.coin(l).unwrap().unwrap().value)).collect();
+		// The fee the operator's schedule asks for each, as a refresh of them
+		// all quotes it: what `settle_first` would give them up for.
+		let q = w.refresh_quote(&received, None).unwrap();
+		let fee_of: BTreeMap<String, u64> = q.coins().iter()
+			.map(|c| (c["leaf_id"].as_str().unwrap().to_string(), c["fee"].as_str().unwrap().parse::<u64>().unwrap())).collect();
+		assert_eq!(fee_of.len(), 40);
+		assert!(fee_of.values().all(|f| *f > 1_000), "every coin pays the base and its share: {:?}", fee_of);
+		let gross: u64 = received.iter().map(|l| value_of[l]).sum();
+		let fees: u64 = received.iter().map(|l| fee_of[l]).sum();
+		let net = gross - fees;
+		// One round, not yet built, as a spend waits for it.
+		let one = w.final_within(&info, None).unwrap();
+		assert_eq!((one.most, one.usual), (900, 360), "a round, its forfeits' window, two blocks and the release");
+
+		// Held for a preimage another party holds (#876).
+		for l in &receiving {
+			w.store.set_coin_state(l, "receiving", "the leaf received over Lightning under a hash this wallet did not make: held for \
+				its preimage").unwrap();
+		}
+		// A refresh of the wallet's own waiting for a round: its coins given
+		// up, its one new leaf the coins less their fee.
+		let give_up = |w: &Wallet, pid: &str, coins: &[String]| -> u64 {
+			let fee: u64 = coins.iter().map(|l| fee_of.get(l).copied().unwrap_or(1_000)).sum();
+			let back = coins.iter().map(|l| value_of[l]).sum::<u64>() - fee;
+			let body = json!({"inputs": coins.iter().map(|l| json!({"leaf_id": l})).collect::<Vec<_>>(),
+				"outputs": [{"leaf": {"asset": asset.to_string(), "value": back.to_string()}}],
+				"fees": [{"asset": asset.to_string(), "amount": fee.to_string()}]});
+			w.store.put_participation(pid, &body.to_string(), &json!(coins).to_string(), "[]").unwrap();
+			w.store.set_participation(pid, "pending", None, None).unwrap();
+			for l in coins {
+				w.store.set_coin_state(l, "given", &format!("participation {}", pid)).unwrap();
+			}
+			back
+		};
+		// The refresh whose round the wallet refused in its forfeit step, by
+		// an operator that takes no decline: its coins stay given.
+		let refused_pid = hex(&[0x86; 32]);
+		let refused_round = hex(&[0x68; 32]);
+		give_up(&w, &refused_pid, &refused);
+		let r = w.refused_round(&refused_pid, &json!({"state": "issued", "round": {"txid": refused_round}}), &refused,
+			Error::Refused("the new leaf fails the wallet's checks: level 0 holds a reserve of 592; the wallet requires 596 at least".into()))
+			.unwrap();
+		assert!(r.get("declined").is_none(), "nothing declined: {}", r);
+		// The 40 received coins, given up in the participations a refresh of
+		// them makes: 16, 16 and 8 coins.
+		let parts: Vec<Vec<String>> = received.chunks(super::super::round::MAX_GIVEN).map(|c| c.to_vec()).collect();
+		assert_eq!(parts.iter().map(Vec::len).collect::<Vec<_>>(), vec![16, 16, 8]);
+		let pids: Vec<String> = (0..parts.len()).map(|k| hex(&[0x40 + k as u8; 32])).collect();
+		let back: u64 = parts.iter().zip(&pids).map(|(c, p)| give_up(&w, p, c)).sum();
+		assert_eq!(back, net);
+		// A settle asked for them all, as the wallet's upkeep does.
+		w.keep_settling(&[received.clone(), refused.clone()].concat()).unwrap();
+		assert_eq!(w.in_refused_rounds().unwrap().keys().cloned().collect::<Vec<_>>(), {
+			let mut r = refused.clone();
+			r.sort();
+			r
+		});
+
+		// Only the 40 are named.
+		let held = w.round_first(&info, asset, Spend::Pay, None, Reads::ALL).unwrap();
+		let named: BTreeSet<String> = held.iter().map(|(l, ..)| l.clone()).collect();
+		assert_eq!(named, received.iter().cloned().collect::<BTreeSet<_>>(), "neither the preimage's coins nor the refused round's");
+		let live = 1_000_000;
+		// What the 40 bring back, and no more, covers a spend; the time named
+		// is one round's.
+		match w.settle_first_of(asset, live, live + net, held.clone()) {
+			Some(Error::SettleFirst { coins, wait, message, .. }) => {
+				assert_eq!(coins.iter().cloned().collect::<BTreeSet<_>>(), named);
+				assert_eq!(wait, Some((one.most, one.usual, "round")), "{}", message);
+				assert!(message.contains(&format!("{} more are given up in a round of the wallet's own that settles it", net)), "{}", message);
+				assert!(message.contains("usually within 360 s and at most 900 s"), "{}", message);
+			},
+			other => panic!("expected settle_first, got {:?}", other),
+		}
+		assert!(w.settle_first_of(asset, live, live + net + 1, held.clone()).is_none(), "their refresh's fee is not counted as arriving");
+		assert!(w.settle_first_of(asset, live, live + gross, held).is_none(), "their value before the fee is not what arrives");
+		assert_eq!(w.settle_wait(&received), Some((one.most, one.usual, "round")), "three participations take one round");
+
+		// A payment of the asset: one the 40 cover waits for them; one only the
+		// refused round's coins or the preimage's would cover is refused.
+		let req = w.receive(Some(asset), None).unwrap()["request"].as_str().unwrap().to_string();
+		match w.send_quote(&req, Some(net / 2), Some(asset)).unwrap_err() {
+			Error::SettleFirst { coins, wait, .. } => {
+				assert_eq!(coins.iter().cloned().collect::<BTreeSet<_>>(), named);
+				assert_eq!(wait, Some((one.most, one.usual, "round")));
+			},
+			other => panic!("expected settle_first, got {:?}", other),
+		}
+		for amount in [net + live, net + 50_000_000, net + 100_000_000] {
+			let err = w.send_quote(&req, Some(amount), Some(asset)).unwrap_err();
+			assert!(!matches!(err, Error::SettleFirst { .. }), "{}: waits for money that does not come: {:?}", amount, err);
+		}
+
+		// `settle_first` waits for the 40, one round, and leaves the refused
+		// round's coins, saying why; the preimage's are not its to name.
+		let s = w.settle_first(&[], Some(asset), None).unwrap();
+		let waiting: BTreeSet<String> = s["waiting"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+		assert_eq!(waiting, named, "{}", s);
+		assert!(s["settling"].as_array().unwrap().is_empty(), "{}", s);
+		let left: BTreeMap<String, String> = s["left"].as_array().unwrap().iter()
+			.map(|v| (v["leaf_id"].as_str().unwrap().to_string(), v["why"].as_str().unwrap().to_string())).collect();
+		assert_eq!(left.keys().cloned().collect::<BTreeSet<_>>(), refused.iter().cloned().collect::<BTreeSet<_>>(), "{}", s);
+		assert!(left.values().all(|why| why.contains(&refused_round) && why.contains("the wallet refused")), "{:?}", left);
+		assert_eq!((s["ready"].clone(), s["final_in_seconds"].clone(), s["usual_in_seconds"].clone(), s["waiting_for"].clone()),
+			(json!(false), json!(one.most), json!(one.usual), json!("round")), "{}", s);
+
+		// The 40 live again (their refreshes taken back) and to be given up:
+		// each counted less the fee a refresh of them all asks, in three
+		// participations a round takes together.
+		for (p, c) in pids.iter().zip(&parts) {
+			w.store.set_participation(p, "void", None, None).unwrap();
+			for l in c {
+				w.store.set_coin_state(l, "live", "").unwrap();
+			}
+		}
+		let to_give: Vec<(String, u64, &'static str)> = received.iter().map(|l| (l.clone(), value_of[l], "arriving")).collect();
+		match w.settle_first_of(asset, live, live + net, to_give.clone()) {
+			Some(Error::SettleFirst { coins, wait, message, .. }) => {
+				assert_eq!(coins.iter().cloned().collect::<BTreeSet<_>>(), named);
+				assert_eq!(wait, Some((one.most, one.usual, "round")), "{}", message);
+				assert!(message.contains(&format!("{} more are arriving (the 40 a refresh gives up go in 3 participations of at most 16 \
+					coins each, which the operator's next round takes together)", net)), "{}", message);
+			},
+			other => panic!("expected settle_first, got {:?}", other),
+		}
+		assert!(w.settle_first_of(asset, live, live + net + 1, to_give).is_none(), "the refresh fee does not arrive");
+
+		// Once the wallet completes a round of the refused refresh, its coins
+		// are no longer held as refused (the mark is read only while open).
+		w.store.set_participation(&refused_pid, "forfeiting", None, Some(&refused_round)).unwrap();
+		assert!(w.in_refused_rounds().unwrap().is_empty());
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
