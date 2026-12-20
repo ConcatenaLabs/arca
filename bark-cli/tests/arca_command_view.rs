@@ -111,8 +111,20 @@ fn sign_p2wpkh(tx: &mut Transaction, i: usize, prev: &elements::TxOut, key: &ele
 	tx.input[i].witness.script_witness = vec![der, pk.serialize().to_vec()];
 }
 
+// Every request a wallet in this process makes of an operator is a gap
+// (`bark::arca::chain::gap`): an open wallet's chain source then looks at the
+// node again at its next read, whichever wallet made it. The tests here count
+// an open wallet's node calls, so they run one at a time; run together, one's
+// commands (a send, a quote) count in the other's calls.
+static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+	ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_wallet_answers_from_the_view_and_sees_every_change_before_it_signs() {
+	let _one = one_at_a_time();
 	sees_every_change(false).await
 }
 
@@ -122,6 +134,7 @@ async fn an_open_wallet_answers_from_the_view_and_sees_every_change_before_it_si
 /// to `sync`.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_coins_only_start_sees_every_change_to_a_coin_before_it_signs() {
+	let _one = one_at_a_time();
 	sees_every_change(true).await
 }
 
@@ -170,14 +183,18 @@ async fn sees_every_change(coins_only: bool) {
 	}
 
 	// --- Between tip changes ---
+	let gaps = bark::arca::chain::gaps();
 	let (first, n_first) = library(&mut w, "coins", json!({}));
 	let first = first.unwrap();
 	let (again, n_again) = library(&mut w, "coins", json!({}));
+	let gaps = bark::arca::chain::gaps() - gaps;
 	let (fresh, n_fresh) = afresh(&a, "coins", json!({}));
-	println!("coins: {} node calls opened afresh, {} for the first command of the open wallet, {} for the next", n_fresh, n_first, n_again);
+	println!("coins: {} node calls opened afresh, {} for the first command of the open wallet, {} for the next ({} gaps in the process \
+		meanwhile)", n_fresh, n_first, n_again, gaps);
 	assert_eq!(again.unwrap(), first, "the open wallet answers the same between tip changes");
 	assert_eq!(fresh.unwrap(), first, "and the same as a wallet opened afresh");
-	assert!(n_again <= 8 && n_again < n_fresh, "the chain read again from the view: {} calls against {}", n_again, n_fresh);
+	assert!(n_again <= 8 && n_again < n_fresh, "the chain read again from the view: {} calls against {} ({} gaps in the process meanwhile)",
+		n_again, n_fresh, gaps);
 	for cmd in ["balance", "swaps", "participations"] {
 		let (_, n) = library(&mut w, cmd, json!({}));
 		let (_, n2) = library(&mut w, cmd, json!({}));
