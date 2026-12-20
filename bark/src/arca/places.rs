@@ -556,23 +556,25 @@ impl Wallet {
 	/// Where the received value in the change of the wallet's own payment
 	/// `record` ([`Self::own_payment`]) stands in the order of arrival: the
 	/// latest of the received coins it was paid out of, each where it stood
-	/// itself (the signer's record entry of the transfer that made it, or,
+	/// itself (the signer's record entry of the transfer that made it and its
+	/// position in the store's order, which breaks ties among the coins of one
+	/// transfer, or,
 	/// for the change of an earlier own payment, where its own coins stood).
 	/// A coin given is found in the store (`by`: leaf ids by record), or read
 	/// back through its record while it is the change of an own payment.
 	/// `None` when a coin given stands nowhere the wallet can tell, as when a
 	/// restore's history does not hold it yet: the change then stands at
 	/// its own transfer.
-	fn arrival(&self, record: &CoinRecord, by: &HashMap<Vec<u8>, String>) -> Result<Option<u64>, Error> {
+	fn arrival(&self, record: &CoinRecord, by: &HashMap<Vec<u8>, (String, usize)>) -> Result<Option<(u64, usize)>, Error> {
 		let CoinRecord::Transfer(t) = record else { return Ok(None) };
-		let mut latest: Option<u64> = None;
+		let mut latest: Option<(u64, usize)> = None;
 		for i in &t.inputs {
 			if self.lineage(&i.coin) != Lineage::Received {
 				continue;
 			}
 			let Ok(bytes) = i.coin.to_bytes() else { return Ok(None) };
 			let entry = match by.get(&bytes) {
-				Some(leaf) => self.store.coin_entry(leaf)?,
+				Some((leaf, pos)) => self.store.coin_entry(leaf)?.map(|e| (e, *pos)),
 				None => None,
 			};
 			let at = if self.own_payment(&i.coin) {
@@ -759,9 +761,10 @@ impl Wallet {
 		// count made afresh, stands where the coins it was paid out of stood
 		// ([`Self::arrival`]), never behind its own transfer. A coin counted
 		// is counted wherever it stands, and one that waits arrives.
-		let mut by_record: Option<HashMap<Vec<u8>, String>> = None;
-		let mut moved = false;
-		for (entry, i) in received.iter_mut() {
+		let mut by_record: Option<HashMap<Vec<u8>, (String, usize)>> = None;
+		let mut moved: Vec<Option<(u64, usize, usize)>> = vec![None; received.len()];
+		let mut any = false;
+		for (n, (entry, i)) in received.iter().enumerate() {
 			let c = &coins[*i].0;
 			if sticky.contains(&c.leaf_id) || deferred.contains(&c.leaf_id) {
 				continue;
@@ -771,15 +774,24 @@ impl Wallet {
 				continue;
 			}
 			if by_record.is_none() {
-				by_record = Some(self.store.coins()?.into_iter().map(|c| (c.record, c.leaf_id)).collect());
+				by_record = Some(self.store.coins()?.into_iter().enumerate().map(|(k, c)| (c.record, (c.leaf_id, k))).collect());
 			}
-			if let Some(at) = self.arrival(&record, by_record.as_ref().expect("read above"))?.filter(|at| *at < *entry) {
-				*entry = at;
-				moved = true;
+			let by = by_record.as_ref().expect("read above");
+			let Some((_, own)) = by.get(&c.record) else { continue };
+			if let Some(at) = self.arrival(&record, by)?.filter(|at| *at < (*entry, *own)) {
+				moved[n] = Some((at.0, at.1, *own));
+				any = true;
 			}
 		}
-		if moved {
-			received.sort();
+		if any {
+			// Every coin by its place in the store's order, the change by its
+			// ancestor's, then its own as the last tie-break.
+			let by = by_record.as_ref().expect("read above");
+			let pos = |i: usize| by.get(&coins[i].0.record).map_or(usize::MAX, |(_, k)| *k);
+			let mut order: Vec<((u64, usize, usize), (u64, usize))> = received.iter().zip(moved)
+				.map(|(&(entry, i), m)| (m.unwrap_or((entry, pos(i), pos(i))), (m.map_or(entry, |m| m.0), i))).collect();
+			order.sort();
+			received = order.into_iter().map(|(_, r)| r).collect();
 		}
 		let counts = |c: &CoinRow| {
 			let w = worth(c).unwrap_or(0);
@@ -2271,6 +2283,35 @@ mod place_tests {
 			assert_eq!(Wallet::barred(&p, Spend::Pay), vec![second.clone()], "read between: {}", read_between);
 			assert_eq!(h.w.arriving_names(&p, &[end.clone(), second.clone()]), vec![second.clone()], "read between: {}", read_between);
 		}
+	}
+
+	/// arca #754: two coins of one transfer (one entry of the signer's) are
+	/// paid the wallet, A then B, and A is paid out of into change C. A count
+	/// made afresh (after a restore, or a limit set later) places C where A
+	/// stood, among the coins of that entry, not behind B by the rowid of its
+	/// own: with room for one, C counts and B arrives.
+	#[test]
+	fn own_change_keeps_the_place_of_its_coin_among_coins_of_one_entry() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-754-equal-entry");
+		let x = h.x;
+		let lim = 600_000;
+		let s = h.theirs(151, x, 1_200_000);
+		let ab = h.reassign(&[(&s, false)], &[(x, 600_000, true), (x, 600_000, true)], 1);
+		let (a, b) = (ab[0].clone(), ab[1].clone());
+		assert_eq!(h.w.store.coin_entry(&a).unwrap(), h.w.store.coin_entry(&b).unwrap());
+
+		// No count is made before A is paid out of: the store holds no note of
+		// what was counted, so the count below is a fresh one. A is stored
+		// ahead of B, and C, made last, behind B: by the rowid alone B would
+		// beat C.
+		let ra = h.record(&a);
+		let c = h.reassign(&[(&ra, false)], &[(x, 100_000, false), (x, 499_520, true), (x, 480, false)], 2).remove(0);
+		assert!(h.w.paid_by_another(&h.record(&b)) && !h.w.paid_by_another(&h.record(&c)));
+		let p = h.places(lim);
+		assert_eq!((p.of(&c), p.of(&b)), (Some(Place::Counted), Some(Place::Arriving)), "a count made afresh");
+		assert_eq!((p.counted_of.get(&c), p.counted), (Some(&499_520), 499_520));
+		assert_eq!(h.w.arriving_names(&p, &[c.clone(), b.clone()]), vec![b.clone()]);
 	}
 
 	/// arca #754: the change of a payment another store of the mnemonic made
