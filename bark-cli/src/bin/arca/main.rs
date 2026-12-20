@@ -580,7 +580,8 @@ enum Cmd {
 		#[arg(long)]
 		shown: Option<String>,
 		/// The caller's name for this payment, kept with it (at most 128
-		/// bytes). Asked again under it, it is the same payment, never paid
+		/// bytes, not white space alone). Asked again under it, the same way
+		/// (`--amount` or `--coins`), it is the same payment, never paid
 		/// twice; under another, it is another payment, even of the same
 		/// amount to the same address while the first is under way. Without
 		/// it, the same asset, amount and address the wallet has not finished

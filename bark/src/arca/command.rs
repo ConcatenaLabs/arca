@@ -757,10 +757,10 @@ fn opt_u64(v: &Value, what: &str) -> Result<Option<u64>, Error> {
 }
 
 /// An offboard's `payment_id`, as [`super::offboard::check_payment_id`]
-/// takes it, or none. Unlike other optional arguments, an empty one is
-/// refused, not read as none: none asks for the retry of an offboard of the
-/// same asset, amount and address, which an id left empty by mistake would
-/// silently ask for.
+/// takes it, or none. Unlike other optional arguments, an empty one (or one
+/// of white space alone) is refused, not read as none: none asks for the
+/// retry of an offboard of the same asset, amount and address, which an id
+/// left empty by mistake would silently ask for.
 fn payment_id(v: &Value) -> Result<Option<&str>, Error> {
 	match v {
 		Value::Null => Ok(None),
@@ -845,10 +845,10 @@ mod test {
 		assert_eq!(order(&json!({})).unwrap_err().to_string(), "cannot parse the order is missing");
 	}
 
-	/// arca #688: an offboard's payment id, or none; an empty one is refused
-	/// (none asks for the retry of the same asset, amount and address), as
-	/// is one longer than the bound, not text, or holding a control
-	/// character.
+	/// arca #688: an offboard's payment id, or none; an empty one, or one of
+	/// white space alone, is refused (none asks for the retry of the same
+	/// asset, amount and address), as is one longer than the bound, not
+	/// text, or holding a control character.
 	#[test]
 	fn a_payment_id_is_text_of_at_most_its_bound() {
 		use super::super::offboard::MAX_PAYMENT_ID;
@@ -857,6 +857,12 @@ mod test {
 		let most = "x".repeat(MAX_PAYMENT_ID);
 		assert_eq!(payment_id(&json!(most)).unwrap(), Some(most.as_str()));
 		assert!(payment_id(&json!("")).unwrap_err().to_string().contains("the payment id is empty"));
+		for blank in [" ", "   ", "\u{a0}", "\u{3000}\u{2003}"] {
+			assert_eq!(payment_id(&json!(blank)).unwrap_err().to_string(), "cannot parse the payment id is empty or white space alone: name \
+				one, or name none to have the same asset, amount and address taken as the same payment", "{:?}", blank);
+		}
+		// White space around an id is part of it, compared exactly.
+		assert_eq!(payment_id(&json!(" a ")).unwrap(), Some(" a "));
 		assert_eq!(payment_id(&json!("x".repeat(MAX_PAYMENT_ID + 1))).unwrap_err().to_string(),
 			format!("cannot parse the payment id is {} bytes, more than the {} an offboard takes", MAX_PAYMENT_ID + 1, MAX_PAYMENT_ID));
 		// Bytes, not characters: 65 two-byte characters are 130 bytes.
