@@ -7,6 +7,9 @@ mod common;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use elements::hashes::Hash;
+use serde_json::{json, Value};
+
 use common::db::TestDb;
 use common::fake::{tx, FakeChain};
 use server::chain::finality::{FinalityError, MEMPOOL_BUDGET};
@@ -103,6 +106,101 @@ async fn a_certified_descendant_certifies() {
 	chain.mine(102, true, vec![]);
 	f.sync().await.unwrap();
 	assert_eq!(f.status(&txid).await.unwrap(), Finality::Final { height: 1, block: b1, depth: 2 });
+}
+
+#[tokio::test]
+async fn explicit_finality_and_the_legacy_tail_change_at_a_fixed_tip() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let genesis = chain.tip().unwrap();
+	let f = service(&db, &chain).await;
+	let legacy = tx("legacy");
+	let activated = tx("activated");
+	let (a, b) = (legacy.txid(), activated.txid());
+	f.watch(a, "board").await.unwrap();
+	f.watch(b, "round").await.unwrap();
+	let tail = chain.mine(100, false, vec![legacy]);
+	chain.mine(101, false, vec![]);
+	let first = chain.mine(102, false, vec![activated]);
+	let tip = chain.mine(103, false, vec![]);
+	chain.set_explicit(&tip, false, 1);
+	chain.set_explicit(&first, true, 2);
+	f.sync().await.unwrap();
+	assert_eq!(f.status(&b).await.unwrap(), Finality::Settled { height: 3, block: first, depth: 1 });
+	assert!(!db.store.block_at(3).await.unwrap().unwrap().certified);
+	assert_eq!(f.status(&a).await.unwrap(), Finality::Final { height: 1, block: tail, depth: 3 });
+	let statuses = f.statuses(&[a, b]).await.unwrap();
+	assert_eq!(statuses[&a], f.status(&a).await.unwrap());
+	assert_eq!(statuses[&b], f.status(&b).await.unwrap());
+	assert_eq!(f.latest_final().await.unwrap().unwrap().0, 2);
+
+	// A conflict withdraws the proof without disconnecting either block.
+	chain.set_explicit(&first, false, 2);
+	f.sync().await.unwrap();
+	assert_eq!(chain.tip().unwrap(), tip);
+	assert_eq!(f.status(&b).await.unwrap(), Finality::Unsettled { height: 3, block: first });
+	assert_eq!(f.status(&a).await.unwrap(), Finality::Unsettled { height: 1, block: tail });
+	let statuses = f.statuses(&[a, b]).await.unwrap();
+	assert_eq!(statuses[&a], f.status(&a).await.unwrap());
+	assert_eq!(statuses[&b], f.status(&b).await.unwrap());
+	assert_eq!(f.latest_final().await.unwrap(), Some((0, genesis)));
+
+	// A later proof cannot substitute for the explicit target's own proof.
+	chain.set_explicit(&tip, true, 1);
+	f.sync().await.unwrap();
+	assert!(matches!(f.status(&b).await.unwrap(), Finality::Unsettled { .. }));
+	chain.set_explicit(&first, true, 2);
+	assert!(f.status(&a).await.unwrap().is_final());
+	for height in 1..=4 {
+		assert!(!db.store.block_at(height).await.unwrap().unwrap().certified);
+	}
+}
+
+#[tokio::test]
+async fn invalid_activation_depth_cannot_release_the_legacy_tail_at_zero() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let genesis = chain.tip().unwrap();
+	let mut cfg = config(Certification::Required);
+	cfg.anchor_depth = 0;
+	let f = FinalityService::new(db.store.clone(), chain.clone() as Arc<dyn ChainSource>, cfg).await.unwrap();
+	let legacy = tx("legacy");
+	let activated = tx("activation");
+	let (a, b) = (legacy.txid(), activated.txid());
+	f.watch(a, "board").await.unwrap();
+	f.watch(b, "round").await.unwrap();
+	let tail = chain.mine(100, false, vec![legacy]);
+	chain.mine(100, false, vec![]);
+	let first = chain.mine(100, false, vec![activated]);
+	let tip = chain.mine(100, false, vec![]);
+	chain.set_explicit(&tip, true, 1);
+	let mut header = json!({"posfinal": true, "anchorstatus": "standing",
+		"unresolvedconflict": false, "chain_operational": true});
+	for depth in [None, Some(Value::Null), Some(json!("1")), Some(json!(true)),
+		Some(json!(1.5)), Some(json!(0)), Some(json!(-1)), Some(json!(1)), Some(json!(2))] {
+		if let Some(depth) = &depth {
+			header["anchordepth"] = depth.clone();
+		} else {
+			header.as_object_mut().unwrap().remove("anchordepth");
+		}
+		chain.set_explicit_header(&first, &header);
+		f.sync().await.unwrap();
+		let valid = header["anchordepth"].as_i64().is_some_and(|d| d >= 1);
+		for (txid, height, block) in [(a, 1, tail), (b, 3, first)] {
+			let expected = if valid { Finality::Final { height, block, depth: 0 } }
+				else { Finality::Unsettled { height, block } };
+			assert_eq!(f.status(&txid).await.unwrap(), expected, "{depth:?} at height {height}");
+			assert_eq!(f.block_final(&block.to_byte_array()).await.unwrap(), Some(valid));
+		}
+		assert!(!db.store.block_at(3).await.unwrap().unwrap().certified);
+		let statuses = f.statuses(&[a, b]).await.unwrap();
+		assert_eq!(statuses[&a], f.status(&a).await.unwrap());
+		assert_eq!(statuses[&b], f.status(&b).await.unwrap());
+		assert_eq!(f.latest_final().await.unwrap(), Some((4, tip)));
+		chain.set_explicit(&tip, false, 1);
+		assert_eq!(f.latest_final().await.unwrap(), if valid { Some((3, first)) } else { Some((0, genesis)) });
+		chain.set_explicit(&tip, true, 1);
+	}
 }
 
 #[tokio::test]

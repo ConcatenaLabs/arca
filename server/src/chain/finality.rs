@@ -11,10 +11,11 @@
 //! - settled: in a certified block, its anchor not yet buried enough;
 //! - final: certified, and its anchor buried `anchor_depth` Bitcoin blocks.
 //!
-//! A block is certified when the node reports the committee's certificate for
-//! it, or for a block above it: a certified block cannot be left without
-//! leaving its ancestors. The anchor's burial is counted as SeqLN counts it:
-//! the anchor height of the tip less the anchor height of the block. The node
+//! A block reporting `posfinal` needs its own standing proof, no unresolved
+//! conflict and an operational chain each time it is checked. A legacy
+//! block can inherit a stored certificate or the live verdict of its first
+//! explicit descendant. Burial is the difference in anchor heights
+//! from the tip, capped by the depth reported for that block. The node
 //! must validate its anchors against the parent chain (`-validateanchor`), and
 //! nothing becomes final while it reports its tip's anchor as anything but
 //! `ok`.
@@ -48,7 +49,7 @@ use elements::hashes::Hash;
 use elements::{BlockHash, Txid};
 use tokio::sync::{broadcast, Mutex};
 
-use super::{ChainError, ChainSource, HeaderInfo};
+use super::{ChainError, ChainSource, HeaderFinality, HeaderInfo};
 use crate::store::{BlockRow, Scan, Store, StoreError};
 
 /// Whether the chain's blocks carry a committee's certificate, and so whether
@@ -404,7 +405,11 @@ impl FinalityService {
 				fork = Some(b);
 				break;
 			}
-			let h = self.call(move |c| c.header(&hash)).await?;
+			let (mut h, proof) = self.call(move |c| c.header_with_finality(&hash)).await?;
+			// Only legacy certificates belong in the inheritable store.
+			if matches!(proof, HeaderFinality::Explicit { .. }) {
+				h.certified = None;
+			}
 			let start = match (lowest, self.config.start_height) {
 				(Some(l), _) => l,
 				(None, Some(s)) => s,
@@ -462,9 +467,11 @@ impl FinalityService {
 		if let Some(top) = self.store.tip_block().await? {
 			for hash in self.store.uncertified_from(top.height.saturating_sub(self.config.cert_lookback)).await? {
 				let bh = BlockHash::from_byte_array(hash);
-				let h = self.call(move |c| c.header(&bh)).await?;
-				if h.certified == Some(true) {
-					self.store.set_certified(&hash, true).await?;
+				// Lowest first. From activation on, proofs are read at release.
+				match self.call(move |c| c.header_finality(&bh)).await? {
+					HeaderFinality::Legacy(Some(true)) => self.store.set_certified(&hash, true).await?,
+					HeaderFinality::Legacy(_) => {},
+					HeaderFinality::Explicit { .. } => break,
 				}
 			}
 		}
@@ -555,13 +562,7 @@ impl FinalityService {
 			Some(b) => b,
 			None => return Ok(None),
 		};
-		let certified = match self.config.certification {
-			Certification::NotOnThisChain => true,
-			Certification::Required => self.store.certified_at_or_above(block.height).await?,
-		};
-		let tip = self.store.tip_block().await?.ok_or_else(|| StoreError::Corrupt("a located block with no tip".into()))?;
-		let depth = tip.anchor_height.saturating_sub(block.anchor_height);
-		Ok(Some(certified && depth >= self.config.anchor_depth as u64 && self.anchor_ok.load(Ordering::SeqCst)))
+		Ok(Some(self.block_status(block).await?.is_final()))
 	}
 
 	/// The highest block of the followed chain that is final now: certified,
@@ -576,12 +577,9 @@ impl FinalityService {
 		let Some(tip) = self.store.tip_block().await? else {
 			return Ok(None);
 		};
-		let max_height = match self.config.certification {
-			Certification::NotOnThisChain => tip.height,
-			Certification::Required => match self.store.highest_certified().await? {
-				Some(h) => h.min(tip.height),
-				None => return Ok(None),
-			},
+		let highest = match self.config.certification {
+			Certification::NotOnThisChain => None,
+			Certification::Required => self.store.highest_certified().await?,
 		};
 		let max_anchor = if self.config.anchor_depth == 0 {
 			None
@@ -591,17 +589,51 @@ impl FinalityService {
 				None => return Ok(None),
 			}
 		};
-		if max_anchor.is_none() && max_height == tip.height {
-			return Ok(Some((tip.height, BlockHash::from_byte_array(tip.hash))));
+		let hash = BlockHash::from_byte_array(tip.hash);
+		let tip_proof = self.call(move |c| c.header_finality(&hash)).await?;
+		let mut max_height = match (tip_proof, self.config.certification) {
+			(HeaderFinality::Explicit { .. }, _) | (_, Certification::NotOnThisChain) => tip.height,
+			(_, Certification::Required) => match highest {
+				Some(h) => h.min(tip.height),
+				None => return Ok(None),
+			},
+		};
+		loop {
+			let candidate = if max_anchor.is_none() && max_height == tip.height {
+				Some((tip.height, tip.hash))
+			} else {
+				self.store.highest_block_within(max_height, max_anchor).await?
+			};
+			let Some((height, hash)) = candidate else { return Ok(None) };
+			let hash = BlockHash::from_byte_array(hash);
+			// The SQL filter checks local burial. Explicit proofs can be withdrawn
+			// independently of the proof on any other block.
+			let proof = if height == tip.height { tip_proof }
+				else { self.call(move |c| c.header_finality(&hash)).await? };
+			match proof {
+				HeaderFinality::Explicit { finalized, .. } => {
+					if finalized && proof.depth(u64::MAX).is_some_and(|d| d >= self.config.anchor_depth as u64) {
+						return Ok(Some((height, hash)));
+					}
+					let Some(previous) = height.checked_sub(1) else { return Ok(None) };
+					max_height = previous;
+				},
+				HeaderFinality::Legacy(_) => {
+					if self.config.certification == Certification::NotOnThisChain || highest.is_some_and(|h| h >= height)
+						|| self.activation_final(height, &tip).await? {
+						return Ok(Some((height, hash)));
+					}
+					let Some(highest) = highest else { return Ok(None) };
+					return Ok(self.store.highest_block_within(highest, max_anchor).await?
+						.map(|(h, hash)| (h, BlockHash::from_byte_array(hash))));
+				},
+			}
 		}
-		Ok(self.store.highest_block_within(max_height, max_anchor).await?
-			.map(|(h, hash)| (h, BlockHash::from_byte_array(hash))))
 	}
 
-	/// [`Self::status`] for each of `txids`, by the same rule, in three
-	/// queries whatever their number, where a status costs three each: what
-	/// reads the finality of thousands of coins at once (the wallet's coin
-	/// selection) asks here.
+	/// [`Self::status`] for each of `txids`, sharing the location, tip and
+	/// legacy certificate queries. Read each distinct block's proof once
+	/// and share the first explicit descendant's verdict within this call.
 	pub async fn statuses(&self, txids: &[Txid]) -> Result<std::collections::HashMap<Txid, Finality>, FinalityError> {
 		let _pass = self.pass.lock().await;
 		let ids: Vec<[u8; 32]> = txids.iter().map(|t| t.to_byte_array()).collect();
@@ -618,26 +650,20 @@ impl FinalityService {
 			Certification::Required => self.store.highest_certified().await?,
 		};
 		let tip = self.store.tip_block().await?.ok_or_else(|| StoreError::Corrupt("a located block with no tip".into()))?;
-		let anchor_ok = self.anchor_ok.load(Ordering::SeqCst);
+		let mut checked = std::collections::HashMap::new();
+		let mut activation = None;
 		for t in txids {
 			let Some(block) = located.get(&t.to_byte_array()) else {
 				out.insert(*t, Finality::NotInChain);
 				continue;
 			};
-			let hash = BlockHash::from_byte_array(block.hash);
-			let certified = match self.config.certification {
-				Certification::NotOnThisChain => true,
-				Certification::Required => highest.is_some_and(|h| h >= block.height),
-			};
-			let f = if !certified {
-				Finality::Unsettled { height: block.height, block: hash }
-			} else {
-				let depth = tip.anchor_height.saturating_sub(block.anchor_height);
-				if depth >= self.config.anchor_depth as u64 && anchor_ok {
-					Finality::Final { height: block.height, block: hash, depth }
-				} else {
-					Finality::Settled { height: block.height, block: hash, depth }
-				}
+			let f = match checked.get(&block.hash) {
+				Some(f) => *f,
+				None => {
+					let f = self.block_status_at(block, &tip, highest, &mut activation).await?;
+					checked.insert(block.hash, f);
+					f
+				},
 			};
 			out.insert(*t, f);
 		}
@@ -652,16 +678,71 @@ impl FinalityService {
 			Some(b) => b,
 			None => return Ok(Finality::NotInChain),
 		};
+		self.block_status(block).await
+	}
+
+	/// Find the first explicit descendant of an uncertified legacy block.
+	/// The tip may still be waiting for its own proof. Only the header
+	/// format changes once at activation, so search by format, never by verdict.
+	async fn activation_final(&self, mut legacy: u64, tip: &BlockRow) -> Result<bool, FinalityError> {
+		if tip.height <= legacy {
+			return Ok(false);
+		}
+		let hash = BlockHash::from_byte_array(tip.hash);
+		let HeaderFinality::Explicit { mut finalized, .. } = self.call(move |c| c.header_finality(&hash)).await? else {
+			return Ok(false);
+		};
+		let mut explicit = tip.height;
+		while explicit - legacy > 1 {
+			let height = legacy + (explicit - legacy) / 2;
+			let Some(row) = self.store.block_at(height).await? else { return Ok(false) };
+			let hash = BlockHash::from_byte_array(row.hash);
+			match self.call(move |c| c.header_finality(&hash)).await? {
+				HeaderFinality::Legacy(_) => legacy = height,
+				HeaderFinality::Explicit { finalized: verdict, .. } => {
+					explicit = height;
+					finalized = verdict;
+				},
+			}
+		}
+		Ok(finalized)
+	}
+
+	async fn block_status(&self, block: BlockRow) -> Result<Finality, FinalityError> {
+		let tip = self.store.tip_block().await?.ok_or_else(|| StoreError::Corrupt("a located block with no tip".into()))?;
+		let highest = match self.config.certification {
+			Certification::NotOnThisChain => None,
+			Certification::Required => self.store.highest_certified().await?,
+		};
+		self.block_status_at(&block, &tip, highest, &mut None).await
+	}
+
+	async fn block_status_at(&self, block: &BlockRow, tip: &BlockRow, highest: Option<u64>,
+		activation: &mut Option<bool>) -> Result<Finality, FinalityError>
+	{
 		let hash = BlockHash::from_byte_array(block.hash);
-		let certified = match self.config.certification {
-			Certification::NotOnThisChain => true,
-			Certification::Required => self.store.certified_at_or_above(block.height).await?,
+		let proof = self.call(move |c| c.header_finality(&hash)).await?;
+		let certified = match proof {
+			HeaderFinality::Explicit { finalized, .. } => finalized,
+			HeaderFinality::Legacy(_) => match self.config.certification {
+				Certification::NotOnThisChain => true,
+				Certification::Required if highest.is_some_and(|h| h >= block.height) => true,
+				Certification::Required => match *activation {
+					Some(finalized) => finalized,
+					None => {
+						let finalized = self.activation_final(block.height, tip).await?;
+						*activation = Some(finalized);
+						finalized
+					},
+				},
+			},
 		};
 		if !certified {
 			return Ok(Finality::Unsettled { height: block.height, block: hash });
 		}
-		let tip = self.store.tip_block().await?.ok_or_else(|| StoreError::Corrupt("a located block with no tip".into()))?;
-		let depth = tip.anchor_height.saturating_sub(block.anchor_height);
+		let Some(depth) = proof.depth(tip.anchor_height.saturating_sub(block.anchor_height)) else {
+			return Ok(Finality::Unsettled { height: block.height, block: hash });
+		};
 		if depth >= self.config.anchor_depth as u64 && self.anchor_ok.load(Ordering::SeqCst) {
 			Ok(Finality::Final { height: block.height, block: hash, depth })
 		} else {
