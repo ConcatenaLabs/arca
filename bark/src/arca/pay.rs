@@ -7,7 +7,7 @@ use std::str::FromStr;
 use elements::hashes::{sha256, Hash};
 use elements::secp256k1_zkp::schnorr::Signature;
 use elements::secp256k1_zkp::XOnlyPublicKey;
-use elements::{AssetId, OutPoint, Script};
+use elements::{AssetId, OutPoint, Script, TxOut};
 use serde_json::{json, Value};
 
 use arca_covenant::spend::{margin_for, FeeSource};
@@ -2471,13 +2471,19 @@ impl Wallet {
 		// the wallet holds (the checkpoint, then the reassignment) before the
 		// sender's delay runs out. It is refused only once a spend that is no
 		// step of its path, and is final, has cut that path: then there is
-		// nothing left to take home.
+		// nothing left to take home. That spend is read where the path names
+		// it, or looked for within the coin's exit window of blocks
+		// ([`Wallet::final_cut`]); one the search did not reach is no cut,
+		// and the coin is kept and taken home, its note saying so.
 		let mut answer = false;
+		let mut cut_short = false;
 		if let Some(e) = &boards_spent && !home && !late && !due {
-			if self.cut_by_final_spend(&a.valid)? {
+			let cut = self.final_cut(&a.valid)?;
+			if cut.cut {
 				let why = format!("{}, and a final spend that is no step of the coin's path has cut it", e);
 				return Err(self.dead_trade(Error::Refused(why), &a.valid, &record, claimed));
 			}
+			cut_short = cut.short;
 			answer = true;
 		}
 		// A coin resting on a board carries the board's dates. One that
@@ -2488,11 +2494,26 @@ impl Wallet {
 		// and takes into no refresh: `sync` takes it on the chain.
 		let board_expiry = self.board_expiry(&record, &a.bases)?;
 		let past_deadline = board_expiry.is_some_and(|e| now.to_consensus_u32() as u64 + WalletPolicy::EXIT_DEADLINE as u64 >= e as u64);
-		let lineage: BTreeSet<Script> = a.valid.lineage().into_iter().map(|o| o.output.script_pubkey).collect();
+		let lineage_outs: Vec<TxOut> = a.valid.lineage().into_iter().map(|o| o.output.txout()).collect();
+		let lineage: BTreeSet<Script> = lineage_outs.iter().map(|o| o.script_pubkey.clone()).collect();
 		// Read from the chain only where a batch output or board the coin
 		// descends from is spent: while each stands, nothing of its lineage
-		// can be on-chain.
-		let seen = self.chain.lineage_seen(&lineage, &a.valid.roots(), a.lowest_height())?;
+		// can be on-chain. A coin going on the chain at once whatever its
+		// lineage shows (a board spent, late, due, the signer stopped) reads
+		// it for its note alone, where the chain's set of unspent outputs and
+		// the mempool hold it now ([`super::chain::ChainSource::locate`], the
+		// read its exit makes too), no block read: a search of every block
+		// since its board could hold the wallet for minutes.
+		let seen = if answer || late || due || home {
+			if self.chain.descendants_from(&a.valid.roots(), a.lowest_height())?.is_none() {
+				BTreeSet::new()
+			} else {
+				self.chain.locate(&lineage_outs)?.into_iter().zip(&lineage_outs).filter(|(at, _)| at.is_some())
+					.map(|(_, o)| o.script_pubkey.clone()).collect()
+			}
+		} else {
+			self.chain.lineage_seen(&lineage, &a.valid.roots(), a.lowest_height())?
+		};
 		// A coin held off the chain must have nothing of its lineage there,
 		// or the owner of that step could spend it under the receiver. A
 		// coin taken on the chain at once goes on from wherever its lineage
@@ -2500,10 +2521,12 @@ impl Wallet {
 		// step first: refusing it would only lose it.
 		let on_chain = a.valid.check_lineage(|s| seen.contains(s)).err();
 		if let Some(e) = &on_chain && !late && !home && !due && !answer {
-			if self.cut_by_final_spend(&a.valid)? {
+			let cut = self.final_cut(&a.valid)?;
+			if cut.cut {
 				let why = format!("{}, and a final spend that is no step of the coin's path has cut it", e);
 				return Err(self.dead_trade(Error::Refused(why), &a.valid, &record, claimed));
 			}
+			cut_short = cut.short;
 			answer = true;
 		}
 		let (state, mut note) = if a.all_final() { ("live", String::new()) } else { ("pending", format!("waiting: {}", a.waiting())) };
@@ -2582,9 +2605,16 @@ impl Wallet {
 			(Some(why), AutoExit::Home)
 		} else if answer && !due && !late {
 			let why = format!("its lineage is on the chain already, taken there before the wallet read it{}{}: the operator co-signs \
-				no spend of it, and the wallet takes it home at once, publishing its path before any exit delay runs out",
+				no spend of it, and the wallet takes it home at once, publishing its path before any exit delay runs out{}",
 				on_chain.as_ref().map(|e| format!(" ({})", e)).unwrap_or_default(),
-				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default());
+				boards_spent.as_ref().map(|e| format!("; {}", e)).unwrap_or_default(),
+				if cut_short {
+					format!("; a spend that could have cut its path was looked for within its exit window of {} blocks from where the \
+						path is on the chain, not above them: the wallet calls it lost only for a spend it has seen, and its exit looks again",
+						super::exit::exit_window_blocks(&a.valid))
+				} else {
+					String::new()
+				});
 			(Some(why), AutoExit::Answer)
 		} else if due && !late {
 			let why = format!("it arrives a day or less from its exit date{}: the wallet takes it on the chain at once{}{}",
@@ -12781,6 +12811,561 @@ mod tests {
 		assert_eq!((bad_after.state.as_str(), bad_after.note.as_str()), ("offered", "swap s_fb"));
 
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Issue #780: a coin read from the mailbox that the wallet does not hold,
+	/// whose board is spent on the chain, is checked for a final spend that
+	/// cut its path without reading every block since the board: the spend
+	/// the path names is read by its id, any other looked for within the
+	/// coin's exit window of blocks, and a search cut short there calls no
+	/// spend a cut.
+	mod board_spent_780 {
+		use super::*;
+		use std::collections::{HashMap, HashSet};
+		use std::sync::atomic::{AtomicU64, Ordering};
+		use std::sync::{Arc, Mutex};
+
+		use arca_covenant::ValidOrigin;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		use elements::{BlockHash, Transaction, Txid};
+
+		use crate::arca::exit::{exit_window_blocks, Cut};
+		use crate::arca::wallet::wallet_at_for_tests;
+
+		/// The tip of every chain here.
+		const TIP: u64 = 6_000;
+		/// The board's height: 5,900 blocks below the tip.
+		const BOARD_AT: u64 = 100;
+
+		/// A node holding a chain of blocks `0..=TIP`, which counts every
+		/// request by method and keeps the highest height of a block any
+		/// request named (by its height or its hash).
+		struct Node {
+			url: String,
+			asked: Arc<Mutex<HashMap<String, u64>>>,
+			top_read: Arc<AtomicU64>,
+		}
+
+		impl Node {
+			fn asked(&self, method: &str) -> u64 {
+				self.asked.lock().unwrap().get(method).copied().unwrap_or(0)
+			}
+
+			/// Every block read: by its height, or by its hash.
+			fn blocks_read(&self) -> u64 {
+				self.asked("getblock") + self.asked("getblockhash")
+			}
+
+			fn top_read(&self) -> u64 {
+				self.top_read.load(Ordering::SeqCst)
+			}
+		}
+
+		/// The block at `height` above `prev`, holding `txs` after a coinbase
+		/// of its own, its merkle root committing to them.
+		fn block(height: u64, prev: BlockHash, txs: Vec<Transaction>) -> elements::Block {
+			let coinbase = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::null(),
+					script_sig: Script::from(height.to_le_bytes().to_vec()),
+					sequence: elements::Sequence::MAX,
+					..Default::default()
+				}],
+				output: vec![elements::TxOut::default()],
+			};
+			let mut txdata = vec![coinbase];
+			txdata.extend(txs);
+			let mut level: Vec<[u8; 32]> = txdata.iter().map(|t| t.txid().to_byte_array()).collect();
+			while level.len() > 1 {
+				if level.len() % 2 == 1 {
+					level.push(*level.last().unwrap());
+				}
+				level = level.chunks(2).map(|p| {
+					let mut b = [0u8; 64];
+					b[..32].copy_from_slice(&p[0]);
+					b[32..].copy_from_slice(&p[1]);
+					elements::hashes::sha256d::Hash::hash(&b).to_byte_array()
+				}).collect();
+			}
+			elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::from_byte_array(level[0]),
+					time: 1_800_000_000 + height as u32 * 60,
+					height: height as u32,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+				},
+				txdata,
+			}
+		}
+
+		/// A node whose active chain is `genesis` and the blocks above it to
+		/// `TIP`, each of `txs` in the block at its height, every output no
+		/// transaction of the chain spends unspent; its blocks certified, so
+		/// final, when `certified`. It answers what a mailbox read asks.
+		fn node(genesis: &elements::Block, txs: Vec<(u64, Transaction)>, certified: bool, asset: AssetId) -> Node {
+			let mut by_height: HashMap<u64, Vec<Transaction>> = HashMap::new();
+			for (h, t) in txs {
+				by_height.entry(h).or_default().push(t);
+			}
+			let mut blocks = vec![genesis.clone()];
+			for h in 1..=TIP {
+				let prev = blocks.last().unwrap().block_hash();
+				blocks.push(block(h, prev, by_height.remove(&h).unwrap_or_default()));
+			}
+			assert!(by_height.is_empty(), "a transaction above the tip");
+			let hashes: Vec<BlockHash> = blocks.iter().map(|b| b.block_hash()).collect();
+			let height_of: HashMap<String, u64> = hashes.iter().enumerate().map(|(h, b)| (b.to_string(), h as u64)).collect();
+			let block_hex: HashMap<String, String> = blocks.iter().map(|b| (b.block_hash().to_string(), hex(&elements::encode::serialize(b)))).collect();
+			let header_hex: HashMap<String, String> = blocks.iter().map(|b| (b.block_hash().to_string(), hex(&elements::encode::serialize(&b.header)))).collect();
+			let time_of: Vec<u32> = blocks.iter().map(|b| b.header.time).collect();
+			let mut txs_at: HashMap<Txid, (Transaction, u64)> = HashMap::new();
+			let mut spent: HashSet<OutPoint> = HashSet::new();
+			for (h, b) in blocks.iter().enumerate() {
+				for t in b.txdata.iter().skip(1) {
+					txs_at.insert(t.txid(), (t.clone(), h as u64));
+					spent.extend(t.input.iter().map(|i| i.previous_output));
+				}
+			}
+			let unspent: Vec<(OutPoint, elements::TxOut, u64)> = txs_at.values()
+				.flat_map(|(t, h)| t.output.iter().enumerate().map(move |(v, o)| (OutPoint::new(t.txid(), v as u32), o.clone(), *h)))
+				.filter(|(op, o, _)| !spent.contains(op) && !o.script_pubkey.is_empty())
+				.collect();
+			let tip_hash = hashes[TIP as usize].to_string();
+			let asked = Arc::new(Mutex::new(HashMap::<String, u64>::new()));
+			let top_read = Arc::new(AtomicU64::new(0));
+			let (asked_srv, top_srv) = (asked.clone(), top_read.clone());
+			let answer = move |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or("").to_string());
+				*asked_srv.lock().unwrap().entry(method.clone()).or_default() += 1;
+				let p = &call["params"];
+				let not_found = |code: i64, message: &str| json!({"id": id, "result": null, "error": {"code": code, "message": message}});
+				let result = match method.as_str() {
+					"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": TIP, "headers": TIP, "bestblockhash": tip_hash,
+						"mediantime": time_of[TIP as usize], "initialblockdownload": false}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" | "getsupervisedassets" => json!([]),
+					"dumpassetlabels" => json!({}),
+					"getmempoolinfo" => json!({"mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}),
+					"getfeeexchangerates" => json!({asset.to_string(): 100_000_000u64}),
+					"getblockhash" => match p[0].as_u64().filter(|h| *h <= TIP) {
+						Some(h) => {
+							top_srv.fetch_max(h, Ordering::SeqCst);
+							json!(hashes[h as usize].to_string())
+						},
+						None => return not_found(-8, "Block height out of range"),
+					},
+					"getblock" => match p[0].as_str().and_then(|h| block_hex.get(h).map(|x| (h, x))) {
+						Some((h, x)) => {
+							top_srv.fetch_max(height_of[h], Ordering::SeqCst);
+							json!(x)
+						},
+						None => return not_found(-5, "Block not found"),
+					},
+					"getblockheader" => {
+						let Some(h) = p[0].as_str().and_then(|h| height_of.get(h).copied()) else { return not_found(-5, "Block not found") };
+						if p.get(1) == Some(&json!(false)) {
+							json!(header_hex[p[0].as_str().unwrap()])
+						} else {
+							json!({"hash": p[0], "height": h, "confirmations": TIP - h + 1, "time": time_of[h as usize],
+								"mediantime": time_of[h as usize], "poscertified": certified})
+						}
+					},
+					"gettxout" => {
+						let op = Txid::from_str(p[0].as_str().unwrap_or("")).ok().map(|t| OutPoint::new(t, p[1].as_u64().unwrap_or(0) as u32));
+						match op.and_then(|op| unspent.iter().find(|(u, _, _)| *u == op)) {
+							Some((_, o, h)) => json!({"bestblock": tip_hash, "confirmations": TIP - h + 1, "value": o.value.explicit().unwrap_or(0)}),
+							None => Value::Null,
+						}
+					},
+					"getrawtransaction" => {
+						let Some((t, h)) = Txid::from_str(p[0].as_str().unwrap_or("")).ok().and_then(|t| txs_at.get(&t)) else {
+							return not_found(-5, "No such mempool or blockchain transaction");
+						};
+						let x = hex(&elements::encode::serialize(t));
+						if p.get(1) == Some(&json!(true)) {
+							json!({"txid": t.txid().to_string(), "hex": x, "blockhash": hashes[*h as usize].to_string(), "confirmations": TIP - h + 1})
+						} else {
+							json!(x)
+						}
+					},
+					"scantxoutset" => {
+						let wanted: Vec<Script> = p[1].as_array().cloned().unwrap_or_default().iter()
+							.filter_map(|d| d.as_str()?.strip_prefix("raw(")?.strip_suffix(')').map(|h| Script::from(unhex(h).unwrap()))).collect();
+						let found: Vec<Value> = unspent.iter().filter(|(_, o, _)| wanted.contains(&o.script_pubkey)).map(|(op, o, h)| json!({
+							"txid": op.txid.to_string(), "vout": op.vout, "scriptPubKey": hex(o.script_pubkey.as_bytes()), "height": h})).collect();
+						json!({"success": true, "bestblock": tip_hash, "unspents": found})
+					},
+					"getmempoolentry" => return not_found(-5, "Transaction not in mempool"),
+					other => return not_found(-32601, &format!("Method not found: {}", other)),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+			let url = format!("http://{}/", listener.local_addr().unwrap());
+			std::thread::spawn(move || {
+				use std::io::{BufRead, BufReader, Read, Write};
+				for stream in listener.incoming() {
+					let Ok(mut stream) = stream else { continue };
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						continue;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let out = match &req {
+						Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+						call => answer(call),
+					}.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				}
+			});
+			Node { url, asked, top_read }
+		}
+
+		/// A sender's board at `BOARD_AT`, and a transfer out of round from it
+		/// to the leaf `owner`, `nonce`: the coin, resolved, and its record.
+		struct Paid {
+			genesis: elements::Block,
+			asset: AssetId,
+			board_tx: Transaction,
+			/// The board's output, where its record names it.
+			board_at: OutPoint,
+			/// The board coin's leaf: what its conversion pays.
+			leaf: elements::TxOut,
+			/// The coin's checkpoint of the board coin.
+			checkpoint: elements::TxOut,
+			coin: ValidCoin,
+			id: String,
+			bytes: Vec<u8>,
+			/// The board coin's id, which the operator's records know it by.
+			board_leaf: String,
+		}
+
+		fn paid(owner: XOnlyPublicKey, nonce: [u8; 32], mailbox: XOnlyPublicKey) -> Paid {
+			let secp = Secp256k1::new();
+			let op_key = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+			let op = op_key.x_only_public_key().0;
+			let sender = Keypair::from_seckey_slice(&secp, &[0x55; 32]).unwrap();
+			let asset = AssetId::from_slice(&[9; 32]).unwrap();
+			let genesis = block(0, BlockHash::all_zeros(), vec![]);
+			let chain = arca_covenant::Chain::new(genesis.block_hash());
+			let board = arca_covenant::BoardRecord {
+				template: arca_covenant::Template::Board1,
+				owner: sender.x_only_public_key().0, owner_nonce: [0x51; 32], operator_nonce: [0x52; 32],
+				exit_delay: RelativeTime::from_units(254).unwrap(),
+				asset, value: 100_000, chain, operator: op, landing: None,
+			};
+			let board_tx = Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn::default()],
+				output: vec![board.output().txout()],
+			};
+			let leaf = NewLeaf {
+				lock: None, v2: false, owner, owner_nonce: nonce, creator_nonce: [0xe2; 32],
+				exit_delay: RelativeTime::from_units(254).unwrap(), htlc: None, landing: None,
+			};
+			let (_, records) = build_signed_transfer(&[(&board, &board_tx, 99_000, &sender)], &[(asset, 98_000, leaf, mailbox)], &op_key,
+				genesis.block_hash());
+			let (id, bytes) = records.into_iter().next().unwrap();
+			let policy = WalletPolicy::new(chain, op, arca_covenant::MedianTime::from_consensus(1_800_000_000).unwrap());
+			let coin = CoinRecord::from_bytes(&bytes).unwrap().resolve(std::slice::from_ref(&board_tx), &policy).unwrap();
+			let ValidOrigin::Transfer { inputs, .. } = &coin.origin else { panic!("a transfer") };
+			let (leaf, checkpoint) = (inputs[0].coin.output().txout(), inputs[0].checkpoint_output().txout());
+			assert_eq!(inputs[0].coin.board().map(|(_, at)| at), Some(OutPoint::new(board_tx.txid(), 0)));
+			let board_leaf = inputs[0].coin.id.to_string();
+			Paid { board_at: OutPoint::new(board_tx.txid(), 0), genesis, asset, board_tx, leaf, checkpoint, coin, id, bytes, board_leaf }
+		}
+
+		/// An operator that answers `board_status` for the board of `p` as its
+		/// records name it (the board's transaction and output), and every
+		/// other request with `info`.
+		fn operator(p: &Paid, info: Value) -> String {
+			use std::io::{Read, Write};
+			let status = json!({"leaf_id": p.board_leaf, "txid": p.board_tx.txid().to_string(), "vout": 0, "state": "credited",
+				"finality": "final"}).to_string();
+			let info = info.to_string();
+			let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+			let addr = l.local_addr().unwrap();
+			std::thread::spawn(move || {
+				for c in l.incoming() {
+					let Ok(mut c) = c else { continue };
+					let mut got = vec![];
+					let mut buf = [0u8; 4096];
+					loop {
+						let Ok(n) = c.read(&mut buf) else { break };
+						if n == 0 {
+							break;
+						}
+						got.extend_from_slice(&buf[..n]);
+						let text = String::from_utf8_lossy(&got).to_string();
+						if let Some(end) = text.find("\r\n\r\n") {
+							let len = text[..end].lines().find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:")
+								.map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+							if got.len() >= end + 4 + len {
+								break;
+							}
+						}
+					}
+					let first = String::from_utf8_lossy(&got).lines().next().unwrap_or("").to_string();
+					let b = if first.contains("/v1/board_status") { &status } else { &info };
+					let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						b.len(), b);
+				}
+			});
+			format!("http://{}", addr)
+		}
+
+		/// A transaction spending `from` and paying `to`.
+		fn spend(from: &[OutPoint], to: Vec<elements::TxOut>) -> Transaction {
+			Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO,
+				input: from.iter().map(|o| elements::TxIn { previous_output: *o, ..Default::default() }).collect(),
+				output: to,
+			}
+		}
+
+		/// An output of `value` to a key none of the coin's path holds.
+		fn elsewhere(asset: AssetId, value: u64, k: u8) -> elements::TxOut {
+			let mut s = vec![0x00, 0x14];
+			s.extend([k; 20]);
+			ExplicitOutput::new(asset, value, Script::from(s)).txout()
+		}
+
+		/// A fee coin at height 99, for a spend that carries one.
+		fn fee_coin(asset: AssetId, k: u8) -> Transaction {
+			spend(&[OutPoint::new(Txid::from_byte_array([k; 32]), 0)], vec![elsewhere(asset, 5_000, k)])
+		}
+
+		/// The coin of `p` checked on a node holding the board and `txs`
+		/// (their blocks `certified`), by a wallet that has never read the
+		/// chain: what the check found, and the node.
+		fn check(p: &Paid, txs: Vec<(u64, Transaction)>, certified: bool) -> (Cut, Node) {
+			let _serial = crate::arca::chain::gap_serial();
+			let mut all = vec![(BOARD_AT, p.board_tx.clone())];
+			all.extend(txs);
+			let n = node(&p.genesis, all, certified, p.asset);
+			let w = wallet_at_for_tests("http://127.0.0.1:1/", &n.url);
+			let cut = w.final_cut(&p.coin).unwrap();
+			(cut, n)
+		}
+
+		fn coin() -> Paid {
+			let secp = Secp256k1::new();
+			let recv = Keypair::from_seckey_slice(&secp, &[42; 32]).unwrap().x_only_public_key().0;
+			paid(recv, [0xe1; 32], recv)
+		}
+
+		/// The coin's exit window: its board's delay of 254 units of 512
+		/// seconds, a block a minute.
+		#[test]
+		fn the_exit_window_is_the_coins_longest_delay_in_blocks() {
+			let p = coin();
+			assert_eq!(exit_window_blocks(&p.coin), (254u64 * 512).div_ceil(60));
+			assert_eq!(exit_window_blocks(&p.coin), 2_168);
+		}
+
+		/// While the board stands nothing of the path can be on the chain:
+		/// one read of its output, no scan and no block.
+		#[test]
+		fn a_board_standing_reads_no_block() {
+			let p = coin();
+			let (cut, n) = check(&p, vec![], true);
+			assert_eq!(cut, Cut { cut: false, short: false });
+			assert_eq!((n.blocks_read(), n.asked("scantxoutset")), (0, 0));
+		}
+
+		/// The board converted 3,800 blocks above it, its leaf unspent: the
+		/// conversion is named by the leaf it pays, found in the set of
+		/// unspent outputs and read back by its id. No block is read, though
+		/// it is far above the exit window, and the path is not cut.
+		#[test]
+		fn a_conversion_far_above_the_board_is_read_by_its_id() {
+			let p = coin();
+			let fee = fee_coin(p.asset, 0x31);
+			let conv = spend(&[p.board_at, OutPoint::new(fee.txid(), 0)], vec![p.leaf.clone(), elsewhere(p.asset, 4_000, 0x32)]);
+			let (cut, n) = check(&p, vec![(99, fee), (3_900, conv)], true);
+			assert_eq!(cut, Cut { cut: false, short: false });
+			assert_eq!(n.blocks_read(), 0, "no block is read for a spend the path names: {:?}", n.asked.lock().unwrap());
+		}
+
+		/// The board converted, then the coin's checkpoint published on the
+		/// leaf: both are named back from the checkpoint, unspent. No block
+		/// is read; the path stands.
+		#[test]
+		fn a_checkpoint_on_the_converted_leaf_names_both_spends() {
+			let p = coin();
+			let conv = spend(&[p.board_at], vec![p.leaf.clone()]);
+			let fee = fee_coin(p.asset, 0x33);
+			let cp = spend(&[OutPoint::new(conv.txid(), 0), OutPoint::new(fee.txid(), 0)], vec![p.checkpoint.clone()]);
+			let (cut, n) = check(&p, vec![(99, fee), (3_900, conv), (3_950, cp)], true);
+			assert_eq!(cut, Cut { cut: false, short: false });
+			assert_eq!(n.blocks_read(), 0, "{:?}", n.asked.lock().unwrap());
+		}
+
+		/// The board spent 200 blocks above it by a spend that is no step of
+		/// the path (a forfeit the operator co-signed), final: found within
+		/// the exit window, and the path is cut. Nothing above the window
+		/// holding it is read.
+		#[test]
+		fn a_competing_spend_in_the_window_cuts_the_path() {
+			let p = coin();
+			let forfeit = spend(&[p.board_at], vec![elsewhere(p.asset, 99_000, 0x34)]);
+			let (cut, n) = check(&p, vec![(300, forfeit.clone())], true);
+			assert_eq!(cut, Cut { cut: true, short: false });
+			assert!(n.top_read() < 300 + BATCH_MOST_780, "read up to {}", n.top_read());
+			// Not final: found, and no cut yet.
+			let (cut, _) = check(&p, vec![(300, forfeit)], false);
+			assert_eq!(cut, Cut { cut: false, short: false });
+		}
+
+		/// The board converted in the window, then its leaf taken by a spend
+		/// that is no step of the path (its owner's claim past the delay),
+		/// final: both are found within the window, and the path is cut.
+		#[test]
+		fn a_claim_of_the_converted_leaf_in_the_window_cuts_the_path() {
+			let p = coin();
+			let conv = spend(&[p.board_at], vec![p.leaf.clone()]);
+			let claim = spend(&[OutPoint::new(conv.txid(), 0)], vec![elsewhere(p.asset, 99_000, 0x35)]);
+			let (cut, n) = check(&p, vec![(200, conv), (1_500, claim)], true);
+			assert_eq!(cut, Cut { cut: true, short: false });
+			assert!(n.top_read() < 1_500 + BATCH_MOST_780, "read up to {}", n.top_read());
+		}
+
+		/// The board spent 4,900 blocks above it by a spend that is no step
+		/// of the path, final: beyond the exit window. The search reads the
+		/// window's blocks and stops there, never the rest to the tip; it says
+		/// it was cut short, and calls nothing a cut. The whole search an exit
+		/// makes still finds the spend.
+		#[test]
+		fn a_competing_spend_past_the_window_is_cut_short_not_called_a_cut() {
+			let p = coin();
+			let window = exit_window_blocks(&p.coin);
+			let forfeit = spend(&[p.board_at], vec![elsewhere(p.asset, 99_000, 0x36)]);
+			let _serial = crate::arca::chain::gap_serial();
+			let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone()), (5_000, forfeit.clone())], true, p.asset);
+			let w = wallet_at_for_tests("http://127.0.0.1:1/", &n.url);
+			assert_eq!(w.final_cut(&p.coin).unwrap(), Cut { cut: false, short: true });
+			assert_eq!(n.top_read(), BOARD_AT + window - 1, "the window's blocks are read, none above them");
+			assert!(n.asked("getblock") <= window, "{} blocks read for a window of {}", n.asked("getblock"), window);
+			assert!(!w.cut_by_final_spend(&p.coin).unwrap());
+			let (_, by) = w.paid_elsewhere(&p.coin).unwrap().expect("the whole search finds the spend");
+			assert_eq!(by, forfeit.txid());
+		}
+
+		const BATCH_MOST_780: u64 = crate::arca::chain::BATCH_MOST as u64;
+
+		/// The coin read from the mailbox, its board converted 3,800 blocks
+		/// above it and the tip 2,100 blocks above that: kept and taken home
+		/// at once, and the whole read, its exit included, reads no block.
+		/// The board is where the operator's records name it; the spend of its
+		/// output, its conversion, where the coin's own path names it.
+		#[test]
+		fn a_mailbox_coin_on_a_board_converted_long_ago_reads_no_block() {
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let nonce = [0xc1; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let p = paid(owner, nonce, mailbox);
+			let fee = fee_coin(p.asset, 0x37);
+			let conv = spend(&[p.board_at, OutPoint::new(fee.txid(), 0)], vec![p.leaf.clone()]);
+			let _serial = crate::arca::chain::gap_serial();
+			let n = node(&p.genesis, vec![(99, fee), (BOARD_AT, p.board_tx.clone()), (3_900, conv)], true, p.asset);
+			let (mut w, out) = read(&p, &n, owner, nonce);
+			let note = out["note"].as_str().unwrap_or("");
+			assert!(note.contains("takes it home at once"), "{}", out);
+			assert!(!note.contains("exit window"), "nothing was cut short: {}", out);
+			// No block read, and no hash but the one of the board's own block,
+			// where the operator names its transaction.
+			assert_eq!(n.asked("getblock"), 0, "the mailbox read reads no block: {:?}; {}", n.asked.lock().unwrap(), out);
+			assert!(n.asked("getblockhash") <= 1 && n.top_read() <= BOARD_AT, "{:?} up to {}", n.asked.lock().unwrap(), n.top_read());
+			assert!(!w.cut_by_final_spend(&p.coin).unwrap());
+		}
+
+		/// The coin read from the mailbox, its board spent 4,900 blocks above
+		/// it by a final spend that is no step of its path, beyond its exit
+		/// window: the check reads the window and stops, calls no unseen spend
+		/// a cut, and keeps the coin, saying its search was cut short; the
+		/// exit then made at once reads the chain to the tip, finds the spend
+		/// final, and holds the coin lost.
+		#[test]
+		fn a_mailbox_coin_cut_past_its_window_is_kept_and_its_exit_finds_the_cut() {
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let nonce = [0xc2; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let p = paid(owner, nonce, mailbox);
+			let forfeit = spend(&[p.board_at], vec![elsewhere(p.asset, 99_000, 0x38)]);
+			let _serial = crate::arca::chain::gap_serial();
+			let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone()), (5_000, forfeit.clone())], true, p.asset);
+			let (w, out) = read(&p, &n, owner, nonce);
+			let note = out["note"].as_str().unwrap_or("");
+			assert!(note.contains(&format!("exit window of {} blocks", exit_window_blocks(&p.coin))), "{}", out);
+			let c = w.store.coin(&p.id).unwrap().expect("the coin is kept");
+			assert_eq!(c.state, "lost", "{}", out);
+			assert!(c.note.contains(&forfeit.txid().to_string()) && c.note.contains("that spend is final"), "{}", c.note);
+		}
+
+		/// The coin read from the mailbox, its board spent 200 blocks above it
+		/// by a final spend that is no step of its path: refused, the spend
+		/// found within the exit window, nothing above the blocks holding it
+		/// read.
+		#[test]
+		fn a_mailbox_coin_cut_in_its_window_is_refused() {
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let nonce = [0xc3; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let p = paid(owner, nonce, mailbox);
+			let forfeit = spend(&[p.board_at], vec![elsewhere(p.asset, 99_000, 0x39)]);
+			let _serial = crate::arca::chain::gap_serial();
+			let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone()), (300, forfeit)], true, p.asset);
+			let mut w = wallet(&p, &n, owner, nonce);
+			let e = w.accept_coin(&p.bytes, &p.id, "mailbox").unwrap_err().to_string();
+			assert!(e.contains("a final spend that is no step of the coin's path has cut it"), "{}", e);
+			assert!(w.store.coin(&p.id).unwrap().is_none());
+			assert!(n.top_read() < 300 + BATCH_MOST_780, "read up to {}", n.top_read());
+		}
+
+		/// The wallet of these tests, on `n`'s chain, its operator naming the
+		/// board of `p`, having drawn `nonce` for `owner`.
+		fn wallet(p: &Paid, n: &Node, owner: XOnlyPublicKey, nonce: [u8; 32]) -> Wallet {
+			let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+			let info = json!({"genesis_hash": p.genesis.block_hash().to_string(), "operator": op.to_string(),
+				"fees": {"floors": [{"asset": p.asset.to_string(), "floor_per_kvb": "100"}], "margin_multiple": 4, "max_margin_multiple": 25},
+				"depth_limit": 5, "signer_record": Value::Null});
+			let w = wallet_at_for_tests(&operator(p, info), &n.url);
+			w.store.set_meta("genesis", &p.genesis.block_hash().to_string()).unwrap();
+			w.store.put_nonce(&nonce, &owner.serialize(), "receive").unwrap();
+			Wallet { genesis: arca_covenant::Chain::new(p.genesis.block_hash()), ..w }
+		}
+
+		/// [`wallet`], which reads the coin of `p` from its mailbox, and keeps
+		/// it. The wallet, and what the read answers.
+		fn read(p: &Paid, n: &Node, owner: XOnlyPublicKey, nonce: [u8; 32]) -> (Wallet, Value) {
+			let mut w = wallet(p, n, owner, nonce);
+			let out = w.accept_coin(&p.bytes, &p.id, "mailbox").unwrap();
+			assert_eq!(out["leaf_id"], json!(p.id), "{}", out);
+			(w, out)
+		}
 	}
 }
 
