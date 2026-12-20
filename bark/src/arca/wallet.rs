@@ -364,6 +364,19 @@ impl Spelling {
 			.replace("{refresh}", &command("refresh").unwrap_or_else(|| "a refresh".into()))
 			.replace("{plan_release}", &command("plan-release").unwrap_or_else(|| "a release of the plan's coin through the next round".into()))
 	}
+
+	/// The refresh of coin `leaf` alone in the operator's next round, as it
+	/// is asked: on a command line, its command (`arca refresh --leaf
+	/// <leaf>`, with `--max-fee-ppm` when an explicit bound was passed); for
+	/// a client without one, a refresh naming that coin.
+	pub fn refresh_of(&self, leaf: &str, max_fee_ppm: Option<u64>) -> String {
+		match (&self.commands, max_fee_ppm) {
+			(Some(n), Some(m)) => format!("`{} refresh --leaf {} --max-fee-ppm {}`", n, leaf, m),
+			(Some(n), None) => format!("`{} refresh --leaf {}`", n, leaf),
+			(None, Some(m)) => format!("a refresh naming coin {} (max_fee_ppm {})", leaf, m),
+			(None, None) => format!("a refresh naming coin {}", leaf),
+		}
+	}
 }
 
 /// How long a witness of the operator's signer's record stands before the

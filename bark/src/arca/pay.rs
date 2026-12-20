@@ -5675,7 +5675,7 @@ pub(crate) mod tests {
 
 	/// A minimal mock JSON-RPC node for `pay` unit tests serving board
 	/// transactions and optional fee-exchange rates. Returns `(url, genesis_hash)`.
-	fn mock_pay_node(txs: Vec<elements::Transaction>, fee_rate: Option<(AssetId, u64)>) -> (String, elements::BlockHash) {
+	pub(crate) fn mock_pay_node(txs: Vec<elements::Transaction>, fee_rate: Option<(AssetId, u64)>) -> (String, elements::BlockHash) {
 		use std::io::{BufRead, BufReader, Read, Write};
 		use std::net::TcpListener;
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -10544,7 +10544,7 @@ pub(crate) mod tests {
 	/// Builds a validated coin of `asset` holding `value` at exact reassignment
 	/// depth `depth` (0 = board, `k` = `k` chained out-of-round transfers),
 	/// returning `(record, valid_coin, base_board_tx, owner_nonce)`.
-	fn make_coin_at_depth(
+	pub(crate) fn make_coin_at_depth(
 		keys: &super::super::keys::Keys,
 		op_key: &elements::secp256k1_zkp::Keypair,
 		genesis: elements::BlockHash,
