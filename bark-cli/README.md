@@ -514,10 +514,14 @@ and is not found this way.
   transfers that made them, until the next would pass the limit; a counted
   coin stays counted, and a coin made from counted coins keeps their place:
   the change of the wallet's own payment out of one, and what a trade with
-  its owner's exit on every checkpoint paid for one, which counts (with any
-  change of that trade) at most what the coins given were worth; what the
-  trade brought beyond that counts nothing against the limit, and the
-  wallet's own payments out of such a coin carry that bound on. While the
+  its owner's exit on every checkpoint paid for one, which takes the place
+  of the coin given at its position in the order of arrival and counts
+  (with any change of that trade) at most what the coins given counted
+  (their worth, at most their own bound); what the trade brought beyond
+  that counts nothing against the limit, and the wallet's own payments and
+  further trades out of such a coin carry that bound on. What a received
+  coin that was not counted (arriving) went into takes no counted place:
+  it arrives as any payment does. While the
   node gives no rate for what a trade paid, or for a coin given for it,
   what it paid is arriving and the room the coins given held stays taken,
   until a read with rates places it. A channel coin counts the wallet's side of it

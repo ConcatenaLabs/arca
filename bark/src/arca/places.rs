@@ -47,16 +47,22 @@
 //! prices never moves a coin back from counted to arriving. A coin made from
 //! counted coins keeps their place, counted, ahead of every coin arriving:
 //! the change of the wallet's own payment out of one, and what a trade with
-//! its owner's exit on every checkpoint paid for one. What one trade pays
-//! the wallet counts, all together, at most what the coins given were worth
-//! when it took their place; what the trade brought beyond that counts
-//! nothing against the limit, and the wallet's own payments out of such a
-//! coin carry that bound on. While the node gives no rate for a coin a trade
-//! paid, or for a coin given for it, what that trade paid the wallet is
-//! arriving and the room the coins given held stays taken; the next read
-//! with rates places it. A coin that
-//! arrives is refreshed at the next round ([`Wallet::refresh_needed`]), and
-//! is then `settled`.
+//! its owner's exit on every checkpoint paid for one, which takes the place
+//! of the coin given at that coin's position in the order of arrival. It
+//! does so only when every received coin of the wallet's that went into it
+//! was counted: one that was not (arriving, or never placed) makes what
+//! came out of it a new arrival, last in line, so no trade or payment
+//! carries an arriving coin's value into a counted place. What one trade
+//! pays the wallet counts, all together, at most what the coins given
+//! counted when it took their place (each its worth then, at most its own
+//! bound); what the trade brought beyond that counts nothing against the
+//! limit, and the wallet's own payments and further trades out of such a
+//! coin carry that bound on, so no chain of trades counts more than the
+//! counted coins it started from. While the node gives no rate for a coin
+//! a trade paid, or for a coin given for it, what that trade paid the
+//! wallet is arriving and the room the coins given held stays taken; the
+//! next read with rates places it. A coin that arrives is refreshed at the
+//! next round ([`Wallet::refresh_needed`]), and is then `settled`.
 //!
 //! With a limit set, the wallet spends no `arriving` coin but in a refresh,
 //! and no `proceeds` coin in the leg of a cross-chain swap paid to another
@@ -500,6 +506,13 @@ impl Wallet {
 	/// counted.
 	pub fn places(&self) -> Result<Places, Error> {
 		let limit = self.instant_limit()?;
+		self.places_under(limit, || self.chain.fee_rates().unwrap_or_default())
+	}
+
+	/// [`Self::places`] under `limit` (`None`: the wallet sets none), as
+	/// [`Self::instant_limit`] reads it, valuing coins at the node's rates
+	/// `rates` reads (asked only while a limit is set).
+	pub(crate) fn places_under(&self, limit: Option<Limit>, rates: impl FnOnce() -> BTreeMap<AssetId, u64>) -> Result<Places, Error> {
 		let rows = self.store.coins_in_states(&PLACED)?;
 		let mut coins: Vec<(CoinRow, Lineage, Place)> = Vec::with_capacity(rows.len());
 		let mut received: Vec<(u64, usize)> = vec![];
@@ -537,11 +550,11 @@ impl Wallet {
 		received.sort();
 		let held: BTreeSet<String> = received.iter().map(|(_, i)| coins[*i].0.leaf_id.clone()).collect();
 		let mut sticky: BTreeSet<String> = self.store.meta(INSTANT_COUNTED)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
-		let rates = self.chain.fee_rates().unwrap_or_default();
+		let rates = rates();
 		let worth = |c: &CoinRow| AssetId::from_str(&c.asset).ok().and_then(|a| rates.get(&a)).filter(|r| **r > 0)
 			.map(|r| c.value as u128 * *r as u128 / 100_000_000);
 		// The most a counted coin bought in a trade counts, by leaf id: what the
-		// counted coins given for it were worth when it took their place.
+		// counted coins given for it counted when it took their place.
 		let mut caps: BTreeMap<String, u128> = self.store.meta(INSTANT_COUNTED_CAPS)?
 			.and_then(|v| serde_json::from_str::<BTreeMap<String, String>>(&v).ok()).unwrap_or_default()
 			.into_iter().filter_map(|(k, v)| v.parse::<u128>().ok().map(|v| (k, v))).collect();
@@ -551,9 +564,11 @@ impl Wallet {
 		// - The change of the wallet's own payment out of one.
 		// - What a trade with its owner's exit on every checkpoint paid the
 		//   wallet for one: it takes the place of the coin given, and counts at
-		//   most what that coin was worth then; what it brought beyond that
+		//   most what that coin counted then; what it brought beyond that
 		//   counts nothing against the limit (the trade's gain, which a dead
 		//   trade takes back with the coin given coming home).
+		// Only when every received coin of the wallet's that went in was
+		// counted: one that was not makes what came out a new arrival.
 		let mut inherited = false;
 		// What one transfer paid the wallet out of counted coins is placed
 		// whole or not at all: while the node gives no rate for a coin it
@@ -569,9 +584,9 @@ impl Wallet {
 		if !unplaced.is_empty() && !sticky.is_empty() {
 			let by_record: std::collections::HashMap<Vec<u8>, CoinRow> = self.store.coins()?.into_iter().map(|c| (c.record.clone(), c)).collect();
 			// Each unplaced coin made from counted coins: the coins given (by
-			// leaf id, sorted), whether a trade made it, and whether it takes
-			// a cap.
-			let mut from: Vec<(usize, Vec<&CoinRow>, Vec<String>, bool, bool)> = vec![];
+			// leaf id, sorted), and whether it takes a cap (a trade made it, or
+			// a coin given has one).
+			let mut from: Vec<(usize, Vec<&CoinRow>, Vec<String>, bool)> = vec![];
 			for i in unplaced {
 				let Ok(record) = Self::record_of(&coins[i].0) else { continue };
 				let inputs: Vec<(&CoinRecord, Option<bool>)> = match &record {
@@ -585,34 +600,49 @@ impl Wallet {
 				if !own_payment && !trade {
 					continue;
 				}
-				let given: Vec<&CoinRow> = mine.iter().filter_map(|c| c.to_bytes().ok().and_then(|b| by_record.get(&b)))
-					.filter(|row| sticky.contains(&row.leaf_id)).collect();
-				if given.is_empty() {
+				// The counted coins given. A coin of the wallet's own lineage, or
+				// a trade's, brings no received value in; a received one that is
+				// not counted (arriving, never placed, or no longer noted) would
+				// bring in value that never passed the limit, so the coins made
+				// take no place of anything and arrive as any payment does.
+				let mut given: Vec<&CoinRow> = vec![];
+				let mut uncounted = false;
+				for c in &mine {
+					match c.to_bytes().ok().and_then(|b| by_record.get(&b)) {
+						Some(row) if sticky.contains(&row.leaf_id) => given.push(row),
+						_ if self.lineage(c) == Lineage::Received => uncounted = true,
+						_ => {},
+					}
+				}
+				if uncounted || given.is_empty() {
 					continue;
 				}
 				let capped = trade || given.iter().any(|g| caps.contains_key(&g.leaf_id));
 				let mut key: Vec<String> = given.iter().map(|g| g.leaf_id.clone()).collect();
 				key.sort();
-				from.push((i, given, key, trade, capped));
+				from.push((i, given, key, capped));
 			}
-			// What a coin given counts toward the coins made from it: a
-			// trade's, its whole worth then; an own payment's, at most its cap.
-			let room = |g: &CoinRow, trade: bool, caps: &BTreeMap<String, u128>| worth(g).map(|w| if trade { w } else { caps.get(&g.leaf_id).map_or(w, |c| w.min(*c)) });
-			let mut waits: BTreeMap<Vec<String>, (Vec<&CoinRow>, bool)> = BTreeMap::new();
-			for (i, given, key, trade, capped) in &from {
+			// What a coin given counts toward the coins made from it, by a trade
+			// or by an own payment alike: what it counts itself, its worth then
+			// at most its own cap. So a trade of a coin a trade bought carries
+			// that coin's bound on, and no chain of trades counts more than the
+			// counted coins it started from.
+			let room = |g: &CoinRow, caps: &BTreeMap<String, u128>| worth(g).map(|w| caps.get(&g.leaf_id).map_or(w, |c| w.min(*c)));
+			let mut waits: BTreeMap<Vec<String>, Vec<&CoinRow>> = BTreeMap::new();
+			for (i, given, key, capped) in &from {
 				if *capped && (worth(&coins[*i].0).is_none() || given.iter().any(|g| worth(g).is_none())) {
-					waits.insert(key.clone(), (given.clone(), *trade));
+					waits.insert(key.clone(), given.clone());
 				}
 			}
-			for (given, trade) in waits.values() {
+			for given in waits.values() {
 				keep.extend(given.iter().map(|g| g.leaf_id.clone()));
-				match given.iter().map(|g| room(g, *trade, &caps)).sum::<Option<u128>>() {
+				match given.iter().map(|g| room(g, &caps)).sum::<Option<u128>>() {
 					Some(v) => reserved += v,
 					None => reserve_unknown = true,
 				}
 			}
 			let mut budget: BTreeMap<Vec<String>, u128> = BTreeMap::new();
-			for (i, given, key, trade, capped) in from {
+			for (i, given, key, capped) in from {
 				if waits.contains_key(&key) {
 					deferred.insert(coins[i].0.leaf_id.clone());
 					continue;
@@ -620,13 +650,13 @@ impl Wallet {
 				sticky.insert(coins[i].0.leaf_id.clone());
 				// The coins one transfer pays the wallet out of counted coins
 				// share what those coins counted: each counts at most what is
-				// left of it, in the order the wallet holds them. A trade's is
-				// what the coins given were worth then; an own payment's carries
-				// on the caps of the coins it spent, so paying itself never
+				// left of it, in the order the wallet holds them. A trade's, and
+				// an own payment's out of a capped coin, carry on the caps of the
+				// coins given, so neither paying itself nor trading on ever
 				// turns a trade's gain into counted value. Every coin here is
 				// valued: one that is not waits above.
 				if capped {
-					let left = budget.entry(key).or_insert_with(|| given.iter().map(|g| room(g, trade, &caps).unwrap_or(0)).sum());
+					let left = budget.entry(key).or_insert_with(|| given.iter().map(|g| room(g, &caps).unwrap_or(0)).sum());
 					let cap = worth(&coins[i].0).unwrap_or(0).min(*left);
 					*left -= cap;
 					caps.insert(coins[i].0.leaf_id.clone(), cap);
@@ -706,14 +736,21 @@ impl Wallet {
 		if self.own_instant_limit()?.is_none() {
 			return Ok(out);
 		}
-		let barred = |p: Place| p == Place::Arriving || (spend == Spend::CrossChain && p == Place::Proceeds);
 		out.extend(match self.places() {
-			Ok(p) => p.coins.into_iter().filter(|(_, _, p)| barred(*p)).map(|(c, ..)| c.leaf_id).collect::<Vec<_>>(),
+			Ok(p) => Self::barred(&p, spend),
 			Err(_) => self.store.coins_in("live")?.into_iter()
 				.filter(|c| Self::record_of(c).map(|r| self.lineage(&r)).unwrap_or(Lineage::Received) != Lineage::Own)
 				.map(|c| c.leaf_id).collect(),
 		});
 		Ok(out)
+	}
+
+	/// The coins of `places` a selection for `spend` may not take for their
+	/// place, by leaf id: every coin `arriving`, and for the leg of a
+	/// cross-chain swap paid to another party every coin of trade `proceeds`.
+	pub(crate) fn barred(places: &Places, spend: Spend) -> Vec<String> {
+		let barred = |p: Place| p == Place::Arriving || (spend == Spend::CrossChain && p == Place::Proceeds);
+		places.coins.iter().filter(|(_, _, p)| barred(*p)).map(|(c, ..)| c.leaf_id.clone()).collect()
 	}
 
 	/// Gives up in the next round every live coin of `asset` placed as trade
@@ -1132,7 +1169,11 @@ impl Wallet {
 	/// `at_risk_error` says why; the places still answer.
 	/// See the [module documentation](self).
 	pub fn coin_places(&self) -> Result<Value, Error> {
-		let p = self.places()?;
+		self.coin_places_of(self.places()?)
+	}
+
+	/// [`Self::coin_places`] of the places `p`.
+	pub(crate) fn coin_places_of(&self, p: Places) -> Result<Value, Error> {
 		// Unknown (`null`) for every coin, with why, when it cannot be read: the
 		// places still answer.
 		let (at_risk, at_risk_error) = match self.at_risk_coins() {
@@ -1173,5 +1214,268 @@ impl Wallet {
 			"spendable": spendable.into_iter().map(|(a, v)| (a, json!(v.to_string()))).collect::<serde_json::Map<_, _>>(),
 			"unvalued": p.unvalued, "at_risk_error": at_risk_error,
 		}))
+	}
+}
+
+#[cfg(test)]
+mod place_tests {
+	//! Places under an instant limit, of coins written by hand: what
+	//! [`Wallet::places_under`] makes of them at a limit and rates given, so
+	//! that no bond need stand for the wallet to count.
+
+	use elements::secp256k1_zkp::schnorr::Signature;
+	use elements::secp256k1_zkp::{Keypair, Secp256k1, XOnlyPublicKey};
+	use elements::Script;
+
+	use arca_covenant::{BoardRecord, ExplicitOutput, NewLeaf, Pair, RelativeTime, Template, Transfer, TransferInput};
+
+	use super::*;
+	use super::super::chain::hex;
+
+	/// An expiry far from the median time the mock node serves.
+	const FAR: u32 = 1_900_000_000;
+
+	/// Another party's key.
+	fn party(k: u8) -> XOnlyPublicKey {
+		Keypair::from_seckey_slice(&Secp256k1::new(), &[k; 32]).unwrap().x_only_public_key().0
+	}
+
+	/// Signatures no place reads.
+	fn pair() -> Pair {
+		let s = Signature::from_slice(&[1; 64]).unwrap();
+		Pair { operator: s, owner: s }
+	}
+
+	/// The limit taken, `value` atoms of the reference unit.
+	fn limit(value: u128) -> Limit {
+		Limit { own: value, operator: None, bond_share: None, bond: "bonded".into(), value }
+	}
+
+	/// A wallet that sets an instant limit, its coins written by hand: two
+	/// boards of its own in asset `x` (1,000,000 and 2,000,000, settled), and
+	/// what [`Held::reassign`] pays it. X and Y are valued alike, an atom of
+	/// either an atom of the reference unit.
+	struct Held {
+		w: Wallet,
+		dir: std::path::PathBuf,
+		x: AssetId,
+		y: AssetId,
+		boards: Vec<String>,
+		rates: BTreeMap<AssetId, u64>,
+		next: u8,
+		/// The expiry of the next coin [`Held::reassign`] keeps.
+		expiry: u32,
+	}
+
+	impl Drop for Held {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.dir);
+		}
+	}
+
+	impl Held {
+		fn new(tag: &str) -> Held {
+			let (w, _, x, y, boards, dir) = super::super::pay::tests::margin_bound_fixture_with(tag, &[(1_000_000, FAR), (2_000_000, FAR)],
+				150, None, Some(1), 25, json!({}));
+			let rates = [(x, 100_000_000), (y, 100_000_000)].into_iter().collect();
+			Held { w, dir, x, y, boards, rates, next: 0, expiry: FAR }
+		}
+
+		/// The places under an instant limit of `value`.
+		fn places(&self, value: u128) -> Places {
+			self.w.places_under(Some(limit(value)), || self.rates.clone()).unwrap()
+		}
+
+		fn nonce(&mut self) -> [u8; 32] {
+			self.next += 1;
+			let mut n = [0xc5; 32];
+			n[0] = self.next;
+			n
+		}
+
+		/// A coin of another party's (key `k`): a board of `value` of `asset`.
+		fn theirs(&mut self, k: u8, asset: AssetId, value: u64) -> CoinRecord {
+			let n = self.nonce();
+			CoinRecord::Board(BoardRecord { template: Template::Board1, owner: party(k), owner_nonce: n, operator_nonce: n,
+				exit_delay: RelativeTime::from_units(254).unwrap(), asset, value, chain: self.w.genesis, operator: self.w.operator, landing: None })
+		}
+
+		/// The record of the wallet's coin `leaf`.
+		fn record(&self, leaf: &str) -> CoinRecord {
+			Wallet::record_of(&self.w.store.coin(leaf).unwrap().unwrap()).unwrap()
+		}
+
+		/// A reassignment of `inputs`, each with whether its checkpoint has its
+		/// owner's exit, into `outputs`: each marked `true` pays the wallet, and
+		/// is kept live as a coin whose transfer the operator's signer recorded
+		/// at `entry`; the wallet's own inputs are spent by it, as a transfer's
+		/// answer or a receipt keeps them, all at once. The wallet's coins, by
+		/// leaf id, in the order of `outputs`.
+		fn reassign(&mut self, inputs: &[(&CoinRecord, bool)], outputs: &[(AssetId, u64, bool)], entry: u64) -> Vec<String> {
+			let outs: Vec<ExplicitOutput> = outputs.iter().map(|(a, v, _)| ExplicitOutput::new(*a, *v, Script::new())).collect();
+			let ins: Vec<TransferInput> = inputs.iter().map(|(c, exit)| TransferInput { coin: (*c).clone(), checkpoint_value: 1,
+				checkpoint: pair(), reassignment: pair(), exit: *exit, lock: None }).collect();
+			let mut made = vec![];
+			for (k, (asset, value, mine)) in outputs.iter().enumerate() {
+				if !mine {
+					continue;
+				}
+				let n = self.nonce();
+				let owner = self.w.keys.leaf_xonly(&n).unwrap();
+				let leaf = NewLeaf { owner, owner_nonce: n, creator_nonce: n, exit_delay: RelativeTime::from_units(254).unwrap(), htlc: None,
+					landing: None, v2: false, lock: None };
+				let record = CoinRecord::Transfer(Box::new(Transfer { inputs: ins.clone(), outputs: outs.clone(), index: k as u8, leaf }));
+				let id = hex(&n);
+				self.w.store.put_nonce(&n, &owner.serialize(), "receive").unwrap();
+				self.w.store.use_nonce(&n, &id).unwrap();
+				self.w.store.put_coin(&CoinRow { leaf_id: id.clone(), owner_nonce: n, kind: "transfer".into(), asset: asset.to_string(),
+					value: *value, record: record.to_bytes().unwrap(), salt: n, state: "live".into(), note: String::new(), expiry: self.expiry,
+					bases: vec![], spent_by: None }).unwrap();
+				self.w.store.put_coin_entry(&id, entry).unwrap();
+				made.push(id);
+			}
+			let rows = self.w.store.coins().unwrap();
+			for (c, _) in inputs {
+				let bytes = c.to_bytes().unwrap();
+				if let Some(row) = rows.iter().find(|r| r.record == bytes) {
+					self.w.store.set_coin_spent(&row.leaf_id, "the reassignment").unwrap();
+				}
+			}
+			made
+		}
+	}
+
+	/// arca #769, review RV35-4: what a trade buys with counted money takes
+	/// the place of the coin given, at that coin's position in the order of
+	/// arrival, ahead of an older payment still arriving. The limit is what
+	/// 1,000,000 X is worth; the wallet receives 600,000 X (counted), then
+	/// 600,000 X more (arriving); it shapes a coin of 300,000 X out of the
+	/// first (its change 299,000, a fee of 1,000) and trades it for 300,000 Y
+	/// at equal prices. The Y is counted, the older payment still arriving,
+	/// the count no more than the first payment's, and the Y trades on.
+	#[test]
+	fn rv35_4_proceeds_of_a_counted_coin_keep_its_place_beside_an_older_arriving_payment() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-769-rv35-4");
+		let (x, y) = (h.x, h.y);
+		let lim = 1_000_000;
+		let s1 = h.theirs(41, x, 600_000);
+		let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+		let s2 = h.theirs(42, x, 600_000);
+		let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+		let p = h.places(lim);
+		assert_eq!((p.of(&first), p.of(&second)), (Some(Place::Counted), Some(Place::Arriving)));
+
+		// The shaping: a payment to itself out of the first.
+		let a = h.record(&first);
+		let shaped = h.reassign(&[(&a, false)], &[(x, 300_000, true), (x, 299_000, true)], 3);
+		let (give, change) = (shaped[0].clone(), shaped[1].clone());
+		let p = h.places(lim);
+		assert_eq!([p.of(&give), p.of(&change), p.of(&second)], [Some(Place::Counted), Some(Place::Counted), Some(Place::Arriving)]);
+
+		// The trade: the 300,000 X for another's 300,000 Y.
+		let g = h.record(&give);
+		let t = h.theirs(43, y, 300_000);
+		let bought = h.reassign(&[(&g, true), (&t, true)], &[(y, 300_000, true), (x, 300_000, false)], 4).remove(0);
+		let p = h.places(lim);
+		assert_eq!(p.of(&bought), Some(Place::Counted), "it takes the place of the counted X it was bought with");
+		assert_eq!(p.of(&second), Some(Place::Arriving), "the older payment does not take the room the coin given held");
+		assert_eq!(p.counted_of.get(&bought), Some(&300_000));
+		assert_eq!(p.counted, 599_000, "the change and the Y: no more than the first payment, 600,000");
+		assert_eq!(Wallet::barred(&p, Spend::Trade), vec![second.clone()], "the Y is the wallet's to trade on");
+		let cp = h.w.coin_places_of(p).unwrap();
+		assert_eq!(cp["spendable"][y.to_string()], "300000", "{}", cp);
+		assert_eq!(cp["spendable"][x.to_string()], (3_000_000 + 299_000).to_string(), "the boards and the change: {}", cp);
+
+		// It trades on: what the Y buys takes its place in turn.
+		let b = h.record(&bought);
+		let t2 = h.theirs(44, x, 300_000);
+		let back = h.reassign(&[(&b, true), (&t2, true)], &[(x, 300_000, true), (y, 300_000, false)], 5).remove(0);
+		let p = h.places(lim);
+		assert_eq!((p.of(&back), p.of(&second)), (Some(Place::Counted), Some(Place::Arriving)));
+		assert_eq!(p.counted, 599_000);
+	}
+
+	/// arca #769: a trade never counts more than the counted coins given
+	/// counted. Proceeds worth twice the counted coin given (a settled coin
+	/// beside it, which brings nothing received in) count what that coin
+	/// counted; trading them on carries their bound, so the next proceeds,
+	/// worth as much again, count no more (they once counted their whole
+	/// worth, and a chain of trades grew the count past the limit); and the
+	/// older payment stays arriving throughout.
+	#[test]
+	fn a_trade_counts_no_more_than_the_counted_coins_given_traded_on_or_not() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-769-bound");
+		let (x, y) = (h.x, h.y);
+		let lim = 1_000_000;
+		let s1 = h.theirs(51, x, 600_000);
+		let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+		let s2 = h.theirs(52, x, 600_000);
+		let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+
+		// The first and the settled board of 1,000,000 X, for 3,200,000 Y.
+		assert_eq!(h.places(lim).of(&first), Some(Place::Counted));
+		let (a, board) = (h.record(&first), h.record(&h.boards[0]));
+		let t = h.theirs(53, y, 3_200_000);
+		let bought = h.reassign(&[(&a, true), (&board, true), (&t, true)], &[(y, 3_200_000, true), (x, 1_600_000, false)], 3).remove(0);
+		let p = h.places(lim);
+		assert_eq!(p.of(&bought), Some(Place::Counted));
+		assert_eq!(p.counted_of.get(&bought), Some(&600_000), "what the first counted, not the 3,200,000 the Y is worth");
+		assert_eq!((p.counted, p.of(&second)), (600_000, Some(Place::Arriving)));
+
+		// Traded on, for 3,200,000 X.
+		let b = h.record(&bought);
+		let t2 = h.theirs(54, x, 3_200_000);
+		let next = h.reassign(&[(&b, true), (&t2, true)], &[(x, 3_200_000, true), (y, 3_200_000, false)], 4).remove(0);
+		let p = h.places(lim);
+		assert_eq!(p.of(&next), Some(Place::Counted));
+		assert_eq!(p.counted_of.get(&next), Some(&600_000), "the bound of the coin given, not its worth");
+		assert!(p.counted <= lim, "never past the limit: {}", p.counted);
+		assert_eq!((p.counted, p.of(&second)), (600_000, Some(Place::Arriving)));
+	}
+
+	/// arca #769: an arriving coin passes into no counted place by a trade.
+	/// A trade of the arriving payment alone pays a new arrival, last in
+	/// line; one of a counted coin together with an arriving one takes no
+	/// place of the counted coin either (it once did, and the arriving
+	/// coin's value became spendable without passing the limit): what it
+	/// pays arrives as any payment does, and is counted only once the limit
+	/// has room for it.
+	#[test]
+	fn a_trade_of_an_arriving_coin_takes_no_counted_place() {
+		let _serial = super::super::chain::gap_serial();
+		let mut h = Held::new("places-769-arriving-trade");
+		let (x, y) = (h.x, h.y);
+		let lim = 1_000_000;
+		let s1 = h.theirs(61, x, 600_000);
+		let first = h.reassign(&[(&s1, false)], &[(x, 600_000, true)], 1).remove(0);
+		let s2 = h.theirs(62, x, 600_000);
+		let second = h.reassign(&[(&s2, false)], &[(x, 600_000, true)], 2).remove(0);
+		assert_eq!(h.places(lim).of(&second), Some(Place::Arriving));
+
+		// The arriving payment alone, for 600,000 Y.
+		let b = h.record(&second);
+		let t = h.theirs(63, y, 600_000);
+		let paid = h.reassign(&[(&b, true), (&t, true)], &[(y, 600_000, true), (x, 600_000, false)], 3).remove(0);
+		let p = h.places(lim);
+		assert_eq!((p.of(&paid), p.counted), (Some(Place::Arriving), 600_000), "a new arrival, past the limit");
+
+		// The counted first with that arriving Y, for 1,200,000 X.
+		let (a, w) = (h.record(&first), h.record(&paid));
+		let t2 = h.theirs(64, x, 1_200_000);
+		let mixed = h.reassign(&[(&a, true), (&w, true), (&t2, true)], &[(x, 1_200_000, true), (y, 1_200_000, false)], 4).remove(0);
+		let p = h.places(lim);
+		assert_eq!(p.of(&mixed), Some(Place::Arriving), "no place of the counted coin for what an arriving coin paid for");
+		assert!(!p.counted_of.contains_key(&mixed));
+		assert_eq!(p.counted, 0, "the counted coin given frees its room, and 1,200,000 does not fit in it");
+		assert_eq!(Wallet::barred(&p, Spend::Trade), vec![mixed.clone()]);
+		let cp = h.w.coin_places_of(p).unwrap();
+		assert_eq!(cp["spendable"][x.to_string()], "3000000", "the settled boards alone: {}", cp);
+		assert!(cp["spendable"].get(y.to_string()).is_none(), "{}", cp);
+
+		// Once the limit has room for it, it counts as any payment does.
+		let p = h.places(1_200_000);
+		assert_eq!((p.of(&mixed), p.counted), (Some(Place::Counted), 1_200_000));
 	}
 }

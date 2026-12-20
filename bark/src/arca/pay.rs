@@ -5355,7 +5355,7 @@ pub(crate) fn shape_order(coins: &[(u64, u32, usize)], need: u64, depth_limit: u
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 
 	/// A trade's shaping tries the deepest coin with room first, the smallest
@@ -9608,7 +9608,7 @@ mod tests {
 	/// [`margin_bound_fixture`], the operator's `info` taking `extra` too:
 	/// each of its objects merged into the one of that key (`fees`, `fills`,
 	/// …), anything else set.
-	fn margin_bound_fixture_with(
+	pub(crate) fn margin_bound_fixture_with(
 		tag: &str,
 		coins: &[(u64, u32)],
 		floor_per_kvb: u64,
