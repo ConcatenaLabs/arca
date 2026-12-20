@@ -2,6 +2,34 @@
 
 use super::{Store, StoreError};
 
+// Separate from RECLAIM_LOCK_NS and PostgreSQL's single-bigint lock space.
+const MAILBOX_LOCK_NS: i32 = 0x4D42_4F58;
+const LOCK_SQL: &str = "SELECT pg_advisory_xact_lock($1, $2)";
+
+fn lock_keys<'a>(mailboxes: impl IntoIterator<Item = &'a [u8]>) -> Vec<i32> {
+	let mut keys: Vec<_> = mailboxes.into_iter().map(|key| {
+		let hash = arca_covenant::script::sha256(key);
+		i32::from_be_bytes(hash[..4].try_into().expect("four bytes"))
+	}).collect();
+	// Order the actual lock identities: even hash collisions cannot introduce
+	// a lock-order inversion. Collisions only serialize unrelated mailboxes.
+	keys.sort_unstable();
+	keys.dedup();
+	keys
+}
+
+/// Acquire the entire transaction's mailbox lock set before its first post.
+/// Locks last through commit, so sequence allocation follows visibility order.
+pub(super) async fn lock_mailboxes<'a>(
+	t: &tokio_postgres::Transaction<'_>,
+	mailboxes: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), StoreError> {
+	for key in lock_keys(mailboxes) {
+		t.execute(LOCK_SQL, &[&MAILBOX_LOCK_NS, &key]).await?;
+	}
+	Ok(())
+}
+
 /// One message in a mailbox: a coin (`kind` `coin`, its record the payload),
 /// or a notice of one (`pending`, a transfer recorded and not yet signed;
 /// `withdrawn`, that transfer dropped), its JSON the payload.
@@ -21,11 +49,14 @@ pub struct MailboxMessage {
 impl Store {
 	/// Posts a coin record for `leaf_id` to the mailbox of `mailbox_key`.
 	pub async fn mailbox_post(&self, mailbox_key: &[u8; 32], leaf_id: &[u8; 32], record: &[u8]) -> Result<i64, StoreError> {
-		let conn = self.conn().await?;
-		let row = conn.query_one(
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		lock_mailboxes(&t, [&mailbox_key[..]]).await?;
+		let row = t.query_one(
 			"INSERT INTO mailbox_message (mailbox_key, kind, leaf_id, payload) VALUES ($1, 'coin', $2, $3) RETURNING cursor",
 			&[&&mailbox_key[..], &&leaf_id[..], &record],
 		).await?;
+		t.commit().await?;
 		Ok(row.get(0))
 	}
 
@@ -101,4 +132,28 @@ fn message_of(r: &tokio_postgres::Row, at: usize) -> Result<MailboxMessage, Stor
 		payload: r.get(at + 3),
 		signer_head: super::transfers::head_of(r.get(at + 4), r.get(at + 5), r.get(at + 6))?,
 	})
+}
+
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn stable_lock_identity_and_namespace() {
+		assert_eq!(lock_keys([&b""[..]]), vec![0xe3b0c442u32 as i32]);
+		assert_ne!(MAILBOX_LOCK_NS, crate::delegations::RECLAIM_LOCK_NS);
+		assert_eq!(LOCK_SQL, "SELECT pg_advisory_xact_lock($1, $2)");
+	}
+
+	#[test]
+	fn lock_set_is_sorted_unique_and_order_independent() {
+		let a = [0; 32];
+		let b = [255; 32];
+		let keys = lock_keys([&a[..], &b[..], &a[..]]);
+		assert_eq!(keys.len(), 2);
+		assert!(keys[0] < keys[1]);
+		assert_eq!(keys, lock_keys([&b[..], &a[..]]));
+		assert!(lock_keys(std::iter::empty()).is_empty());
+	}
 }

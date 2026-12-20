@@ -194,6 +194,13 @@ impl Store {
 		if state.get::<_, &str>(0) == "signed" {
 			return Ok(());
 		}
+		let destinations = t.query(
+			"SELECT mailbox_key FROM transfer_output WHERE transfer_id = $1
+			 UNION SELECT payer_mailbox FROM swap_lock WHERE made_by = $1",
+			&[&&transfer_id[..]],
+		).await?;
+		let mailboxes: Vec<Vec<u8>> = destinations.iter().map(|r| r.get(0)).collect();
+		super::mailbox::lock_mailboxes(&t, mailboxes.iter().map(Vec::as_slice)).await?;
 		for (k, (cp, re)) in sigs.iter().enumerate() {
 			t.execute(
 				"UPDATE transfer_input SET checkpoint_operator_sig = $3, reassignment_operator_sig = $4
@@ -245,6 +252,8 @@ impl Store {
 		let posted = t.query("SELECT leaf_id, mailbox_key FROM transfer_output WHERE transfer_id = $1 ORDER BY idx",
 			&[&&transfer_id[..]]).await?;
 		let outputs: Vec<Vec<u8>> = posted.iter().map(|r| r.get(0)).collect();
+		let mailboxes: Vec<Vec<u8>> = posted.iter().map(|r| r.get(1)).collect();
+		super::mailbox::lock_mailboxes(&t, mailboxes.iter().map(Vec::as_slice)).await?;
 		for r in &posted {
 			let leaf: Vec<u8> = r.get(0);
 			let mailbox: Vec<u8> = r.get(1);
@@ -290,14 +299,17 @@ impl Store {
 	/// notice of that coin, pending or withdrawn, is in the mailbox already.
 	/// Returns whether it posted one.
 	pub async fn post_notice_once(&self, mailbox: &[u8; 32], leaf_id: &[u8; 32], notice: &[u8]) -> Result<bool, StoreError> {
-		let conn = self.conn().await?;
-		let n = conn.execute(
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		super::mailbox::lock_mailboxes(&t, [&mailbox[..]]).await?;
+		let n = t.execute(
 			"INSERT INTO mailbox_message (mailbox_key, kind, leaf_id, payload)
 			 SELECT $1, 'pending', NULL, $3 WHERE NOT EXISTS (
 			     SELECT 1 FROM mailbox_message WHERE mailbox_key = $1
 			     AND CASE WHEN kind IN ('pending', 'withdrawn') THEN convert_from(payload, 'UTF8')::jsonb->>'leaf_id' END = $2)",
 			&[&&mailbox[..], &super::hex(leaf_id), &notice],
 		).await?;
+		t.commit().await?;
 		Ok(n == 1)
 	}
 
@@ -385,6 +397,7 @@ where
 			return Err(e.into());
 		}
 	}
+	super::mailbox::lock_mailboxes(t, outputs.iter().map(|o| &o.mailbox_key[..])).await?;
 	for (k, o) in outputs.iter().enumerate() {
 		insert_coin(&t, &o.coin).await?;
 		t.execute("INSERT INTO transfer_output (transfer_id, idx, leaf_id, mailbox_key) VALUES ($1, $2, $3, $4)",
