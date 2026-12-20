@@ -2165,6 +2165,17 @@ fn catch_up_reads(p: &Proxy, w: &Arca) -> Value {
 		"step": s["cost_by_step"]["catch up"], "caught_up": s["caught_up"], "sync": s})
 }
 
+/// Prints what `sync` answer `s` of wallet `w` spent on its participations:
+/// how many it moved, in how many milliseconds, and how many trees it read
+/// of the operator, which is once a round's batch in a call of `sync`, not
+/// once each of the round's participations (arca #946: that held one
+/// `sync` of a wallet of a thousand coins for minutes).
+fn participations_cost(w: &Arca, s: &Value) {
+	let c = &s["cost_by_step"]["participations"];
+	println!("{} sync: {} participation(s) moved in {} ms, {} tree read(s) of the operator in {} ms", w.name,
+		s["participations"].as_array().map_or(0, |a| a.len()), c["ms"], c["operator_calls"]["tree"][0], c["operator_calls"]["tree"][1]);
+}
+
 /// Has each wallet of `ws` give up each of its live coins in a
 /// participation of its own, cut into fifteen leaves (fourteen of its
 /// `piece` atoms and the rest), and builds the round, made final.
@@ -2177,7 +2188,8 @@ async fn split_each(r: &Running, ws: &[(&Arca, u64)]) {
 	}
 	every_round(r).await;
 	for (w, _) in ws {
-		w.ok(&["sync"]);
+		let s = w.ok(&["sync"]);
+		participations_cost(w, &s);
 	}
 }
 
@@ -2200,7 +2212,8 @@ async fn merge_all(r: &Running, ws: &[&Arca]) {
 	}
 	every_round(r).await;
 	for w in ws {
-		w.ok(&["sync"]);
+		let s = w.ok(&["sync"]);
+		participations_cost(w, &s);
 	}
 }
 
@@ -2218,6 +2231,10 @@ async fn a_catch_up_reads_what_changed_not_the_whole_history() {
 	let x = r.x;
 	let p = Proxy::start(&url);
 	let (short, long) = (Arca::new("CUS"), Arca::new("CUL"));
+	// Where the time goes, in the log: a test that held the job for half an
+	// hour, and seemed in its log to hang, did so in its merges (arca #946).
+	let started = std::time::Instant::now();
+	let phase = |what: &str| println!("CU {} at {} s", what, started.elapsed().as_secs());
 	boarded(&mut r, &short, &p.url, &[(x, 40_000_000)]).await;
 	boarded(&mut r, &long, &p.url, &[(x, 40_000_000)]).await;
 	// The operator pays every round's batch from its own coins.
@@ -2232,6 +2249,7 @@ async fn a_catch_up_reads_what_changed_not_the_whole_history() {
 	split_each(&r, &[(&long, 80_000)]).await;
 	split_each(&r, &[(&long, 4_000)]).await;
 	println!("CU live coins after the splits: {}", live(&long).len());
+	phase("the splits done");
 	// A round takes so many leaves at most: merged until one coin is left.
 	for _ in 0..12 {
 		if live(&long).len() <= 1 {
@@ -2241,6 +2259,7 @@ async fn a_catch_up_reads_what_changed_not_the_whole_history() {
 	}
 	assert_eq!(live(&long).len(), 1, "the long history ends with one coin");
 	println!("CU live coins after the merges: short {}, long {}", live(&short).len(), live(&long).len());
+	phase("the merges done");
 	let mut seconds = vec![];
 	for (name, w) in [("short", &short), ("long", &long)] {
 		// The first catch-up reads everything made since the cursor the wallet
@@ -2261,6 +2280,7 @@ async fn a_catch_up_reads_what_changed_not_the_whole_history() {
 			first, second);
 		seconds.push(second);
 	}
+	phase("both catch-ups done");
 	let (s, l) = (&seconds[0], &seconds[1]);
 	assert!(l["caught_up"]["error"].is_null(), "{}", l["caught_up"]);
 	assert!(std::env::var_os("CU_MEASURE").is_some() || l["leaves"].as_u64() <= s["leaves"].as_u64().map(|v| v + 2),
@@ -2300,6 +2320,7 @@ async fn a_catch_up_reads_what_changed_not_the_whole_history() {
 		assert!(syncs < 200, "the catch-up ends");
 	}
 	println!("CU an older operator: {} syncs, the longest catch-up step {} ms, {} leaves read", syncs, longest, read);
+	phase("the older operator's read done");
 	assert!(syncs > 1, "the long history is read over several syncs");
 	assert!(read >= 3_000, "every leaf is read: {}", read);
 	p.delay(std::time::Duration::ZERO);
@@ -2525,4 +2546,53 @@ async fn a_catch_up_reads_no_further_than_a_hostile_operator_lets_it_end() {
 	assert_eq!(next["caught_up"]["read"], json!("past the settled cursor"), "{}", next);
 	assert!(next["caught_up"]["note"].is_null() && next["caught_up"]["more"].is_null(), "{}", next);
 	let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// A stand-in for `arca` for the runner's own tests: a shell script running
+/// `body` whatever it is asked, in a directory of its own under the test
+/// binary's.
+fn fake_arca(name: &str, body: &str) -> (Arca, std::path::PathBuf) {
+	use std::os::unix::fs::PermissionsExt;
+	let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("arca-cli-runner-{}-{}", std::process::id(), name));
+	std::fs::create_dir_all(&dir).unwrap();
+	let bin = dir.join("arca");
+	std::fs::write(&bin, format!("#!/bin/sh\n{}\n", body)).unwrap();
+	std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+	(Arca::built_from(name, &bin), dir)
+}
+
+/// The runner bounds each command (arca #946): one still running past its
+/// bound is killed, and its test fails at once, showing what the command
+/// wrote, rather than hold the job until it is cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_past_its_bound_is_killed_and_shows_what_it_wrote() {
+	let (w, dir) = fake_arca("RUNH", "echo '{\"partial\":'; echo 'still syncing' >&2; exec sleep 60");
+	let started = std::time::Instant::now();
+	let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.exec_within(&["sync"], std::time::Duration::from_secs(1))));
+	let _ = std::fs::remove_dir_all(&dir);
+	let why = *ran.err().expect("the command is stopped at its bound").downcast::<String>().expect("why");
+	assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped near its bound, not after {:?}", started.elapsed());
+	assert!(why.contains("RUNH arca [\"sync\"] was still running") && why.contains("past its bound of 1 s"), "{}", why);
+	assert!(why.contains("{\"partial\":") && why.contains("still syncing"), "what it wrote: {}", why);
+}
+
+/// A command that writes more than a pipe holds to its standard error
+/// before it writes its answer is read to its end, and its answer taken
+/// whole: the runner reads each pipe as the command writes it. What `ok`
+/// prints of a long answer is cut short of the 64 KiB line that ends the
+/// job's log as GitHub serves it (arca #946).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_writes_megabytes_to_both_pipes_is_read_whole() {
+	let (w, dir) = fake_arca("RUNB", "head -c 2000000 /dev/zero | tr '\\0' e >&2; printf '{\"coins\":\"'; head -c 2000000 /dev/zero | tr '\\0' c; printf '\"}'");
+	let (ok, v, err) = w.run_full(&["coins"]);
+	let _ = std::fs::remove_dir_all(&dir);
+	assert!(ok);
+	assert_eq!(v["coins"].as_str().map(str::len), Some(2_000_000));
+	assert_eq!(err.len(), 2_000_000);
+	if std::env::var_os("ARCA_TEST_FULL_OUTPUT").is_none() {
+		let answer = serde_json::to_string(&v).unwrap();
+		let printed = common::cli::shown(&answer);
+		assert!(printed.len() < 64 * 1024 && printed.ends_with(&format!("({} bytes in all; ARCA_TEST_FULL_OUTPUT=1 prints every one)", answer.len())),
+			"{}", &printed[printed.len().saturating_sub(120)..]);
+	}
 }
