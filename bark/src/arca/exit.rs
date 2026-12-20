@@ -49,18 +49,19 @@
 //! transaction outside it has cut (the operator's sweep of the batch it
 //! rests on), once that transaction is final, is lost, and shown so.
 
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 use elements::secp256k1_zkp::Keypair;
-use elements::{AssetId, OutPoint, Script, Transaction, TxOut};
+use elements::{AssetId, OutPoint, Script, Transaction, TxOut, Txid};
 use serde_json::{json, Value};
 
 use arca_covenant::accumulator::read_spend;
 use arca_covenant::spend::{FeeSource, KeySpend};
 use arca_covenant::{AccumulatorPolicy, CoinRecord, ExplicitOutput, HtlcDirection, UnrollTx, ValidAccumulatorLeaf, ValidCoin, ValidOrigin};
 
-use super::chain::hex;
+use super::chain::{hex, Search};
 use super::keys::CHANGE;
 use super::wallet::{sign, Home, Wallet};
 use super::Error;
@@ -101,6 +102,60 @@ enum BatchNow {
 	Emptied,
 	/// Nothing pays it: its round is in no block and not in the mempool.
 	Missing,
+}
+
+/// How far a check of a coin's path reads the chain for the spends that
+/// cut it ([`Wallet::swept`], [`Wallet::paid_elsewhere`]): the spenders
+/// the path names where it stands now, read by their ids
+/// ([`Wallet::named_spenders`]), without a block; and, for any other spend,
+/// at most `blocks` blocks from where each search starts, to the tip
+/// without it. A search that stops at `blocks`, below the tip, without its
+/// answer says so (`short`), as [`super::chain::ChainSource::gone`] does
+/// past [`super::chain::GONE_REACH`]: the check then finds no spend it did
+/// not read.
+struct Reach {
+	blocks: Option<u64>,
+	named: HashMap<OutPoint, (Transaction, Option<u64>)>,
+	short: Cell<bool>,
+}
+
+impl Reach {
+	/// Every search to the tip, nothing named.
+	fn whole() -> Reach {
+		Reach::named(HashMap::new())
+	}
+
+	/// Every search to the tip, with the spenders `named`.
+	fn named(named: HashMap<OutPoint, (Transaction, Option<u64>)>) -> Reach {
+		Reach { blocks: None, named, short: Cell::new(false) }
+	}
+}
+
+/// What [`Wallet::final_cut`] found of a coin's path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Cut {
+	/// A final spend that is no step of the path has cut it.
+	pub(crate) cut: bool,
+	/// A search for such a spend read the coin's exit window of blocks
+	/// ([`exit_window_blocks`]) and stopped there, below the tip: a spend
+	/// above them was not looked for.
+	pub(crate) short: bool,
+}
+
+/// The blocks a search for a spend that cut `coin`'s path reads from where
+/// it starts: the coin's exit window, the longest exit delay of the coin and
+/// of every coin its record rests on, at [`super::chain::BLOCK_SECONDS`] a
+/// block; [`super::chain::BATCH_MOST`] at least.
+pub(crate) fn exit_window_blocks(coin: &ValidCoin) -> u64 {
+	fn longest(c: &ValidCoin) -> u64 {
+		let own = c.leaf.exit_delay.seconds();
+		match &c.origin {
+			ValidOrigin::Transfer { inputs, .. } => inputs.iter().map(|i| longest(&i.coin)).fold(own, u64::max),
+			ValidOrigin::Fill { order, inputs, .. } => inputs.iter().map(|i| longest(&i.coin)).fold(own.max(longest(order)), u64::max),
+			ValidOrigin::Leaf { .. } | ValidOrigin::Board { .. } | ValidOrigin::Accumulator { .. } => own,
+		}
+	}
+	longest(coin).div_ceil(super::chain::BLOCK_SECONDS).max(super::chain::BATCH_MOST as u64)
 }
 
 /// Who pays the fees an output's own reserve cannot.
@@ -650,7 +705,7 @@ impl Wallet {
 				let at = match here.or_built(txs, &valid.entry_output()) {
 					Some(at) => at,
 					None => {
-						let (state, batch_at, held) = match self.accumulator_now(valid, txs)? {
+						let (state, batch_at, held) = match self.accumulator_now(valid, txs, &Reach::whole())? {
 							BatchNow::At(state, at, held) => (state, at, held),
 							BatchNow::Swept(_, at, sp) => return Err(Error::Refused(format!("the accumulator batch of leaf {} at {} is spent by \
 								{}, which is no exit of it: the operator's sweep, past its expiry and notice", coin.id, at, sp.txid()))),
@@ -733,7 +788,9 @@ impl Wallet {
 	/// the mempool, or among `built`, the transactions an exit built already
 	/// (two coins of one transfer can rest on one batch). An exit whose
 	/// witness names another state than the one before it is refused.
-	fn accumulator_now(&self, valid: &ValidAccumulatorLeaf, built: &[UnrollTx]) -> Result<BatchNow, Error> {
+	/// Each spend is looked for within `reach` ([`Self::spender_in`]): one
+	/// past it leaves the batch [`BatchNow::Missing`].
+	fn accumulator_now(&self, valid: &ValidAccumulatorLeaf, built: &[UnrollTx], reach: &Reach) -> Result<BatchNow, Error> {
 		let mut at = OutPoint::new(valid.round_txid, valid.batch_vout);
 		let mut state = valid.policy;
 		let mut held = valid.total;
@@ -748,7 +805,7 @@ impl Wallet {
 				None if built.iter().any(|u| u.tx.txid() == at.txid) || self.chain.unspent(&at)? => {
 					return Ok(BatchNow::At(state, at, held));
 				},
-				None => match self.chain.spender(&at, from)? {
+				None => match self.spender_in(&at, from, reach)? {
 					Some((t, h)) => {
 						if let Some(h) = h {
 							from = h;
@@ -989,6 +1046,10 @@ impl Wallet {
 		let leaf_at = match self.bring(&coin, &mut payer, &mut built, &here) {
 			Ok(at) => at,
 			Err(e) => {
+				// The spenders the path names where it stands now (a board's
+				// conversion, from the leaf it pays), read by their ids: no
+				// block is searched for those below.
+				let reach = Reach::named(self.named_spenders(&here.outputs, &here.at, &coin.roots())?);
 				// Nothing of the path is left unspent: someone else spent the coin.
 				if here.at.iter().all(Option::is_none) {
 					if let Some(v) = self.taken(leaf_id, &coin, &prior)? {
@@ -997,7 +1058,7 @@ impl Wallet {
 					// A transaction outside its path took a batch output it
 					// rests on: the operator's sweep, past the batch's expiry and
 					// notice. Once that is final the coin is gone.
-					if let Some((why, by)) = self.swept(&coin)? {
+					if let Some((why, by)) = self.swept_in(&coin, &reach)? {
 						self.store.refused(&format!("exit of {}", leaf_id), &why)?;
 						if self.chain.finality(&by)?.is_final() {
 							self.store.set_coin_state(leaf_id, "lost", &format!("lost: {}; that spend is final", why))?;
@@ -1009,7 +1070,7 @@ impl Wallet {
 				}
 				// The path is cut: say where, when another spend cut it. Once
 				// that spend is final the coin is lost, and shown so.
-				return Err(match self.paid_elsewhere(&coin)? {
+				return Err(match self.paid_elsewhere_in(&coin, &reach)? {
 					Some((why, by)) => {
 						// The trade that made this coin may be dead: a coin of
 						// the wallet's own given into it comes home by its
@@ -1701,6 +1762,16 @@ impl Wallet {
 	/// co-signed another spend of the coin, which reached the chain first.
 	/// Says so, or `None`.
 	pub(crate) fn paid_elsewhere(&self, coin: &ValidCoin) -> Result<Option<(String, elements::Txid)>, Error> {
+		self.paid_elsewhere_in(coin, &Reach::whole())
+	}
+
+	/// [`Self::paid_elsewhere`], reading the chain within `reach`. A board is
+	/// read where its record names it, and its spender, when it is the
+	/// board's conversion into the coin's leaf, is followed to the leaf's; a
+	/// checkpoint where the spend that pays it is. Nothing is read of a coin
+	/// while every output it rests on on the chain stands
+	/// ([`ValidCoin::roots`]).
+	fn paid_elsewhere_in(&self, coin: &ValidCoin, reach: &Reach) -> Result<Option<(String, elements::Txid)>, Error> {
 		let (order, inputs) = match &coin.origin {
 			ValidOrigin::Transfer { inputs, .. } => (None, inputs),
 			ValidOrigin::Fill { order, inputs, .. } => (Some(order), inputs),
@@ -1708,10 +1779,19 @@ impl Wallet {
 		};
 		let from = self.store.meta("birthday")?.and_then(|b| b.parse::<u64>().ok()).unwrap_or(0).saturating_sub(1000);
 		let mine = coin.output().txout();
-		let spent_by = |out: &TxOut| -> Result<Option<(Transaction, Transaction)>, Error> {
-			let Some((tx, h)) = self.chain.find_payment(out, from)? else { return Ok(None) };
+		// What spends `out`, the output of a coin resting on `roots`, found
+		// on the chain.
+		let spent_by = |out: &TxOut, roots: &[OutPoint]| -> Result<Option<(Transaction, Option<u64>)>, Error> {
+			let Some(start) = self.path_from(roots, from, reach)? else { return Ok(None) };
+			let Some((tx, h)) = self.payment_in(out, start, reach)? else { return Ok(None) };
 			let vout = tx.output.iter().position(|o| o == out).expect("pays it") as u32;
-			Ok(self.chain.spender(&OutPoint::new(tx.txid(), vout), h)?.map(|(sp, _)| (tx, sp)))
+			self.spender_in(&OutPoint::new(tx.txid(), vout), h, reach)
+		};
+		// What spends `out`, paid by `tx` at height `h` (`None`: in the
+		// mempool, where alone its spender can be then).
+		let then = |tx: &Transaction, h: Option<u64>, out: &TxOut| -> Result<Option<(Transaction, Option<u64>)>, Error> {
+			let Some(vout) = tx.output.iter().position(|o| o == out) else { return Ok(None) };
+			self.spender_in(&OutPoint::new(tx.txid(), vout as u32), h.unwrap_or(u64::MAX), reach)
 		};
 		let elsewhere = |id: &arca_covenant::LeafId, sp: &Transaction| (format!("coin {} it rests on is spent on the chain by {}, which \
 			is not this coin's way out: the operator co-signed another spend of coin {} (a payment, or a forfeit), which reached the \
@@ -1719,39 +1799,44 @@ impl Wallet {
 		// A fill's order coin, spent on the chain by anything but this fill
 		// (another fill, a cancel, its landing), leaves this coin out.
 		if let Some(o) = order {
-			if let Some((_, sp)) = spent_by(&o.output().txout())? {
+			if let Some((sp, _)) = spent_by(&o.output().txout(), &o.roots())? {
 				if !sp.output.contains(&mine) {
 					return Ok(Some(elsewhere(&o.id, &sp)));
 				}
 			}
-			if let Some(why) = self.paid_elsewhere(o)? {
+			if let Some(why) = self.paid_elsewhere_in(o, reach)? {
 				return Ok(Some(why));
 			}
 		}
 		for i in inputs {
 			let cp = i.checkpoint_output().txout();
 			let own = i.coin.output().txout();
-			let mut sources = vec![own.clone()];
-			if let Some((board, _)) = i.coin.board() {
-				sources.push(board.output().txout());
-			}
-			for src in &sources {
-				let Some((_, sp)) = spent_by(src)? else { continue };
-				if sp.output.contains(&cp) {
-					// This coin's checkpoint of it: then this coin's reassignment.
-					if let Some((_, re)) = spent_by(&cp)? {
-						if !re.output.contains(&mine) {
-							return Ok(Some(elsewhere(&i.coin.id, &re)));
-						}
+			let spent = match i.coin.board() {
+				// The board output, where the record names it: spent by the
+				// board's conversion into the coin's leaf, the leaf is looked
+				// at as well, its own spender then. Its spender is in no block
+				// while the board is in none.
+				Some((_, at)) => {
+					let h = self.chain.tx_block(&at.txid)?.map_or(u64::MAX, |(_, h)| h);
+					match self.spender_in(&at, h, reach)? {
+						Some((sp, sh)) if !sp.output.contains(&cp) && sp.output.contains(&own) => then(&sp, sh, &own)?,
+						other => other,
 					}
-				} else if *src != own && sp.output.contains(&own) {
-					// The board's conversion into the coin's leaf: the leaf is
-					// looked at as well.
-				} else {
+				},
+				None => spent_by(&own, &i.coin.roots())?,
+			};
+			if let Some((sp, sh)) = spent {
+				if !sp.output.contains(&cp) {
 					return Ok(Some(elsewhere(&i.coin.id, &sp)));
 				}
+				// This coin's checkpoint of it: then this coin's reassignment.
+				if let Some((re, _)) = then(&sp, sh, &cp)? {
+					if !re.output.contains(&mine) {
+						return Ok(Some(elsewhere(&i.coin.id, &re)));
+					}
+				}
 			}
-			if let Some(why) = self.paid_elsewhere(&i.coin)? {
+			if let Some(why) = self.paid_elsewhere_in(&i.coin, reach)? {
 				return Ok(Some(why));
 			}
 		}
@@ -1765,11 +1850,17 @@ impl Wallet {
 	/// otherwise, and for a coin resting on boards alone (a board has no
 	/// sweep).
 	pub(crate) fn swept(&self, coin: &ValidCoin) -> Result<Option<(String, elements::Txid)>, Error> {
+		self.swept_in(coin, &Reach::whole())
+	}
+
+	/// [`Self::swept`], reading the chain within `reach`; nothing is read of
+	/// a batch whose output stands.
+	fn swept_in(&self, coin: &ValidCoin, reach: &Reach) -> Result<Option<(String, elements::Txid)>, Error> {
 		match &coin.origin {
 			ValidOrigin::Accumulator { valid, .. } => {
 				// The batch output, followed through its exits, spent while
 				// this leaf was still in it by a transaction that is no exit.
-				if let BatchNow::Swept(state, at, sp) = self.accumulator_now(valid, &[])? {
+				if let BatchNow::Swept(state, at, sp) = self.accumulator_now(valid, &[], reach)? {
 					if !state.bitmap.is_left(valid.exit.slot) {
 						return Ok(Some((format!("coin {} rests on output {} of its accumulator batch, which {} spent on the chain: no exit \
 							from the batch, but the operator's sweep of it past its expiry and notice", coin.id, at, sp.txid()), sp.txid())));
@@ -1778,10 +1869,11 @@ impl Wallet {
 				// The entry an exit paid, spent by something other than its
 				// unlock into the leaf: its sweep after the notice.
 				let from = self.store.meta("birthday")?.and_then(|b| b.parse::<u64>().ok()).unwrap_or(0).saturating_sub(1000);
+				let Some(start) = self.path_from(&coin.roots(), from, reach)? else { return Ok(None) };
 				let entry = valid.entry_output().txout();
-				if let Some((tx, h)) = self.chain.find_payment(&entry, from)? {
+				if let Some((tx, h)) = self.payment_in(&entry, start, reach)? {
 					let vout = tx.output.iter().position(|o| *o == entry).expect("pays it") as u32;
-					if let Some((sp, _)) = self.chain.spender(&OutPoint::new(tx.txid(), vout), h)? {
+					if let Some((sp, _)) = self.spender_in(&OutPoint::new(tx.txid(), vout), h, reach)? {
 						if !sp.output.contains(&coin.output().txout()) {
 							return Ok(Some((format!("coin {} rests on its entry {}:{}, which {} spent on the chain: not its unlock into the \
 								leaf, but the operator's sweep past the batch's expiry and notice", coin.id, tx.txid(), vout, sp.txid()),
@@ -1793,14 +1885,15 @@ impl Wallet {
 			},
 			ValidOrigin::Leaf { valid, .. } => {
 				let from = self.store.meta("birthday")?.and_then(|b| b.parse::<u64>().ok()).unwrap_or(0).saturating_sub(1000);
+				let Some(start) = self.path_from(&coin.roots(), from, reach)? else { return Ok(None) };
 				let b = &valid.branch;
 				let mut steps: Vec<TxOut> = b.nodes.iter().map(|n| n.output().txout()).collect();
 				steps.push(b.entry_output().txout());
 				steps.push(coin.output().txout());
 				for pair in steps.windows(2) {
-					let Some((tx, h)) = self.chain.find_payment(&pair[0], from)? else { continue };
+					let Some((tx, h)) = self.payment_in(&pair[0], start, reach)? else { continue };
 					let vout = tx.output.iter().position(|o| *o == pair[0]).expect("pays it") as u32;
-					let Some((sp, _)) = self.chain.spender(&OutPoint::new(tx.txid(), vout), h)? else { continue };
+					let Some((sp, _)) = self.spender_in(&OutPoint::new(tx.txid(), vout), h, reach)? else { continue };
 					if !sp.output.contains(&pair[1]) {
 						return Ok(Some((format!("coin {} rests on output {}:{} of its batch, which {} spent on the chain: no step of the \
 							coin's exit, but the operator's sweep of the batch past its expiry and notice", coin.id, tx.txid(), vout, sp.txid()),
@@ -1811,18 +1904,18 @@ impl Wallet {
 			},
 			ValidOrigin::Transfer { inputs, .. } => {
 				for i in inputs {
-					if let Some(w) = self.swept(&i.coin)? {
+					if let Some(w) = self.swept_in(&i.coin, reach)? {
 						return Ok(Some(w));
 					}
 				}
 				Ok(None)
 			},
 			ValidOrigin::Fill { order, inputs, .. } => {
-				if let Some(w) = self.swept(order)? {
+				if let Some(w) = self.swept_in(order, reach)? {
 					return Ok(Some(w));
 				}
 				for i in inputs {
-					if let Some(w) = self.swept(&i.coin)? {
+					if let Some(w) = self.swept_in(&i.coin, reach)? {
 						return Ok(Some(w));
 					}
 				}
@@ -1832,19 +1925,152 @@ impl Wallet {
 		}
 	}
 
+	/// Where a search for an output of a coin resting on `roots` starts:
+	/// `None` while every root stands, in the chain and the mempool (nothing
+	/// made from one can be on the chain: [`ValidCoin::roots`]); else the
+	/// lowest block holding a spent root, below which nothing of the path
+	/// can be, and, for a search to the tip, never below `from`.
+	fn path_from(&self, roots: &[OutPoint], from: u64, reach: &Reach) -> Result<Option<u64>, Error> {
+		Ok(self.chain.descendants_from(roots, from)?.map(|h| if reach.blocks.is_some() { h } else { h.max(from) }))
+	}
+
+	/// The first transaction from `from` up that pays `out`, and its height,
+	/// read within `reach`.
+	fn payment_in(&self, out: &TxOut, from: u64, reach: &Reach) -> Result<Option<(Transaction, u64)>, Error> {
+		let Some(blocks) = reach.blocks else { return self.chain.find_payment(out, from) };
+		Ok(match self.chain.find_payment_within(out, from, blocks)? {
+			Search::Found(f) => Some(f),
+			Search::Absent => None,
+			Search::CutShort { .. } => {
+				reach.short.set(true);
+				None
+			},
+		})
+	}
+
+	/// The transaction that spends `at`, and its height (`None`: in the
+	/// mempool): the one the path names ([`Self::named_spenders`]), or found
+	/// in the mempool or the blocks from `from` up, within `reach`.
+	fn spender_in(&self, at: &OutPoint, from: u64, reach: &Reach) -> Result<Option<(Transaction, Option<u64>)>, Error> {
+		if let Some(s) = reach.named.get(at) {
+			return Ok(Some(s.clone()));
+		}
+		let Some(blocks) = reach.blocks else { return self.chain.spender(at, from) };
+		Ok(match self.chain.spender_within(at, from, blocks)? {
+			Search::Found(s) => Some(s),
+			Search::Absent => None,
+			Search::CutShort { .. } => {
+				reach.short.set(true);
+				None
+			},
+		})
+	}
+
+	/// The spenders of outputs of a coin's path that where the path stands
+	/// now names, each read by its id and no block read: from the
+	/// transaction of each output of `path` found at `at` (unspent, in a block
+	/// or the mempool: [`super::chain::ChainSource::locate`]), back through
+	/// every input of it that spends an output of the path, transaction by
+	/// transaction, up to the outputs `roots` the path starts from. An input
+	/// of a transaction in the chain or the mempool names the one transaction
+	/// there that spends its output: a board's conversion found from the
+	/// leaf it pays, a checkpoint from the reassignment that spends it. At
+	/// most one transaction for each output of the path is read back so.
+	fn named_spenders(&self, path: &[TxOut], at: &[Option<OutPoint>], roots: &[OutPoint])
+		-> Result<HashMap<OutPoint, (Transaction, Option<u64>)>, Error>
+	{
+		let mut named = HashMap::new();
+		let mut todo: Vec<Txid> = at.iter().flatten().map(|o| o.txid).collect();
+		let mut read: HashSet<Txid> = HashSet::new();
+		while let Some(txid) = todo.pop() {
+			// A root's transaction is where the path starts: what it spends
+			// is none of it.
+			if read.len() >= path.len() || roots.iter().any(|r| r.txid == txid) || !read.insert(txid) {
+				continue;
+			}
+			let Some(tx) = self.chain.transaction(&txid)? else { continue };
+			let height = self.chain.tx_block(&txid)?.map(|(_, h)| h);
+			for i in &tx.input {
+				let prev = i.previous_output;
+				if roots.contains(&prev) {
+					named.insert(prev, (tx.clone(), height));
+					continue;
+				}
+				let Some(parent) = self.chain.transaction(&prev.txid)? else { continue };
+				if parent.output.get(prev.vout as usize).is_some_and(|o| path.contains(o)) {
+					named.insert(prev, (tx.clone(), height));
+					todo.push(prev.txid);
+				}
+			}
+		}
+		Ok(named)
+	}
+
+	/// The reach of a check of `coin`'s path for a final spend that cut it
+	/// ([`Self::final_cut_in`]): `blocks` of the chain from where each search
+	/// starts (the coin's exit window, [`exit_window_blocks`]), or every block
+	/// to the tip without them; and the spenders where its path stands now
+	/// names ([`Self::named_spenders`]), read by their ids in either.
+	fn reach_of(&self, coin: &ValidCoin, blocks: Option<u64>) -> Result<Reach, Error> {
+		let mut path = vec![];
+		Self::path_outputs(coin, &mut path);
+		let at = self.chain.locate(&path)?;
+		let named = self.named_spenders(&path, &at, &coin.roots())?;
+		Ok(Reach { blocks, named, short: Cell::new(false) })
+	}
+
 	/// Whether a spend that is no step of `coin`'s exit, and is final, has cut
 	/// its path: the operator's sweep of a batch it rests on
 	/// ([`Self::swept`]), or another spend the operator co-signed of a coin it
 	/// rests on ([`Self::paid_elsewhere`]). While it has, the coin is lost,
 	/// whatever round it rests on stands; a rollback that leaves that spend
 	/// not final makes it the wallet's again.
+	///
+	/// This is what decides whether a lost coin is the wallet's again (a
+	/// round or a board it rests on final in the chain again), so it reads
+	/// the whole answer, as an exit does: nothing while every output the coin
+	/// rests on stands; a spend the path names where it stands now (a board's
+	/// conversion into the coin's leaf, a checkpoint of it) by its id, no
+	/// block read ([`Self::named_spenders`]); any other in every block from
+	/// where it can be to the tip, never within a window of them alone
+	/// ([`Self::final_cut`]). A search cut short would be held a cut: a coin
+	/// is never made spendable again past a spend the wallet did not read.
 	pub(crate) fn cut_by_final_spend(&self, coin: &ValidCoin) -> Result<bool, Error> {
-		for (_, by) in [self.swept(coin)?, self.paid_elsewhere(coin)?].into_iter().flatten() {
-			if self.chain.finality(&by)?.is_final() {
-				return Ok(true);
+		let cut = self.final_cut_in(coin, None)?;
+		Ok(cut.cut || cut.short)
+	}
+
+	/// [`Self::cut_by_final_spend`] as a mailbox read asks it, and whether its
+	/// search was cut short. Nothing is read while every output the coin rests
+	/// on on the chain stands ([`ValidCoin::roots`]); a spend the path names
+	/// where it stands now is read by its id ([`Self::named_spenders`]); any
+	/// other is looked for in the coin's exit window of blocks from where it
+	/// can be ([`exit_window_blocks`]), never every block to the tip. A search
+	/// that stops there, below the tip, says so (`short`), and the spend above
+	/// those blocks it did not read is not called a cut: a final cut is only
+	/// ever one the wallet saw. A coin kept so is held out of every spend and
+	/// its exit, which reads to the tip, taken at once.
+	pub(crate) fn final_cut(&self, coin: &ValidCoin) -> Result<Cut, Error> {
+		self.final_cut_in(coin, Some(exit_window_blocks(coin)))
+	}
+
+	/// [`Self::final_cut`], each search reading at most `blocks` blocks, or to
+	/// the tip without them ([`Self::reach_of`]).
+	fn final_cut_in(&self, coin: &ValidCoin, blocks: Option<u64>) -> Result<Cut, Error> {
+		if self.chain.descendants_from(&coin.roots(), 0)?.is_none() {
+			return Ok(Cut::default());
+		}
+		let reach = self.reach_of(coin, blocks)?;
+		let mut cut = false;
+		if let Some((_, by)) = self.swept_in(coin, &reach)? {
+			cut = self.chain.finality(&by)?.is_final();
+		}
+		if !cut {
+			if let Some((_, by)) = self.paid_elsewhere_in(coin, &reach)? {
+				cut = self.chain.finality(&by)?.is_final();
 			}
 		}
-		Ok(false)
+		Ok(Cut { cut, short: reach.short.get() })
 	}
 
 	/// Moves on every exit the wallet has started, with the fee asset each was

@@ -130,6 +130,27 @@ struct GoneWalk {
 	cut: bool,
 }
 
+/// The seconds a block of the chain takes, nominally: what turns a coin's
+/// exit delay into the blocks a search for a spend of its path reads
+/// ([`ChainSource::spender_within`]).
+pub const BLOCK_SECONDS: u64 = 60;
+
+/// What a search of a bounded stretch of the chain found
+/// ([`ChainSource::spender_within`], [`ChainSource::find_payment_within`]).
+#[derive(Debug, Clone)]
+pub enum Search<T> {
+	/// What it looked for.
+	Found(T),
+	/// Nothing, wherever it could be: an output unspent in the chain and in
+	/// the mempool, or a payment in no block from the search's start up to
+	/// the tip.
+	Absent,
+	/// Not in the blocks read, which end at height `to`, below the tip: the
+	/// search was cut short, as [`ChainSource::gone`] is past
+	/// [`GONE_REACH`], and says nothing of the blocks above them.
+	CutShort { to: u64 },
+}
+
 /// The most transactions [`ChainSource::rebroadcast_with_parents`] sends
 /// for one.
 pub const REDO_REACH: usize = 64;
@@ -2124,6 +2145,27 @@ impl ChainSource {
 		Ok(self.find_payments(&[(output.clone(), from_height)])?.pop().flatten())
 	}
 
+	/// [`Self::find_payment`], reading at most `reach` blocks from
+	/// `from_height`: a payment in them is found as [`Self::find_payment`]
+	/// finds it; the answer says the search was cut short
+	/// ([`Search::CutShort`]) when they end below the tip and none of them
+	/// pays it.
+	pub fn find_payment_within(&self, output: &TxOut, from_height: u64, reach: u64) -> Result<Search<(Transaction, u64)>, Error> {
+		let wanted = [(output.clone(), from_height)];
+		let (by_script, by_digest) = Self::index_wanted(&wanted);
+		let to = Some(from_height.saturating_add(reach.max(1) - 1));
+		let ((mut found, _), _) = self.walk_seen_windows_to(
+			from_height,
+			to,
+			|| (vec![None], 1usize),
+			|(found, left), window| self.payments_in_indexed(&wanted, &by_script, &by_digest, window, found.as_mut_slice(), left),
+		)?;
+		match found.pop().flatten() {
+			Some(f) => Ok(Search::Found(f)),
+			None => self.not_found_to(to),
+		}
+	}
+
 	/// [`Self::find_payment`] of each of `wanted` (an output, and the height
 	/// it is looked for from), in one pass over the blocks: from the lowest
 	/// of those heights up in [`BATCH_MOST`]-block windows, each block read
@@ -2188,6 +2230,7 @@ impl ChainSource {
 				let res = self.walk_seen_windows_anchored(
 					h + 1,
 					Some((h, hash)),
+					None,
 					|| (vec![None], 1usize),
 					|(found, left), window| self.payments_in_indexed(&wanted, &by_script, &by_digest, window, found.as_mut_slice(), left),
 				)?;
@@ -2267,19 +2310,37 @@ impl ChainSource {
 	/// none, and no block is read for it; a spent one's spender is in no
 	/// block below the one holding the output.
 	pub fn spender(&self, outpoint: &OutPoint, from_height: u64) -> Result<Option<(Transaction, Option<u64>)>, Error> {
+		Ok(match self.spender_to(outpoint, from_height, None)? {
+			Search::Found(s) => Some(s),
+			Search::Absent | Search::CutShort { .. } => None,
+		})
+	}
+
+	/// [`Self::spender`], reading at most `reach` blocks from where its
+	/// search starts (the higher of `from_height` and the block holding the
+	/// output): a spender in the mempool or in those blocks is found as
+	/// [`Self::spender`] finds it, and one above them is not looked for; the
+	/// answer says so ([`Search::CutShort`]) when they end below the tip. An
+	/// output unspent is [`Search::Absent`], and no block is read for it.
+	pub fn spender_within(&self, outpoint: &OutPoint, from_height: u64, reach: u64) -> Result<Search<(Transaction, Option<u64>)>, Error> {
+		self.spender_to(outpoint, from_height, Some(reach))
+	}
+
+	fn spender_to(&self, outpoint: &OutPoint, from_height: u64, reach: Option<u64>) -> Result<Search<(Transaction, Option<u64>)>, Error> {
 		if self.unspent(outpoint)? {
-			return Ok(None);
+			return Ok(Search::Absent);
 		}
 		let spends = |tx: &Transaction| tx.input.iter().any(|i| i.previous_output == *outpoint);
 		if let Some(tx) = self.mempool_txs()?.into_iter().find(|tx| spends(tx)) {
-			return Ok(Some((tx, None)));
+			return Ok(Search::Found((tx, None)));
 		}
 		let from = match self.tx_block(&outpoint.txid)? {
 			Some((_, h)) => from_height.max(h),
 			None => from_height,
 		};
+		let to = reach.map(|r| from.saturating_add(r.max(1) - 1));
 		let wanted = outpoint_digest(outpoint);
-		let (found, _) = self.walk_seen_windows(from, || None, |found, window| {
+		let (found, _) = self.walk_seen_windows_to(from, to, || None, |found, window| {
 			for (h, hash, b) in window {
 				if !b.may_spend(wanted) {
 					continue;
@@ -2292,7 +2353,20 @@ impl ChainSource {
 			}
 			Ok(WalkStep::Continue)
 		})?;
-		Ok(found)
+		match found {
+			Some(s) => Ok(Search::Found(s)),
+			None => self.not_found_to(to),
+		}
+	}
+
+	/// What a search that read up to height `to` (to the tip, without one)
+	/// and found nothing says: [`Search::CutShort`] when `to` is below the
+	/// tip, else [`Search::Absent`].
+	fn not_found_to<T>(&self, to: Option<u64>) -> Result<Search<T>, Error> {
+		Ok(match to {
+			Some(to) if to < self.tip()?.height => Search::CutShort { to },
+			_ => Search::Absent,
+		})
 	}
 
 	/// Returns the verified chain `from..=top_height` ending at `top_hash`
@@ -2346,7 +2420,20 @@ impl ChainSource {
 		make_state: impl Fn() -> S,
 		visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
 	) -> Result<(S, Option<(u64, BlockHash)>), Error> {
-		match self.walk_seen_windows_anchored(from, None, &make_state, visit)? {
+		self.walk_seen_windows_to(from, None, make_state, visit)
+	}
+
+	/// [`Self::walk_seen_windows`], up to height `to` at most when it is
+	/// given: the blocks above it are not read, and the top of the stretch
+	/// read is the block at `to` (or the tip, when lower).
+	fn walk_seen_windows_to<S>(
+		&self,
+		from: u64,
+		to: Option<u64>,
+		make_state: impl Fn() -> S,
+		visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
+	) -> Result<(S, Option<(u64, BlockHash)>), Error> {
+		match self.walk_seen_windows_anchored(from, None, to, &make_state, visit)? {
 			AnchoredWalk::Complete(state, top) => Ok((state, top)),
 			AnchoredWalk::Empty | AnchoredWalk::AnchorMismatch => Ok((make_state(), None)),
 		}
@@ -2371,10 +2458,14 @@ impl ChainSource {
 	/// shortening below visited windows (up to [`WINDOW_ATTEMPTS`] attempts),
 	/// drops any view proven stale on completion, and falls back to a single
 	/// [`Self::seen_range`] call if retries are exhausted.
+	///
+	/// With `limit`, the walk ends at that height when it is below the tip:
+	/// no block above it is read.
 	fn walk_seen_windows_anchored<S>(
 		&self,
 		from: u64,
 		anchor: Option<(u64, BlockHash)>,
+		limit: Option<u64>,
 		make_state: impl Fn() -> S,
 		mut visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
 	) -> Result<AnchoredWalk<S>, Error> {
@@ -2384,7 +2475,8 @@ impl ChainSource {
 		for _ in 0..WINDOW_ATTEMPTS {
 			let mut state = make_state();
 			let tip = self.tip()?;
-			if from > tip.height {
+			let top = limit.map_or(tip.height, |l| l.min(tip.height));
+			if from > top {
 				return Ok(if anchor.is_some() { AnchoredWalk::Empty } else { AnchoredWalk::Complete(state, None) });
 			}
 			let mut cached = self.cached_seen_range(from, tip.height, tip.hash);
@@ -2398,12 +2490,26 @@ impl ChainSource {
 							max_h >= from && tip.height.saturating_sub(max_h) <= BATCH_MOST as u64
 						})
 				};
-				if catch_up && self.cached_seen_range(catch_lo, tip.height, tip.hash).is_none() {
-					self.see_blocks(catch_lo, tip.height, &tip.hash)?;
-					cached = self.cached_seen_range(from, tip.height, tip.hash);
+				// The tail caught up ends at `top`: a walk within a limit below
+				// the tip reads no block above it, the tail's top named by its
+				// height rather than by the tip's hash.
+				let top_hash = if !catch_up || top < catch_lo {
+					None
+				} else if top == tip.height {
+					Some(tip.hash)
+				} else {
+					self.block_hash(top)?
+				};
+				if let Some(top_hash) = top_hash {
+					if self.cached_seen_range(catch_lo, top, top_hash).is_none() {
+						self.see_blocks(catch_lo, top, &top_hash)?;
+					}
+					cached = self.cached_seen_range(from, top, top_hash);
 				}
 			}
-			if let Some(range) = cached {
+			if let Some(mut range) = cached {
+				// Below the limit only: the range runs from `from` up, a block a height.
+				range.truncate((top - from + 1) as usize);
 				if let Some((ah, ahash)) = anchor {
 					match range.first() {
 						None => return Ok(AnchoredWalk::Empty),
@@ -2426,8 +2532,8 @@ impl ChainSource {
 			let mut prev_top: Option<(u64, BlockHash)> = None;
 			let mut last_hi = from;
 			let mut broke = false;
-			while lo <= tip.height {
-				let hi = lo.saturating_add(BATCH_MOST as u64 - 1).min(tip.height);
+			while lo <= top {
+				let hi = lo.saturating_add(BATCH_MOST as u64 - 1).min(top);
 				last_hi = hi;
 				if seen_max.is_none_or(|max_h| hi > max_h) || seen_len < (hi - lo) + 1 {
 					// Cold window: prefetch all hashes in lo..=hi so seen_range's
@@ -2439,14 +2545,14 @@ impl ChainSource {
 					if warm_prefetched_to.is_none_or(|to| hi > to) {
 						let mut tops = Vec::new();
 						let mut w_lo = lo;
-						while tops.len() < BATCH_MOST && w_lo <= tip.height {
-							let w_hi = w_lo.saturating_add(BATCH_MOST as u64 - 1).min(tip.height);
+						while tops.len() < BATCH_MOST && w_lo <= top {
+							let w_hi = w_lo.saturating_add(BATCH_MOST as u64 - 1).min(top);
 							if w_hi > max_h {
 								break;
 							}
 							tops.push(("getblockhash".to_string(), vec![json!(w_hi)]));
 							warm_prefetched_to = Some(w_hi);
-							if w_hi == tip.height {
+							if w_hi == top {
 								break;
 							}
 							w_lo = w_hi + 1;
@@ -2492,7 +2598,7 @@ impl ChainSource {
 					}
 					return Ok(AnchoredWalk::Complete(state, prev_top));
 				}
-				if win_top.is_none_or(|(h, _)| h < hi) || hi == tip.height {
+				if win_top.is_none_or(|(h, _)| h < hi) || hi == top {
 					break;
 				}
 				lo = hi + 1;
@@ -2507,9 +2613,10 @@ impl ChainSource {
 		}
 		let mut state = make_state();
 		let tip = self.tip()?;
-		let range = self.seen_range(from, tip.height)?;
+		let to = limit.map_or(tip.height, |l| l.min(tip.height));
+		let range = self.seen_range(from, to)?;
 		let top = range.last().map(|(h, hash, _)| (*h, *hash));
-		if (range.is_empty() && from <= tip.height) || contradicts_tip(top, tip.height, &tip) {
+		if (range.is_empty() && from <= to) || contradicts_tip(top, to, &tip) {
 			self.drop_view();
 		}
 		if let Some((ah, ahash)) = anchor {
@@ -6878,5 +6985,247 @@ mod test {
 		assert_eq!(found.map(|(t, h)| (t.txid(), h)), Some((tx.txid(), 5)));
 		assert!(decoded <= BATCH_MOST as u64 + 1, "sparse tail must not trigger top catch-up: decoded {} blocks", decoded);
 		assert!(!c.memo.lock().unwrap().seen.contains_key(&chain[259].1), "tip block must not be fetched when match is in window 1");
+	}
+
+	/// Issue #780: a board spent thousands of blocks below the tip has its
+	/// spender looked for within a reach of blocks, never every block to the
+	/// tip. A spender in the reach is found as the whole search finds it; one
+	/// far above it is not looked for, and the search says it was cut short
+	/// having read the reach alone; an unspent output reads no block; and a
+	/// reach that covers the tip answers as the whole search does.
+	#[test]
+	fn a_search_within_a_reach_reads_no_block_above_it() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x23; 32]).unwrap();
+		let funding = |k: u8, value: u64, script: u8| spending_tx(&[(OutPoint::new(Txid::from_byte_array([k; 32]), 0), u32::MAX)],
+			vec![explicit_out(asset, value, test_script(script))]);
+		// Three boards at height 100: one spent at 150, in reach; one spent
+		// at 5,000, far above it; one unspent. And an output spent by no
+		// transaction of the chain (a spend the node holds nowhere).
+		let near_board = funding(0x41, 50_000, 0x61);
+		let far_board = funding(0x42, 60_000, 0x62);
+		let standing_board = funding(0x43, 70_000, 0x63);
+		let ghost_board = funding(0x44, 80_000, 0x64);
+		let (near_op, far_op) = (OutPoint::new(near_board.txid(), 0), OutPoint::new(far_board.txid(), 0));
+		let (standing_op, ghost_op) = (OutPoint::new(standing_board.txid(), 0), OutPoint::new(ghost_board.txid(), 0));
+		let near_spend = spending_tx(&[(near_op, u32::MAX)], vec![explicit_out(asset, 49_000, test_script(0x71))]);
+		let far_spend = spending_tx(&[(far_op, u32::MAX)], vec![explicit_out(asset, 59_000, test_script(0x72))]);
+		let never_paid = explicit_out(asset, 1, test_script(0x7f));
+
+		let mut extra: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra.insert(100, vec![near_board.clone(), far_board.clone(), standing_board.clone(), ghost_board.clone()]);
+		extra.insert(150, vec![near_spend.clone()]);
+		extra.insert(5_000, vec![far_spend.clone()]);
+		let chain = make_synthetic_chain(0, 6_001, BlockHash::all_zeros(), 17, &extra);
+		let tip = chain.last().unwrap().0;
+		let blocks: HashMap<String, String> = chain.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let height_of: HashMap<String, u64> = chain.iter().map(|(h, hash, _)| (hash.to_string(), *h)).collect();
+		let mut tx_blocks: HashMap<Txid, (BlockHash, u64)> = HashMap::new();
+		for (h, txs) in &extra {
+			for t in txs {
+				tx_blocks.insert(t.txid(), (chain[*h as usize].1, *h));
+			}
+		}
+		let spent: std::collections::HashSet<OutPoint> = [near_op, far_op, ghost_op].into_iter().collect();
+		// The highest block any request named, by height or by hash.
+		let top_read = Arc::new(AtomicU64::new(0));
+		let (chain_srv, top_srv) = (Arc::new(chain.clone()), top_read.clone());
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			let named = match call["method"].as_str() {
+				Some("getblockhash") => call["params"][0].as_u64(),
+				Some("getblock") => call["params"][0].as_str().and_then(|h| height_of.get(h).copied()),
+				_ => None,
+			};
+			if let Some(h) = named {
+				top_srv.fetch_max(h, Ordering::SeqCst);
+			}
+			mock_chain_answer(call, &chain_srv, &blocks, &spent, &tx_blocks)
+		});
+		let open = || {
+			gap();
+			counts.lock().unwrap().1.clear();
+			top_read.store(0, Ordering::SeqCst);
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+		let asked = |m: &str| counts.lock().unwrap().1.get(m).copied().unwrap_or(0);
+		const REACH: u64 = 512;
+
+		// In reach: found in the first window above the board, as the whole
+		// search finds it, nothing above that window read.
+		let c = open();
+		match c.spender_within(&near_op, 0, REACH).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (near_spend.txid(), Some(150))),
+			other => panic!("the spender in reach is found: {:?}", other),
+		}
+		assert!(top_read.load(Ordering::SeqCst) < 100 + BATCH_MOST as u64, "read above the window holding the spend: {}", top_read.load(Ordering::SeqCst));
+		assert_eq!(c.spender(&near_op, 0).unwrap().map(|(t, h)| (t.txid(), h)), Some((near_spend.txid(), Some(150))));
+
+		// Far above the reach: cut short at the reach's top, having read its
+		// blocks and none above them, nowhere near the tip.
+		let c = open();
+		match c.spender_within(&far_op, 0, REACH).unwrap() {
+			Search::CutShort { to } => assert_eq!(to, 100 + REACH - 1),
+			other => panic!("a spender above the reach is not looked for: {:?}", other),
+		}
+		assert_eq!(top_read.load(Ordering::SeqCst), 100 + REACH - 1, "the reach's blocks are read, none above them");
+		assert!(c.blocks_decoded() <= REACH, "decoded {} blocks for a reach of {}", c.blocks_decoded(), REACH);
+		assert!(asked("getblock") as u64 <= REACH, "{} getblock for a reach of {}", asked("getblock"), REACH);
+		// The same search, warm, reads no block again.
+		let before = asked("getblock");
+		assert!(matches!(c.spender_within(&far_op, 0, REACH).unwrap(), Search::CutShort { to } if to == 100 + REACH - 1));
+		assert_eq!(asked("getblock"), before, "a warm search within its reach reads no block again");
+
+		// The whole search still finds it (what an exit reads), and a reach
+		// covering the tip answers as it does.
+		let c = open();
+		assert_eq!(c.spender(&far_op, 0).unwrap().map(|(t, h)| (t.txid(), h)), Some((far_spend.txid(), Some(5_000))));
+		match c.spender_within(&far_op, 0, tip).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (far_spend.txid(), Some(5_000))),
+			other => panic!("a reach covering the spend finds it: {:?}", other),
+		}
+		// Once every block to the tip is known, a search within a reach is
+		// answered from them with no request, cut at its reach: the spend
+		// at 5,000 among them is not taken.
+		assert!(c.find_payment(&never_paid, 100).unwrap().is_none());
+		let before = (asked("getblock"), asked("getblockhash"));
+		assert!(matches!(c.spender_within(&far_op, 0, REACH).unwrap(), Search::CutShort { to } if to == 100 + REACH - 1));
+		assert!(matches!(c.find_payment_within(&far_spend.output[0], 100, REACH).unwrap(), Search::CutShort { to } if to == 100 + REACH - 1));
+		assert_eq!((asked("getblock"), asked("getblockhash")), before);
+
+		// Unspent: no block read at all.
+		let c = open();
+		assert!(matches!(c.spender_within(&standing_op, 0, REACH).unwrap(), Search::Absent));
+		assert_eq!((asked("getblock"), asked("getblockhash")), (0, 0), "an unspent output reads no block");
+
+		// Spent by nothing the chain holds: cut short within a reach below
+		// the tip, absent for one that reaches it.
+		let c = open();
+		assert!(matches!(c.spender_within(&ghost_op, 0, REACH).unwrap(), Search::CutShort { .. }));
+		assert!(matches!(c.spender_within(&ghost_op, 0, 10 * tip).unwrap(), Search::Absent));
+
+		// A payment: found in reach, cut short past it, absent when the
+		// reach covers the tip.
+		let c = open();
+		match c.find_payment_within(&near_spend.output[0], 100, REACH).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (near_spend.txid(), 150)),
+			other => panic!("the payment in reach is found: {:?}", other),
+		}
+		let c = open();
+		assert!(matches!(c.find_payment_within(&far_spend.output[0], 100, REACH).unwrap(), Search::CutShort { to } if to == 100 + REACH - 1));
+		assert_eq!(top_read.load(Ordering::SeqCst), 100 + REACH - 1);
+		assert!(matches!(c.find_payment_within(&never_paid, 100, tip).unwrap(), Search::Absent));
+	}
+
+	/// Issue #780: a search within a reach whose top lies in the tail a warm
+	/// index catches up (the index kept to 360, the tip at 400 since, the
+	/// reach ending at 379) reads the tail up to its top alone: no block
+	/// above it is asked for, by its height or by its hash, and what the
+	/// reach holds is found as before.
+	#[test]
+	fn a_warm_tail_crossing_the_reach_reads_no_block_above_it() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x24; 32]).unwrap();
+		let funding = |k: u8, script: u8| spending_tx(&[(OutPoint::new(Txid::from_byte_array([k; 32]), 0), u32::MAX)],
+			vec![explicit_out(asset, 10_000, test_script(script))]);
+		// Two outputs made at 100: one spent at 370, in the tail below the
+		// reach's top; one at 390, in the tail above it.
+		let near_fund = funding(0x45, 0x65);
+		let far_fund = funding(0x46, 0x66);
+		let (near_op, far_op) = (OutPoint::new(near_fund.txid(), 0), OutPoint::new(far_fund.txid(), 0));
+		let near_spend = spending_tx(&[(near_op, u32::MAX)], vec![explicit_out(asset, 9_000, test_script(0x75))]);
+		let far_spend = spending_tx(&[(far_op, u32::MAX)], vec![explicit_out(asset, 9_000, test_script(0x76))]);
+		let absent = explicit_out(asset, 1, test_script(0x7e));
+		let mut extra: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra.insert(100, vec![near_fund.clone(), far_fund.clone()]);
+		extra.insert(370, vec![near_spend.clone()]);
+		extra.insert(390, vec![far_spend.clone()]);
+		let full = make_synthetic_chain(0, 401, BlockHash::all_zeros(), 23, &extra);
+		let blocks: HashMap<String, String> = full.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let height_of: HashMap<String, u64> = full.iter().map(|(h, hash, _)| (hash.to_string(), *h)).collect();
+		let mut tx_blocks: HashMap<Txid, (BlockHash, u64)> = HashMap::new();
+		for (h, txs) in &extra {
+			for t in txs {
+				tx_blocks.insert(t.txid(), (full[*h as usize].1, *h));
+			}
+		}
+		let spent: std::collections::HashSet<OutPoint> = [near_op, far_op].into_iter().collect();
+		let active_len = Arc::new(Mutex::new(361usize));
+		let top_read = Arc::new(AtomicU64::new(0));
+		let (active_srv, full_srv, top_srv) = (active_len.clone(), Arc::new(full.clone()), top_read.clone());
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			let len = *active_srv.lock().unwrap();
+			let named = match call["method"].as_str() {
+				Some("getblockhash") => call["params"][0].as_u64(),
+				Some("getblock") => call["params"][0].as_str().and_then(|h| height_of.get(h).copied()),
+				_ => None,
+			};
+			if let Some(h) = named {
+				top_srv.fetch_max(h, Ordering::SeqCst);
+			}
+			mock_chain_answer(call, &full_srv[..len], &blocks, &spent, &tx_blocks)
+		});
+		let open = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// The index kept from a walk of 0..=360, the tip then.
+		let seed = open();
+		assert!(seed.find_payment(&absent, 0).unwrap().is_none());
+		let (kept, _) = seed.seen_to_keep();
+		assert_eq!(kept.len(), 361);
+
+		// The tip at 400 since: the tail a warm index catches up starts at
+		// 337, below each reach's top, 379, and runs to the tip above it.
+		*active_len.lock().unwrap() = 401;
+		const TOP: u64 = 379;
+		let warm = || {
+			let c = open();
+			c.see_kept(&kept);
+			counts.lock().unwrap().1.clear();
+			top_read.store(0, Ordering::SeqCst);
+			c
+		};
+		let asked = |m: &str| counts.lock().unwrap().1.get(m).copied().unwrap_or(0) as u64;
+
+		// A payment above the reach's top: cut short at it, the tail read
+		// up to it and no further, the kept index read again for nothing.
+		let c = warm();
+		assert!(matches!(c.find_payment_within(&far_spend.output[0], 0, TOP + 1).unwrap(), Search::CutShort { to } if to == TOP));
+		assert_eq!(top_read.load(Ordering::SeqCst), TOP, "the tail is read to the reach's top, no block above it");
+		assert!(asked("getblock") <= TOP - 360, "{} blocks read for the {} of the tail above the index", asked("getblock"), TOP - 360);
+
+		// A spender above it, the same.
+		let c = warm();
+		assert!(matches!(c.spender_within(&far_op, 0, TOP - 100 + 1).unwrap(), Search::CutShort { to } if to == TOP));
+		assert_eq!(top_read.load(Ordering::SeqCst), TOP, "the tail is read to the reach's top, no block above it");
+		assert!(asked("getblock") <= TOP - 360);
+
+		// What the tail holds below the reach's top is found, nothing above
+		// the top read.
+		let c = warm();
+		match c.find_payment_within(&near_spend.output[0], 0, TOP + 1).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (near_spend.txid(), 370)),
+			other => panic!("the payment below the reach's top is found: {:?}", other),
+		}
+		assert!(top_read.load(Ordering::SeqCst) <= TOP, "read up to {}", top_read.load(Ordering::SeqCst));
+		let c = warm();
+		match c.spender_within(&near_op, 0, TOP - 100 + 1).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (near_spend.txid(), Some(370))),
+			other => panic!("the spender below the reach's top is found: {:?}", other),
+		}
+		assert!(top_read.load(Ordering::SeqCst) <= TOP, "read up to {}", top_read.load(Ordering::SeqCst));
+
+		// A reach to the tip catches the whole tail up, as ever, and finds
+		// what is above 379.
+		let c = warm();
+		assert_eq!(c.spender(&far_op, 0).unwrap().map(|(t, h)| (t.txid(), h)), Some((far_spend.txid(), Some(390))));
+		assert_eq!(top_read.load(Ordering::SeqCst), 400);
 	}
 }
