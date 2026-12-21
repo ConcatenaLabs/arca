@@ -474,7 +474,7 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		"speed_up" => {
 			let txid = elements::Txid::from_str(req_str(&a["txid"], "the transaction")?)
 				.map_err(|e| Error::Parse(format!("the transaction: {}", e)))?;
-			w.speed_up(txid, opt_asset(&a["fee_asset"])?, opt_u64(&a["rate"], "the rate")?, opt_u64(&a["max_fee"], "the most it may pay")?)
+			w.speed_up(txid, opt_asset(&a["fee_asset"])?, opt_u64(&a["rate"], "the rate")?, opt_most(&a["max_fee"], "the most it may pay")?)
 		},
 		// `leaves`: those coins alone (what one rule of refresh_needed names).
 		"refresh_received" => {
@@ -892,6 +892,24 @@ mod test {
 		assert_eq!(payment_id(&json!(42)).unwrap_err().to_string(), "cannot parse the payment id is not text: 42");
 		assert!(payment_id(&json!(["a"])).is_err());
 		assert!(payment_id(&json!({"id": "a"})).is_err());
+	}
+
+	#[test]
+	fn speed_up_rejects_empty_fee_bounds() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, _, _, _, dir) = super::super::pay::tests::send_fixture("speed-up-bound");
+		for value in [json!(""), json!("   ")] {
+			let args = json!({"txid": "00".repeat(32), "max_fee": value});
+			assert!(matches!(command_of(&mut w, "speed_up", &args), Err(Error::Parse(_))));
+		}
+		for (mut args, expected) in [(json!({}), None), (json!({"max_fee": null}), None),
+			(json!({"max_fee": "0"}), Some(0)), (json!({"max_fee": 0}), Some(0))] {
+			assert_eq!(opt_most(&args["max_fee"], "the most it may pay").unwrap(), expected);
+			args["txid"] = json!("00".repeat(32));
+			assert!(!matches!(command_of(&mut w, "speed_up", &args), Err(Error::Parse(_))));
+		}
+		drop(w);
+		let _ = std::fs::remove_dir_all(dir);
 	}
 
 	/// web wallet #750: `send`'s `max_fee` is a count of atoms, as text or a

@@ -9996,7 +9996,7 @@ pub(crate) mod tests {
 	/// ([`margin_bound_fixture_with`]) and its participations' `statuses`
 	/// ([`cosigning_operator`]); with the ids of the coins, in order.
 	#[allow(clippy::type_complexity)]
-	fn send_fixture_of(tag: &str, coins: &[(u64, u32)], extra: Value, statuses: BTreeMap<String, Value>)
+	pub(crate) fn send_fixture_of(tag: &str, coins: &[(u64, u32)], extra: Value, statuses: BTreeMap<String, Value>)
 		-> (Wallet, AssetId, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>, Vec<String>, std::path::PathBuf)
 	{
 		let asked: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
@@ -10016,7 +10016,7 @@ pub(crate) mod tests {
 
 	/// Gives `coins` up in the wallet's refresh `pid`, which the operator
 	/// holds pending: one new leaf of their value, as a refresh makes.
-	fn give_up_in_refresh(w: &Wallet, pid: &str, coins: &[String], asset: AssetId) {
+	pub(crate) fn give_up_in_refresh(w: &Wallet, pid: &str, coins: &[String], asset: AssetId) {
 		let value: u64 = coins.iter().map(|l| w.store.coin(l).unwrap().unwrap().value).sum();
 		let body = json!({"inputs": coins.iter().map(|l| json!({"leaf_id": l})).collect::<Vec<_>>(),
 			"outputs": [{"leaf": {"asset": asset.to_string(), "value": value.to_string()}}]});
