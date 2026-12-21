@@ -14,6 +14,7 @@ use ark::VtxoId;
 use ark::lightning::{PaymentHash, Preimage};
 use bitcoin_ext::{AmountExt, BlockDelta};
 
+use bark::actions::WalletActionCheckpoint;
 use bark::actions::lightning::pay::{LightningSendState, Progress as SendProgress};
 use bark::actions::lightning::receive::{
 	LightningReceive, LightningReceiveState, Progress as ReceiveProgress,
@@ -464,6 +465,45 @@ pub struct OffboardResult {
 	/// The transaction id of the offboard transaction
 	#[cfg_attr(feature = "utoipa", schema(value_type = String))]
 	pub offboard_txid: Txid,
+}
+
+/// A wallet action that is still pending
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "utoipa", derive(ToSchema))]
+pub struct PendingWalletAction {
+	/// The id of the action, as the wallet's log names it
+	pub id: String,
+	/// The kind of action: `offboard`, `arkoor-send`, `lightning-send`,
+	/// `lightning-receive` or `board`
+	pub kind: String,
+	/// The phase an offboard is in; not given for other kinds
+	pub phase: Option<String>,
+	/// The VTXOs the current step of an offboard spends or holds, or once it
+	/// is `abandoned`, those it still holds until its cleanup completes; empty
+	/// for other kinds
+	#[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
+	pub vtxos: Vec<VtxoId>,
+	/// Whether the action can be cancelled now
+	pub cancellable: bool,
+	/// Why the action can't be cancelled now, when it can't
+	pub cancel_refusal: Option<String>,
+}
+
+impl PendingWalletAction {
+	/// `action`, naming `vtxos`, as
+	/// [Wallet::wallet_action_vtxo_ids](bark::Wallet::wallet_action_vtxo_ids)
+	/// lists them for it.
+	pub fn new(action: &WalletActionCheckpoint, vtxos: Vec<VtxoId>) -> Self {
+		let refusal = action.cancel_refusal();
+		PendingWalletAction {
+			id: action.id(),
+			kind: action.kind_name().to_owned(),
+			phase: action.as_offboard().map(|o| o.progress.name().to_owned()),
+			vtxos,
+			cancellable: refusal.is_none(),
+			cancel_refusal: refusal.map(str::to_owned),
+		}
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]

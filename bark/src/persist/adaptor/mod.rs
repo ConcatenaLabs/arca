@@ -41,6 +41,8 @@ mod sort;
 #[cfg(feature = "filestore")]
 pub mod filestore;
 pub mod memory;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) mod faulty;
 pub use self::sort::{SortKey, SortKeyBuilder};
 
 #[cfg(feature = "indexed-db")]
@@ -551,26 +553,37 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 	) -> anyhow::Result<(MovementId, bool)> {
 		let mut guard = self.inner.write().await;
 
-		// Reuse the movement already owned by this action, if any.
-		if let Some(rec) = guard.get(partition::MOVEMENT_ACTION, action_id.as_bytes()).await? {
-			let id = MovementId::new(
-				rec.to_data::<u32>().context("corrupt db: movement action index value")?);
-			return Ok((id, false));
-		}
+		// The adaptor writes one record at a time, so the action's index entry
+		// is written first, reserving the movement's id, and the movement
+		// after it. A call cut short in between leaves an index entry without
+		// its movement, which the next call completes under the same id:
+		// never an orphan movement, nor a second one for the action.
+		let id = match guard.get(partition::MOVEMENT_ACTION, action_id.as_bytes()).await? {
+			Some(rec) => {
+				let id = MovementId::new(
+					rec.to_data::<u32>().context("corrupt db: movement action index value")?);
+				// Reuse the movement already owned by this action.
+				if guard.get(partition::MOVEMENT, &id.to_bytes()).await?.is_some() {
+					return Ok((id, false));
+				}
+				id
+			},
+			None => {
+				let id = MovementId(guard.incremental_id(partition::MOVEMENT).await?);
+				let idx = Record::from_data(
+					partition::MOVEMENT_ACTION,
+					action_id.as_bytes(),
+					None,
+					&id.0,
+				)?;
+				guard.put(idx).await?;
+				id
+			},
+		};
 
-		let id = MovementId(guard.incremental_id(partition::MOVEMENT).await?);
 		let mut movement = Movement::new(id, MovementStatus::Pending, subsystem, time);
 		update.apply_to(&mut movement, time);
 		write_movement_records(&mut *guard, &movement).await?;
-
-		// Index by owning action so the movement can be reused on re-drive.
-		let idx = Record::from_data(
-			partition::MOVEMENT_ACTION,
-			action_id.as_bytes(),
-			None,
-			&id.0,
-		)?;
-		guard.put(idx).await?;
 
 		Ok((id, true))
 	}
@@ -683,6 +696,12 @@ impl <S: StorageAdaptor> BarkPersister for StorageAdaptorWrapper<S> {
 		let mut lock = self.inner.write().await;
 
 		for (vtxo, state) in vtxos {
+			// Insert only: a vtxo already stored keeps its state history and
+			// registration, as [BarkPersister::store_vtxos] requires, so that a
+			// retried step can't wind a vtxo back to the state it started in.
+			if get_vtxo(&*lock, vtxo.id()).await?.is_some() {
+				continue;
+			}
 			let serde_vtxo = SerdeVtxo {
 				vtxo: (*vtxo).clone(),
 				states: vec![(*state).clone()],
@@ -1192,6 +1211,52 @@ mod tests {
 	}
 
 	bark_persister_tests!(setup);
+
+	/// A get-or-create of an action's movement cut short between its writes
+	/// leaves, once retried, exactly one movement for the action: under the
+	/// id it had reserved, if it got that far.
+	#[cfg(not(target_arch = "wasm32"))]
+	#[tokio::test]
+	async fn an_interrupted_get_or_create_movement_for_action_makes_one_movement() {
+		use crate::persist::adaptor::faulty::{fail_writes, FaultyStore};
+
+		let subsystem = MovementSubsystem { name: "test".into(), kind: "test".into() };
+		let time = Local::now();
+		let balance = bitcoin::SignedAmount::from_sat(-4_200);
+		let update = || MovementUpdate::new().intended_balance(balance);
+		let action = "an-action";
+
+		// The index write fails, so nothing of the movement is written: the
+		// retry starts afresh. The movement write fails after the index
+		// reserved its id: the retry writes it under that id.
+		for (failing, reserved) in [(partition::MOVEMENT_ACTION, None), (partition::MOVEMENT, Some(1))] {
+			let (store, faults) = FaultyStore::new();
+			let db = StorageAdaptorWrapper::new(store);
+
+			fail_writes(&faults, &[failing]);
+			db.get_or_create_movement_for_action(&subsystem, time, action, update()).await
+				.unwrap_err();
+			assert!(db.get_all_movements().await.unwrap().is_empty(), "partition {}", failing);
+
+			fail_writes(&faults, &[]);
+			let (id, created) = db.get_or_create_movement_for_action(
+				&subsystem, time, action, update(),
+			).await.unwrap();
+			assert!(created, "partition {}", failing);
+			if let Some(reserved) = reserved {
+				assert_eq!(id, MovementId::new(reserved), "partition {}", failing);
+			}
+			let (again, recreated) = db.get_or_create_movement_for_action(
+				&subsystem, time, action, update(),
+			).await.unwrap();
+			assert_eq!((again, recreated), (id, false), "partition {}", failing);
+
+			let all = db.get_all_movements().await.unwrap();
+			assert_eq!(all.len(), 1, "partition {}: {:?}", failing, all);
+			assert_eq!(all[0].id, id, "partition {}", failing);
+			assert_eq!(all[0].intended_balance, balance, "partition {}", failing);
+		}
+	}
 }
 
 /// This module provides comprehensive tests for all four methods of the

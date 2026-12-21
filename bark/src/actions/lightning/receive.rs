@@ -242,14 +242,11 @@ impl WalletAction for LightningReceive {
 
 	async fn on_rejection(self, wallet: &Wallet, error: AdvanceError) -> anyhow::Result<Advance<Self>> {
 		match self.progress.clone() {
-			// Nothing committed server-side: drop the row ourselves and
-			// surface the original error to the caller.
+			// Nothing committed server-side: fail, so that the executor drops
+			// the row, under the action's lock, and surfaces the original
+			// error to the caller.
 			Progress::AwaitingPayment => {
-				let id = self.id();
-				error!("Could not start lightning receive {}: {:?}", id, error);
-				if let Err(e) = wallet.stop_wallet_action(&id).await {
-					warn!("could not cancel awaiting-payment lightning receive {}: {:#}", id, e);
-				}
+				error!("Could not start lightning receive {}: {:?}", self.id(), error);
 				Ok(Advance::Failed(error.into()))
 			},
 			// Preimage not revealed yet: abandon locally (the inbound HTLC

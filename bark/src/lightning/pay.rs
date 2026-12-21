@@ -291,7 +291,7 @@ impl Wallet {
 		}
 
 		let key = ln_pay_action_id(payment_hash);
-		let guard = self.inner.lock_manager.try_lock(&key).await
+		let guard = self.try_lock_action(&key).await
 			.context("Payment operation already in progress for this invoice")?;
 
 		// Resume an existing checkpoint, or build a fresh send.

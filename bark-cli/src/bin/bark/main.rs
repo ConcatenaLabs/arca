@@ -1,5 +1,6 @@
 #[macro_use] extern crate anyhow;
 
+mod action;
 mod dev;
 mod exit;
 mod lightning;
@@ -375,6 +376,10 @@ enum Command {
 	/// round-related commands
 	#[command(subcommand)]
 	Round(round::RoundCommand),
+
+	/// List pending wallet actions, or cancel one that will not complete
+	#[command(subcommand)]
+	Action(action::ActionCommand),
 
 	/// Watch the wallet for updates
 	#[command()]
@@ -835,6 +840,9 @@ async fn inner_main(cli: Cli) -> anyhow::Result<()> {
 		},
 		Command::Round(cmd) => {
 			round::execute_round_command(cmd, &mut wallet).await?;
+		},
+		Command::Action(cmd) => {
+			action::execute_action_command(cmd, &wallet).await?;
 		},
 		Command::Watch => {
 			let mut stream = wallet.subscribe_notifications();

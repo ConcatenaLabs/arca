@@ -1486,6 +1486,43 @@ impl Wallet {
 		Ok(ret)
 	}
 
+	/// A wallet over `db` for unit tests: its chain tip stays at `tip`
+	/// ([ChainSource::new_with_fixed_tip]), it has no reachable server and no
+	/// daemon, and its locks live in memory, apart from any other wallet's,
+	/// so tests running alongside don't contend on them.
+	///
+	/// Logic that needs the chain backend or the server fails on reaching it,
+	/// so a test drives exactly the steps that run without them.
+	#[cfg(test)]
+	pub(crate) async fn new_for_test(db: Arc<dyn BarkPersister>, tip: BlockHeight) -> Wallet {
+		let network = Network::Regtest;
+		let seed = WalletSeed::new_from_seed(network, &[1; 64]);
+		let mut config = Config::network_default(network);
+		// Not http(s): connecting fails at once, without any I/O.
+		config.server_address = "unreachable://test".to_owned();
+		db.init_wallet(&WalletProperties {
+			network,
+			fingerprint: seed.fingerprint(),
+			server_pubkey: None,
+			server_mailbox_pubkey: None,
+		}).await.expect("init test wallet properties");
+
+		let chain = Arc::new(ChainSource::new_with_fixed_tip(network, tip));
+		let notifications = NotificationDispatch::new();
+		let movements = Arc::new(MovementManager::new(db.clone(), notifications.clone()));
+		let exit = Exit::new(db.clone(), chain.clone(), movements.clone()).await
+			.expect("create test exit manager");
+		Wallet { inner: Arc::new(WalletInner {
+			config, db, seed, exit, movements, notifications, chain,
+			lock_manager: Box::new(crate::lock_manager::InternalMemoryLockManager::new()),
+			server: tokio::sync::OnceCell::new(),
+			onchain: None,
+			daemon: parking_lot::Mutex::new(None),
+			last_force_exit_scan_tip: tokio::sync::Mutex::new(None),
+			round_secret_nonces: RoundSecretNonces::new(),
+		})}
+	}
+
 	/// Returns the config used to create/load the bark [Wallet].
 	pub fn config(&self) -> &Config {
 		&self.inner.config

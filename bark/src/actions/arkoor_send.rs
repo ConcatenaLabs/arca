@@ -8,7 +8,7 @@ use std::time::Duration;
 use anyhow::Context;
 use bitcoin::Amount;
 use bitcoin::hex::DisplayHex;
-use log::{error, info, warn};
+use log::{error, info};
 
 use ark::{ProtocolEncoding, Vtxo};
 use ark::arkoor::ArkoorDestination;
@@ -180,19 +180,14 @@ impl WalletAction for ArkoorSend {
 
 	async fn on_rejection(
 		self,
-		wallet: &Wallet,
+		_wallet: &Wallet,
 		error: AdvanceError,
 	) -> anyhow::Result<Advance<Self>> {
 		match self.progress.clone() {
 			Progress::Cosigning => {
-				let id = self.id.clone();
-				error!("arkoor send {} rejected during cosign: {:?}", id, error);
-				if let Err(cancel_err) = wallet.stop_wallet_action(&id).await {
-					warn!(
-						"could not stop arkoor send action {} after rejection: {:#}",
-						id, cancel_err,
-					);
-				}
+				// The executor releases the inputs and removes the checkpoint
+				// on `Failed`, under the action's lock.
+				error!("arkoor send {} rejected during cosign: {:?}", self.id, error);
 				Ok(Advance::Failed(error.into()))
 			},
 			// Cosign already burned the inputs server-side and inserted the
