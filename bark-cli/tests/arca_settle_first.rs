@@ -598,7 +598,9 @@ async fn window_case(depth: u32) {
 	let w2 = window_answers(&a, &[arriving.clone()], x, &req, &address, &offer);
 	println!("{}: final in the wallet's view, not yet the operator's: {}", tag, w2);
 	assert_eq!(w2["settle"]["waiting_for"], "release", "{}: final, the operator's release still to come: {}", tag, w2["settle"]);
-	assert_eq!(w2["settle"]["final_in_seconds"], 120, "{}: the operator's release: a pass under way and one more (a round interval and a block): {}", tag, w2["settle"]);
+	let pass_s = a.ok(&["info"])["fills"]["round_pass_seconds"].as_u64().filter(|s| *s > 0);
+	let want_release = pass_s.map_or(120, |p| 3 * p);
+	assert_eq!(w2["settle"]["final_in_seconds"], want_release, "{}: the operator's release: three passes ({:?}): {}", tag, pass_s, w2["settle"]);
 	for w in [&w1, &w2] {
 		assert_eq!(w["settle"]["ready"], false, "{}: not ready while the coin it makes cannot be spent: {}", tag, w["settle"]);
 		assert!(w["settle"]["final_in_seconds"].as_u64().is_some(), "{}: it says when: {}", tag, w["settle"]);
@@ -919,10 +921,14 @@ async fn clock_case(sync_every: u64) {
 	};
 	println!("{}: ready at t={:.0}", tag, ready_at);
 	let mut broken = vec![];
+	// The wallet takes the coins at its next sync after the release; on a 2 s
+	// poll loop, that sync runs up to `sync_every + 2` s after the operator
+	// releases.
+	let sync_lag = sync_every as f64 + 2.0;
 	for (t, f, w) in &samples {
-		let late = ready_at - (t + *f as f64);
+		let late = ready_at - (t + *f as f64 + sync_lag);
 		if late > 0.0 {
-			broken.push(format!("t={:.0} {} promised {} s, ready {:.0} s late", t, w, f, late));
+			broken.push(format!("t={:.0} {} promised {} s (+ {} s sync), ready {:.0} s late", t, w, f, sync_lag, late));
 		}
 	}
 	println!("{}: {} of {} promises broken", tag, broken.len(), samples.len());
