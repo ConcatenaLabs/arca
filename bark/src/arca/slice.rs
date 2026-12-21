@@ -127,6 +127,53 @@ pub const ITEMS: [&str; 13] = ["owed deposits", "held", "lightning", "receives",
 /// The last step, which runs in the last slice: `schedule`.
 pub const LAST: &str = "schedule";
 
+/// Whether `a` and `b` are the same name, where a `const` asks.
+const fn same(a: &str, b: &str) -> bool {
+	let (a, b) = (a.as_bytes(), b.as_bytes());
+	if a.len() != b.len() {
+		return false;
+	}
+	let mut i = 0;
+	while i < a.len() {
+		if a[i] != b[i] {
+			return false;
+		}
+		i += 1;
+	}
+	true
+}
+
+/// The position of step `name` in [`STEPS`]; `None` for a name that is not
+/// one of them. `sync` asks it of each step it runs before it compiles
+/// (`step!`), so a step missing from [`STEPS`] is a build error, not a
+/// step that maps past the end and has every later step skipped.
+pub const fn position(name: &str) -> Option<usize> {
+	let mut i = 0;
+	while i < STEPS.len() {
+		if same(STEPS[i], name) {
+			return Some(i);
+		}
+		i += 1;
+	}
+	None
+}
+
+// Each name of [`STEPS`] is there once, [`LAST`] is none of them, and every
+// step of [`ITEMS`] is one of them: checked when the library is built.
+const _: () = {
+	let mut i = 0;
+	while i < STEPS.len() {
+		assert!(matches!(position(STEPS[i]), Some(at) if at == i), "a step named twice in slice::STEPS");
+		i += 1;
+	}
+	assert!(position(LAST).is_none(), "slice::LAST is a step of slice::STEPS");
+	let mut i = 0;
+	while i < ITEMS.len() {
+		assert!(position(ITEMS[i]).is_some(), "a step of slice::ITEMS missing from slice::STEPS");
+		i += 1;
+	}
+};
+
 /// A slice under way: when it ends, and the items of the current step done.
 #[derive(Debug)]
 pub(crate) struct Slice {
@@ -207,12 +254,16 @@ impl Resume {
 	}
 
 	fn from_json(v: &Value) -> Option<Resume> {
+		// A resume point naming a step this library does not run (kept by
+		// one that named its steps otherwise) cannot be read: it is
+		// dropped, and the next call starts a whole pass.
+		let next = v["next"].as_str().filter(|n| Resume::index(n).is_some())?;
 		Some(Resume {
 			args: v["args"].clone(),
 			started: v["started"].as_u64()? as u32,
 			progressed: v["progressed"].as_u64().or(v["started"].as_u64())? as u32,
 			watch: v["watch"].as_u64()? as u32,
-			next: v["next"].as_str()?.to_string(),
+			next: next.to_string(),
 			done: serde_json::from_value(v["done"].clone()).ok()?,
 			out: v["out"].as_object()?.clone(),
 			cost: v["cost"].as_object()?.clone(),
@@ -224,9 +275,11 @@ impl Resume {
 		})
 	}
 
-	/// The position of step `name` in the pass.
-	pub fn index(name: &str) -> usize {
-		STEPS.iter().position(|s| *s == name).unwrap_or(STEPS.len())
+	/// The position of step `name` in the pass: [`LAST`] after every step
+	/// of [`STEPS`]; `None` for a name that is neither, which never maps
+	/// past the end.
+	pub fn index(name: &str) -> Option<usize> {
+		if name == LAST { Some(STEPS.len()) } else { position(name) }
 	}
 
 	/// Adds a slice's cost of each step to the pass's: times and requests
@@ -391,5 +444,56 @@ impl Wallet {
 		}
 		self.store.delete_meta(DEPOSITS_RESUME)?;
 		Ok(json!({"deposits": out}))
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	/// arca #927: the steps `sync` runs, read from its code, are every step
+	/// of [`STEPS`] in its order, none missing and none more. A step that
+	/// is not in [`STEPS`] does not build (`position`, asked in `step!`),
+	/// and one out of order fails the first pass of any test that syncs;
+	/// this reads the whole list without a pass.
+	#[test]
+	fn sync_runs_every_step_of_steps_in_their_order() {
+		let code = include_str!("exit.rs");
+		let body = code.split("fn sync_asking(").nth(1).expect("sync_asking in exit.rs").split("fn sync_answer(").next().unwrap();
+		let runs: Vec<&str> = body.split("step!(\"").skip(1).map(|t| t.split('"').next().unwrap()).collect();
+		assert_eq!(runs, STEPS.to_vec(), "the steps sync runs, in its order, against slice::STEPS");
+		for s in ITEMS {
+			assert!(STEPS.contains(&s), "{} is cut between its items but is no step", s);
+		}
+	}
+
+	/// A name that is no step maps to none: never past the end, where every
+	/// later step of the pass would be skipped. A resume point kept at such
+	/// a name is dropped, and the next call starts a whole pass.
+	#[test]
+	fn a_name_that_is_no_step_never_maps_past_the_end() {
+		for (i, s) in STEPS.iter().enumerate() {
+			assert_eq!((position(s), Resume::index(s)), (Some(i), Some(i)), "{}", s);
+		}
+		assert_eq!(position(LAST), None);
+		assert_eq!(Resume::index(LAST), Some(STEPS.len()), "the schedule comes after every step");
+		for s in ["", "lock", "Locks", "locks ", "witness", "recheck", "early exits", "a step since renamed"] {
+			assert_eq!((position(s), Resume::index(s)), (None, None), "{:?}", s);
+		}
+
+		let args = json!([true, true, true]);
+		let now = 1_800_000_000;
+		let mut r = Resume::new(args.clone(), now);
+		for n in STEPS.iter().chain([LAST].iter()) {
+			r.next = n.to_string();
+			assert_eq!(Resume::from_json(&r.to_json()).map(|r| r.next), Some(n.to_string()));
+		}
+		r.next = "a step since renamed".into();
+		assert!(Resume::from_json(&r.to_json()).is_none());
+		let w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
+		w.keep_resume(&r).unwrap();
+		assert!(w.sync_in_slices().unwrap(), "kept");
+		assert!(w.sync_resume(now, &args).unwrap().is_none(), "a resume point at no step is not resumed");
+		assert!(!w.sync_in_slices().unwrap(), "and is dropped");
 	}
 }
