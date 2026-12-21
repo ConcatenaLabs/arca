@@ -178,6 +178,25 @@ impl From<Offboard> for WalletActionCheckpoint {
 	}
 }
 
+/// `TryFrom<WalletActionCheckpoint>` for each kind's payload, handing the
+/// checkpoint back when it holds another kind.
+macro_rules! impl_try_from_checkpoint {
+	($($kind:ident),*) => {$(
+		impl TryFrom<WalletActionCheckpoint> for $kind {
+			type Error = WalletActionCheckpoint;
+
+			fn try_from(checkpoint: WalletActionCheckpoint) -> Result<Self, Self::Error> {
+				match checkpoint {
+					WalletActionCheckpoint::$kind(action) => Ok(action),
+					other => Err(other),
+				}
+			}
+		}
+	)*};
+}
+
+impl_try_from_checkpoint!(LightningSend, LightningReceive, ArkoorSend, Board, Offboard);
+
 /// Stable identifier for a wallet action.
 ///
 /// The id must be derivable from the action's identity (e.g. the payment
@@ -419,17 +438,36 @@ impl Wallet {
 	/// Holds a per-action-id in-flight guard so concurrent drives of
 	/// the same action (e.g. the periodic sync racing a user call)
 	/// don't step on each other.
+	///
+	/// `action` only names the action to drive. It was read before the guard
+	/// was taken, so another drive may have moved the action on since, or a
+	/// cancel ended it: what is driven is its checkpoint as the database holds
+	/// it once the guard is held. An action whose checkpoint is gone has ended
+	/// and is left alone.
 	pub async fn drive_action<A>(&self, action: A, mode: DriveMode) -> anyhow::Result<()>
 	where
-		A: WalletAction + Into<WalletActionCheckpoint> + Clone,
+		A: WalletAction + Into<WalletActionCheckpoint> + Clone
+			+ TryFrom<WalletActionCheckpoint, Error = WalletActionCheckpoint>,
 	{
-		let guard = match self.inner.lock_manager.try_lock(&action.id()).await {
+		let id = action.id();
+		let guard = match self.inner.lock_manager.try_lock(&id).await {
 			Some(g) => g,
 			None => {
-				trace!("action {} is already being driven, skipping", action.id());
+				trace!("action {} is already being driven, skipping", id);
 				return Ok(());
 			},
 		};
+
+		let checkpoint = match self.inner.db.get_wallet_action_checkpoint(&id).await? {
+			Some(checkpoint) => checkpoint,
+			None => {
+				trace!("action {} has ended since it was read, skipping", id);
+				return Ok(());
+			},
+		};
+		let action = A::try_from(checkpoint).map_err(|other| anyhow!(
+			"checkpoint {} now holds a {} action", id, other.kind_name(),
+		))?;
 
 		self.drive_action_with_guard(action, mode, guard).await
 	}
@@ -438,6 +476,10 @@ impl Wallet {
 	/// lock. `lock_guard` MUST be the guard returned by
 	/// `lock_manager.try_lock(&lock_key::<A>(&action.id()))`; it is
 	/// held for RAII and dropped when this function returns.
+	///
+	/// `action` MUST be what the action's checkpoint holds, read or written
+	/// while the guard was held: an older copy would be driven from a state
+	/// the action has left (see [Wallet::drive_action]).
 	pub(crate) async fn drive_action_with_guard<A>(
 		&self,
 		action: A,
@@ -551,14 +593,24 @@ impl Wallet {
 					}
 				},
 				Advance::Done => {
+					// The action did what it set out to do, so a cleanup that
+					// fails is only logged: a caller told it failed might repeat
+					// a payment that went through. The checkpoint it leaves is
+					// driven again, which `advance` must allow, until it is gone.
 					if let Err(e) = self.stop_wallet_action(&id).await {
-						warn!("action {} done but couldn't cancel: {:#}", id, e);
+						warn!("action {} done but couldn't clean up: {:#}", id, e);
 					}
 					return Ok(());
 				},
 				Advance::Failed(e) => {
-					if let Err(e) = self.stop_wallet_action(&id).await {
-						warn!("action {} failed but couldn't cancel: {:#}", id, e);
+					// The caller must hear that the action may still hold vtxos
+					// or a checkpoint.
+					if let Err(cleanup) = self.stop_wallet_action(&id).await {
+						return Err(anyhow!(
+							"action {} failed, then releasing its vtxos and removing its \
+							checkpoint failed: {:#}; it failed with: {:#}",
+							id, cleanup, e,
+						));
 					}
 					return Err(e);
 				},

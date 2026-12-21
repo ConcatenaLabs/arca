@@ -26,6 +26,10 @@ impl Wallet {
 	/// Drives every pending offboard forward by one step (or to completion
 	/// if it's ready). Each action runs to its next park independently;
 	/// errors on one don't stop the others.
+	///
+	/// Each offboard is driven from its checkpoint as it stands once its lock
+	/// is held, not from the list read here: by then another drive may have
+	/// moved it on, or a cancel ended it ([Wallet::drive_action]).
 	pub async fn sync_pending_offboards(&self) -> anyhow::Result<()> {
 		let pending = self.pending_offboards().await?;
 		if pending.is_empty() {
@@ -44,13 +48,15 @@ impl Wallet {
 	/// Cancel a pending offboard that will not complete, by its action id.
 	///
 	/// Every vtxo the offboard holds becomes spendable again, its movement is
-	/// recorded as canceled, and it is removed so that no sync retries it.
+	/// recorded as canceled, and it is removed so that no sync retries it. If
+	/// that is cut short, the offboard stays canceled and the next sync, or
+	/// cancel, completes it.
 	///
-	/// Refused, changing nothing, when the offboard may already have handed
-	/// its forfeit signatures to the server, or its tx was signed or
-	/// broadcast: its vtxos may belong to the server by then (see
-	/// [Progress::cancel_refusal]). Also refused while the offboard is being
-	/// driven, e.g. by a sync running alongside.
+	/// Refused, changing nothing, while its split may be with the server, or
+	/// when the offboard may already have handed its forfeit signatures to the
+	/// server, or its tx was signed or broadcast: its vtxos may belong to the
+	/// server by then (see [Progress::cancel_refusal]). Also refused while the
+	/// offboard is being driven, e.g. by a sync running alongside.
 	pub async fn cancel_offboard(&self, id: &WalletActionId) -> anyhow::Result<()> {
 		let _guard = self.inner.lock_manager.try_lock(id).await
 			.with_context(|| format!("offboard {} is being worked on right now; try again", id))?;

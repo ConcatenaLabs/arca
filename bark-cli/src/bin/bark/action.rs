@@ -16,10 +16,11 @@ pub enum ActionCommand {
 	List,
 	/// Cancel a pending action that will not complete
 	///
-	/// Only offboards can be cancelled, and only until their forfeit signatures
-	/// may have reached the server: the VTXOs the offboard holds become
-	/// spendable again and its movement is recorded as canceled. An offboard
-	/// whose tx the server may have signed, or that was broadcast, is refused.
+	/// Only offboards can be cancelled, and only while every VTXO they hold is
+	/// still the wallet's own: the VTXOs the offboard holds become spendable
+	/// again and its movement is recorded as canceled. An offboard whose split
+	/// or forfeit signatures may be with the server, or whose tx the server may
+	/// have signed, or that was broadcast, is refused.
 	#[command()]
 	Cancel {
 		/// The id of the action, as `bark action list` and the log show it
