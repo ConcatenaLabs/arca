@@ -315,6 +315,15 @@ enum Cmd {
 		/// `channel` or `leaf`.
 		#[arg(long)]
 		route: Option<String>,
+		/// The payment shown to the user, as `send-quote` answered it: it
+		/// goes ahead only on that very route, fee and those coins, and is
+		/// refused before it is signed when they changed.
+		#[arg(long)]
+		shown: Option<String>,
+		/// The most the fee may be, in atoms of the asset paid: the payment
+		/// is refused above it before it is signed.
+		#[arg(long)]
+		max_fee: Option<u64>,
 	},
 	/// What `send` would pay, paying nothing: the route, the coins it gives
 	/// up and its fee (the margins its transactions leave for their fees).
@@ -1732,7 +1741,11 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		Cmd::Boards => w.boards(),
 		Cmd::Receive { asset: a, amount } => w.receive(a.as_deref().map(asset).transpose()?, amount),
 		Cmd::ForgetRequest { owner } => w.forget_request(&owner),
-		Cmd::Send { request, amount, asset: a, route } => w.send_routed(&request, amount, a.as_deref().map(asset).transpose()?, route.as_deref()),
+		Cmd::Send { request, amount, asset: a, route, shown, max_fee } => {
+			let shown = shown.map(|s| serde_json::from_str::<Value>(&s)
+				.map_err(|e| bark::arca::Error::Parse(format!("the payment shown: {}", e)))).transpose()?;
+			w.send_shown(&request, amount, a.as_deref().map(asset).transpose()?, route.as_deref(), shown.as_ref(), max_fee)
+		},
 		Cmd::SendQuote { request, amount, asset: a, route } =>
 			w.send_quote_routed(&request, amount, a.as_deref().map(asset).transpose()?, route.as_deref()),
 		Cmd::Mailbox => w.mailbox(),

@@ -1584,23 +1584,6 @@ impl Wallet {
 		Ok(Error::InChannel { asset, close, side, most: Some(most), fee: Some(fee), message })
 	}
 
-	/// Pays `value` of `asset` to `text`, a receive request or a channel code
-	/// ([`Wallet::channel_code`]), by the way it can: over the wallet's
-	/// channel in the asset into the receiver's, at once and with no round,
-	/// when the text names a channel of the receiver's in the asset and the
-	/// wallet holds a channel there that can pay it; otherwise, to a receive
-	/// request, as [`Self::send`] pays it. `route` `"leaf"` takes the second
-	/// way alone, `"channel"` the first alone. A channel code names no leaf
-	/// to pay otherwise: not paid over a channel, it is refused, naming the
-	/// address the code carries for a payment on the chain. A channel's
-	/// state sent and not answered stands (the operator unreachable): it is
-	/// refused as unreachable, and nothing is paid another way, since the
-	/// state is sent again at the next sync of the channel.
-	///
-	/// The payer relies on the operator for the one request of a channel
-	/// payment: an operator could co-sign the payer's state and withhold the
-	/// receiver's note. The receiver's payment is final once it holds the
-	/// note.
 	/// What [`Self::send_routed`] would do, paying nothing: over the wallet's
 	/// channel (`"route": "channel"`, fee 0) when it would pay that way, else
 	/// [`Self::send_quote`] (`"route": "leaf"`), with `not_by_channel` saying
@@ -1624,8 +1607,7 @@ impl Wallet {
 			Some(self.channel_target(&req, value, asset)?)
 		};
 		match tried {
-			Some(Ok((_, theirs, asset, value))) => Ok(json!({"route": "channel", "asset": asset.to_string(), "value": value.to_string(),
-				"fee": "0", "to": theirs})),
+			Some(Ok((_, theirs, asset, value))) => Ok(channel_quote(&theirs, asset, value)),
 			Some(Err(why)) if code.is_some() || route == "channel" => {
 				let mut msg = format!("not paid over a channel: {}", why);
 				if let Some(a) = req["address"].as_str() {
@@ -1643,7 +1625,56 @@ impl Wallet {
 		}
 	}
 
+	/// Pays `value` of `asset` to `text`, a receive request or a channel code
+	/// ([`Wallet::channel_code`]), by the way it can: over the wallet's
+	/// channel in the asset into the receiver's, at once and with no round,
+	/// when the text names a channel of the receiver's in the asset and the
+	/// wallet holds a channel there that can pay it; otherwise, to a receive
+	/// request, as [`Self::send`] pays it. `route` `"leaf"` takes the second
+	/// way alone, `"channel"` the first alone. A channel code names no leaf
+	/// to pay otherwise: not paid over a channel, it is refused, naming the
+	/// address the code carries for a payment on the chain. A channel's
+	/// state sent and not answered stands (the operator unreachable): it is
+	/// refused as unreachable, and nothing is paid another way, since the
+	/// state is sent again at the next sync of the channel.
+	///
+	/// The payer relies on the operator for the one request of a channel
+	/// payment: an operator could co-sign the payer's state and withhold the
+	/// receiver's note. The receiver's payment is final once it holds the
+	/// note.
 	pub fn send_routed(&mut self, text: &str, value: Option<u64>, asset: Option<AssetId>, route: Option<&str>) -> Result<Value, Error> {
+		self.send_shown(text, value, asset, route, None, None)
+	}
+
+	/// [`Self::send_routed`], going ahead only on what the program showed,
+	/// and otherwise refused, naming what the payment is now, before any
+	/// payment is signed: with `shown` (a [`Self::send_quote_routed`]'s
+	/// answer), on the same route, asset, value, fee, coins given up, change
+	/// and receiving channel, as [`Self::lightning_pay_shown`] holds a
+	/// payment to its quote; with `max_fee`, on a fee (the margins its
+	/// transactions leave, in atoms of the asset paid) of at most that: the
+	/// most a program told the user the fee could be before it could quote
+	/// it (web wallet #750, a payment whose money is moved in from the chain
+	/// first). Over a channel the fee is 0. A `shown` that is not a quote
+	/// (an object naming its route and fee as text) is refused as unreadable
+	/// before anything else.
+	///
+	/// Over a channel, the payment is held to what was shown before its
+	/// state is signed. To a leaf, first as [`Self::send_quote`] would quote
+	/// it now, taking no refresh back ([`Self::send_leaf`]): a payment
+	/// refused there has signed and written nothing of its own, and has
+	/// taken no refresh back. Then again on the coins chosen once any
+	/// refresh that waits is taken back, before the change's key is written
+	/// or the payment signed. Either way the operator's terms are read as for
+	/// every payment ([`Self::server_info`]: its keepers pinned, its signer's
+	/// record witnessed). Shown over a channel that does not pay now, it is
+	/// not paid to a leaf instead.
+	pub fn send_shown(&mut self, text: &str, value: Option<u64>, asset: Option<AssetId>, route: Option<&str>, shown: Option<&Value>,
+		max_fee: Option<u64>) -> Result<Value, Error>
+	{
+		if let Some(s) = shown.filter(|s| !s["route"].is_string() || !s["fee"].is_string()) {
+			return Err(Error::Parse(format!("the payment shown: a send_quote's answer, naming its route and fee, not {}", s)));
+		}
 		let route = route.unwrap_or("any");
 		if !matches!(route, "any" | "channel" | "leaf") {
 			return Err(Error::Parse(format!("the route {:?}: any, channel or leaf", route)));
@@ -1659,7 +1690,7 @@ impl Wallet {
 			}
 			None
 		} else {
-			Some(self.by_channel(&req, value, asset)?)
+			Some(self.by_channel(&req, value, asset, shown, max_fee)?)
 		};
 		match tried {
 			Some(Ok(v)) => Ok(v),
@@ -1670,8 +1701,14 @@ impl Wallet {
 				}
 				Err(Error::Refused(msg))
 			},
+			// Shown over a channel: a payment to a leaf is another payment,
+			// with a fee, and is not made in its place. The channel's state
+			// may have been signed and refused; the refusal says why.
+			Some(Err(why)) if shown.is_some_and(|s| s["route"] == "channel") => Err(Error::Refused(format!(
+				"not paid over a channel: {}; the payment shown was over a channel, so it is not paid to a leaf instead, and no payment to \
+				a leaf is signed", why))),
 			other => {
-				let mut v = self.send(text, value, asset)?;
+				let mut v = self.send_leaf(text, value, asset, shown, max_fee)?;
 				v["route"] = json!("leaf");
 				if let Some(Err(why)) = other {
 					v["not_by_channel"] = json!(why);
@@ -1726,12 +1763,16 @@ impl Wallet {
 	/// A payment over the wallet's channel into the one `req` names
 	/// ([`Self::channel_target`]): the answer, or why it was not made with
 	/// nothing standing (`Ok(Err)`), or the error of a state sent and not
-	/// answered, which stands.
-	fn by_channel(&mut self, req: &Value, value: Option<u64>, asset: Option<AssetId>) -> Result<Result<Value, String>, Error> {
+	/// answered, which stands. Refused before its state is signed when it
+	/// is not what the program showed ([`Self::send_shown`]).
+	fn by_channel(&mut self, req: &Value, value: Option<u64>, asset: Option<AssetId>, shown: Option<&Value>, max_fee: Option<u64>)
+		-> Result<Result<Value, String>, Error>
+	{
 		let (leaf, theirs, asset, value) = match self.channel_target(req, value, asset)? {
 			Ok(t) => t,
 			Err(why) => return Ok(Err(why)),
 		};
+		as_shown(&channel_quote(&theirs, asset, value), 0, shown, max_fee)?;
 		match self.channel_pay(&leaf, &theirs, value) {
 			Ok(v) => Ok(Ok(json!({"route": "channel", "sent": {"asset": asset.to_string(), "value": value.to_string(), "to": theirs},
 				"channel": v}))),
@@ -1834,7 +1875,29 @@ impl Wallet {
 	/// Pays `value` of `asset` to the receive request `request`, out of round:
 	/// the payment [`Self::send_plan`] chooses, signed and co-signed.
 	pub fn send(&mut self, request: &str, value: Option<u64>, asset: Option<AssetId>) -> Result<Value, Error> {
-		let SendPlan { asset, value, to, to_out, inputs, margin, change, rule } = self.send_plan(request, value, asset)?;
+		self.send_leaf(request, value, asset, None, None)
+	}
+
+	/// [`Self::send`], held to what the program showed ([`Self::send_shown`])
+	/// twice. First as [`Self::send_quote`] quotes it now, taking no refresh
+	/// back: a refresh that waits counts as the quote counts it
+	/// ([`Self::free_refreshes`]), so a payment refused there takes none
+	/// back, and a quote that cannot be made now refuses it too. Then on the
+	/// plan it signs, its coins chosen once any refresh that waits is taken
+	/// back, before the change's key is written or the payment signed: one
+	/// taken back may not give back every coin the quote counted, or another
+	/// may give back coins chosen first.
+	fn send_leaf(&mut self, request: &str, value: Option<u64>, asset: Option<AssetId>, shown: Option<&Value>, max_fee: Option<u64>)
+		-> Result<Value, Error>
+	{
+		if shown.is_some() || max_fee.is_some() {
+			let (quote, fee) = self.send_quote_fee(request, value, asset)?;
+			as_shown(&quote, fee, shown, max_fee)?;
+		}
+		let plan = self.send_plan(request, value, asset)?;
+		let (quote, fee) = send_quote_of(&plan);
+		as_shown(&quote, fee, shown, max_fee)?;
+		let SendPlan { asset, value, to, to_out, inputs, margin, change, rule } = plan;
 		let _ = &to_out;
 		let mut outs = vec![to];
 		if change > 0 {
@@ -1854,22 +1917,26 @@ impl Wallet {
 		}))
 	}
 
-	/// What [`Self::send`] would pay, chosen as it chooses and asking the
-	/// server for nothing: the coins it gives up, and its fee, which is the
-	/// margins its checkpoints and its reassignment leave for their fees out
-	/// of the wallet's coins (the receiver gets `value`; the wallet's change
-	/// is short by the fee). Refused as the payment would be.
+	/// What [`Self::send`] would pay, chosen as it chooses, signing nothing
+	/// and taking no refresh back: the coins it gives up, and its fee, which
+	/// is the margins its checkpoints and its reassignment leave for their
+	/// fees out of the wallet's coins (the receiver gets `value`; the
+	/// wallet's change is short by the fee). Coins given up in a refresh that
+	/// waits count as the payment's when its live coins fall short, as the
+	/// payment takes that refresh back first, and the quote names it
+	/// (`takes_back`, [`Self::quoted`]). Refused as the payment would be.
 	pub fn send_quote(&mut self, request: &str, value: Option<u64>, asset: Option<AssetId>) -> Result<Value, Error> {
-		let SendPlan { asset, value, inputs, margin, change, .. } = self.send_plan(request, value, asset)?;
-		let checkpoints: Vec<u64> = inputs.iter().map(|i| i.coin.value - i.checkpoint_value).collect();
-		let fee = checkpoints.iter().sum::<u64>().saturating_add(margin);
-		Ok(json!({
-			"route": "leaf", "asset": asset.to_string(), "value": value.to_string(), "fee": fee.to_string(),
-			"inputs": inputs.iter().map(|i| i.row.leaf_id.clone()).collect::<Vec<_>>(),
-			"margins": {"asset": asset.to_string(), "checkpoints": checkpoints.iter().map(|m| m.to_string()).collect::<Vec<_>>(),
-				"reassignment": margin.to_string()},
-			"change": if change > 0 { json!(change.to_string()) } else { Value::Null },
-		}))
+		let _quote = self.quoting();
+		let q = self.send_quote_fee(request, value, asset).map(|(q, _)| q);
+		self.quoted(q)
+	}
+
+	/// [`Self::send_quote`]'s answer, before [`Self::quoted`] names the
+	/// refreshes it counts, and its fee: [`Self::send_plan`] while a quote
+	/// runs ([`Self::quoting`]), so no refresh is taken back.
+	fn send_quote_fee(&mut self, request: &str, value: Option<u64>, asset: Option<AssetId>) -> Result<(Value, u64), Error> {
+		let _quote = self.quoting();
+		Ok(send_quote_of(&self.send_plan(request, value, asset)?))
 	}
 
 	/// Signs `mine` (the wallet's inputs among `inputs` at their index), asks
@@ -9671,6 +9738,25 @@ pub(crate) mod tests {
 		max_margin_multiple: u64,
 		extra: Value,
 	) -> (Wallet, Value, AssetId, AssetId, Vec<String>, std::path::PathBuf) {
+		margin_bound_fixture_served(tag, coins, floor_per_kvb, depth_limit, instant_limit, max_margin_multiple, extra,
+			|info, _, _, _| super::super::wallet::operator_answering(info.clone()))
+	}
+
+	/// [`margin_bound_fixture_with`], the operator the one `serve` starts
+	/// (its address), given the `info` it serves, the wallet's coins (each a
+	/// board and its transaction), the operator's key and the genesis.
+	#[allow(clippy::too_many_arguments)]
+	fn margin_bound_fixture_served(
+		tag: &str,
+		coins: &[(u64, u32)],
+		floor_per_kvb: u64,
+		depth_limit: Option<usize>,
+		instant_limit: Option<u64>,
+		max_margin_multiple: u64,
+		extra: Value,
+		serve: impl FnOnce(&Value, Vec<(arca_covenant::BoardRecord, elements::Transaction)>, elements::secp256k1_zkp::Keypair,
+			elements::BlockHash) -> String,
+	) -> (Wallet, Value, AssetId, AssetId, Vec<String>, std::path::PathBuf) {
 		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
 			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
 		let op = op_key.x_only_public_key().0;
@@ -9742,7 +9828,7 @@ pub(crate) mod tests {
 				_ => info[k.as_str()] = v.clone(),
 			}
 		}
-		let server = super::super::wallet::operator_answering(info.clone());
+		let server = serve(&info, built.iter().map(|(b, t, _)| (*b, t.clone())).collect(), op_key, genesis);
 
 		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-{}", std::process::id(), tag));
 		let _ = std::fs::remove_dir_all(&dir);
@@ -9832,6 +9918,433 @@ pub(crate) mod tests {
 				.unwrap_or_else(|e| panic!("send_quote({}) <= most ({}) refused: {}", amount, most, e));
 		}
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// An operator for [`margin_bound_fixture_served`]: it serves `info`,
+	/// witnesses its signer's record (empty), co-signs every transfer of
+	/// `boards` as the server does, answers `participation_status` of
+	/// participation `p` with `statuses[p]` (pending at its first attempt
+	/// when not named) and every `withdraw_participation` with the
+	/// participation void and its coins given back, answers anything else
+	/// with `{}`, and notes in `asked` the path of every request it
+	/// answered, in order.
+	fn cosigning_operator(info: Value, boards: Vec<(arca_covenant::BoardRecord, elements::Transaction)>,
+		op_key: elements::secp256k1_zkp::Keypair, genesis: elements::BlockHash, asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+		statuses: BTreeMap<String, Value>) -> String
+	{
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for mut stream in listener.incoming().flatten() {
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				let _ = reader.read_exact(&mut body);
+				let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+				asked.lock().unwrap().push(path.clone());
+				let answer = if path.starts_with("/v1/cosign_transfer") {
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					json!({"transfer_id": "t-send", "outputs": cosign_mock_transfer(&req, &boards, &op_key, genesis), "signer_record": Value::Null})
+				} else if path.starts_with("/v1/witness") {
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis), 0, &[0; 32], &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key, &digest, &[1; 32]);
+					json!({"end": {"entry": 0, "hash": hex(&[0; 32]), "signature": hex(sig.as_ref())}, "head": Value::Null, "hashes": [],
+						"stopped": Value::Null})
+				} else if path.starts_with("/v1/info") {
+					info.clone()
+				} else if path.starts_with("/v1/participation_status") {
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					statuses.get(req["participation_id"].as_str().unwrap_or("")).cloned()
+						.unwrap_or_else(|| json!({"state": "pending", "attempt": 0}))
+				} else if path.starts_with("/v1/withdraw_participation") {
+					json!({"state": "void", "inputs": []})
+				} else {
+					json!({})
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					answer.len(), answer);
+			}
+		});
+		server
+	}
+
+	/// A wallet holding one coin of 200,000 of its asset, whose operator
+	/// co-signs ([`cosigning_operator`]), and a receive request of another
+	/// wallet's in that asset: the wallet, the asset, the request, the paths
+	/// the operator was asked since, and the wallet's directory.
+	pub(crate) fn send_fixture(tag: &str) -> (Wallet, AssetId, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::path::PathBuf) {
+		let (w, asset, request, asked, _, dir) = send_fixture_of(tag, &[(200_000, 1_900_000_000)], json!({}), BTreeMap::new());
+		(w, asset, request, asked, dir)
+	}
+
+	/// [`send_fixture`], the wallet holding `coins` (`(value, expiry)`
+	/// pairs), the operator's `info` taking `extra`
+	/// ([`margin_bound_fixture_with`]) and its participations' `statuses`
+	/// ([`cosigning_operator`]); with the ids of the coins, in order.
+	#[allow(clippy::type_complexity)]
+	fn send_fixture_of(tag: &str, coins: &[(u64, u32)], extra: Value, statuses: BTreeMap<String, Value>)
+		-> (Wallet, AssetId, String, std::sync::Arc<std::sync::Mutex<Vec<String>>>, Vec<String>, std::path::PathBuf)
+	{
+		let asked: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+		let paths = asked.clone();
+		let (mut w, _, asset, _, ids, dir) = margin_bound_fixture_served(tag, coins, 150, Some(5), None, 25, extra,
+			move |info, boards, op_key, genesis| cosigning_operator(info.clone(), boards, op_key, genesis, paths, statuses));
+		let other = super::super::keys::Keys::new("legal winner thank year wave sausage worth useful legal winner thank yellow", 0, 1).unwrap();
+		let nonce = [0x77; 32];
+		let mut req = w.receive(Some(asset), None).unwrap()["details"].clone();
+		req["owner"] = json!(hex(&other.leaf_xonly(&nonce).unwrap().serialize()));
+		req["owner_nonce"] = json!(hex(&nonce));
+		req["mailbox"] = json!(hex(&other.mailbox().unwrap().x_only_public_key().0.serialize()));
+		let request = encode(&w.spelling.request, &req);
+		asked.lock().unwrap().clear();
+		(w, asset, request, asked, ids, dir)
+	}
+
+	/// Gives `coins` up in the wallet's refresh `pid`, which the operator
+	/// holds pending: one new leaf of their value, as a refresh makes.
+	fn give_up_in_refresh(w: &Wallet, pid: &str, coins: &[String], asset: AssetId) {
+		let value: u64 = coins.iter().map(|l| w.store.coin(l).unwrap().unwrap().value).sum();
+		let body = json!({"inputs": coins.iter().map(|l| json!({"leaf_id": l})).collect::<Vec<_>>(),
+			"outputs": [{"leaf": {"asset": asset.to_string(), "value": value.to_string()}}]});
+		w.store.put_participation(pid, &body.to_string(), &json!(coins).to_string(), "[]").unwrap();
+		w.store.set_participation(pid, "pending", None, None).unwrap();
+		for l in coins {
+			w.store.set_coin_state(l, "given", &format!("participation {}", pid)).unwrap();
+		}
+	}
+
+	/// Every row of every table of the wallet's store, as text.
+	pub(crate) fn store_rows(w: &Wallet) -> Vec<String> {
+		let c = w.store.conn_for_tests();
+		let tables: Vec<String> = c.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").unwrap()
+			.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+		let mut out = vec![];
+		for t in tables {
+			let mut st = c.prepare(&format!("SELECT * FROM \"{}\"", t)).unwrap();
+			let n = st.column_count();
+			let rows: Vec<Vec<String>> = st.query_map([], |r| (0..n).map(|i| r.get::<_, rusqlite::types::Value>(i).map(|v| format!("{:?}", v)))
+				.collect::<Result<_, _>>()).unwrap().map(Result::unwrap).collect();
+			out.extend(rows.into_iter().map(|r| format!("{}: {}", t, r.join(", "))));
+		}
+		out
+	}
+
+	/// web wallet #750: with neither `shown` nor `max_fee`, a payment is made
+	/// as before; with them, it goes ahead on the very payment its quote
+	/// showed and on a fee of at most the bound, the bound itself allowed,
+	/// and signs the coins, margins and change the quote named.
+	#[test]
+	fn a_send_goes_ahead_on_what_was_shown_and_within_its_bound() {
+		let _serial = super::super::chain::gap_serial();
+		let cosigned = |asked: &std::sync::Mutex<Vec<String>>| asked.lock().unwrap().iter().filter(|p| p.starts_with("/v1/cosign_transfer")).count();
+
+		// No bound: paid as `send_routed` always paid, the quote's shape and
+		// the answer's as they were.
+		let (mut w, asset, req, asked, dir) = send_fixture("send-unbound");
+		let q = w.send_quote_routed(&req, Some(50_000), Some(asset), None).unwrap();
+		let fee: u64 = q["fee"].as_str().unwrap().parse().unwrap();
+		let checkpoints: u64 = q["margins"]["checkpoints"].as_array().unwrap().iter().map(|m| m.as_str().unwrap().parse::<u64>().unwrap()).sum();
+		let reassignment: u64 = q["margins"]["reassignment"].as_str().unwrap().parse().unwrap();
+		assert!(fee > 0 && fee == checkpoints + reassignment, "{}", q);
+		let mut keys: Vec<&str> = q.as_object().unwrap().keys().map(String::as_str).collect();
+		keys.sort();
+		assert_eq!(keys, ["asset", "change", "fee", "inputs", "margins", "not_by_channel", "route", "value"], "{}", q);
+		assert_eq!((q["route"].as_str(), q["value"].as_str(), q["change"].clone()), (Some("leaf"), Some("50000"),
+			json!((200_000 - 50_000 - fee).to_string())));
+		let v = w.send_routed(&req, Some(50_000), Some(asset), None).unwrap();
+		let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+		keys.sort();
+		assert_eq!(keys, ["change", "inputs", "margins", "not_by_channel", "route", "sent", "transfer"], "{}", v);
+		assert_eq!((&v["inputs"], &v["margins"], &v["change"]), (&q["inputs"], &q["margins"], &q["change"]));
+		assert_eq!(cosigned(&asked), 1);
+		assert_eq!(w.store.coin(q["inputs"][0].as_str().unwrap()).unwrap().unwrap().state, "spent");
+		let _ = std::fs::remove_dir_all(&dir);
+
+		// Shown and bound: the quote passed back whole, the bound its fee.
+		let (mut w, asset, req, asked, dir) = send_fixture("send-shown-ok");
+		let q = w.send_quote_routed(&req, Some(50_000), Some(asset), None).unwrap();
+		let fee: u64 = q["fee"].as_str().unwrap().parse().unwrap();
+		let v = w.send_shown(&req, Some(50_000), Some(asset), None, Some(&q), Some(fee)).unwrap();
+		assert_eq!(v["route"], json!("leaf"));
+		assert_eq!((&v["inputs"], &v["margins"], &v["change"]), (&q["inputs"], &q["margins"], &q["change"]));
+		assert_eq!(cosigned(&asked), 1);
+		assert_eq!(w.store.coin(q["inputs"][0].as_str().unwrap()).unwrap().unwrap().state, "spent");
+		let _ = std::fs::remove_dir_all(&dir);
+
+		// A bound alone, above the fee (the most a ticket allowed, before
+		// the payment could be quoted).
+		let (mut w, asset, req, asked, dir) = send_fixture("send-bound-ok");
+		let v = w.send_shown(&req, Some(50_000), Some(asset), Some("leaf"), None, Some(1_000_000)).unwrap();
+		assert_eq!(v["route"], json!("leaf"));
+		assert_eq!(cosigned(&asked), 1);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// web wallet #750: a payment whose fee is above `max_fee`, or that is
+	/// not the one `shown` (its fee, coins, amount or route changed), is
+	/// refused before anything is signed: the operator is asked nothing but
+	/// its terms, and not a row of the store changes. One shown over a
+	/// channel is not paid to a leaf instead. The same payment then goes
+	/// ahead on its quote. A `shown` that is no quote is unreadable.
+	#[test]
+	fn a_send_above_its_bound_or_off_what_was_shown_signs_and_writes_nothing() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, asset, req, asked, dir) = send_fixture("send-shown-refused");
+		let q = w.send_quote_routed(&req, Some(50_000), Some(asset), None).unwrap();
+		let fee: u64 = q["fee"].as_str().unwrap().parse().unwrap();
+		let other = w.send_quote_routed(&req, Some(40_000), Some(asset), None).unwrap();
+		let before = store_rows(&w);
+		assert!(before.iter().any(|r| r.starts_with("coin: ")), "{:?}", before);
+		asked.lock().unwrap().clear();
+
+		let changed = |k: &str, v: Value| { let mut s = q.clone(); s[k] = v; s };
+		let over = format!("refused: the payment's fee is {} of asset {}, above the {} allowed; no payment is signed", fee, asset, fee - 1);
+		for (route, shown, max_fee, said) in [
+			(None, None, Some(fee - 1), over.clone()),
+			(Some("leaf"), None, Some(0), format!("refused: the payment's fee is {} of asset {}, above the 0 allowed; no payment is signed",
+				fee, asset)),
+			// The quote shown, and a bound below its fee.
+			(None, Some(q.clone()), Some(fee - 1), over.clone()),
+			(None, Some(changed("fee", json!((fee - 1).to_string()))), None,
+				format!("refused: the payment's fee changed since it was shown: it is now \"{}\"; no payment is signed", fee)),
+			(None, Some(changed("inputs", json!(["another"]))), None,
+				format!("refused: the payment's inputs changed since it was shown: it is now {}; no payment is signed", q["inputs"])),
+			(None, Some(changed("change", Value::Null)), Some(fee),
+				format!("refused: the payment's change changed since it was shown: it is now {}; no payment is signed", q["change"])),
+			// The quote of another amount.
+			(None, Some(other.clone()), None,
+				"refused: the payment's value changed since it was shown: it is now \"50000\"; no payment is signed".to_string()),
+			// A quote over a channel, fee 0: paid to the leaf, it is not; and
+			// with no channel to pay it over, it is not paid to a leaf instead.
+			(Some("leaf"), Some(channel_quote("ch", asset, 50_000)), Some(fee),
+				"refused: the payment's route changed since it was shown: it is now \"leaf\"; no payment is signed".to_string()),
+			(None, Some(channel_quote("ch", asset, 50_000)), Some(fee),
+				format!("refused: not paid over a channel: the receiver names no channel in asset {}; the payment shown was over a channel, so \
+				it is not paid to a leaf instead, and no payment to a leaf is signed", asset)),
+		] {
+			let e = w.send_shown(&req, Some(50_000), Some(asset), route, shown.as_ref(), max_fee).unwrap_err();
+			assert!(matches!(e, Error::Refused(_)), "{:?}", e);
+			assert_eq!(e.to_string(), said);
+			let asked_now = asked.lock().unwrap().clone();
+			assert!(asked_now.iter().all(|p| p.starts_with("/v1/info")), "the operator was asked more than its terms: {:?}", asked_now);
+			assert_eq!(store_rows(&w), before, "{}", said);
+		}
+
+		// Not a quote: unreadable, before anything is asked.
+		for bad in [json!("5"), json!(5), json!([q.clone()]), json!({"fee": q["fee"]}), json!({"route": "leaf", "fee": fee}),
+			json!({"route": "leaf"})] {
+			asked.lock().unwrap().clear();
+			let e = w.send_shown(&req, Some(50_000), Some(asset), None, Some(&bad), None).unwrap_err();
+			assert!(matches!(e, Error::Parse(_)), "{}: {:?}", bad, e);
+			assert_eq!(e.to_string(), format!("cannot parse the payment shown: a send_quote's answer, naming its route and fee, not {}", bad));
+			assert!(asked.lock().unwrap().is_empty());
+			assert_eq!(store_rows(&w), before);
+		}
+
+		// Nothing was taken: the payment goes ahead on its quote.
+		let v = w.send_shown(&req, Some(50_000), Some(asset), None, Some(&q), Some(fee)).unwrap();
+		assert_eq!(v["inputs"], q["inputs"]);
+		assert_eq!(asked.lock().unwrap().iter().filter(|p| p.starts_with("/v1/cosign_transfer")).count(), 1);
+		assert_ne!(store_rows(&w), before);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// web wallet #750, a payment whose live coins fall short: it takes back
+	/// a refresh that waits, to pay with the coin it gave up. Held to
+	/// `max_fee` or to `shown`, it is held to them first as its quote is
+	/// made, which takes no refresh back: refused there, the operator is
+	/// asked no `withdraw_participation` and co-signs nothing, nothing is
+	/// signed, and the refresh, its coin and every row of the store are as
+	/// they were. Its quote counts the refresh and names it (`takes_back`),
+	/// taking nothing back either. On its quote and within its bound, it
+	/// takes the refresh back, then pays from the coin the quote counted.
+	#[test]
+	fn a_send_refused_on_what_was_shown_takes_no_refresh_back() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, asset, req, asked, ids, dir) = send_fixture_of("send-refresh-shown", &[(200_000, 1_900_000_000)],
+			json!({"participations": {"withdraw": true}}), BTreeMap::new());
+		let pid = hex(&[0x33; 32]);
+		give_up_in_refresh(&w, &pid, &ids, asset);
+		let count = |p: &str| asked.lock().unwrap().iter().filter(|a| a.starts_with(p)).count();
+
+		let q = w.send_quote_routed(&req, Some(50_000), Some(asset), None).unwrap();
+		assert_eq!((&q["route"], &q["inputs"]), (&json!("leaf"), &json!(ids)), "{}", q);
+		assert_eq!(q["takes_back"], json!([{"participation": pid, "coins": ids}]), "{}", q);
+		let fee: u64 = q["fee"].as_str().unwrap().parse().unwrap();
+		assert_eq!(count("/v1/participation_status"), 1, "the quote reads the refresh's status: {:?}", asked.lock().unwrap());
+		assert_eq!(count("/v1/withdraw_participation"), 0, "a quote takes no refresh back: {:?}", asked.lock().unwrap());
+		assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("pending"));
+		let before = store_rows(&w);
+
+		let changed = |k: &str, v: Value| { let mut s = q.clone(); s[k] = v; s };
+		let over = |most: u64| format!("refused: the payment's fee is {} of asset {}, above the {} allowed; no payment is signed", fee, asset,
+			most);
+		for (shown, max_fee, said) in [
+			(None, Some(fee - 1), over(fee - 1)),
+			(Some(q.clone()), Some(0), over(0)),
+			(Some(changed("fee", json!((fee + 1).to_string()))), None,
+				format!("refused: the payment's fee changed since it was shown: it is now \"{}\"; no payment is signed", fee)),
+			(Some(changed("inputs", json!(["another"]))), Some(fee),
+				format!("refused: the payment's inputs changed since it was shown: it is now {}; no payment is signed", q["inputs"])),
+		] {
+			asked.lock().unwrap().clear();
+			let e = w.send_shown(&req, Some(50_000), Some(asset), None, shown.as_ref(), max_fee).unwrap_err();
+			assert!(matches!(e, Error::Refused(_)), "{:?}", e);
+			assert_eq!(e.to_string(), said);
+			assert_eq!((count("/v1/withdraw_participation"), count("/v1/cosign_transfer")), (0, 0), "{}: {:?}", said,
+				asked.lock().unwrap());
+			assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("pending"), "{}", said);
+			assert_eq!(w.store.coin(&ids[0]).unwrap().unwrap().state, "given", "{}", said);
+			assert_eq!(store_rows(&w), before, "{}", said);
+		}
+
+		// On its quote: the refresh is taken back, and then the coin pays.
+		asked.lock().unwrap().clear();
+		let v = w.send_shown(&req, Some(50_000), Some(asset), None, Some(&q), Some(fee)).unwrap();
+		assert_eq!((&v["inputs"], &v["margins"], &v["change"]), (&q["inputs"], &q["margins"], &q["change"]));
+		let asked_now = asked.lock().unwrap().clone();
+		let at = |p: &str| asked_now.iter().position(|a| a.starts_with(p));
+		assert_eq!((count("/v1/withdraw_participation"), count("/v1/cosign_transfer")), (1, 1), "{:?}", asked_now);
+		assert!(at("/v1/withdraw_participation") < at("/v1/cosign_transfer"), "{:?}", asked_now);
+		assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("void"));
+		assert_eq!(w.store.coin(&ids[0]).unwrap().unwrap().state, "spent");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// web wallet #750: what a refresh taken back gives back may not be what
+	/// the quote counted. The quote counts only a refresh the operator lets
+	/// the wallet take back for sure (pending at its first attempt), and the
+	/// payment takes back every one that waits: here a second, re-run one
+	/// whose coin lives longer, and which the payment then chooses. The
+	/// payment is held to what was shown once more on the coins it chose,
+	/// and refused before it is signed: both refreshes are taken back, their
+	/// coins live, and nothing is co-signed.
+	#[test]
+	fn a_send_is_held_to_what_was_shown_again_once_refreshes_are_taken_back() {
+		let _serial = super::super::chain::gap_serial();
+		let (counted, rerun) = (hex(&[0x34; 32]), hex(&[0x35; 32]));
+		let statuses = BTreeMap::from([(rerun.clone(), json!({"state": "pending", "attempt": 1}))]);
+		let (mut w, asset, req, asked, ids, dir) = send_fixture_of("send-refresh-again", &[(200_000, 1_900_000_000), (200_000, 1_950_000_000)],
+			json!({"participations": {"withdraw": true}}), statuses);
+		give_up_in_refresh(&w, &counted, &ids[..1], asset);
+		give_up_in_refresh(&w, &rerun, &ids[1..], asset);
+		let count = |p: &str| asked.lock().unwrap().iter().filter(|a| a.starts_with(p)).count();
+
+		let q = w.send_quote_routed(&req, Some(50_000), Some(asset), None).unwrap();
+		assert_eq!(q["inputs"], json!([ids[0]]), "{}", q);
+		assert_eq!(q["takes_back"], json!([{"participation": counted, "coins": [ids[0]]}]), "{}", q);
+		let fee: u64 = q["fee"].as_str().unwrap().parse().unwrap();
+		asked.lock().unwrap().clear();
+
+		let e = w.send_shown(&req, Some(50_000), Some(asset), None, Some(&q), Some(fee)).unwrap_err();
+		assert!(matches!(e, Error::Refused(_)), "{:?}", e);
+		assert_eq!(e.to_string(), format!("refused: the payment's inputs changed since it was shown: it is now {}; no payment is signed",
+			json!([ids[1]])));
+		assert_eq!((count("/v1/withdraw_participation"), count("/v1/cosign_transfer")), (2, 0), "{:?}", asked.lock().unwrap());
+		for (pid, coin) in [(&counted, &ids[0]), (&rerun, &ids[1])] {
+			assert_eq!(w.store.participation_state(pid).unwrap().as_deref(), Some("void"));
+			assert_eq!(w.store.coin(coin).unwrap().unwrap().state, "live");
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// web wallet #750: a payment from several coins, and one that leaves no
+	/// change, are held to every coin, in order, and to the change their
+	/// quote named, and go ahead on it.
+	#[test]
+	fn a_send_of_several_coins_or_of_no_change_is_held_to_its_quote() {
+		let _serial = super::super::chain::gap_serial();
+		let cosigned = |asked: &std::sync::Mutex<Vec<String>>| asked.lock().unwrap().iter().filter(|p| p.starts_with("/v1/cosign_transfer")).count();
+		let refused = |e: Error, said: String| {
+			assert!(matches!(e, Error::Refused(_)), "{:?}", e);
+			assert_eq!(e.to_string(), said);
+		};
+
+		// Two coins of 150,000, for 250,000: both given up.
+		let (mut w, asset, req, asked, ids, dir) = send_fixture_of("send-several", &[(150_000, 1_900_000_000), (150_000, 1_890_000_000)],
+			json!({}), BTreeMap::new());
+		let q = w.send_quote_routed(&req, Some(250_000), Some(asset), None).unwrap();
+		assert_eq!(q["inputs"], json!(ids), "{}", q);
+		let checkpoints: Vec<u64> = q["margins"]["checkpoints"].as_array().unwrap().iter().map(|m| m.as_str().unwrap().parse().unwrap()).collect();
+		let reassignment: u64 = q["margins"]["reassignment"].as_str().unwrap().parse().unwrap();
+		let fee: u64 = q["fee"].as_str().unwrap().parse().unwrap();
+		assert!(checkpoints.len() == 2 && checkpoints.iter().all(|m| *m > 0), "{}", q);
+		assert_eq!(fee, checkpoints.iter().sum::<u64>() + reassignment);
+		assert_eq!(q["change"], json!((300_000 - 250_000 - fee).to_string()));
+		let before = store_rows(&w);
+		let inputs_now = format!("refused: the payment's inputs changed since it was shown: it is now {}; no payment is signed", q["inputs"]);
+		for inputs in [json!([ids[1], ids[0]]), json!([ids[0]]), json!([ids[0], ids[1], ids[0]])] {
+			let mut shown = q.clone();
+			shown["inputs"] = inputs;
+			refused(w.send_shown(&req, Some(250_000), Some(asset), None, Some(&shown), Some(fee)).unwrap_err(), inputs_now.clone());
+		}
+		refused(w.send_shown(&req, Some(250_000), Some(asset), None, Some(&q), Some(fee - 1)).unwrap_err(),
+			format!("refused: the payment's fee is {} of asset {}, above the {} allowed; no payment is signed", fee, asset, fee - 1));
+		assert_eq!(cosigned(&asked), 0);
+		assert_eq!(store_rows(&w), before);
+		let v = w.send_shown(&req, Some(250_000), Some(asset), None, Some(&q), Some(fee)).unwrap();
+		assert_eq!((&v["inputs"], &v["margins"], &v["change"]), (&q["inputs"], &q["margins"], &q["change"]));
+		assert_eq!(cosigned(&asked), 1);
+		for l in &ids {
+			assert_eq!(w.store.coin(l).unwrap().unwrap().state, "spent");
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+
+		// The coin less the fee: no change, the remainder the margin.
+		let (mut w, asset, req, asked, ids, dir) = send_fixture_of("send-no-change", &[(200_000, 1_900_000_000)], json!({}), BTreeMap::new());
+		let some: u64 = w.send_quote_routed(&req, Some(50_000), Some(asset), None).unwrap()["fee"].as_str().unwrap().parse().unwrap();
+		let all = 200_000 - some;
+		let q = w.send_quote_routed(&req, Some(all), Some(asset), None).unwrap();
+		let fee: u64 = q["fee"].as_str().unwrap().parse().unwrap();
+		assert_eq!((&q["change"], all + fee), (&Value::Null, 200_000), "{}", q);
+		let before = store_rows(&w);
+		let mut with_change = q.clone();
+		with_change["change"] = json!("1");
+		refused(w.send_shown(&req, Some(all), Some(asset), None, Some(&with_change), None).unwrap_err(),
+			"refused: the payment's change changed since it was shown: it is now null; no payment is signed".into());
+		refused(w.send_shown(&req, Some(all), Some(asset), None, None, Some(fee - 1)).unwrap_err(),
+			format!("refused: the payment's fee is {} of asset {}, above the {} allowed; no payment is signed", fee, asset, fee - 1));
+		assert_eq!(cosigned(&asked), 0);
+		assert_eq!(store_rows(&w), before);
+		let v = w.send_shown(&req, Some(all), Some(asset), None, Some(&q), Some(fee)).unwrap();
+		assert_eq!((&v["inputs"], &v["margins"], &v["change"]), (&q["inputs"], &q["margins"], &Value::Null));
+		assert_eq!(cosigned(&asked), 1);
+		assert_eq!(w.store.coin(&ids[0]).unwrap().unwrap().state, "spent");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A payment over a channel has no fee: within any bound, and held to a
+	/// quote shown over a channel, not to one shown to a leaf.
+	#[test]
+	fn a_payment_over_a_channel_is_held_to_its_quote() {
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let q = channel_quote("ab", asset, 5_000);
+		assert_eq!(q, json!({"route": "channel", "asset": asset.to_string(), "value": "5000", "fee": "0", "to": "ab"}));
+		as_shown(&q, 0, Some(&q), Some(0)).unwrap();
+		as_shown(&q, 0, None, None).unwrap();
+		let mut leaf = q.clone();
+		leaf["route"] = json!("leaf");
+		leaf["fee"] = json!("120");
+		assert_eq!(as_shown(&q, 0, Some(&leaf), None).unwrap_err().to_string(),
+			"refused: the payment's route changed since it was shown: it is now \"channel\"; no payment is signed");
+		let mut elsewhere = q.clone();
+		elsewhere["to"] = json!("cd");
+		assert_eq!(as_shown(&q, 0, Some(&elsewhere), Some(0)).unwrap_err().to_string(),
+			"refused: the payment's to changed since it was shown: it is now \"ab\"; no payment is signed");
 	}
 
 	/// `swap_offer` and `trade_coins` (including shaping when an instant limit
@@ -13576,6 +14089,50 @@ struct SendPlan {
 	margin: u64,
 	change: u64,
 	rule: Option<arca_covenant::Landing>,
+}
+
+/// The quote of `plan` as [`Wallet::send_quote`] answers it, and its fee:
+/// the margins its checkpoints and its reassignment leave for their fees.
+fn send_quote_of(plan: &SendPlan) -> (Value, u64) {
+	let SendPlan { asset, value, inputs, margin, change, .. } = plan;
+	let checkpoints: Vec<u64> = inputs.iter().map(|i| i.coin.value - i.checkpoint_value).collect();
+	let fee = checkpoints.iter().sum::<u64>().saturating_add(*margin);
+	(json!({
+		"route": "leaf", "asset": asset.to_string(), "value": value.to_string(), "fee": fee.to_string(),
+		"inputs": inputs.iter().map(|i| i.row.leaf_id.clone()).collect::<Vec<_>>(),
+		"margins": {"asset": asset.to_string(), "checkpoints": checkpoints.iter().map(|m| m.to_string()).collect::<Vec<_>>(),
+			"reassignment": margin.to_string()},
+		"change": if *change > 0 { json!(change.to_string()) } else { Value::Null },
+	}), fee)
+}
+
+/// The quote of a payment of `value` of `asset` over the wallet's channel
+/// into the receiver's channel `theirs`, as [`Wallet::send_quote_routed`]
+/// answers it: no fee.
+fn channel_quote(theirs: &str, asset: AssetId, value: u64) -> Value {
+	json!({"route": "channel", "asset": asset.to_string(), "value": value.to_string(), "fee": "0", "to": theirs})
+}
+
+/// A payment, `quote` as [`Wallet::send_quote_routed`] answers it and `fee`
+/// its fee, held to what the program showed ([`Wallet::send_shown`]): with
+/// `max_fee`, a fee of at most that; with `shown`, the same route, asset,
+/// value, fee, coins given up, change and receiving channel. Else refused,
+/// naming what it is now: the payment is not signed. (A refresh taken back
+/// to pay it may have been: [`Wallet::send_leaf`].)
+fn as_shown(quote: &Value, fee: u64, shown: Option<&Value>, max_fee: Option<u64>) -> Result<(), Error> {
+	if let Some(most) = max_fee.filter(|m| fee > *m) {
+		return Err(Error::Refused(format!("the payment's fee is {} of asset {}, above the {} allowed; no payment is signed", fee,
+			quote["asset"].as_str().unwrap_or_default(), most)));
+	}
+	if let Some(s) = shown {
+		for k in ["route", "asset", "value", "fee", "inputs", "change", "to"] {
+			if s[k] != quote[k] {
+				return Err(Error::Refused(format!("the payment's {} changed since it was shown: it is now {}; no payment is signed", k,
+					quote[k])));
+			}
+		}
+	}
+	Ok(())
 }
 
 /// A validated coin ready to be committed atomically into the store.

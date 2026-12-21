@@ -1490,6 +1490,12 @@ mod test {
 		/// pending at its first attempt unless set.
 		status: Mutex<Option<(u16, Value)>>,
 		status_calls: AtomicUsize,
+		/// How `channel_update` answers, when set: co-signing each state of
+		/// that channel (`Ok`), or refusing every one with that status and
+		/// body (`Err`). Unset, it answers that it must not be called.
+		update_answer: Mutex<Option<Result<ChannelPolicy, (u16, Value)>>>,
+		/// The path of every request answered, in order.
+		asked: Mutex<Vec<String>>,
 	}
 
 	fn mock_info(genesis: BlockHash, asset: AssetId, op: elements::secp256k1_zkp::XOnlyPublicKey) -> Value {
@@ -1554,6 +1560,7 @@ mod test {
 					continue;
 				}
 				let req: Value = serde_json::from_slice(&buf).unwrap_or(Value::Null);
+				state.asked.lock().unwrap().push(path.clone());
 				let (status, body) = match path.as_str() {
 					"/v1/info" => (200u16, info.clone()),
 					"/v1/witness" => {
@@ -1572,7 +1579,16 @@ mod test {
 					},
 					"/v1/channel_update" => {
 						state.channel_update_calls.fetch_add(1, Ordering::SeqCst);
-						(500, json!({"code": "unexpected", "message": "channel_update must not be called"}))
+						match state.update_answer.lock().unwrap().clone() {
+							Some(Ok(policy)) => {
+								let n = |k: &str| req["state"][k].as_str().and_then(|v| v.parse().ok()).unwrap_or(0);
+								let st = State { number: n("number"), owner: n("owner"), operator: n("operator"), folded: n("folded") };
+								let d = policy.state_message(&st).unwrap().digest;
+								(200, json!({"operator_sig": hex(sign_digest(&op_key, &d, &[5; 32]).as_ref()), "note": Value::Null}))
+							},
+							Some(Err(refused)) => refused,
+							None => (500, json!({"code": "unexpected", "message": "channel_update must not be called"})),
+						}
 					},
 					"/v1/submit_participation" => {
 						state.submitted.lock().unwrap().push(req);
@@ -3296,6 +3312,90 @@ mod test {
 		let again = super::super::command::run(&mut w, "offboard", &unnamed).unwrap()["result"].clone();
 		assert_eq!((&again["offboard"], &again["already"]), (&b["offboard"], &json!(true)));
 		assert_eq!(server.submitted.lock().unwrap().len(), 2);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// web wallet #750: a send to a request naming a channel of the
+	/// receiver's, from a wallet whose channel pays it, is held to what was
+	/// shown before the channel's state is signed (`Wallet::by_channel`):
+	/// shown to another channel, of another amount or asset, or to a leaf,
+	/// it is refused with the operator asked nothing of the channel (not its
+	/// state, not an update) and not a row of the store changed. On its
+	/// quote, the state is signed and sent: refused by the operator, the
+	/// payment is not made to a leaf instead, and the refusal says why;
+	/// co-signed, it is paid over the channel. (Here beside the channel
+	/// fixtures; the send is `pay`'s.)
+	#[test]
+	fn a_send_over_a_channel_is_held_to_what_was_shown_before_its_state_is_signed() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[23; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[66; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		// The wallet's side of the channel: 2,000,000 less the operator's
+		// 1,500,000.
+		let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 90, 2_000_000, 1_500_000, TEST_NOW + 20 * 86_400, "live");
+		let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+		let mut cs = HashMap::new();
+		cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, None, 0, false));
+		let state = Arc::new(MockServerState { channel_states: Mutex::new(cs), ..Default::default() });
+		let server = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, state.clone());
+		let (dir, mut w) = open_test_wallet("750-channel", &server, &node, genesis, op, None, std::slice::from_ref(&ch.row));
+		// A receiver's request naming its channel in the asset.
+		let theirs = hex(&[0x5c; 32]);
+		let req = json!({"kind": "request", "genesis_hash": genesis.to_string(), "operator": op.to_string(), "asset": asset.to_string(),
+			"channels": {asset.to_string(): theirs}});
+		let req = format!("{}{}", w.spelling.request, hex(req.to_string().as_bytes()));
+		let q = w.send_quote_routed(&req, Some(5_000), Some(asset), None).unwrap();
+		assert_eq!(q, json!({"route": "channel", "asset": asset.to_string(), "value": "5000", "fee": "0", "to": theirs}));
+		let before = super::super::pay::tests::store_rows(&w);
+		let channel_calls = || (state.channel_state_calls.load(Ordering::SeqCst), state.channel_update_calls.load(Ordering::SeqCst));
+
+		let changed = |k: &str, v: Value| { let mut s = q.clone(); s[k] = v; s };
+		let leaf = json!({"route": "leaf", "asset": asset.to_string(), "value": "5000", "fee": "120", "inputs": [ch.leaf_id],
+			"change": Value::Null});
+		let now = |k: &str| format!("refused: the payment's {} changed since it was shown: it is now {}; no payment is signed", k, q[k]);
+		for (route, shown, said) in [
+			(None, changed("to", json!(hex(&[0x5d; 32]))), now("to")),
+			(Some("channel"), changed("value", json!("4000")), now("value")),
+			(None, changed("asset", json!(AssetId::from_slice(&[67; 32]).unwrap().to_string())), now("asset")),
+			(None, leaf, now("route")),
+		] {
+			state.asked.lock().unwrap().clear();
+			let e = w.send_shown(&req, Some(5_000), Some(asset), route, Some(&shown), Some(0)).unwrap_err();
+			assert!(matches!(e, Error::Refused(_)), "{:?}", e);
+			assert_eq!(e.to_string(), said);
+			assert_eq!(channel_calls(), (0, 0), "{}", said);
+			let asked = state.asked.lock().unwrap().clone();
+			assert!(asked.iter().all(|p| p == "/v1/info"), "{}: the operator was asked more than its terms: {:?}", said, asked);
+			assert_eq!(super::super::pay::tests::store_rows(&w), before, "{}", said);
+		}
+
+		// On its quote, its state is signed and sent. The operator refuses
+		// it: shown over a channel, the payment is not made to a leaf.
+		*state.update_answer.lock().unwrap() = Some(Err((409, json!({"error": {"code": "channel_state",
+			"message": "the operator takes no state of this channel now"}}))));
+		state.asked.lock().unwrap().clear();
+		let e = w.send_shown(&req, Some(5_000), Some(asset), None, Some(&q), Some(0)).unwrap_err();
+		assert!(matches!(e, Error::Refused(_)), "{:?}", e);
+		let said = e.to_string();
+		assert!(said.starts_with("refused: not paid over a channel: ") && said.contains("the operator takes no state of this channel now"),
+			"{}", said);
+		assert!(said.ends_with("; the payment shown was over a channel, so it is not paid to a leaf instead, and no payment to a leaf is \
+			signed"), "{}", said);
+		assert_eq!(channel_calls(), (1, 1));
+		let asked = state.asked.lock().unwrap().clone();
+		assert!(!asked.iter().any(|p| p.starts_with("/v1/cosign_transfer")), "{:?}", asked);
+		assert!(!w.channel_pending(&ch.leaf_id).unwrap());
+
+		// Co-signed: paid over the channel, the wallet's side 5,000 less.
+		*state.update_answer.lock().unwrap() = Some(Ok(ch.policy));
+		let v = w.send_shown(&req, Some(5_000), Some(asset), None, Some(&q), Some(0)).unwrap();
+		assert_eq!((&v["route"], &v["sent"]), (&json!("channel"), &json!({"asset": asset.to_string(), "value": "5000", "to": theirs})), "{}", v);
+		assert_eq!(v["channel"]["balance"], json!("495000"), "{}", v);
+		assert_eq!(channel_calls(), (2, 2));
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

@@ -27,7 +27,7 @@ use super::{Config, Error, Wallet};
 /// Every command [`run`] takes, with its arguments.
 pub const COMMANDS: &str = "info, address, openamp_key, balance, coins {held?, brief?}, record {leaf_id}, board_quote {asset, amount, fee_asset?}, \
 	board {asset, amount, fee_asset?, shown?}, boards, receive {asset?, amount?, channels?}, forget_request {owner}, send {request, amount?, route?, \
-	asset?}, send_quote {request, amount?, route?, asset?}, mailbox, restore {at_once?}, restore_from_trees {trees, untagged?}, restore_history {budget_ms?}, quote {leaves?, max_fee_ppm?, piece?, pieces?}, participate {leaves?, not_before?, max_fee_ppm?, piece?, pieces?, shown}, \
+	asset?, shown?, max_fee?}, send_quote {request, amount?, route?, asset?}, mailbox, restore {at_once?}, restore_from_trees {trees, untagged?}, restore_history {budget_ms?}, quote {leaves?, max_fee_ppm?, piece?, pieces?}, participate {leaves?, not_before?, max_fee_ppm?, piece?, pieces?, shown}, \
 	participations, settle_quote {asset, value, expiry}, sync {catch_up?, deposits?, budget_ms?}, deposits {budget_ms?}, hand_over_forfeits, schedule, recheck, exit_quote {leaf_id, fee_asset?}, exit {leaf_id, fee_asset?, shown?}, speed_up {txid, fee_asset?, rate?, max_fee?}, \
 	refresh_received {max_fee_ppm?, leaves?}, refresh_needed {idle_seconds?}, withdraw_participation {participation}, refusals, \
 	take_quote {order, amount?, max_fee_ppm?}, take {order, amount?, max_fee_ppm?, shown?}, order_quote {sell, amount, want, rate_num, \
@@ -380,8 +380,15 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		// `"channels": false` names none of the wallet's channels.
 		"receive" => w.receive_with(opt_asset(&a["asset"])?, opt_u64(&a["amount"], "the amount")?, a["channels"].as_bool() != Some(false)),
 		"forget_request" => w.forget_request(req_str(&a["owner"], "the request's key")?),
-		"send" => w.send_routed(req_str(&a["request"], "the receive request")?, opt_u64(&a["amount"], "the amount")?, opt_asset(&a["asset"])?,
-			a["route"].as_str()),
+		"send" => {
+			// With `shown`, the payment goes ahead only on the route, fee and
+			// coins the program showed (a `send_quote`'s); with `max_fee`, only
+			// on a fee of at most that, in atoms of the asset paid (the most a
+			// program said it could be before it could quote it).
+			let shown = Some(&a["shown"]).filter(|v| !v.is_null());
+			w.send_shown(req_str(&a["request"], "the receive request")?, opt_u64(&a["amount"], "the amount")?, opt_asset(&a["asset"])?,
+				a["route"].as_str(), shown, opt_most(&a["max_fee"], "the most the fee may be")?)
+		},
 		"send_quote" => w.send_quote_routed(req_str(&a["request"], "the receive request")?, opt_u64(&a["amount"], "the amount")?,
 			opt_asset(&a["asset"])?, a["route"].as_str()),
 		"channel_code" => w.channel_code(a["address"].as_str()),
@@ -756,6 +763,18 @@ fn opt_u64(v: &Value, what: &str) -> Result<Option<u64>, Error> {
 	}
 }
 
+/// The most something may be, a count of atoms as [`opt_u64`] reads it,
+/// or none (nothing bounded) when left out or `null`. Unlike other
+/// optional numbers, an empty one (or one of white space alone) is refused,
+/// not read as none: a bound left empty by mistake would lift the bound
+/// silently.
+fn opt_most(v: &Value, what: &str) -> Result<Option<u64>, Error> {
+	match v {
+		Value::String(s) if s.trim().is_empty() => Err(Error::Parse(format!("{}: empty; leave it out for no bound", what))),
+		v => opt_u64(v, what),
+	}
+}
+
 /// An offboard's `payment_id`, as [`super::offboard::check_payment_id`]
 /// takes it, or none. Unlike other optional arguments, an empty one (or one
 /// of white space alone) is refused, not read as none: none asks for the
@@ -873,6 +892,60 @@ mod test {
 		assert_eq!(payment_id(&json!(42)).unwrap_err().to_string(), "cannot parse the payment id is not text: 42");
 		assert!(payment_id(&json!(["a"])).is_err());
 		assert!(payment_id(&json!({"id": "a"})).is_err());
+	}
+
+	/// web wallet #750: `send`'s `max_fee` is a count of atoms, as text or a
+	/// number, and its `shown` a `send_quote`'s answer; anything else is
+	/// unreadable, refused before the payment is planned, an empty bound
+	/// too (it would lift the bound). A bound of 0, as text or a number, is
+	/// held to: the payment, whose fee is above it, is refused on it. Left
+	/// out or `null`, there is no bound, and the payment is made. (The
+	/// command is run by [`command_of`], as [`run`] runs it after its start,
+	/// whose re-check would hold the fixture's coin back. That a bound is
+	/// held to is `pay`'s test of [`Wallet::send_shown`].)
+	#[test]
+	fn a_sends_bound_is_read_as_atoms_and_what_it_showed_as_a_quote() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, asset, req, asked, dir) = super::super::pay::tests::send_fixture("command-send-bound");
+		let args = |extra: Value| {
+			let mut a = json!({"request": req, "amount": "50000", "asset": asset.to_string()});
+			for (k, v) in extra.as_object().unwrap() {
+				a[k] = v.clone();
+			}
+			a
+		};
+		let cosigned = || asked.lock().unwrap().iter().filter(|p| p.starts_with("/v1/cosign_transfer")).count();
+		assert_eq!(opt_most(&json!("0"), "x").unwrap(), Some(0));
+		assert_eq!(opt_most(&json!(0), "x").unwrap(), Some(0));
+		assert_eq!(opt_most(&json!("1200"), "x").unwrap(), Some(1200));
+		assert_eq!(opt_most(&Value::Null, "x").unwrap(), None);
+		for (extra, said) in [
+			(json!({"max_fee": "-1"}), "cannot parse the most the fee may be: -1"),
+			(json!({"max_fee": "ten"}), "cannot parse the most the fee may be: ten"),
+			(json!({"max_fee": 1.5}), "cannot parse the most the fee may be: 1.5"),
+			(json!({"max_fee": -1}), "cannot parse the most the fee may be: -1"),
+			(json!({"max_fee": true}), "cannot parse the most the fee may be: true"),
+			(json!({"max_fee": ""}), "cannot parse the most the fee may be: empty; leave it out for no bound"),
+			(json!({"max_fee": "  "}), "cannot parse the most the fee may be: empty; leave it out for no bound"),
+			(json!({"shown": "a quote"}), "cannot parse the payment shown: a send_quote's answer, naming its route and fee, not \"a quote\""),
+			(json!({"shown": ""}), "cannot parse the payment shown: a send_quote's answer, naming its route and fee, not \"\""),
+			(json!({"shown": {"fee": "10"}, "max_fee": "10"}),
+				"cannot parse the payment shown: a send_quote's answer, naming its route and fee, not {\"fee\":\"10\"}"),
+		] {
+			let e = command_of(&mut w, "send", &args(extra)).unwrap_err();
+			assert!(matches!(e, Error::Parse(_)), "{:?}", e);
+			assert_eq!(e.to_string(), said);
+		}
+		for bound in [json!("0"), json!(0)] {
+			let e = command_of(&mut w, "send", &args(json!({"max_fee": bound}))).unwrap_err();
+			assert!(matches!(e, Error::Refused(_)), "{:?}", e);
+			assert!(e.to_string().ends_with(&format!(" of asset {}, above the 0 allowed; no payment is signed", asset)), "{}", e);
+		}
+		assert_eq!(cosigned(), 0);
+		let v = command_of(&mut w, "send", &args(json!({"max_fee": Value::Null}))).unwrap();
+		assert_eq!(v["route"], json!("leaf"), "{}", v);
+		assert_eq!(cosigned(), 1);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 
 	#[test]
