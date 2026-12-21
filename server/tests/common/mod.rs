@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+pub mod accumulator;
 pub mod client;
 pub mod db;
 pub mod fake;

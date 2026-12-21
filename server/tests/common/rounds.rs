@@ -10,7 +10,7 @@ use elements::secp256k1_zkp::Keypair;
 use elements::{AssetId, Transaction, Txid};
 use serde_json::{json, Value};
 
-use arca_covenant::{CoinRecord, LeafRecord, MedianTime, ValidLeaf, WalletPolicy};
+use arca_covenant::{CoinRecord, LeafRecord, MedianTime, RelativeTime, ValidLeaf, WalletPolicy};
 use server::server::AssetSection;
 use server::store::RoundState;
 
@@ -23,41 +23,44 @@ pub const VALUE: u64 = 1_000_000;
 /// A server serving X and Y, its wallet paid two coins of X and one of Y,
 /// all final.
 pub async fn start() -> Running {
-	start_tuned(true).await
+	start_tuned(true, None, None).await
 }
 
 /// [`start`] with batches without a sweep, whatever `ARCA_TEST_NO_SWEEP`
-/// says: every round held for its forfeits, as the public testnet runs.
+/// says: every round held for its forfeits, as the public testnet runs, and
+/// what such an operator refuses.
 pub async fn start_held() -> Running {
-	start_config(true, true).await
+	start_tuned(true, Some(false), None).await
 }
 
 /// [`start`] with the operator's unroll at release off, for a test that
 /// follows the sweep of a live coin.
 pub async fn start_sweeping() -> Running {
-	start_tuned(false).await
+	start_tuned(false, Some(true), None).await
 }
 
-async fn start_tuned(unroll_at_release: bool) -> Running {
-	start_config(unroll_at_release, false).await
+/// [`start`] with batches that have a sweep, whatever `ARCA_TEST_NO_SWEEP`
+/// says: for a test of a round broadcast before its forfeits are handed
+/// over, which a round of batches without a sweep never is (it is held until
+/// they are, and `no_sweep.rs` tests what happens when they never come).
+pub async fn start_with_sweep() -> Running {
+	start_tuned(true, Some(true), None).await
 }
 
 /// [`start`] with the operator's depth limit at `limit`.
 #[allow(dead_code)]
 pub async fn start_depth_limit(limit: usize) -> Running {
-	start_full(true, false, Some(limit)).await
+	start_tuned(true, None, Some(limit)).await
 }
 
-async fn start_config(unroll_at_release: bool, no_sweep: bool) -> Running {
-	start_full(unroll_at_release, no_sweep, None).await
-}
-
-async fn start_full(unroll_at_release: bool, no_sweep: bool, depth_limit: Option<usize>) -> Running {
+/// `sweep`: batches with a sweep (`Some(true)`), without (`Some(false)`), or
+/// as `ARCA_TEST_NO_SWEEP` says (`None`).
+async fn start_tuned(unroll_at_release: bool, sweep: Option<bool>, depth_limit: Option<usize>) -> Running {
 	let mut r = Running::start_with(|c, y| {
 		c.assets.push(AssetSection::new(y, MIN_LEAF));
 		c.watcher.unroll_at_release = unroll_at_release;
-		if no_sweep {
-			c.batches.no_sweep = true;
+		if let Some(sweep) = sweep {
+			c.batches.no_sweep = !sweep;
 		}
 		c.depth_limit = depth_limit;
 	}).await;
@@ -177,7 +180,7 @@ pub async fn hand_over_body(r: &Running, id: &[u8; 32], m: &super::client::Made)
 	for h in &m.coins {
 		let mut bases = vec![];
 		server::coins::bases(&r.server.store, &h.record, &mut bases).await.unwrap();
-		let old = h.record.resolve(&bases, &r.policy()).unwrap();
+		let old = h.record.resolve(&bases, &with_test_delays(r, r.policy())).unwrap();
 		let input = st["inputs"].as_array().unwrap().iter().find(|i| i["leaf_id"] == json!(h.id.to_string())).unwrap();
 		let margin: u64 = input["margin"].as_str().unwrap().parse().unwrap();
 		// A participation with no leaf of its own (a distribution's payer)
@@ -231,7 +234,22 @@ pub async fn advance_mtp(r: &Running, seconds: u32) {
 
 /// A wallet's acceptance policy at the chain's tip.
 pub fn accept_policy(r: &Running) -> WalletPolicy {
-	WalletPolicy::new(r.chain, xonly(&r.s), mtp(r))
+	with_test_delays(r, WalletPolicy::new(r.chain, xonly(&r.s), mtp(r)))
+}
+
+/// `policy` widened to the exit-delay bounds the test set for its
+/// operator, where it set them: a wallet reading them from `info` accepts the
+/// leaves they make, and still those made before under `policy`'s (a test
+/// that changes the bounds on a running operator holds both).
+pub fn with_test_delays(r: &Running, policy: WalletPolicy) -> WalletPolicy {
+	match r.config.exit_delay_units {
+		Some((min, max)) => WalletPolicy {
+			min_exit_delay: RelativeTime::from_units(min).unwrap().min(policy.min_exit_delay),
+			max_exit_delay: RelativeTime::from_units(max).unwrap().max(policy.max_exit_delay),
+			..policy
+		},
+		None => policy,
+	}
 }
 
 /// The status of participation `id`.

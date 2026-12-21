@@ -1554,6 +1554,20 @@ pub struct Rounds {
 	/// ([`crate::forfeits::Forfeits::fill_unsigned`]), and every release of
 	/// the round waits for it.
 	fill_due: Arc<tokio::sync::Notify>,
+	/// How long the latest passes over the rounds and builds took
+	/// ([`Rounds::pass_seconds`]).
+	pass_times: std::sync::Mutex<std::collections::VecDeque<Duration>>,
+}
+
+/// How many of the latest passes and builds [`Rounds::pass_seconds`] keeps.
+const PASSES_KEPT: usize = 64;
+
+/// [`Rounds::pass_seconds`] for the longest pass `longest` and the chain poll
+/// `poll`, in whole seconds, between 1 and `u32::MAX`: their sum saturates,
+/// so no duration set however far out (a poll interval of `Duration::MAX`,
+/// say) panics.
+fn pass_seconds(longest: Duration, poll: Duration) -> u32 {
+	longest.saturating_add(poll).as_secs_f64().ceil().clamp(1.0, u32::MAX as f64) as u32
 }
 
 /// A batch a round builds: its asset, its leaves (each a participation's
@@ -1662,6 +1676,7 @@ pub const SLOW_STEP: Duration = Duration::from_secs(2);
 /// Times the parts of one step of the rounds, for its `slow` line
 /// ([`SLOW_STEP`]).
 pub struct Laps {
+	area: &'static str,
 	what: String,
 	start: std::time::Instant,
 	last: std::time::Instant,
@@ -1670,8 +1685,14 @@ pub struct Laps {
 
 impl Laps {
 	pub fn start(what: impl Into<String>) -> Laps {
+		Laps::start_in("rounds", what)
+	}
+
+	/// [`Laps::start`] for a step of another part of the server, whose lines
+	/// start with `area` (`watcher: slow pass: …`).
+	pub fn start_in(area: &'static str, what: impl Into<String>) -> Laps {
 		let now = std::time::Instant::now();
-		Laps { what: what.into(), start: now, last: now, parts: vec![] }
+		Laps { area, what: what.into(), start: now, last: now, parts: vec![] }
 	}
 
 	/// Ends the part `part`, which ran since the last part ended.
@@ -1691,9 +1712,9 @@ impl Laps {
 				.collect::<Vec<_>>().join(", ")
 		};
 		if took > SLOW_STEP {
-			log::info!("rounds: slow {}: {} ms ({})", self.what, took.as_millis(), parts());
+			log::info!("{}: slow {}: {} ms ({})", self.area, self.what, took.as_millis(), parts());
 		} else if log::log_enabled!(log::Level::Debug) {
-			log::debug!("rounds: took {}: {} ms ({})", self.what, took.as_millis(), parts());
+			log::debug!("{}: took {}: {} ms ({})", self.area, self.what, took.as_millis(), parts());
 		}
 		took
 	}
@@ -1729,7 +1750,8 @@ impl Rounds {
 		Arc::new(Rounds { store, finality, params, wallet, nursery, signer, config, running: Mutex::new(()), voiding: Mutex::new(()),
 			going_out: Mutex::new(()), releasing: Mutex::new(()), fundable_seen: Mutex::new(None), in_flight_seen: Mutex::new(None),
 			holders: Mutex::new(Default::default()), active, wake: tokio::sync::Notify::new(), release_wake: tokio::sync::Notify::new(),
-			releases: crate::watcher::Releases::new(), fill_due: Arc::new(tokio::sync::Notify::new()) })
+			releases: crate::watcher::Releases::new(), fill_due: Arc::new(tokio::sync::Notify::new()),
+			pass_times: std::sync::Mutex::new(Default::default()) })
 	}
 
 	/// Rung when a round held for its forfeits that spends only the operator
@@ -2175,9 +2197,38 @@ impl Rounds {
 	/// refusing it) holds back no other's; its error is logged and returned
 	/// beside the rounds built.
 	pub async fn run_rounds(&self) -> Result<(Vec<Built>, Vec<(AssetId, RoundError)>), RoundError> {
+		let started = std::time::Instant::now();
+		let r = self.run_rounds_reading_once().await;
+		self.took(started.elapsed());
+		r
+	}
+
+	fn took(&self, d: Duration) {
+		let mut t = self.pass_times.lock().unwrap_or_else(|e| e.into_inner());
+		t.push_back(d);
+		while t.len() > PASSES_KEPT {
+			t.pop_front();
+		}
+	}
+
+	/// The most seconds one pass over the rounds or one build of them takes,
+	/// as the operator measures its latest ones, and a chain poll: how long a
+	/// release that comes due may wait on a pass under way and the poll that
+	/// starts the next (`info.fills.round_pass_seconds`). At least 1.
+	pub fn pass_seconds(&self) -> u32 {
+		let longest = self.pass_times.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().max().unwrap_or_default();
+		pass_seconds(longest, self.finality.config().poll_interval)
+	}
+
+	/// [`Self::run_rounds`], untimed. Its rounds share one read of what is in
+	/// flight ([`InFlightPassCache`]), read again only for the assets of a
+	/// round recorded since.
+	async fn run_rounds_reading_once(&self) -> Result<(Vec<Built>, Vec<(AssetId, RoundError)>), RoundError> {
 		let mut built = vec![];
 		let mut failed = vec![];
 		let mut laps = Laps::start("run_rounds");
+		self.store.keep_open(&[crate::store::open::Pass::Flight]).await?;
+		laps.lap("open items");
 		let mut cap_cache = InFlightPassCache::new();
 		self.plans_due().await?;
 		laps.lap("plans");
@@ -4066,7 +4117,7 @@ impl Rounds {
 		laps.lap("expire");
 		self.void_overdue().await?;
 		laps.lap("void overdue");
-		laps.done();
+		self.took(laps.done());
 		Ok(())
 	}
 
@@ -5364,6 +5415,18 @@ async fn run_loop<R: RoundRunner, C: Clock>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The seconds a pass and a poll take: rounded up, at least 1, and at
+	/// most `u32::MAX` however long either is, with no overflow.
+	#[test]
+	fn pass_seconds_round_up_and_saturate() {
+		assert_eq!(pass_seconds(Duration::ZERO, Duration::ZERO), 1);
+		assert_eq!(pass_seconds(Duration::from_millis(1_200), Duration::from_millis(200)), 2);
+		assert_eq!(pass_seconds(Duration::from_secs(3), Duration::from_secs(2)), 5);
+		assert_eq!(pass_seconds(Duration::MAX, Duration::from_millis(200)), u32::MAX);
+		assert_eq!(pass_seconds(Duration::from_secs(1), Duration::MAX), u32::MAX);
+		assert_eq!(pass_seconds(Duration::MAX, Duration::MAX), u32::MAX);
+	}
 
 	/// The cap's judgement on its own: one asset X, coins of 10, a cap of 15.
 	mod cap {

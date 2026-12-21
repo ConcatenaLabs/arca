@@ -337,6 +337,31 @@ async fn the_rewrite_after_a_restore_runs_without_the_statement_limit() {
 	drop(lock);
 }
 
+/// A pass's log of open items is checked against the whole history at its
+/// first fill and at each recount ([`Store::recount_open`]): that reads the
+/// whole history by design, so it runs without the statement limit, or a
+/// long history would fail the fill every pass waits on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_recount_of_a_pass_runs_without_the_statement_limit() {
+	let db = TestDb::new().await;
+	let limit = Duration::from_secs(1);
+	let store = Store::connect_with(&db.url, PoolSettings { size: 2, wait: Duration::from_secs(5), statement_timeout: limit, mailbox_reads: 0 })
+		.await.unwrap();
+	// The whole statement of the in-flight pass, held past the limit by a
+	// lock on the first table it reads.
+	let lock = locked(&db.url, "participation_input").await;
+	let s = store.clone();
+	let recount = tokio::spawn(async move { s.recount_open(server::store::open::Pass::Flight).await });
+	tokio::time::sleep(limit + Duration::from_millis(1500)).await;
+	assert!(!recount.is_finished(), "the recount is not cut off at the statement limit");
+	drop(lock);
+	assert_eq!(recount.await.unwrap().expect("the recount runs to its end"), (0, 0), "nothing in flight, nothing logged");
+	// The limit still holds for the statements after it.
+	let lock = locked(&db.url, "batch").await;
+	assert!(store.pool_flow().await.is_err());
+	drop(lock);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_statement_over_the_limit_is_cancelled() {
 	let db = TestDb::new().await;

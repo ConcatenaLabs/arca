@@ -100,6 +100,7 @@ async fn a_coins_dates_follow_its_board_into_another_block() {
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
+	r.wait("the board to be credited again", || a.ok(&["boards"]).as_array().unwrap().iter().all(|b| b["server"]["state"] == "credited")).await;
 	let (again_block, again_time) = block_of(&r, &board).expect("the board mined again");
 	assert_ne!(again_block, first_block);
 	assert!(again_time >= first_time + 3_600, "the new block is an hour later: {} then {}", first_time, again_time);

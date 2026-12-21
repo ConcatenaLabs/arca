@@ -58,8 +58,10 @@ pub struct PoolSettings {
 	/// ([`crate::store::StoreError::Busy`]).
 	pub wait: Duration,
 	/// The longest a statement may run before PostgreSQL cancels it
-	/// (`statement_timeout`); zero for no limit. Migrations and the start-up
-	/// rewrite after a restore run without one. A COMMIT waiting for a
+	/// (`statement_timeout`); zero for no limit. Migrations, the start-up
+	/// rewrite after a restore, and the check of a pass's log of open items
+	/// against the whole history ([`crate::store::Store::recount_open`]) run
+	/// without one. A COMMIT waiting for a
 	/// synchronous standby is not a statement running: the limit never ends
 	/// that wait.
 	pub statement_timeout: Duration,

@@ -67,6 +67,7 @@ mod lightning;
 mod locks;
 mod mailbox;
 mod nursery;
+pub mod open;
 mod orders;
 mod owed;
 mod participations;
@@ -171,6 +172,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
 	(50, include_str!("../../schema/V50__swap_lock.sql")),
 	(51, include_str!("../../schema/V51__resting_order_refresh.sql")),
 	(52, include_str!("../../schema/V52__early_lightning_preimage.sql")),
+	(53, include_str!("../../schema/V53__pass_reads.sql")),
 ];
 
 /// A rebindable message the server asks the signer to sign, recorded before
@@ -468,6 +470,9 @@ pub struct Store {
 	/// Striped locks serialising RECLAIM-D step checks with transfer and fill
 	/// recording for the same lowest node.
 	node_step_locks: Arc<crate::delegations::NodeStepLocks>,
+	/// Where the logs of the passes over the whole history stand in this
+	/// process ([`open`]).
+	open: std::sync::Arc<std::sync::Mutex<open::OpenState>>,
 }
 
 /// A connection taken for reads from one snapshot ([`Store::reader`]).
@@ -606,6 +611,7 @@ impl Store {
 			mailbox_counters,
 			head_seen: Default::default(),
 			node_step_locks: Arc::new(crate::delegations::NodeStepLocks::new()),
+			open: Default::default(),
 		};
 		store.migrate().await?;
 		Ok(store)
