@@ -23,13 +23,20 @@ pub const VALUE: u64 = 1_000_000;
 /// A server serving X and Y, its wallet paid two coins of X and one of Y,
 /// all final.
 pub async fn start() -> Running {
-	start_tuned(true, None).await
+	start_tuned(true, None, None).await
+}
+
+/// [`start`] with batches without a sweep, whatever `ARCA_TEST_NO_SWEEP`
+/// says: every round held for its forfeits, as the public testnet runs, and
+/// what such an operator refuses.
+pub async fn start_held() -> Running {
+	start_tuned(true, Some(false), None).await
 }
 
 /// [`start`] with the operator's unroll at release off, for a test that
 /// follows the sweep of a live coin.
 pub async fn start_sweeping() -> Running {
-	start_tuned(false, Some(true)).await
+	start_tuned(false, Some(true), None).await
 }
 
 /// [`start`] with batches that have a sweep, whatever `ARCA_TEST_NO_SWEEP`
@@ -37,24 +44,25 @@ pub async fn start_sweeping() -> Running {
 /// over, which a round of batches without a sweep never is (it is held until
 /// they are, and `no_sweep.rs` tests what happens when they never come).
 pub async fn start_with_sweep() -> Running {
-	start_tuned(true, Some(true)).await
+	start_tuned(true, Some(true), None).await
 }
 
-/// [`start`] with batches without a sweep, whatever `ARCA_TEST_NO_SWEEP`
-/// says: for a test of what such an operator refuses.
-pub async fn start_without_sweep() -> Running {
-	start_tuned(true, Some(false)).await
+/// [`start`] with the operator's depth limit at `limit`.
+#[allow(dead_code)]
+pub async fn start_depth_limit(limit: usize) -> Running {
+	start_tuned(true, None, Some(limit)).await
 }
 
 /// `sweep`: batches with a sweep (`Some(true)`), without (`Some(false)`), or
 /// as `ARCA_TEST_NO_SWEEP` says (`None`).
-async fn start_tuned(unroll_at_release: bool, sweep: Option<bool>) -> Running {
+async fn start_tuned(unroll_at_release: bool, sweep: Option<bool>, depth_limit: Option<usize>) -> Running {
 	let mut r = Running::start_with(|c, y| {
 		c.assets.push(AssetSection::new(y, MIN_LEAF));
 		c.watcher.unroll_at_release = unroll_at_release;
 		if let Some(sweep) = sweep {
 			c.batches.no_sweep = !sweep;
 		}
+		c.depth_limit = depth_limit;
 	}).await;
 	let (x, y) = (r.x, r.y);
 	r.fund_wallet_in(x, 50_000_000).await;
@@ -126,6 +134,15 @@ pub async fn hand_over_held(r: &Running, round_txid: &Txid) -> usize {
 
 /// [`hand_over_held`] for one participation `id`, made of `m`.
 pub async fn hand_over(r: &Running, id: &[u8; 32], m: &super::client::Made) -> Value {
+	let body = hand_over_body(r, id, m).await;
+	let done = r.http.post("forfeit_leaves", &body).ok();
+	assert!(done.get("preimage").is_none(), "no preimage before the round is broadcast: {}", done);
+	done
+}
+
+/// The `forfeit_leaves` request [`hand_over`] makes for participation `id`,
+/// made of `m`, in a round held unbroadcast: built as a wallet builds it.
+pub async fn hand_over_body(r: &Running, id: &[u8; 32], m: &super::client::Made) -> Value {
 	use super::client::{auths_json, forfeit_sig, hex, unhex};
 	let st = status(r, id);
 	let round: Transaction = elements::encode::deserialize(&unhex(st["round"]["tx"].as_str().unwrap_or_else(|| panic!("the held round's transaction: {}", st)))).unwrap();
@@ -179,9 +196,7 @@ pub async fn hand_over(r: &Running, id: &[u8; 32], m: &super::client::Made) -> V
 		};
 		forfeits.push(json!({"leaf_id": h.id.to_string(), "signature": forfeit_sig(&f, &h.key)}));
 	}
-	let done = r.http.post("forfeit_leaves", &json!({"participation_id": hex(id), "forfeits": forfeits, "leaves": leaves})).ok();
-	assert!(done.get("preimage").is_none(), "no preimage before the round is broadcast: {}", done);
-	done
+	json!({"participation_id": hex(id), "forfeits": forfeits, "leaves": leaves})
 }
 
 /// Waits until the server has the round `round_txid` in `state`.

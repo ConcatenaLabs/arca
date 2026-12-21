@@ -6,8 +6,11 @@
 //! (every coin it gives up, every output it wants and every fee it pays),
 //! so the round builder never mixes assets, and one asset's round that
 //! cannot be built (its pool short, the node refusing it) holds back no
-//! other's. At each round interval the runner builds a round for every asset
-//! whose participations wait ([`Rounds::run_rounds`]): it gathers that
+//! other's. With `round_interval_seconds` above 0, the runner builds a round
+//! for every asset whose participations wait ([`Rounds::run_rounds`]) right
+//! after a block becomes final, keeping at least `round_interval_seconds`
+//! between builds and falling back to a timer after a bounded grace when no
+//! block becomes final: it gathers that
 //! asset's pending participations whose earliest round time has come,
 //! checks their coins again, takes those the operator's wallet can fund
 //! (what the round pays for them, the batch output with its reserves and
@@ -40,8 +43,11 @@
 //! issues the round's connector asset, then change per asset and the one fee
 //! output. A round of refreshes spends the operator's own coins and nothing
 //! else: it takes no input of a third party, which could be spent elsewhere
-//! and keep the round from returning after a rollback. Only a round of its
-//! own that fills on-chain orders (below) spends one. A round has
+//! and keep the round from returning after a rollback. Two kinds of round
+//! spend one: a round of its own that fills on-chain orders (below), and a
+//! round that mints an issuer-operated asset, whose input 0 is the asset's
+//! mint limiter coin, which the limiter's `arm` path spends with the cold
+//! key's signature alone. A round has
 //! `nLockTime` 0 and final inputs, and is kept byte for byte, so the nursery
 //! broadcasts it again unchanged after a rollback and it returns with its
 //! txid, every forfeit signed for it still good.
@@ -252,9 +258,9 @@
 //! round was handed over: a round whose order another transaction took is
 //! retired as lost, like any round another transaction took an input of
 //! ([`Rounds::retire`]). The signer is asked for its half of a take's
-//! forfeit only once the node holds the round, in its mempool or a block
+//! forfeit only once the round is final
 //! ([`crate::forfeits::Forfeits::fill_unsigned`]), so a forfeit for a round
-//! that never reached the chain is never whole. And a round dropped
+//! that never reached finality is never whole. And a round dropped
 //! unbroadcast dies on the chain: one of its own coins is spent at once in a
 //! transaction of the wallet's ([`Rounds::void_on_chain`]), done again at
 //! each pass until one is under way, so the round can never confirm, whoever
@@ -266,14 +272,14 @@
 //! a wallet, or a mirror, rebuilds every script of the tree and checks it
 //! against the round transaction from that alone.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use elements::encode::{deserialize, serialize};
 use elements::hashes::Hash;
-use elements::{AssetId, OutPoint, Transaction, Txid};
-use tokio::sync::Mutex;
+use elements::{AssetId, BlockHash, OutPoint, Transaction, Txid};
+use tokio::sync::{broadcast, Mutex};
 
 use arca_covenant::encode::Encoding;
 use arca_covenant::spend::FeeSource;
@@ -310,9 +316,9 @@ use crate::fees;
 use crate::nursery::{Nursery, NurseryKind};
 use crate::params::Params;
 use crate::store::{
-	BatchRow, FillRow, LeafKind, LeafState, MintRow, NewBatch, NewBatchLeaf, NewCoin, NewOffboard, NewRerun, NewRound, NewRoundFill, NewScript, NewTreeScript,
-	ParticipationRow, NurseryState, ParticipationState, RoundRow, RoundState, ScriptKind, Store, StoreError, StoredReserve, TreeScriptKind,
-	WalletCoin, WantedKind,
+	BatchRow, FillRow, InFlightSlot, LeafKind, LeafState, MintRow, NewBatch, NewBatchLeaf, NewCoin, NewOffboard, NewRerun, NewRound, NewRoundFill,
+	NewScript, NewTreeScript, ParticipationRow, NurseryState, ParticipationState, RoundRow, RoundState, ScriptKind, Store, StoreError, StoredReserve,
+	TreeScriptKind, WalletCoin, WantedKind,
 };
 use crate::participations::{order_on_chain, outpoint_text, refund_too_soon, ParticipationError};
 use crate::signer::SignerClient;
@@ -363,29 +369,51 @@ pub struct RoundConfig {
 	pub no_sweep: bool,
 }
 
-/// The lowest nodes of the batch leaves a coin rests on: its own, or each up
-/// its lineage of reassignments; `None` when it rests on an accumulator
-/// batch, which has none (so no refresh of it completes a node).
-fn lowest_nodes(record: &CoinRecord) -> Option<Vec<[u8; 32]>> {
+/// The lowest nodes of the batch leaves a coin rests on, each paired with its
+/// batch leaf's asset: its own, or each up its lineage of reassignments and
+/// order fills; `None` when it rests on an accumulator batch, which has none
+/// (so no refresh of it completes a node).
+fn lowest_nodes_with_assets(record: &CoinRecord) -> Option<Vec<([u8; 32], AssetId)>> {
 	match record {
-		CoinRecord::Leaf { record, .. } => Some(record.branch().ok().and_then(|b| b.nodes.last().map(|n| n.children_hash())).into_iter().collect()),
+		CoinRecord::Leaf { record, .. } => Some(
+			record.branch().ok()
+				.and_then(|b| b.nodes.last().map(|n| (n.children_hash(), record.asset)))
+				.into_iter().collect(),
+		),
 		CoinRecord::Accumulator { .. } => None,
 		CoinRecord::Board(_) => Some(vec![]),
 		_ => {
 			let mut out = vec![];
 			for p in record.parents() {
-				out.extend(lowest_nodes(p)?);
+				out.extend(lowest_nodes_with_assets(p)?);
 			}
 			Some(out)
 		},
 	}
 }
 
-/// The children hash of the lowest node above a batch leaf, from its leaf
-/// record; `None` for an accumulator batch's leaf.
-fn lowest_of(record: &[u8]) -> Option<[u8; 32]> {
-	arca_covenant::LeafRecord::from_bytes(record).ok().and_then(|r| r.branch().ok()).and_then(|b| b.nodes.last().map(|n| n.children_hash()))
+/// The lowest nodes of the batch leaves a coin rests on: its own, or each up
+/// its lineage of reassignments; `None` when it rests on an accumulator
+/// batch, which has none (so no refresh of it completes a node).
+fn lowest_nodes(record: &CoinRecord) -> Option<Vec<[u8; 32]>> {
+	lowest_nodes_with_assets(record).map(|v| v.into_iter().map(|(h, _)| h).collect())
 }
+
+/// Records every lowest node hash and batch leaf asset of `record` into
+/// `relevant` and `query_assets` so cross-asset ancestors (e.g. from off-chain
+/// order fills or multi-asset transfers) stay visible in [`InFlightPassCache`].
+fn collect_relevant_nodes(
+	record: &CoinRecord,
+	relevant: &mut HashSet<[u8; 32]>,
+	query_assets: &mut BTreeSet<AssetId>,
+) {
+	for (h, a) in lowest_nodes_with_assets(record).unwrap_or_default() {
+		relevant.insert(h);
+		query_assets.insert(a);
+	}
+}
+
+use crate::delegations::lowest_of;
 
 /// Of the coins `leaf_ids`, the ones that keep a lowest node's fronted value
 /// from coming back, and nothing else does: each coin rests on the node,
@@ -405,13 +433,30 @@ fn lowest_of(record: &[u8]) -> Option<[u8; 32]> {
 /// those coins is at hand, and to none while a holder is away.
 pub async fn holding_back(store: &Store, leaf_ids: &[[u8; 32]], active: &ActiveCoins) -> Result<Vec<([u8; 32], u64)>, StoreError> {
 	let asked: HashSet<[u8; 32]> = leaf_ids.iter().copied().collect();
+	// Everything the walks below read, read ahead in a few statements from
+	// one snapshot of the store: the batch leaves under the coins asked
+	// after, the rounds and batches of their nodes, then the coins those
+	// nodes' slots became, a step of reassignments at a time, as far as
+	// each node's walk can follow ([`HoldingReads`]).
+	let mut reader = store.reader().await?;
+	let snapshot = reader.snapshot().await?;
+	let under = snapshot.batch_leaves_under(leaf_ids).await?;
+	let mut lowest: HashMap<[u8; 32], Option<[u8; 32]>> = HashMap::new();
+	for (_, bl) in &under {
+		lowest.entry(bl.leaf_id).or_insert_with(|| lowest_of(&bl.record));
+	}
+	let ahead = HoldingReads::read(&snapshot, &under, &mut lowest).await?;
+	// Keep ownership checks and cache misses in this read-only transaction too.
+	// Its RAII guard rolls back on errors or cancellation; no session settings change.
+	let reads = crate::delegations::Reads::snapshot(store, &ahead.coins, &snapshot);
+	let mut served: HashMap<Vec<[u8; 32]>, bool> = HashMap::new();
 	let mut nodes: BTreeMap<[u8; 32], Option<(Vec<[u8; 32]>, u64)>> = BTreeMap::new();
 	let mut seen: HashSet<([u8; 32], [u8; 32])> = HashSet::new();
 	let mut back: BTreeMap<[u8; 32], u64> = BTreeMap::new();
-	for (id, bl) in store.batch_leaves_under(leaf_ids).await? {
-		let Some(h) = lowest_of(&bl.record) else { continue };
+	for (id, bl) in under {
+		let Some(h) = lowest[&bl.leaf_id] else { continue };
 		if !nodes.contains_key(&h) {
-			let held = held_back_by(store, &bl, h, leaf_ids, &asked, active).await?;
+			let held = held_back_by(&snapshot, reads, &ahead, &lowest, &bl, h, leaf_ids, &asked, active, &mut served).await?;
 			nodes.insert(h, held);
 		}
 		if let Some(Some((waits, b))) = nodes.get(&h) {
@@ -420,34 +465,162 @@ pub async fn holding_back(store: &Store, leaf_ids: &[[u8; 32]], active: &ActiveC
 			}
 		}
 	}
+	snapshot.end().await?;
 	Ok(leaf_ids.iter().filter_map(|id| back.get(id).map(|b| (*id, *b))).collect())
+}
+
+/// What [`holding_back`] reads, read ahead of its walks from one snapshot
+/// of the store: the rounds of the batch leaves under the coins asked after,
+/// the batches (with their leaves) of the broadcast or final ones among them,
+/// and the rows of the coins the slots of those batches' lowest nodes became
+/// ([`crate::store::CoinReads`]), each step's statements sent together.
+///
+/// A step follows only what a node's walk can follow
+/// ([`crate::delegations::steps_from`]): a coin no order resting again,
+/// spent by the reassignment its delegation names; and no more coins for a
+/// node, its slots included, than its walk can read
+/// ([`crate::delegations::WALK_READS`], the steps of
+/// [`arca_covenant::node::RECLAIM_STEPS`] being shared by the node's slots).
+/// So a read ahead never costs more rows than the walks would read
+/// themselves, however large a lineage below a node grows. A read of 64
+/// coins costs some ten statements on one connection, where a statement for
+/// each step of each walk, each on a connection of its own, cost several
+/// hundred. A row a walk needs and that is not here is read by the walk
+/// itself, so the answer never depends on what was read ahead; and every
+/// row, including a fallback read, is of the one snapshot, so a write committed while it
+/// reads (a round ending, a delegation signed) is seen whole or not at all.
+struct HoldingReads {
+	rounds: HashMap<i64, crate::store::RoundRow>,
+	batches: HashMap<(i64, u32), (crate::store::BatchRow, Vec<crate::store::BatchLeafRow>)>,
+	coins: crate::store::CoinReads,
+}
+
+trait HoldingSource {
+	async fn rounds(&self, round_ids: &[i64]) -> Result<Vec<crate::store::RoundRow>, StoreError>;
+	async fn batches(&self, outputs: &[(i64, u32)]) -> Result<Vec<(crate::store::BatchRow, Vec<crate::store::BatchLeafRow>)>, StoreError>;
+	async fn coin_reads(&self, ids: &[[u8; 32]]) -> Result<crate::store::CoinReads, StoreError>;
+}
+
+impl HoldingSource for crate::store::Snapshot<'_> {
+	async fn rounds(&self, round_ids: &[i64]) -> Result<Vec<crate::store::RoundRow>, StoreError> {
+		self.rounds(round_ids).await
+	}
+
+	async fn batches(&self, outputs: &[(i64, u32)]) -> Result<Vec<(crate::store::BatchRow, Vec<crate::store::BatchLeafRow>)>, StoreError> {
+		self.batches(outputs).await
+	}
+
+	async fn coin_reads(&self, ids: &[[u8; 32]]) -> Result<crate::store::CoinReads, StoreError> {
+		self.coin_reads(ids).await
+	}
+}
+
+impl HoldingReads {
+	async fn read(snapshot: &crate::store::Snapshot<'_>, under: &[([u8; 32], crate::store::BatchLeafRow)],
+		lowest: &mut HashMap<[u8; 32], Option<[u8; 32]>>)
+		-> Result<HoldingReads, StoreError>
+	{
+		Self::read_from(snapshot, under, lowest).await
+	}
+
+	async fn read_from(snapshot: &impl HoldingSource, under: &[([u8; 32], crate::store::BatchLeafRow)],
+		lowest: &mut HashMap<[u8; 32], Option<[u8; 32]>>)
+		-> Result<HoldingReads, StoreError>
+	{
+		use crate::delegations::{steps_from, WALK_READS};
+		let round_ids: Vec<i64> = under.iter().map(|(_, bl)| bl.round_id).collect::<BTreeSet<_>>().into_iter().collect();
+		let rounds: HashMap<i64, crate::store::RoundRow> = if round_ids.is_empty() {
+			HashMap::new()
+		} else {
+			snapshot.rounds(&round_ids).await?.into_iter().map(|r| (r.round_id, r)).collect()
+		};
+		// Read the rounds first, then only the batches of rounds broadcast or
+		// final: a walk stops at any other round before reading its batch.
+		let outputs: Vec<(i64, u32)> = under.iter()
+			.filter(|(_, bl)| lowest.get(&bl.leaf_id).is_some_and(Option::is_some))
+			.filter(|(_, bl)| rounds.get(&bl.round_id).is_some_and(|r| matches!(r.state, RoundState::Broadcast | RoundState::Final)))
+			.map(|(_, bl)| (bl.round_id, bl.vout)).collect::<BTreeSet<_>>().into_iter().collect();
+		let batches: HashMap<(i64, u32), _> = if outputs.is_empty() {
+			HashMap::new()
+		} else {
+			snapshot.batches(&outputs).await?.into_iter().map(|(b, l)| ((b.round_id, b.vout), (b, l))).collect()
+		};
+		// Every slot of every node a walk may start from: the leaves of the
+		// batches read (already only broadcast or final rounds) whose lowest
+		// node is one under a coin asked after. `next` holds each coin to read
+		// at the next step with the nodes whose walks may reach it, `given` the
+		// coins each node's walks have been given so far, slots included.
+		let starting: HashSet<[u8; 32]> = under.iter()
+			.filter(|(_, bl)| rounds.get(&bl.round_id).is_some_and(|r| matches!(r.state, RoundState::Broadcast | RoundState::Final)))
+			.filter_map(|(_, bl)| lowest[&bl.leaf_id]).collect();
+		let mut next: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
+		let mut given: HashMap<[u8; 32], usize> = HashMap::new();
+		for (_, leaves) in batches.values() {
+			for l in leaves {
+				let h = *lowest.entry(l.leaf_id).or_insert_with(|| lowest_of(&l.record));
+				if let Some(h) = h.filter(|h| starting.contains(h)) {
+					next.entry(l.leaf_id).or_default().insert(h);
+					*given.entry(h).or_default() += 1;
+				}
+			}
+		}
+		let mut coins = crate::store::CoinReads::default();
+		while !next.is_empty() {
+			let unread: Vec<[u8; 32]> = next.keys().filter(|c| !coins.has(c)).copied().collect();
+			if !unread.is_empty() {
+				coins.extend(snapshot.coin_reads(&unread).await?);
+			}
+			let mut after: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
+			for (c, nodes) in &next {
+				let Some(steps) = steps_from(&coins, c) else { continue };
+				for h in nodes {
+					// Past what the node's walk can read, its walk reads
+					// the rest itself, and stops there.
+					let n = given.entry(*h).or_default();
+					if *n + steps.len() > WALK_READS {
+						continue;
+					}
+					*n += steps.len();
+					for s in &steps {
+						after.entry(*s).or_default().insert(*h);
+					}
+				}
+			}
+			next = after;
+		}
+		Ok(HoldingReads { rounds, batches, coins })
+	}
 }
 
 /// Of node `h` of `bl`'s batch, the coins it still waits on and what it holds
 /// beyond them, when those are all among `asked` and it holds something
-/// more ([`holding_back`]).
-async fn held_back_by(store: &Store, bl: &crate::store::BatchLeafRow, h: [u8; 32], leaf_ids: &[[u8; 32]], asked: &HashSet<[u8; 32]>,
-	active: &ActiveCoins)
+/// more ([`holding_back`]). Reads by `reads` and from `ahead`, each round,
+/// batch and coin as the store holds it.
+#[allow(clippy::too_many_arguments)]
+async fn held_back_by(store: &crate::store::Snapshot<'_>, reads: crate::delegations::Reads<'_>, ahead: &HoldingReads,
+	lowest: &HashMap<[u8; 32], Option<[u8; 32]>>, bl: &crate::store::BatchLeafRow, h: [u8; 32], leaf_ids: &[[u8; 32]],
+	asked: &HashSet<[u8; 32]>, active: &ActiveCoins, served: &mut HashMap<Vec<[u8; 32]>, bool>)
 	-> Result<Option<(Vec<[u8; 32]>, u64)>, StoreError>
 {
-	let Some(round) = store.round(bl.round_id).await? else { return Ok(None) };
+	let Some(round) = ahead.rounds.get(&bl.round_id) else { return Ok(None) };
 	if !matches!(round.state, RoundState::Broadcast | RoundState::Final) {
 		return Ok(None);
 	}
-	let Some((batch, leaves)) = store.batch(&round.txid, bl.vout).await? else { return Ok(None) };
-	let slots: Vec<&crate::store::BatchLeafRow> = leaves.iter().filter(|l| lowest_of(&l.record) == Some(h)).collect();
+	let Some((batch, leaves)) = ahead.batches.get(&(bl.round_id, bl.vout)) else { return Ok(None) };
+	let slots: Vec<&crate::store::BatchLeafRow> = leaves.iter()
+		.filter(|l| lowest.get(&l.leaf_id).copied().unwrap_or_else(|| lowest_of(&l.record)) == Some(h)).collect();
 	let ids: Vec<[u8; 32]> = slots.iter().map(|l| l.leaf_id).collect();
-	if !crate::delegations::can_complete(store, &ids, h).await? {
+	if !crate::delegations::can_complete_with(reads, &ids, h).await? {
 		return Ok(None);
 	}
 	let (mut value, mut waits) = (0u64, vec![]);
 	for l in slots {
 		value = value.saturating_add(l.value);
-		let Some(w) = crate::delegations::waiting_on(store, l.leaf_id, h, batch.delegated_reclaim, arca_covenant::node::RECLAIM_STEPS).await? else {
+		let Some(w) = crate::delegations::waiting_on_with(reads, l.leaf_id, h, batch.delegated_reclaim, arca_covenant::node::RECLAIM_STEPS).await? else {
 			return Ok(None);
 		};
 		for c in w {
-			if !asked.contains(&c) && !at_hand(store, active, &c, leaf_ids).await? {
+			if !asked.contains(&c) && !at_hand(store, active, &c, leaf_ids, served).await? {
 				return Ok(None);
 			}
 			if !waits.contains(&c) {
@@ -457,7 +630,11 @@ async fn held_back_by(store: &Store, bl: &crate::store::BatchLeafRow, h: [u8; 32
 	}
 	let mut waited = 0u64;
 	for c in &waits {
-		waited = waited.saturating_add(store.leaf(c).await?.map_or(0, |l| l.value));
+		let leaf = match ahead.coins.leaf(c) {
+			Some(l) => l?,
+			None => store.leaf(c).await?,
+		};
+		waited = waited.saturating_add(leaf.map_or(0, |l| l.value));
 	}
 	let back = value.saturating_sub(waited);
 	Ok((!waits.is_empty() && back > 0).then_some((waits, back)))
@@ -513,9 +690,20 @@ impl ActiveCoins {
 /// coins `asked` is served to. A coin marked by the asker's own keys does not
 /// count: one holder's coins of a node are named, and refreshed for no fee,
 /// together, never one without the other.
-async fn at_hand(store: &Store, active: &ActiveCoins, c: &[u8; 32], asked: &[[u8; 32]]) -> Result<bool, StoreError> {
+/// `served` keeps the answer for each set of keys, `asked` being the same
+/// throughout one read.
+async fn at_hand(store: &crate::store::Snapshot<'_>, active: &ActiveCoins, c: &[u8; 32], asked: &[[u8; 32]], served: &mut HashMap<Vec<[u8; 32]>, bool>)
+	-> Result<bool, StoreError>
+{
 	match active.keys_of(c) {
-		Some(keys) => Ok(store.served_among(&keys, asked).await?.is_empty()),
+		Some(keys) => {
+			if let Some(none) = served.get(&keys) {
+				return Ok(*none);
+			}
+			let none = store.served_among(&keys, asked).await?.is_empty();
+			served.insert(keys, none);
+			Ok(none)
+		},
 		None => Ok(false),
 	}
 }
@@ -878,6 +1066,222 @@ impl<'a> CapJudge<'a> {
 	}
 }
 
+/// Loads in-flight batch leaf slots for [`InFlightPassCache`], split out so
+/// unit tests can verify query counts and per-asset invalidation directly.
+trait InFlightSource {
+	async fn in_flight_slots(&self) -> Result<Vec<InFlightSlot>, StoreError>;
+	async fn in_flight_slots_of(&self, asset: &[u8; 32]) -> Result<Vec<InFlightSlot>, StoreError>;
+}
+
+impl InFlightSource for Store {
+	async fn in_flight_slots(&self) -> Result<Vec<InFlightSlot>, StoreError> {
+		Store::in_flight_slots(self).await
+	}
+
+	async fn in_flight_slots_of(&self, asset: &[u8; 32]) -> Result<Vec<InFlightSlot>, StoreError> {
+		Store::in_flight_slots_of(self, asset).await
+	}
+}
+
+/// One unique given coin in flight, with its value and the lowest node (`None`
+/// for an accumulator slot) of every batch leaf it rests on.
+#[derive(Clone, Debug)]
+struct CachedCoin {
+	value: u64,
+	lowest: Vec<Option<[u8; 32]>>,
+}
+
+/// Cached in-flight state for a single asset within one round-building pass.
+#[derive(Clone, Debug, Default)]
+struct AssetInFlight {
+	/// Total value in flight for this asset: each unique given coin counted once.
+	total: u64,
+	/// Each unique given coin in flight for this asset.
+	coins: BTreeMap<[u8; 32], CachedCoin>,
+	/// Batch `(round_id, vout)`s holding an in-flight slot under each lowest node.
+	nodes: HashMap<[u8; 32], BTreeSet<(i64, u32)>>,
+}
+
+impl AssetInFlight {
+	fn push(&mut self, slot: &InFlightSlot, lowest: Option<[u8; 32]>) {
+		if let Some(h) = lowest {
+			self.nodes.entry(h).or_default().insert((slot.round_id, slot.vout));
+		}
+		match self.coins.entry(slot.given) {
+			std::collections::btree_map::Entry::Vacant(v) => {
+				self.total = self.total.saturating_add(slot.value);
+				v.insert(CachedCoin { value: slot.value, lowest: vec![lowest] });
+			},
+			std::collections::btree_map::Entry::Occupied(mut o) => {
+				o.get_mut().lowest.push(lowest);
+			},
+		}
+	}
+}
+
+type InFlightCoinMap = BTreeMap<[u8; 32], (AssetId, u64, Vec<Option<[u8; 32]>>)>;
+
+/// Snapshot extracted from [`InFlightPassCache`] for one [`Rounds::within_cap`] check.
+struct InFlightView {
+	flight: BTreeMap<AssetId, u64>,
+	open: HashSet<[u8; 32]>,
+	batches: BTreeSet<(i64, u32)>,
+	in_flight: InFlightCoinMap,
+}
+
+/// Per-pass cache of in-flight batch leaf slots and derived per-asset totals,
+/// owned locally by [`Rounds::run_rounds`] and [`Rounds::run_round`].
+///
+/// The first cap check in a pass loads all in-flight slots once and derives
+/// each asset's in-flight total directly from the unique given coins (each
+/// `participation_input` is unique while active, so no separate `in_flight()`
+/// walk is needed). Recording a round marks only the assets of the coins that
+/// round gave up as dirty; subsequent cap checks in the same pass reuse cached
+/// snapshots for untouched assets and reload only dirty assets via
+/// [`Store::in_flight_slots_of`].
+#[derive(Default)]
+struct InFlightPassCache {
+	loaded: bool,
+	by_asset: BTreeMap<AssetId, AssetInFlight>,
+	dirty: BTreeSet<AssetId>,
+}
+
+impl InFlightPassCache {
+	fn new() -> Self {
+		Self::default()
+	}
+
+	/// Loads only `assets` for a single uncached cap check (single-asset query
+	/// when one asset is needed, full slot query otherwise).
+	async fn load_once<S: InFlightSource>(source: &S, assets: &BTreeSet<AssetId>) -> Result<Self, StoreError> {
+		Self::load_once_with(source, assets, lowest_of).await
+	}
+
+	async fn load_once_with<S: InFlightSource>(
+		source: &S,
+		assets: &BTreeSet<AssetId>,
+		lowest: impl Fn(&[u8]) -> Option<[u8; 32]>,
+	) -> Result<Self, StoreError> {
+		let mut cache = Self::new();
+		if assets.len() == 1 {
+			let asset = *assets.iter().next().expect("non-empty");
+			cache.loaded = true;
+			cache.dirty.insert(asset);
+		}
+		cache.ensure_with(source, assets, lowest).await?;
+		Ok(cache)
+	}
+
+	/// Marks `assets` dirty so the next cap check needing any of them reloads
+	/// only those assets. Unrelated assets stay cached; before the first load,
+	/// nothing needs marking.
+	fn invalidate(&mut self, assets: impl IntoIterator<Item = AssetId>) {
+		if !self.loaded {
+			return;
+		}
+		for asset in assets {
+			self.by_asset.remove(&asset);
+			self.dirty.insert(asset);
+		}
+	}
+
+	/// Ensures every asset in `assets` is populated and up to date in the
+	/// cache, running at most one full load on first use and single-asset loads
+	/// only for invalidated assets thereafter.
+	async fn ensure<S: InFlightSource>(&mut self, source: &S, assets: &BTreeSet<AssetId>) -> Result<(), StoreError> {
+		self.ensure_with(source, assets, lowest_of).await
+	}
+
+	async fn ensure_with<S: InFlightSource>(
+		&mut self,
+		source: &S,
+		assets: &BTreeSet<AssetId>,
+		lowest: impl Fn(&[u8]) -> Option<[u8; 32]>,
+	) -> Result<(), StoreError> {
+		if assets.is_empty() {
+			return Ok(());
+		}
+		if !self.loaded {
+			let slots = source.in_flight_slots().await?;
+			self.by_asset.clear();
+			self.dirty.clear();
+			for s in &slots {
+				let asset = AssetId::from_byte_array(s.asset);
+				self.by_asset.entry(asset).or_default().push(s, lowest(&s.record));
+			}
+			self.loaded = true;
+			return Ok(());
+		}
+		for &asset in assets {
+			if self.dirty.contains(&asset) {
+				let slots = source.in_flight_slots_of(&asset.into_inner().to_byte_array()).await?;
+				let mut entry = AssetInFlight::default();
+				for s in &slots {
+					debug_assert_eq!(AssetId::from_byte_array(s.asset), asset);
+					entry.push(s, lowest(&s.record));
+				}
+				if !entry.coins.is_empty() {
+					self.by_asset.insert(asset, entry);
+				} else {
+					self.by_asset.remove(&asset);
+				}
+				self.dirty.remove(&asset);
+			}
+		}
+		Ok(())
+	}
+
+	/// Extracts the per-asset totals (`flight`), open lowest nodes and batches
+	/// intersecting `relevant`, and per-given-coin slot map (`in_flight`) for
+	/// `assets`.
+	fn view(&self, assets: &BTreeSet<AssetId>, relevant: &HashSet<[u8; 32]>) -> InFlightView {
+		let mut flight = BTreeMap::new();
+		let mut open = HashSet::new();
+		let mut batches = BTreeSet::new();
+		let mut in_flight = BTreeMap::new();
+		for &asset in assets {
+			let Some(entry) = self.by_asset.get(&asset) else { continue };
+			if entry.total > 0 {
+				flight.insert(asset, entry.total);
+			}
+			for h in relevant {
+				if let Some(bs) = entry.nodes.get(h) {
+					open.insert(*h);
+					batches.extend(bs.iter().copied());
+				}
+			}
+			for (given, coin) in &entry.coins {
+				in_flight.insert(*given, (asset, coin.value, coin.lowest.clone()));
+			}
+		}
+		InFlightView { flight, open, batches, in_flight }
+	}
+}
+
+/// The assets of the non-returned coins `chosen` gives up: the only assets
+/// whose in-flight state changes when a round of `chosen` is recorded.
+fn given_assets(chosen: &[ParticipationRow]) -> BTreeSet<AssetId> {
+	chosen.iter()
+		.flat_map(|row| row.inputs.iter().filter(|i| !i.returned).map(|i| AssetId::from_byte_array(i.asset)))
+		.collect()
+}
+
+/// The coins `row` names as payments arriving that it still gives up, each
+/// once, in the order named. A name that is no leaf id, or names no input of
+/// it still given up, is dropped on its own and takes nothing from the
+/// others; each kept is then read in the operator's records
+/// ([`Rounds::arriving_coins`]).
+fn named_arriving(row: &ParticipationRow) -> Vec<[u8; 32]> {
+	let mut out: Vec<[u8; 32]> = vec![];
+	for named in &row.arriving {
+		let Ok(id) = crate::signer::unhex32(named) else { continue };
+		if row.inputs.iter().any(|i| i.leaf_id == id && !i.returned) && !out.contains(&id) {
+			out.push(id);
+		}
+	}
+	out
+}
+
 /// The members of each of `sets` some member of which is not among `ids`
 /// ([`Rounds::whole_sets`]).
 fn broken_sets(ids: &HashSet<[u8; 32]>, sets: &[Vec<[u8; 32]>]) -> HashSet<[u8; 32]> {
@@ -1121,6 +1525,10 @@ pub struct Rounds {
 	/// One pass at a time over the rounds built and not yet broadcast, so a
 	/// round one pass hands to the node is never dropped by another.
 	going_out: Mutex<()>,
+	/// Serializes [`Rounds::release_ready`] between [`Rounds::pass`] and the
+	/// concurrent wake-driven release worker so they never run duplicate DB
+	/// queries simultaneously. Never acquired by [`Rounds::run_rounds`].
+	releasing: Mutex<()>,
 	/// What [`Rounds::fundable_now`] last answered, and when.
 	fundable_seen: Mutex<Option<(std::time::Instant, BTreeMap<AssetId, u64>)>>,
 	/// What [`Rounds::in_flight_now`] last read, and when.
@@ -1132,11 +1540,20 @@ pub struct Rounds {
 	/// Rung when something a pass acts on has come in between the chain's
 	/// events and the round interval ([`Rounds::wake`]).
 	wake: tokio::sync::Notify,
+	/// Rung beside [`Self::wake`] so the dedicated release worker runs
+	/// [`Self::release_ready`] concurrently without waiting on or suspending
+	/// [`Self::run_rounds`].
+	release_wake: tokio::sync::Notify,
 	/// Each participation released, for the watcher's unlock lane.
 	releases: Arc<crate::watcher::Releases>,
-	/// What the in-flight cap read in this [`Rounds::run_rounds`], kept for
-	/// its later rounds; `None` outside one ([`Rounds::in_flight_reads`]).
-	cap_reads: std::sync::Mutex<Option<CapReads>>,
+	/// Rung when a round held for its forfeits that spends only the operator
+	/// wallet's own coins ([`Store::round_wakes_fill`]) is handed to the node,
+	/// or when any round becomes final (or a lost round is restored as final)
+	/// with unsigned forfeits: the operator's half of those forfeits is signed
+	/// only once its round meets its chain requirement
+	/// ([`crate::forfeits::Forfeits::fill_unsigned`]), and every release of
+	/// the round waits for it.
+	fill_due: Arc<tokio::sync::Notify>,
 	/// How long the latest passes over the rounds and builds took
 	/// ([`Rounds::pass_seconds`]).
 	pass_times: std::sync::Mutex<std::collections::VecDeque<Duration>>,
@@ -1144,15 +1561,6 @@ pub struct Rounds {
 
 /// How many of the latest passes and builds [`Rounds::pass_seconds`] keeps.
 const PASSES_KEPT: usize = 64;
-
-/// The in-flight cap's reads, kept for one [`Rounds::run_rounds`]: what is in
-/// flight by asset and the slots holding it, as read, and the assets a round
-/// was built in since, which are read again before the cap judges them.
-#[derive(Default)]
-struct CapReads {
-	read: Option<(BTreeMap<[u8; 32], u64>, Vec<crate::store::InFlightSlot>)>,
-	built: HashSet<AssetId>,
-}
 
 /// A batch a round builds: its asset, its leaves (each a participation's
 /// index among the round's and an output's index in it), whether it is a
@@ -1230,6 +1638,20 @@ fn participation_key(k: usize) -> [u8; 32] {
 	let mut b = [0xffu8; 32];
 	b[..8].copy_from_slice(&(k as u64).to_le_bytes());
 	b
+}
+
+/// What a declined participation came to ([`Rounds::decline`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Declined {
+	/// Its round, held for its forfeits, was dropped unbroadcast: the
+	/// participation is void, its coins given back, the others run again.
+	Dropped,
+	/// Its round is out: the participation expired, its coins given back.
+	Expired,
+	/// Void or expired already.
+	Already,
+	/// Not declined, and why.
+	Refused(String),
 }
 
 /// Why a participation its owners withdrew is void.
@@ -1318,9 +1740,19 @@ impl Rounds {
 		signer: SignerClient, config: RoundConfig, active: Arc<ActiveCoins>) -> Arc<Rounds>
 	{
 		Arc::new(Rounds { store, finality, params, wallet, nursery, signer, config, running: Mutex::new(()), voiding: Mutex::new(()),
-			going_out: Mutex::new(()), fundable_seen: Mutex::new(None), in_flight_seen: Mutex::new(None), holders: Mutex::new(Default::default()),
-			active, wake: tokio::sync::Notify::new(), releases: crate::watcher::Releases::new(), cap_reads: std::sync::Mutex::new(None),
+			going_out: Mutex::new(()), releasing: Mutex::new(()), fundable_seen: Mutex::new(None), in_flight_seen: Mutex::new(None),
+			holders: Mutex::new(Default::default()), active, wake: tokio::sync::Notify::new(), release_wake: tokio::sync::Notify::new(),
+			releases: crate::watcher::Releases::new(), fill_due: Arc::new(tokio::sync::Notify::new()),
 			pass_times: std::sync::Mutex::new(Default::default()) })
+	}
+
+	/// Rung when a round held for its forfeits that spends only the operator
+	/// wallet's own coins goes to the node, and when any broadcast round
+	/// becomes final (or a lost round is restored as final) with unsigned
+	/// forfeits, so the forfeits' operator halves are filled in then
+	/// ([`crate::forfeits::Forfeits::fill_unsigned`]), not at the next minute.
+	pub fn fill_due(&self) -> Arc<tokio::sync::Notify> {
+		self.fill_due.clone()
 	}
 
 	/// Where the participations released are told, for the watcher's unlock
@@ -1331,10 +1763,14 @@ impl Rounds {
 	}
 
 	/// Asks for a pass over the rounds now ([`Self::pass`]) rather than at
-	/// the next chain event or round interval: the last forfeit of a round
-	/// held for its forfeits is in, so it goes out at once. One pass serves
-	/// every wake that came while another ran.
+	/// the next chain event or round interval: a held round's last forfeit is
+	/// in, or forfeits have received the operator's half and are ready to
+	/// release. Also wakes the independent release worker so
+	/// [`Self::release_ready`] runs concurrently without waiting behind
+	/// [`Self::run_rounds`], while a follow-up full pass still runs once
+	/// building finishes. One pass serves every wake that came while another ran.
 	pub fn wake(&self) {
+		self.release_wake.notify_one();
 		self.wake.notify_one();
 	}
 
@@ -1350,14 +1786,20 @@ impl Rounds {
 	/// block of the active chain. A round's change is held from the block it is in; `fundable`
 	/// counts it only once it is final.
 	pub async fn holdings(&self) -> Result<BTreeMap<AssetId, u64>, RoundError> {
-		self.wallet.holdings().await.map_err(|e| RoundError::Chain(e.to_string()))
+		self.wallet.holdings().await.map_err(|e| match e {
+			crate::wallet::WalletError::Store(s) => RoundError::Store(s),
+			e => RoundError::Chain(e.to_string()),
+		})
 	}
 
 	pub async fn waiting(&self) -> Result<Vec<(Txid, crate::chain::Finality)>, RoundError> {
 		let mut out = vec![];
 		for r in self.store.rounds_in(RoundState::Broadcast).await? {
 			let txid = Txid::from_byte_array(r.txid);
-			out.push((txid, self.finality.status(&txid).await.map_err(|e| RoundError::Chain(e.to_string()))?));
+			out.push((txid, self.finality.status(&txid).await.map_err(|e| match e {
+				crate::chain::finality::FinalityError::Store(s) => RoundError::Store(s),
+				e => RoundError::Chain(e.to_string()),
+			})?));
 		}
 		Ok(out)
 	}
@@ -1747,11 +2189,9 @@ impl Rounds {
 	/// refusing it) holds back no other's; its error is logged and returned
 	/// beside the rounds built.
 	pub async fn run_rounds(&self) -> Result<(Vec<Built>, Vec<(AssetId, RoundError)>), RoundError> {
-		*self.cap_reads.lock().unwrap_or_else(|e| e.into_inner()) = Some(CapReads::default());
 		let started = std::time::Instant::now();
 		let r = self.run_rounds_reading_once().await;
 		self.took(started.elapsed());
-		*self.cap_reads.lock().unwrap_or_else(|e| e.into_inner()) = None;
 		r
 	}
 
@@ -1772,40 +2212,16 @@ impl Rounds {
 		(longest + self.finality.config().poll_interval).as_secs_f64().ceil().clamp(1.0, u32::MAX as f64) as u32
 	}
 
-	/// What is in flight by asset and the slots that hold it, for the cap
-	/// judging participations in `assets`: within one [`Self::run_rounds`],
-	/// read once, and again only once a round was built in one of `assets`
-	/// (a round in another asset leaves these assets' figures as they were).
-	async fn in_flight_reads(&self, assets: &HashSet<AssetId>) -> Result<(BTreeMap<[u8; 32], u64>, Vec<crate::store::InFlightSlot>), RoundError> {
-		{
-			let c = self.cap_reads.lock().unwrap_or_else(|e| e.into_inner());
-			if let Some(CapReads { read: Some(r), built }) = &*c {
-				if built.is_disjoint(assets) {
-					return Ok(r.clone());
-				}
-			}
-		}
-		let read = (self.store.in_flight().await?, self.store.in_flight_slots().await?);
-		if let Some(c) = &mut *self.cap_reads.lock().unwrap_or_else(|e| e.into_inner()) {
-			c.read = Some(read.clone());
-			c.built.retain(|a| !assets.contains(a));
-		}
-		Ok(read)
-	}
-
-	/// A round in `asset` was built: the cap reads its figures again.
-	fn cap_built(&self, asset: AssetId) {
-		if let Some(c) = &mut *self.cap_reads.lock().unwrap_or_else(|e| e.into_inner()) {
-			c.built.insert(asset);
-		}
-	}
-
+	/// [`Self::run_rounds`], untimed. Its rounds share one read of what is in
+	/// flight ([`InFlightPassCache`]), read again only for the assets of a
+	/// round recorded since.
 	async fn run_rounds_reading_once(&self) -> Result<(Vec<Built>, Vec<(AssetId, RoundError)>), RoundError> {
 		let mut built = vec![];
 		let mut failed = vec![];
 		let mut laps = Laps::start("run_rounds");
 		self.store.keep_open(&[crate::store::open::Pass::Flight]).await?;
 		laps.lap("open items");
+		let mut cap_cache = InFlightPassCache::new();
 		self.plans_due().await?;
 		laps.lap("plans");
 		let assets = self.assets_waiting().await?;
@@ -1814,16 +2230,13 @@ impl Rounds {
 			let short = asset.to_string()[..8].to_string();
 			for kind in 0..3 {
 				let run = match kind {
-					0 => self.run_free_round_of(asset).await,
-					1 => self.run_round_of(asset).await,
-					_ => self.run_solo_round_of(asset).await,
+					0 => self.run_free_round_of_with(asset, Some(&mut cap_cache)).await,
+					1 => self.run_round_of_with(asset, Some(&mut cap_cache)).await,
+					_ => self.run_solo_round_of_with(asset, Some(&mut cap_cache)).await,
 				};
 				laps.lap(format!("{} {}", ["free", "shared", "solo"][kind], short));
 				match run {
-					Ok(Some(b)) => {
-						self.cap_built(asset);
-						built.push(b);
-					},
+					Ok(Some(b)) => built.push(b),
 					Ok(None) => {},
 					Err(e) => {
 						log::warn!("rounds: the round of asset {}: {}", asset, e);
@@ -1836,13 +2249,10 @@ impl Rounds {
 		laps.lap("takes waiting");
 		for asset in takes {
 			for solo in [false, true] {
-				let run = if solo { self.run_solo_fill_round_of(asset).await } else { self.run_fill_round_of(asset).await };
+				let run = self.fill_round_of(asset, solo, Some(&mut cap_cache)).await;
 				laps.lap(format!("{} {}", if solo { "solo fill" } else { "fill" }, &asset.to_string()[..8]));
 				match run {
-					Ok(Some(b)) => {
-						self.cap_built(asset);
-						built.push(b);
-					},
+					Ok(Some(b)) => built.push(b),
 					Ok(None) => {},
 					Err(e) => {
 						log::warn!("rounds: the fill round of asset {}: {}", asset, e);
@@ -1911,16 +2321,16 @@ impl Rounds {
 	/// the node finds spent when the round is put to it. Returns `None` when
 	/// nothing of it waits.
 	pub async fn run_fill_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
-		self.fill_round_of(asset, false).await
+		self.fill_round_of(asset, false, None).await
 	}
 
 	/// Builds a fill round of `asset` for the first take giving up a struck
 	/// coin whose wait is over, alone ([`Rounds::run_solo_round_of`]).
 	pub async fn run_solo_fill_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
-		self.fill_round_of(asset, true).await
+		self.fill_round_of(asset, true, None).await
 	}
 
-	async fn fill_round_of(&self, asset: AssetId, solo: bool) -> Result<Option<Built>, RoundError> {
+	async fn fill_round_of(&self, asset: AssetId, solo: bool, mut cache: Option<&mut InFlightPassCache>) -> Result<Option<Built>, RoundError> {
 		let _one = self.running.lock().await;
 		let now = self.now().await?;
 		if !self.params.assets.contains(&asset) {
@@ -1930,14 +2340,14 @@ impl Rounds {
 			&& row.outputs.first().map(|o| AssetId::from_byte_array(o.asset)) == Some(asset)).await?;
 		if solo {
 			for id in picks.solo {
-				if let Some(b) = self.fill_round_from(asset, now, &[id]).await? {
+				if let Some(b) = self.fill_round_from(asset, now, &[id], cache.as_deref_mut()).await? {
 					return Ok(Some(b));
 				}
 			}
 			return Ok(None);
 		}
 		for ids in picks.shared_passes() {
-			if let Some(b) = self.fill_round_from(asset, now, &ids).await? {
+			if let Some(b) = self.fill_round_from(asset, now, &ids, cache.as_deref_mut()).await? {
 				return Ok(Some(b));
 			}
 		}
@@ -1945,7 +2355,9 @@ impl Rounds {
 	}
 
 	/// Builds a fill round of `asset` from the pending takes `ids`.
-	async fn fill_round_from(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]]) -> Result<Option<Built>, RoundError> {
+	async fn fill_round_from(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]], mut cache: Option<&mut InFlightPassCache>)
+		-> Result<Option<Built>, RoundError>
+	{
 		let mut chosen: Vec<ParticipationRow> = vec![];
 		for id in ids {
 			let Some(row) = self.store.participation(id).await? else { continue };
@@ -2011,7 +2423,7 @@ impl Rounds {
 				},
 			}
 		}
-		let (chosen, sets) = self.within_cap(chosen, now).await?;
+		let (chosen, sets) = self.within_cap(chosen, now, cache.as_deref_mut()).await?;
 		let chosen = self.fundable_fills(chosen, now).await?;
 		let chosen = self.whole_sets(chosen, &sets).await?;
 		let (mut chosen, mut ties) = self.tie_reruns(chosen).await?;
@@ -2029,7 +2441,7 @@ impl Rounds {
 				return Ok(None);
 			}
 			let fills = Self::plan_fills(&chosen)?;
-			match self.build_from(&chosen, &fills, now, &ties).await {
+			match self.build_from(&chosen, &fills, now, &ties, cache.as_deref_mut()).await {
 				Err(RoundError::Wallet(WalletError::Insufficient { asset: short, need, have })) => {
 					let row = chosen.pop().expect("not empty");
 					self.wait(&row, short, need, have).await?;
@@ -2199,20 +2611,21 @@ impl Rounds {
 	/// operator serves them, whose participations wait and can run. Returns
 	/// `None` when nothing waits.
 	pub async fn run_round(&self) -> Result<Option<Built>, RoundError> {
+		let mut cap_cache = InFlightPassCache::new();
 		self.plans_due().await?;
 		let assets = self.assets_waiting().await?;
 		for asset in &assets {
-			if let Some(b) = self.run_free_round_of(*asset).await? {
+			if let Some(b) = self.run_free_round_of_with(*asset, Some(&mut cap_cache)).await? {
 				return Ok(Some(b));
 			}
 		}
 		for asset in &assets {
-			if let Some(b) = self.run_round_of(*asset).await? {
+			if let Some(b) = self.run_round_of_with(*asset, Some(&mut cap_cache)).await? {
 				return Ok(Some(b));
 			}
 		}
 		for asset in &assets {
-			if let Some(b) = self.run_solo_round_of(*asset).await? {
+			if let Some(b) = self.run_solo_round_of_with(*asset, Some(&mut cap_cache)).await? {
 				return Ok(Some(b));
 			}
 		}
@@ -2237,6 +2650,74 @@ impl Rounds {
 			}
 		}
 		Ok(self.store.withdraw_participation(id, WITHDRAWN, &gone).await?)
+	}
+
+	/// Takes participation `id` out of the round `round_txid` at the request
+	/// of the owners of its coins, whose wallet refuses a new leaf the round
+	/// gives it for a reason that round cannot cure (its reserves do not pay
+	/// the leaf's way out at the wallet's floor, a leaf not as asked): the
+	/// coins are theirs again at once, rather than at the forfeit deadline.
+	///
+	/// A round held for its forfeits, not yet broadcast, is dropped
+	/// unbroadcast with the participation void, as when its forfeits do not
+	/// come within the window ([`Self::drop_held_round`]): every other
+	/// participation of it runs again in the round built next. A round that
+	/// went out, final, keeps its other participations: the declined one
+	/// expires now, as it would at its deadline
+	/// ([`Store::expire_participation`]), so long as no forfeit of it is
+	/// recorded for that round (one that is may have reached the signer, and
+	/// the coin stays given up under it). Refused for a distribution and a
+	/// plan's step, which their payer or plan settle, and for a participation
+	/// not in that round now.
+	pub async fn decline(&self, id: &[u8; 32], round_txid: &Txid, why: &str) -> Result<Declined, RoundError> {
+		let Some(p) = self.store.participation(id).await? else { return Ok(Declined::Refused("no such participation".into())) };
+		if matches!(p.state, ParticipationState::Void | ParticipationState::Expired) {
+			return Ok(Declined::Already);
+		}
+		if self.store.is_distribution(id).await? || self.store.plan_step_of(id).await?.is_some() {
+			return Ok(Declined::Refused("a distribution or a plan's step is settled by its payer or its plan, not declined".into()));
+		}
+		let Some(r) = self.store.round_by_txid(&round_txid.to_byte_array()).await? else {
+			return Ok(Declined::Refused(format!("no round {} is known", round_txid)));
+		};
+		if p.state != ParticipationState::Issued || p.round_id != Some(r.round_id) {
+			return Ok(Declined::Refused(format!("the participation is {} and not in round {} now", p.state.as_str(), round_txid)));
+		}
+		let held = !self.store.round_fills(r.round_id).await?.is_empty() || self.store.round_held(r.round_id).await?;
+		if r.state == RoundState::Built && held {
+			// Under the lock the passes hold while rounds go out, so the
+			// round is either out already or dropped here.
+			let _going_out = self.going_out.lock().await;
+			let mut reason = format!("the owners of its coins declined round {}: {}", round_txid, why);
+			if self.drop_held_round(&r, &[(*id, reason.clone())]).await? {
+				// As for one whose forfeits did not come: its coins run again
+				// only in a round of their own for a while, so that a
+				// participant who declines round after round holds back
+				// nobody else.
+				let now = self.now().await?.to_consensus_u32();
+				let window = self.params.fill_forfeit_window_seconds;
+				let until = self.store.strike_coins(&Self::given_up(&p), now, window.max(1), STRIKE_CAP).await?;
+				reason.push_str(&format!("; its coins run again only in a round of their own, from median time {}", until));
+				log::warn!("participation {}: {}", crate::signer::hex(id), reason);
+				return Ok(Declined::Dropped);
+			}
+			return Ok(Declined::Refused(format!("round {} is no longer held: it went out meanwhile; decline it again once it is final",
+				round_txid)));
+		}
+		if r.state != RoundState::Final {
+			return Ok(Declined::Refused(format!("round {} is {}: a broadcast round is declined once it is final", round_txid, r.state.as_str())));
+		}
+		let (_, whole, unsigned) = self.store.forfeit_count(id, r.round_id).await?;
+		if whole + unsigned > 0 {
+			return Ok(Declined::Refused(format!("{} forfeit(s) of it are recorded for round {}: it is completed, or expires at its \
+				deadline, as any other", whole + unsigned, round_txid)));
+		}
+		if self.store.expire_participation(id, u32::MAX).await? {
+			log::warn!("participation {} expired at the request of the owners of its coins, who declined round {}: {}; its coins are \
+				given back, its new leaves never credited", crate::signer::hex(id), round_txid, why);
+			return Ok(Declined::Expired);
+		}
+		Ok(Declined::Refused("it was released or expired meanwhile".into()))
 	}
 
 	/// Whether the round `round_id` can never confirm: a held round dropped
@@ -2271,6 +2752,10 @@ impl Rounds {
 	/// asset can run, the round takes them alone. One giving up a struck
 	/// coin never runs here ([`Self::run_solo_round_of`]).
 	pub async fn run_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
+		self.run_round_of_with(asset, None).await
+	}
+
+	async fn run_round_of_with(&self, asset: AssetId, mut cache: Option<&mut InFlightPassCache>) -> Result<Option<Built>, RoundError> {
 		let _one = self.running.lock().await;
 		let now = self.now().await?;
 		if !self.params.assets.contains(&asset) {
@@ -2278,7 +2763,7 @@ impl Rounds {
 		}
 		let picks = self.picks(now, |row| row.fill.is_none() && Self::asset_of(row) == Some(asset)).await?;
 		for ids in picks.shared_passes() {
-			if let Some(b) = self.round_from(asset, now, &ids).await? {
+			if let Some(b) = self.round_from(asset, now, &ids, cache.as_deref_mut()).await? {
 				return Ok(Some(b));
 			}
 		}
@@ -2295,6 +2780,10 @@ impl Rounds {
 	/// `None` when none waits, or without batches without a sweep, where no
 	/// round is held and they share the next round.
 	pub async fn run_free_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
+		self.run_free_round_of_with(asset, None).await
+	}
+
+	async fn run_free_round_of_with(&self, asset: AssetId, cache: Option<&mut InFlightPassCache>) -> Result<Option<Built>, RoundError> {
 		if !self.config.no_sweep {
 			return Ok(None);
 		}
@@ -2307,7 +2796,7 @@ impl Rounds {
 		if picks.free.is_empty() {
 			return Ok(None);
 		}
-		self.round_from(asset, now, &picks.free).await
+		self.round_from(asset, now, &picks.free, cache).await
 	}
 
 	/// Builds a round of `asset` for the first participation giving up a
@@ -2316,6 +2805,10 @@ impl Rounds {
 	/// runs where it holds back nobody, and its strike is cleared once that
 	/// round goes out. Returns `None` when none can run.
 	pub async fn run_solo_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
+		self.run_solo_round_of_with(asset, None).await
+	}
+
+	async fn run_solo_round_of_with(&self, asset: AssetId, mut cache: Option<&mut InFlightPassCache>) -> Result<Option<Built>, RoundError> {
 		let _one = self.running.lock().await;
 		let now = self.now().await?;
 		if !self.params.assets.contains(&asset) {
@@ -2323,7 +2816,7 @@ impl Rounds {
 		}
 		let picks = self.picks(now, |row| row.fill.is_none() && Self::asset_of(row) == Some(asset)).await?;
 		for id in picks.solo {
-			if let Some(b) = self.round_from(asset, now, &[id]).await? {
+			if let Some(b) = self.round_from(asset, now, &[id], cache.as_deref_mut()).await? {
 				return Ok(Some(b));
 			}
 		}
@@ -2393,14 +2886,16 @@ impl Rounds {
 
 	/// Builds a round of `asset` from the pending participations `ids`, in
 	/// order, whole, within the batch size.
-	async fn round_from(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]]) -> Result<Option<Built>, RoundError> {
+	async fn round_from(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]], cache: Option<&mut InFlightPassCache>)
+		-> Result<Option<Built>, RoundError>
+	{
 		let mut laps = Laps::start(format!("round of {} from {} participation(s)", &asset.to_string()[..8], ids.len()));
-		let r = self.round_from_timed(asset, now, ids, &mut laps).await;
+		let r = self.round_from_timed(asset, now, ids, &mut laps, cache).await;
 		laps.done();
 		r
 	}
 
-	async fn round_from_timed(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]], laps: &mut Laps)
+	async fn round_from_timed(&self, asset: AssetId, now: MedianTime, ids: &[[u8; 32]], laps: &mut Laps, mut cache: Option<&mut InFlightPassCache>)
 		-> Result<Option<Built>, RoundError>
 	{
 		let mut chosen: Vec<ParticipationRow> = vec![];
@@ -2451,7 +2946,7 @@ impl Rounds {
 		laps.lap("check");
 		// What the wallet can fund: a participation whose outputs do not fit
 		// waits, saying why, and delays no other.
-		let (chosen, sets) = self.within_cap(chosen, now).await?;
+		let (chosen, sets) = self.within_cap(chosen, now, cache.as_deref_mut()).await?;
 		laps.lap("cap");
 		let chosen = self.fundable(chosen, now).await?;
 		laps.lap("fund");
@@ -2473,7 +2968,7 @@ impl Rounds {
 			if chosen.is_empty() {
 				return Ok(None);
 			}
-			let built = self.build_from(&chosen, &[], now, &ties).await;
+			let built = self.build_from(&chosen, &[], now, &ties, cache.as_deref_mut()).await;
 			laps.lap("build");
 			match built {
 				// Short of an asset once the round's own fee and connector are
@@ -2740,17 +3235,25 @@ impl Rounds {
 	/// coins out of the Ark), which the float the cap keeps is for. What
 	/// either gives up still counts in flight. Coins on accumulator batches
 	/// count like any others, and never complete a node.
-	async fn within_cap(&self, chosen: Vec<ParticipationRow>, now: MedianTime) -> Result<(Vec<ParticipationRow>, Vec<Vec<[u8; 32]>>), RoundError> {
+	async fn within_cap(
+		&self,
+		chosen: Vec<ParticipationRow>,
+		now: MedianTime,
+		cache: Option<&mut InFlightPassCache>,
+	) -> Result<(Vec<ParticipationRow>, Vec<Vec<[u8; 32]>>), RoundError> {
 		let caps: BTreeMap<AssetId, u64> = self.params.assets.ids().into_iter()
 			.filter_map(|a| self.params.in_flight_cap(&a).map(|c| (a, c))).collect();
 		if caps.is_empty() || chosen.is_empty() {
 			return Ok((chosen, vec![]));
 		}
+		let needed: BTreeSet<AssetId> = chosen.iter()
+			.flat_map(|row| row.inputs.iter().filter(|i| !i.returned).map(|i| AssetId::from_byte_array(i.asset)))
+			.filter(|a| caps.contains_key(a))
+			.collect();
+		if needed.is_empty() {
+			return Ok((chosen, vec![]));
+		}
 		let mut laps = Laps::start(format!("in-flight cap over {} participation(s)", chosen.len()));
-		let judged: HashSet<AssetId> = chosen.iter().flat_map(|p| p.inputs.iter().map(|i| AssetId::from_byte_array(i.asset))).collect();
-		let (flight, slots) = self.in_flight_reads(&judged).await?;
-		let flight: BTreeMap<AssetId, u64> = flight.into_iter().map(|(a, v)| (AssetId::from_byte_array(a), v)).collect();
-		laps.lap("in flight");
 		// The lowest nodes the coins `chosen` gives up rest on: the only
 		// ones whose standing can change what the cap makes of them. The
 		// judgement reads a node's slots only where one of them is a coin
@@ -2760,27 +3263,31 @@ impl Rounds {
 		// a few queries for each, costs a round time in proportion to all of
 		// the operator's batches and changes nothing.
 		let mut relevant: HashSet<[u8; 32]> = HashSet::new();
+		let mut query_assets: BTreeSet<AssetId> = needed.clone();
 		for row in &chosen {
 			for i in row.inputs.iter().filter(|i| !i.returned && caps.contains_key(&AssetId::from_byte_array(i.asset))) {
 				let Some(l) = self.store.leaf(&i.leaf_id).await? else { continue };
 				let Ok(record) = CoinRecord::from_bytes(&l.record) else { continue };
-				relevant.extend(lowest_nodes(&record).unwrap_or_default());
+				collect_relevant_nodes(&record, &mut relevant, &mut query_assets);
 			}
 		}
-		// The lowest nodes already holding fronted value, and each coin given
-		// up that is in flight with the lowest nodes it waits on (`None` for
-		// a slot with no lowest node, an accumulator's).
-		let mut open: HashSet<[u8; 32]> = HashSet::new();
-		let mut batches: BTreeSet<(i64, u32)> = BTreeSet::new();
-		let mut in_flight: BTreeMap<[u8; 32], (AssetId, u64, Vec<Option<[u8; 32]>>)> = BTreeMap::new();
-		for s in slots {
-			let low = lowest_of(&s.record);
-			if let Some(h) = low.filter(|h| relevant.contains(h)) {
-				open.insert(h);
-				batches.insert((s.round_id, s.vout));
-			}
-			in_flight.entry(s.given).or_insert_with(|| (AssetId::from_byte_array(s.asset), s.value, vec![])).2.push(low);
-		}
+		// The lowest nodes already holding fronted value, each coin given up
+		// that is in flight with the lowest nodes it waits on (`None` for an
+		// accumulator slot), and each asset's in-flight total derived from
+		// those same unique given coins (one query instead of two, and reused
+		// across assets in the pass). `query_assets` includes every batch leaf
+		// ancestor's asset so cross-asset transfer/fill descendants keep their
+		// counterparty open nodes visible.
+		let InFlightView { flight, open, batches, in_flight } = match cache {
+			Some(c) => {
+				c.ensure(&self.store, &query_assets).await?;
+				c.view(&query_assets, &relevant)
+			},
+			None => {
+				let c = InFlightPassCache::load_once(&self.store, &query_assets).await?;
+				c.view(&query_assets, &relevant)
+			},
+		};
 		laps.lap(format!("{} slot(s)", in_flight.len()));
 		// Each open node of those, its slots in owner order, its asset, its
 		// value and whether its batch has RECLAIM-D.
@@ -2931,18 +3438,15 @@ impl Rounds {
 	}
 
 	/// The coins `row` names as payments arriving (`arriving`) that the
-	/// operator's own records bear out, each on its own: one of its inputs,
-	/// out of round (a reassignment's or a fill's coin), that a transfer
-	/// paid to it from another's mailbox ([`Store::paid_by_another`]). A name
-	/// they do not bear out is logged and judged as any coin; it takes
-	/// nothing from the others.
+	/// operator's own records bear out, each on its own: one of its inputs
+	/// ([`named_arriving`]), out of round (a reassignment's or a fill's
+	/// coin), that a transfer paid to it from another's mailbox
+	/// ([`Store::paid_by_another`]). A name they do not bear out (the
+	/// wallet's own change, a round's coin) is logged and judged as any coin;
+	/// it takes nothing from the others, which keep their lane.
 	async fn arriving_coins(&self, row: &ParticipationRow) -> Result<HashSet<[u8; 32]>, RoundError> {
 		let mut out = HashSet::new();
-		for named in &row.arriving {
-			let Ok(id) = crate::signer::unhex32(named) else { continue };
-			if !row.inputs.iter().any(|i| i.leaf_id == id && !i.returned) {
-				continue;
-			}
+		for id in named_arriving(row) {
 			let out_of_round = match self.store.leaf(&id).await? {
 				Some(l) => CoinRecord::from_bytes(&l.record).is_ok_and(|r| matches!(r, CoinRecord::Transfer(_) | CoinRecord::Fill(_))),
 				None => false,
@@ -2951,7 +3455,7 @@ impl Rounds {
 				out.insert(id);
 			} else {
 				log::warn!("participation {} names {} as arriving, which the operator's records do not show paid to it by another: \
-					judged as any coin", crate::signer::hex(&row.id), named);
+					judged as any coin", crate::signer::hex(&row.id), crate::signer::hex(&id));
 			}
 		}
 		Ok(out)
@@ -3009,8 +3513,14 @@ impl Rounds {
 	/// `fills`: the order at input `k` credited at output `2k` and resting
 	/// again at `2k+1` (or, filled whole, an output of another asset there),
 	/// the batches after them.
-	async fn build_from(&self, chosen: &[ParticipationRow], fills: &[PlannedFill], now: MedianTime, ties: &[Tie])
-		-> Result<Option<Built>, RoundError>
+	async fn build_from(
+		&self,
+		chosen: &[ParticipationRow],
+		fills: &[PlannedFill],
+		now: MedianTime,
+		ties: &[Tie],
+		cache: Option<&mut InFlightPassCache>,
+	) -> Result<Option<Built>, RoundError>
 	{
 		let p = self.params.clone();
 		let s = p.operator;
@@ -3441,6 +3951,9 @@ impl Rounds {
 			Ok(id) => id,
 			Err(e) => return release(e.into()).await,
 		};
+		if let Some(cache) = cache {
+			cache.invalidate(given_assets(chosen));
+		}
 		// A round that fills orders, or holds a batch without a sweep, waits,
 		// built, for its participations' forfeits ([`Self::forfeits_ready`]);
 		// any other goes out at once.
@@ -3526,6 +4039,13 @@ impl Rounds {
 			let tx: Transaction = deserialize(&r.tx).map_err(|e| RoundError::Internal(e.to_string()))?;
 			let fee = AssetAmount::new(AssetId::from_byte_array(r.fee_asset), r.fee);
 			let answer = self.submit(r.round_id, &tx, fee).await?;
+			// Not for a round with an input someone else can spend (an
+			// order, a mint limiter's coin): its participations run again if
+			// it is lost that way, but not one whose forfeit the signer has
+			// co-signed ([`Store::round_wakes_fill`]).
+			if self.store.round_wakes_fill(r.round_id).await? {
+				self.fill_due.notify_one();
+			}
 			// An order taken between that check and the node's answer: the
 			// node refused the round, and it is resolved from the node's view
 			// of its orders at once.
@@ -3583,6 +4103,24 @@ impl Rounds {
 			self.check_round(&r).await?;
 		}
 		laps.lap("follow");
+		self.release_ready().await?;
+		laps.lap("release");
+		self.expire().await?;
+		laps.lap("expire");
+		self.void_overdue().await?;
+		laps.lap("void overdue");
+		self.took(laps.done());
+		Ok(())
+	}
+
+	/// Releases every participation issued in a final round whose forfeits are
+	/// whole or claimed, and settles offline-refresh plans beside them: the
+	/// release step of [`Self::pass`]. Serialized by [`Self::releasing`] and
+	/// holds none of the round builder's locks, so the concurrent release
+	/// worker runs it on a wake without waiting on or suspending
+	/// [`Self::run_rounds`].
+	async fn release_ready(&self) -> Result<(), RoundError> {
+		let _releasing = self.releasing.lock().await;
 		// A step of an offline-refresh plan in a final round is done: released
 		// without forfeits (its refund stands in their place), its leaf credited.
 		crate::plans::finish(&self.store).await?;
@@ -3590,12 +4128,6 @@ impl Rounds {
 		// A plan whose coin its holder gave up in a participation of its own,
 		// now released, ends.
 		crate::plans::release_given_up(&self.store).await?;
-		laps.lap("release");
-		self.expire().await?;
-		laps.lap("expire");
-		self.void_overdue().await?;
-		laps.lap("void overdue");
-		self.took(laps.done());
 		Ok(())
 	}
 
@@ -4193,6 +4725,14 @@ impl Rounds {
 				while the coins they gave up went otherwise: the operator's loss, one coin each", r.round_id, txid, uncredited.len());
 		}
 		let never = self.rerun(r.round_id, &done.rerun).await?;
+		match self.store.round_has_unsigned_forfeits(r.round_id).await {
+			Ok(true) => self.fill_due.notify_one(),
+			Ok(false) => {},
+			Err(e) => {
+				log::warn!("round {} ({}): checking unsigned forfeits after restore: {}; waking filler", r.round_id, txid, e);
+				self.fill_due.notify_one();
+			},
+		}
 		log::warn!("round {} ({}) is final again: restored; {} participation(s) back as they stood in it, {} leaf/leaves credited, \
 			{} coin(s) paid out of its leaves live again, {} round(s) retired, {} participation(s) of those run again, {} never taken",
 			r.round_id, txid, done.restored.len(), done.credited, done.revived, done.retired.len(), done.rerun.len() - never, never);
@@ -4453,6 +4993,14 @@ impl Rounds {
 			(RoundState::Broadcast, true) if self.store.mark_round_final(r.round_id, self.now().await?.to_consensus_u32()).await? => {
 				let credited = self.store.credit_round(r.round_id).await?;
 				log::info!("round {} ({}) is final; {} leaf/leaves credited", r.round_id, txid, credited);
+				match self.store.round_has_unsigned_forfeits(r.round_id).await {
+					Ok(true) => self.fill_due.notify_one(),
+					Ok(false) => {},
+					Err(e) => {
+						log::warn!("round {} ({}): checking unsigned forfeits after finality: {}; waking filler", r.round_id, txid, e);
+						self.fill_due.notify_one();
+					},
+				}
 			},
 			(RoundState::Final, false) => self.unfinal(r.round_id, &txid).await?,
 			_ => {},
@@ -4518,45 +5066,341 @@ impl Rounds {
 		}))
 	}
 
-	/// Follows the finality service's events, and builds a round every
-	/// `interval` when one is given, until the task is dropped. A pass runs
-	/// after each of the service's passes, after each round interval's
-	/// building, and when woken ([`Self::wake`]).
+	/// Follows the finality service's events and, when `interval` is given,
+	/// builds rounds right after each newly final block with at least
+	/// `interval` between builds and a timer fallback when no block finalizes.
+	/// A pass runs after each of the service's passes (before any round built
+	/// on a newly final block so confirmed rounds free their UTXOs and cap
+	/// first), after building rounds, and when woken ([`Self::wake`]).
 	pub fn spawn(self: &Arc<Self>, interval: Option<Duration>) -> tokio::task::JoinHandle<()> {
 		let me = self.clone();
-		let mut rx = self.finality.subscribe();
+		let rx = self.finality.subscribe();
 		tokio::spawn(async move {
-			let mut tick = interval.map(tokio::time::interval);
+			run_loop(me, rx, interval, &RealClock).await;
+		})
+	}
+}
+
+/// Phase-locks automatic round building to newly final blocks while keeping at
+/// least `min_interval` between actual round builds and falling back to a
+/// timer when no block finalizes.
+///
+/// The no-block fallback waits `min_interval + fallback_grace` (up to 15 s
+/// grace, or a quarter of `min_interval` for short intervals) so a block that
+/// arrives slightly past `min_interval` still wins the race and keeps round
+/// building phase-locked right after each block instead of firing just before
+/// it.
+#[derive(Debug, Clone)]
+pub(crate) struct RoundSchedule {
+	min_interval: Duration,
+	fallback_grace: Duration,
+	last_final: Option<(u64, BlockHash)>,
+	disconnected_from: Option<u64>,
+	last_built: Option<tokio::time::Instant>,
+	deferred_block: bool,
+	next_fallback: tokio::time::Instant,
+}
+
+impl RoundSchedule {
+	/// Starts a schedule with minimum spacing `min_interval`, firing an
+	/// initial startup check at `now`.
+	pub(crate) fn new(min_interval: Duration, now: tokio::time::Instant) -> Self {
+		let fallback_grace = (min_interval / 4).min(Duration::from_secs(15));
+		RoundSchedule {
+			min_interval,
+			fallback_grace,
+			last_final: None,
+			disconnected_from: None,
+			last_built: None,
+			deferred_block: false,
+			next_fallback: now,
+		}
+	}
+
+	/// Records the highest block already final at startup so the first
+	/// `Synced` pass at the same tip is not treated as a newly final block.
+	pub(crate) fn seed_final(&mut self, final_tip: Option<(u64, BlockHash)>) {
+		self.last_final = final_tip;
+	}
+
+	/// Notes that a block at `height` left the active chain.
+	pub(crate) fn on_disconnected(&mut self, height: u64) {
+		self.disconnected_from = Some(self.disconnected_from.map_or(height, |h| h.min(height)));
+	}
+
+	/// When the timer arm should next wake up: `last_built + min_interval`
+	/// when a newly final block was deferred by minimum spacing, otherwise the
+	/// no-block fallback deadline.
+	pub(crate) fn next_deadline(&self) -> tokio::time::Instant {
+		if self.deferred_block {
+			if let Some(last) = self.last_built {
+				return (last + self.min_interval).min(self.next_fallback);
+			}
+		}
+		self.next_fallback
+	}
+
+	/// Handles the latest finalized tip observed after a finality pass at
+	/// `now`. Returns `true` when `run_rounds` should run immediately.
+	pub(crate) fn on_final_tip(&mut self, final_tip: Option<(u64, BlockHash)>, now: tokio::time::Instant) -> bool {
+		let disc = self.disconnected_from.take();
+		let Some((height, hash)) = final_tip else {
+			if disc.is_some_and(|d| self.last_final.is_some_and(|(h, _)| h >= d)) {
+				self.last_final = None;
+			}
+			return false;
+		};
+		let is_new = match self.last_final {
+			None => true,
+			Some((prev_h, _)) if height > prev_h => true,
+			Some((prev_h, prev_hash)) if height == prev_h => {
+				hash != prev_hash || disc.is_some_and(|d| d <= height)
+			},
+			Some(_) => {
+				// Chain rolled back to an older already-final block: lower the
+				// watermark without triggering so the next block at a higher
+				// height is recognized when it finalizes.
+				self.last_final = Some((height, hash));
+				return false;
+			},
+		};
+		if !is_new {
+			return false;
+		}
+		self.last_final = Some((height, hash));
+		match self.last_built {
+			None => {
+				self.deferred_block = false;
+				true
+			},
+			Some(last) if now.saturating_duration_since(last) >= self.min_interval => {
+				self.deferred_block = false;
+				true
+			},
+			Some(_) => {
+				self.deferred_block = true;
+				false
+			},
+		}
+	}
+
+	/// Handles a timer wakeup at `now`. Returns `true` when `run_rounds`
+	/// should run now (either a deferred block whose spacing elapsed or the
+	/// no-block fallback).
+	pub(crate) fn on_timer(&mut self, now: tokio::time::Instant) -> bool {
+		if now < self.next_deadline() {
+			return false;
+		}
+		self.deferred_block = false;
+		true
+	}
+
+	/// Records a `run_rounds` attempt that started at `started` and finished at
+	/// `finished`. When `arm_cooldown` is true (at least one round was built, or
+	/// an error left the outcome uncertain), `last_built` is updated to `started`
+	/// so subsequent final blocks wait out `min_interval`.
+	///
+	/// Clean idle attempts advance the fallback deadline so an idle server does
+	/// not spin, without arming `last_built` so a subsequent final block still
+	/// builds immediately when participations arrive.
+	pub(crate) fn record_attempt(&mut self, started: tokio::time::Instant, finished: tokio::time::Instant, arm_cooldown: bool) {
+		self.deferred_block = false;
+		if arm_cooldown {
+			self.last_built = Some(started);
+		}
+		let fallback = self.min_interval + self.fallback_grace;
+		let candidate = started + fallback;
+		self.next_fallback = if candidate > finished { candidate } else { finished + fallback };
+	}
+}
+
+/// Summary of a [`Rounds::run_rounds`] call used by [`run_loop`] to decide
+/// whether to arm the `min_interval` cooldown and run a follow-up pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RunOutcome {
+	built: usize,
+	errs: usize,
+}
+
+impl RunOutcome {
+	fn arm_cooldown(self) -> bool {
+		self.built > 0 || self.errs > 0
+	}
+}
+
+/// Clock source for [`run_loop`], split out so unit tests can drive time
+/// deterministically without wall-clock sleeps.
+trait Clock {
+	fn now(&self) -> tokio::time::Instant;
+	fn sleep_until(&self, deadline: tokio::time::Instant) -> impl std::future::Future<Output = ()> + Send;
+}
+
+struct RealClock;
+
+impl Clock for RealClock {
+	fn now(&self) -> tokio::time::Instant {
+		tokio::time::Instant::now()
+	}
+
+	async fn sleep_until(&self, deadline: tokio::time::Instant) {
+		tokio::time::sleep_until(deadline).await;
+	}
+}
+
+/// Operations driven by [`run_loop`], split out so the spawn loop itself can
+/// be exercised with a mock runner in unit tests.
+trait RoundRunner: Send + Sync + 'static {
+	fn on_chain_event(&self, event: &ChainEvent) -> impl std::future::Future<Output = Result<(), RoundError>> + Send;
+	fn pass(&self) -> impl std::future::Future<Output = Result<(), RoundError>> + Send;
+	fn release_ready(&self) -> impl std::future::Future<Output = Result<(), RoundError>> + Send;
+	fn run_rounds(&self) -> impl std::future::Future<Output = Result<RunOutcome, RoundError>> + Send;
+	fn latest_final(&self) -> impl std::future::Future<Output = Result<Option<(u64, BlockHash)>, RoundError>> + Send;
+	fn wake(&self) -> &tokio::sync::Notify;
+	fn release_wake(&self) -> &tokio::sync::Notify;
+}
+
+impl RoundRunner for Rounds {
+	async fn on_chain_event(&self, event: &ChainEvent) -> Result<(), RoundError> {
+		Rounds::on_chain_event(self, event).await
+	}
+
+	async fn pass(&self) -> Result<(), RoundError> {
+		Rounds::pass(self).await
+	}
+
+	async fn release_ready(&self) -> Result<(), RoundError> {
+		Rounds::release_ready(self).await
+	}
+
+	async fn run_rounds(&self) -> Result<RunOutcome, RoundError> {
+		let (built, errs) = Rounds::run_rounds(self).await?;
+		Ok(RunOutcome { built: built.len(), errs: errs.len() })
+	}
+
+	async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, RoundError> {
+		self.finality.latest_final().await.map_err(|e| RoundError::Chain(e.to_string()))
+	}
+
+	fn wake(&self) -> &tokio::sync::Notify {
+		&self.wake
+	}
+
+	fn release_wake(&self) -> &tokio::sync::Notify {
+		&self.release_wake
+	}
+}
+
+/// Aborts its child task whenever the owning future exits or is aborted.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
+async fn run_loop<R: RoundRunner, C: Clock>(
+	runner: Arc<R>,
+	mut rx: broadcast::Receiver<ChainEvent>,
+	interval: Option<Duration>,
+	clock: &C,
+) {
+	// Releases run in an independent task so a wake never suspends
+	// `run_rounds()` mid-transaction or checks out a second DB connection in
+	// the same task. Dropping or aborting `run_loop` aborts this worker too.
+	let _release_worker = AbortOnDrop(tokio::spawn({
+		let runner = Arc::clone(&runner);
+		async move {
 			loop {
-				let r = tokio::select! {
-					d = crate::chain::drain(&mut rx) => {
-						let mut r = Ok(());
-						for e in d.events.iter().filter(|e| matches!(e, ChainEvent::Disconnected { .. })) {
-							if let Err(e) = me.on_chain_event(e).await {
-								log::warn!("rounds: {}", e);
-							}
-						}
-						if d.synced || d.lagged > 0 {
-							r = me.pass().await;
-						}
-						if d.closed {
-							return;
-						}
-						r
-					},
-					_ = async { match tick.as_mut() { Some(t) => { t.tick().await; }, None => std::future::pending::<()>().await } } => {
-						match me.run_rounds().await {
-							Ok(_) => me.pass().await,
-							Err(e) => Err(e),
-						}
-					},
-					_ = me.wake.notified() => me.pass().await,
-				};
-				if let Err(e) = r {
+				runner.release_wake().notified().await;
+				if let Err(e) = runner.release_ready().await {
 					log::warn!("rounds: {}", e);
 				}
 			}
-		})
+		}
+	}));
+	let mut schedule = interval.map(|d| RoundSchedule::new(d, clock.now()));
+	if let Some(sched) = schedule.as_mut() {
+		match runner.latest_final().await {
+			Ok(fin) => sched.seed_final(fin),
+			Err(e) => log::warn!("rounds: {}", e),
+		}
+	}
+	loop {
+		let deadline = schedule.as_ref().map(|s| s.next_deadline());
+		let r = tokio::select! {
+			d = crate::chain::drain(&mut rx) => {
+				let mut r = Ok(());
+				for e in d.events.iter() {
+					if let ChainEvent::Disconnected { height, .. } = e {
+						if let Some(sched) = schedule.as_mut() {
+							sched.on_disconnected(*height);
+						}
+						if let Err(e) = runner.on_chain_event(e).await {
+							log::warn!("rounds: {}", e);
+						}
+					}
+				}
+				if d.synced || d.lagged > 0 {
+					r = runner.pass().await;
+					if !d.closed && r.is_ok() {
+						if let Some(sched) = schedule.as_mut() {
+							match runner.latest_final().await {
+								Ok(fin) => {
+									let now = clock.now();
+									if sched.on_final_tip(fin, now) {
+										let res = runner.run_rounds().await;
+										let finished = clock.now();
+										let arm_cooldown = match &res {
+											Ok(outcome) => outcome.arm_cooldown(),
+											Err(_) => true,
+										};
+										sched.record_attempt(now, finished, arm_cooldown);
+										r = match res {
+											Ok(outcome) if outcome.arm_cooldown() => runner.pass().await,
+											Ok(_) => Ok(()),
+											Err(e) => Err(e),
+										};
+									}
+								},
+								Err(e) => r = Err(e),
+							}
+						}
+					}
+				}
+				if d.closed {
+					return;
+				}
+				r
+			},
+			_ = async {
+				match deadline {
+					Some(at) => clock.sleep_until(at).await,
+					None => std::future::pending::<()>().await,
+				}
+			} => {
+				let Some(sched) = schedule.as_mut() else { continue };
+				let started = clock.now();
+				if !sched.on_timer(started) {
+					continue;
+				}
+				let res = runner.run_rounds().await;
+				let finished = clock.now();
+				let arm_cooldown = match &res {
+					Ok(outcome) => outcome.arm_cooldown(),
+					Err(_) => true,
+				};
+				sched.record_attempt(started, finished, arm_cooldown);
+				match res {
+					Ok(_) => runner.pass().await,
+					Err(e) => Err(e),
+				}
+			},
+			_ = runner.wake().notified() => runner.pass().await,
+		};
+		if let Err(e) = r {
+			log::warn!("rounds: {}", e);
+		}
 	}
 }
 
@@ -4801,6 +5645,114 @@ mod tests {
 			a.exempt = true;
 			assert_eq!(judge(&[(1, &[11])], 0, &[a, ask(&[], &[])]), vec![true, true]);
 		}
+
+		/// A refresh giving up fresh coins of 10: `arriving`, those it names
+		/// that the operator's records bear out as payments arriving
+		/// ([`Rounds::arriving_coins`]), and `other`, those judged as any coin
+		/// (a name the records do not bear out, as the wallet's own change,
+		/// and a coin not named).
+		fn lane_ask(arriving: &[u8], other: &[u8]) -> CapAsk {
+			let mut a = ask(&[], &[arriving, other].concat());
+			if !arriving.is_empty() {
+				a.arriving.insert(x(), V * arriving.len() as u64);
+			}
+			a
+		}
+
+		/// The cap of 15 with `in_flight` in flight on a node none of `asks`
+		/// brings back, and payments arriving given a lane of `lane` (none for 0).
+		fn judge_lane(in_flight: u64, lane: u64, asks: &[CapAsk]) -> Vec<CapVerdict> {
+			let caps = BTreeMap::from([(x(), 15)]);
+			let coins = BTreeMap::from([(id(250), (x(), in_flight, vec![Some(id(251))]))]);
+			let lanes = if lane > 0 { BTreeMap::from([(x(), lane)]) } else { BTreeMap::new() };
+			CapJudge::new(&caps, BTreeMap::from([(x(), in_flight)]), &coins, &BTreeMap::new()).with_lanes(lanes).judge(asks)
+		}
+
+		#[test]
+		fn payments_arriving_the_records_bear_out_run_past_the_cap_within_the_lane() {
+			// 10 in flight: a coin of 10 takes it to 20, past the cap of 15.
+			assert_eq!(judge_lane(10, 10, &[lane_ask(&[20], &[])]), vec![CapVerdict::Runs], "within the cap and the lane of 10");
+			assert_eq!(judge_lane(10, 10, &[lane_ask(&[], &[20])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 20 }],
+				"the same coin, not borne out: the cap alone");
+			assert_eq!(judge_lane(10, 0, &[lane_ask(&[20], &[])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 20 }],
+				"no lane: the cap alone");
+			// Two coins of payments arriving take it to 30, past the lane too.
+			assert_eq!(judge_lane(10, 10, &[lane_ask(&[20, 21], &[])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 30 }]);
+			// The lane is shared: what one refresh of payments arriving took
+			// counts in flight for the next.
+			assert_eq!(judge_lane(10, 10, &[lane_ask(&[20], &[]), lane_ask(&[21], &[])]),
+				vec![CapVerdict::Runs, CapVerdict::Waits { asset: x(), in_flight: 20, would: 30 }]);
+		}
+
+		/// arca #754: a refresh names a payment arriving that the operator's
+		/// records bear out, and the wallet's own change, which they show the
+		/// wallet's own. The change's name is dropped alone: the payment keeps
+		/// its lane, where judging the whole refresh as any refresh would hold
+		/// it at the cap. What the refresh opens beside the payment stays
+		/// within the cap, so no lane is had by naming one payment beside
+		/// coins of any size.
+		#[test]
+		fn a_name_the_records_do_not_bear_out_takes_nothing_from_the_others() {
+			// 5 in flight, a lane of 20: the payment and the change open 20.
+			assert_eq!(judge_lane(5, 20, &[lane_ask(&[20], &[21])]), vec![CapVerdict::Runs],
+				"the payment in the lane, the change within the cap (5 + 10)");
+			assert_eq!(judge_lane(5, 20, &[lane_ask(&[], &[20, 21])]), vec![CapVerdict::Waits { asset: x(), in_flight: 5, would: 25 }],
+				"the whole refresh judged as any: what it would be had the change's name cost the payment its lane");
+			// 10 in flight: the change alone would take it past the cap (10 +
+			// 10), so the refresh waits whatever the lane; the payment alone runs.
+			assert_eq!(judge_lane(10, 20, &[lane_ask(&[20], &[21])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 30 }]);
+			assert_eq!(judge_lane(10, 20, &[lane_ask(&[20], &[])]), vec![CapVerdict::Runs]);
+			// Nothing borne out, nothing in the lane: a refresh naming only
+			// its own change is judged as any.
+			assert_eq!(judge_lane(10, 20, &[lane_ask(&[], &[21])]), vec![CapVerdict::Waits { asset: x(), in_flight: 10, would: 20 }]);
+		}
+
+		/// arca #754 as reported, at a cap of 1,000,000 with 900,000 in flight
+		/// and a lane of 1,000,000: the refresh of the wallet's own change of
+		/// 499,520, which the wallet once named arriving, is judged as any and
+		/// waits (the operator's message, "900000 of a cap of 1000000 in
+		/// flight; this refresh would take it to 1399520"), while the refresh
+		/// of the older payment of 600,000, which the records bear out, runs.
+		#[test]
+		fn the_reported_refresh_of_own_change_waits_and_the_older_payment_runs() {
+			let caps = BTreeMap::from([(x(), 1_000_000)]);
+			let coins = BTreeMap::from([(id(250), (x(), 900_000, vec![Some(id(251))]))]);
+			let refresh = |leaf: u8, value: u64, borne_out: bool| {
+				let mut a = CapAsk::default();
+				a.adds.insert(x(), value);
+				a.opens.insert(x(), value);
+				a.given.insert(id(leaf));
+				if borne_out {
+					a.arriving.insert(x(), value);
+				}
+				a
+			};
+			let judge = |a: CapAsk| CapJudge::new(&caps, BTreeMap::from([(x(), 900_000)]), &coins, &BTreeMap::new())
+				.with_lanes(BTreeMap::from([(x(), 1_000_000)])).judge(&[a]);
+			assert_eq!(judge(refresh(30, 499_520, false)), vec![CapVerdict::Waits { asset: x(), in_flight: 900_000, would: 1_399_520 }]);
+			assert_eq!(judge(refresh(31, 600_000, true)), vec![CapVerdict::Runs]);
+		}
+	}
+
+	/// arca #754: each name of a participation's `arriving` is taken or
+	/// dropped on its own. A name that is no leaf id, names no input, or
+	/// names an input given back is dropped, and the others are kept, each
+	/// once, in the order named, for the operator's records to judge.
+	#[test]
+	fn each_arriving_name_is_dropped_on_its_own() {
+		let input = |n: u8, returned: bool| crate::store::ParticipationInput { leaf_id: [n; 32], asset: [9; 32], value: 10, margin: 0,
+			attestation: [0; 64], returned };
+		let hex = |n: u8| crate::signer::hex(&[n; 32]);
+		let row = |arriving: Vec<String>| ParticipationRow {
+			record_formats: vec![], arriving,
+			id: [1; 32], unlock_hash: [0; 32], preimage: [0; 32], attempt: 0, round_id: None, state: ParticipationState::Pending,
+			not_before: None, refund_delay_units: 1, inputs: vec![input(11, false), input(12, false), input(13, true)], outputs: vec![],
+			fees: vec![], waiting: None, void_reason: None, fill: None,
+		};
+		let named = named_arriving(&row(vec!["not hex".into(), hex(12), hex(40), hex(13), hex(11), hex(12), hex(11)[..62].to_string()]));
+		assert_eq!(named, vec![[12; 32], [11; 32]], "the two inputs still given up, once each, in the order named");
+		assert!(named_arriving(&row(vec![hex(13), hex(40)])).is_empty(), "nothing left to judge: no coin in the lane");
+		assert!(named_arriving(&row(vec![])).is_empty());
 	}
 
 	#[test]
@@ -4903,5 +5855,1307 @@ mod tests {
 		assert!(Rounds::does_not_fit(&alone, &take(10, sale, &t, 2_000_000, 50_000, true)).unwrap().is_some());
 		let other = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
 		assert_eq!(Rounds::does_not_fit(&alone, &take(11, other, &t, 2_000_000, 50_000, false)).unwrap(), None, "another order");
+	}
+
+	mod holding_reads {
+		use std::sync::Mutex;
+
+		use super::*;
+		use crate::store::{BatchLeafRow, BatchRow, CoinReads, RoundRow, StoredReserve};
+
+		#[derive(Debug, PartialEq, Eq)]
+		enum Call {
+			Rounds(Vec<i64>),
+			Batches(Vec<(i64, u32)>),
+			Coins(Vec<[u8; 32]>),
+		}
+
+		struct RecordingSource {
+			rounds: Vec<RoundRow>,
+			batches: Vec<(BatchRow, Vec<BatchLeafRow>)>,
+			calls: Mutex<Vec<Call>>,
+		}
+
+		impl HoldingSource for RecordingSource {
+			async fn rounds(&self, round_ids: &[i64]) -> Result<Vec<RoundRow>, StoreError> {
+				self.calls.lock().unwrap().push(Call::Rounds(round_ids.to_vec()));
+				Ok(self.rounds.iter().filter(|r| round_ids.contains(&r.round_id)).cloned().collect())
+			}
+
+			async fn batches(&self, outputs: &[(i64, u32)]) -> Result<Vec<(BatchRow, Vec<BatchLeafRow>)>, StoreError> {
+				self.calls.lock().unwrap().push(Call::Batches(outputs.to_vec()));
+				Ok(self.batches.iter().filter(|(b, _)| outputs.contains(&(b.round_id, b.vout))).cloned().collect())
+			}
+
+			async fn coin_reads(&self, ids: &[[u8; 32]]) -> Result<CoinReads, StoreError> {
+				self.calls.lock().unwrap().push(Call::Coins(ids.to_vec()));
+				Ok(CoinReads::default())
+			}
+		}
+
+		fn round_row(round_id: i64, state: RoundState) -> RoundRow {
+			RoundRow {
+				round_id, txid: [round_id as u8; 32], tx: vec![], state, fee_asset: [0; 32], fee: 0,
+				created_mtp: 1_800_000_000, final_mtp: (state == RoundState::Final).then_some(1_800_000_100),
+				connector_vout: 0, connector_asset: [0; 32],
+			}
+		}
+
+		fn batch_row(round_id: i64, vout: u32) -> BatchRow {
+			BatchRow {
+				round_id, vout, asset: [1; 32], value: 1000, token: [2; 32], token_vout: vout + 1,
+				issuer: ([3; 32], 0), schedule: vec![], burn: false, radix: 4,
+				reserve: StoredReserve::Fixed { node: 1, entry: 1 }, min_leaf: 10,
+				kind: arca_covenant::BatchKind::Tree, delegated_reclaim: false, collect_mtp: None,
+			}
+		}
+
+		fn leaf_row(tag: u8, round_id: i64, vout: u32) -> BatchLeafRow {
+			BatchLeafRow {
+				leaf_id: [tag; 32], round_id, vout, idx: 0, participation_id: [tag; 32], output_idx: 0,
+				attempt: 0, template: "leaf-1".into(), owner_key: [tag; 32], owner_nonce: [tag; 32],
+				operator_nonce: [tag; 32], exit_delay_units: 1, value: 100, unlock_hash: [tag; 32],
+				record: vec![], kind: arca_covenant::BatchKind::Tree,
+			}
+		}
+
+		#[tokio::test]
+		async fn reads_rounds_before_batches_and_skips_non_broadcast_rounds() {
+			let under = vec![
+				([10; 32], leaf_row(1, 1, 0)), // Built
+				([11; 32], leaf_row(2, 2, 0)), // Lost
+				([12; 32], leaf_row(3, 3, 0)), // Broadcast
+				([13; 32], leaf_row(4, 3, 0)), // Broadcast, same batch output (deduped)
+				([14; 32], leaf_row(5, 3, 9)), // Broadcast, lowest == None (accumulator)
+				([15; 32], leaf_row(6, 4, 1)), // Final
+				([16; 32], leaf_row(7, 5, 0)), // Missing round
+			];
+			let mut lowest = HashMap::from([
+				([1; 32], Some([101; 32])),
+				([2; 32], Some([102; 32])),
+				([3; 32], Some([103; 32])),
+				([4; 32], Some([103; 32])),
+				([5; 32], None),
+				([6; 32], Some([106; 32])),
+				([7; 32], Some([107; 32])),
+			]);
+			let source = RecordingSource {
+				rounds: vec![
+					round_row(1, RoundState::Built),
+					round_row(2, RoundState::Lost),
+					round_row(3, RoundState::Broadcast),
+					round_row(4, RoundState::Final),
+				],
+				batches: vec![
+					(batch_row(1, 0), vec![leaf_row(1, 1, 0)]),
+					(batch_row(2, 0), vec![leaf_row(2, 2, 0)]),
+					(batch_row(3, 0), vec![leaf_row(3, 3, 0), leaf_row(4, 3, 0)]),
+					(batch_row(4, 1), vec![leaf_row(6, 4, 1)]),
+				],
+				calls: Mutex::new(vec![]),
+			};
+
+			let ahead = HoldingReads::read_from(&source, &under, &mut lowest).await.unwrap();
+			let calls = source.calls.lock().unwrap();
+			assert_eq!(*calls, vec![
+				Call::Rounds(vec![1, 2, 3, 4, 5]),
+				Call::Batches(vec![(3, 0), (4, 1)]),
+				Call::Coins(vec![[3; 32], [4; 32], [6; 32]]),
+			]);
+			assert!(ahead.batches.contains_key(&(3, 0)));
+			assert!(ahead.batches.contains_key(&(4, 1)));
+			assert!(!ahead.batches.contains_key(&(1, 0)));
+			assert!(!ahead.batches.contains_key(&(2, 0)));
+		}
+
+		#[tokio::test]
+		async fn skips_batch_query_when_no_round_is_broadcast_or_final() {
+			let under = vec![
+				([10; 32], leaf_row(1, 1, 0)),
+				([11; 32], leaf_row(2, 2, 0)),
+			];
+			let mut lowest = HashMap::from([
+				([1; 32], Some([101; 32])),
+				([2; 32], Some([102; 32])),
+			]);
+			let source = RecordingSource {
+				rounds: vec![round_row(1, RoundState::Built), round_row(2, RoundState::Lost)],
+				batches: vec![(batch_row(1, 0), vec![]), (batch_row(2, 0), vec![])],
+				calls: Mutex::new(vec![]),
+			};
+
+			let ahead = HoldingReads::read_from(&source, &under, &mut lowest).await.unwrap();
+			assert_eq!(*source.calls.lock().unwrap(), vec![Call::Rounds(vec![1, 2])]);
+			assert!(ahead.batches.is_empty());
+
+			// Empty `under` issues neither round nor batch queries.
+			let empty_source = RecordingSource { rounds: vec![], batches: vec![], calls: Mutex::new(vec![]) };
+			let empty = HoldingReads::read_from(&empty_source, &[], &mut HashMap::new()).await.unwrap();
+			assert!(empty_source.calls.lock().unwrap().is_empty());
+			assert!(empty.rounds.is_empty() && empty.batches.is_empty());
+		}
+	}
+
+	mod schedule {
+		use std::sync::Mutex;
+
+		use super::*;
+
+		fn bh(tag: u8) -> BlockHash {
+			BlockHash::from_byte_array([tag; 32])
+		}
+
+		fn secs(s: u64) -> Duration {
+			Duration::from_secs(s)
+		}
+
+		#[test]
+		fn new_final_block_triggers_immediately_when_idle_or_past_interval() {
+			let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+			let mut sched = RoundSchedule::new(secs(60), t0);
+			sched.seed_final(Some((10, bh(10))));
+
+			// Startup attempt runs at t0 and builds nothing (idle).
+			assert!(sched.on_timer(t0));
+			sched.record_attempt(t0, t0, false);
+
+			// First new final block at t=20s triggers immediately because idle check
+			// did not arm a cooldown.
+			assert!(sched.on_final_tip(Some((11, bh(11))), t0 + secs(20)));
+			sched.record_attempt(t0 + secs(20), t0 + secs(20), true);
+
+			// Next final block 60s later triggers immediately.
+			assert!(sched.on_final_tip(Some((12, bh(12))), t0 + secs(80)));
+			sched.record_attempt(t0 + secs(80), t0 + secs(80), true);
+		}
+
+		#[test]
+		fn burst_of_fast_blocks_defers_to_min_interval_without_spamming_or_dropping() {
+			let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+			let mut sched = RoundSchedule::new(secs(60), t0);
+			sched.seed_final(Some((10, bh(10))));
+
+			// Block 11 builds immediately at t=0.
+			assert!(sched.on_final_tip(Some((11, bh(11))), t0));
+			sched.record_attempt(t0, t0, true);
+			assert_eq!(sched.next_deadline(), t0 + secs(75), "fallback includes 15s grace");
+
+			// Burst of blocks within min_interval does not build immediately, and arms
+			// a single deferred wakeup at last_built + min_interval (t=60s).
+			assert!(!sched.on_final_tip(Some((12, bh(12))), t0 + secs(2)));
+			assert_eq!(sched.next_deadline(), t0 + secs(60));
+			assert!(!sched.on_final_tip(Some((13, bh(13))), t0 + secs(5)));
+			assert!(!sched.on_final_tip(Some((14, bh(14))), t0 + secs(59)));
+			assert_eq!(sched.next_deadline(), t0 + secs(60));
+
+			// Before t=60s the timer does not fire; at t=60s the deferred build runs once.
+			assert!(!sched.on_timer(t0 + secs(59)));
+			assert!(sched.on_timer(t0 + secs(60)));
+			sched.record_attempt(t0 + secs(60), t0 + secs(60), true);
+			assert_eq!(sched.next_deadline(), t0 + secs(135), "back to fallback deadline");
+		}
+
+		#[test]
+		fn slightly_late_block_beats_fallback_grace_and_stays_phase_locked() {
+			let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+			let mut sched = RoundSchedule::new(secs(60), t0);
+			sched.seed_final(Some((10, bh(10))));
+
+			assert!(sched.on_final_tip(Some((11, bh(11))), t0));
+			sched.record_attempt(t0, t0 + secs(1), true);
+
+			// Block 12 arrives 2s late (t=62s): fallback has not fired yet (t=75s),
+			// so the block wins and triggers immediately, keeping phase locked.
+			assert!(!sched.on_timer(t0 + secs(62)));
+			assert!(sched.on_final_tip(Some((12, bh(12))), t0 + secs(62)));
+			sched.record_attempt(t0 + secs(62), t0 + secs(63), true);
+			assert_eq!(sched.next_deadline(), t0 + secs(137));
+
+			// Block 13 arrives at t=120s (58s after t=62s): deferred by 2s to t=122s,
+			// still right after block 13 instead of before it.
+			assert!(!sched.on_final_tip(Some((13, bh(13))), t0 + secs(120)));
+			assert_eq!(sched.next_deadline(), t0 + secs(122));
+			assert!(sched.on_timer(t0 + secs(122)));
+			sched.record_attempt(t0 + secs(122), t0 + secs(123), true);
+
+			// Block 14 arrives at t=183s (61s after t=122s): re-locks immediately.
+			assert!(sched.on_final_tip(Some((14, bh(14))), t0 + secs(183)));
+		}
+
+		#[test]
+		fn stalled_chain_falls_back_on_timer_then_relocks_on_next_block() {
+			let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+			let mut sched = RoundSchedule::new(secs(60), t0);
+			sched.seed_final(Some((10, bh(10))));
+
+			assert!(sched.on_final_tip(Some((11, bh(11))), t0));
+			sched.record_attempt(t0, t0, true);
+
+			// No blocks arrive: fallback fires at t=75s.
+			assert!(!sched.on_timer(t0 + secs(74)));
+			assert!(sched.on_timer(t0 + secs(75)));
+			sched.record_attempt(t0 + secs(75), t0 + secs(75), true);
+			assert_eq!(sched.next_deadline(), t0 + secs(150));
+
+			// When a block finally arrives 62s later (t=137s), phase re-locks to it.
+			assert!(sched.on_final_tip(Some((12, bh(12))), t0 + secs(137)));
+			sched.record_attempt(t0 + secs(137), t0 + secs(137), true);
+			assert_eq!(sched.next_deadline(), t0 + secs(212));
+		}
+
+		#[test]
+		fn reorg_triggers_while_duplicate_synced_and_rollback_drop_do_not() {
+			let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+			let mut sched = RoundSchedule::new(secs(60), t0);
+			sched.seed_final(Some((10, bh(10))));
+			assert!(sched.on_timer(t0));
+			sched.record_attempt(t0, t0, false);
+
+			// Duplicate Synced at the same final block does not re-trigger.
+			assert!(!sched.on_final_tip(Some((10, bh(10))), t0 + secs(5)));
+
+			// Transient anchor_ok=false (None without disconnect) does not clear
+			// the watermark or trigger when the same block returns.
+			assert!(!sched.on_final_tip(None, t0 + secs(6)));
+			assert!(!sched.on_final_tip(Some((10, bh(10))), t0 + secs(7)));
+
+			// Same-height different-hash reorg IS recognized as a newly final block.
+			sched.on_disconnected(10);
+			assert!(sched.on_final_tip(Some((10, bh(20))), t0 + secs(10)));
+			sched.record_attempt(t0 + secs(10), t0 + secs(10), false);
+			assert!(!sched.on_final_tip(Some((10, bh(20))), t0 + secs(15)));
+
+			// Rollback to an older already-final block lowers the watermark without
+			// triggering; when height 10 later finalizes again, it triggers.
+			sched.on_disconnected(10);
+			assert!(!sched.on_final_tip(Some((9, bh(9))), t0 + secs(20)));
+			assert!(sched.on_final_tip(Some((10, bh(30))), t0 + secs(25)));
+		}
+
+		#[test]
+		fn idle_check_does_not_suppress_next_newly_final_block() {
+			let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+			let mut sched = RoundSchedule::new(secs(60), t0);
+			sched.seed_final(Some((10, bh(10))));
+
+			// Startup idle check: builds 0 rounds, pushes fallback to 75s.
+			assert!(sched.on_timer(t0));
+			sched.record_attempt(t0, t0, false);
+			assert_eq!(sched.next_deadline(), t0 + secs(75));
+
+			// Block 11 arrives at t=10s: runs idle check (0 built).
+			assert!(sched.on_final_tip(Some((11, bh(11))), t0 + secs(10)));
+			sched.record_attempt(t0 + secs(10), t0 + secs(10), false);
+			assert_eq!(sched.next_deadline(), t0 + secs(85));
+
+			// A participation arrives and block 12 finalizes at t=25s (only 15s
+			// after the idle check): builds immediately because nothing was built
+			// at t=10s.
+			assert!(sched.on_final_tip(Some((12, bh(12))), t0 + secs(25)));
+			sched.record_attempt(t0 + secs(25), t0 + secs(25), true);
+
+			// Now that a round WAS built at t=25s, block 13 at t=35s is deferred.
+			assert!(!sched.on_final_tip(Some((13, bh(13))), t0 + secs(35)));
+			assert_eq!(sched.next_deadline(), t0 + secs(85));
+		}
+
+		#[test]
+		fn uncertain_or_failed_attempt_arms_cooldown_while_clean_idle_does_not() {
+			let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+			let mut sched = RoundSchedule::new(secs(60), t0);
+			sched.seed_final(Some((10, bh(10))));
+
+			// Clean idle attempt (built=0, errs=0 -> arm_cooldown=false) does not
+			// suppress the next final block.
+			assert!(!RunOutcome { built: 0, errs: 0 }.arm_cooldown());
+			assert!(sched.on_timer(t0));
+			sched.record_attempt(t0, t0, false);
+			assert!(sched.on_final_tip(Some((11, bh(11))), t0 + secs(10)));
+
+			// Per-asset error with 0 reported builds still arms cooldown.
+			assert!(RunOutcome { built: 0, errs: 1 }.arm_cooldown());
+			sched.record_attempt(t0 + secs(10), t0 + secs(11), true);
+			assert_eq!(sched.next_deadline(), t0 + secs(85));
+
+			// Next final block inside min_interval is deferred to started + min_interval.
+			assert!(!sched.on_final_tip(Some((12, bh(12))), t0 + secs(15)));
+			assert_eq!(sched.next_deadline(), t0 + secs(70));
+			assert!(!sched.on_timer(t0 + secs(69)));
+			assert!(sched.on_timer(t0 + secs(70)));
+		}
+
+		struct TestClock {
+			now: tokio::sync::watch::Sender<tokio::time::Instant>,
+			waiter: tokio::sync::watch::Sender<(u64, Option<tokio::time::Instant>)>,
+		}
+
+		struct WaiterClear<'a>(&'a tokio::sync::watch::Sender<(u64, Option<tokio::time::Instant>)>);
+
+		impl Drop for WaiterClear<'_> {
+			fn drop(&mut self) {
+				self.0.send_modify(|(_, deadline)| *deadline = None);
+			}
+		}
+
+		impl TestClock {
+			fn new() -> Self {
+				let t0 = tokio::time::Instant::from_std(std::time::Instant::now());
+				TestClock {
+					now: tokio::sync::watch::channel(t0).0,
+					waiter: tokio::sync::watch::channel((0, None)).0,
+				}
+			}
+
+			fn now(&self) -> tokio::time::Instant {
+				*self.now.borrow()
+			}
+
+			fn advance(&self, delta: Duration) {
+				self.now.send_modify(|t| *t += delta);
+			}
+
+			fn waiter_state(&self) -> (u64, Option<tokio::time::Instant>) {
+				*self.waiter.borrow()
+			}
+
+			async fn wait_deadline(&self, after_seq: u64, expected: tokio::time::Instant) -> u64 {
+				let mut rx = self.waiter.subscribe();
+				let state = tokio::time::timeout(
+					secs(3),
+					rx.wait_for(|(seq, deadline)| *seq > after_seq && deadline.is_some()),
+				)
+				.await
+				.expect("timed out waiting for run_loop to park on a deadline")
+				.expect("clock waiter closed");
+				assert_eq!(state.1, Some(expected), "unexpected logical deadline");
+				state.0
+			}
+		}
+
+		impl Clock for TestClock {
+			fn now(&self) -> tokio::time::Instant {
+				TestClock::now(self)
+			}
+
+			async fn sleep_until(&self, deadline: tokio::time::Instant) {
+				let mut rx = self.now.subscribe();
+				if *rx.borrow_and_update() >= deadline {
+					return;
+				}
+				self.waiter.send_modify(|(seq, d)| {
+					*seq += 1;
+					*d = Some(deadline);
+				});
+				let _clear = WaiterClear(&self.waiter);
+				let _ = rx.wait_for(|t| *t >= deadline).await;
+			}
+		}
+
+		#[derive(Debug, PartialEq, Eq)]
+		enum Step {
+			Disconnected(u64),
+			Pass,
+			ReleaseReady,
+			RunRounds,
+		}
+
+		struct NotifyOnDrop<'a>(&'a tokio::sync::Notify);
+
+		impl Drop for NotifyOnDrop<'_> {
+			fn drop(&mut self) {
+				self.0.notify_one();
+			}
+		}
+
+		struct MockRunner {
+			final_tip: Mutex<Option<(u64, BlockHash)>>,
+			outcome: Mutex<Result<RunOutcome, String>>,
+			calls: Mutex<Vec<Step>>,
+			step_done: tokio::sync::Notify,
+			wake: tokio::sync::Notify,
+			release_wake: tokio::sync::Notify,
+			build_entered: tokio::sync::Notify,
+			build_exited: tokio::sync::Notify,
+			build_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+			release_entered: tokio::sync::Notify,
+			release_dropped: tokio::sync::Notify,
+			release_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+		}
+
+		impl MockRunner {
+			fn new(initial_final: Option<(u64, BlockHash)>, built: usize) -> Self {
+				MockRunner {
+					final_tip: Mutex::new(initial_final),
+					outcome: Mutex::new(Ok(RunOutcome { built, errs: 0 })),
+					calls: Mutex::new(vec![]),
+					step_done: tokio::sync::Notify::new(),
+					wake: tokio::sync::Notify::new(),
+					release_wake: tokio::sync::Notify::new(),
+					build_entered: tokio::sync::Notify::new(),
+					build_exited: tokio::sync::Notify::new(),
+					build_gate: Mutex::new(None),
+					release_entered: tokio::sync::Notify::new(),
+					release_dropped: tokio::sync::Notify::new(),
+					release_gate: Mutex::new(None),
+				}
+			}
+
+			fn trigger_wake(&self) {
+				self.release_wake.notify_one();
+				self.wake.notify_one();
+			}
+
+			fn set_build_gate(&self, gate: Option<Arc<tokio::sync::Notify>>) {
+				*self.build_gate.lock().unwrap() = gate;
+			}
+
+			fn set_release_gate(&self, gate: Option<Arc<tokio::sync::Notify>>) {
+				*self.release_gate.lock().unwrap() = gate;
+			}
+
+			fn set_final(&self, tip: Option<(u64, BlockHash)>) {
+				*self.final_tip.lock().unwrap() = tip;
+			}
+
+			fn set_outcome(&self, outcome: Result<RunOutcome, &str>) {
+				*self.outcome.lock().unwrap() = outcome.map_err(|s| s.to_string());
+			}
+
+			fn record(&self, step: Step) {
+				self.calls.lock().unwrap().push(step);
+				self.step_done.notify_one();
+			}
+
+			fn take_calls(&self) -> Vec<Step> {
+				std::mem::take(&mut *self.calls.lock().unwrap())
+			}
+
+			async fn wait_calls(&self, n: usize) -> Vec<Step> {
+				let deadline = tokio::time::Instant::now() + secs(3);
+				loop {
+					let notified = self.step_done.notified();
+					{
+						let mut calls = self.calls.lock().unwrap();
+						if calls.len() >= n {
+							return std::mem::take(&mut *calls);
+						}
+					}
+					tokio::time::timeout_at(deadline, notified).await
+						.expect("timed out waiting for expected runner steps");
+				}
+			}
+		}
+
+		impl RoundRunner for MockRunner {
+			async fn on_chain_event(&self, event: &ChainEvent) -> Result<(), RoundError> {
+				if let ChainEvent::Disconnected { height, .. } = event {
+					self.record(Step::Disconnected(*height));
+				}
+				Ok(())
+			}
+
+			async fn pass(&self) -> Result<(), RoundError> {
+				self.record(Step::Pass);
+				Ok(())
+			}
+
+			async fn release_ready(&self) -> Result<(), RoundError> {
+				self.record(Step::ReleaseReady);
+				let gate = self.release_gate.lock().unwrap().clone();
+				if let Some(g) = gate {
+					let _drop_signal = NotifyOnDrop(&self.release_dropped);
+					self.release_entered.notify_one();
+					g.notified().await;
+				}
+				Ok(())
+			}
+
+			async fn run_rounds(&self) -> Result<RunOutcome, RoundError> {
+				self.record(Step::RunRounds);
+				let gate = self.build_gate.lock().unwrap().clone();
+				if let Some(g) = gate {
+					self.build_entered.notify_one();
+					g.notified().await;
+					self.build_exited.notify_one();
+				}
+				self.outcome.lock().unwrap().clone().map_err(RoundError::Internal)
+			}
+
+			async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, RoundError> {
+				Ok(*self.final_tip.lock().unwrap())
+			}
+
+			fn wake(&self) -> &tokio::sync::Notify {
+				&self.wake
+			}
+
+			fn release_wake(&self) -> &tokio::sync::Notify {
+				&self.release_wake
+			}
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_runs_pass_before_run_rounds_on_new_final_block_and_falls_back() {
+			let clock = Arc::new(TestClock::new());
+			let t0 = clock.now();
+			let interval = secs(60);
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner, rx, Some(interval), clock.as_ref()).await }
+			});
+
+			// Startup check runs immediately at t=0 (idle: 0 built, 0 errs).
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(0, t0 + secs(75)).await;
+
+			// Duplicate Synced at seeded block 10 runs pass() only, never run_rounds().
+			tx.send(ChainEvent::Synced { height: 10, hash: bh(10) }).unwrap();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(75)).await;
+
+			// Newly final block 11 arrives at t=10s while idle: pass() runs FIRST
+			// (marking confirmed rounds final & freeing UTXOs), then run_rounds(),
+			// then pass() to broadcast the newly built round — well before the
+			// fallback deadline at t=75s.
+			clock.advance(secs(10));
+			runner.set_outcome(Ok(RunOutcome { built: 1, errs: 0 }));
+			runner.set_final(Some((11, bh(11))));
+			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
+			assert_eq!(runner.wait_calls(3).await, vec![Step::Pass, Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(85)).await;
+
+			// Slightly late block 12 arrives at t=72s (past min_interval=60s since
+			// t=10s, inside the 15s fallback grace ending at t=85s): fallback has
+			// not fired, and the block triggers immediately right after Synced.
+			clock.advance(secs(62));
+			tokio::task::yield_now().await;
+			assert!(runner.take_calls().is_empty(), "fallback must not fire before grace expires");
+			assert_eq!(clock.waiter_state(), (seq, Some(t0 + secs(85))));
+			runner.set_final(Some((12, bh(12))));
+			tx.send(ChainEvent::Synced { height: 12, hash: bh(12) }).unwrap();
+			assert_eq!(runner.wait_calls(3).await, vec![Step::Pass, Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(147)).await;
+
+			// Chain stalls: no blocks arrive -> nothing fires 1s before fallback,
+			// then fallback fires at exactly t=147s (72s + 60s + 15s). Return clean
+			// idle so last_built stays at t=72s and the reorg below fires immediately.
+			runner.set_outcome(Ok(RunOutcome { built: 0, errs: 0 }));
+			clock.advance(secs(74));
+			tokio::task::yield_now().await;
+			assert!(runner.take_calls().is_empty(), "fallback fired before exact deadline");
+			clock.advance(secs(1));
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(222)).await;
+
+			// Reorg at same height with a different hash at t=152s triggers
+			// Disconnected -> Pass -> RunRounds -> Pass and resets fallback to 152s + 75s.
+			clock.advance(secs(5));
+			runner.set_outcome(Ok(RunOutcome { built: 1, errs: 0 }));
+			runner.set_final(Some((12, bh(99))));
+			tx.send(ChainEvent::Disconnected { height: 12, hash: bh(12), watched: vec![] }).unwrap();
+			tx.send(ChainEvent::Synced { height: 12, hash: bh(99) }).unwrap();
+			assert_eq!(runner.wait_calls(4).await, vec![Step::Disconnected(12), Step::Pass, Step::RunRounds, Step::Pass]);
+			let _seq = clock.wait_deadline(seq, t0 + secs(227)).await;
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_error_arms_cooldown_and_defers_next_final_block() {
+			let clock = Arc::new(TestClock::new());
+			let t0 = clock.now();
+			let interval = secs(60);
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner, rx, Some(interval), clock.as_ref()).await }
+			});
+
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(0, t0 + secs(75)).await;
+
+			// Block 11 at t=10s triggers run_rounds which returns Err (e.g. failure
+			// after partial work): cooldown is armed from t=10s.
+			clock.advance(secs(10));
+			runner.set_outcome(Err("takes_waiting failed"));
+			runner.set_final(Some((11, bh(11))));
+			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
+			assert_eq!(runner.wait_calls(2).await, vec![Step::Pass, Step::RunRounds]);
+			let seq = clock.wait_deadline(seq, t0 + secs(85)).await;
+
+			// Block 12 at t=20s (inside min_interval=60s) must run pass() only and
+			// defer the next run_rounds() until started + min_interval (t=70s).
+			clock.advance(secs(10));
+			runner.set_outcome(Ok(RunOutcome { built: 1, errs: 0 }));
+			runner.set_final(Some((12, bh(12))));
+			tx.send(ChainEvent::Synced { height: 12, hash: bh(12) }).unwrap();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(70)).await;
+
+			// Still deferred at t=69s; fires at exact deferred deadline t=70s.
+			clock.advance(secs(49));
+			tokio::task::yield_now().await;
+			assert!(runner.take_calls().is_empty());
+			clock.advance(secs(1));
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let _seq = clock.wait_deadline(seq, t0 + secs(145)).await;
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_collected_asset_error_arms_cooldown_and_defers_next_final_block() {
+			let clock = Arc::new(TestClock::new());
+			let t0 = clock.now();
+			let interval = secs(60);
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner, rx, Some(interval), clock.as_ref()).await }
+			});
+
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(0, t0 + secs(75)).await;
+
+			// Block 11 at t=10s triggers run_rounds returning Ok with built=0, errs=1
+			// (e.g. a per-asset error after persisting a round): follow-up pass()
+			// still runs and cooldown is armed from t=10s.
+			clock.advance(secs(10));
+			runner.set_outcome(Ok(RunOutcome { built: 0, errs: 1 }));
+			runner.set_final(Some((11, bh(11))));
+			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
+			assert_eq!(runner.wait_calls(3).await, vec![Step::Pass, Step::RunRounds, Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(85)).await;
+
+			// Block 12 at t=25s (inside min_interval=60s) runs pass() only and defers
+			// run_rounds() until started + min_interval (t=70s).
+			clock.advance(secs(15));
+			runner.set_outcome(Ok(RunOutcome { built: 1, errs: 0 }));
+			runner.set_final(Some((12, bh(12))));
+			tx.send(ChainEvent::Synced { height: 12, hash: bh(12) }).unwrap();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+			let seq = clock.wait_deadline(seq, t0 + secs(70)).await;
+
+			// Still deferred at t=69s; fires at t=70s.
+			clock.advance(secs(44));
+			tokio::task::yield_now().await;
+			assert!(runner.take_calls().is_empty());
+			clock.advance(secs(1));
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+			let _seq = clock.wait_deadline(seq, t0 + secs(145)).await;
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_with_no_interval_never_auto_builds() {
+			let clock = Arc::new(TestClock::new());
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 1));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner, rx, None, clock.as_ref()).await }
+			});
+
+			runner.set_final(Some((11, bh(11))));
+			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+
+			clock.advance(secs(3600));
+			runner.set_final(Some((12, bh(12))));
+			tx.send(ChainEvent::Synced { height: 12, hash: bh(12) }).unwrap();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_wake_releases_do_not_wait_behind_run_rounds() {
+			let clock = Arc::new(TestClock::new());
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner, rx, Some(secs(60)), clock.as_ref()).await }
+			});
+
+			// Drain initial startup pass so we can test the newly-final-block
+			// arm where a clean idle build (built=0, errs=0) would normally
+			// skip the follow-up pass().
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+
+			let gate = Arc::new(tokio::sync::Notify::new());
+			runner.set_build_gate(Some(gate.clone()));
+			clock.advance(secs(10));
+			runner.set_final(Some((11, bh(11))));
+			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
+
+			// Wait until run_rounds() has started and is paused mid-build.
+			runner.build_entered.notified().await;
+			assert_eq!(runner.wait_calls(2).await, vec![Step::Pass, Step::RunRounds]);
+
+			// Wakes while run_rounds() is still building other assets' rounds
+			// run release_ready() concurrently without waiting for run_rounds().
+			runner.trigger_wake();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::ReleaseReady]);
+			runner.trigger_wake();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::ReleaseReady]);
+
+			// Once run_rounds() finishes (even with built=0, errs=0), a full
+			// follow-up pass() still runs because a wake arrived during build.
+			gate.notify_one();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_wake_during_failed_run_rounds_still_runs_pass() {
+			let clock = Arc::new(TestClock::new());
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let gate = Arc::new(tokio::sync::Notify::new());
+			runner.set_build_gate(Some(gate.clone()));
+			runner.set_outcome(Err("transient error"));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner, rx, Some(secs(60)), clock.as_ref()).await }
+			});
+
+			runner.build_entered.notified().await;
+			assert_eq!(runner.wait_calls(1).await, vec![Step::RunRounds]);
+
+			runner.trigger_wake();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::ReleaseReady]);
+
+			// Even when run_rounds() returns Err, the stored wake permit runs
+			// pass() on the very next loop iteration.
+			gate.notify_one();
+			assert_eq!(runner.wait_calls(1).await, vec![Step::Pass]);
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_run_rounds_and_release_ready_make_concurrent_progress() {
+			let clock = Arc::new(TestClock::new());
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let (tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner, rx, Some(secs(60)), clock.as_ref()).await }
+			});
+
+			// Drain startup pass cleanly.
+			assert_eq!(runner.wait_calls(2).await, vec![Step::RunRounds, Step::Pass]);
+
+			// Arm both gates: run_rounds() pauses mid-build (e.g. holding a DB
+			// connection/transaction), wake fires release_ready() in its own
+			// task which pauses mid-release (e.g. waiting on a DB pool slot or
+			// row lock).
+			let build_gate = Arc::new(tokio::sync::Notify::new());
+			let release_gate = Arc::new(tokio::sync::Notify::new());
+			runner.set_build_gate(Some(build_gate.clone()));
+			runner.set_release_gate(Some(release_gate.clone()));
+
+			clock.advance(secs(10));
+			runner.set_final(Some((11, bh(11))));
+			tx.send(ChainEvent::Synced { height: 11, hash: bh(11) }).unwrap();
+			tokio::time::timeout(secs(3), runner.build_entered.notified()).await.expect("run_rounds entered");
+
+			runner.trigger_wake();
+			tokio::time::timeout(secs(3), runner.release_entered.notified()).await.expect("release_ready entered concurrently");
+
+			// Opening build_gate while release_ready() is still blocked MUST
+			// allow run_rounds() to finish immediately (no intra-task freeze).
+			build_gate.notify_one();
+			let progressed = tokio::time::timeout(Duration::from_millis(500), runner.build_exited.notified()).await;
+			release_gate.notify_one();
+			assert!(progressed.is_ok(), "run_rounds() must make forward progress while release_ready() is in flight");
+
+			drop(tx);
+			task.await.unwrap();
+		}
+
+		#[tokio::test]
+		async fn spawn_loop_abort_stops_release_worker() {
+			let clock = Arc::new(TestClock::new());
+			let runner = Arc::new(MockRunner::new(Some((10, bh(10))), 0));
+			let release_gate = Arc::new(tokio::sync::Notify::new());
+			runner.set_release_gate(Some(release_gate));
+			let (_tx, rx) = broadcast::channel(32);
+			let task = tokio::spawn({
+				let runner = runner.clone();
+				let clock = clock.clone();
+				async move { run_loop(runner, rx, None, clock.as_ref()).await }
+			});
+
+			// Trigger a release so the independent release worker is actively
+			// blocked inside release_ready(), then abort the outer loop task.
+			runner.trigger_wake();
+			tokio::time::timeout(secs(3), runner.release_entered.notified()).await.expect("release_ready entered");
+
+			task.abort();
+			let _ = task.await;
+
+			// AbortOnDrop must immediately abort the child release worker too.
+			tokio::time::timeout(secs(3), runner.release_dropped.notified())
+				.await
+				.expect("aborting run_loop must abort its release worker");
+
+			// Wait briefly for the runtime to release the aborted worker's Arc.
+			let deadline = tokio::time::Instant::now() + secs(3);
+			while Arc::strong_count(&runner) > 1 {
+				assert!(tokio::time::Instant::now() < deadline, "release worker leaked runner Arc");
+				tokio::task::yield_now().await;
+			}
+		}
+	}
+
+	mod in_flight_cache {
+		use super::*;
+		use std::sync::Mutex;
+
+		fn asset(n: u8) -> AssetId {
+			AssetId::from_byte_array([n; 32])
+		}
+
+		fn slot(given: u8, a: AssetId, value: u64, leaf: u8, round_id: i64, vout: u32, node: Option<u8>) -> InFlightSlot {
+			InFlightSlot {
+				given: [given; 32],
+				asset: a.into_inner().to_byte_array(),
+				value,
+				leaf_id: [leaf; 32],
+				round_id,
+				vout,
+				record: match node {
+					Some(h) => vec![h; 32],
+					None => vec![],
+				},
+			}
+		}
+
+		fn fake_lowest(record: &[u8]) -> Option<[u8; 32]> {
+			(record.len() == 32).then(|| {
+				let mut out = [0u8; 32];
+				out.copy_from_slice(record);
+				out
+			})
+		}
+
+		#[derive(Debug, Clone, PartialEq, Eq)]
+		enum Query {
+			All,
+			Of(AssetId),
+		}
+
+		struct MockInFlightSource {
+			slots: Mutex<Vec<InFlightSlot>>,
+			queries: Mutex<Vec<Query>>,
+			fail_next_of: Mutex<Option<AssetId>>,
+		}
+
+		impl MockInFlightSource {
+			fn new(slots: Vec<InFlightSlot>) -> Self {
+				MockInFlightSource {
+					slots: Mutex::new(slots),
+					queries: Mutex::new(vec![]),
+					fail_next_of: Mutex::new(None),
+				}
+			}
+
+			fn push_slot(&self, s: InFlightSlot) {
+				self.slots.lock().unwrap().push(s);
+			}
+
+			fn queries(&self) -> Vec<Query> {
+				self.queries.lock().unwrap().clone()
+			}
+		}
+
+		impl InFlightSource for MockInFlightSource {
+			async fn in_flight_slots(&self) -> Result<Vec<InFlightSlot>, StoreError> {
+				self.queries.lock().unwrap().push(Query::All);
+				Ok(self.slots.lock().unwrap().clone())
+			}
+
+			async fn in_flight_slots_of(&self, a: &[u8; 32]) -> Result<Vec<InFlightSlot>, StoreError> {
+				let id = AssetId::from_byte_array(*a);
+				self.queries.lock().unwrap().push(Query::Of(id));
+				if self.fail_next_of.lock().unwrap().take() == Some(id) {
+					return Err(StoreError::Corrupt("injected reload error".into()));
+				}
+				Ok(self.slots.lock().unwrap().iter().filter(|s| s.asset == *a).cloned().collect())
+			}
+		}
+
+		fn participation_with_inputs(inputs: &[(u8, AssetId, u64, bool)], out_asset: AssetId) -> ParticipationRow {
+			use crate::store::{ParticipationInput, ParticipationOutput};
+			ParticipationRow {
+				id: [1; 32],
+				unlock_hash: [2; 32],
+				preimage: [3; 32],
+				attempt: 0,
+				round_id: None,
+				state: ParticipationState::Pending,
+				not_before: None,
+				refund_delay_units: 1,
+				inputs: inputs.iter().map(|(leaf, a, v, ret)| ParticipationInput {
+					leaf_id: [*leaf; 32],
+					asset: a.into_inner().to_byte_array(),
+					value: *v,
+					margin: 1,
+					attestation: [0; 64],
+					returned: *ret,
+				}).collect(),
+				outputs: vec![ParticipationOutput {
+					asset: out_asset.into_inner().to_byte_array(),
+					value: 100,
+					kind: WantedKind::Leaf {
+						template: "vtxo-2".into(),
+						owner_key: [4; 32],
+						owner_nonce: [5; 32],
+						exit_delay_units: 1,
+						operator_nonce: [6; 32],
+						htlc: None,
+						order: None,
+						landing: None,
+						channel: None,
+						claim: None,
+					},
+					leaf_id: None,
+				}],
+				fees: vec![],
+				waiting: None,
+				void_reason: None,
+				fill: None,
+				record_formats: vec![],
+				arriving: vec![],
+			}
+		}
+
+		#[tokio::test]
+		async fn four_assets_three_round_kinds_loads_once_and_invalidates_only_built_asset() {
+			let (a, b, c, d) = (asset(1), asset(2), asset(3), asset(4));
+			let source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(20, b, 200, 2, 2, 0, Some(102)),
+				slot(30, c, 300, 3, 3, 0, Some(103)),
+				slot(40, d, 400, 4, 4, 0, Some(104)),
+			]);
+			let mut cache = InFlightPassCache::new();
+
+			// Simulate 4 assets x 3 round kinds (free, shared, solo):
+			// - free has no inputs (needed empty -> 0 queries, invalidates nothing)
+			// - shared checks cap and builds 1 round for that asset, adding a new
+			//   in-flight coin and invalidating ONLY that asset
+			// - solo checks cap for that same asset right after shared built,
+			//   reloading ONLY that asset via in_flight_slots_of (never full scan)
+			for (i, &cur) in [a, b, c, d].iter().enumerate() {
+				// free: no inputs
+				cache.ensure_with(&source, &BTreeSet::new(), fake_lowest).await.unwrap();
+				// shared: checks cur
+				let set = BTreeSet::from([cur]);
+				cache.ensure_with(&source, &set, fake_lowest).await.unwrap();
+				let view = cache.view(&set, &HashSet::new());
+				assert_eq!(view.flight.get(&cur).copied(), Some(((i as u64) + 1) * 100));
+				// shared builds a round giving up a new coin of cur
+				source.push_slot(slot(50 + i as u8, cur, 50, 50 + i as u8, 10 + i as i64, 0, Some(200 + i as u8)));
+				cache.invalidate([cur]);
+				// solo checks cur again -> reloads ONLY cur
+				cache.ensure_with(&source, &set, fake_lowest).await.unwrap();
+				let view_after = cache.view(&set, &HashSet::new());
+				assert_eq!(view_after.flight.get(&cur).copied(), Some(((i as u64) + 1) * 100 + 50));
+				// A second check of cur without another build does 0 queries.
+				cache.ensure_with(&source, &set, fake_lowest).await.unwrap();
+			}
+
+			// Exactly 1 full load (not 12!), plus 1 targeted single-asset reload
+			// per asset after its shared round built. No unrelated asset ever
+			// reloaded for another asset's build.
+			assert_eq!(source.queries(), vec![
+				Query::All,
+				Query::Of(a),
+				Query::Of(b),
+				Query::Of(c),
+				Query::Of(d),
+			]);
+		}
+
+		#[tokio::test]
+		async fn no_round_built_invalidates_nothing_and_error_keeps_dirty() {
+			let (a, b, c) = (asset(1), asset(2), asset(3));
+			let source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(20, b, 200, 2, 2, 0, Some(102)),
+			]);
+			let mut cache = InFlightPassCache::new();
+
+			// Multiple assets checked with Ok(None) (no builds): only 1 query total.
+			for cur in [a, b, c, a, b, c] {
+				cache.ensure_with(&source, &BTreeSet::from([cur]), fake_lowest).await.unwrap();
+			}
+			// A free round with no inputs invalidates nothing.
+			let free_row = participation_with_inputs(&[], a);
+			assert!(given_assets(std::slice::from_ref(&free_row)).is_empty());
+			cache.invalidate(given_assets(&[free_row]));
+			cache.ensure_with(&source, &BTreeSet::from([a]), fake_lowest).await.unwrap();
+			assert_eq!(source.queries(), vec![Query::All]);
+
+			// If a single-asset reload fails, that asset stays dirty and retries.
+			cache.invalidate([a]);
+			*source.fail_next_of.lock().unwrap() = Some(a);
+			assert!(cache.ensure_with(&source, &BTreeSet::from([a]), fake_lowest).await.is_err());
+			source.push_slot(slot(11, a, 25, 11, 9, 0, Some(109)));
+			cache.ensure_with(&source, &BTreeSet::from([a]), fake_lowest).await.unwrap();
+			let view = cache.view(&BTreeSet::from([a]), &HashSet::new());
+			assert_eq!(view.flight.get(&a).copied(), Some(125));
+			assert_eq!(source.queries(), vec![Query::All, Query::Of(a), Query::Of(a)]);
+		}
+
+		#[tokio::test]
+		async fn fill_round_invalidates_only_active_input_assets() {
+			let (a, b, c) = (asset(1), asset(2), asset(3));
+			let source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(20, b, 200, 2, 2, 0, Some(102)),
+				slot(30, c, 300, 3, 3, 0, Some(103)),
+			]);
+			let mut cache = InFlightPassCache::new();
+			cache.ensure_with(&source, &BTreeSet::from([a, b, c]), fake_lowest).await.unwrap();
+
+			// A fill round producing output leaves in asset A whose take gives up
+			// an active input in asset B (and a returned input in C): invalidates
+			// ONLY asset B, NOT A and NOT C.
+			let take = participation_with_inputs(&[(1, b, 50, false), (2, c, 70, true)], a);
+			let dirty = given_assets(&[take]);
+			assert_eq!(dirty, BTreeSet::from([b]));
+			source.push_slot(slot(21, b, 50, 21, 5, 0, Some(105)));
+			cache.invalidate(dirty);
+
+			// Checking A and C hits the cache (0 new queries); checking B reloads ONLY B.
+			cache.ensure_with(&source, &BTreeSet::from([a, c]), fake_lowest).await.unwrap();
+			assert_eq!(source.queries(), vec![Query::All]);
+			cache.ensure_with(&source, &BTreeSet::from([b]), fake_lowest).await.unwrap();
+			assert_eq!(source.queries(), vec![Query::All, Query::Of(b)]);
+			let view = cache.view(&BTreeSet::from([a, b, c]), &HashSet::new());
+			assert_eq!(view.flight.get(&a).copied(), Some(100));
+			assert_eq!(view.flight.get(&b).copied(), Some(250));
+			assert_eq!(view.flight.get(&c).copied(), Some(300));
+
+			// When a fill round's takes give up inputs in both A and B, both invalidate.
+			let take_both = participation_with_inputs(&[(3, a, 10, false), (4, b, 20, false)], a);
+			assert_eq!(given_assets(&[take_both]), BTreeSet::from([a, b]));
+		}
+
+		#[tokio::test]
+		async fn derived_totals_count_multi_slot_given_coins_once_and_load_once_uses_single_asset_query() {
+			let (a, b) = (asset(1), asset(2));
+			// Given coin 10 (value 100) rests on 3 batch leaves: two tree lowest
+			// nodes (101, 102) and one accumulator slot (None). It must count
+			// once (100), never 300.
+			let source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(10, a, 100, 2, 1, 1, Some(102)),
+				slot(10, a, 100, 3, 2, 0, None),
+				slot(11, a, 40, 4, 1, 0, Some(101)),
+				slot(20, b, 250, 5, 3, 0, Some(201)),
+				slot(20, b, 250, 6, 3, 1, Some(202)),
+			]);
+
+			// Full cache view derives exact unique-given totals and node batches.
+			let mut cache = InFlightPassCache::new();
+			cache.ensure_with(&source, &BTreeSet::from([a]), fake_lowest).await.unwrap();
+			let relevant = HashSet::from([[101; 32]]);
+			let view = cache.view(&BTreeSet::from([a]), &relevant);
+			assert_eq!(view.flight, BTreeMap::from([(a, 140)]));
+			assert_eq!(view.open, HashSet::from([[101; 32]]));
+			assert_eq!(view.batches, BTreeSet::from([(1, 0)]));
+			assert_eq!(view.in_flight.len(), 2);
+			assert_eq!(view.in_flight[&[10; 32]], (a, 100, vec![Some([101; 32]), Some([102; 32]), None]));
+			assert_eq!(view.in_flight[&[11; 32]], (a, 40, vec![Some([101; 32])]));
+
+			// Asset B uses the same cached full load (0 extra queries).
+			let view_b = cache.view(&BTreeSet::from([b]), &HashSet::from([[202; 32]]));
+			assert_eq!(view_b.flight, BTreeMap::from([(b, 250)]));
+			assert_eq!(view_b.open, HashSet::from([[202; 32]]));
+			assert_eq!(view_b.batches, BTreeSet::from([(3, 1)]));
+			assert_eq!(view_b.in_flight[&[20; 32]], (b, 250, vec![Some([201; 32]), Some([202; 32])]));
+			assert_eq!(source.queries(), vec![Query::All]);
+
+			// Uncached direct caller for a single asset uses in_flight_slots_of directly.
+			let direct_source = MockInFlightSource::new(vec![
+				slot(10, a, 100, 1, 1, 0, Some(101)),
+				slot(10, a, 100, 2, 1, 1, Some(102)),
+				slot(20, b, 250, 5, 3, 0, Some(201)),
+			]);
+			let single = InFlightPassCache::load_once_with(&direct_source, &BTreeSet::from([a]), fake_lowest).await.unwrap();
+			let view_single = single.view(&BTreeSet::from([a]), &HashSet::new());
+			assert_eq!(view_single.flight, BTreeMap::from([(a, 100)]));
+			assert_eq!(direct_source.queries(), vec![Query::Of(a)]);
+		}
+
+		fn test_leaf_record(asset: AssetId, seed: u8) -> arca_covenant::LeafRecord {
+			use arca_covenant::{ClockSchedule, LeafSpec, ReserveRule, Template, Tree, TreeParams};
+			use elements::secp256k1_zkp::{Keypair, Secp256k1};
+			let secp = Secp256k1::new();
+			let key = |s: u8| Keypair::from_seckey_slice(&secp, &[s; 32]).unwrap().x_only_public_key().0;
+			let params = TreeParams {
+				asset,
+				chain: arca_covenant::Chain::new(BlockHash::from_byte_array([7; 32])),
+				schedule: ClockSchedule::never(key(1)),
+				burn: false,
+				delegated_reclaim: false,
+				radix: 4,
+				reserve: ReserveRule::Fixed { node: 10, entry: 10 },
+				min_leaf: 100,
+			};
+			let leaves = vec![
+				LeafSpec {
+					template: Template::Vtxo2,
+					owner: key(seed),
+					value: 1_000,
+					owner_nonce: [seed; 32],
+					operator_nonce: [seed + 1; 32],
+					exit_delay: arca_covenant::RelativeTime::from_units(1).unwrap(),
+					unlock_hash: [seed + 2; 32],
+					htlc: None,
+					order: None,
+					landing: None,
+					channel: None,
+					claim: None,
+				},
+				LeafSpec {
+					template: Template::Vtxo2,
+					owner: key(seed + 10),
+					value: 1_000,
+					owner_nonce: [seed + 10; 32],
+					operator_nonce: [seed + 11; 32],
+					exit_delay: arca_covenant::RelativeTime::from_units(1).unwrap(),
+					unlock_hash: [seed + 12; 32],
+					htlc: None,
+					order: None,
+					landing: None,
+					channel: None,
+					claim: None,
+				},
+			];
+			Tree::build(params, &leaves).unwrap().record(0)
+		}
+
+		fn multi_asset_transfer_record(rec_a: arca_covenant::LeafRecord, rec_b: arca_covenant::LeafRecord) -> CoinRecord {
+			use arca_covenant::spend::Pair;
+			use arca_covenant::{ExplicitOutput, NewLeaf, Transfer, TransferInput};
+			use elements::secp256k1_zkp::schnorr::Signature;
+			let sig = Signature::from_slice(&[1u8; 64]).unwrap();
+			let pair = Pair { operator: sig, owner: sig };
+			let input = |record: arca_covenant::LeafRecord| TransferInput {
+				coin: CoinRecord::Leaf { record, preimage: [0; 32], auths: vec![] },
+				checkpoint_value: 900,
+				checkpoint: pair,
+				reassignment: pair,
+				exit: false,
+				lock: None,
+			};
+			let owner = rec_a.owner;
+			let a = rec_a.asset;
+			CoinRecord::Transfer(Box::new(Transfer {
+				inputs: vec![input(rec_a), input(rec_b)],
+				outputs: vec![ExplicitOutput { asset: a, value: 800, script_pubkey: elements::Script::new() }],
+				index: 0,
+				leaf: NewLeaf {
+					owner,
+					owner_nonce: [99; 32],
+					creator_nonce: [98; 32],
+					exit_delay: arca_covenant::RelativeTime::from_units(1).unwrap(),
+					htlc: None,
+					landing: None,
+					v2: true,
+					lock: None,
+				},
+			}))
+		}
+
+		#[tokio::test]
+		async fn cross_asset_descendant_keeps_counterparty_open_node() {
+			let (a, b) = (asset(1), asset(2));
+			let rec_a = test_leaf_record(a, 10);
+			let rec_b = test_leaf_record(b, 30);
+			let bytes_a = rec_a.to_bytes().unwrap();
+			let bytes_b = rec_b.to_bytes().unwrap();
+			let h_a = lowest_of(&bytes_a).expect("lowest node A");
+			let h_b = lowest_of(&bytes_b).expect("lowest node B");
+			assert_ne!(h_a, h_b);
+
+			let single_a = CoinRecord::Leaf { record: rec_a.clone(), preimage: [0; 32], auths: vec![] };
+			let descendant = multi_asset_transfer_record(rec_a, rec_b);
+			let needed = BTreeSet::from([a]);
+
+			// Multi-asset descendant expands query_assets to {A, B}.
+			let mut relevant = HashSet::new();
+			let mut query_assets = needed.clone();
+			collect_relevant_nodes(&descendant, &mut relevant, &mut query_assets);
+			assert_eq!(query_assets, BTreeSet::from([a, b]));
+			assert!(relevant.contains(&h_a) && relevant.contains(&h_b));
+
+			let slots = vec![
+				InFlightSlot { given: [10; 32], asset: a.into_inner().to_byte_array(), value: 100, leaf_id: [1; 32], round_id: 1, vout: 0, record: bytes_a },
+				InFlightSlot { given: [20; 32], asset: b.into_inner().to_byte_array(), value: 200, leaf_id: [2; 32], round_id: 2, vout: 0, record: bytes_b },
+			];
+
+			// Pass-local cache loads both A and B and preserves H_B in open/batches/in_flight.
+			let source = MockInFlightSource::new(slots.clone());
+			let mut cache = InFlightPassCache::new();
+			cache.ensure(&source, &query_assets).await.unwrap();
+			let view = cache.view(&query_assets, &relevant);
+			assert!(view.open.contains(&h_a), "own asset lowest node must be open");
+			assert!(view.open.contains(&h_b), "counterparty asset lowest node must stay open");
+			assert!(view.batches.contains(&(1, 0)) && view.batches.contains(&(2, 0)));
+			assert!(view.in_flight.contains_key(&[10; 32]) && view.in_flight.contains_key(&[20; 32]));
+			assert_eq!(source.queries(), vec![Query::All]);
+
+			// If B is invalidated mid-pass, ensuring query_assets reloads B cleanly.
+			cache.invalidate([b]);
+			cache.ensure(&source, &query_assets).await.unwrap();
+			let view_reloaded = cache.view(&query_assets, &relevant);
+			assert!(view_reloaded.open.contains(&h_b) && view_reloaded.batches.contains(&(2, 0)));
+			assert_eq!(source.queries(), vec![Query::All, Query::Of(b)]);
+
+			// Uncached load_once with multi-asset query_assets loads both A and B.
+			let direct_multi = MockInFlightSource::new(slots.clone());
+			let once = InFlightPassCache::load_once(&direct_multi, &query_assets).await.unwrap();
+			let view_once = once.view(&query_assets, &relevant);
+			assert!(view_once.open.contains(&h_a) && view_once.open.contains(&h_b));
+			assert!(view_once.batches.contains(&(2, 0)));
+			assert_eq!(direct_multi.queries(), vec![Query::All]);
+
+			// Normal single-asset coin keeps query_assets == needed == {A}: zero extra queries.
+			let mut single_relevant = HashSet::new();
+			let mut single_assets = needed.clone();
+			collect_relevant_nodes(&single_a, &mut single_relevant, &mut single_assets);
+			assert_eq!(single_assets, BTreeSet::from([a]));
+			let direct_single = MockInFlightSource::new(slots);
+			let once_single = InFlightPassCache::load_once(&direct_single, &single_assets).await.unwrap();
+			let view_single = once_single.view(&single_assets, &single_relevant);
+			assert!(view_single.open.contains(&h_a) && !view_single.open.contains(&h_b));
+			assert_eq!(direct_single.queries(), vec![Query::Of(a)]);
+		}
 	}
 }

@@ -1,0 +1,499 @@
+//! `sync` and `deposits` in slices (`budget_ms`).
+//!
+//! The library runs one command at a time, and a command runs to its end. A
+//! program that answers others from the wallet (a maker's firm offer, a
+//! page's trade) asks for `sync` and `deposits` with `budget_ms`: the
+//! command stops at the first safe point past that many milliseconds of the
+//! pass's work, answers `more: true`, and the next call with the same
+//! arguments goes on where it stopped. Between two calls the program runs
+//! whatever it was asked. Without `budget_ms` everything runs in one call,
+//! as it always has.
+//!
+//! **Safe points.** A slice stops only between two steps of `sync`, or
+//! between two items of a long step ([`ITEMS`]): a participation, a coin's
+//! refresh, a call asking the operator which coins hold its capital back
+//! (`holding_back`, 64 coins a call), a coin's deposit, a coin taken home,
+//! an exit moved on, a payment over Lightning, a plan, an order. An item
+//! that has started runs to its end, so nothing is ever cut between a
+//! signature and its record, between handing over forfeits and recording it,
+//! or between a broadcast and its record; nor are the deposits a trade's
+//! coins go to at once, before the trade is reported done, which run outside
+//! the slice. Any other step runs whole in one slice and runs once a pass.
+//! Each step reads the coins and records it works on from the store when it
+//! runs, so a command run between two slices (a payment, a refresh, a
+//! trade) is seen by every step after it; only what a pass reads once (below)
+//! is carried from one slice to the next.
+//!
+//! **The resume point** is kept in the store ([`SYNC_RESUME`]): the step to
+//! run next, the items of that step already done in this pass, and what the
+//! steps done so far answered, each with the slice it ran in. A process that
+//! stops between two slices goes on from there; one that stops inside a
+//! slice goes on from the slice before, and each step it runs again finds
+//! its finished items finished in the store. A resumed slice takes the
+//! re-check every other command takes at its start: the lineage watch while
+//! the chain's tip is the one the last complete re-check ran at, the whole
+//! re-check when it is not, so no slice acts on a tip it has not looked at
+//! (its changes join the pass's).
+//!
+//! **What a pass pays once, and what it never takes on trust.** The witness
+//! of the operator's signer's record and the operator's `info` are taken at
+//! the start of a pass. A slice that resumes the pass takes them as the pass
+//! found them only on the tip they were taken at (the resume point keeps
+//! that tip) and only while a witness stands in the process, one that
+//! succeeded within [`super::wallet::WITNESS_FOR`]; any other slice, a
+//! process opened afresh among them, takes them again, patiently, after its
+//! re-check. The record of an earlier witness is never good on its own. In
+//! one call as in slices, each step that works with the operator starts on a
+//! witness that stands, taking one again when the last is older; every
+//! signature the wallet hands the operator goes on a witness asked anew for
+//! that hand-over, whatever the age of the last one, the rule stated at
+//! [`Wallet::hand_over`]. A witness that fails while the pass runs ends the
+//! pass's work with the operator: no request leaves after it, nothing is
+//! handed to the operator, what is left of the pass runs to its end in the
+//! same call as it does when the operator cannot be reached, and the pass
+//! says why (`unreachable`). No witness from before it stands after it, in
+//! this pass or the next: the next one asks the operator again, and when the
+//! witness found the signer's record rolled back, acts on that.
+//!
+//! What a step asks the operator before its items is kept with the resume
+//! point only where a stale answer can cost the wallet nothing. Which coins
+//! hold the operator's capital back (`holding_back`) is asked once a pass
+//! and kept for it whatever the tip: it is the operator's word about its own
+//! capital, all it decides is a refresh at no fee, which the operator takes
+//! for nothing or refuses, and a tip that moves every few seconds would
+//! otherwise have the step ask it again before it ever reached its coins.
+//! What the bond leaves uncovered decides a refresh the wallet may pay for:
+//! it is never kept, and computed again in each slice that reaches the
+//! step's coins ([`Wallet::uncovered`]). Everything else a slice decides on
+//! it reads when it runs.
+//!
+//! The budget counts the pass's work only: what a slice does before its
+//! first step (the command's start, the re-check) and the witness's own time
+//! are not counted, so each slice advances the pass by about its budget
+//! whatever that fixed work costs; a budget of 0 stops at the first safe
+//! point after the slice's first step or item. A slice that reaches the
+//! first item of a step past its deadline (the step's own reads before its
+//! items, or the steps before it, took the budget) gives its items the
+//! budget again and says so (`budget_again`, the steps it did it in): the
+//! pass then moves on by a budget's worth of items in every slice, never by
+//! one item for a whole preparation. A slice whose witness fails
+//! has waited out the witness's patience: it runs the rest of the pass, as
+//! one call does, so the patience is paid once a pass and the steps that
+//! take coins home when the operator cannot be reached come in every pass.
+//!
+//! A resume point is kept for each set of arguments, so a caller that syncs
+//! in slices with other arguments than another (`catch_up`, `deposits`)
+//! goes on with its own pass and never drops the other's. A resume point
+//! whose last slice is older than [`RESUME_FOR`] seconds of median time is
+//! dropped: the next call with its arguments starts a whole pass, re-check
+//! included, and answers `more` until that pass is done. A pass whose slices
+//! keep coming keeps its place however long it runs: each slice takes the
+//! re-check at its start, and what the pass keeps across slices (above)
+//! costs nothing when stale, so its age alone is no reason to start again,
+//! and a pass longer than the lifetime would otherwise never end. A call without `budget_ms` runs
+//! a whole pass at once and drops every resume point.
+//!
+//! **What a sliced pass answers.** Each slice but the last answers
+//! `{"more": true, "next": <step>, "slice": <n>, "cost_by_step": ...,
+//! "recheck": ...}`, `recheck` being the re-check that slice ran. The
+//! last answers what one whole `sync` answers, and `slices`: each part is
+//! what its step did, in the slice named in `cost_by_step.<step>.slice`;
+//! it reports what was done then, not the coins as they stand now, which
+//! `coins` and `balance` read.
+
+use std::collections::BTreeSet;
+
+use serde_json::{json, Value};
+
+use super::{Error, Wallet};
+
+/// The store key of a sliced `sync`'s resume point.
+pub const SYNC_RESUME: &str = "sync_resume";
+/// The store key of a sliced `deposits`'s done items.
+pub const DEPOSITS_RESUME: &str = "deposits_resume";
+/// How long a resume point is kept after its last slice, in seconds of
+/// median time: a pass nobody goes on with for this long starts again from
+/// the re-check.
+pub const RESUME_FOR: u32 = 600;
+
+/// The steps of `sync` after the witness, in the order they run.
+pub const STEPS: [&str; 24] = ["owed deposits", "held", "boards", "transfers", "lightning", "receives", "mailbox", "locks", "catch up", "history",
+	"bound", "owed", "participations", "plans", "orders", "offboards", "resting", "receives again", "refresh", "forfeits", "deposits",
+	"home", "exits", "reboards"];
+/// The steps cut between two of their items. Every other step runs whole
+/// within one slice and is never run again in its pass, whatever it calls.
+pub const ITEMS: [&str; 13] = ["owed deposits", "held", "lightning", "receives", "participations", "plans", "orders", "resting",
+	"receives again", "refresh", "deposits", "home", "exits"];
+/// The last step, which runs in the last slice: `schedule`.
+pub const LAST: &str = "schedule";
+
+/// Whether `a` and `b` are the same name, where a `const` asks.
+const fn same(a: &str, b: &str) -> bool {
+	let (a, b) = (a.as_bytes(), b.as_bytes());
+	if a.len() != b.len() {
+		return false;
+	}
+	let mut i = 0;
+	while i < a.len() {
+		if a[i] != b[i] {
+			return false;
+		}
+		i += 1;
+	}
+	true
+}
+
+/// The position of step `name` in [`STEPS`]; `None` for a name that is not
+/// one of them. `sync` asks it of each step it runs before it compiles
+/// (`step!`), so a step missing from [`STEPS`] is a build error, not a
+/// step that maps past the end and has every later step skipped.
+pub const fn position(name: &str) -> Option<usize> {
+	let mut i = 0;
+	while i < STEPS.len() {
+		if same(STEPS[i], name) {
+			return Some(i);
+		}
+		i += 1;
+	}
+	None
+}
+
+// Each name of [`STEPS`] is there once, [`LAST`] is none of them, and every
+// step of [`ITEMS`] is one of them: checked when the library is built.
+const _: () = {
+	let mut i = 0;
+	while i < STEPS.len() {
+		assert!(matches!(position(STEPS[i]), Some(at) if at == i), "a step named twice in slice::STEPS");
+		i += 1;
+	}
+	assert!(position(LAST).is_none(), "slice::LAST is a step of slice::STEPS");
+	let mut i = 0;
+	while i < ITEMS.len() {
+		assert!(position(ITEMS[i]).is_some(), "a step of slice::ITEMS missing from slice::STEPS");
+		i += 1;
+	}
+};
+
+/// A slice under way: when it ends, and the items of the current step done.
+#[derive(Debug)]
+pub(crate) struct Slice {
+	pub deadline: web_time::Instant,
+	/// The slice's budget: what its items get again when the slice reaches
+	/// its first item past its deadline ([`Wallet::slice_item`]).
+	pub budget: std::time::Duration,
+	/// Whether the slice reached its first item past its deadline, and gave
+	/// its items its budget again.
+	pub again: bool,
+	/// The items of the step done in this pass, by key.
+	pub done: BTreeSet<String>,
+	/// Items started in this slice of the step.
+	pub ran: usize,
+	/// Whether the step stopped before its last item.
+	pub cut: bool,
+	/// What the pass's steps read once for the whole pass ([`Wallet::slice_memo`]).
+	pub memo: serde_json::Map<String, Value>,
+}
+
+/// What a loop over a step's items does with the next one.
+pub(crate) enum Item {
+	/// Run it.
+	Go,
+	/// Done earlier in this pass: pass over it.
+	Skip,
+	/// The slice is spent: stop the step here.
+	Stop,
+}
+
+/// Where a sliced pass stands: the store's [`SYNC_RESUME`].
+#[derive(Debug, Clone)]
+pub(crate) struct Resume {
+	pub args: Value,
+	/// The median time the pass started.
+	pub started: u32,
+	/// The median time its last slice ended: the pass keeps its place while
+	/// slices keep coming ([`RESUME_FOR`]).
+	pub progressed: u32,
+	/// The exit steps' watch, as the last slice left it.
+	pub watch: u32,
+	/// The step to run next ([`STEPS`], or [`LAST`]).
+	pub next: String,
+	/// Its items done in this pass.
+	pub done: BTreeSet<String>,
+	/// What each step done so far answered.
+	pub out: serde_json::Map<String, Value>,
+	/// What each step cost, over every slice.
+	pub cost: serde_json::Map<String, Value>,
+	/// The slices run so far, this one included.
+	pub slices: u64,
+	/// What each step cost in this slice alone.
+	pub last: serde_json::Map<String, Value>,
+	/// The steps of this slice whose items got its budget again.
+	pub again: Vec<String>,
+	/// The chain's tip the pass's witness and `info` succeeded at: a slice
+	/// resumed on that tip takes them as the pass found them while a witness
+	/// stands in the process, and never on this record alone.
+	pub witnessed: Option<String>,
+	/// What a step read once for the pass, by step ([`Wallet::slice_memo`]):
+	/// the operator's `holding_back` answer, kept for the pass, and what the
+	/// bond leaves uncovered, with the tip and the store's state it holds
+	/// for.
+	pub memo: serde_json::Map<String, Value>,
+}
+
+impl Resume {
+	pub fn new(args: Value, started: u32) -> Resume {
+		Resume { args, started, progressed: started, watch: started, next: STEPS[0].into(), done: BTreeSet::new(), out: serde_json::Map::new(),
+			cost: serde_json::Map::new(), slices: 1, last: serde_json::Map::new(), again: vec![], witnessed: None,
+			memo: serde_json::Map::new() }
+	}
+
+	fn to_json(&self) -> Value {
+		json!({"args": self.args, "started": self.started, "progressed": self.progressed, "watch": self.watch, "next": self.next, "done": self.done,
+			"out": self.out, "cost": self.cost, "slices": self.slices, "witnessed": self.witnessed,
+			"memo": self.memo})
+	}
+
+	fn from_json(v: &Value) -> Option<Resume> {
+		// A resume point naming a step this library does not run (kept by
+		// one that named its steps otherwise) cannot be read: it is
+		// dropped, and the next call starts a whole pass.
+		let next = v["next"].as_str().filter(|n| Resume::index(n).is_some())?;
+		Some(Resume {
+			args: v["args"].clone(),
+			started: v["started"].as_u64()? as u32,
+			progressed: v["progressed"].as_u64().or(v["started"].as_u64())? as u32,
+			watch: v["watch"].as_u64()? as u32,
+			next: next.to_string(),
+			done: serde_json::from_value(v["done"].clone()).ok()?,
+			out: v["out"].as_object()?.clone(),
+			cost: v["cost"].as_object()?.clone(),
+			slices: v["slices"].as_u64()?,
+			last: serde_json::Map::new(),
+			again: vec![],
+			witnessed: v["witnessed"].as_str().map(str::to_string),
+			memo: v["memo"].as_object().cloned().unwrap_or_default(),
+		})
+	}
+
+	/// The position of step `name` in the pass: [`LAST`] after every step
+	/// of [`STEPS`]; `None` for a name that is neither, which never maps
+	/// past the end.
+	pub fn index(name: &str) -> Option<usize> {
+		if name == LAST { Some(STEPS.len()) } else { position(name) }
+	}
+
+	/// Adds a slice's cost of each step to the pass's: times and requests
+	/// summed, the slice the step ended in noted (`slice`).
+	pub fn add_cost(&mut self, slice: Value) {
+		let Value::Object(slice) = slice else { return };
+		self.last = slice.clone();
+		for (k, v) in &slice {
+			let mut v = v.clone();
+			if let Some(was) = self.cost.get(k) {
+				for f in ["ms", "node", "operator", "operator_ms", "blocks"] {
+					if let (Some(a), Some(b)) = (was[f].as_u64(), v[f].as_u64()) {
+						v[f] = json!(a + b);
+					}
+				}
+			}
+			v["slice"] = json!(self.slices);
+			self.cost.insert(k.clone(), v);
+		}
+	}
+}
+
+impl Wallet {
+	/// The resume points of the passes under way, one an argument set, as
+	/// kept: every entry, by its arguments.
+	fn resumes(&self) -> Result<serde_json::Map<String, Value>, Error> {
+		let kept = self.store.meta(SYNC_RESUME)?.and_then(|v| serde_json::from_str::<Value>(&v).ok());
+		Ok(match kept {
+			Some(Value::Object(m)) => m,
+			_ => serde_json::Map::new(),
+		})
+	}
+
+	fn keep_resumes(&self, m: &serde_json::Map<String, Value>) -> Result<(), Error> {
+		if m.is_empty() {
+			self.store.delete_meta(SYNC_RESUME)
+		} else {
+			self.store.set_meta(SYNC_RESUME, &Value::Object(m.clone()).to_string())
+		}
+	}
+
+	/// The resume point of a sliced `sync` with arguments `args`, at median
+	/// time `now`: `None` when there is none. Every resume point whose last
+	/// slice is older than [`RESUME_FOR`], or that cannot be read, is dropped. A pass is kept for
+	/// each argument set, so a caller never drops another's: two programs, or
+	/// two loops of one, that sync in slices with other arguments each end
+	/// their own passes.
+	pub(crate) fn sync_resume(&self, now: u32, args: &Value) -> Result<Option<Resume>, Error> {
+		let mut m = self.resumes()?;
+		let before = m.len();
+		m.retain(|_, v| Resume::from_json(v).is_some_and(|r| now >= r.progressed && now - r.progressed <= RESUME_FOR));
+		if m.len() != before {
+			self.keep_resumes(&m)?;
+		}
+		Ok(m.get(&args.to_string()).and_then(Resume::from_json))
+	}
+
+	pub(crate) fn keep_resume(&self, r: &Resume) -> Result<(), Error> {
+		let mut m = self.resumes()?;
+		m.insert(r.args.to_string(), r.to_json());
+		self.keep_resumes(&m)
+	}
+
+	/// Drops the resume point of the pass with arguments `args`: it ended,
+	/// or failed.
+	pub(crate) fn drop_resume(&self, args: &Value) -> Result<(), Error> {
+		let mut m = self.resumes()?;
+		if m.remove(&args.to_string()).is_some() {
+			self.keep_resumes(&m)?;
+		}
+		Ok(())
+	}
+
+	/// Whether a sliced pass is under way: `sync`'s schedule is due while
+	/// one is.
+	pub(crate) fn sync_in_slices(&self) -> Result<bool, Error> {
+		Ok(!self.resumes()?.is_empty())
+	}
+
+	/// The next item `key` of the step under way: run, passed over (done
+	/// earlier in this pass) or stopped at (the slice is spent, and at least
+	/// one item ran in it). Always run outside a slice.
+	pub(crate) fn slice_item(&self, key: &str) -> Item {
+		let mut s = self.slice.borrow_mut();
+		let Some(s) = s.as_mut() else { return Item::Go };
+		if s.done.contains(key) {
+			return Item::Skip;
+		}
+		// A pass whose witness failed while it ran asks the operator nothing
+		// more: what is left of it runs to its end in this call
+		// ([`Wallet::pass_stopped`]).
+		let stopped = self.pass.borrow().1.is_some();
+		// A slice that reaches its first item past its deadline spent its
+		// budget before any item (a step's own reads before its items, or
+		// steps run whole): its items get the budget again, so that every
+		// slice moves the pass on by a budget's worth of items and a step
+		// whose preparation outlasts the budget still ends.
+		if s.ran == 0 && !s.cut && web_time::Instant::now() >= s.deadline {
+			s.deadline = web_time::Instant::now() + s.budget;
+			s.again = true;
+		}
+		if s.cut || (s.ran > 0 && !stopped && web_time::Instant::now() >= s.deadline) {
+			s.cut = true;
+			return Item::Stop;
+		}
+		s.done.insert(key.to_string());
+		s.ran += 1;
+		Item::Go
+	}
+
+	/// What step `key` read once for the pass under way and kept
+	/// ([`Self::slice_memo_keep`]), when a slice runs; `None` otherwise. For
+	/// what a step reads before its items, which a pass in slices would
+	/// otherwise read again in every slice that goes on with the step. A
+	/// later slice decides on what is kept here, so a step keeps only what
+	/// costs the wallet nothing when stale, or keeps with it what it holds
+	/// for and checks that before it uses it; nothing a signature relies on
+	/// is taken from here alone.
+	pub(crate) fn slice_memo(&self, key: &str) -> Option<Value> {
+		self.slice.borrow().as_ref().and_then(|s| s.memo.get(key).cloned())
+	}
+
+	/// Keeps `v` as what step `key` read for the pass under way, when a
+	/// slice runs; nothing otherwise.
+	pub(crate) fn slice_memo_keep(&self, key: &str, v: Value) {
+		if let Some(s) = self.slice.borrow_mut().as_mut() {
+			s.memo.insert(key.to_string(), v);
+		}
+	}
+
+	/// Whether the step under way stopped before its last item.
+	pub(crate) fn slice_cut(&self) -> bool {
+		self.slice.borrow().as_ref().is_some_and(|s| s.cut)
+	}
+
+	/// `deposits`; with `budget_ms`, in slices: it stops at the first coin
+	/// past the budget, answers `{"deposits": [...], "more": true}`, and the
+	/// next call goes on; the last answers without `more`. Without it, the
+	/// list as always.
+	pub fn deposits_within(&mut self, budget_ms: Option<u64>) -> Result<Value, Error> {
+		let Some(b) = budget_ms else {
+			self.store.delete_meta(DEPOSITS_RESUME)?;
+			return self.progress_deposits().map(Value::Array);
+		};
+		let now = self.now()?.to_consensus_u32();
+		let kept: Value = self.store.meta(DEPOSITS_RESUME)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null);
+		// Kept while slices keep coming: from the last slice, not the pass's start.
+		let last = kept["progressed"].as_u64().or(kept["started"].as_u64());
+		let fresh = last.is_some_and(|t| (now as u64) >= t && (now as u64) - t <= RESUME_FOR as u64);
+		let (started, done) = if fresh {
+			(kept["started"].as_u64().unwrap_or(now as u64), serde_json::from_value(kept["done"].clone()).unwrap_or_default())
+		} else { (now as u64, BTreeSet::new()) };
+		*self.slice.borrow_mut() = Some(Slice { deadline: web_time::Instant::now() + std::time::Duration::from_millis(b),
+			budget: std::time::Duration::from_millis(b), again: false, done, ran: 0,
+			cut: false, memo: serde_json::Map::new() });
+		let out = self.progress_deposits();
+		let s = self.slice.borrow_mut().take().expect("set above");
+		let out = out?;
+		if s.cut {
+			self.store.set_meta(DEPOSITS_RESUME, &json!({"started": started, "progressed": now, "done": s.done}).to_string())?;
+			return Ok(json!({"deposits": out, "more": true}));
+		}
+		self.store.delete_meta(DEPOSITS_RESUME)?;
+		Ok(json!({"deposits": out}))
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	/// arca #927: the steps `sync` runs, read from its code, are every step
+	/// of [`STEPS`] in its order, none missing and none more. A step that
+	/// is not in [`STEPS`] does not build (`position`, asked in `step!`),
+	/// and one out of order fails the first pass of any test that syncs;
+	/// this reads the whole list without a pass.
+	#[test]
+	fn sync_runs_every_step_of_steps_in_their_order() {
+		let code = include_str!("exit.rs");
+		let body = code.split("fn sync_asking(").nth(1).expect("sync_asking in exit.rs").split("fn sync_answer(").next().unwrap();
+		let runs: Vec<&str> = body.split("step!(\"").skip(1).map(|t| t.split('"').next().unwrap()).collect();
+		assert_eq!(runs, STEPS.to_vec(), "the steps sync runs, in its order, against slice::STEPS");
+		for s in ITEMS {
+			assert!(STEPS.contains(&s), "{} is cut between its items but is no step", s);
+		}
+	}
+
+	/// A name that is no step maps to none: never past the end, where every
+	/// later step of the pass would be skipped. A resume point kept at such
+	/// a name is dropped, and the next call starts a whole pass.
+	#[test]
+	fn a_name_that_is_no_step_never_maps_past_the_end() {
+		for (i, s) in STEPS.iter().enumerate() {
+			assert_eq!((position(s), Resume::index(s)), (Some(i), Some(i)), "{}", s);
+		}
+		assert_eq!(position(LAST), None);
+		assert_eq!(Resume::index(LAST), Some(STEPS.len()), "the schedule comes after every step");
+		for s in ["", "lock", "Locks", "locks ", "witness", "recheck", "early exits", "a step since renamed"] {
+			assert_eq!((position(s), Resume::index(s)), (None, None), "{:?}", s);
+		}
+
+		let args = json!([true, true, true]);
+		let now = 1_800_000_000;
+		let mut r = Resume::new(args.clone(), now);
+		for n in STEPS.iter().chain([LAST].iter()) {
+			r.next = n.to_string();
+			assert_eq!(Resume::from_json(&r.to_json()).map(|r| r.next), Some(n.to_string()));
+		}
+		r.next = "a step since renamed".into();
+		assert!(Resume::from_json(&r.to_json()).is_none());
+		let w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
+		w.keep_resume(&r).unwrap();
+		assert!(w.sync_in_slices().unwrap(), "kept");
+		assert!(w.sync_resume(now, &args).unwrap().is_none(), "a resume point at no step is not resumed");
+		assert!(!w.sync_in_slices().unwrap(), "and is dropped");
+	}
+}

@@ -27,28 +27,30 @@ use super::{Config, Error, Wallet};
 /// Every command [`run`] takes, with its arguments.
 pub const COMMANDS: &str = "info, address, openamp_key, balance, coins {held?, brief?}, record {leaf_id}, board_quote {asset, amount, fee_asset?}, \
 	board {asset, amount, fee_asset?, shown?}, boards, receive {asset?, amount?, channels?}, forget_request {owner}, send {request, amount?, route?, \
-	asset?}, send_quote {request, amount?, route?, asset?}, mailbox, restore {at_once?}, restore_history, quote {leaves?, max_fee_ppm?, piece?, pieces?}, participate {leaves?, not_before?, max_fee_ppm?, piece?, pieces?, shown}, \
-	participations, settle_quote {asset, value, expiry}, sync {catch_up?, deposits?}, deposits, hand_over_forfeits, schedule, recheck, exit_quote {leaf_id, fee_asset?}, exit {leaf_id, fee_asset?, shown?}, speed_up {txid, fee_asset?, rate?, max_fee?}, \
+	asset?}, send_quote {request, amount?, route?, asset?}, mailbox, restore {at_once?}, restore_from_trees {trees, untagged?}, restore_history {budget_ms?}, quote {leaves?, max_fee_ppm?, piece?, pieces?}, participate {leaves?, not_before?, max_fee_ppm?, piece?, pieces?, shown}, \
+	participations, settle_quote {asset, value, expiry}, sync {catch_up?, deposits?, budget_ms?}, deposits {budget_ms?}, hand_over_forfeits, schedule, recheck, exit_quote {leaf_id, fee_asset?}, exit {leaf_id, fee_asset?, shown?}, speed_up {txid, fee_asset?, rate?, max_fee?}, \
 	refresh_received {max_fee_ppm?, leaves?}, refresh_needed {idle_seconds?}, withdraw_participation {participation}, refusals, \
 	take_quote {order, amount?, max_fee_ppm?}, take {order, amount?, max_fee_ppm?, shown?}, order_quote {sell, amount, want, rate_num, \
 	rate_den, min_lot?, expiry, maker_prog?, max_fee_ppm?}, order_place {sell, amount, want, rate_num, rate_den, min_lot?, expiry, \
 	maker_prog?, max_fee_ppm?, shown?}, orders, order_refund {order, fee_asset?}, order_fill_quote and order_fill (take_quote and take, \
-	by the name an order's side goes by), swap_offer {give_asset, give, want_asset, want}, swap_read {offer, accept_near_deadline?}, \
+	by the name an order's side goes by), swap_offer {give_asset, give, want_asset, want, leaves?}, swap_read {offer, accept_near_deadline?}, \
 	swap_accept {offer, accept_near_deadline?, shown?}, swap_complete {accept, accept_near_deadline?}, swap_cancel {swap}, swaps {swaps?}, btc_swap_offer {gives, asset, atoms, sats, lapse_seconds?, bitcoin}, btc_swap_read {offer, \
 	bitcoin}, btc_swap_take {offer, bitcoin}, btc_swap_complete {take, bitcoin}, btc_swap_follow {swap?, bitcoin}, btc_swap_bitcoin \
-	{swap, result}, btc_swaps, btc_swap_cancel {swap}, lightning_pay_quote {invoice, asset?, max_fee_ppm?}, lightning_pay {invoice, \
-	asset?, max_fee_ppm?, timeout?, shown?}, lightning_payments, lightning_receive_quote {asset, amount, max_fee_ppm?}, lightning_receive \
+	{swap, result}, btc_swaps, btc_swap_cancel {swap}, lightning_pay_quote {invoice, asset?, max_fee_ppm?, timeout?, leaves?}, lightning_pay {invoice, \
+	asset?, max_fee_ppm?, timeout?, shown?, leaves?}, lightning_payments, lightning_receive_quote {asset, amount, max_fee_ppm?}, lightning_receive \
 	{asset, amount, description?, max_fee_ppm?, hash?}, lightning_receive_preimage {hash, preimage}, lightning_receive_ready {hash, \
-	need_seconds}, lightning_receives, lightning_lookup {hash}, lightning_post_preimage {hash, preimage}, distribute_quote {asset, claims: [{key, amount}]}, distribute {asset, claims, \
+	need_seconds}, lightning_receives, lightning_lookup {hash}, lightning_post_preimage {hash, preimage}, lock_request {asset, amount, hash, min_timeout?}, lock_to {request, timeout}, lock_ready {hash, \
+	need_seconds}, lock_claim {hash, preimage}, lock_refund {hash}, lock_paid {hash}, lock_unpaid {hash}, lock_preimage {hash, preimage}, lock_status {hash}, locks, distribute_quote {asset, claims: [{key, amount}]}, distribute {asset, claims, \
 	return_address?, shown?, deadline?, vest?}, distributions, claims {scan?}, claim {claims?, scan?}, plan_quote {leaves?, expiries?, max_fee_ppm?}, \
 	plan {leaves?, expiries?, max_fee_ppm?}, plans, owed, plan_cancel {plan}, plan_release {leaves, max_fee_ppm?}, care {scan?, expiries?, max_fee_ppm?, plan_within?, channels?, no_open?}, \
 	order_rest_quote {sell, amount, want, rate_num, rate_den, min_lot?, expiry, max_fee_ppm?}, order_rest {sell, amount, want, \
 	rate_num, rate_den, min_lot?, expiry, max_fee_ppm?, shown?}, order_resting {orders?, brief?}, order_fill_resting_quote {order, amount?}, \
-	order_fill_resting {order, amount?, shown?}, order_cancel_resting_quote {order}, order_cancel_resting {order, shown?}, supply {asset}, \
+	order_fill_resting {order, amount?, shown?}, order_cancel_resting_quote {order}, order_cancel_resting {order, shown?}, \
+	order_refresh_resting_quote {order, max_fee_ppm?}, order_refresh_resting {order, max_fee_ppm?, shown?}, supply {asset}, \
 	bond, bond_evidence, watch_bond {evidence?: [line], fee_asset?}, instant_budget {share}, instant_limit {value}, coin_places, settle_first {coins? | asset?, max_fee_ppm?}, supervised_check {txid, vout}, channels, channel_open {leaves?, \
 	capacity, keep?, max_fee_ppm?}, channel_sync {leaf_id?}, channel_pay {leaf_id, to, amount}, channel_fold {leaf_id}, channel_exit {leaf_id, \
 	fee_asset?}, channel_code {address?}, leaf_template {template?}, require_checkpoint_exit {on?}, offboard_quote {asset, amount | coins | value + expiry, address | script, max_fee_ppm?}, \
-	offboard {asset, amount | coins, address | script, fee_asset?, max_fee_ppm?, shown?}, offboards";
+	offboard {asset, amount | coins, address | script, fee_asset?, max_fee_ppm?, shown?, payment_id?}, offboards";
 
 /// A refusal as the command line prints it.
 pub fn refusal(e: &Error) -> Value {
@@ -64,9 +66,23 @@ pub fn refusal(e: &Error) -> Value {
 		out["error"]["coin"] = json!(coin);
 		out["error"]["whose"] = json!(whose);
 	}
+	if let Error::Short { asset, most, all, live, .. } = e {
+		out["error"]["asset"] = json!(asset);
+		out["error"]["most"] = json!(most.to_string());
+		if let Some(a) = all {
+			out["error"]["all"] = json!(a.to_string());
+		}
+		if let Some(l) = live {
+			out["error"]["live"] = json!(l.to_string());
+		}
+	}
 	if let Error::Planned { asset, release, .. } = e {
 		out["error"]["asset"] = json!(asset);
 		out["error"]["release"] = json!(release);
+	}
+	if let Error::Shaped { asset, fee, .. } = e {
+		out["error"]["asset"] = json!(asset);
+		out["error"]["fee"] = json!(fee.to_string());
 	}
 	if let Error::SettleFirst { asset, coins, wait, .. } = e {
 		out["error"]["asset"] = json!(asset);
@@ -213,6 +229,10 @@ fn run_costed(w: &mut Wallet, command: &str, args: &Value) -> (Result<Value, Err
 	let (t1, (n1, _), g1) = (web_time::Instant::now(), w.chain.calls(), super::chain::gaps());
 	let by1 = w.chain.asked_by_method();
 	let result = command_of(w, command, args);
+	// What the command's searches read of the chain is kept for the next
+	// session; a store that cannot keep it costs that session the reads, no
+	// more.
+	let _ = w.keep_chain_seen();
 	let (n2, _) = w.chain.calls();
 	let mut cost = json!({
 		"start": {"ms": (t1 - t0).as_millis() as u64, "node": n1 - n0, "operator": g1 - g0},
@@ -251,8 +271,9 @@ fn reads_only(command: &str) -> bool {
 	matches!(command, "address" | "openamp_key" | "balance" | "coins" | "record" | "refusals" | "participations" | "exit_quote" | "schedule"
 		| "orders" | "swaps" | "plans" | "lightning_payments" | "lightning_receives" | "offboards"
 		| "info" | "supply" | "leaf_template" | "require_checkpoint_exit" | "board_quote" | "quote" | "settle_quote" | "take_quote" | "order_fill_quote" | "order_quote"
-		| "order_rest_quote" | "order_fill_resting_quote" | "order_cancel_resting_quote" | "offboard_quote" | "lightning_pay_quote"
-		| "lightning_receive_quote" | "distribute_quote" | "plan_quote" | "swap_read" | "btc_swap_read" | "boards" | "channels" | "send_quote" | "refresh_needed" | "coin_places")
+		| "order_rest_quote" | "order_fill_resting_quote" | "order_cancel_resting_quote" | "order_refresh_resting_quote" | "offboard_quote" | "lightning_pay_quote"
+		| "lightning_receive_quote" | "distribute_quote" | "plan_quote" | "swap_read" | "btc_swap_read" | "boards" | "channels" | "send_quote" | "refresh_needed" | "coin_places"
+		| "locks" | "lock_status")
 }
 
 /// What `arca` runs before a command: the witness (unless the command stays
@@ -262,9 +283,11 @@ fn reads_only(command: &str) -> bool {
 /// ([`Wallet::recheck_coins`]): a program that answers others from the
 /// wallet asks for it on its answer path, and runs `sync` on a timer.
 fn start(w: &mut Wallet, command: &str, coins_only: bool) -> Value {
-	// `hand_over_forfeits` witnesses itself, as it signs.
+	// `hand_over_forfeits` witnesses itself, as it signs; so does `sync`,
+	// as its pass starts and before each step and signature after
+	// ([`Wallet::sync_sliced`]).
 	let local = matches!(command, "address" | "openamp_key" | "balance" | "coins" | "record" | "refusals" | "participations" | "exit" | "exit_quote" | "speed_up" | "schedule"
-		| "hand_over_forfeits" | "deposits"
+		| "hand_over_forfeits" | "sync" | "deposits"
 		| "orders" | "order_refund" | "swaps" | "plans" | "lightning_payments" | "lightning_receives" | "offboards");
 	// A command that reads only, of the operator or an offer, skips the
 	// witness: it guards the coins the wallet takes and the spends it signs
@@ -325,7 +348,7 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		"coin_places" => w.coin_places(),
 		"settle_first" => {
 			let coins: Vec<String> = a["coins"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(String::from)).collect();
-			w.settle_first(&coins, opt_asset(&a["asset"])?, opt_u64(&a["max_fee_ppm"], "the fee bound")?)
+			w.settle_first_spread(&coins, opt_asset(&a["asset"])?, opt_u64(&a["max_fee_ppm"], "the fee bound")?, a["spread"] == json!(true))
 		},
 		"watch_bond" => {
 			let lines = a["evidence"].as_array().cloned().unwrap_or_default();
@@ -367,9 +390,16 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		// them. Otherwise the program runs `deposits` as soon as it returns
 		// (`deposits.owed`), and `sync` steps through the history.
 		"restore" => w.restore_with(a["at_once"].as_bool() == Some(true)),
-		// One step of the coins a restore left to be checked after it; `sync`
-		// runs one too. `{"left": 0}` once none is left.
-		"restore_history" => w.restore_history().and_then(|v| Ok(v.unwrap_or(json!({"left": w.history_left()?})))),
+		// From published trees alone, the server not asked: `trees`, each as
+		// `/v1/tree` serves it; `untagged` also looks at the leaves whose
+		// nonces carry no tag, by their keys.
+		"restore_from_trees" => w.restore_from_trees(a["trees"].as_array().map(Vec::as_slice).unwrap_or_default(),
+			a["untagged"].as_bool() == Some(true)),
+		// One step of the coins a restore left to be checked after it, or with
+		// `budget_ms` a slice of about that long; `sync` runs a slice too.
+		// `{"left": 0}` once none is left.
+		"restore_history" => w.restore_history_within(opt_u64(&a["budget_ms"], "the slice's time")?)
+			.and_then(|v| Ok(v.unwrap_or(json!({"left": w.history_left()?})))),
 		"quote" => {
 			let mut quote = w.refresh_quote(&leaves(a)?, opt_u64(&a["max_fee_ppm"], "the fee bound")?)?;
 			match in_pieces(&mut quote, a)? {
@@ -419,8 +449,9 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		// mnemonic ([`super::Wallet::sync_catching_up`]).
 		// `"deposits": false` leaves the watchtowers' step to the command
 		// `deposits` ([`super::Wallet::sync_parts`]).
-		"sync" => w.sync_parts(a["catch_up"].as_bool() != Some(false), a["deposits"].as_bool() != Some(false)),
-		"deposits" => w.progress_deposits().map(Value::Array),
+		"sync" => w.sync_sliced(a["catch_up"].as_bool() != Some(false), a["deposits"].as_bool() != Some(false),
+			opt_u64(&a["budget_ms"], "the budget")?),
+		"deposits" => w.deposits_within(opt_u64(&a["budget_ms"], "the budget")?),
 		"hand_over_forfeits" => w.hand_over_forfeits(),
 		"schedule" => w.sync_schedule(),
 		"recheck" => w.recheck(),
@@ -491,10 +522,14 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 			if command == "offboard_quote" {
 				return w.offboard_quote_of(asset, of, &script, max_fee_ppm);
 			}
-			// With `shown`, the offboard goes ahead only on the fee and the
-			// coins the program showed (an `offboard_quote`'s).
+			// With `shown`, the offboard goes ahead only on the fee, coins,
+			// amount and change the program showed (an `offboard_quote`'s).
 			let shown = Some(&a["shown"]).filter(|v| !v.is_null());
-			w.offboard_of(asset, of, &script, opt_asset(&a["fee_asset"])?, max_fee_ppm, shown)
+			// With `payment_id`, the payment of that id: asked again under it,
+			// the same one; under another, another payment, even of the same
+			// amount to the same address while the first is under way.
+			let payment_id = payment_id(&a["payment_id"])?;
+			w.offboard_of(asset, of, &script, opt_asset(&a["fee_asset"])?, max_fee_ppm, shown, payment_id)
 		},
 		"offboards" => w.offboards(),
 		// An order resting in the tree (`super::resting`): its terms as an
@@ -520,6 +555,14 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 			let shown = Some(&a["shown"]).filter(|v| !v.is_null());
 			w.order_cancel_resting(req_str(&a["order"], "the order")?, shown)
 		},
+		// A refresh that keeps the order: a fresh coin in a round, the same
+		// id, terms and amount.
+		"order_refresh_resting_quote" => w.order_refresh_resting_quote(req_str(&a["order"], "the order")?,
+			opt_u64(&a["max_fee_ppm"], "the fee bound")?),
+		"order_refresh_resting" => {
+			let shown = Some(&a["shown"]).filter(|v| !v.is_null());
+			w.order_refresh_resting(req_str(&a["order"], "the order")?, opt_u64(&a["max_fee_ppm"], "the fee bound")?, shown)
+		},
 		// An in-tree swap of two assets with another wallet: the maker
 		// offers (its coins held, nothing signed), the taker reads the offer
 		// and accepts it (signing its side), the maker completes it (signing
@@ -528,11 +571,19 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		"swap_offer" => {
 			let give = opt_u64(&a["give"], "what the wallet gives")?.ok_or_else(|| Error::Parse("what the wallet gives is missing".into()))?;
 			let want = opt_u64(&a["want"], "what the wallet wants")?.ok_or_else(|| Error::Parse("what the wallet wants is missing".into()))?;
-			w.swap_offer(asset(req_str(&a["give_asset"], "the asset given")?)?, give, asset(req_str(&a["want_asset"], "the asset wanted")?)?, want)
+			let (give_asset, want_asset) = (asset(req_str(&a["give_asset"], "the asset given")?)?, asset(req_str(&a["want_asset"], "the asset wanted")?)?);
+			// `leaves`: the coins to pay from, none but those.
+			w.paying_from(&leaves(a)?, |w| w.swap_offer(give_asset, give, want_asset, want))
 		},
 		"swap_read" => w.swap_read(req_str(&a["offer"], "the offer")?, a["accept_near_deadline"].as_bool().unwrap_or(false)),
 		"swap_accept" => {
 			let shown = Some(&a["shown"]).filter(|v| !v.is_null());
+			// Only a build for the test of the shaped refusal reads this, and
+			// only when the call names it.
+			#[cfg(feature = "shape-probe")]
+			if let Some(off) = a["shape_off_by"].as_i64() {
+				return w.swap_accept_shaped_off(req_str(&a["offer"], "the offer")?, a["accept_near_deadline"].as_bool().unwrap_or(false), shown, off);
+			}
 			w.swap_accept_shown(req_str(&a["offer"], "the offer")?, a["accept_near_deadline"].as_bool().unwrap_or(false), shown)
 		},
 		"swap_complete" => w.swap_complete(req_str(&a["accept"], "the acceptance")?, a["accept_near_deadline"].as_bool().unwrap_or(false)),
@@ -566,14 +617,19 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		// preimage is handed in, and `lightning_receive_ready` says when its
 		// leaf is held for good enough to pay that preimage's price. `sync`
 		// moves both on.
-		"lightning_pay_quote" => w.lightning_pay_quote(req_str(&a["invoice"], "the invoice")?, opt_asset(&a["asset"])?,
-			opt_u64(&a["max_fee_ppm"], "the fee bound")?),
+		// `timeout`: the median time the payment's lock ends at; a payment
+		// that names one is quoted with it, since the coins a lock may take
+		// are those that outlive it.
+		"lightning_pay_quote" => {
+			let (invoice, from, bound) = (req_str(&a["invoice"], "the invoice")?, opt_asset(&a["asset"])?, opt_u64(&a["max_fee_ppm"], "the fee bound")?);
+			let timeout = timeout_of(a)?;
+			w.paying_from(&leaves(a)?, |w| w.lightning_pay_quote_until(invoice, from, bound, timeout))
+		},
 		"lightning_pay" => {
-			let timeout = opt_u64(&a["timeout"], "the timeout")?.map(|t| u32::try_from(t).map_err(|_| Error::Parse("the timeout".into())))
-				.transpose()?;
+			let timeout = timeout_of(a)?;
 			let shown = Some(&a["shown"]).filter(|v| !v.is_null());
-			w.lightning_pay_shown(req_str(&a["invoice"], "the invoice")?, opt_asset(&a["asset"])?, opt_u64(&a["max_fee_ppm"], "the fee bound")?,
-				timeout, shown)
+			let (invoice, from, bound) = (req_str(&a["invoice"], "the invoice")?, opt_asset(&a["asset"])?, opt_u64(&a["max_fee_ppm"], "the fee bound")?);
+			w.paying_from(&leaves(a)?, |w| w.lightning_pay_shown(invoice, from, bound, timeout, shown))
 		},
 		"lightning_payments" => w.lightning_payments(),
 		"lightning_receive_quote" => w.lightning_receive_quote(asset(req_str(&a["asset"], "the asset")?)?,
@@ -593,6 +649,26 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		"lightning_lookup" => w.lightning_lookup(&super::chain::hex(&super::chain::unhex32(req_str(&a["hash"], "the hash")?)?)),
 		"lightning_post_preimage" => w.lightning_post_preimage(&req_str(&a["hash"], "the hash")?.to_lowercase(),
 			&super::chain::unhex32(req_str(&a["preimage"], "the preimage")?)?),
+		// Locks between two holders (`super::lock`).
+		"lock_request" => w.lock_request(asset(req_str(&a["asset"], "the asset")?)?,
+			opt_u64(&a["amount"], "the amount")?.ok_or_else(|| Error::Parse("the amount is missing".into()))?,
+			super::chain::unhex32(req_str(&a["hash"], "the hash")?)?,
+			opt_u64(&a["min_timeout"], "the earliest timeout")?.map(|t| u32::try_from(t).unwrap_or(u32::MAX))),
+		"lock_to" => {
+			let t = opt_u64(&a["timeout"], "the timeout")?.ok_or_else(|| Error::Parse("the timeout is missing".into()))?;
+			w.lock_to(&a["request"], u32::try_from(t).map_err(|_| Error::Parse("a timeout past 2106".into()))?)
+		},
+		"lock_ready" => w.lock_ready(&req_str(&a["hash"], "the hash")?.to_lowercase(),
+			opt_u64(&a["need_seconds"], "the seconds needed")?.ok_or_else(|| Error::Parse("the seconds needed are missing".into()))?),
+		"lock_claim" => w.lock_claim(&req_str(&a["hash"], "the hash")?.to_lowercase(),
+			super::chain::unhex32(req_str(&a["preimage"], "the preimage")?)?),
+		"lock_refund" => w.lock_refund(&req_str(&a["hash"], "the hash")?.to_lowercase()),
+		"lock_paid" => w.lock_paid(&req_str(&a["hash"], "the hash")?.to_lowercase()),
+		"lock_unpaid" => w.lock_unpaid(&req_str(&a["hash"], "the hash")?.to_lowercase()),
+		"lock_preimage" => w.lock_preimage_known(&req_str(&a["hash"], "the hash")?.to_lowercase(),
+			super::chain::unhex32(req_str(&a["preimage"], "the preimage")?)?),
+		"lock_status" => w.lock_status(&req_str(&a["hash"], "the hash")?.to_lowercase()),
+		"locks" => w.locks(),
 		"distribute_quote" => {
 			let (asset, claims) = distribution_of(w, a)?;
 			w.distribute_quote(asset, &claims)
@@ -680,6 +756,19 @@ fn opt_u64(v: &Value, what: &str) -> Result<Option<u64>, Error> {
 	}
 }
 
+/// An offboard's `payment_id`, as [`super::offboard::check_payment_id`]
+/// takes it, or none. Unlike other optional arguments, an empty one (or one
+/// of white space alone) is refused, not read as none: none asks for the
+/// retry of an offboard of the same asset, amount and address, which an id
+/// left empty by mistake would silently ask for.
+fn payment_id(v: &Value) -> Result<Option<&str>, Error> {
+	match v {
+		Value::Null => Ok(None),
+		Value::String(s) => super::offboard::check_payment_id(s).map(|_| Some(s.as_str())),
+		other => Err(Error::Parse(format!("the payment id is not text: {}", other))),
+	}
+}
+
 /// A resting order's terms, as an object: those of an order placed on the
 /// chain, without a credit program (a resting order credits its own keys).
 fn rest_ask(a: &Value) -> Result<super::resting::RestAsk, Error> {
@@ -722,6 +811,11 @@ fn strings(v: &Value, what: &str) -> Result<Vec<String>, Error> {
 	}
 }
 
+/// A payment's `timeout`, a median time.
+fn timeout_of(a: &Value) -> Result<Option<u32>, Error> {
+	opt_u64(&a["timeout"], "the timeout")?.map(|t| u32::try_from(t).map_err(|_| Error::Parse("the timeout".into()))).transpose()
+}
+
 fn leaves(a: &Value) -> Result<Vec<String>, Error> {
 	match &a["leaves"] {
 		Value::Null => Ok(vec![]),
@@ -751,6 +845,36 @@ mod test {
 		assert_eq!(order(&json!({})).unwrap_err().to_string(), "cannot parse the order is missing");
 	}
 
+	/// arca #688: an offboard's payment id, or none; an empty one, or one of
+	/// white space alone, is refused (none asks for the retry of the same
+	/// asset, amount and address), as is one longer than the bound, not
+	/// text, or holding a control character.
+	#[test]
+	fn a_payment_id_is_text_of_at_most_its_bound() {
+		use super::super::offboard::MAX_PAYMENT_ID;
+		assert_eq!(payment_id(&Value::Null).unwrap(), None);
+		assert_eq!(payment_id(&json!("invoice 42")).unwrap(), Some("invoice 42"));
+		let most = "x".repeat(MAX_PAYMENT_ID);
+		assert_eq!(payment_id(&json!(most)).unwrap(), Some(most.as_str()));
+		assert!(payment_id(&json!("")).unwrap_err().to_string().contains("the payment id is empty"));
+		for blank in [" ", "   ", "\u{a0}", "\u{3000}\u{2003}"] {
+			assert_eq!(payment_id(&json!(blank)).unwrap_err().to_string(), "cannot parse the payment id is empty or white space alone: name \
+				one, or name none to have the same asset, amount and address taken as the same payment", "{:?}", blank);
+		}
+		// White space around an id is part of it, compared exactly.
+		assert_eq!(payment_id(&json!(" a ")).unwrap(), Some(" a "));
+		assert_eq!(payment_id(&json!("x".repeat(MAX_PAYMENT_ID + 1))).unwrap_err().to_string(),
+			format!("cannot parse the payment id is {} bytes, more than the {} an offboard takes", MAX_PAYMENT_ID + 1, MAX_PAYMENT_ID));
+		// Bytes, not characters: 65 two-byte characters are 130 bytes.
+		assert!(payment_id(&json!("é".repeat(65))).is_err());
+		assert!(payment_id(&json!("é".repeat(64))).is_ok());
+		assert_eq!(payment_id(&json!("a\u{0}b")).unwrap_err().to_string(), "cannot parse the payment id holds a control character");
+		assert!(payment_id(&json!("a\nb")).is_err());
+		assert_eq!(payment_id(&json!(42)).unwrap_err().to_string(), "cannot parse the payment id is not text: 42");
+		assert!(payment_id(&json!(["a"])).is_err());
+		assert!(payment_id(&json!({"id": "a"})).is_err());
+	}
+
 	#[test]
 	fn a_configuration_takes_the_specification_delays_unless_given() {
 		let c = config(&json!({"server": "http://s", "node_url": "http://n"})).unwrap();
@@ -778,6 +902,11 @@ mod test {
 		assert_eq!(r["error"]["status"], 409);
 		assert_eq!(r["error"]["message"], "the server refused cosign_transfer (409 key_reused): m");
 		assert_eq!(refusal(&Error::Refused("no".into())), json!({"error": {"kind": "refused", "message": "refused: no"}}));
+		// Short of what it pays, nothing more on its way: the most it pays now, as a figure.
+		let m = Error::Short { asset: "aa".into(), most: 1234, all: Some(2234), live: Some(1500), message: "short".into() };
+		assert_eq!(refusal(&m), json!({"error": {"kind": "refused", "message": "refused: short", "asset": "aa", "most": "1234", "all": "2234", "live": "1500"}}));
+		let m = Error::Short { asset: "aa".into(), most: 1234, all: None, live: None, message: "short".into() };
+		assert_eq!(refusal(&m), json!({"error": {"kind": "refused", "message": "refused: short", "asset": "aa", "most": "1234"}}));
 		let p = Error::Planned { asset: "aa".into(), release: vec!["c1".into(), "c2".into()], message: "short".into() };
 		assert_eq!(refusal(&p), json!({"error": {"kind": "planned", "message": "refused: short", "asset": "aa", "release": ["c1", "c2"]}}));
 		let c = Error::InChannel { asset: "aa".into(), close: vec!["ch1".into()], side: 7, most: None, fee: None, message: "short".into() };
@@ -785,6 +914,9 @@ mod test {
 		let c = Error::InChannel { asset: "aa".into(), close: vec!["ch1".into()], side: 7, most: Some(9), fee: Some(3), message: "short".into() };
 		assert_eq!(refusal(&c), json!({"error": {"kind": "in_channel", "message": "refused: short", "asset": "aa", "close": ["ch1"], "side": "7",
 			"most": "9", "fee": "3"}}));
+		// A trade refused after the wallet paid itself its coin: what that payment cost, to count as paid.
+		let sh = Error::Shaped { asset: "aa".into(), fee: 480, message: "shaped".into() };
+		assert_eq!(refusal(&sh), json!({"error": {"kind": "shaped", "message": "refused: shaped", "asset": "aa", "fee": "480"}}));
 		// A completion the operator refused: the swap, its code, and whose coin it named.
 		let s = Error::SwapRefused { swap: "ab".into(), status: 409, code: "double_spend".into(), coin: Some("cd".into()), whose: Some("taker"),
 			message: "leaf cd is already spent".into() };

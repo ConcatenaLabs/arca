@@ -46,7 +46,9 @@ Every command prints JSON. A refusal prints
 `{"error": {"kind", "message"}}` (with the server's `code` and `status` when
 the server refused; a swap completion the operator refused is of kind
 `swap_refused` and also names the `swap`, the `coin` the operator named and
-`whose` it is, `maker` or `taker`) and exits with status 1. Every refusal is also recorded,
+`whose` it is, `maker` or `taker`; a trade refused after the wallet paid
+itself the coin it gives is of kind `shaped` and names the `asset` and the
+`fee` that payment left) and exits with status 1. Every refusal is also recorded,
 and `arca refusals` lists them. The server has refused only when it answers a
 4xx with one of its refusal codes; any other failure (no answer, a timeout, a
 5xx, a proxy's error page) says nothing of what it did, so the wallet reports
@@ -61,8 +63,17 @@ one mnemonic serves both:
 
 - each leaf has a key of its own, `m/6'/account'/c1'/c2'/c3'/c4'`, where
   `c1`…`c4` are the first four 31-bit chunks of `SHA256("Arca/key" ‖
-  owner_nonce)` and the owner nonce is 32 random bytes drawn for that leaf
-  alone. The nonce goes into the leaf's record, so a record names its own key;
+  owner_nonce)` and the owner nonce is drawn for that leaf alone: 16 random
+  bytes `r` and the first 16 bytes of `HMAC-SHA256(scan key, "Arca/nonce-tag"
+  ‖ r)`. The nonce goes into the leaf's record, so a record names its own key,
+  and its tag tells the wallet's leaves from any other's with one HMAC each
+  (see Restoring while the operator is unreachable). Never a counter: a
+  leaf's pair of signatures is rebindable to any output of the same script,
+  asset and amount, so no two leaves of a wallet may share a script, and a
+  counter would repeat after a restore or on a second device;
+- the scan key is `HMAC-SHA256(k, "Arca/scan-key")`, `k` the secret of the
+  key that same derivation gives for the fixed nonce `SHA256("Arca/scan")`. It
+  finds the wallet's leaves and spends none of them;
 - the mailbox key is the key that same derivation gives for the fixed nonce
   `SHA256("Arca/mailbox")`, so any wallet on the kit derives it from the
   mnemonic with the kit's own leaf derivation. It signs only the tagged
@@ -111,29 +122,110 @@ signed by the coin's own key.
 the restore again (it takes only what the wallet does not hold). Stores of
 one mnemonic kept side by side (a phone and a browser) follow each other:
 `sync` catches up, at most once every ten minutes (`caught_up` in its
-answer), with what the server serves to the mailbox key, as a restore reads
-it. It takes every coin the store does not hold under a nonce it never drew
+answer), with what the server serves to the mailbox key, checked as a
+restore checks it. From an operator that reads past a settled cursor
+(`info.leaf_data`) it reads what changed since the last catch-up, not the
+wallet's history: the leaves made since the cursor the last one reached, each
+coin the store holds live or pending by id (with the whole entry of those
+given up for good), and, for a day, each leaf it read and could not take yet
+(a round's leaf served without its record until its round is released), by
+id; once a day, at its first catch-up and once a restore's history is done,
+it reads from the first leaf (`read` says which), and when the operator's
+cursors start a new epoch (`info.leaf_data.epoch`, its database restored). From an operator without
+such reads it reads every page from the first, as a restore does. A `sync`
+spends about a second on it (`SYNC_CATCH_UP_MS`) and stops after the page it
+was reading (`more`); the next `sync` reads on from there, every page's coins
+taken and given up before the next page is asked. It takes every coin the store does not hold under a nonce it never drew
 (another store's), checked as a restore checks it, and gives up every coin it holds as live that another store gave up in a
 transfer the operator co-signed or in a participation the operator released,
-on the owner's own signatures (`given_elsewhere`), so every store shows the
-same coins after its next catch-up, and shows what it held until then. Two
+on the owner's own signatures (`given_elsewhere`). A leaf of a payment over
+Lightning out of the tree that it holds as live with no record of paying it
+(another store paid, and this one took the leaf as a coin) is given up as the
+payment stands at the operator: spent once the operator shows it paid with a
+preimage that opens the leaf's hash, followed as paying otherwise. So every
+store shows the same coins after its next catch-up, and shows what it held
+until then. Two
 things make it catch up at once: a spend the operator refuses because a coin
 of the wallet's is spent already, and a re-check that finds a live board coin's
 board spent on the chain by nothing this store did (another
 store gave the coin to a round, whose forfeit the operator then published from
 the board). Each
-store still draws its own nonces, and its mailbox read refuses a coin paid
-under a nonce it never drew ("a coin for owner nonce …, which this wallet
-never drew"), which its catch-up takes instead. A restore that stops at an error keeps what it took
-before it and says so; `restore` takes the rest once the cause is gone. A
-take whose round is held for its takes' forfeits is restored from the round
-the take's status serves, as `sync` reads it, and its forfeits handed over
-by the restored wallet. It reads
-every leaf the server serves to the mailbox key (`leaf_data`, a page at a
-time, each page past the cursor it asked from and naming a next cursor past
-every leaf it holds, at most a thousand pages, `LEAF_DATA_PAGES`: a server
-that serves pages without end is read no further, and the restore says so in
-`note`) and takes the operator's word for nothing it can check:
+store still draws its own nonces, and the payment name hands out the receive
+requests of every store, so a coin paid to another store's request reaches
+this store's mailbox under a nonce it never drew. When the key the mnemonic
+derives from that nonce is the coin's owner key, the mailbox read takes it at
+once, without waiting for the ten minutes: it asks the operator for those leaves
+by their ids (`leaf_data` with `leaf_ids`, past the catch-up's settled cursor —
+one `leaf_data` request per id chunk of `info.leaf_data.leaf_ids`)
+and takes them as the catch-up does, every check a restore makes and how each was
+given up included, so a coin the other store spent already is taken and given
+up in the same read, counted nowhere. One key, one coin is enforced locally in
+the wallet regardless of whether the operator enforces `key_reused`: any second
+distinct coin under an owner key the store already holds (within a batch or
+across syncs) is refused, with two strict protocol exceptions that never leave
+two spendable coins under one key — a resting order resting again after a fill
+(`FillLeaf::Rest`, accepted across devices regardless of local nonce purpose
+only when it is the unique maximum among valid same-key candidates in the batch
+and any persisted 24-hour conflict group for that key, and its verified fill
+lineage explicitly spends every other candidate, every spendable coin already
+held under that key, and the nonce's current `leaf_id`, retargeting the nonce
+and atomically recording and marking every spent ancestor order and ancestor
+fill input `spent` so later-arriving ancestor inputs also land `spent`;
+incomparable sibling remainders leave any held coin untouched and are recorded
+as passing conflicts persisted across catch-up pages, while non-rest coins in a
+mixed conflict group are permanently refused and a single-use refusal on a
+unique maximum is recorded only on that maximum), and a replacement leaf under a
+reopened `pending` nonce (`wait_on_nonce`, accepted only when every existing
+coin under that key is non-spendable: `lost`, `given`, `forfeited`, `spent`, or
+`exited`, atomically marking every predecessor under that key durably superseded
+and any `given` or `forfeited` predecessor `lost` so standing-round or
+participation recovery never revives it or inserts a followed forfeit) — while
+the operator's `key_reused` check prevents a second leaf under one key from
+being issued in the first place. The change of a payment another store made
+reaches the mailbox key the same way, so the read that takes it also gives up
+the coin that payment spent, which the change's record names. Such a coin is
+answered with the coins accepted, `from` `another store`, and what the read did
+is under `from_other_stores`. A coin the operator does not serve to the mailbox
+key yet, or whose by-id take or `leaf_data` read fails for a passing reason
+(node or operator unreachable, base not yet seen, head not yet acknowledged,
+newer record format this build does not read, published tree mismatch or rebuild
+failure, leaf-validation or authorisation-time error, non-batch leaf served
+without its record, incomparable sibling resting-order conflict, batch-level
+foreign keeper acknowledgement in `info`, or transient operator error), is
+refused once, recorded in the bounded 24-hour `untaken` set (up to 256 ids,
+where low-priority catch-up entries never evict active prompt-retry entries, a
+new mailbox by-id retry evicts the oldest active prompt-retry entry with the
+fewest retries remaining if all slots hold active prompt retries while retaining
+evicted ids in a bounded 24-hour suppression set, and unowned record-less batch
+stubs without a passing miss on the same id are not inserted), and retried
+promptly on subsequent syncs (for a bounded number of prompt retries before
+the ten-minute catch-up, with batch-level foreign keeper acknowledgements in
+`info` queued directly on the ten-minute cadence without prompt retries); a
+permanently refused leaf (decode failure, wrong owner, mismatched `leaf_id`, bad
+preimage, final sweep past expiry, key reuse, non-rest coin in a mixed
+resting-order conflict, or an entry carrying a foreign keeper acknowledgement,
+evaluated per entry without condemning honest peers in the same batch) is
+remembered in the bounded 24-hour `refused` set (up to 256 ids) and neither
+retried nor re-opened for catch-up. While an earlier mailbox message waits for
+its keepers' acknowledgements and pins the mailbox cursor, later coins of
+another store already recorded in `untaken`, evicted from `untaken`, or in
+`refused` (each held for 24 hours) are skipped on subsequent mailbox reads
+without re-asking the operator, repeating refusal logs, churning the queue, or
+reopening the catch-up gate. From an operator that reads no leaves by id
+(`info.leaf_data` zero), a newly seen coin of another store is refused once,
+recorded as untaken, and opens the catch-up gate once so the next `sync` catches
+up at once; once catch-up permanently refuses a leaf, it is recorded in
+`refused` and subsequent mailbox reads do not reopen catch-up. A coin of another
+mnemonic, whose owner key the nonce does not give, is refused as ever. A restore
+that stops at an error keeps what it took before it and says so; `restore` takes
+the rest once the cause is gone. A take whose round is held for its takes'
+forfeits is restored from the round the take's status serves, as `sync` reads
+it, and its forfeits handed over by the restored wallet. It reads every leaf the
+server serves to the mailbox key (`leaf_data`, a page at a time, each page past
+the cursor it asked from and naming a next cursor past every leaf it holds, at
+most a thousand pages, `LEAF_DATA_PAGES`: a server that serves pages without end
+is read no further, and the restore says so in `note`) and takes the operator's
+word for nothing it can check:
 
 - the keeper set the operator names is pinned only when a head of its
   signer's record that it shows comes with the acknowledgements of as many of
@@ -174,7 +266,10 @@ that serves pages without end is read no further, and the restore says so in
   wallet holds the claim's coin. A restore past the leaf's home date or its
   timeout says on the coin that it came too late to be sure its claim
   wins, and `sync` takes the leaf home at once. A restore
-  never credits a leaf the operator may claim with a preimage it has. A leaf
+  never credits a leaf the operator may claim with a preimage it has. The
+  leaf of a payment out of the tree that the mailbox brings (another store of
+  the mnemonic paid after the restore read what the server serves), or that
+  the store held as live from before, stands as its payment does too. A leaf
   received over Lightning is bound to the mailbox key when it is made (the
   request names the key), so the restore finds it before it is claimed;
 - a payment received over Lightning whose leaf the wallet does not hold yet
@@ -202,10 +297,15 @@ usable as soon as `restore` returns. Its history is every coin the server
 serves as given up for good (in a transfer the operator co-signed, or a
 participation it released), and every coin that a record the server serves
 names as an input of a transfer, whatever the server says of that coin. Those
-coins are kept in the store as served, and each `sync` checks at most twenty
-of them (`HISTORY_STEP`) with every check above, the coins whose records
-spend a coin before the coin itself, until none is left; `restore-history`
-runs one step on its own. A coin of the history is counted nowhere until its
+coins are kept in the store as served, and each `sync` checks a slice of them
+of about a second (`SYNC_HISTORY_MS`, past it only by the coin it was
+checking) with every check above, the coins whose records spend a coin before
+the coin itself, until none is left; `restore-history` runs a step of at most
+twenty (`HISTORY_STEP`) on its own, and `restore-history --budget-ms N` a
+slice of about N milliseconds. How many coins a slice checks together follows
+what a coin has cost to check, so a slice ends near its time on a far link and
+a near one alike; a program that answers a person from the wallet runs slices
+while nobody asks, and the person waits for one at most. A coin of the history is counted nowhere until its
 step has checked it. A coin resting on a transaction that a reorganisation
 took out of the chain waits in the list until it is mined again
 (`waiting_for_the_chain`), six hours at most (`HISTORY_WAIT_MOST`): past that
@@ -218,6 +318,16 @@ with it, at once, and so are the coin a received Lightning leaf's claim made
 and every record that spends a coin taken at once. `restore` says how many are left (`history.left`), and
 each `sync` whose step ran answers it under `history`. A catch-up leaves
 those coins to the steps.
+
+The restore and each step of its history ask the operator for every
+published tree and every participation's status they need together: up to 64
+in one request (`trees`, `participation_statuses`), each round and each
+participation once, where a restore once asked each alone, a round trip each.
+Each tree and each status is checked as one asked alone is (the tree against
+its round on the chain, the status against the participation the wallet
+holds), and one the operator does not know fails alone. From an operator that
+answers those calls 404 (one that predates them) the wallet asks each alone,
+as before, and tries a batch again after ten minutes.
 
 The restore does not wait for the watchtowers: it notes their deposits as
 owed (`deposits.owed`), `arca` makes them as soon as the restore's answer is
@@ -240,6 +350,37 @@ day until the latest such a request could lapse, 27 days on
 restored` ends that hold once no request was outstanding. An open swap offer,
 and a board whose registration never reached the server, are not recovered.
 
+### Restoring while the operator is unreachable
+
+Every tree the operator publishes (`/v1/tree`) holds what an exit needs for
+each of its leaves: the owner key and nonce, the operator's nonce, the exit
+delay, the value and, once released, the preimage. A copy of the trees made
+by anyone serves as well as the operator's own, since every tree is rebuilt
+and checked against the round on the chain. So the mnemonic, the operator's
+signed registry entry and the trees restore a wallet with no word from the
+operator:
+
+    arca create --operator-record operator.json --node-url … --mnemonic "…"
+    arca restore-trees ./trees
+
+`create --operator-record FILE` takes an operator's registry entry
+(`{"record", "signature"}`, from the registry or any copy of it), checks the
+operator's signature over it, and pins its operator key, chain and keepers
+without asking the server. `restore-trees DIR` reads every `.json` file of
+`DIR` (each a tree as `/v1/tree` serves it, or a list of them), rebuilds and
+checks each tree, and takes every leaf whose owner nonce carries the wallet's
+tag, as `restore` takes a leaf from the published tree: its record checked
+against the round on the chain, the preimage the tree published, its unroll
+authorisations signed again by the mnemonic. A leaf held already is left as
+it is; `--untagged` also looks, by their keys, at leaves whose nonces carry
+no tag, one key derivation a leaf. `exit` then takes each coin home, the
+operator never asked.
+
+The operator alone knows which coins were given up in a refresh it never
+released, so such a coin also reads live after a restore from the trees. A
+coin received out of round and not yet refreshed into a round is in no tree,
+and is not found this way.
+
 ### What it checks
 
 - **A leaf from a round** is rebuilt from the batch the operator publishes,
@@ -254,9 +395,15 @@ and a board whose registration never reached the server, are not recovered.
   completed a day or two after its round, as the operator allows until the
   coin's exit date, takes the same leaf), the exit delay within the wallet's
   bounds, the depth,
-  and reserves on every node (an accumulator batch: on the slot's exit) and on
-  the entry of at least four times the node's relay floor in the leaf's
-  asset, so the leaf pays its own way out. The wallet hands the operator its
+  and the reserves on every node (an accumulator batch: on the slot's exit)
+  and on the entry: built by the rule the batch publishes (`reserve`, a
+  floor and a multiple, which the rebuild checks every reserve against), a
+  multiple of at least four, a published floor that keeps at least three
+  times the wallet's node's relay floor in the leaf's asset now (published
+  floor × multiple ≥ 3 × the floor now), and each reserve paying its own
+  spend at that floor, so the leaf pays its own way out. The floor moves, and
+  the operator read it earlier and often at another node: the wallet takes a
+  batch while its own floor is at most a third above the one published. The wallet hands the operator its
   authorisations to take the leaf out, signed when it takes the leaf: one per
   node of a tree's branch, or one exit from an accumulator batch, which names
   no state of the batch and so stays good whoever leaves before it.
@@ -276,6 +423,24 @@ and a board whose registration never reached the server, are not recovered.
   The forfeit of each coin given up is built from the validated leaf of the
   coin's own asset and its round, and its refund delay must end before the new
   leaves' exit deadline.
+  That bound on the reserves is for what the wallet signs. A leaf whose
+  reserves fall short of it is checked again with one-atom reserves and every
+  other check, so the refusal is taken as one of the reserves only once the
+  record matches the round; a published tree that is not the round's is
+  refused for that, and asked again at the next sync, where an honest answer
+  completes the round. A refusal of a new leaf's reserves in a round that is
+  not final is one the round cannot cure. Where the operator takes declines
+  (`participations.decline`) and the wallet signed no forfeit for that round,
+  the wallet declines the round at once (`decline_participation`, each coin's
+  key signing for that round alone), says so in its refusals, and has its
+  coins back in the same sync; the round goes on for everyone else.
+  In a round final at the wallet's node, a leaf that pays the wallet's key is
+  the wallet's money whatever its reserves. Once the operator has released it
+  (its published tree carries the preimage that opens the new leaves), the
+  wallet takes it and signs nothing for it: no forfeit and no release. A coin
+  given up for it of which the wallet holds its own forfeit for that round is
+  spent; any other is held as `handed`. Until the operator releases it the
+  refusal stands, and the round is declined as above.
 - **An issuer-operated asset's batch.** An operator may serve an asset
   issuer-operated: each round of it mints the refresh liquidity for its new
   batch through the asset's mint limiter, and every sweep of such a batch only
@@ -333,7 +498,14 @@ and a board whose registration never reached the server, are not recovered.
   board's coins counts nothing; so does what a trade paid it when every
   checkpoint of the trade has its owner's exit, since the coin it gave comes
   home should the trade die; and so does a coin it gives into a swap whose
-  checkpoint has its owner's exit. A wallet sets no budget unless its owner
+  checkpoint has its owner's exit. A coin given to a round (a refresh, an
+  offboard, an order, a take) counts as it does while it is live: the one
+  thing the wallet signs that spends it is its forfeit, to the operator
+  alone, which the operator can claim only with that round's connector and
+  by publishing what opens the wallet's new coin, whether the wallet signed
+  it once the round was final or before the round was broadcast (for an
+  operator that asks for forfeits before broadcast). `coin-places` marks
+  each coin counted (`at_risk`). A wallet sets no budget unless its owner
   sets one.
 - **Where each coin stands, and an instant limit.** `coin-places` places each
   coin the wallet holds: `settled` (of its own lineage: a round's or a
@@ -352,10 +524,19 @@ and a board whose registration never reached the server, are not recovered.
   transfers that made them, until the next would pass the limit; a counted
   coin stays counted, and a coin made from counted coins keeps their place:
   the change of the wallet's own payment out of one, and what a trade with
-  its owner's exit on every checkpoint paid for one, which counts (with any
-  change of that trade) at most what the coins given were worth; what the
-  trade brought beyond that counts nothing against the limit, and the
-  wallet's own payments out of such a coin carry that bound on. While the
+  its owner's exit on every checkpoint paid for one, which takes the place
+  of the coin given at its position in the order of arrival and counts
+  (with any change of that trade) at most what the coins given counted
+  (their worth, at most their own bound); what the trade brought beyond
+  that counts nothing against the limit, and the wallet's own payments and
+  further trades out of such a coin carry that bound on. What a received
+  coin that was not counted (arriving) went into takes no counted place:
+  it arrives as any payment does. A chain of trades with no read between
+  its hops (or one a restore brings the end of alone) is read back to the
+  counted coins it started from, and its end takes the place and bound a
+  read after each hop would have given it. The coins one transfer pays share
+  the room of the coins given; a coin of that transfer the wallet first holds
+  after a read has placed the others arrives as any payment does. While the
   node gives no rate for what a trade paid, or for a coin given for it,
   what it paid is arriving and the room the coins given held stays taken,
   until a read with rates places it. A channel coin counts the wallet's side of it
@@ -363,14 +544,21 @@ and a board whose registration never reached the server, are not recovered.
   its close has made it a coin. With a limit set, the wallet spends no
   arriving coin but in a refresh, which it names to the operator so the
   refresh runs first (`refresh-needed` asks for it, rule `arriving`, and
-  `refresh_received {leaves}` gives up those coins alone); spends trade
+  `refresh_received {leaves}`, or `refresh-received --leaf`, gives up those
+  coins alone); spends trade
   proceeds in no leg of a cross-chain swap paid to another party, and when
   only proceeds would pay one, puts them into the next round at once and
   goes ahead after it (they pay inside the Arca, over Lightning and on the
   chain at once); gives into a swap a coin of exactly its amount, paying itself one first
   when it holds none, so no change of its own rides in it; and never refuses
   a payment for its bond (one it cannot value, or past what the bond covers,
-  arrives instead). A wallet sets no limit unless its owner sets one;
+  arrives instead). While its node has no rate for the bond's asset (an
+  empty fee whitelist, a price source down, or a rate of 0), the bond backs
+  nothing the wallet can weigh, and the limit is zero: `refresh-needed`
+  then asks for the refresh of what the wallet received out of round, with
+  or without a limit (rule `exposure`, naming that asset as `bond_asset`
+  and among `unpriced`, and every received coin as `coins`), as for any
+  asset held out of round that its node does not price. A wallet sets no limit unless its owner sets one;
   without one every received coin counts at once and nothing above applies.
   A wallet that should trade only with its owner's exit on every checkpoint
   says so apart (`require-checkpoint-exit on`), as a wallet with an instant
@@ -381,9 +569,18 @@ and a board whose registration never reached the server, are not recovered.
   its own would cover it once a round has made them coins it can spend (at the operator's
   depth limit, which no out-of-round spend may pass; arriving; trade
   proceeds asked to pay a cross-chain leg; of the record format an older
-  build on the other side does not read; not final yet; given up in a
+  build on the other side does not read; too near their exit date for a
+  payment over Lightning, whose lock must not outlive them; not final yet; given up in a
   round of the wallet's own whose new coins it has not taken yet, or held
-  under a forfeit for a round that went unbroadcast), or a part sale
+  under a forfeit for a round that went unbroadcast; given up by another
+  device of the wallet in a round not final yet, which the operator refused
+  a spend of as spent already, or a refresh of as given up already (`in_use`,
+  for a coin no participation of this store's holds): such a coin is held out of every spend, shown
+  apart in `balance` as `spent_elsewhere` and left out of what `coin-places`
+  counts as spendable, and every `sync` catches up while it is held; the
+  hold ends once the operator serves the coin live again, once a catch-up
+  settles it, and at the latest when the wait stated for it has passed, and
+  never bars its exit), or a part sale
   would shape a coin from one within three reassignments of that limit, the
   refusal is of kind `settle_first` and names those coins (`coins`), at the
   quote as at the spend, with how long they wait as `settle-first` reads it
@@ -415,8 +612,46 @@ and a board whose registration never reached the server, are not recovered.
   takes the coins at its next sync after the release. Asked again past that time, it answers the same
   step and its usual time while nothing has moved, and an earlier step when
   the round must start over (a new round, an anchor rollback). Once
-  `ready`, the same spend goes ahead. `refresh-needed` names such coins under the
-  rule `shape` once the wallet has been left alone two minutes.
+  `ready`, the same spend goes ahead. A coin a settle gave up is named to
+  any spend that needs it, which waits for its round rather than falling
+  short. With `--spread`, each asset's new value is cut into a few coins:
+  up to three working pieces of a sixth of what the wallet holds of the
+  asset, in half of it at most, and one reserve coin of the rest, never more
+  than four coins with the others the wallet keeps, and no piece below ten
+  times the operator's smallest leaf or a hundred times what one coin's exit
+  costs on the chain (a small holding stays one coin). The fee is the same:
+  the operator charges for the coins given up, not for the leaves made.
+- **Trading on without waiting.** A trade that gives part of a coin first
+  shapes a coin of exactly what it gives, and that self-payment makes the
+  change one reassignment deeper, so a coin pays three such trades before a
+  round must refresh it. The shaping takes one coin alone when one covers
+  it, the deepest that still has room first, so one coin's room is used up
+  while the others stay whole. `refresh-needed` names a coin with no room
+  left under the rule `shape` at once (with `spread`, and `max_fee_ppm` 0)
+  while the wallet holds another coin of its asset with room and the
+  operator refreshes it for nothing; one it charges for, or the last coin
+  of an asset, only once the wallet has been left alone two minutes. Its
+  answer also says which received coins go now (`give_up`, what
+  `refresh_received {leaves}` is given: with an instant limit set, the coins
+  the rules name and no other, each rule its own, `exposure` the counted
+  coins it weighs and `idle` every received coin, so a counted coin or trade
+  proceeds no rule names stay spendable while an arriving payment goes) and
+  which it keeps back
+  (`kept_back`): when the coins going would be every coin of an asset the
+  wallet can spend and it can spend more than one, one of them stays (one
+  with room to trade from first, the largest), so a payment or a trade
+  asked meanwhile goes at once; a coin inside its refresh window always
+  goes. Trade proceeds have no rule of their own. They pay at once inside
+  the Arca, over Lightning and on the chain, and trade on at once, so no
+  upkeep refresh holds them in a round while the wallet is in use. `depth`,
+  `expiry` and `shape` (a coin within 3 reassignments of the depth limit,
+  while a suitable sibling remains) name them as any received coin, and
+  `idle` gives them up. The
+  one spend that waits for their round is the leg of a cross-chain swap
+  paid to another party. Its refusal names them (`settle_first`), and a leg
+  the wallet locks over Lightning puts them through the next round itself.
+  It never gives up a resting order's coin that a fill rested again, nor a
+  coin held out as spent elsewhere.
 - **A coin received out of round** is validated back to every round and board
   it rests on, under the receipt policy: every pair, preimage and
   authorisation, the exit delay of every leaf of its lineage, the depth limit.
@@ -494,11 +729,18 @@ and a board whose registration never reached the server, are not recovered.
   of a good trade this way does not work: the other side's wallet, its
   watchtower and the operator answer the early checkpoint with the trade
   inside the delay.
-- **Finality** is the node's: a round or board is final when its block is
-  certified by the committee and its Bitcoin anchor buried as many blocks as
-  the operator's `info` publishes (`finality.anchor_depth`; 2 for an operator
-  that publishes none, and never fewer on the main chain; 0 on the public
-  testnet, where a coin is final once its block is certified). A coin
+- **Finality** requires a standing proof for the round or board's own block
+  when its header reports `posfinal`. The chain must be operational and free
+  of unresolved conflicts, and the header must report an integer `anchordepth`
+  of at least 1. For legacy headers a committee certificate on
+  the block or a descendant suffices, as does a live final proof on the first
+  explicit descendant. The node must validate the tip's anchor
+  and report it as `ok`. The wallet caps the burial it counts at any reported
+  `anchordepth` and waits for a valid proof even at a release threshold of 0.
+  The required depth is the operator's `finality.anchor_depth` from `info`,
+  on every chain, with a default of 0 for an operator that publishes none.
+  Final is never irreversible against Bitcoin: at any depth a Bitcoin
+  reorganisation of the anchored block takes the round or board out again. A coin
   is spendable only while everything it rests on is final. The wallet asks again
   every time, never remembers: on every start it re-checks every coin against
   the chain, so a rollback un-credits the coins it took out, and credits them
@@ -744,7 +986,29 @@ and a board whose registration never reached the server, are not recovered.
   wallet asks the server for the transfer it names (`transfer_status`) when
   it reads the notice and at every `sync` after, and one whose transfer the
   server does not show recorded with that coin is dropped with a note
-  (`mailbox.dropped`, and `refusals`) and holds nothing. A program built on the
+  (`mailbox.dropped`, and `refusals`) and holds nothing. A coin due home
+  as `sync` takes it home (from its `home_from`; a leaf received over
+  Lightning whose claim has had no co-signed answer, from its claim's home
+  date; after a stop of the operator's signer, from three days before its
+  exit date, or at once while it has no date yet) whose exit takes a fee
+  coin the wallet does not hold (its asset is one the node does not take
+  for fees, or it is a board, whose conversion carries no reserve, and the
+  wallet holds no on-chain coin in an asset the node takes) cannot be taken
+  home by `sync`, and from its exit date the operator takes it into no
+  round: the schedule names it
+  (`home_blocked`: the coins, each with its `home_from` and `exit_by`,
+  `null` while it has none, its claim's `claim_home` when it goes by its
+  claim, and what makes it due, `due`: `claim`, `home_from` or `stopped`;
+  the assets the node takes for fees now, `fee_assets`; and what to show,
+  `why`), and says so in `why` when nothing else holds the time. The
+  library's `refresh_needed` names it the same way (`home_blocked`, which no
+  refresh rule counts: `needed` stays as the rules say). Neither answer
+  fails for it: while the node does not answer what it reads (its fee
+  rates, the wallet's coins on the chain), it is left out of the schedule
+  and `null` in `refresh_needed`. Its action is a fee coin: once the wallet
+  holds an on-chain coin in one of `fee_assets`, or
+  the node takes the coin's own asset for fees, it clears, and the next
+  `sync` takes the coin home. A program built on the
   library gets the same from `Wallet::sync_schedule`, which it can call on a
   timer (a program that runs `arca` asks `arca schedule`), and runs
   `Wallet::sync` when it says so.
@@ -764,7 +1028,13 @@ and a board whose registration never reached the server, are not recovered.
   (`Wallet::sync_exits`) takes those steps alone and asks the operator
   nothing. A payment spends the coins furthest from
   their exit date first, so a receiver gets the longest life the wallet can
-  give it.
+  give it. A payment over Lightning and a swap pay from one coin alone where
+  one does, with at least seven days of life: a coin already at risk out of
+  round first, then the smallest (see `swap offer`). Every coin a payment
+  over Lightning takes outlives its lock: the `htlc-1` leaf's timeout, its
+  exit delay and a day for the unroll, since the leaf carries the earliest
+  expiry of its coins and its refund opens only at its timeout. A coin that
+  does not is passed over, and offered to a round when it would have paid.
 
 - **The operator's keepers.** An operator's signer may hand every head of its
   record to keepers on other machines, and answer an entry only once enough
@@ -805,7 +1075,11 @@ those the node takes for fees now: the asset moved first, where the node
 takes it, and otherwise none preferred (the one whose largest coin covers
 the most fees). Its exit says which. A wallet that holds no such coin says
 so when it takes a coin that will need one, and on every listing (`coins`,
-`exit_fee`): that coin cannot come home until the wallet holds one. Fee rates are the node's floor in the fee asset's own atoms,
+`exit_fee`): that coin cannot come home until the wallet holds one. Once
+such a coin is due home (from its `home_from`, its claim's home date, or
+after a stop as above), `schedule` and the
+library's `refresh_needed` name it too (`home_blocked`, with the assets the
+node takes for fees now, `fee_assets`). Fee rates are the node's floor in the fee asset's own atoms,
 read when the transaction is built. The transactions a transfer signs in
 advance (the checkpoint, the reassignment) leave a margin in the asset moved,
 which the operator bounds: at least four times its own node's floor, or one
@@ -870,9 +1144,11 @@ atoms of the reference unit per 1,000 vbytes for the package.
 A coin received out of round can be spent again by a sender up its lineage
 together with the operator, or taken by a sender's exit of an earlier coin
 of its lineage, until it is refreshed in a round. `arca refresh-received
-[--max-fee-ppm N]` gives up every such coin it holds live (one a sender other
-than the wallet signed into since its last round or board; the change of its
-own payment from a coin of a round is not one) in the next round for a leaf
+[--max-fee-ppm N] [--leaf LEAF…]` gives up every such coin it holds live (one
+a sender other than the wallet signed into since its last round or board; the
+change of its own payment from a coin of a round is not one), or with
+`--leaf` those named alone (what one rule of `refresh-needed` names, as its
+`arriving` coins or its `give_up`), in the next round for a leaf
 of its own, at the operator's refresh fee within the wallet's bound, and says
 which coins it left as they are, and why. It gives up a coin only with an
 operator that takes back a refresh that waits (`info`
@@ -921,7 +1197,16 @@ pays an invoice in another; one for no amount, or expiring within a minute;
 one it is paying or has paid already; an asset the operator does not serve,
 serves with no Lightning node, or whose node is down (`info`); and an
 operator's fee above the wallet's bound (10,000 millionths of the amount,
-raised for one payment with `--max-fee-ppm`). The coins then go, through
+raised for one payment with `--max-fee-ppm`). The payment takes one coin
+that pays it alone where one does, as a swap chooses it (a coin already at
+risk out of round first, then the smallest, with at least seven days of
+life), and otherwise the coins furthest from their exit date first, the
+largest first; `--leaf` names its coins instead. No coin is taken whose
+batch expires before the lock could be refunded: each outlives the leaf's
+timeout (`--timeout`, or a little past the operator's least), its exit delay
+and a day for the unroll. One that does not is passed over; named, it is
+refused; and when the payment needs it, the wallet answers that it is to be
+settled in a round first (`settle-first`), naming it. The coins then go, through
 checkpoints and a reassignment, into an `htlc-1` leaf of the wallet's own key
 locked to the invoice's payment hash, holding the amount and the operator's
 fee, and the change; the operator co-signs and pays the invoice. The wallet
@@ -1131,7 +1416,17 @@ running `follow`, which moves its swaps on and runs Bark as each needs.
 - The hash is P's: Bark makes every invoice's preimage itself and takes no
   hash, so P's Bark invoice for the BTC names it, and Q asks the operator to
   receive the asset under it (`lightning receive --hash`).
-- P locks first: its asset goes into an `htlc-1` leaf paying the operator's
+- P locks first, straight to Q when it can (see Locks between two holders):
+  Q asks for that in its take (or, as the maker giving BTC, by a key in its
+  offer) when the operator co-signs `htlc-2` locks and the atoms fit Q's
+  instant room. P locks its atoms into an `htlc-2` leaf of Q's, out of
+  round, timing out an hour past Q's earliest: Q's home date (the timeout
+  less the lock's unroll, Q's exit delay and ten minutes) an hour past the
+  Bitcoin leg's latest moment. Q holds it at once and pays once it is held;
+  nothing waits for a round and the operator fronts nothing. Q still asks
+  the operator to receive under the hash, so a P that does not lock this way
+  pays as below, and a P whose coins are too deep for a lock does too.
+- Otherwise P's asset goes into an `htlc-1` leaf paying the operator's
   invoice for Q's receive, settled inside the operator. The leaf times out
   late enough that Q's leaf, which the operator times out its
   `internal_gap_seconds` earlier, keeps a home date an hour past the latest
@@ -1148,7 +1443,11 @@ running `follow`, which moves its swaps on and runs Bark as each needs.
   its home date at least an hour past the Bitcoin leg's latest moment, and the
   invoice ten minutes from its expiry at least. It pays once; a payment that
   did not go through is tried again at most twice, which Bark refuses at once
-  once it has failed the first back.
+  once it has failed the first back. Only a definite reading of Bark's
+  counts as not gone through: the payment failed back (`revocable-htlcs`,
+  `revocation-stuck`) or Bark knowing none (`unknown`). Bark not run, its
+  database busy, or a state not listed is followed as a payment in flight,
+  and uses no try.
 - P's claim of the BTC reveals the preimage. `follow` claims it in slices
   (`--claim-slice`, 20 seconds) while the payer may pay, since Bark's server
   fails a payment back unless the receiver claims within its forward timeout,
@@ -1167,7 +1466,11 @@ record is lost with a device leaves its legs where a restore finds them:
 payment out of the tree, by hash. Bark keeps an invoice's preimage only in
 its own store, so P restored before it claimed cannot claim: Q's payment
 fails back and P's lock comes back to it. Q restored after it paid takes the
-preimage from the operator, which serves it once P has posted it.
+preimage from the operator, which serves it once P has posted it, or from its
+own settled payment when its Bitcoin ark wallet is restored too. A restore
+cannot tell whether the lost device paid, so it holds a lock it finds as
+paid for: from the lock's home date it takes the lock on the chain unless
+claimed, and the claim there waits for the preimage.
 
 `follow` needs the wallet's Bitcoin ark wallet (`bitcoin create`) and, for
 P's claim, the Bitcoin ark's server able to grant the payment's HTLCs: a
@@ -1176,6 +1479,102 @@ failed back. `btc-swap list` shows every swap with its state (`offered`,
 `taken`, `locked`, `paying`, `claimed`, `claiming`, then `done`, or `lapsed`,
 `abandoned`, `btc_failed`, `refunded`, `cancelled`) and what happened when;
 `btc-swap cancel` ends one before the wallet has locked anything.
+
+### Locks between two holders
+
+`arca lock` locks a coin to another holder of the same operator under a
+payment hash, out of round (`htlc-2`, `covenant/README.md`): the payee holds
+it at once, claims it with the preimage, and the payer gets it back from the
+lock's timeout. It is the asset leg of a swap for BTC (above), and works
+alone:
+
+    arca lock request --asset X --amount 100000 --hash H   # the payee: prints REQUEST
+    arca lock to REQUEST --timeout-in 7200                 # the payer
+    arca lock ready H --need 3600                          # the payee: held?
+    arca lock paid H                                       # the payee, before paying the other leg
+    arca lock unpaid H                                     # the payee, once that payment failed for good
+    arca lock claim H PREIMAGE                             # the payee
+    arca lock refund H                                     # the payer, from the timeout
+    arca lock list
+
+- The request carries the payee's key and nonce for the lock, its mailbox and
+  exit delay, the asset, the amount, the hash and, with `--min-timeout`, the
+  earliest timeout (a median time) the payee takes.
+- The payer locks the amount from coins with room under the operator's depth
+  limit for the lock and its claim or refund (two reassignments), and
+  refuses, naming that limit, when only deeper coins cover it. Its key for
+  the refund is drawn from the leaf itself, so a restore from the phrase
+  finds the lock. Its delay is the payee's and eight units more, at least.
+- Each side holds the lock apart from its spendable coins: the payee as
+  `lock_in`, counted against its instant limit as a coin received; the payer
+  as `lock_out`, its own by script.
+- `lock ready` says a lock is held once it is the one asked (asset, amount,
+  hash, a timeout no earlier than asked), its rounds final, inside the
+  instant limit, and its home date at least `--need` seconds away; it refuses
+  one that never will be (a lock goes into no round, so one past the instant
+  limit is never held). It checks for itself what the operator checks before
+  it co-signs a lock, rather than trusting it: a claim still fits under the
+  depth limit, and no batch the lock rests on expires before the timeout,
+  the payer's delay and the unroll have passed.
+- The operator's `lock_status` is unsigned, so the wallet ends a lock on it
+  only where it proves itself: the payer takes a lock as claimed only with a
+  preimage that opens its hash, and the payee takes one as refunded only
+  from the timeout on and while it holds no preimage. Holding the preimage,
+  the payee claims, out of round or on the chain, whatever the operator
+  says.
+- `sync` moves locks on: the payee claims as soon as it has the preimage
+  (`lock preimage H P` hands it one learnt elsewhere, or the operator serves
+  it once the payer posted it); the payer learns the claim, or refunds an
+  open lock from its timeout. Where the operator co-signs nothing, each
+  side takes its lock on the chain (`exit`, or `sync` by itself): the payee
+  by CLAIM with the preimage from its home date, once it holds the preimage
+  or has paid for it, the payer by REFUND from the timeout.
+- A payee that pays the other leg itself (a BTC payment of its own, not
+  `btc-swap`) runs `lock paid H` (the command `lock_paid {hash}`) just before
+  paying: the lock is then taken on the chain from its home date unless
+  claimed, even when the wallet has not learnt the preimage yet and the
+  operator neither co-signs the claim nor serves it. `btc-swap` does this by
+  itself.
+- A payee whose payment of the other leg then failed for good runs
+  `lock unpaid H` (the command `lock_unpaid {hash}`): the mark is cleared,
+  so the lock is not taken on the chain at its home date (an exit the
+  payee, holding no preimage, could not finish) and goes back to its payer
+  out of round from its timeout. It is for a definite failure only: it is
+  refused once the lock is claimed (by the wallet's record or the
+  operator's) or its preimage is known (to the lock, the wallet's receive
+  or payment under the hash, or served by the operator), when a receive or
+  payment under the hash is recorded paid, while a payment of the wallet's
+  own under the hash is not definitely failed back (a `lightning pay` not
+  `failed` or `returned`; a `btc-swap` in any state but `offered`, `taken`,
+  `lapsed`, `abandoned`, `btc_failed` or `cancelled`), and once the lock's
+  exit has started, and for a lock record in a state the wallet does not
+  know. An operator that does not answer, or whose answer is not a lock
+  status the wallet can read (another hash, a lock of a state it does not
+  know, a preimage that is not one of the hash), leaves the mark, with its
+  error rather than a refusal, to be asked again. A payment in flight
+  or of unknown state keeps the mark. A lock never marked paid is answered
+  as it stands. `btc-swap` clears the mark itself before it ends unpaid
+  (`btc_failed` once its payments failed back every time, `abandoned`,
+  `lapsed`), and does not end while the operator cannot be asked;
+  `btc-swap cancel` clears it first too, or does not cancel.
+- One hash pays once: `lock to` refuses while the wallet pays under the same
+  hash through the operator (`lightning pay`, not yet returned), and
+  `lightning pay` refuses while a lock of the wallet's under it stands.
+  Either would give the payee the same thing twice for one preimage.
+- With a watchtower named, each side's ending is deposited with it at every
+  `sync`, so the lock is ended on the chain while the wallet is away (see
+  Watchtowers).
+- `lock ready` refuses a lock whose whole path is spent elsewhere on the
+  chain (its payer and a signer spent its input again): it can never come
+  home, and nothing is to be paid for it.
+- Each side watches its lock's lineage on the chain as it does any coin
+  received out of round: when a sender up the lineage takes an earlier coin
+  on the chain (the payer converting the board it locked from, then exiting
+  its leaf), `sync` answers within that coin's exit delay by publishing the
+  checkpoint and the reassignment it holds, which bring the lock's leaf on
+  the chain, whether or not the payee knows the preimage yet; the ending
+  there waits for its own conditions. `lock ready` then refuses the lock
+  (it is being taken on the chain): a payment not made yet is not made.
 
 ### Paying an address on the chain
 
@@ -1227,14 +1626,39 @@ refuses an offboard paying one of its own Arca scripts (`script_reused`), and
 each of its refusals is final: the wallet puts the coins back and posts nothing
 again. The same offboard asked again (the same asset, amount and address, or
 the same coins to the same address) goes on with the first while the wallet
-has not finished it: one the operator never answered is posted again as it
-stood, one the operator holds is answered as under way (`already`), its coins
-given up to it again, and `sync` completes it. Only one the operator does not
-hold is made anew, as a participation of its own.
+has not finished it, or while the operator holds a first the wallet read as
+refused (its answer misread on the way back): one the operator never answered
+is posted again as it stood, one the operator holds is answered as under way
+(`already`), its coins given up to it again, and `sync` completes it. The
+operator is asked about each such offboard before anything is planned, so a
+retry never pays twice whatever coins and change it would take now, and it
+stops there while that answer is not had. Only one the operator does not hold
+is made anew, as a participation of its own.
+
+`--payment-id ID` (`payment_id` to a program) names the payment, and is kept
+with it (`arca offboards` shows it). Asked again under the same id, it is that
+payment: under way, it goes on (`already`); paid by its round, it is answered
+so (`already`, `state` `released`) and nothing more is paid; ended without
+paying (refused, void, expired), it is made anew under the id. An id that
+names an offboard of another asset, amount or address is refused, as is one
+asked the other way (`--coins` under an id first asked with `--amount`, or the
+other way round: they pay out differently), whatever the first stands at. Under
+another id it is another payment, even of the same amount to the same address
+while the first is under way (two invoices of equal value take two ids): it
+gives up coins of its own, never one another offboard gives up, and is refused
+when the coins left fall short, the first untouched. Without an id, an
+offboard of the same asset, amount and address the wallet has not finished is
+that one, whatever id it was asked with, so an unnamed retry never pays twice;
+its note says a second payment takes an id of its own. An id is not empty or
+white space alone, at most 128 bytes, holds no control character, and is
+compared exactly. It is the wallet's own, never sent to the operator, and kept
+in its store beside the offboard (with whether it was asked by amount or of
+named coins): a wallet restored from its words does not know it.
 
     arca offboard --asset X --amount 300000 --address ADDR --quote   # fee, coins, change
     arca offboard --asset X --coins ID --address ADDR --quote        # that coin, whole
     arca offboard … --shown '<the quote>'                            # paid in the next round
+    arca offboard … --payment-id invoice-41                          # that payment, never paid twice
     arca offboards                                                   # where each stands
 
 ### Placing an order on the chain
@@ -1265,9 +1689,10 @@ order would be refused, and an amount whose full price is no whole number of
 atoms, which SeqDEX's relay does not list.
 
 `order place` then waits (`--wait`, an hour unless named, 0 not at all),
-syncing every few seconds: once the operator's round is final the wallet
-hands over its forfeits and takes the preimage; the operator unlocks the
-round's offboard output into the order's address, and the wallet unlocks it
+syncing every few seconds: the wallet hands over its forfeits once the
+operator's round is final (or before it is broadcast, for an operator that
+asks for forfeits before broadcast) and takes the preimage; the operator
+unlocks the round's offboard output into the order's address, and the wallet unlocks it
 itself when the operator has not within ten minutes of median time. It
 answers where the order rests (the unlock's output 0, holding exactly the
 amount) once that is final, with its terms in the relay's JSON form
@@ -1320,8 +1745,9 @@ takers fill it while the wallet is away. Each fill is co-signed by the
 operator alone, and the leaf's program holds every fill to the order's terms:
 the maker's credit, a leaf of the asset the order is paid in under the next of
 four credit keys of the wallet's, at least the price; and for a part fill the
-order resting again under a new salt. An order fills at most four times; what
-rests after the fourth is the maker's to cancel.
+order resting again under a new salt. An order fills at most four times on one
+coin a round made of it; what rests after the fourth is the maker's to
+refresh or cancel.
 
 `arca order rest` gives up leaves of the asset the order sells for one leaf of
 exactly the amount, paying their refresh fees (`--quote` shows them, and
@@ -1349,6 +1775,37 @@ refreshed by default or planned: `arca order cancel-resting` cancels it, a
 transfer of what rests into a leaf of the wallet's own. With `--quote` it
 only says what the cancel gives back and its fee (the transfer's margin);
 with `--shown '<the quote>'` it goes ahead only for the coin and fee shown.
+
+Each fill puts what rests one reassignment deeper, and the operator
+co-signs nothing past its depth limit (`depth_limit` in its `info`). A
+cancel is one reassignment more, so the operator co-signs a fill of part of
+an order only while what rests stays short of the limit: once it would land
+there, a taker is offered the whole remainder and nothing less (the
+operator refuses a part fill under `order`, naming the whole remainder,
+and its `order_state` says `whole_only`), and the order can always be
+cancelled. `arca order refresh-resting ORDER` lifts it: the
+operator's next round gives the order a fresh coin and keeps it, the same
+id, terms and amount, a round's leaf again with four fills ahead of it. The
+wallet gives up the coin the order rests at and, for the round's fee,
+another coin of the asset the order sells (so the order keeps its whole
+amount), and wants an `order-3` leaf of the same order under new keys; once
+the round is final, `sync` publishes the new coin, and the operator, which
+sees that the round gave up the order's coin for it, has the order go on
+there (`arca order resting` reads `refreshing` meanwhile). A round that
+never runs gives the coin back, and the order rests where it was. A round
+that leaves the chain for good after the forfeit was handed over leaves the
+order `lost`: the operator co-signs nothing of it any more, and a refresh or
+cancel of it names the coin whose exit (`arca exit COIN`) brings its value
+home whole, as SeqDEX's order for the same terms. `--quote`
+and `--shown` work as for a cancel. The operator says it keeps an order
+through a refresh in its `info` (`fills.refresh_keeps_order`); a plain
+`arca refresh --leaf COIN` of the order's coin cancels the order instead,
+into a leaf of the wallet's own, the round's fee paid from the coin. An
+order whose coin sits at the depth limit (an operator that lowered its
+limit) cannot be cancelled out of a round (`depth_limit`), so when no other
+coin of the asset pays its `refresh-resting` fee, the refusal names that
+plain refresh of its coin, with the fee and what the new leaf holds, and
+never `cancel-resting`.
 
 `arca order fill-resting ORDER` fills another maker's order by its id. The
 wallet reads the order, rebuilds the coin's script from its terms and checks
@@ -1380,6 +1837,8 @@ within the delay.
     arca order fill-resting ORDER --amount 300000 --quote     # what it takes and costs
     arca order fill-resting ORDER --amount 300000 --shown '<the quote>'   # a taker, in the tree
     arca sync                                                 # the maker: credits, what rests
+    arca order refresh-resting ORDER --quote                  # a fresh coin, the same order
+    arca order refresh-resting ORDER --shown '<the quote>'    # its round runs; sync publishes it
     arca order cancel-resting ORDER
 
 ### Taking an on-chain order
@@ -1682,9 +2141,54 @@ from an on-chain coin of the watchtower wallet's. Coins on one branch share
 its nodes, whoever built them. It needs only its node, never the operator.
 `arca watchtower deposits` lists what it holds (`sealed`, naming no coin
 until a block or the mempool shows its trigger; `held`, `brought`,
-`on_chain`, `gone`, or `invalid` when what opened does not check) and what
-it broadcast for each; `arca watchtower pass`
+`on_chain`, `ending`, `ended`, `gone`, or `invalid` when what opened does
+not check) and what it broadcast for each, and for a lock its side, when it
+acts and whether it knows the preimage (`lock`); `arca watchtower pass`
 runs one pass.
+
+**Locks.** A lock between two holders (see Locks between two holders) must
+be ended by its holder, not only kept: its payee must claim it before its
+timeout, and its payer gets it back only by a refund. So for each lock it
+holds open the wallet deposits, in the clear, the lock's record and its
+ending signed in advance by its own key: the payee's CLAIM, its preimage
+left out (no signature covers it), or the payer's REFUND, each paying to an
+address of the wallet's own, at four fees (the node's floor when signed,
+and twice, four and eight times it). Each is a signature of the message the
+path builds over its one output, never of an outpoint, so it spends the
+lock's leaf wherever the leaf's path brings it on the chain, however each
+step was paid for; the wallet signs it once. The watchtower checks each
+ending's signature against the lock's payee or refunder key, and acts at
+once on the lock's lineage, and otherwise by time:
+
+- either side's, as soon as a sender up the lock's lineage takes an earlier
+  coin on the chain: it brings the lock's path, as for any coin paid out of
+  round, whether or not it knows the preimage, and the ending then waits for
+  the conditions below;
+
+- the payee's, from the lock's home date (its timeout less its exit delay,
+  the unroll of its path and ten minutes; the unroll counts two blocks for
+  every transaction of the path, node levels included, and never less than
+  the operator's `info.locks.unroll_seconds`, an hour), or as soon as the lock's leaf is on the
+  chain, and only with the preimage: the one the wallet hands it (`POST
+  /v1/lock_preimage`, `{"payment_hash", "preimage"}`, sent by `lock
+  preimage` and by a BTC swap whose payment settled), or the one the
+  operator serves (`lock_status`). While neither has it, the watchtower does
+  nothing, and says so. The watchtower cannot read the Bitcoin leg: a seller
+  who claims the BTC and posts nothing reveals the preimage only to the
+  buyer's own payment, which the buyer's wallet reads (a BTC swap's
+  `pay_status`) when it next runs. So a buyer away from paying until past
+  its lock's home date depends on the seller posting the preimage;
+- the payer's, an hour past the lock's timeout, while the lock is open;
+- the payer's never for a lock the operator shows claimed with a preimage
+  that opens its hash, nor, from the timeout on, for one it records as
+  refunded. The operator's word is unsigned, so the payee's watchtower ends
+  nothing on it, and neither side ends a lock on a word that cannot be true
+  (a refund before the timeout, a claim without the preimage).
+
+It brings the lock's path on the chain as for any coin, then broadcasts the
+cheapest ending whose own margin pays the node's floor, once the leaf is in
+a block and the ending's time locks allow; when none does (fees rose), it
+adds a fee coin of its own to the dearest.
 
 ### Swept coins
 
@@ -1789,6 +2293,19 @@ coin swept, as any holder who stays away past an expiry can, and claims it
 back, less the late-refresh fee, at its next sync (see Swept coins).
 Planning every leaf of a round closes it, at the price that a payment the
 unplanned coins cannot cover waits for one round (`plan-release`).
+
+A payment the wallet's live coins cannot make as asked, with nothing more of
+the asset on its way, is refused with kind `refused` and, in its JSON, what it
+can pay now: `most`, the ceiling below which every amount pays (what the coins
+it can give hold, less the margins and the operator's smallest leaf, so the
+change is never too small); `all`, when given, the exact amount that pays with
+no change at all, a little more than `most` (an amount between the two would
+leave change below the smallest leaf and is refused); and `live`, what it holds
+in live coins when the margins are what it falls short by. A payment gives at
+most sixteen coins, the largest; a payment over Lightning gives both as invoice
+amounts, the operator's fee on top. A program offers "up to `most`", or "all of
+it" as `all`, and asking for either goes. A take of an order and a
+distribution refuse with the words only.
 
 A coin a plan names carries refund halves that stay valid while its script is
 unspent, so the operator alone could void a payment of it out of round: no
@@ -2096,9 +2613,10 @@ registry for both commands.
 |---|---|
 | `create --server URL --node-url URL [--node-user U [--node-password-file FILE] \| --node-cookie FILE] [--mnemonic M \| --mnemonic-file FILE]` | Creates the wallet: a new mnemonic (or the one given, on the command line or read once from a file, `-` for the standard input, a pipe or a socket alike, which keeps it off the command line other users of the machine can read), the node's chain, and the server's operator key, pinned and shown for the user to compare with the key the operator publishes through a channel they trust. `--exit-delay-units` is the exit delay the wallet asks for its own leaves; `--min-exit-delay-units` and `--max-exit-delay-units` bound what it accepts (512-second units; 36 to 48 hours by default). With `--mnemonic`, the wallet is then restored (`restore`), and its answer is under `restore` |
 | `join --from-registry KEY --registry URL --node-url URL …` (`create --from-registry`) | Creates the wallet with the operator the Sequentia registry lists under operator key `KEY`, in place of a server named by address, taking the node, mnemonic and delay options of `create`: the operator's record is read from the registry, its signature by `KEY` checked by the wallet itself, the server's address taken from it, and the wallet created only when that server shows the record's operator key, chain and keepers (see Finding an operator in the registry); a record the registry finds `mismatched` is refused. The answer carries the record's listing under `registry` |
+| `sync-size STORE [--offset N]` | What a pass of `sync` in slices would cost on the store in the SQLite file `STORE`: for each step a slice can stop inside, the items a pass would look at (`items`), the store reads the step makes before its first item, timed (`before_items_ms`; `refresh`'s both as this wallet makes them, once per change of the refused participations and then the live coins alone, and as a wallet that read every refused participation and looked up each coin it names in every slice did), the refused, void and expired participations and the coins they name, and the store's size and rows. The file is opened read-only; with `--offset N` (4096 for a browser's storage file, whose database follows a header) a private copy of what follows the first `N` bytes is read and removed. Needs no wallet or phrase, asks no operator or node, and writes nothing to the store |
 | `operators --registry URL [--genesis G]` | The operators the registry lists, each record's signature checked by the wallet (`signature: "verified"`), with what the registry says of each (`status`: `ok`, `stale` or `mismatched`, and the `differences`); a record whose signature does not verify is listed under `refused` with the reason. With `--genesis`, those of that chain only. Needs no wallet |
 | `restore [--at-once]` | Restores the wallet from what the server serves to its mailbox key, every record checked (see Restoring from the mnemonic), the wallet's history left to the syncs after it (`history.left`; with `--at-once`, checked before it returns) and the watchtowers' deposits made right after it (`deposits.owed`), then reads the mailbox and runs `sync`: what was restored, what was not and why (`not_recovered`), what the checks found (`notes`), and the offline-refresh plans found under the mailbox key, their keys checked against the mnemonic (`plans`); what each of its steps cost in time and in requests of the node and the operator (`cost_by_step`, as `sync` gives it) |
-| `restore-history` | One step of the history a restore left (see Restoring from the mnemonic): at most twenty of its coins checked as a restore checks a coin, then what the records of every coin held say of the coins they spend; `sync` runs one step too. What it took (`restored`), what it could not (`not_recovered`), what the checks found (`notes`), how many wait for a transaction out of the chain (`waiting_for_the_chain`) and how many are left (`left`, `loading`; `{"left": 0}` once none is) |
+| `restore-history` | One step of the history a restore left (see Restoring from the mnemonic): at most twenty of its coins checked as a restore checks a coin, then what the records of the coins taken since the last step say of the coins they spend, and every held record of those coins (every coin held, once the list is done); with `--budget-ms N`, a slice of about N milliseconds; `sync` runs a slice of about a second. How long it ran (`ms`) and where the time went (`parts`: milliseconds settling the list, reading ahead on the chain, taking coins, and after, and the operator's calls), What it took (`restored`), what it could not (`not_recovered`), what the checks found (`notes`), how many wait for a transaction out of the chain (`waiting_for_the_chain`) and how many are left (`left`, `loading`; `{"left": 0}` once none is) |
 | `info` | The wallet's chain, operator, mailbox key and policy, the address every coin of a supervised asset lands at (`landing_address`), and what the server publishes |
 | `supervised-check TXID:VOUT` | Reads the published batch at output `VOUT` of round `TXID` of a supervised asset, from the published tree and the chain alone (see Holding a supervised asset): the asset supervised on the wallet's node, every leaf a landing leaf with the allowance the operator publishes, every output of the round explicit, each leaf's landing and whether the node shows it frozen; `ok` and the `problems` found |
 | `supply ASSET` | For an asset the operator serves issuer-operated, the operator's supply report (`issuer_supply`): each mint of its rounds and each burn of its own, the totals, what is final, the value live in its burn-only batches and where its mint limiter stands; each mint and burn read again from the wallet's node, with what the chain says beside the operator's figure (`on_chain`, `agrees`), and `checked_on_the_node: true` only when every one agrees. It checks the transactions the report lists, not that the list is whole: a mint left out of it is found only by following the asset's reissuance token on the chain |
@@ -2107,8 +2625,8 @@ registry for both commands.
 | `bond` | The operator's equivocation bond as the wallet checks it on its own node (`state`: `none`, `bonded`, `noticed` or `missing`, and `why`), its coin, asset and value, when it can be withdrawn while in notice, whether the wallet requires one (`required`), what the wallet holds out of round, whether the bond covers it (`covers`), and the instant budget when one is set (`instant_budget`) |
 | `instant-budget SHARE` | Sets the share of the bond's value the wallet holds out of round at most (`0.1`, or `off`): a counterparty's instant budget |
 | `instant-limit ATOMS` | Sets the wallet's instant limit, in atoms of the reference unit (or `off`): of coins received out of round, the most it counts as its own at once |
-| `coin-places` | Each coin's place (`settled`, `proceeds`, `counted`, `arriving`), the totals of each place by asset, what is spendable now, and the instant limit |
-| `settle-first [--coin LEAF]… [--asset ASSET] [--max-fee-ppm N]` | Puts through the next round the coins a `settle_first` refusal named (or every coin of the asset that waits for a round): what it gave up now (`settling`), what already waits for its round (`waiting`), what is through and spendable (`done`), what the operator would not take now (`left`), `ready` once nothing named settles or waits, and while not, `final_in_seconds`, the most it should still take, `usual_in_seconds`, what it usually takes, and `waiting_for`, the step it waits for |
+| `coin-places` | Each coin's place (`settled`, `proceeds`, `counted`, `arriving`) and whether it counts at risk against the bond and the instant budget (`at_risk`), the totals of each place by asset, what is spendable now, and the instant limit |
+| `settle-first [--coin LEAF]… [--asset ASSET] [--max-fee-ppm N] [--spread]` | Puts through the next round the coins a `settle_first` refusal named (or every coin of the asset that waits for a round): what it gave up now (`settling`), what already waits for its round (`waiting`), what is through and spendable (`done`), what the operator would not take now (`left`), `ready` once nothing named settles or waits, and while not, `final_in_seconds`, the most it should still take, `usual_in_seconds`, what it usually takes, and `waiting_for`, the step it waits for |
 | `bond-evidence` | Every message the operator key signed that the wallet's coins rest on, as evidence lines (`lines`): what the wallet hands a watcher |
 | `watch-bond [--evidence FILE]… [--fee-asset ASSET]` | Compares the wallet's evidence and every file's under each salt, reads the chain and the mempool for spends of the coins they name, and burns the operator's bond on two different messages under one salt: what it counted (`evidence`), what it read (`scanned`), the `conflicts`, the slash it sent (`slashed`), and each slash sent before again until final (`resent`). What each coin's lineage yields is read once and kept, as a coin's record never changes, and a run reads coins not kept yet and blocks for about five seconds at most; what is left (`evidence.unread`, `scanned.more`) is read at the next run |
 | `address` | A new on-chain address, to pay the wallet's boards and fee coins from, and its key, which a payer names to pay the wallet a claim |
@@ -2122,8 +2640,8 @@ registry for both commands.
 | `receive [--asset A] [--amount N]` | A single-use receive request (`arca:…`): a fresh key and owner nonce, the wallet's mailbox, the exit delay asked for, the template it asks for when it is `vtxo-2` (`leaf-template`), the coin record formats the wallet reads (`reads`; a sender pays a request without it only from coins of format 1), the wallet's channels that can be paid now (`channels`, by asset; in the asset named, when one is), and the median time it lapses at (`until`, 27 days on). A request naming an asset the operator does not serve is refused |
 | `forget-request OWNER` | Stops waiting for a payment to the unpaid receive request of key `OWNER` (as `sync`'s `schedule.receive_requests` lists it): it lapses now and no longer holds the schedule; a coin paid to it is still read by any later `sync`. `forget-request restored` ends the hold a restore puts on the schedule for requests handed out before it |
 | `send REQUEST [--amount N] [--asset A] [--route any\|channel\|leaf]` | Pays a receive request or a channel code: over the wallet's channel into the receiver's when the text names one in the asset and the wallet's can pay it (see Channel leaves); otherwise a receive request out of round, unless it has lapsed: the coins of the asset (those furthest from their exit date first), each into a checkpoint, and the reassignment into the receiver's leaf and the change. For a coin resting on a lowest node with RECLAIM-D the wallet also signs the delegation of its release to every output's owner key, so the operator can reclaim that node once the coins' holders refresh; never for an order resting again after a fill, whose key is the order's and has delegated. The server co-signs and posts the coins to the mailboxes. `route` in the answer says which |
-| `mailbox` | Reads the mailbox and validates every coin in it: the mailbox of the wallet's mailbox key and of the key of every receive request still waiting, all together, so from an operator that publishes `mailbox_reads` in its `info` a read costs a challenge and a request for each 200 keys however many requests wait, and from one that does not, each key is read alone (`mailbox_read`); each is kept or refused with its reason, and one refused for a passing reason (what it rests on not on the chain now, during a rollback, or the node not answering) is kept aside as `waiting` and checked again on every read; so is one whose record is of a format, template or template version this build does not read (`unread`), whose bytes are kept so that a later version of the wallet takes it. Once for each set of record formats the wallet reads, and so on its first sync after an update that reads a new one, the wallet reads every mailbox again from its start up to where it had read, at most ten pages a sync and the rest at the next, with the read's own cursor left where it was: it takes each coin an earlier version could not read, passes over every coin it holds or held and every notice, and says so in `note`, so a coin paid while the wallet was too old to read it shows without a `restore`. A coin read again that the wallet holds already is shown apart (`already_held`), never as taken, and when its record is the very one the wallet holds it is answered from the store without reading the chain again (every re-check reads a held coin against the chain); the read's cursor never moves back (a message at or before what was read is not read again, a page with nothing past it ends the read, and one read takes at most a hundred pages of a key, `MAILBOX_PAGES`, the rest left to the next, each said in `note`); a second record of such a coin, whose checks all pass, with other checkpoint values (the operator co-signed two checkpoint values for one coin) is kept with the wallet's refusals as evidence and reported, the coin held as it was |
-| `lightning pay INVOICE [--asset A] [--max-fee-ppm N] [--timeout T] [--wait S]` | Pays a BOLT11 invoice out of the wallet's coins in its asset (see Paying and receiving over Lightning): the coins given up, the margins, the change, the transfer, and the payment as it stands after `--wait` seconds (`paid` with its preimage, `returned`, or `paying`, followed by `sync`) |
+| `mailbox` | Reads the mailbox and validates every coin in it: the mailbox of the wallet's mailbox key and of the key of every receive request still waiting, all together, so from an operator that publishes `mailbox_reads` in its `info` a read costs a challenge and a request for each 200 keys however many requests wait, and from one that does not, each key is read alone (`mailbox_read`); each is kept or refused with its reason, and one refused for a passing reason (what it rests on not on the chain now, during a rollback, or the node not answering) is kept aside as `waiting` and checked again on every read; so is one whose record is of a format, template or template version this build does not read (`unread`), whose bytes are kept so that a later version of the wallet takes it. Once for each set of record formats the wallet reads, and so on its first sync after an update that reads a new one, the wallet reads every mailbox again from its start up to where it had read, at most ten pages a sync and the rest at the next, with the read's own cursor left where it was: it takes each coin an earlier version could not read, passes over every coin it holds or held and every notice, and says so in `note`, so a coin paid while the wallet was too old to read it shows without a `restore`. A coin read again that the wallet holds already is shown apart (`already_held`), never as taken, and when its record is the very one the wallet holds it is answered from the store without reading the chain again (every re-check reads a held coin against the chain); the read's cursor never moves back (a message at or before what was read is not read again, a page with nothing past it ends the read, and one read takes at most a hundred pages of a key, `MAILBOX_PAGES`, the rest left to the next, each said in `note`); a second record of such a coin, whose checks all pass, with other checkpoint values (the operator co-signed two checkpoint values for one coin) is kept with the wallet's refusals as evidence and reported, the coin held as it was. A coin paid to a receive request another store of the mnemonic handed out is taken in the same read, asked of the operator by its id (one `leaf_data` request per id chunk of `info.leaf_data.leaf_ids`) and checked as the catch-up checks it (`from`: `another store`, the read's take under `from_other_stores`; single-use owner keys are enforced locally regardless of operator `key_reused` with strict `FillLeaf::Rest` predecessor-spend and reopened-nonce non-spendable replacement rules, passing by-id failures are retried promptly on subsequent syncs in a bounded 24-hour `untaken` set that protects active prompt retries, foreign keeper acknowledgements are refused per entry without condemning honest batch peers, and leaves already tracked in `untaken` or the 24-hour `refused` set are skipped while an earlier unacknowledged message holds the cursor back; see the stores of one mnemonic above) |
+| `lightning pay INVOICE [--asset A] [--max-fee-ppm N] [--timeout T] [--wait S] [--leaf L ...]` | Pays a BOLT11 invoice out of the wallet's coins in its asset (see Paying and receiving over Lightning), or out of the coins `--leaf` names alone, each one the wallet can pay from now or the payment is refused before anything is signed: the coins given up, the margins, the change, the transfer, and the payment as it stands after `--wait` seconds (`paid` with its preimage, `returned`, or `paying`, followed by `sync`) |
 | `lightning payments` | Every payment over Lightning the wallet made, by payment hash: the invoice, asset, amount, fee, the `htlc-1` leaf, its state and its preimage or reason |
 | `lightning receive ASSET AMOUNT [--description D] [--max-fee-ppm N] [--hash H]` | An invoice for `AMOUNT` of `ASSET` paid into a leaf of the wallet's own (see Paying and receiving over Lightning): the invoice, its payment hash, the fee and what the leaf will hold; `sync` claims the leaf once the wallet holds it. With `--hash`, under a hash the wallet did not make, the leaf claimed once its preimage reaches the wallet (`hash_given`). `btc` for native BTC: an invoice for `AMOUNT` satoshis on the Bitcoin ark wallet, which `lightning claim` then claims (see The Bitcoin side) |
 | `lightning claim INVOICE [--wait S]` | Claims a payment to a Bitcoin invoice of the wallet's while the payer pays, waiting up to `S` seconds (300): `claimed`, `waiting`, or `reissued` with a fresh invoice when the payment can no longer be claimed (see The Bitcoin side) |
@@ -2141,8 +2659,8 @@ with its preimage, a failed one's leaf taken back), moves every payment it
 asked to receive on (the operator's participation for its leaf taken up,
 the leaf claimed with the preimage once held), takes on the chain every coin whose refresh has not completed a day before its exit date, and moves every exit on; every exit step whose date has come is taken first, before the operator is asked anything, and again whenever one comes while it asks; it says when it must run next (`schedule`). Run it at least once a day while the wallet holds a coin off the chain or waits for a payment. `sync --exits-only` takes the exit steps whose date has come and nothing else, asking the operator nothing |
 | `hand-over-forfeits` | Hands over the forfeits of every round the operator holds for them before it broadcasts it (a round of batches without a sweep, or one that fills on-chain orders), once a witness of the operator's signer's record succeeds, and does nothing else: no re-check against the chain, no other step of `sync`. Forfeits the operator already holds for that round are not sent again. A held round is dropped, and the participation voided, when its forfeits have not come within the operator's window (`info.fills.forfeit_window_seconds`), so a program whose `sync` runs longer or comes less often than that window runs this on a short timer of its own; `sync` does it first, before any slower step (`held` in its answer) |
-| `schedule` | When `sync` must next run (`next_sync_at`, a median time, and `due`), when the next exit step is due (`next_exit_at` and `exit_due`, which `sync --exits-only` takes), what holds it back (`why`), the dates of every coin held off the chain (the current coin of an open offline-refresh plan with its `plan` and `sync_by`, the date it wakes for) and the unpaid receive requests, every plan as `plans` shows it, asking nothing of the operator: for a program that runs `sync` on a timer |
-| `recheck` | Re-checks every coin against the chain as it is now (while the chain has only grown since the last re-check, a live coin is read again only when an output it descends from no longer stands or its exit date is near; after a rollback every coin is), starts the exit of any coin whose round or board the chain holds fails the wallet's checks, whose lineage shows on the chain, or that is past its exit date, and reports what changed and whether the tip it last saw was reorganised away |
+| `schedule` | When `sync` must next run (`next_sync_at`, a median time, and `due`), when the next exit step is due (`next_exit_at` and `exit_due`, which `sync --exits-only` takes), what holds it back (`why`), the dates of every coin held off the chain (the current coin of an open offline-refresh plan with its `plan` and `sync_by`, the date it wakes for) and the unpaid receive requests, every plan as `plans` shows it, the coins due home that `sync` cannot take home until the wallet holds an on-chain fee coin, with the assets the node takes for one (`home_blocked`, `fee_assets`), asking nothing of the operator: for a program that runs `sync` on a timer |
+| `recheck` | Re-checks every coin against the chain as it is now (while a legacy chain has only grown since the last re-check, a live coin is read again only when an output it descends from no longer stands or its exit date is near). After a rollback or with explicit finality it reads every coin again. It starts the exit of any coin whose round or board the chain holds fails the wallet's checks, whose lineage shows on the chain, or that is past its exit date, and reports what changed and whether the tip it last saw was reorganised away |
 | `channel list` | Every channel leaf the wallet holds: its latest state, its balance (the latest state's and every credit not folded), its credit and what of it is not folded, the operator's side, and whether a state waits for the operator's answer (see Channel leaves) |
 | `channel open [--leaf LEAF]… --capacity N [--keep K] [--max-fee-ppm P]` | Gives up the coins named (every live coin of one asset when none is) in the operator's next round for a channel leaf: what they hold, less the refresh fee (and less `K`, kept in a plain leaf of the wallet's beside it), on the wallet's side and `N` on the operator's, at most the capacity `info` publishes; `sync` takes it once the round is final |
 | `channel sync [LEAF]` | Reads the channel (every live one when none is named) from the operator and takes every newer state and note, each checked by the wallet's and the operator's keys; a state sent and never answered is sent again |
@@ -2151,7 +2669,7 @@ the leaf claimed with the preimage once held), takes on the chain every coin who
 | `channel fold LEAF` | Folds every credit the channel was paid into its balance |
 | `channel exit LEAF [--fee-asset A]` | Closes the channel on the chain, one step a run (see Channel leaves); `exited` once the wallet's side is swept home |
 | `speed-up TXID [--fee-asset A] [--rate R] [--max-fee N]` | Speeds up a transaction of the wallet's waiting in the mempool by a child that pays for it (see Speeding up what waits on the chain): what it spends, its fee, a second input if one paid, the child it replaced |
-| `refresh-received [--max-fee-ppm N]` | Gives up every coin received out of round in the next round for a leaf of its own (see Refreshing what it receives): the participations, and each coin left as it is with why |
+| `refresh-received [--max-fee-ppm N] [--leaf LEAF…]` | Gives up every coin received out of round (with `--leaf`, the received coins named alone) in the next round for a leaf of its own (see Refreshing what it receives): the participations, and each coin left as it is with why |
 | `exit LEAF [--fee-asset A] [--quote \| --shown FEES]` | With `--quote`, only says what this run would broadcast (each transaction's size, fee and what pays it, their fees by asset as `unroll`) and the claim's fee at the floor now, broadcasting and writing nothing (for an exit whose claim is out, `state: claimed` with the claim and nothing to pay); with `--shown` (that answer's `unroll`, as JSON) the path is broadcast only on those very fees, nothing broadcast when they changed. Otherwise: takes a coin on-chain from its record alone, without the server, paying what its own reserves cannot with a fee coin in the asset named or, when none is, one the wallet chooses (see Fees), whether it is live, waiting, held for a swap, given to a participation, under a forfeit whose preimage the wallet does not hold, in a transfer the server never answered, or the `htlc-1` leaf of a payment over Lightning the operator has not decided: the unroll and entry of each batch leaf (for a leaf of an accumulator batch, its exit from the batch output where the last exit or release left it, followed from the round through each one's witness, then its entry), a board's conversion, each checkpoint and reassignment; then, once the exit delay has run, the claim to one on-chain address of the wallet's (for a landing leaf, its landing key, the only output its exit can pay; for an `htlc-1` leaf, its refund, which the chain takes once the leaf's timeout has passed too). Each run starts from where the chain holds the coin's path now (whichever round pays its batch output, whatever step someone else published), goes as far as the chain allows, and remembers the fee asset; run it again, or `sync`, to go on. The coin is `exited` once its claim is final; until then the wallet follows the claim, and builds it again should it leave the chain. A coin whose path another spend the operator co-signed has cut (a coin it rests on paid twice) is refused, naming that coin and the transaction that took it |
 | `take ORDER [--amount N] [--max-fee-ppm N] [--quote \| --shown TAKE]` | Takes an on-chain order in the operator's round (see Taking an on-chain order): `ORDER` is the order as a relay serves it (its `CovenantTerms` JSON, or an offer whose settlement is one), `@FILE`, or `-` for standard input; `--amount` is how much of the asset it sells to take, all of it unless named. With `--quote`, only says what it would cost (the fill, what rests again, the price, the operator's fee, what the coins given up hold, and whether the wallet pays itself a coin of that much first); with `--shown` (that answer, as JSON) the take goes ahead only on that very fill, price and fee. Answers the take: a participation `sync` completes |
 | `order place --sell A --amount N --for B --rate-num N --rate-den D [--min-lot N] (--expires T \| --expires-in-hours H) [--maker-prog P] [--max-fee-ppm N] [--quote \| --shown QUOTE] [--wait S]` | Places an order on the chain from the wallet's leaves (see Placing an order on the chain): with `--quote`, only says what it would cost (the coins, the fee and its parts, the change, the full price); with `--shown` (that answer, as JSON) it is placed only on that very fee and those coins. Waits up to `S` seconds (3600; 0 not at all) for the order to rest on the chain, final, and answers where (`placed`), with its terms as SeqDEX's relay serves them (`placed.relay`) |
@@ -2163,6 +2681,7 @@ the leaf claimed with the preimage once held), takes on the chain every coin who
 | `order resting [ORDER…]` | The wallet's resting orders as the operator shows them (state, coin, what is left, each fill) with the credits the wallet holds of each, and any other resting orders named |
 | `order fill-resting ORDER [--amount N] [--quote \| --shown Q]` | Fills another maker's resting order in the tree: what is filled, the price paid, the fill's fee and the change, and the coins it makes the wallet's; `--quote` only says so and the coin it rests at, `--shown` fills only as quoted. A coin given up that rests on a lowest node with RECLAIM-D carries the delegation of its release to every output of the fill |
 | `order cancel-resting ORDER [--quote \| --shown Q]` | Cancels a resting order of the wallet's: what rests comes back to a leaf of its own; `--quote` only says what comes back and the fee, `--shown` cancels only as quoted |
+| `order refresh-resting ORDER [--max-fee-ppm N] [--quote \| --shown Q]` | Gives a resting order of the wallet's a fresh coin in the operator's next round and keeps it (the same id, terms and amount), its depth back to a round leaf's; `--quote` only says what it gives up and the fee, `--shown` refreshes only as quoted |
 | `order refund ORDER [--fee-asset A]` | Takes what order `ORDER` holds where it rests home by its REFUND, once the chain's median time has passed its expiry, to an address of the wallet's; the fee from the order's own value where the node takes its asset for fees, else from an on-chain coin in `A` |
 | `distribute LIST --asset A [--return ADDRESS] [--quote \| --shown FEE]` | Pays the holders of `LIST` (a file or `-`, a line `KEY AMOUNT` each) in one round (see Paying many holders in one round): with `--quote`, only says what it would cost (the operator's fee, the coins it gives up, whether the wallet first pays itself a coin of exactly the claims and the fee), signing and asking nothing; with `--shown`, goes ahead only on that very fee. Refused before anything is signed, with `--quote` too: a key named twice, a claim below the operator's smallest leaf, a key the text does not name (a P2WPKH address), claims and a fee beyond what the wallet's live coins of the asset hold; without `--quote`, a fee that changed since it was shown |
 | `distributions` | Every distribution the wallet made, as the operator shows it: its state, round, deadline and expiry, each claim's key, claim key, value, leaf and state (`pending`, `open`, `claimed`, `returned`), and each payment of what no holder took up back to the return script, with its state |
@@ -2174,12 +2693,14 @@ the leaf claimed with the preimage once held), takes on the chain every coin who
 | `plan-cancel PLAN` | Cancels the steps of plan `PLAN` that have not started, signed with the mailbox key; refused while a step is running. Every coin the plan named stays out of out-of-round payments until it is refreshed in a round |
 | `plan-release COIN… [--max-fee-ppm N]` | Gives up each named coin, the current coin of an open or stopped plan, in the next round for a leaf of the wallet's own that no plan names; the plan ends once the round is final and the forfeit handed over, and stands should the round never complete. The new leaf is paid out of round like any coin |
 | `care [--scan N] [--expiries N] [--max-fee-ppm N] [--plan-within S] [--channels]` | With `--channels`, first reads every channel, folds its credit and opens one in each asset the operator makes them of (see Channel leaves; under `channels`). Takes up every open claim, cancels each plan whose coin has moved, and plans each coin whose first step could run within ten days (a coin of no round is refreshed in a round first; a coin of a supervised asset is left to `sync`'s refresh and counted under `supervised`); what a wallet does by itself at a sync |
-| `swap offer --give-asset A --give N --want-asset B --want M` | Offers one asset for another in one reassignment (`arca-offer:…`), holding the coins it gives and signing nothing; answers what the maker gives, gets and pays (the reassignment's margin and its coins' checkpoint margins, in the asset it gives). A swap pays from one coin alone when one can, among the coins with at least seven days left before their first expiry (or none, on a batch without a sweep): first a coin already out of round whose new coins stay at least two reassignments below the operator's depth limit, then a coin of a round or a board, each the smallest first, the first that pays it with its margins, a change of none or at least the smallest leaf (a remainder within the operator's most margin goes to the margin instead), and margins within the wallet's bound. Its change, out of round until the next round refreshes it, is then at most that coin, and the wallet's total out of round stays near a trade's size rather than a coin's. When no coin pays alone, the coins are taken as a payment takes them, furthest from their exit date first. A coin at the operator's depth limit is never taken into a swap |
-| `swap accept OFFER [--accept-near-deadline]` | Checks the maker's coins as a receiver would, adds the wallet's side, paid from its coins as `swap offer` takes them, and signs it (`arca-accept:…`). A swap whose new coins would be past the operator's depth limit (one reassignment more than the deepest coin it spends, the maker's or the wallet's) is refused before anything is signed. Every coin the swap makes rests on every coin it spends, so the coins the wallet gets carry the earliest dates among them (a batch's first expiry, a board's service expiry); they are shown before anything is signed, and the swap is refused when their exit deadline is less than two days away unless `--accept-near-deadline` is passed |
-| `swap complete ACCEPT [--accept-near-deadline]`, `swap cancel ID` | The maker checks its outputs are all there, signs and has the server co-sign; the coins it gets rest on every coin the swap spends, the taker's included, so they carry the earliest dates among them, which are shown, and the swap is refused when their exit deadline is less than two days away unless `--accept-near-deadline` is passed. Before it answers, the coins it gets go to the wallet's watchtowers, and `watchtowers` says which hold them (`held`) and which none does (`not_held`, with what that means). A completion the operator refuses co-signs nothing and withdraws the offer: the swap reads cancelled, its coins are the maker's again, and the refusal (kind `swap_refused`) names the coin the operator refused and whose it is. Or a swap is given up. An offer has nothing signed in it, and its coins are freed. An acceptance does: the maker holds the taker's signatures, so the taker's coins are spent to a fresh leaf of the wallet's own, after which the acceptance can never complete; if that cannot be done, the answer says the acceptance still stands. When the answer to that respend is lost, its coins wait for it (`sending`), and the swap is never called cancelled on them: the next cancel posts the respend again, the same bytes, and answers what the operator says (cancelled once it co-signs the respend, done if the maker completed first), or, while it cannot be reached, that the wallet does not know yet (`unknown`). A respend the operator refuses for another reason leaves the coins held for the swap (`offered`), so nothing else takes them before the next cancel respends them, and a swap is called cancelled on spent coins only when every coin of the acceptance can never come back: spent, or given up in a round that is final and whose new coins the wallet holds. A coin given up in a round not final yet comes back if that round is dropped, so until then the answer says the acceptance stands. When the operator holds one of those coins spent already, the wallet reads the mailbox and what its other stores of the mnemonic did (a second device that gave the coin to a round or paid with it): the swap is done if the maker completed it, and otherwise cancelled with nothing respent once the coin can never come back, since an acceptance spending it can never complete |
+| `swap offer --give-asset A --give N --want-asset B --want M [--leaf L ...]` | Offers one asset for another in one reassignment (`arca-offer:…`), holding the coins it gives and signing nothing (`--leaf`: from the coins it names alone, each one the wallet can pay from now, else refused before anything is held); answers what the maker gives, gets and pays (the reassignment's margin and its coins' checkpoint margins, in the asset it gives, with the margins of a payment to itself that shaped its coin first, also apart as `shapes`). A swap pays from one coin alone when one can, among the coins with at least seven days left before their first expiry (or none, on a batch without a sweep): first a coin already at risk out of round (received, as `coin-places` marks it `at_risk`) whose new coins stay at least two reassignments below the operator's depth limit; then any other coin, the wallet's own out of round with that room or one of a round or a board; each tier the smallest first, the first that pays it with its margins, a change of none or at least the smallest leaf (a remainder within the operator's most margin goes to the margin instead), and margins within the wallet's bound. Its change, out of round until the next round refreshes it, is then at most that coin, and what the wallet holds at risk out of round grows by no more than the smallest coin that pays the trade, never by a large coin's change while a smaller one pays it. When no coin pays alone, the coins are taken as a payment takes them, furthest from their exit date first. A coin at the operator's depth limit is never taken into a swap |
+| `swap accept OFFER [--accept-near-deadline]` | Checks the maker's coins as a receiver would, adds the wallet's side, paid from its coins as `swap offer` takes them, and signs it (`arca-accept:…`). A swap whose new coins would be past the operator's depth limit (one reassignment more than the deepest coin it spends, the maker's or the wallet's) is refused before anything is signed. The swap's one margin is in the asset the maker gives, sized by the maker for its coins and one of the wallet's; when the wallet pays from more coins than that margin covers at the operator's floor now, it tops the margin up out of what the swap gives it, by its headroom times what its coins beyond the first add, shown before anything is signed (`tops_up`, and `gets` less it). An offer whose margin does not pay even its own part is refused before anything is signed. With an instant limit set, the wallet gives a coin of exactly what the swap takes; where none holds that, it first pays itself one out of round, and the margins of that payment are counted in what the swap pays (`pays.margins`, and apart as `pays.shapes`), so what leaves the wallet is what it was shown. The swap is priced from the coin that payment makes, as it will be accepted: one coin, so its one checkpoint margin and no top-up, its dates and depth those of the coins it is made from. The acceptance checks the terms shown before it pays itself anything, so terms other than those shown are refused with nothing moved; one refused after that payment (kind `shaped`, naming its `fee`) keeps the coin made, and the swap asked again trades from it with nothing more to pay itself. Every coin the swap makes rests on every coin it spends, so the coins the wallet gets carry the earliest dates among them (a batch's first expiry, a board's service expiry); they are shown before anything is signed, and the swap is refused when their exit deadline is less than two days away unless `--accept-near-deadline` is passed |
+| `swap complete ACCEPT [--accept-near-deadline]`, `swap cancel ID` | The maker checks its outputs are all there, that the taker takes no more than the offer gives (less only by a top-up of the margin no larger than the taker's coins beyond the first take), signs and has the server co-sign; the coins it gets rest on every coin the swap spends, the taker's included, so they carry the earliest dates among them, which are shown, and the swap is refused when their exit deadline is less than two days away unless `--accept-near-deadline` is passed. Before it answers, the coins it gets go to the wallet's watchtowers, and `watchtowers` says which hold them (`held`) and which none does (`not_held`, with what that means). A completion the operator refuses co-signs nothing and withdraws the offer: the swap reads cancelled, its coins are the maker's again, and the refusal (kind `swap_refused`) names the coin the operator refused and whose it is. Or a swap is given up. An offer has nothing signed in it, and its coins are freed. An acceptance does: the maker holds the taker's signatures, so the taker's coins are spent to a fresh leaf of the wallet's own, after which the acceptance can never complete; when an acceptance holds both coins below the operator's depth limit and coins at it, only the coins below the limit are respent and the rest are freed. When every held coin is at the operator's depth limit and the respend is refused (`depth_limit`), `swap cancel` submits a round refresh for them and answers that the acceptance still stands until that round is final and its new leaf is held; if neither can be done, the answer says the acceptance still stands. When the answer to that respend is lost, its coins wait for it (`sending`), and the swap is never called cancelled on them: the next cancel posts the respend again, the same bytes, and answers what the operator says (cancelled once it co-signs the respend, done if the maker completed first), or, while it cannot be reached, that the wallet does not know yet (`unknown`). A respend the operator refuses for another reason leaves the coins held for the swap (`offered`), so nothing else takes them before the next cancel respends them, and a swap is called cancelled on spent coins only when every coin of the acceptance can never come back: spent, or given up in a round that is final and whose new coins the wallet holds. A coin given up in a round not final yet comes back if that round is dropped, so until then the answer says the acceptance stands. When the operator holds one of those coins spent already, the wallet reads the mailbox and what its other stores of the mnemonic did (a second device that gave the coin to a round or paid with it): the swap is done if the maker completed it, and otherwise cancelled with nothing respent once the coin can never come back, since an acceptance spending it can never complete. While what the swap pays the wallet is pending (the mailbox holds the operator's notice of it: the maker's completion is recorded and not co-signed yet, or co-signed and its coin not taken yet, as while it waits for the acknowledgements of the operator's keepers), the swap is never called cancelled and nothing of it is freed or called spent elsewhere: the answer is `cancelled: false` with `unknown: true` and `pending` (the coins it pays, as `mailbox` lists them), the coins stay held for the swap, and a cancel after the coin comes answers `done` |
 | `btc-swap offer --give btc\|asset --asset A --atoms N --sats S [--lapse-seconds L]` | Offers a swap of native BTC for an asset with another wallet of the operator (see Swapping BTC for an asset); giving the asset, makes the Bitcoin invoice the taker pays. The offer's text and what the wallet gives and gets, with every fee; nothing locked |
 | `btc-swap read OFFER`, `btc-swap take OFFER`, `btc-swap complete TAKE` | What taking an offer gives and gets, with every fee; the take (asking the operator to receive under the offer's hash, or making the Bitcoin invoice), its text for the maker; the maker's completion |
 | `btc-swap follow [SWAP] [--wait S] [--claim-slice C]` | Moves the wallet's swaps on, running Bark as each needs (lock, claim, payment, claim of the leaf), for `S` seconds; one pass when 0 |
+| `lock request --asset A --amount N --hash H [--min-timeout T]`, `lock to REQUEST --timeout T \| --timeout-in S` | A lock between two holders (see Locks between two holders): the payee's request; the payer's lock of it, out of round |
+| `lock ready H [--need S]`, `lock paid H`, `lock unpaid H`, `lock claim H PREIMAGE`, `lock preimage H PREIMAGE`, `lock refund H`, `lock status H`, `lock list` | Whether the payee's lock is held; the payee's mark that it pays for the preimage, so the lock goes home from its home date, and its clearing once that payment failed for good; its claim; a preimage learnt elsewhere, kept and claimed with; the payer's refund from the timeout; the operator's word on the hash; every lock |
 | `btc-swap list`, `btc-swap cancel SWAP` | Every swap with its state and log, and the legs a restore found; cancels a swap the wallet has locked nothing of |
 | `refusals` | Every refusal the wallet made, with its reason |
 | `bitcoin create (--testnet4 \| --mainnet \| --signet \| --mutinynet \| --regtest) --ark URL (--bitcoind URL (--bitcoind-cookie F \| --bitcoind-user U) \| --esplora URL) [--birthday-height H]` | Makes the wallet's Bitcoin ark wallet from its own mnemonic, through Bark's daemon (see The Bitcoin side): the network, the ark, the chain source (no password), the height it scans from and what the ark's server says of itself |
@@ -2188,7 +2709,11 @@ the leaf claimed with the preimage once held), takes on the chain every coin who
 A coin's states: `pending` (what it rests on is not final), `live`, `offered`
 (held for a swap), `sending` (in a transfer the server has not answered),
 `given` (in a participation, no forfeit signed), `forfeited` (a forfeit of it
-signed, the preimage not in hand), `paying` (the `htlc-1` leaf of a payment
+signed, the preimage not in hand), `handed` (given up in a round whose new
+leaves the wallet took without signing anything, and of which it holds no
+forfeit of its own: counted in no balance, paying nothing, and still
+exitable; should that round be lost, it is `given` to the participation's next
+run again, as every coin of it is), `paying` (the `htlc-1` leaf of a payment
 over Lightning the operator has not decided), `receiving` (the `htlc-1` leaf
 of a payment received over Lightning, not yet claimed), `spent`, `exiting`,
 `exited` and `lost`.
@@ -2624,6 +3149,13 @@ the on-chain wallet. It needs the harness running (`ARCA_TEST_BITCOIN_ARK`,
 the harness script with its environment) and the patched `bark` and `barkd`
 (`ARCA_BARK_EXEC`, `ARCA_BARKD_EXEC`), and is skipped without them.
 
+`tests/arca_locks.rs` runs locks between two holders: a lock held at once,
+claimed with the preimage and another refunded from its timeout, with no
+round made; each side's ending on the chain while the operator signs
+nothing; a restore of both sides from their phrases in mid-swap; and the
+refusals (a timeout below the payee's earliest, less than asked, past the
+instant limit, a key named twice, coins too deep for a lock).
+
 `tests/arca_btc_swap.rs` runs the swap of BTC for an asset (`btc-swap`) with
 both: a whole Arca server with its SeqLN node in X (`LIGHTNINGD_EXEC`) and the
 Bitcoin ark on regtest (`ARCA_TEST_BITCOIN_ARK`, `ARCA_BARK_EXEC`,
@@ -2667,13 +3199,25 @@ those (`shown`) is refused, naming them, before anything is signed; given them,
 it signs, and `swap_complete` settles the swap with each side paying exactly what
 it was shown. `swap_cancel` frees an offer's coin, and `swaps` lists both.
 
+`tests/arca_shaped.rs` runs the same way, built with the `shape-probe` feature
+(`cargo test -p arca-cli --features shape-probe --test arca_shaped`), which only
+this test enables and no shipped build has: in default mode (an instant limit
+set), a trade that no single coin holds first pays the wallet itself a coin of
+exactly what it gives. When the coin made is not the one priced (the test's own
+call asks for it one atom short, `shape_off_by`), `swap_accept` is refused as
+`shaped`, naming the cost of that payment (`fee`, in the terms shown), which is
+all that left the wallet; the coin made is kept, and the next read trades from it
+alone, with nothing more to shape.
+
 `tests/arca_lightning_commands.rs` runs the same way, with the operator's SeqLN
 node in X (`LIGHTNINGD_EXEC`): a payment under a hash between two wallets of one
 operator through the library's commands. `lightning_receive_quote` answers what
 the receiver's leaf will hold once claimed, asking the operator nothing;
-`lightning_pay_quote` answers what the payment takes in all, signing and keeping
+`lightning_pay_quote` answers what the payment takes in all (with `timeout`, for
+a lock ending then, which decides the coins it may take), signing and keeping
 nothing, and `lightning_pay` on other terms than it is refused before anything is
-signed. `lightning_receive_ready` answers not ready before the leaf's round, ready
+signed. `lightning_receive_ready` answers not ready before the leaf's round,
+naming the round as the step it waits for with its bound in seconds, ready
 after it, and refuses a wait longer than the leaf's home date allows. The claim
 then leaves exactly the quoted amount and the payer's coins fall by exactly the
 quoted amount.
@@ -3023,11 +3567,15 @@ protobuf-compiler`).
     SEQUENTIAD_EXEC=/path/to/sequentiad cargo test -p arca-cli --test arca_scenarios --test arca_adversity -- --nocapture
     cargo test -p arca-wallet --features arca --lib arca::
 
-The test operator runs at the server's defaults. Two settings follow the
-environment, so a proof of anything that waits runs at an operator's
-published settings too (`/v1/info`): `ARCA_TEST_ANCHOR_DEPTH` is the anchor
-depth it calls a block final at, and `ARCA_TEST_CHECKPOINT_EXIT=0` runs it
-without checkpoints that carry their owners' exit. The testnet's operator
-publishes anchor depth 0 and no checkpoint exit:
+The test operator runs at the server's defaults, anchor depth 0 among them:
+a block is final once it is certified. The cases that exercise a deeper
+depth (a block certified but its anchor not yet buried, a rollback past
+finality) set one themselves (`DEEPER_ANCHOR_DEPTH` in
+`tests/common/running.rs`), so both are proven in every run. Two settings
+follow the environment, so a proof of anything that waits runs at an
+operator's published settings too (`/v1/info`): `ARCA_TEST_ANCHOR_DEPTH` is
+the anchor depth it calls a block final at, and `ARCA_TEST_CHECKPOINT_EXIT=0`
+runs it without checkpoints that carry their owners' exit. The testnet's
+operator publishes anchor depth 0 and no checkpoint exit:
 
     ARCA_TEST_ANCHOR_DEPTH=0 ARCA_TEST_CHECKPOINT_EXIT=0 cargo test -p arca-cli --test arca_swap_commands

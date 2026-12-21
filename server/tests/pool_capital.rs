@@ -28,7 +28,7 @@ use arca_covenant::{CoinRecord, Release, ValidOrigin};
 use common::client::{auths_json, forfeit_sig, hex, new_leaf, participation_body, random32, rebuild, transfer_body, want_leaf, Held};
 use common::flow::{forfeit_for, held_by, Coin};
 use common::keys::{keypair, xonly};
-use common::rounds::{created, round_final, status, validate_new_leaf, VALUE};
+use common::rounds::{created, round_final, send_held, status, validate_new_leaf, VALUE};
 use common::running::Running;
 use server::participations::OutputRequest;
 
@@ -161,13 +161,23 @@ async fn one_round_never_takes_the_whole_pool() {
 	r.produce().await;
 	r.bury().await;
 	round_final(&r, &b1.tx.txid()).await;
-	assert_eq!(status(&r, &id1)["state"], "issued");
+	// P0's participation ran in round 1: issued. In batches without a sweep
+	// (`ARCA_TEST_NO_SWEEP=1`, as the testnet runs) the round was held for its
+	// forfeits, which `round_final` handed over before it went out, so the
+	// participation is released already.
+	if r.config.batches.no_sweep {
+		r.wait("round 1 participation released", || status(&r, &id1)["state"] == "released").await;
+	} else {
+		assert_eq!(status(&r, &id1)["state"], "issued");
+	}
 
 	// Rounds 2 and 3, back to back, round 2 in a block and not final: each
-	// takes one share and leaves the rest spendable.
+	// takes one share and leaves the rest spendable. Without a sweep round 2
+	// is held for its forfeits: they are handed over, and it goes out.
 	let (_, _) = submit(&r, &[&coins[1]], &[keypair("P1 new")], None);
 	let b2 = r.server.rounds.run_round().await.unwrap().expect("round 2");
 	let inputs2 = b2.tx.input.len();
+	send_held(&r, &b2.tx.txid()).await;
 	r.produce().await;
 	r.synced().await;
 	let (id3, _) = submit(&r, &[&coins[2]], &[keypair("P2 new")], None);
@@ -415,4 +425,37 @@ async fn a_released_lowest_node_comes_back_beside_owners_who_have_not_released()
 	}
 	assert_eq!(common::flow::of_kind(&r, "reclaim").await.len(), 1, "a lowest node with a coin paid on out of round waits");
 	let _ = maker2;
+}
+
+/// `/v1/chain` while one of its reads fails: the figures last read stay,
+/// named as not read again, and are never shown empty.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_leaves_the_chain_figures_as_last_read() {
+	let (r, coins) = one_coin_pool(server::wallet::POOL_COINS).await;
+	let x = r.x;
+	let (_, _) = submit(&r, &[&coins[0]], &[keypair("P0 new")], None);
+	let b1 = r.server.rounds.run_round().await.unwrap().expect("a round");
+	r.produce().await;
+	r.bury().await;
+	round_final(&r, &b1.tx.txid()).await;
+	let before = r.http.get("chain").json;
+	assert!(pool(&r, x).0 > 0, "the round's batch is locked value: {}", before["pool"]);
+	assert_eq!(before["reads"]["failed"], json!([]));
+
+	// The pool's flow cannot be read: one of the tables it reads is away.
+	let (admin, conn) = tokio_postgres::connect(&r.db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move {
+		let _ = conn.await;
+	});
+	admin.batch_execute("ALTER TABLE node_release RENAME TO node_release_away").await.unwrap();
+	let during = r.http.get("chain").json;
+	println!("while the pool's flow cannot be read: reads {}", during["reads"]);
+	assert_eq!(during["pool"], before["pool"], "the pool's figures as last read");
+	assert_eq!(during["holdings"], before["holdings"]);
+	assert_eq!(during["reads"]["failed"], json!(["pool"]), "and named as not read again");
+
+	admin.batch_execute("ALTER TABLE node_release_away RENAME TO node_release").await.unwrap();
+	let after = r.http.get("chain").json;
+	assert_eq!(after["reads"]["failed"], json!([]));
+	assert_eq!(after["pool"], before["pool"]);
 }

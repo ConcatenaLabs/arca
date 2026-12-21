@@ -106,7 +106,7 @@ fn i64_of(v: u64) -> i64 {
 ///   `tx_block`'s key: a transaction also held by a lower block that passes
 ///   is final.
 /// - A transaction in no block is one of `tx_unblocked`: the triggers of
-///   schema step 49 write there, in the same transaction, every transaction
+///   schema step 53 write there, in the same transaction, every transaction
 ///   a block's disconnection takes out of the chain (a rollback cascades to
 ///   `tx_block`, whose foreign key names only stored blocks) and every one
 ///   written final while no block holds it, whichever code path writes it.
@@ -355,6 +355,28 @@ impl Store {
 		let conn = self.conn().await?;
 		let r = conn.query_one("SELECT max(height) FROM block WHERE certified", &[]).await?;
 		Ok(r.get::<_, Option<i64>>(0).map(|h| h.max(0) as u64))
+	}
+
+	/// The highest block at `max_height` or below, and with `anchor_height` at
+	/// `max_anchor` or below when given: `(height, hash)`.
+	pub async fn highest_block_within(&self, max_height: u64, max_anchor: Option<u64>)
+		-> Result<Option<(u64, [u8; 32])>, StoreError>
+	{
+		let conn = self.conn().await?;
+		let row = match max_anchor {
+			Some(a) => conn.query_opt(
+				"SELECT height, hash FROM block WHERE height <= $1 AND anchor_height <= $2 ORDER BY height DESC LIMIT 1",
+				&[&i64_of(max_height), &i64_of(a)],
+			).await?,
+			None => conn.query_opt(
+				"SELECT height, hash FROM block WHERE height <= $1 ORDER BY height DESC LIMIT 1",
+				&[&i64_of(max_height)],
+			).await?,
+		};
+		match row {
+			Some(r) => Ok(Some((r.get::<_, i64>(0) as u64, array32(r.get(1), "block hash")?))),
+			None => Ok(None),
+		}
 	}
 
 	/// Watches `txid` for `kind`. Watching it again changes nothing.

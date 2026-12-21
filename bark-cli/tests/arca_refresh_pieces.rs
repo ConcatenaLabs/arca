@@ -69,6 +69,11 @@ async fn boarded(r: &mut Running, w: &Arca, asset: AssetId, amount: u64) -> Stri
 	coins[0]["leaf_id"].as_str().unwrap().to_string()
 }
 
+/// The entry a sync's answer `s` gives participation `pid`, if it names it.
+fn entry_of(s: &Value, pid: &str) -> Option<Value> {
+	s["participations"].as_array()?.iter().find(|p| p["participation"] == pid).cloned()
+}
+
 /// Gives up `leaf` in a refresh cut into `piece` (`pieces` of them), runs
 /// the round to final, and answers the new leaves' values, largest last.
 async fn refreshed_in_pieces(r: &mut Running, a: &Arca, leaf: &str, piece: u64, pieces: u64) -> (Value, Vec<u64>) {
@@ -79,19 +84,37 @@ async fn refreshed_in_pieces(r: &mut Running, a: &Arca, leaf: &str, piece: u64, 
 	let made = library(a, "participate", p).unwrap();
 	let part = &made["participations"][0];
 	assert_eq!(part["state"], "pending", "{}", made);
+	let pid = part["participation"].as_str().expect("the participation's id").to_string();
 	assert_eq!(part["wants"].as_array().unwrap().len(), q["pieces"].as_object().unwrap().values().next().unwrap().as_array().unwrap().len(),
 		"the participation wants the leaves the quote named: {} {}", q, made);
 	let built = r.server.rounds.run_round().await.unwrap().unwrap();
 	let round = built.tx.txid();
 	println!("RP round {}: {} vB for {} leaves", round, built.tx.vsize(), part["wants"].as_array().unwrap().len());
 	r.produce().await;
-	a.ok(&["sync"]);
+	// At anchor depth 0 a round is final once its block is certified: the
+	// sync right after the block may release the participation already, and
+	// a later sync then no longer names it. That sync's refresh step may also
+	// ask for a refresh of its own (coins the operator names as holding its
+	// node's value back), which the next sync names, `pending`. So the
+	// participation is read by its id, in the sync that released it: this
+	// one, or else the next, once the operator holds the round final.
+	let early = a.ok(&["sync"]);
 	r.bury().await;
 	r.round_state(&round, RoundState::Final).await;
-	let s = a.ok(&["sync"]);
-	assert_eq!(s["participations"][0]["state"], "released", "{}", s);
-	let mut v: Vec<u64> = s["participations"][0]["new_leaves"].as_array().unwrap().iter()
-		.map(|n| a.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["leaf_id"] == n["leaf_id"]).map(value).unwrap()).collect();
+	let released = match entry_of(&early, &pid) {
+		Some(e) if e["state"] == "released" => e,
+		_ => {
+			let s = a.ok(&["sync"]);
+			entry_of(&s, &pid).unwrap_or_else(|| panic!("participation {} once its round is final: {} (the sync before: {})", pid, s, early))
+		},
+	};
+	assert_eq!(released["state"], "released", "{}", released);
+	let mut v: Vec<u64> = released["new_leaves"].as_array().unwrap_or_else(|| panic!("the new leaves: {}", released)).iter()
+		.map(|n| {
+			let c = a.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["leaf_id"] == n["leaf_id"]).unwrap().clone();
+			assert_eq!(c["state"], "live", "{}", c);
+			value(&c)
+		}).collect();
 	v.sort();
 	(q, v)
 }
@@ -125,6 +148,11 @@ async fn a_refresh_in_pieces_gives_leaves_of_the_size_asked_and_a_reserve() {
 	println!("RP2 quote pieces {}; new leaves {:?}", q2["pieces"], got2);
 	assert!(got2.iter().all(|v| *v <= 300_000), "{:?}", got2);
 	assert_eq!(got2.len(), 4, "{:?}", got2);
+	let mut want2: Vec<u64> = q2["pieces"][x.to_string()].as_array().unwrap().iter().map(|v| v.as_str().unwrap().parse().unwrap()).collect();
+	want2.sort();
+	assert_eq!(got2, want2, "{}", q2);
+	let fee2: u64 = q2["coins"][0]["fee"].as_str().unwrap().parse().unwrap();
+	assert_eq!(got2.iter().sum::<u64>(), (1_000_000 - fee) - fee2, "worth the reserve it gave up, less the fee");
 
 	// 3. Refusals, before anything is signed.
 	let small = live(&a, x).iter().min_by_key(|c| value(c)).unwrap()["leaf_id"].as_str().unwrap().to_string();

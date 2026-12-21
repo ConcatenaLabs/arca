@@ -573,7 +573,7 @@ async fn a_planned_coin_given_up_by_its_holder_in_a_round_ends_its_plan_and_one_
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plan_is_refused_where_batches_have_no_sweep() {
-	let mut r = common::rounds::start_without_sweep().await;
+	let mut r = common::rounds::start_held().await;
 	let c0 = round_coin(&mut r, "NS").await;
 	let nonces = [random32(), random32()];
 	let m = refused(quote(&r, &c0, &nonces), "out_of_bounds", "a plan's quote where batches have no sweep");

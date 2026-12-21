@@ -1,9 +1,9 @@
 //! What the passes over the whole history read: not every coin, sighting,
 //! board and forfeit the operator ever handled, but the items logged in
-//! `pass_open` as they may have opened (schema step 49).
+//! `pass_open` as they may have opened (schema step 53).
 //!
 //! Each pass ([`Pass`]) is one statement of the whole history: an item is
-//! open when it is a row of that statement. The triggers of schema step 49
+//! open when it is a row of that statement. The triggers of schema step 53
 //! log an item in the transaction of every write that can make it a row,
 //! whichever code path writes it, so the open items are exactly the rows of
 //! the whole statement whose key is logged. Each read here is the whole
@@ -49,6 +49,10 @@ pub enum Pass {
 	/// leaf id.
 	Flight,
 }
+
+/// The coins given up (`pi`) that [`Pass::Flight`] reads: those logged as
+/// they may be in flight. A condition for [`super::pool::in_flight_with`].
+pub(super) const FLIGHT_LOGGED: &str = " AND pi.leaf_id IN (SELECT k FROM pass_open WHERE pass = 'flight')";
 
 /// The passes the watcher reads.
 pub const WATCHER_PASSES: [Pass; 4] = [Pass::Sighting, Pass::TransferForfeit, Pass::Forfeit, Pass::Board];
@@ -105,11 +109,7 @@ impl Pass {
 				 WHERE b.state = 'credited' AND l.state = 'spent'
 				   AND EXISTS (SELECT 1 FROM forfeit f WHERE f.leaf_id = b.leaf_id) AND NOT {}{}",
 				super::watcher::spent_final("b.txid", "b.vout"), only(k, v))),
-			Pass::Flight => (super::pool::in_flight_with(if logged {
-				" AND pi.leaf_id IN (SELECT k FROM pass_open WHERE pass = 'flight')"
-			} else {
-				""
-			}), "FROM held h".into()),
+			Pass::Flight => (super::pool::in_flight_with(if logged { FLIGHT_LOGGED } else { "" }, false), "FROM held h".into()),
 		}
 	}
 

@@ -39,8 +39,9 @@ challenge_ttl_seconds = 120
 # library. Changed only by a restart.
 holding_back_unauthenticated = false
 
-# How often a round is built while participations wait, in seconds. 0 builds
-# none on a timer.
+# Least time between automatic rounds, in seconds. Rounds build right after a
+# new block becomes final, with a timer fallback when no block arrives; 0
+# disables automatic rounds.
 round_interval_seconds = 60
 
 # Whether swaps and fills may move each owner's coin into a checkpoint that
@@ -61,6 +62,12 @@ checkpoint_exit = false
 # under its own delays (README, "exit-delay bounds").
 # exit_delay_units = [254, 338]
 
+# The most reassignments from a round or a board a coin may be when the
+# operator co-signs a spend of it out of round: 1 to 5, the specification's 5
+# when absent. Changed only by a restart; a lower limit holds every coin to it
+# at once (README, "depth limit").
+# depth_limit = 5
+
 # Where the operator's metrics are served (GET /metrics, the text format
 # Prometheus reads): the watcher's fee pool, what is outstanding against it,
 # and the board forfeits it holds back. For the operator alone: a loopback
@@ -73,6 +80,27 @@ checkpoint_exit = false
 # other. The served assets, in the order listed below, when absent.
 # fee_assets = ["<asset id>"]
 
+# The database's connection pool. A task that cannot get a connection within
+# the wait is refused, and an HTTP request answered `busy` (503, with a
+# Retry-After), never 500. A statement running longer than the limit is
+# cancelled by PostgreSQL and its transaction rolled back, named in the log
+# and counted; migrations and the start-up rewrite after a restore run
+# without it, and it never ends a COMMIT's wait for a synchronous standby. A
+# connection handed back with a statement still running on it (its caller
+# gone) is set aside at its next checkout, never cancelled, and closed once
+# the statement ends; it keeps its place of `size` until then, so `size` is
+# the most connections the pool ever holds. The wallets' mailbox reads draw
+# from `mailbox_reads` connections of their own beside it, kept the same way,
+# so that a read (one indexed statement) never waits behind the rounds,
+# transfers and tasks holding the pool; 0 reads mailboxes from the pool. The
+# server holds at most `size` plus `mailbox_reads`. `chain` reports both
+# (`database_pool`, and in it `mailbox_reads`).
+[database_pool]
+size = 32
+wait_seconds = 10
+statement_timeout_seconds = 30
+mailbox_reads = 4
+
 [node]
 # sequentiad, with -txindex and -validateanchor.
 rpc_url = "http://127.0.0.1:18884/"
@@ -80,11 +108,16 @@ cookie_file = "/var/lib/sequentia/.cookie"
 # or: rpc_user = "...", rpc_password = "..."
 
 [finality]
-# Certified, and the anchor buried this many Bitcoin blocks. 0 makes a coin
-# final once its block is certified (the public testnet's setting); a Bitcoin
-# reorganisation of the anchored block still takes it out of the chain.
-# Published in `info`, and the wallets that use the operator follow it.
-anchor_depth = 2
+# Certified, and the anchor buried this many Bitcoin blocks. 0, the default,
+# makes a coin final once its block is certified. A deeper depth protects the
+# operator: it credits a board only once that many Bitcoin blocks bury the
+# board's anchor, so a Bitcoin reorganisation cannot take a board away after
+# its coin has been spent off the chain. It costs the
+# people who use the operator about ten minutes a block before a coin they
+# receive on the chain or from a round can be spent. At any depth a Bitcoin
+# reorganisation of the anchored block still takes the block out of the
+# chain. Published in `info`, and the wallets that use the operator follow it.
+anchor_depth = 0
 # "required" on every chain with a committee.
 certification = "required"
 poll_interval_ms = 1000
@@ -165,6 +198,12 @@ read_per_second = 500
 read_burst = 2000
 read_source_per_second = 10
 read_source_burst = 200
+# How long `chain` serves the pool's flow it read from the database before it
+# reads it again, in seconds (the rounds waiting and the wallet's holdings at
+# most every 5 s, or this when it is less): anyone may call `chain`, and it
+# reads the database at this pace whoever calls it. 0 reads them on every
+# call, for tests only.
+chain_pool_seconds = 30
 # The reverse proxies in front of the server: a request from one of these
 # addresses is counted against the address its X-Forwarded-For names (the
 # proxy appends the address that connected to it), any other request against

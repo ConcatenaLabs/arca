@@ -99,14 +99,20 @@ impl Running {
 			max_request_bytes: 64 * 1024,
 			challenge_ttl_seconds: 120,
 			holding_back_unauthenticated: false,
+			database_pool: Default::default(),
 			// The tests build each round by hand.
 			round_interval_seconds: 0,
 			node: NodeConfig {
 				rpc_url: format!("http://127.0.0.1:{}/", rt.node.rpc_port()),
 				cookie_file: None, rpc_user: Some("arca".into()), rpc_password: Some("arca".into()),
 			},
-			finality: FinalitySection { poll_interval_ms: 200, ..Default::default() },
+			// Anchor depth 2, deeper than the server's default 0: these tests
+			// drive each block's burial by hand and prove what waits for it.
+			// The cases at depth 0 set it themselves (unlock_lane,
+			// minting_round, round_latency).
+			finality: FinalitySection { poll_interval_ms: 200, anchor_depth: 2, ..Default::default() },
 			exit_delay_units: None,
+			depth_limit: None,
 			assets: vec![AssetSection::new(x, MIN_LEAF)],
 			fee_assets: None,
 			fees: Default::default(),
@@ -119,6 +125,8 @@ impl Running {
 				issue_per_second: 10_000, issue_burst: 10_000, source_per_second: 10_000, source_burst: 10_000,
 				witness_per_second: 10_000, witness_burst: 10_000, witness_source_per_second: 10_000, witness_source_burst: 10_000,
 				read_per_second: 10_000, read_burst: 10_000, read_source_per_second: 10_000, read_source_burst: 10_000,
+				// The tests read `chain` right after what they check.
+				chain_pool_seconds: 0,
 				..Default::default()
 			},
 			metrics_listen: None,

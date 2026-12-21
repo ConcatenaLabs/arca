@@ -13,7 +13,7 @@ use elements::hashes::Hash;
 use elements::{AssetId, BlockHash, OutPoint, Transaction, Txid};
 use serde_json::{json, Value};
 
-use sequentia_ext::rpc::{Client, Error as RpcError};
+use sequentia_ext::rpc::{Client, Error as RpcError, HeaderFinality};
 use sequentia_ext::{BitcoinAnchor, BlockHeaderExt};
 
 pub mod finality;
@@ -51,9 +51,25 @@ pub struct HeaderInfo {
 	/// The Bitcoin block the header commits to.
 	pub anchor: BitcoinAnchor,
 	pub median_time: u64,
-	/// Whether the committee certified the block; `None` on a chain with no
-	/// committee.
+	/// This block's PoS verdict. `None` on a chain with no committee.
 	pub certified: Option<bool>,
+}
+
+impl HeaderInfo {
+	fn from_rpc(hash: BlockHash, anchor: BitcoinAnchor, v: &Value) -> Result<(Self, HeaderFinality), ChainError> {
+		let height = v["height"].as_u64().ok_or_else(|| ChainError::Answer(format!("no height in header {}", hash)))?;
+		let prev = match v["previousblockhash"].as_str() {
+			Some(s) => Some(BlockHash::from_str(s).map_err(|e| ChainError::Answer(e.to_string()))?),
+			None => None,
+		};
+		let median_time = v["mediantime"].as_u64().ok_or_else(|| ChainError::Answer("no median time".into()))?;
+		let proof = HeaderFinality::from_header(v);
+		let header = HeaderInfo {
+			hash, height, prev, anchor, median_time,
+			certified: proof.certified(),
+		};
+		Ok((header, proof))
+	}
 }
 
 /// The node's check of its tip's anchor against the parent chain.
@@ -114,6 +130,16 @@ pub trait ChainSource: Send + Sync + 'static {
 	/// The node's active tip.
 	fn tip(&self) -> Result<BlockHash, ChainError>;
 	fn header(&self, hash: &BlockHash) -> Result<HeaderInfo, ChainError>;
+	/// The header and the kind of proof it carries, for the chain follower.
+	fn header_with_finality(&self, hash: &BlockHash) -> Result<(HeaderInfo, HeaderFinality), ChainError> {
+		let header = self.header(hash)?;
+		let proof = HeaderFinality::Legacy(header.certified);
+		Ok((header, proof))
+	}
+	/// Read the current proof without fetching the raw header again.
+	fn header_finality(&self, hash: &BlockHash) -> Result<HeaderFinality, ChainError> {
+		Ok(self.header_with_finality(hash)?.1)
+	}
 	/// The block's transactions, in order.
 	fn block_txs(&self, hash: &BlockHash) -> Result<Vec<Transaction>, ChainError>;
 	/// The block the node says holds `txid`, if any. The caller checks it
@@ -194,18 +220,18 @@ impl ChainSource for NodeSource {
 	}
 
 	fn header(&self, hash: &BlockHash) -> Result<HeaderInfo, ChainError> {
+		Ok(self.header_with_finality(hash)?.0)
+	}
+
+	fn header_finality(&self, hash: &BlockHash) -> Result<HeaderFinality, ChainError> {
+		let v: Value = self.client.call("getblockheader", &[json!(hash.to_string()), json!(true)])?;
+		Ok(HeaderFinality::from_header(&v))
+	}
+
+	fn header_with_finality(&self, hash: &BlockHash) -> Result<(HeaderInfo, HeaderFinality), ChainError> {
 		let raw = self.client.block_header(hash)?;
 		let v: Value = self.client.call("getblockheader", &[json!(hash.to_string()), json!(true)])?;
-		let height = v["height"].as_u64().ok_or_else(|| ChainError::Answer(format!("no height in header {}", hash)))?;
-		let prev = match v["previousblockhash"].as_str() {
-			Some(s) => Some(BlockHash::from_str(s).map_err(|e| ChainError::Answer(e.to_string()))?),
-			None => None,
-		};
-		let median_time = v["mediantime"].as_u64().ok_or_else(|| ChainError::Answer("no median time".into()))?;
-		Ok(HeaderInfo {
-			hash: *hash, height, prev, anchor: raw.bitcoin_anchor(), median_time,
-			certified: v["poscertified"].as_bool(),
-		})
+		HeaderInfo::from_rpc(*hash, raw.bitcoin_anchor(), &v)
 	}
 
 	fn block_txs(&self, hash: &BlockHash) -> Result<Vec<Transaction>, ChainError> {
@@ -321,4 +347,68 @@ impl ChainSource for NodeSource {
 /// A block hash, or a txid, as the database stores it: internal byte order.
 pub fn hash_bytes<H: Hash<Bytes = [u8; 32]>>(h: &H) -> [u8; 32] {
 	h.to_byte_array()
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	#[test]
+	fn posfinal_requires_the_blocks_own_standing_proof() {
+		let hash = BlockHash::all_zeros();
+		let anchor = BitcoinAnchor { height: 10, block_hash: hash };
+		let check = |v: &Value| {
+			let mut v = v.clone();
+			v["height"] = json!(42);
+			v["mediantime"] = json!(123);
+			HeaderInfo::from_rpc(hash, anchor, &v).unwrap().0.certified
+		};
+		assert_eq!(check(&json!({"poscertified": true})), Some(true));
+		assert_eq!(check(&json!({"poscertified": true, "posfinal": null})), Some(true));
+		assert_eq!(check(&json!({"poscertified": false})), Some(false));
+		assert_eq!(check(&json!({})), None);
+		let mut header = json!({
+			"poscertified": false, "posfinal": false, "anchorstatus": "standing",
+			"unresolvedconflict": false, "chain_operational": true, "anchordepth": 1
+		});
+		assert_eq!(check(&header), Some(false));
+		header["posfinal"] = json!(true);
+		assert_eq!(check(&header), Some(true));
+		header["poscertified"] = json!(true);
+		for (field, bad) in [
+			("posfinal", json!(false)),
+			("chain_operational", json!(false)),
+			("unresolvedconflict", json!(true)),
+			("anchorstatus", json!("undecided")),
+			("anchorstatus", json!("replaced")),
+		] {
+			let mut v = header.clone();
+			v[field] = bad;
+			assert_eq!(check(&v), Some(false), "{}", v);
+			v[field] = json!(1);
+			assert_eq!(check(&v), Some(false), "{}", v);
+			if field != "posfinal" {
+				v.as_object_mut().unwrap().remove(field);
+				assert_eq!(check(&v), Some(false), "{}", v);
+			}
+		}
+	}
+
+	#[test]
+	fn posfinal_depth_is_bounded_by_both_sources() {
+		let mut v = json!({
+			"posfinal": true, "anchorstatus": "standing", "chain_operational": true, "unresolvedconflict": false
+		});
+		assert_eq!(HeaderFinality::from_header(&v).depth(3), None);
+		assert_eq!(HeaderFinality::from_header(&json!({"poscertified": true})).depth(3), Some(3));
+		v["anchordepth"] = json!(2);
+		assert_eq!(HeaderFinality::from_header(&v).depth(3), Some(2));
+		assert_eq!(HeaderFinality::from_header(&v).depth(1), Some(1));
+		for bad in [json!(-1), json!(0), json!("2"), json!(true), json!(1.5), Value::Null] {
+			v["anchordepth"] = bad;
+			let proof = HeaderFinality::from_header(&v);
+			assert_eq!(proof.certified(), Some(false));
+			assert_eq!(proof.depth(3), None);
+		}
+	}
 }

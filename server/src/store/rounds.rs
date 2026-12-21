@@ -3,6 +3,7 @@
 
 use super::coins::{insert_coin, NewCoin};
 use super::{array32, hex, Store, StoreError};
+use tokio_postgres::GenericClient;
 
 /// Where a round stands. See the schema for each state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +358,7 @@ impl Store {
 	pub async fn insert_round(&self, r: &NewRound) -> Result<i64, StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		super::coins::claim_keys(&t, r.batches.iter().flat_map(|b| b.leaves.iter().map(|l| l.coin.owner_key.to_vec())).collect()).await?;
 		let row = t.query_one(
 			"INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp, signer_entry, signer_hash, signer_sig)
 			 VALUES ($1, $2, 'built', $3, $4, $5, $6, $7, $8) RETURNING round_id",
@@ -548,6 +550,43 @@ impl Store {
 		Ok(r.get(0))
 	}
 
+	/// Whether the operator's half of the forfeits of the round `round_id` is
+	/// asked of the signer as soon as the node holds the round in its mempool
+	/// or a block, rather than waiting for finality: a round held for its
+	/// forfeits (a batch without a sweep) that fills no order, mints nothing,
+	/// and spends nothing but the operator wallet's own coins, each input
+	/// checked against the wallet's record. All of it is read from the server's
+	/// own record of the round (its batches, its `round_fill` and `round_mint`
+	/// rows, its stored transaction and the wallet's coins), never from what a
+	/// participant sent; a round with any fill or mint counts out, whatever
+	/// else it holds. No one but the operator can spend an input of such a
+	/// round first. A coin whose forfeit the signer co-signed is not run again
+	/// if its round is lost, and a round with an input someone else can spend
+	/// (an order anyone may fill, an issuer's mint limiter, which its cold
+	/// key's arm signature spends) can be lost that way before finality:
+	/// such a round's forfeits wait until the round is final.
+	pub async fn round_wakes_fill(&self, round_id: i64) -> Result<bool, StoreError> {
+		use elements::hashes::Hash;
+		let conn = self.conn().await?;
+		let token = arca_covenant::clock::no_sweep_token().into_inner().to_byte_array();
+		let Some(row) = conn.query_opt("SELECT tx FROM round WHERE round_id = $1", &[&round_id]).await? else {
+			return Ok(false);
+		};
+		let tx: elements::Transaction = elements::encode::deserialize(&row.get::<_, Vec<u8>>(0))
+			.map_err(|e| StoreError::Corrupt(format!("round {}'s transaction: {}", round_id, e)))?;
+		let txids: Vec<Vec<u8>> = tx.input.iter().map(|i| i.previous_output.txid.to_byte_array().to_vec()).collect();
+		let vouts: Vec<i32> = tx.input.iter().map(|i| i.previous_output.vout as i32).collect();
+		let r = conn.query_one(
+			"SELECT NOT EXISTS (SELECT 1 FROM round_fill WHERE round_id = $1)
+			    AND NOT EXISTS (SELECT 1 FROM round_mint WHERE round_id = $1)
+			    AND EXISTS (SELECT 1 FROM batch WHERE round_id = $1 AND token = $2)
+			    AND $5::bigint > 0
+			    AND (SELECT count(*) FROM unnest($3::bytea[], $4::int[]) o(txid, vout)
+			         WHERE EXISTS (SELECT 1 FROM wallet_coin c WHERE c.txid = o.txid AND c.vout = o.vout)) = $5::bigint",
+			&[&round_id, &&token[..], &txids, &vouts, &(tx.input.len() as i64)]).await?;
+		Ok(r.get(0))
+	}
+
 	/// The coins of `ids` and every coin each was paid on from out of round,
 	/// back to the batch leaf or board it rests on: a reassignment's output
 	/// names the coins its transaction spends, and so on up. A fill's outputs
@@ -563,7 +602,7 @@ impl Store {
 	/// fill), is not among them.
 	pub async fn coin_lineage(&self, ids: &[[u8; 32]]) -> Result<Vec<[u8; 32]>, StoreError> {
 		let conn = self.conn().await?;
-		lineage_in(&*conn, ids).await
+		lineage_in(&**conn, ids).await
 	}
 
 	/// Strikes each coin of `ids` ([`Rounds`]' held-round back-off): each
@@ -600,7 +639,7 @@ impl Store {
 	/// they wait until. `None` when none is struck.
 	pub async fn strike_of(&self, ids: &[[u8; 32]]) -> Result<Option<(u32, u32)>, StoreError> {
 		let conn = self.conn().await?;
-		let lineage = lineage_in(&*conn, ids).await?;
+		let lineage = lineage_in(&**conn, ids).await?;
 		let ids: Vec<&[u8]> = lineage.iter().map(|i| &i[..]).collect();
 		let r = conn.query_one("SELECT MAX(strikes), MAX(until_mtp) FROM held_strike WHERE leaf_id = ANY($1)", &[&ids]).await?;
 		let n: Option<i32> = r.get(0);
@@ -612,7 +651,7 @@ impl Store {
 	/// a round with them went out.
 	pub async fn clear_strikes(&self, ids: &[[u8; 32]]) -> Result<u64, StoreError> {
 		let conn = self.conn().await?;
-		let lineage = lineage_in(&*conn, ids).await?;
+		let lineage = lineage_in(&**conn, ids).await?;
 		let ids: Vec<&[u8]> = lineage.iter().map(|i| &i[..]).collect();
 		Ok(conn.execute("DELETE FROM held_strike WHERE leaf_id = ANY($1)", &[&ids]).await?)
 	}
@@ -834,6 +873,21 @@ impl Store {
 		Ok(Some((batch, leaves)))
 	}
 
+	/// The rounds of `round_ids` there are, as [`Store::round`] reads each:
+	/// one statement, however many.
+	pub async fn rounds(&self, round_ids: &[i64]) -> Result<Vec<RoundRow>, StoreError> {
+		let conn = self.conn().await?;
+		rounds_on(&**conn, round_ids).await
+	}
+
+	/// The batches paid by the outputs `outputs` (a round's id and an output)
+	/// there are, each with its leaves in tree order, as [`Store::batch`]
+	/// reads each: two statements, sent together, however many.
+	pub async fn batches_of(&self, outputs: &[(i64, u32)]) -> Result<Vec<(BatchRow, Vec<BatchLeafRow>)>, StoreError> {
+		let conn = self.conn().await?;
+		batches_on(&**conn, outputs).await
+	}
+
 	/// The batches of the round `round_id`.
 	pub async fn batches(&self, round_id: i64) -> Result<Vec<BatchRow>, StoreError> {
 		let conn = self.conn().await?;
@@ -864,21 +918,21 @@ impl Store {
 	/// The batch leaves each coin of `ids` rests on: itself when it is one,
 	/// else each batch leaf up its lineage of reassignments (a payment out of
 	/// round, a swap), eight steps at most as in flight is counted. Each with
-	/// the coin of `ids` it was found for.
+	/// the coin of `ids` it was found for, once, ordered by batch leaf and
+	/// then by that coin.
+	///
+	/// A statement for each step up, over every coin reached at that step,
+	/// then one for the batch leaves among all the coins reached: each reads
+	/// by its indexes, for exactly the coins it names. (A recursive statement
+	/// over the same lineage is planned for some fifty times the rows it
+	/// finds, and a read of a few hundred coins then sorted every batch leaf
+	/// the server holds.)
 	pub async fn batch_leaves_under(&self, ids: &[[u8; 32]]) -> Result<Vec<([u8; 32], BatchLeafRow)>, StoreError> {
 		if ids.is_empty() {
 			return Ok(vec![]);
 		}
 		let conn = self.conn().await?;
-		let ids: Vec<&[u8]> = ids.iter().map(|i| &i[..]).collect();
-		let rows = conn.query(&format!(
-			"WITH RECURSIVE up (root, lid, depth) AS (
-			   SELECT x, x, 0 FROM unnest($1::bytea[]) AS x
-			   UNION
-			   SELECT u.root, ti.leaf_id, u.depth + 1 FROM up u JOIN transfer_output o ON o.leaf_id = u.lid
-			   JOIN transfer_input ti ON ti.transfer_id = o.transfer_id WHERE u.depth < 8)
-			 SELECT DISTINCT {}, up.root FROM up JOIN batch_leaf ON batch_leaf.leaf_id = up.lid", LEAF_COLUMNS), &[&ids]).await?;
-		rows.iter().map(|r| Ok((array32(r.get(16), "coin id")?, batch_leaf_row(r)?))).collect()
+		batch_leaves_under_on(&**conn, ids).await
 	}
 
 	/// The leaves of batches of the round `round_id`.
@@ -987,4 +1041,99 @@ async fn lineage_in<C: tokio_postgres::GenericClient>(c: &C, ids: &[[u8; 32]]) -
 		&[&ids],
 	).await?;
 	rows.iter().map(|r| array32(r.get(0), "leaf id")).collect()
+}
+
+/// [`Store::rounds`] on `conn`: a connection, or a transaction whose snapshot
+/// every read of it sees ([`super::Snapshot`]).
+pub(crate) async fn rounds_on(conn: &(impl GenericClient + Sync), round_ids: &[i64]) -> Result<Vec<RoundRow>, StoreError> {
+	if round_ids.is_empty() {
+		return Ok(vec![]);
+	}
+	let round_sql = format!("SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id WHERE r.round_id = ANY($1::bigint[])",
+		ROUND_COLUMNS);
+	let round_rows = conn.query(round_sql.as_str(), &[&round_ids]).await?;
+	round_rows.iter().map(round_row).collect()
+}
+
+/// [`Store::batches_of`] on `conn`: a connection, or a transaction whose
+/// snapshot every read of it sees ([`super::Snapshot`]).
+pub(crate) async fn batches_on(conn: &(impl GenericClient + Sync), outputs: &[(i64, u32)])
+	-> Result<Vec<(BatchRow, Vec<BatchLeafRow>)>, StoreError>
+{
+	if outputs.is_empty() {
+		return Ok(vec![]);
+	}
+	let (rounds, vouts): (Vec<i64>, Vec<i32>) = outputs.iter().map(|(r, v)| (*r, *v as i32)).unzip();
+	let batch_sql = format!("SELECT {} FROM batch WHERE (round_id, vout) IN (SELECT * FROM unnest($1::bigint[], $2::int[]))", BATCH_COLUMNS);
+	let leaf_sql = format!("SELECT {} FROM batch_leaf WHERE (round_id, vout) IN (SELECT * FROM unnest($1::bigint[], $2::int[]))
+		ORDER BY round_id, vout, idx", LEAF_COLUMNS);
+	let by_output: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&rounds, &vouts];
+	let (batch_rows, leaf_rows) = tokio::try_join!(
+		conn.query(batch_sql.as_str(), &by_output),
+		conn.query(leaf_sql.as_str(), &by_output),
+	)?;
+	let mut batches: Vec<(BatchRow, Vec<BatchLeafRow>)> = batch_rows.iter().map(|r| Ok((batch_row(r)?, vec![])))
+		.collect::<Result<_, StoreError>>()?;
+	let at: std::collections::HashMap<(i64, u32), usize> = batches.iter().enumerate().map(|(i, (b, _))| ((b.round_id, b.vout), i)).collect();
+	for r in &leaf_rows {
+		let l = batch_leaf_row(r)?;
+		if let Some(i) = at.get(&(l.round_id, l.vout)) {
+			batches[*i].1.push(l);
+		}
+	}
+	Ok(batches)
+}
+
+/// [`Store::batch_leaves_under`] on `conn`: a connection, or a transaction
+/// whose snapshot every read of it sees ([`super::Snapshot`]).
+pub(crate) async fn batch_leaves_under_on(conn: &(impl GenericClient + Sync), ids: &[[u8; 32]])
+	-> Result<Vec<([u8; 32], BatchLeafRow)>, StoreError>
+{
+	use std::collections::{BTreeMap, BTreeSet};
+	if ids.is_empty() {
+		return Ok(vec![]);
+	}
+	// Each coin reached, with the coins of `ids` it was reached for, at
+	// each step: every step from every coin, as the lineage branches and
+	// joins again.
+	let mut reached: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
+	let mut step: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
+	for id in ids {
+		step.entry(*id).or_default().insert(*id);
+	}
+	for depth in 0..=8 {
+		for (lid, roots) in &step {
+			reached.entry(*lid).or_default().extend(roots.iter().copied());
+		}
+		if depth == 8 {
+			break;
+		}
+		let at: Vec<&[u8]> = step.keys().map(|l| &l[..]).collect();
+		let rows = conn.query(
+			"SELECT o.leaf_id, ti.leaf_id FROM transfer_output o JOIN transfer_input ti ON ti.transfer_id = o.transfer_id
+			 WHERE o.leaf_id = ANY($1::bytea[])",
+			&[&at]).await?;
+		let mut up: BTreeMap<[u8; 32], BTreeSet<[u8; 32]>> = BTreeMap::new();
+		for r in &rows {
+			let (from, to) = (array32(r.get(0), "coin id")?, array32(r.get(1), "coin id")?);
+			if let Some(roots) = step.get(&from) {
+				up.entry(to).or_default().extend(roots.iter().copied());
+			}
+		}
+		if up.is_empty() {
+			break;
+		}
+		step = up;
+	}
+	let all: Vec<&[u8]> = reached.keys().map(|l| &l[..]).collect();
+	let rows = conn.query(&format!("SELECT {} FROM batch_leaf WHERE leaf_id = ANY($1::bytea[]) ORDER BY leaf_id", LEAF_COLUMNS),
+		&[&all]).await?;
+	let mut out = vec![];
+	for r in &rows {
+		let leaf = batch_leaf_row(r)?;
+		for root in reached.get(&leaf.leaf_id).into_iter().flatten() {
+			out.push((*root, leaf.clone()));
+		}
+	}
+	Ok(out)
 }

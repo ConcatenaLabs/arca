@@ -23,14 +23,14 @@
 //! HISTORY_SCALE=10 cargo test -p arca-server --test history_passes -- --ignored --nocapture
 //! ```
 //!
-//! `HISTORY_V49=1` also times schema step V49 on the cloned history, run
+//! `HISTORY_V53=1` also times schema step V53 on the cloned history, run
 //! again whole after what it made is taken away: what the operator's move
 //! across it spends with the service down, each statement of it over 100 ms
 //! named. The step logs every live batch for the first pass to read once, so
 //! that pass reads every clone. A clone's keys are its base's mapped like
 //! any id, which are not points on the curve: the watcher cannot rebuild a
 //! clone's tree ("the published tree: malformed public key"), and a batch
-//! whose step fails is read again at every pass. So after `HISTORY_V49=1`
+//! whose step fails is read again at every pass. So after `HISTORY_V53=1`
 //! the passes after the first read every clone again and measure that, not
 //! the operator's; the steady passes are the ones measured without it.
 //! `HISTORY_EXPLAIN=1` prints the plans of the whole-history statements;
@@ -247,27 +247,27 @@ async fn passes_with_a_history_behind_them() {
 			println!("PLAN {}:\n{}", pass.name(), plan.join("\n"));
 		}
 	}
-	// Schema step V49 itself on this history, when asked (`HISTORY_V49=1`):
+	// Schema step V53 itself on this history, when asked (`HISTORY_V53=1`):
 	// what it made taken away (its tables, and its indexes on the tables
 	// before it), then the step run again whole, as the move runs it with the
 	// service down. Its seed of the change log reads every live batch.
-	if env("HISTORY_V49", 0) == 1 {
+	if env("HISTORY_V53", 0) == 1 {
 		c.batch_execute("DROP TABLE IF EXISTS watch_touch, tx_unblocked, watch_cursor, pass_open;
 			DROP INDEX IF EXISTS watcher_input_by_txid, tree_sighting_by_outpoint, script_sighting_by_outpoint,
 				batch_leaf_by_participation, participation_by_round, nursery_tx_not_final, round_by_created_mtp, batch_by_collect_mtp,
 				arca_script_by_leaf, batch_by_token, board_by_outpoint").await.unwrap();
 		let t = Instant::now();
 		c.batch_execute("BEGIN").await.unwrap();
-		for stmt in statements(include_str!("../schema/V49__pass_reads.sql")) {
+		for stmt in statements(include_str!("../schema/V53__pass_reads.sql")) {
 			let s = Instant::now();
 			c.batch_execute(&stmt).await.unwrap();
 			let ms = s.elapsed().as_secs_f64() * 1000.0;
 			if ms >= 100.0 {
-				println!("V49 part: {:.0} ms: {}", ms, stmt.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim());
+				println!("V53 part: {:.0} ms: {}", ms, stmt.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim());
 			}
 		}
 		c.batch_execute("COMMIT").await.unwrap();
-		println!("V49 ×{}: the schema step on {} final rounds took {:.0} ms", scale, finals, t.elapsed().as_secs_f64() * 1000.0);
+		println!("V53 ×{}: the schema step on {} final rounds took {:.0} ms", scale, finals, t.elapsed().as_secs_f64() * 1000.0);
 	}
 	// The logs of open items start again, as after the schema step: the
 	// restarted server's first passes fill them from the whole history.

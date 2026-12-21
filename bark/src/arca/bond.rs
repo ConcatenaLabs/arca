@@ -43,7 +43,13 @@
 //! coin on its way into a swap whose checkpoint has its owner's exit is
 //! judged by its own lineage, since it comes home if the swap never
 //! completes; one whose checkpoint has none counts as a coin received out
-//! of round does.
+//! of round does. A coin given to a round participation (a refresh, an
+//! offboard, an order, a take, a distribution) is judged by its own lineage
+//! too: the one thing the wallet signs that spends it is its forfeit, as for
+//! any coin given up in a round, to the operator alone and claimable only
+//! with that round's connector, whether signed once the round is final or
+//! before it is broadcast (an operator with `forfeits_before_broadcast`).
+//! `coin_places` names each coin counted (`at_risk`).
 //!
 //! The wallet keeps the operator's signature over every message of its
 //! coins' lineage ([`arca_covenant::bond::cosigned_by`]) and writes it as
@@ -110,7 +116,9 @@ pub const SLASH_MARGIN: u64 = 86_400;
 
 /// The states of a coin the wallet holds that rest on an out-of-round
 /// lineage the operator could double-sign.
-const HELD: [&str; 5] = ["live", "offered", "sending", "given", "forfeited"];
+// A lock the wallet holds as its payee is a coin received out of round,
+// counted at risk until it is claimed ([`super::lock`]).
+const HELD: [&str; 6] = ["live", "offered", "sending", "given", "forfeited", super::lock::LOCK_IN];
 
 /// Where the operator's bond stands, as the wallet's own node shows it.
 #[derive(Debug, Clone)]
@@ -156,6 +164,9 @@ pub(crate) struct Exposure {
 	pub limit: u128,
 	/// The assets held out of round that the node does not price.
 	pub unpriced: Vec<String>,
+	/// The bond's own asset when the node does not price it (it is then
+	/// among `unpriced`, and `limit` is 0): the bond cannot be weighed.
+	pub bond_unpriced: Option<String>,
 }
 
 impl Standing {
@@ -281,21 +292,46 @@ impl Wallet {
 
 	/// What the wallet holds at risk out of round, by asset: each coin the
 	/// operator and someone else could take from it by signing twice
-	/// ([`Self::at_risk`]), not yet refreshed in a round.
+	/// ([`Self::at_risk_coins`]), not yet refreshed in a round.
 	fn out_of_round(&self) -> Result<BTreeMap<AssetId, u64>, Error> {
 		let mut out: BTreeMap<AssetId, u64> = BTreeMap::new();
-		for c in self.store.coins_in_states(&HELD)? {
-			if HELD.contains(&c.state.as_str()) && self.at_risk(&c)? {
-				let a = AssetId::from_str(&c.asset).map_err(|e| Error::Store(e.to_string()))?;
-				*out.entry(a).or_default() = out.get(&a).copied().unwrap_or(0).saturating_add(c.value);
+		for c in self.at_risk_coins()? {
+			let a = AssetId::from_str(&c.asset).map_err(|e| Error::Store(e.to_string()))?;
+			*out.entry(a).or_default() = out.get(&a).copied().unwrap_or(0).saturating_add(c.value);
+		}
+		Ok(out)
+	}
+
+	/// The coins the wallet holds at risk out of round ([`Self::at_risk`]):
+	/// what [`Self::out_of_round`] sums, and what `coin_places` names
+	/// (`at_risk`).
+	pub(crate) fn at_risk_coins(&self) -> Result<Vec<super::store::CoinRow>, Error> {
+		let coins = self.store.coins_in_states(&HELD)?;
+		let in_round = if coins.iter().any(|c| c.state == "given") { self.given_to_rounds()? } else { BTreeSet::new() };
+		let mut out = vec![];
+		for c in coins {
+			if HELD.contains(&c.state.as_str()) && self.at_risk(&c, &in_round)? {
+				out.push(c);
 			}
+		}
+		Ok(out)
+	}
+
+	/// The coins a participation the wallet keeps open gives up, by leaf id:
+	/// one not yet released, withdrawn, refused or lost.
+	fn given_to_rounds(&self) -> Result<BTreeSet<String>, Error> {
+		let mut out = BTreeSet::new();
+		for (_, _, given, ..) in self.store.participations_not_in(&["released", "withdrawn", "refused", "lost"])? {
+			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
+			out.extend(given);
 		}
 		Ok(out)
 	}
 
 	/// Whether the coin `c` is at risk out of round: whether the operator,
 	/// with someone other than the wallet, could take it from the wallet by
-	/// signing a second spend.
+	/// signing a second spend. `in_round` holds the coins open
+	/// participations give up ([`Self::given_to_rounds`]).
 	///
 	/// - A coin of `received` lineage ([`super::places::Lineage`]): a
 	///   payment received, or what a trade paid the wallet (change included)
@@ -307,18 +343,41 @@ impl Wallet {
 	///   spends it. Nor is a coin of `trade` lineage: what a trade with its
 	///   owner's exit on every checkpoint paid the wallet. Should that trade
 	///   die, the coin the wallet gave comes home by its exit.
-	/// - A coin on its way into a swap or a fill (`offered`, `sending`,
-	///   `given`) whose checkpoint has its owner's exit is judged by its own
-	///   lineage: if the trade never completes, the coin comes home by that
-	///   exit. One whose checkpoint has none counts as a coin received out of
-	///   round does, as it always has: should the trade die, it would stand
-	///   in a checkpoint only the wallet and the operator can spend.
-	fn at_risk(&self, c: &super::store::CoinRow) -> Result<bool, Error> {
+	/// - A coin given to a round participation (`given`, and one of `in_round`)
+	///   is judged by its own lineage, as while it is live. Over the coin the
+	///   wallet signs digests under the participation's own tags (its
+	///   attestation, a withdrawal, a decline), none of which spends it, and
+	///   its forfeit, as for every coin given up in a round: to the operator
+	///   alone and claimable only with that round's connector, whether signed
+	///   once the round is final (the coin is then `forfeited`, judged so
+	///   already) or before the round is broadcast, for an operator with
+	///   `forfeits_before_broadcast` (a round then lost leaves the coin
+	///   `given` with its forfeit signed).
+	///   Nothing in a round gives another party a key to the coin's lineage.
+	/// - A coin on its way into a swap or a fill (`offered`, `sending`, or a
+	///   `given` coin no open participation names) whose checkpoint has its
+	///   owner's exit is judged by its own lineage: if the trade never
+	///   completes, the coin comes home by that exit. One whose checkpoint has
+	///   none counts as a coin received out of round does, as it always has:
+	///   should the trade die, it would stand in a checkpoint only the wallet
+	///   and the operator can spend.
+	fn at_risk(&self, c: &super::store::CoinRow, in_round: &BTreeSet<String>) -> Result<bool, Error> {
 		let paid_out = c.kind == "transfer" || c.kind == "fill";
-		if matches!(c.state.as_str(), "offered" | "sending" | "given") && !self.given_with_exit(c)? {
+		let to_round = c.state == "given" && in_round.contains(&c.leaf_id);
+		if matches!(c.state.as_str(), "offered" | "sending" | "given") && !to_round && !self.given_with_exit(c)? {
 			return Ok(paid_out);
 		}
-		if !paid_out {
+		self.received_out_of_round(c)
+	}
+
+	/// Whether the coin `c`, live, is at risk out of round: a coin of kind
+	/// transfer or fill (a payment out of round, or a trade's) of `received`
+	/// lineage ([`super::places::Lineage`]). What [`Self::at_risk`] says of
+	/// a live coin, and what a swap's choice of coins reads
+	/// ([`super::pay::fit_order`]): spending such a coin adds nothing at
+	/// risk, spending any other may.
+	pub(crate) fn received_out_of_round(&self, c: &super::store::CoinRow) -> Result<bool, Error> {
+		if c.kind != "transfer" && c.kind != "fill" {
 			return Ok(false);
 		}
 		let record = Self::record_of(c)?;
@@ -480,12 +539,12 @@ impl Wallet {
 	/// What the wallet holds out of round against the most it may hold, both
 	/// in the reference unit at its node's rates, over every asset: its
 	/// instant budget when it sets one, else the bond's whole value. The
-	/// assets the node does not price are named apart (`unpriced`), the
-	/// bond's own among them when the node has no rate for it (then `limit`
-	/// is 0): they cannot be weighed, so a caller treats them as past any
-	/// share. `None` while the operator posts no bond, or its bond does not
-	/// stand (`sync` then refreshes every such coin by itself,
-	/// [`Self::uncovered`]).
+	/// assets the node does not price (no rate, or a rate of 0) are named
+	/// apart (`unpriced`), the bond's own among them when the node has no
+	/// rate for it (`bond_unpriced`; then `limit` is 0): they cannot be
+	/// weighed, so a caller treats them as past any share. `None` while the
+	/// operator posts no bond, or its bond does not stand (`sync` then
+	/// refreshes every such coin by itself, [`Self::uncovered`]).
 	pub(crate) fn exposure(&self) -> Result<Option<Exposure>, Error> {
 		let info = self.server_info()?;
 		let s = self.bond_standing(&info)?;
@@ -493,12 +552,14 @@ impl Wallet {
 			return Ok(None);
 		}
 		let (asset, value) = (s.asset.expect("bonded"), s.value.expect("bonded"));
-		let rates = self.chain.fee_rates()?;
+		let rates: BTreeMap<AssetId, u64> = self.chain.fee_rates()?.into_iter().filter(|(_, r)| *r > 0).collect();
 		let mut unpriced = vec![];
+		let mut bond_unpriced = None;
 		let bond = match rates.get(&asset) {
 			Some(rate) => value as u128 * *rate as u128 / 100_000_000,
 			None => {
 				unpriced.push(asset.to_string());
+				bond_unpriced = Some(asset.to_string());
 				0
 			},
 		};
@@ -515,7 +576,22 @@ impl Wallet {
 				None => {},
 			}
 		}
-		Ok(Some(Exposure { held, limit, unpriced }))
+		Ok(Some(Exposure { held, limit, unpriced, bond_unpriced }))
+	}
+
+	/// The bond's asset while the operator's bond stands and the wallet's
+	/// node has no rate for it (none, or 0): the bond then backs nothing the
+	/// wallet can weigh, whatever it holds out of round and whether it sets
+	/// an instant limit or not (that limit is then 0,
+	/// [`Self::instant_limit`]). `None` otherwise, and while the bond does
+	/// not stand.
+	pub(crate) fn bond_unpriced(&self, info: &Value) -> Result<Option<AssetId>, Error> {
+		let s = self.bond_standing(info)?;
+		if s.state != "bonded" {
+			return Ok(None);
+		}
+		let asset = s.asset.expect("bonded");
+		Ok((!self.chain.fee_rates()?.get(&asset).is_some_and(|r| *r > 0)).then_some(asset))
 	}
 
 	/// The coins that rest on an out-of-round lineage while the operator's

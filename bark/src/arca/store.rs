@@ -41,7 +41,7 @@
 //!
 //! The mnemonic is not here; it is the `mnemonic` file beside the database.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -130,6 +130,8 @@ CREATE TABLE IF NOT EXISTS forfeit (
 CREATE TABLE IF NOT EXISTS refusal (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, what TEXT NOT NULL, reason TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS signer_seen (entry INTEGER PRIMARY KEY, hash TEXT NOT NULL, at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS coin_entry (leaf_id TEXT PRIMARY KEY, entry INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS fill_spent (spent_leaf_id TEXT PRIMARY KEY, by_leaf_id TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS fill_indexed (by_leaf_id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS plan (
 	id TEXT PRIMARY KEY,
 	coin TEXT NOT NULL,
@@ -176,6 +178,21 @@ CREATE INDEX IF NOT EXISTS tower_deposit_owner ON tower_deposit(owner);
 CREATE INDEX IF NOT EXISTS forfeit_participation ON forfeit(participation);
 CREATE TABLE IF NOT EXISTS tower_sealed (id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tower_hint (hint TEXT NOT NULL, id TEXT NOT NULL, k INTEGER NOT NULL, PRIMARY KEY (hint, id));
+CREATE TABLE IF NOT EXISTS tower_lock (id TEXT PRIMARY KEY, hash TEXT NOT NULL, body TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS tower_lock_hash ON tower_lock(hash);
+CREATE TABLE IF NOT EXISTS chain_seen (hash BLOB PRIMARY KEY, height INTEGER NOT NULL, prev BLOB NOT NULL, pays BLOB NOT NULL, spends BLOB NOT NULL);
+CREATE INDEX IF NOT EXISTS chain_seen_height ON chain_seen(height);
+CREATE TABLE IF NOT EXISTS refused_writes (id INTEGER PRIMARY KEY CHECK (id = 1), n INTEGER NOT NULL);
+INSERT OR IGNORE INTO refused_writes (id, n) VALUES (1, 0);
+CREATE TRIGGER IF NOT EXISTS refused_writes_insert AFTER INSERT ON participation
+	WHEN NEW.state IN ('refused', 'void', 'expired')
+	BEGIN UPDATE refused_writes SET n = n + 1 WHERE id = 1; END;
+CREATE TRIGGER IF NOT EXISTS refused_writes_update AFTER UPDATE OF id, state, given, created_at ON participation
+	WHEN OLD.state IN ('refused', 'void', 'expired') OR NEW.state IN ('refused', 'void', 'expired')
+	BEGIN UPDATE refused_writes SET n = n + 1 WHERE id = 1; END;
+CREATE TRIGGER IF NOT EXISTS refused_writes_delete AFTER DELETE ON participation
+	WHEN OLD.state IN ('refused', 'void', 'expired')
+	BEGIN UPDATE refused_writes SET n = n + 1 WHERE id = 1; END;
 ";
 
 /// A deposit a watchtower holds ([`super::tower`]).
@@ -209,11 +226,14 @@ pub struct RestingRow {
 	/// Its terms, as the leaf record's JSON gives them.
 	pub terms: String,
 	pub amount: u64,
-	/// The nonces of its four credit keys, hex, the first credit's first.
+	/// The nonces of its credit keys, hex, the first credit's first: four
+	/// for each coin a round made of it (at resting, and at each refresh),
+	/// the current coin's four last.
 	pub credit_nonces: Vec<String>,
 	/// The coin its round made, once the wallet holds it: the order's id.
 	pub order_leaf: Option<String>,
-	/// `participating`, `published`, `cancelled` or `not_rested`.
+	/// `participating`, `published`, `refreshing`, `lost`, `cancelled` or
+	/// `not_rested`.
 	pub state: String,
 }
 
@@ -313,6 +333,33 @@ impl Store {
 		Store::open_connection(Connection::open(path).map_err(db)?)
 	}
 
+	/// Opens the store at `path` to read only: no table is made or changed,
+	/// and SQLite writes nothing to the file ([`super::size`]).
+	pub fn open_read_only(path: &std::path::Path) -> Result<Store, Error> {
+		let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI
+			| rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(db)?;
+		Ok(Store { conn })
+	}
+
+	/// [`Self::open_read_only`] for a connection a program opened itself (a
+	/// browser worker's, on its own storage).
+	pub fn read_only_connection(conn: Connection) -> Store {
+		Store { conn }
+	}
+
+	/// The store's size and the rows of its largest tables.
+	pub fn shape(&self) -> Result<serde_json::Value, Error> {
+		let one = |q: &str| -> Result<i64, Error> { self.conn.query_row(q, [], |r| r.get(0)).map_err(db) };
+		let mut rows = serde_json::Map::new();
+		for t in ["coin", "participation", "transfer", "swap", "nonce", "forfeit", "refusal", "tx"] {
+			if let Ok(n) = one(&format!("SELECT count(*) FROM {}", t)) {
+				rows.insert(t.into(), n.into());
+			}
+		}
+		let live = one("SELECT count(*) FROM coin WHERE state = 'live'")?;
+		Ok(serde_json::json!({"bytes": one("PRAGMA page_count")? * one("PRAGMA page_size")?, "rows": rows, "live_coins": live}))
+	}
+
 	/// Opens the database `conn` holds (creating its tables if needed): a
 	/// program that opens the file itself, as a browser worker does on its
 	/// own storage, hands the connection here.
@@ -327,6 +374,7 @@ impl Store {
 		store.add_column("signer_seen", "signature", "TEXT")?;
 		store.add_column("mailbox_retry", "head", "TEXT")?;
 		store.add_column("coin", "bound", "INTEGER")?;
+		store.add_column("forfeit", "searched", "TEXT")?;
 		store.follow_lost_participations()?;
 		Ok(store)
 	}
@@ -456,6 +504,7 @@ impl Store {
 		tx.execute("DELETE FROM tower_deposit WHERE id = ?1", params![id]).map_err(db)?;
 		tx.execute("DELETE FROM tower_sealed WHERE id = ?1", params![id]).map_err(db)?;
 		tx.execute("DELETE FROM tower_hint WHERE id = ?1", params![id]).map_err(db)?;
+		tx.execute("DELETE FROM tower_lock WHERE id = ?1", params![id]).map_err(db)?;
 		tx.commit().map_err(db)
 	}
 
@@ -510,6 +559,82 @@ impl Store {
 				params![id, state, note, now()]),
 		}.map_err(db)?;
 		Ok(())
+	}
+
+	/// Takes or replaces a lock's deposit ([`super::tower`]): the coin as a
+	/// plain deposit, and `lock`, the lock's JSON (its side, its endings,
+	/// when the watchtower acts). A replacement keeps what the watchtower
+	/// learnt and did (`preimage`, `ending`) and its state, unless its
+	/// endings changed.
+	pub fn tower_put_lock(&self, id: &str, owner: &str, leaf_id: &str, record: &[u8], bases: &str, hash: &str, lock: &str) -> Result<(), Error> {
+		let tx = self.conn.unchecked_transaction().map_err(db)?;
+		let t = now();
+		tx.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at) \
+			VALUES (?1, ?2, ?3, ?4, ?5, 'held', '', '[]', ?6, ?6) ON CONFLICT(id) DO UPDATE SET bases = ?5, updated_at = ?6",
+			params![id, owner, leaf_id, record, bases, t]).map_err(db)?;
+		tx.execute("INSERT OR REPLACE INTO tower_lock (id, hash, body) VALUES (?1, ?2, ?3)", params![id, hash, lock]).map_err(db)?;
+		tx.commit().map_err(db)?;
+		Ok(())
+	}
+
+	/// The lock JSON of deposit `id`, when it is a lock's.
+	pub fn tower_lock(&self, id: &str) -> Result<Option<String>, Error> {
+		self.conn.query_row("SELECT body FROM tower_lock WHERE id = ?1", params![id], |r| r.get(0)).optional().map_err(db)
+	}
+
+	pub fn tower_set_lock(&self, id: &str, lock: &str) -> Result<(), Error> {
+		self.conn.execute("UPDATE tower_lock SET body = ?2 WHERE id = ?1", params![id, lock]).map_err(db)?;
+		Ok(())
+	}
+
+	/// Every lock deposit under payment hash `hash`: its id and lock JSON.
+	pub fn tower_locks_of(&self, hash: &str) -> Result<Vec<(String, String)>, Error> {
+		let mut st = self.conn.prepare("SELECT id, body FROM tower_lock WHERE hash = ?1 ORDER BY id").map_err(db)?;
+		let rows = st.query_map(params![hash], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db)?;
+		rows.collect::<Result<Vec<_>, _>>().map_err(db)
+	}
+
+	/// Forgets which watchtowers hold `leaf_id`'s deposit: it is sent to
+	/// each again, as when its body changed.
+	pub fn delete_deposit_sent_all(&self, leaf_id: &str) -> Result<(), Error> {
+		self.conn.execute("DELETE FROM deposit_sent WHERE leaf_id = ?1", params![leaf_id]).map_err(db)?;
+		Ok(())
+	}
+
+	// --- the blocks the chain's searches have seen ([`super::chain::SeenRow`]) ---
+
+	/// Every block kept.
+	pub fn chain_seen(&self) -> Result<Vec<super::chain::SeenRow>, Error> {
+		use elements::hashes::Hash;
+		let mut st = self.conn.prepare("SELECT hash, height, prev, pays, spends FROM chain_seen").map_err(db)?;
+		let rows = st.query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, Vec<u8>>(3)?,
+			r.get::<_, Vec<u8>>(4)?))).map_err(db)?;
+		let mut out = vec![];
+		for row in rows {
+			let (hash, height, prev, pays, spends) = row.map_err(db)?;
+			// A row that does not read is left out: the block is read again.
+			let (Ok(hash), Ok(prev)) = (elements::BlockHash::from_slice(&hash), elements::BlockHash::from_slice(&prev)) else { continue };
+			out.push(super::chain::SeenRow { hash, height: height.max(0) as u64, prev, pays, spends });
+		}
+		Ok(out)
+	}
+
+	/// Keeps `rows`, and drops every block kept below height `below`, in one
+	/// transaction.
+	pub fn keep_chain_seen(&self, rows: &[super::chain::SeenRow], below: Option<u64>) -> Result<(), Error> {
+		use elements::hashes::Hash;
+		if rows.is_empty() && below.is_none() {
+			return Ok(());
+		}
+		let tx = self.conn.unchecked_transaction().map_err(db)?;
+		if let Some(b) = below {
+			tx.execute("DELETE FROM chain_seen WHERE height < ?1", params![b as i64]).map_err(db)?;
+		}
+		for r in rows {
+			tx.execute("INSERT OR REPLACE INTO chain_seen (hash, height, prev, pays, spends) VALUES (?1, ?2, ?3, ?4, ?5)",
+				params![r.hash.to_byte_array().to_vec(), r.height as i64, r.prev.to_byte_array().to_vec(), r.pays, r.spends]).map_err(db)?;
+		}
+		tx.commit().map_err(db)
 	}
 
 	// --- meta ---
@@ -595,6 +720,110 @@ impl Store {
 		t.map(Self::to_nonce).transpose()
 	}
 
+	/// The nonce row owning `owner_key`, if the store holds one.
+	pub fn nonce_by_owner_key(&self, owner_key: &[u8; 32]) -> Result<Option<NonceRow>, Error> {
+		let t = self.conn.query_row("SELECT nonce, owner_key, purpose, state, leaf_id FROM nonce WHERE owner_key = ?1",
+			params![&owner_key[..]], Self::nonce_row).optional().map_err(db)?;
+		t.map(Self::to_nonce).transpose()
+	}
+
+	/// `(leaf_id, state)` of every coin the store already holds under
+	/// `owner_key`, apart from `leaf_id`.
+	pub fn other_coins_for_owner_key(&self, owner_key: &[u8; 32], leaf_id: &str) -> Result<Vec<(String, String)>, Error> {
+		let mut st = self.conn.prepare(
+			"SELECT c.leaf_id, c.state FROM coin c JOIN nonce n ON c.owner_nonce = n.nonce \
+			 WHERE n.owner_key = ?1 AND c.leaf_id != ?2 ORDER BY c.created_at",
+		).map_err(db)?;
+		let rows = st.query_map(params![&owner_key[..], leaf_id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+			.map_err(db)?.collect::<Result<Vec<_>, _>>().map_err(db)?;
+		Ok(rows)
+	}
+
+	/// Marks every earlier coin under `owner_key` (other than `new_leaf_id`) as
+	/// durably superseded in the current transaction, transitioning any `given`
+	/// or `forfeited` predecessor to `lost`, so accepting a replacement coin
+	/// under a reopened `pending` nonce can never leave a predecessor that a
+	/// voided participation, exit, or standing-round follow could later revive
+	/// to `live` or `pending`.
+	pub fn supersede_reopened_nonce_coins(&self, owner_key: &[u8; 32], new_leaf_id: &str) -> Result<(), Error> {
+		let note = format!("superseded by replacement coin {} under reopened nonce", new_leaf_id);
+		for (prev_id, prev_state) in self.other_coins_for_owner_key(owner_key, new_leaf_id)? {
+			if matches!(prev_state.as_str(), "given" | "forfeited") {
+				self.set_coin_state(&prev_id, "lost", &note)?;
+			}
+			self.set_meta(&superseded_coin_key(&prev_id), new_leaf_id)?;
+		}
+		Ok(())
+	}
+
+	/// Whether `leaf_id` was permanently superseded by a replacement coin under
+	/// a reopened nonce.
+	pub fn is_coin_superseded(&self, leaf_id: &str) -> Result<bool, Error> {
+		Ok(self.meta(&superseded_coin_key(leaf_id))?.is_some())
+	}
+
+	/// Whether a `lost` coin may be revived to `live` or `pending` without
+	/// reviving a permanently superseded or fill-spent coin or creating two
+	/// spendable coins under one owner key.
+	pub fn can_revive_lost_coin(&self, coin: &CoinRow) -> Result<bool, Error> {
+		if coin.state != "lost" || self.is_coin_superseded(&coin.leaf_id)? || self.fill_spent_by(&coin.leaf_id)?.is_some() {
+			return Ok(false);
+		}
+		if let Some(n) = self.nonce(&coin.owner_nonce)? {
+			if n.leaf_id.as_deref().is_some_and(|id| id != coin.leaf_id) {
+				return Ok(false);
+			}
+			for (_, state) in self.other_coins_for_owner_key(&n.owner_key, &coin.leaf_id)? {
+				if !matches!(state.as_str(), "lost" | "spent" | "exited") {
+					return Ok(false);
+				}
+			}
+		}
+		Ok(true)
+	}
+
+	/// Persists that each leaf id in `spent_ids` is spent by the verified fill
+	/// lineage of `by_leaf_id`, so any ancestor input arriving later lands
+	/// `spent` atomically rather than `live`.
+	pub fn record_fill_spends(&self, spent_ids: &[String], by_leaf_id: &str) -> Result<(), Error> {
+		if spent_ids.is_empty() {
+			return Ok(());
+		}
+		for sid in spent_ids {
+			self.conn.execute(
+				"INSERT OR IGNORE INTO fill_spent (spent_leaf_id, by_leaf_id) VALUES (?1, ?2)",
+				params![sid, by_leaf_id],
+			).map_err(db)?;
+		}
+		self.conn.execute(
+			"INSERT OR IGNORE INTO fill_indexed (by_leaf_id) VALUES (?1)",
+			params![by_leaf_id],
+		).map_err(db)?;
+		Ok(())
+	}
+
+	/// Returns the fill coin id recorded as spending `leaf_id`, if any.
+	pub fn fill_spent_by(&self, leaf_id: &str) -> Result<Option<String>, Error> {
+		self.conn.query_row(
+			"SELECT by_leaf_id FROM fill_spent WHERE spent_leaf_id = ?1",
+			params![leaf_id],
+			|r| r.get::<_, String>(0),
+		).optional().map_err(db)
+	}
+
+	/// Whether fill coin `by_leaf_id` has already been indexed in `fill_indexed`
+	/// or `fill_spent`.
+	pub fn has_fill_spends_by(&self, by_leaf_id: &str) -> Result<bool, Error> {
+		self.conn.query_row(
+			"SELECT 1 FROM fill_indexed WHERE by_leaf_id = ?1 \
+			 UNION ALL \
+			 SELECT 1 FROM fill_spent WHERE by_leaf_id = ?1 \
+			 LIMIT 1",
+			params![by_leaf_id],
+			|_| Ok(()),
+		).optional().map(|r| r.is_some()).map_err(db)
+	}
+
 	/// When nonce `nonce` was stored, in seconds since the epoch.
 	pub fn nonce_created_at(&self, nonce: &[u8; 32]) -> Result<Option<i64>, Error> {
 		self.conn.query_row("SELECT created_at FROM nonce WHERE nonce = ?1", params![&nonce[..]], |r| r.get::<_, i64>(0))
@@ -617,13 +846,14 @@ impl Store {
 		Ok(())
 	}
 
-	/// The coin a resting order's nonce names now: the order resting again
-	/// after a fill, under the order's own key.
+	/// Retargets a used nonce to `leaf_id`: a resting order resting again
+	/// after a fill (`FillLeaf::Rest`), under the order's own key, once the
+	/// caller has verified the fill spends its predecessor coin.
 	pub fn move_nonce(&self, nonce: &[u8; 32], leaf_id: &str) -> Result<(), Error> {
-		let n = self.conn.execute("UPDATE nonce SET leaf_id = ?2 WHERE nonce = ?1 AND state = 'used' AND purpose = 'resting order'",
+		let n = self.conn.execute("UPDATE nonce SET leaf_id = ?2 WHERE nonce = ?1 AND state = 'used'",
 			params![&nonce[..], leaf_id]).map_err(db)?;
 		if n != 1 {
-			return Err(Error::Refused(format!("the owner nonce {} is no resting order's", super::chain::hex(nonce))));
+			return Err(Error::Refused(format!("the owner nonce {} is not in use", super::chain::hex(nonce))));
 		}
 		Ok(())
 	}
@@ -687,6 +917,36 @@ impl Store {
 	pub fn coin(&self, leaf_id: &str) -> Result<Option<CoinRow>, Error> {
 		self.conn.query_row(&format!("SELECT {} FROM coin WHERE leaf_id = ?1", Self::COIN_COLS), params![leaf_id], Self::coin_row)
 			.optional().map_err(db)
+	}
+
+	/// The ids of every coin held, in any state.
+	pub fn coin_ids(&self) -> Result<BTreeSet<String>, Error> {
+		let mut st = self.conn.prepare("SELECT leaf_id FROM coin").map_err(db)?;
+		let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(db)?.collect::<Result<BTreeSet<_>, _>>().map_err(db)?;
+		Ok(rows)
+	}
+
+	/// The ids of the coins the store took (or wrote again) after the one of
+	/// row `since` ([`Self::coin_row_last`]): an order the store keeps, not a
+	/// clock that can step back.
+	pub fn coin_ids_since(&self, since: i64) -> Result<BTreeSet<String>, Error> {
+		let mut st = self.conn.prepare("SELECT leaf_id FROM coin WHERE rowid > ?1").map_err(db)?;
+		let rows = st.query_map(params![since], |r| r.get::<_, String>(0)).map_err(db)?.collect::<Result<BTreeSet<_>, _>>().map_err(db)?;
+		Ok(rows)
+	}
+
+	/// The row of the coin the store took (or wrote again) last; 0 for none.
+	pub fn coin_row_last(&self) -> Result<i64, Error> {
+		self.conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM coin", [], |r| r.get(0)).map_err(db)
+	}
+
+	/// Deletes every key of `keys` in one transaction: all of them or none.
+	pub fn delete_metas(&self, keys: &[&str]) -> Result<(), Error> {
+		let tx = self.conn.unchecked_transaction().map_err(db)?;
+		for k in keys {
+			tx.execute("DELETE FROM meta WHERE key = ?1", params![k]).map_err(db)?;
+		}
+		tx.commit().map_err(db)
 	}
 
 	pub fn coin_by_salt(&self, salt: &[u8; 32]) -> Result<Option<CoinRow>, Error> {
@@ -910,6 +1170,33 @@ impl Store {
 		Ok(rows)
 	}
 
+	/// How many times a participation has entered, left or changed within
+	/// the states `refused`, `void` and `expired`, as the store's own
+	/// triggers count it (`refused_writes`): whatever writes the store, this
+	/// library, an older one or another process, moves it. What is read from
+	/// those participations alone ([`Self::refused_givens`]) stands while it
+	/// does not move.
+	pub fn refused_writes(&self) -> Result<i64, Error> {
+		self.conn.query_row("SELECT n FROM refused_writes WHERE id = 1", [], |r| r.get(0)).map_err(db)
+	}
+
+	/// The participations in `refused`, `void` or `expired`, in the order
+	/// [`Self::participations`] gives: each id, its coins given up (the JSON
+	/// list as stored) and its state, nothing else of the row.
+	pub fn refused_givens(&self) -> Result<Vec<(String, String, String)>, Error> {
+		let mut st = self.conn.prepare("SELECT id, given, state FROM participation WHERE state IN ('refused', 'void', 'expired') \
+			ORDER BY created_at").map_err(db)?;
+		let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).map_err(db)?.collect::<Result<Vec<_>, _>>().map_err(db)?;
+		Ok(rows)
+	}
+
+	/// The ids of the coins in `state`, read by the state's index (no record).
+	pub fn coin_ids_in(&self, state: &str) -> Result<BTreeSet<String>, Error> {
+		let mut st = self.conn.prepare("SELECT leaf_id FROM coin WHERE state = ?1").map_err(db)?;
+		let rows = st.query_map(params![state], |r| r.get::<_, String>(0)).map_err(db)?.collect::<Result<BTreeSet<_>, _>>().map_err(db)?;
+		Ok(rows)
+	}
+
 	// --- orders placed ---
 
 	/// Records an order placed by participation `id`: its terms (the relay's
@@ -988,6 +1275,14 @@ impl Store {
 		Ok(())
 	}
 
+	/// Resting order `id` goes on at a coin a refresh made: the owner nonce
+	/// of that coin's key, and its credit nonces after the earlier ones.
+	pub fn set_resting_keys(&self, id: &str, nonce: &[u8; 32], credit_nonces: &[String]) -> Result<(), Error> {
+		self.conn.execute("UPDATE resting_order SET nonce = ?2, credit_nonces = ?3 WHERE id = ?1",
+			params![id, &nonce[..], serde_json::to_string(credit_nonces).expect("strings")]).map_err(db)?;
+		Ok(())
+	}
+
 	/// The offboard output order `id` was paid to (`txid:vout`), and the
 	/// median time after which the wallet unlocks it itself.
 	pub fn set_order_offboard(&self, id: &str, at: &str, unlock_after: u32) -> Result<(), Error> {
@@ -1056,6 +1351,25 @@ impl Store {
 			state, note FROM forfeit WHERE state = ?1 ORDER BY created_at").map_err(db)?;
 		let rows = st.query_map(params![state], Self::forfeit_row).map_err(db)?.collect::<Result<Vec<_>, _>>().map_err(db)?;
 		Ok(rows)
+	}
+
+	/// How far the chain was searched for the forfeit's output and found
+	/// none: the height and hash of the block the search reached.
+	pub fn forfeit_searched(&self, leaf_id: &str, round: &str) -> Result<Option<(u64, String)>, Error> {
+		let v: Option<Option<String>> = self.conn.query_row("SELECT searched FROM forfeit WHERE leaf_id = ?1 AND round = ?2",
+			params![leaf_id, round], |r| r.get(0)).optional().map_err(db)?;
+		Ok(v.flatten().and_then(|s| {
+			let (h, hash) = s.split_once(' ')?;
+			Some((h.parse().ok()?, hash.to_string()))
+		}))
+	}
+
+	/// Keeps how far the chain was searched for the forfeit's output
+	/// ([`Self::forfeit_searched`]).
+	pub fn set_forfeit_searched(&self, leaf_id: &str, round: &str, height: u64, hash: &str) -> Result<(), Error> {
+		self.conn.execute("UPDATE forfeit SET searched = ?3 WHERE leaf_id = ?1 AND round = ?2",
+			params![leaf_id, round, format!("{} {}", height, hash)]).map_err(db)?;
+		Ok(())
 	}
 
 	pub fn set_forfeit_state(&self, leaf_id: &str, round: &str, state: &str, note: &str) -> Result<(), Error> {
@@ -1298,6 +1612,10 @@ impl Store {
 			},
 		}
 	}
+}
+
+fn superseded_coin_key(leaf_id: &str) -> String {
+	format!("superseded_coin_{}", leaf_id)
 }
 
 #[cfg(test)]

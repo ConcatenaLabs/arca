@@ -44,6 +44,47 @@ pub enum Error {
 	Decode { what: &'static str, error: String },
 }
 
+/// The PoS evidence in a verbose `getblockheader` response. Only legacy
+/// blocks can inherit evidence from descendants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderFinality {
+	Legacy(Option<bool>),
+	Explicit { finalized: bool, anchor_depth: Option<i64> },
+}
+
+impl HeaderFinality {
+	pub fn from_header(v: &Json) -> Self {
+		if v["posfinal"].is_null() {
+			return Self::Legacy(v["poscertified"].as_bool());
+		}
+		let anchor_depth = v["anchordepth"].as_i64().filter(|&d| d >= 1);
+		let finalized = v["posfinal"].as_bool() == Some(true)
+			&& v["anchorstatus"].as_str() == Some("standing")
+			&& v["unresolvedconflict"].as_bool() == Some(false)
+			&& v["chain_operational"].as_bool() == Some(true)
+			&& anchor_depth.is_some();
+		Self::Explicit { finalized, anchor_depth }
+	}
+
+	/// This block's own verdict, before checking anchor burial.
+	pub fn certified(self) -> Option<bool> {
+		match self {
+			Self::Legacy(certified) => certified,
+			Self::Explicit { finalized, .. } => Some(finalized),
+		}
+	}
+
+	/// A reported depth can only lower the local count. An explicit header
+	/// requires a positive integer depth, even at a release threshold of zero.
+	pub fn depth(self, local: u64) -> Option<u64> {
+		match self {
+			Self::Explicit { anchor_depth: Some(d), .. } if d >= 1 => Some(local.min(d as u64)),
+			Self::Explicit { .. } => None,
+			Self::Legacy(_) => Some(local),
+		}
+	}
+}
+
 /// The part of `getblockchaininfo` the protocol uses.
 #[derive(Debug, Clone, Deserialize)]
 pub struct BlockchainInfo {
@@ -281,5 +322,44 @@ impl Client {
 		let hexes: Vec<String> = txs.iter().map(|tx| serialize(*tx).to_hex()).collect();
 		let v: Json = self.call("generateblock", &[json!(output), json!(hexes)])?;
 		serde_json::from_value(v["hash"].clone()).map_err(|e| Error::Json(e.to_string()))
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	#[test]
+	fn explicit_finality_requires_positive_integer_depth() {
+		let mut header = json!({"posfinal": true, "anchorstatus": "standing",
+			"unresolvedconflict": false, "chain_operational": true});
+		for depth in [None, Some(Json::Null), Some(json!("1")), Some(json!(true)),
+			Some(json!(1.0)), Some(json!(1.5)), Some(json!(0)), Some(json!(-1))] {
+			if let Some(depth) = &depth {
+				header["anchordepth"] = depth.clone();
+			} else {
+				header.as_object_mut().unwrap().remove("anchordepth");
+			}
+			let proof = HeaderFinality::from_header(&header);
+			assert_eq!(proof, HeaderFinality::Explicit { finalized: false, anchor_depth: None }, "{depth:?}");
+			assert_eq!(proof.depth(0), None);
+			assert_eq!(proof.depth(3), None);
+		}
+		for d in [1, 2] {
+			header["anchordepth"] = json!(d);
+			let proof = HeaderFinality::from_header(&header);
+			assert_eq!(proof, HeaderFinality::Explicit { finalized: true, anchor_depth: Some(d) });
+			assert_eq!(proof.depth(0), Some(0));
+			assert_eq!(proof.depth(3), Some(d as u64));
+		}
+	}
+
+	#[test]
+	fn invalid_explicit_depth_is_unavailable_even_at_zero() {
+		for anchor_depth in [None, Some(0), Some(-1)] {
+			let proof = HeaderFinality::Explicit { finalized: true, anchor_depth };
+			assert_eq!(proof.depth(0), None);
+			assert_eq!(proof.depth(3), None);
+		}
 	}
 }

@@ -40,12 +40,40 @@
 //! operator refuses others), through checkpoints into the credit, the
 //! remainder, a leaf of what it takes and its change.
 //!
+//! **Depth.** Each fill puts what rests one reassignment deeper, and the
+//! operator co-signs nothing past its depth limit (`info.depth_limit`). A
+//! cancel is one reassignment more, so a part fill is offered and co-signed
+//! only while what rests stays short of the limit: once it would land there,
+//! a taker is offered the whole remainder, never a part, and the order can
+//! always be cancelled.
+//!
+//! **Refresh.** [`Wallet::order_refresh_resting`] gives the order a fresh
+//! coin in the operator's next round and keeps it: a participation gives up
+//! the coin it rests at (and, for the round's fee, another coin of the asset
+//! it sells, so the order keeps its whole amount) for an `order-3` leaf of
+//! the same order (the same landed terms, so the same pair, rate, lot,
+//! expiry and landing, and the same amount) under a new leaf key and four new
+//! credit keys. Once the round is final `sync` publishes the new coin, and the
+//! operator, which sees the participation gave up the order's coin, has the
+//! order go on there under the same id: a round's leaf again, four fills
+//! ahead of it. A round that never runs gives the coin back, and the order
+//! rests where it was. A round that leaves the chain for good after the
+//! forfeit was handed over leaves the order `lost`: the operator co-signs
+//! nothing of it any more, and its value is whole in the coin the refresh
+//! gave up, which comes home by its exit; the wallet names that coin. A maker's upkeep refreshes an order whose coin is
+//! within two reassignments of the limit, or whose credit keys are used.
+//!
 //! **Cancel and home.** The maker cancels by spending the order's current
 //! coin into a leaf of its own ([`Wallet::order_cancel_resting`]). An order's
-//! coin is never paid on, refreshed by default or planned otherwise. Brought
-//! on the chain (`exit`), it comes home by its landing: after its exit delay
-//! the whole of it becomes SeqDEX's own order for the same terms, which any
-//! taker fills on the chain.
+//! coin is never paid on, nor refreshed but by naming it: a named refresh
+//! ([`Wallet::order_refresh_resting`]) keeps the order, a plain refresh of
+//! the coin (`refresh --leaf <coin>`) cancels it into a leaf of the wallet's
+//! own, paying the round's fee from the coin. That is the way out for an
+//! order at the depth limit whose kept refresh finds no other coin for its
+//! fee: the operator co-signs no cancel of it out of a round there.
+//! Brought on the chain (`exit`), it comes home by its landing: after its
+//! exit delay the whole of it becomes SeqDEX's own order for the same terms,
+//! which any taker fills on the chain.
 
 use std::collections::BTreeSet;
 use std::str::FromStr;
@@ -95,6 +123,41 @@ const PENDING_FILLS: &str = "resting_fills_pending";
 /// The meta key of the wallet's order coins whose delegation into the fill
 /// that spent them is done.
 const FILLS_DELEGATED: &str = "resting_fills_delegated";
+
+/// The meta key of the refreshes of resting orders under way: for each
+/// order (its row's id), the participation that refreshes it, the coin it
+/// gives up, and the new coin's leaf nonce and credit nonces.
+const REFRESHES: &str = "resting_refreshes";
+
+/// How close to the operator's depth limit an order's coin may come before a
+/// maker's upkeep refreshes it: two reassignments, as for its other coins.
+pub const REFRESH_WITHIN_HOPS: usize = 2;
+
+/// Whether a resting order at a coin `hops` reassignments from a round,
+/// with `fills_left` fills before its credit keys are used, is due for a
+/// refresh: within [`REFRESH_WITHIN_HOPS`] of the operator's `depth_limit`,
+/// or with no fill left.
+pub fn order_refresh_due(hops: usize, fills_left: usize, depth_limit: Option<usize>) -> bool {
+	fills_left == 0 || depth_limit.is_some_and(|l| hops + REFRESH_WITHIN_HOPS >= l)
+}
+
+/// Whether a fill that leaves part of an order resting, made from the order
+/// coin `order_hops` deep with taker coins at most `taker_hops` deep, keeps
+/// what rests short of the operator's `depth_limit`, so it can still be
+/// cancelled: the operator co-signs a part fill only then.
+pub fn part_fill_allowed(order_hops: usize, taker_hops: usize, depth_limit: Option<usize>) -> bool {
+	depth_limit.is_none_or(|l| 1 + order_hops.max(taker_hops) < l)
+}
+
+/// A refresh of a resting order the wallet would make.
+struct OrderRefresh {
+	row: RestingRow,
+	order_coin: In,
+	policy: OrderPolicy,
+	others: Vec<In>,
+	fee: u64,
+	change: u64,
+}
 
 /// What a maker asks: rest `amount` of `sell` for `want`, `rate_num` atoms of
 /// `want` for every `rate_den` atoms of `sell` (each fill's price rounded
@@ -319,12 +382,12 @@ impl Wallet {
 		}
 		// The order's leaf key, its four credit keys, and the order key its
 		// landed order pays and refunds to.
-		let nonce = random32();
+		let nonce = self.keys.owner_nonce()?;
 		let owner = self.keys.leaf_xonly(&nonce)?;
 		let mut credit_nonces = [[0u8; 32]; CREDIT_KEYS];
 		let mut credits = [[0u8; 32]; CREDIT_KEYS];
 		for i in 0..CREDIT_KEYS {
-			credit_nonces[i] = random32();
+			credit_nonces[i] = self.keys.owner_nonce()?;
 			credits[i] = self.keys.leaf_xonly(&credit_nonces[i])?.serialize();
 		}
 		let index = self.store.take_index(ORDERS)?;
@@ -404,6 +467,17 @@ impl Wallet {
 	pub(crate) fn progress_resting(&mut self) -> Result<Vec<Value>, Error> {
 		let mut out = vec![];
 		for r in self.store.restings()? {
+			match self.slice_item(&r.id) {
+				super::slice::Item::Go => {},
+				super::slice::Item::Skip => continue,
+				super::slice::Item::Stop => break,
+			}
+			if r.state == "refreshing" {
+				if let Some(v) = self.progress_refresh(&r)? {
+					out.push(v);
+				}
+				continue;
+			}
 			if r.state != "participating" {
 				continue;
 			}
@@ -483,13 +557,14 @@ impl Wallet {
 	/// `order_record`) into the fill that made `made`.
 	fn delegate_fill(&self, order_record: &CoinRecord, made: &arca_covenant::ValidCoin, order_coin: &str) -> Result<Value, Error> {
 		use arca_covenant::transfer::FillLeaf;
+		self.witnessed_now()?;
 		let t = self.server.post("order_fill_delegation_terms", &json!({"order_coin": order_coin}))?;
 		if t["delegated"] == true {
 			return Ok(json!({"order_coin": order_coin, "delegated": true}));
 		}
 		let mut takers = vec![];
 		for l in t["takers"].as_array().into_iter().flatten() {
-			takers.push(NewLeaf {
+			takers.push(NewLeaf { lock: None,
 				v2: false, htlc: None, landing: None,
 				owner: parse_key(&l["owner"], "a taker's leaf")?,
 				owner_nonce: unhex32(l["owner_nonce"].as_str().unwrap_or(""))?,
@@ -512,7 +587,7 @@ impl Wallet {
 		if key.x_only_public_key().0 != d.from {
 			return Err(Error::Keys(format!("the wallet's key for order coin {} is not the coin's", order_coin)));
 		}
-		let a = self.server.post("order_fill_delegation", &json!({"order_coin": order_coin,
+		let a = self.hand_over("order_fill_delegation", &json!({"order_coin": order_coin,
 			"signature": hex(sign(&key, &d.message().digest).as_ref())}))?;
 		Ok(json!({"order_coin": order_coin, "delegated": true, "kept": a["kept"]}))
 	}
@@ -521,15 +596,17 @@ impl Wallet {
 	fn publish_resting(&self, r: &RestingRow, leaf: &str) -> Result<Value, Error> {
 		let row = self.store.coin(leaf)?.ok_or_else(|| Error::Store(format!("coin {} is gone", leaf)))?;
 		let id = LeafId::from_str(leaf).map_err(|e| Error::Store(e.to_string()))?;
+		// The current coin's credit nonces: the last four.
 		let mut nonces = [[0u8; 32]; CREDIT_KEYS];
-		for (i, n) in r.credit_nonces.iter().enumerate().take(CREDIT_KEYS) {
+		let from = r.credit_nonces.len().saturating_sub(CREDIT_KEYS);
+		for (i, n) in r.credit_nonces.iter().skip(from).enumerate().take(CREDIT_KEYS) {
 			nonces[i] = unhex32(n)?;
 		}
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let key = self.keys.leaf(&r.nonce)?;
 		let digest = publish_digest(&self.genesis, &self.operator, &id, &nonces, &mailbox);
 		let mut body = json!({
-			"record": hex(&row.record), "credit_nonces": r.credit_nonces, "mailbox": hex(&mailbox.serialize()),
+			"record": hex(&row.record), "credit_nonces": r.credit_nonces[from..], "mailbox": hex(&mailbox.serialize()),
 			"signature": hex(sign(&key, &digest).as_ref()),
 		});
 		// The record formats this wallet reads: a taker gives a coin of the
@@ -539,7 +616,7 @@ impl Wallet {
 		if self.server_info()?.get("checkpoint_exit").is_some() {
 			body["record_formats"] = json!(arca_covenant::RECORD_FORMATS);
 		}
-		self.server.post("order_publish", &body)
+		self.hand_over("order_publish", &body)
 	}
 
 	/// How the wallet's resting orders stand, as the operator shows them, and
@@ -569,8 +646,12 @@ impl Wallet {
 			}
 			if let Some(leaf) = &r.order_leaf {
 				if let Some(s) = served.as_array().into_iter().flatten().find(|s| s["order"].as_str() == Some(leaf)) {
-					v["operator"] = json!({"state": s["state"], "coin": s["coin"], "value": s["value"], "fills_left": s["fills_left"],
-						"fills": s["fills"]});
+					let mut op = json!({"state": s["state"], "coin": s["coin"], "value": s["value"], "fills_left": s["fills_left"],
+						"fills": s["fills"], "hops": s["hops"], "whole_only": s["whole_only"], "terms": s["terms"]});
+					if let Some(exit) = s["exit_coin"].as_str() {
+						op["exit_coin"] = json!(exit);
+					}
+					v["operator"] = op;
 				}
 			}
 			let mut credits = vec![];
@@ -603,8 +684,8 @@ impl Wallet {
 		// order out of what it offers rather than show a fill that cannot go.
 		self.resting_exit(&info, &o)?;
 		let leaf = |w: &Wallet| -> Result<NewLeaf, Error> {
-			let n = random32();
-			Ok(NewLeaf { v2: false, owner: w.keys.leaf_xonly(&n)?, owner_nonce: n, creator_nonce: random32(), exit_delay: w.exit_delay(), htlc: None, landing: None })
+			let n = w.keys.owner_nonce()?;
+			Ok(NewLeaf { lock: None, v2: false, owner: w.keys.leaf_xonly(&n)?, owner_nonce: n, creator_nonce: random32(), exit_delay: w.exit_delay(), htlc: None, landing: None })
 		};
 		let (got, change_leaf) = (leaf(self)?, leaf(self)?);
 		let f = self.resting_fill_plan(&info, order, &o, amount, &got, &change_leaf)?;
@@ -664,9 +745,26 @@ impl Wallet {
 		}
 		let filled = amount.unwrap_or(oc.value);
 		let plan = policy.plan(oc.value, filled).map_err(|e| Error::Refused(e.to_string()))?;
+		// A fill that leaves part of the order resting must leave it short of
+		// the operator's depth limit, where its maker can still cancel it:
+		// once the order's coin is that deep, only the whole remainder is
+		// offered.
+		let limit = super::pay::depth_limit(info);
+		let partial = plan.rest.is_some();
+		if limit.is_some_and(|l| oc.hops + 1 > l) {
+			return Err(Error::Refused(format!("order {} rests at a coin {} reassignments from a round, at the operator's depth limit of {}: \
+				the operator co-signs no fill of it until its maker refreshes it", order, oc.hops, limit.unwrap_or(0))));
+		}
+		// The operator says so of the order too (`whole_only` in its state
+		// view), whatever the library counts: its word is the one it co-signs by.
+		if partial && (o["whole_only"].as_bool() == Some(true) || !part_fill_allowed(oc.hops, 0, limit)) {
+			return Err(Error::Refused(format!("order {} rests at a coin {} reassignments from a round: a fill of part of it would leave the \
+				rest at the operator's depth limit of {}, where its maker could no longer cancel it, so the operator takes only a fill of the \
+				whole remainder, {} (fill it without an amount), until its maker refreshes it", order, oc.hops, limit.unwrap_or(0), oc.value)));
+		}
 		let asset_b = policy.terms().asset_b;
 		let price = plan.credit.value;
-		let m = Margins::of(info, asset_b)?;
+		let m = self.margins(info, asset_b)?;
 		let min = Self::min_leaf(info, asset_b)?;
 		Self::min_leaf(info, asset_a)?;
 		// The coins: of the asset the order is paid in, expiring no earlier
@@ -677,44 +775,30 @@ impl Wallet {
 		// A coin given up in a refresh that waits is taken back first when
 		// the live coins fall short.
 		self.free_when_short(asset_b, price)?;
-		let mut chosen: Vec<In> = vec![];
-		let mut kept = 0u64;
-		let mut done = None;
-		// An order an older build published names no format it reads: its
-		// maker reads no coin record of the newer format.
-		let maker_reads = Self::reads_exit_format(&json!({"reads": o["maker_reads"]}));
-		let mut unread = 0u64;
-		for mut c in self.coins_to_give(asset_b, super::places::Spend::Trade)? {
-			if c.row.expiry < order_expiry {
-				continue;
-			}
-			if !maker_reads && c.row.record.first() == Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT) {
-				unread = unread.saturating_add(c.coin.value);
-				continue;
-			}
-			if chosen.len() == super::round::MAX_GIVEN {
-				return Err(Self::too_many_coins(asset_b, kept, price));
-			}
-			let cp = self.checkpoint_margin_of(&c.coin, &m)?;
-			let Some(v) = c.coin.value.checked_sub(cp).filter(|v| *v > 0) else { continue };
-			c.checkpoint_value = v;
-			kept = kept.saturating_add(v);
-			chosen.push(c);
-			let outs = fill_outputs(&plan, &policy, (got, filled), Some((change_leaf, asset_b, 1)), self);
-			let fee = fill_margin(&oc, &plan, &chosen, &outs, &m)?;
-			let need = price.saturating_add(fee);
-			if let Some(change) = kept.checked_sub(need).filter(|c| *c == 0 || *c >= min) {
-				done = Some((fee, change));
-				break;
-			}
-		}
+		let pool = self.coins_to_give(asset_b, super::places::Spend::Trade)?;
+		let select = |maker_reads: bool| -> Result<_, Error> {
+			select_fill(&pool, maker_reads, asset_b, price, min, order_expiry, oc.hops, partial, limit,
+				|coin| self.checkpoint_margin_of(coin, &m),
+				|chosen| {
+					let outs = fill_outputs(&plan, &policy, (got, filled), Some((change_leaf, asset_b, 1)), self);
+					fill_margin(&oc, &plan, chosen, &outs, &m)
+				})
+		};
+		let (chosen, kept, done, unread, too_deep) = select(Self::reads_exit_format(&json!({"reads": o["maker_reads"]})))?;
 		let Some((fee, change)) = done else {
+			if too_deep > 0 && partial && kept.saturating_add(too_deep) > price {
+				return Err(Error::Refused(format!("the wallet's coins of asset {} that would pay this part fill are so many reassignments \
+					from a round that the rest of order {} would land at the operator's depth limit of {}, where its maker could no longer \
+					cancel it: fill the whole remainder, {}, or refresh those coins in a round first", asset_b, order, limit.unwrap_or(0),
+					oc.value)));
+			}
 			// Coins enough, but of a format the order's maker cannot read:
 			// say so, as a payment or a swap with an older build does.
-			if unread > 0 && kept.saturating_add(unread) > price {
-				return Err(Error::Refused(format!("the order's maker runs an older build, which reads no coin whose past holds a checkpoint \
-					with its owner's exit, and the wallet's coins of asset {} that would pay this fill of {} are such coins: they pay it \
-					once a round refreshes them (refresh-received), or once the maker updates; nothing was signed", asset_b, filled)));
+			if unread > 0 {
+				let covers = select(true)?.2.is_some();
+				if let Some(reason) = older_maker_refusal(asset_b, filled, covers) {
+					return Err(reason);
+				}
 			}
 			// Coins a round must refresh or make final first (the fill pays out
 			// of round, so the operator's depth limit counts too): said so,
@@ -770,7 +854,7 @@ impl Wallet {
 		// complete then gives them back (`arca_covenant::checkpoint`). The
 		// maker's order coin is spent only if the fill confirms.
 		let checkpoint_exit = self.resting_exit(&info, &o)?;
-		let tplan = TransferPlan { checkpoint_exit, inputs: chosen.iter().map(|c| (c.coin.clone(), c.checkpoint_value)).collect(), outputs: outputs.clone() };
+		let tplan = TransferPlan { locks: vec![], checkpoint_exit, inputs: chosen.iter().map(|c| (c.coin.clone(), c.checkpoint_value)).collect(), outputs: outputs.clone() };
 		// The fill spends the order's coin at input 0 and the checkpoints
 		// after it: a vtxo-2 checkpoint's pair names them all, its own index
 		// one past its place among the checkpoints (`fill_tx`).
@@ -833,7 +917,7 @@ impl Wallet {
 			let left: Vec<Value> = pending.into_iter().filter(|p| p["body"] != *body).collect();
 			w.store.set_meta(PENDING_FILLS, &Value::Array(left).to_string())
 		};
-		match self.server.post("order_fill", body) {
+		match self.hand_over("order_fill", body) {
 			Ok(done) => {
 				// Each coin's record carries the fill, the operator's
 				// signatures with it, and is checked as any coin received.
@@ -850,9 +934,14 @@ impl Wallet {
 			// Refused, and not taken: the coins are the wallet's again, and
 			// the refusal is kept once, beside the others.
 			Err(e @ Error::Server { .. }) => {
+				let swap_held = self.accepted_swap_coins()?;
 				self.store.atomically(|s| {
 					for l in given {
-						s.set_coin_state(l, "live", "")?;
+						if let Some(sid) = swap_held.get(l) {
+							s.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+						} else {
+							s.set_coin_state(l, "live", "")?;
+						}
 					}
 					s.refused(&format!("a fill of resting order {}", body["order"].as_str().unwrap_or("")), &e.to_string())
 				})?;
@@ -863,11 +952,10 @@ impl Wallet {
 				// refused transfer, the wallet reads what the other stores did
 				// now rather than at its next catch-up, so it stops counting the
 				// coin and holds what replaced it (arca #839).
+				// Held out of every spend until a catch-up settles it.
 				if let Error::Server { code, message, .. } = &e {
-					if code == "double_spend" && super::pay::leaf_named(message).is_some_and(|l| given.contains(&l)) {
-						if let Err(c) = self.catch_up() {
-							self.store.refused("the catch-up after a coin spent elsewhere", &c.to_string())?;
-						}
+					if let Some(l) = super::pay::leaf_named(message).filter(|l| code == "double_spend" && given.contains(l)) {
+						self.caught_up_after_spent(&l)?;
 					}
 				}
 				Err(e)
@@ -883,6 +971,14 @@ impl Wallet {
 		let mut out = vec![];
 		for p in pending {
 			let given: Vec<String> = p["given"].as_array().into_iter().flatten().filter_map(|g| g.as_str().map(String::from)).collect();
+			// The fill carries the wallet's signatures: its post is a
+			// hand-over ([`Wallet::hand_over`]), on a witness asked anew;
+			// checked here as well, so a fill while no witness succeeds is
+			// said to stand, left to the next sync.
+			if let Err(e) = self.witnessed_now() {
+				out.push(json!({"fill_of": p["body"]["order"], "answer": {"state": "sent", "error": e.to_string()}}));
+				continue;
+			}
 			match self.send_fill(&p["body"], &given) {
 				Ok(v) => out.push(json!({"fill_of": p["body"]["order"], "answer": v})),
 				Err(e) => out.push(json!({"fill_of": p["body"]["order"], "refused": e.to_string()})),
@@ -896,13 +992,315 @@ impl Wallet {
 	fn resting_to_cancel(&self, order: &str) -> Result<(RestingRow, CoinRow), Error> {
 		let r = self.store.restings()?.into_iter().find(|r| r.order_leaf.as_deref() == Some(order) || r.id == order)
 			.ok_or_else(|| Error::Refused(format!("the wallet rested no order {}", order)))?;
-		let leaf = self.store.nonce(&r.nonce)?.and_then(|n| n.leaf_id)
-			.ok_or_else(|| Error::Refused(format!("order {} has no coin yet: its round has not made it", order)))?;
-		let row = self.store.coin(&leaf)?.ok_or_else(|| Error::Store(format!("coin {} is gone", leaf)))?;
+		let leaf = self.store.nonce(&r.nonce)?.and_then(|n| n.leaf_id);
+		let row = match &leaf {
+			Some(l) => self.store.coin(l)?,
+			None => None,
+		};
+		// When the round of its refresh left the chain for good, the operator
+		// says which coin brings it home (whatever the wallet's own record of
+		// the refresh says yet); a read that fails leaves the operator to
+		// refuse what it cannot co-sign.
+		if let Ok(Some(exit)) = self.lost_exit(&r) {
+			return Err(self.lost_refusal(order, &exit));
+		}
+		let leaf = leaf.ok_or_else(|| Error::Refused(format!("order {} has no coin yet: its round has not made it", order)))?;
+		let row = row.ok_or_else(|| Error::Store(format!("coin {} is gone", leaf)))?;
+		if r.state == "refreshing" {
+			return Err(Error::Refused(format!("order {} is being refreshed in a round (its coin {} is given up for a fresh coin of the same \
+				order): once the round is final, sync publishes the new coin and the order rests there", order, leaf)));
+		}
 		if row.state != "live" || !is_order_coin(&row) {
 			return Err(Error::Refused(format!("order {} rests at coin {}, which is {}: nothing rests to cancel", order, leaf, row.state)));
 		}
 		Ok((r, row))
+	}
+
+	/// The coin whose exit brings the wallet's order `r` home whole, when the
+	/// operator says the order is `lost`: the round of its refresh left the
+	/// chain for good, and the operator co-signs nothing of it any more.
+	fn lost_exit(&self, r: &RestingRow) -> Result<Option<String>, Error> {
+		let Some(order) = &r.order_leaf else { return Ok(None) };
+		let st = self.server.post("order_state", &json!({"orders": [order]}))?;
+		let o = st["orders"].as_array().and_then(|a| a.first()).cloned().unwrap_or(Value::Null);
+		Ok((o["state"] == "lost").then(|| o["exit_coin"].as_str().map(String::from)).flatten())
+	}
+
+	/// The refusal of anything but the exit for a lost order `order`, whose
+	/// value is whole in coin `exit`.
+	fn lost_refusal(&self, order: &str, exit: &str) -> Error {
+		Error::Refused(self.lost_words(order, exit))
+	}
+
+	/// What the wallet says of a lost order `order`, whose value is whole in
+	/// coin `exit`.
+	fn lost_words(&self, order: &str, exit: &str) -> String {
+		self.spelling.say(&format!("order {} is lost: the round of its refresh left the chain for good, so the operator \
+			co-signs nothing of it any more. Its value is whole in coin {}: take that coin home with {{exit}}, and it lands as SeqDEX's \
+			order for the same terms; nothing is lost", order, exit))
+	}
+
+	/// What refreshing the wallet's resting order `order` in the operator's
+	/// next round would cost, before anything is signed: the coin it rests
+	/// at and what it holds (which the order keeps whole), the coins given up
+	/// with it for the round's fee, the fee and the change. Refuses what
+	/// [`Self::order_refresh_resting`] refuses for the same reason.
+	pub fn order_refresh_resting_quote(&mut self, order: &str, max_fee_ppm: Option<u64>) -> Result<Value, Error> {
+		let _quote = self.quoting();
+		let info = self.server_info()?;
+		let q = self.order_refresh_plan(&info, order, max_fee_ppm).map(|(q, _)| q);
+		self.quoted(q)
+	}
+
+	fn order_refresh_plan(&mut self, info: &Value, order: &str, max_fee_ppm: Option<u64>) -> Result<(Value, OrderRefresh), Error> {
+		if info["fills"]["refresh_keeps_order"].as_bool() != Some(true) {
+			return Err(Error::Refused(format!("the operator does not keep a resting order through a refresh (an older operator): cancel \
+				order {} instead, and rest it again", order)));
+		}
+		let (r, row) = self.resting_to_cancel(order)?;
+		let (record, held) = self.held(&row)?;
+		if !held.all_final() {
+			return Err(Error::Refused(format!("order {}'s coin {} is not final: {}", order, row.leaf_id, held.waiting())));
+		}
+		let oc = held.valid.clone();
+		let policy = oc.leaf.order_policy().ok_or_else(|| Error::Refused(format!("coin {} is no order's", row.leaf_id)))?;
+		if policy.landed.version != arca_covenant::order::SeqdexVersion::V2 {
+			return Err(Error::Refused(format!("order {} rests as order-2, which no round makes any more: cancel it and rest it again", order)));
+		}
+		let a = policy.terms().asset_a;
+		let now = self.now()?.to_consensus_u32();
+		if let Some(b) = self.board_expiry(&record, &held.bases)? {
+			if now as u64 + arca_covenant::WalletPolicy::EXIT_DEADLINE as u64 >= b as u64 {
+				return Err(Error::Refused(format!("order {}'s coin rests on a board whose service ends at median time {}: the operator takes \
+					it into a refresh only until its exit deadline, three days before; cancel the order or bring it home", order, b)));
+			}
+		}
+		let schedule = schedule_of(info, a);
+		let order_fee = refresh_fee(&schedule, oc.value, self.service_expiry(&record, &held)?, now);
+		let min = Self::min_leaf(info, a)?;
+		let order_coin = In { lock: None, checkpoint_value: oc.value, row: row.clone(), coin: oc.clone() };
+		// The round's fee comes from other coins of the asset, so the order
+		// keeps its whole amount: the set of them that leaves the least
+		// change, as resting an order takes them.
+		let (mut others, mut fee, mut change) = (vec![], order_fee, 0u64);
+		if order_fee > 0 {
+			self.free_when_short(a, order_fee)?;
+			let coins = self.coins_to_give(a, super::places::Spend::Trade)?;
+			let mut priced: Vec<(u64, u64)> = Vec::with_capacity(coins.len());
+			for c in &coins {
+				let (rc, h) = self.held(&c.row)?;
+				priced.push((c.coin.value, refresh_fee(&schedule, c.coin.value, self.service_expiry(&rc, &h)?, now)));
+			}
+			let Some(pick) = least_change(&priced, order_fee, min, super::round::MAX_GIVEN - 1, 0) else {
+				return Err(self.refresh_fee_uncovered(info, order, &row, oc.hops, order_fee, a, min, max_fee_ppm));
+			};
+			fee = order_fee + pick.iter().map(|&i| priced[i].1).sum::<u64>();
+			change = pick.iter().map(|&i| priced[i].0).sum::<u64>() - fee;
+			let mut coins: Vec<Option<In>> = coins.into_iter().map(Some).collect();
+			others = pick.iter().map(|&i| coins[i].take().expect("each coin picked once")).collect();
+		}
+		let given_value = oc.value + others.iter().map(|c| c.coin.value).sum::<u64>();
+		let bound = max_fee_ppm.unwrap_or(DEFAULT_MAX_FEE_PPM);
+		if !fee_within(fee, given_value, bound) {
+			return Err(Error::Refused(format!("refreshing order {} costs {} of asset {}, above the wallet's bound of {} ppm of the {} it gives \
+				up (raise it with max_fee_ppm)", order, fee, a, bound, given_value)));
+		}
+		let mut gives = vec![row.leaf_id.clone()];
+		gives.extend(others.iter().map(|c| c.row.leaf_id.clone()));
+		let q = json!({
+			"order": order, "coin": row.leaf_id, "holds": oc.value.to_string(), "keeps": oc.value.to_string(),
+			"depth": oc.hops, "depth_limit": super::pay::depth_limit(info), "fills_left": policy.fills_left(),
+			"fee": {"asset": a.to_string(), "amount": fee.to_string()}, "gives": gives, "change": change.to_string(),
+		});
+		Ok((q, OrderRefresh { row: r, order_coin, policy, others, fee, change }))
+	}
+
+	/// The refusal of a refresh of the wallet's resting order `order`, at
+	/// coin `row` `hops` reassignments from a round, whose round's `fee` of
+	/// `asset` no other live coin pays with change of none or at least
+	/// `min`. Short of the operator's depth limit the order can be
+	/// cancelled (`cancel-resting`). At it the operator co-signs no cancel
+	/// out of a round (`depth_limit`), and a refresh that keeps the order
+	/// cannot take the fee from the order's own coin (the operator goes on
+	/// with the order only at a coin of the same value), so the way named is
+	/// the plain refresh of that coin alone: it pays the fee from the coin
+	/// and cancels the order into a leaf of the wallet's own, in a round.
+	/// It is checked as that refresh checks it ([`Self::refresh_quote`]),
+	/// and when it cannot go either the refusal says why.
+	#[allow(clippy::too_many_arguments)]
+	fn refresh_fee_uncovered(&self, info: &Value, order: &str, row: &CoinRow, hops: usize, fee: u64, asset: AssetId, min: u64,
+		max_fee_ppm: Option<u64>) -> Error
+	{
+		let short = format!("refreshing order {} costs a round's fee of {} of asset {}, which the wallet pays from another coin of the asset \
+			so the order keeps its whole amount, and its live coins of the asset hold none that pays it with change of none or at least {}",
+			order, fee, asset, min);
+		// The operator co-signs no spend out of a round whose new coin would
+		// lie past its limit, as a cancel's would from a coin at it.
+		let Some(limit) = super::pay::depth_limit(info).filter(|l| hops >= *l) else {
+			return Error::Refused(format!("{}: receive some, or cancel the order (cancel-resting)", short));
+		};
+		let at = format!("the order's coin {} rests {} reassignments from a round, {} the operator's depth limit of {}, so the operator \
+			co-signs no cancel of it out of a round", row.leaf_id, hops, if hops == limit { "at" } else { "past" }, limit);
+		match self.refresh_quote_rows(vec![row.clone()], max_fee_ppm, false) {
+			Ok(q) => {
+				let paid = q.coins().first().and_then(|c| c["fee"].as_str()).unwrap_or("0").to_string();
+				let after = q.after(&asset).unwrap_or(0);
+				Error::Refused(format!("{}; {}: receive some, or cancel the order in the operator's next round with {}, which gives up \
+					that coin alone, pays the round's fee of {} from it and leaves the wallet a leaf of its own of {}", short, at,
+					self.spelling.refresh_of(&row.leaf_id, max_fee_ppm), paid, after))
+			},
+			Err(e) => Error::Refused(format!("{}; {}, and a refresh of that coin alone in the operator's next round, which would cancel \
+				the order into a leaf of the wallet's own, is refused too ({}): receive some", short, at, e)),
+		}
+	}
+
+	/// Refreshes the wallet's resting order `order` in the operator's next
+	/// round and keeps it (see the [module documentation](self)): the same
+	/// id, terms and amount at a fresh coin, a round's leaf, four fills
+	/// ahead of it. With `shown` (an [`Self::order_refresh_resting_quote`]'s
+	/// answer), only for the coins and the fee it showed. `sync` completes
+	/// the participation and publishes the new coin.
+	pub fn order_refresh_resting(&mut self, order: &str, max_fee_ppm: Option<u64>, shown: Option<&Value>) -> Result<Value, Error> {
+		self.witnessed_now()?;
+		let info = self.server_info()?;
+		let (quote, plan) = self.order_refresh_plan(&info, order, max_fee_ppm)?;
+		if let Some(s) = shown {
+			for k in ["coin", "fee", "gives"] {
+				if s[k] != quote[k] {
+					return Err(Error::Refused(format!("the refresh's {} changed since it was shown: it is now {}", k, quote[k])));
+				}
+			}
+		}
+		let OrderRefresh { row: r, order_coin, policy, others, fee, change } = plan;
+		let a = policy.terms().asset_a;
+		// The new coin's leaf key and credit keys; its landed order is the
+		// order's own, unchanged.
+		let nonce = self.keys.owner_nonce()?;
+		let owner = self.keys.leaf_xonly(&nonce)?;
+		let mut credit_nonces = [[0u8; 32]; CREDIT_KEYS];
+		let mut credits = [[0u8; 32]; CREDIT_KEYS];
+		for i in 0..CREDIT_KEYS {
+			credit_nonces[i] = self.keys.owner_nonce()?;
+			credits[i] = self.keys.leaf_xonly(&credit_nonces[i])?.serialize();
+		}
+		let terms = OrderLeafTerms { landed: policy.landed, credits };
+		terms.check(a, &owner, &self.operator).map_err(|e| Error::Refused(e.to_string()))?;
+		self.store.put_nonce(&nonce, &owner.serialize(), "resting order")?;
+		for (i, n) in credit_nonces.iter().enumerate() {
+			self.store.put_nonce(n, &credits[i], "order credit")?;
+		}
+		let terms_json = order_terms_json(&terms);
+		let value = order_coin.coin.value;
+		let mut wanted = vec![Wanted::Leaf { asset: a, value, template: Template::Order3, owner, owner_nonce: nonce,
+			exit_delay: self.exit_delay(), order: Some(terms), landing: None, channel: None }];
+		let mut wanted_json = vec![json!({"nonce": hex(&nonce), "asset": a.to_string(), "value": value.to_string(), "order": terms_json})];
+		if change > 0 {
+			let (w, entry) = self.change_wanted(&info, a, change, "order refresh change")?;
+			wanted.push(w);
+			wanted_json.push(entry);
+		}
+		let fees = vec![(a, fee)];
+		let coins: Vec<&In> = std::iter::once(&order_coin).chain(others.iter()).collect();
+		let ids: Vec<LeafId> = coins.iter().map(|c| c.coin.id).collect();
+		let id = participation_id(&self.genesis, &self.operator, &ids, &wanted, &fees, None);
+		let mut inputs = vec![];
+		for c in &coins {
+			let k = self.coin_key(&c.row.owner_nonce)?;
+			inputs.push(json!({"leaf_id": c.row.leaf_id, "attestation": hex(sign(&k, &id).as_ref())}));
+		}
+		let mut outputs = vec![];
+		for w in &wanted {
+			let mut j = w.json();
+			if let Wanted::Leaf { owner_nonce, .. } = w {
+				let k = self.keys.leaf(owner_nonce)?;
+				j["leaf"]["key_proof"] = json!(hex(sign(&k, &key_proof_digest(&id)).as_ref()));
+				let (mailbox, proof) = self.binding(&k)?;
+				j["leaf"]["mailbox"] = json!(mailbox);
+				j["leaf"]["mailbox_proof"] = json!(proof);
+			}
+			outputs.push(j);
+		}
+		let body = json!({"inputs": inputs, "outputs": outputs,
+			"fees": fees.iter().map(|(a, v)| json!({"asset": a.to_string(), "amount": v.to_string()})).collect::<Vec<_>>()});
+		let pid = hex(&id);
+		let given: Vec<String> = coins.iter().map(|c| c.row.leaf_id.clone()).collect();
+		let pending = json!({"participation": pid, "from": order_coin.row.leaf_id, "nonce": hex(&nonce),
+			"credit_nonces": credit_nonces.iter().map(|n| hex(n)).collect::<Vec<_>>()});
+		self.store.atomically(|s| {
+			s.put_participation(&pid, &body.to_string(), &serde_json::to_string(&given).expect("strings"),
+				&Value::Array(wanted_json.clone()).to_string())?;
+			for l in &given {
+				s.set_coin_state(l, "given", &format!("refresh of resting order {}", order))?;
+			}
+			let mut all: serde_json::Map<String, Value> = s.meta(REFRESHES)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+			all.insert(r.id.clone(), pending.clone());
+			s.set_meta(REFRESHES, &Value::Object(all).to_string())?;
+			s.set_resting(&r.id, None, "refreshing")
+		})?;
+		let answer = self.submit_participation_body(&pid, &body, &given)?;
+		Ok(json!({"order": order, "state": "refreshing", "participation": pid, "answer_state": answer["state"], "coin": quote["coin"],
+			"keeps": value.to_string(), "fee": quote["fee"], "gives": given, "change": change.to_string(),
+			"note": self.spelling.say("refreshing: once the operator's round makes the order's new coin and is final, {sync} hands over the \
+				forfeits and publishes it; the order then rests there under the same id")}))
+	}
+
+	/// Moves the refresh of resting order `r` on as far as `sync` takes it:
+	/// once its participation is released and the wallet holds the new coin,
+	/// publishes it, and the order goes on there; a participation that ended
+	/// without its round leaves the order resting where it was.
+	fn progress_refresh(&mut self, r: &RestingRow) -> Result<Option<Value>, Error> {
+		let mut all: serde_json::Map<String, Value> = self.store.meta(REFRESHES)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+		let Some(x) = all.get(&r.id).cloned() else {
+			self.store.set_resting(&r.id, None, "published")?;
+			return Ok(None);
+		};
+		let pid = x["participation"].as_str().unwrap_or("").to_string();
+		let order = r.order_leaf.clone().unwrap_or_else(|| r.id.clone());
+		let state = self.store.participation(&pid)?.map(|p| p.4).unwrap_or_else(|| "gone".into());
+		match state.as_str() {
+			"released" => {},
+			"submitting" | "pending" | "issued" | "forfeiting" => return Ok(None),
+			other => {
+				// A round that never ran gives the coin back, and the order
+				// rests where it was; one that left the chain for good after
+				// the forfeit was handed over keeps it, and the order is lost,
+				// its value whole in that coin, which comes home by its exit.
+				let exit = self.lost_exit(r)?;
+				all.remove(&r.id);
+				self.store.atomically(|s| {
+					s.set_meta(REFRESHES, &Value::Object(all.clone()).to_string())?;
+					s.set_resting(&r.id, None, if exit.is_some() { "lost" } else { "published" })
+				})?;
+				if let Some(exit) = exit {
+					return Ok(Some(json!({"order": order, "state": "lost", "refreshed": false, "exit_coin": exit,
+						"note": self.lost_words(&order, &exit)})));
+				}
+				return Ok(Some(json!({"order": order, "state": "resting", "refreshed": false, "note": format!("its refresh's participation \
+					is {}: the order rests at its coin {} as before", other, x["from"].as_str().unwrap_or(""))})));
+			},
+		}
+		let nonce = unhex32(x["nonce"].as_str().unwrap_or(""))?;
+		let Some(leaf) = self.store.nonce(&nonce)?.and_then(|n| n.leaf_id) else { return Ok(None) };
+		let fresh: Vec<String> = x["credit_nonces"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(String::from)).collect();
+		let mut credit_nonces = r.credit_nonces.clone();
+		credit_nonces.extend(fresh);
+		let next = RestingRow { nonce, credit_nonces: credit_nonces.clone(), ..r.clone() };
+		match self.publish_resting(&next, &leaf) {
+			Ok(v) => {
+				// An operator that keeps the order answers it by its id; one
+				// that published the new coin as an order of its own names that.
+				let served = v["order"].as_str().unwrap_or(&leaf).to_string();
+				all.remove(&r.id);
+				self.store.atomically(|s| {
+					s.set_resting_keys(&r.id, &nonce, &credit_nonces)?;
+					s.set_resting(&r.id, (served != order).then_some(served.as_str()), "published")?;
+					s.set_meta(REFRESHES, &Value::Object(all.clone()).to_string())
+				})?;
+				Ok(Some(json!({"order": served, "state": v["state"], "refreshed": true, "coin": leaf, "value": v["value"],
+					"kept_id": served == order})))
+			},
+			Err(e) => Ok(Some(json!({"order": order, "state": "refreshing", "coin": leaf, "unpublished": e.to_string()}))),
+		}
 	}
 
 	/// What cancelling the wallet's resting order `order` would give back,
@@ -988,7 +1386,7 @@ fn fill_margin(oc: &arca_covenant::ValidCoin, plan: &arca_covenant::order::Order
 {
 	let dummy = Signature::from_slice(&[1; 64]).expect("64 bytes");
 	let pair = Pair { operator: dummy, owner: dummy };
-	let sized: Vec<ValidInput> = chosen.iter().map(|c| ValidInput {
+	let sized: Vec<ValidInput> = chosen.iter().map(|c| ValidInput { lock: None,
 		coin: c.coin.clone(), checkpoint: c.coin.checkpoint(), checkpoint_value: c.checkpoint_value, checkpoint_pair: pair,
 		reassignment_pair: pair,
 	}).collect();
@@ -998,9 +1396,113 @@ fn fill_margin(oc: &arca_covenant::ValidCoin, plan: &arca_covenant::order::Order
 	Ok(m.margin(u.tx.vsize()))
 }
 
+// Selection uses only the supplied pool and pure margin calculations, including
+// when diagnosing coins an older maker cannot read.
+fn select_fill(pool: &[In], maker_reads: bool, asset_b: AssetId, price: u64, min: u64,
+	order_expiry: u32, order_hops: usize, partial: bool, limit: Option<usize>,
+	checkpoint: impl Fn(&arca_covenant::transfer::ValidCoin) -> Result<u64, Error>,
+	fee_of: impl Fn(&[In]) -> Result<u64, Error>,
+) -> Result<(Vec<In>, u64, Option<(u64, u64)>, u64, u64), Error> {
+	let mut chosen: Vec<In> = vec![];
+	let mut kept = 0u64;
+	let mut done = None;
+	// An order an older build published names no format it reads: its
+	// maker reads no coin record of the newer format.
+	let mut unread = 0u64;
+	let mut too_deep = 0u64;
+	for mut c in pool.iter().cloned() {
+		if c.row.expiry < order_expiry {
+			continue;
+		}
+		// A coin that would put the fill's coins past the depth limit (or,
+		// for a part fill, what rests at it) is left out.
+		let fits = if partial { part_fill_allowed(order_hops, c.coin.hops, limit) } else { limit.is_none_or(|l| 1 + c.coin.hops <= l) };
+		if !fits {
+			too_deep = too_deep.saturating_add(c.coin.value);
+			continue;
+		}
+		if !maker_reads && c.row.record.first() == Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT) {
+			unread = unread.saturating_add(c.coin.value);
+			continue;
+		}
+		if chosen.len() == super::round::MAX_GIVEN {
+			return Err(Wallet::too_many_coins(asset_b, kept, price));
+		}
+		let cp = checkpoint(&c.coin)?;
+		let Some(v) = c.coin.value.checked_sub(cp).filter(|v| *v > 0) else { continue };
+		c.checkpoint_value = v;
+		kept = kept.saturating_add(v);
+		chosen.push(c);
+		// Priced only once the coins hold the price: a fill of fewer does
+		// not balance, and the next coin is taken first.
+		if kept <= price {
+			continue;
+		}
+		let fee = fee_of(&chosen)?;
+		let need = price.saturating_add(fee);
+		if let Some(change) = kept.checked_sub(need).filter(|c| *c == 0 || *c >= min) {
+			done = Some((fee, change));
+			break;
+		}
+	}
+	Ok((chosen, kept, done, unread, too_deep))
+}
+
+// As in choose(), diagnose compatibility only if selection succeeds with
+// the format restriction lifted, including checkpoints, fees and change.
+fn older_maker_refusal(asset: AssetId, filled: u64, covers: bool) -> Option<Error> {
+	covers.then(|| Error::Refused(format!("the order's maker runs an older build, which reads no coin whose past holds a checkpoint \
+		with its owner's exit, and the wallet's coins of asset {} that would pay this fill of {} are such coins: they pay it \
+		once a round refreshes them (refresh-received), or once the maker updates; nothing was signed", asset, filled)))
+}
+
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	#[test]
+	fn older_maker_reason_requires_real_selection() {
+		use elements::hashes::Hash as _;
+		use arca_covenant::{Chain, LeafPolicy, MedianTime};
+		use arca_covenant::transfer::ValidOrigin;
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let key = elements::secp256k1_zkp::Keypair::from_secret_key(
+			&elements::secp256k1_zkp::Secp256k1::new(),
+			&elements::secp256k1_zkp::SecretKey::from_slice(&[1; 32]).unwrap()).x_only_public_key().0;
+		let leaf = LeafPolicy { owner: key, operator: key, salt: [0; 32],
+			chain: Chain::new(elements::BlockHash::all_zeros()), exit_delay: RelativeTime::from_units(1).unwrap(),
+			htlc: None, order: None, landing: None, channel: None, v2: false, claim: None, lock: None };
+		for (value, covers) in [(1400, true), (1050, false), (1150, false), (1250, false), (900, false)] {
+			let coin = In {
+				row: super::super::store::CoinRow { leaf_id: "test".into(), owner_nonce: [0; 32],
+					kind: "transfer".into(), asset: asset.to_string(), value,
+					record: vec![arca_covenant::transfer::COIN_RECORD_VERSION_EXIT], salt: [0; 32],
+					state: "live".into(), note: String::new(), expiry: 2000, bases: vec![], spent_by: None },
+				coin: arca_covenant::transfer::ValidCoin { id: LeafId::compute(&[1; 32], &[], &[2; 32]), leaf: leaf.clone(),
+					asset, value, sweep: None, expiry: MedianTime::from_consensus(2_000_000_000).unwrap(), hops: 1,
+					origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 } },
+				checkpoint_value: 0, lock: None,
+			};
+			// Use the production selection loop with fixed checkpoint and fill fees.
+			// 1050 fails the checkpoint, 1150 the fee, 1250 the minimum change.
+			let pool = [coin];
+			let select = |reads| select_fill(&pool, reads, asset, 1000, 100, 1500, 0, false, Some(4),
+				|_| Ok(100), |_| Ok(100)).unwrap();
+			let restricted = select(Wallet::reads_exit_format(&json!({"reads": [1]})));
+			assert!(restricted.2.is_none());
+			assert_eq!(restricted.3, value);
+			let unrestricted = select(true);
+			assert_eq!(unrestricted.2.is_some(), covers, "value {value}");
+			let refusal = older_maker_refusal(asset, 1000, unrestricted.2.is_some());
+			if covers {
+				let reason = refusal.unwrap().to_string();
+				assert!(reason.contains("older build"));
+				assert!(!reason.contains("keep 0 past their checkpoints"));
+			} else {
+				assert!(refusal.is_none(), "insufficient funds must not blame the maker: {value}");
+			}
+		}
+	}
 
 	#[test]
 	fn order_states_are_read_once_each_in_reads_of_at_most_a_hundred() {
@@ -1061,5 +1563,351 @@ mod test {
 		let many: Vec<(u64, u64)> = (0..10).map(|_| (10, 0)).collect();
 		assert_eq!(least_change(&many, 50, 1, 4, 5), None, "five coins needed, four allowed");
 		assert_eq!(least_change(&many, 40, 1, 4, 4).map(|s| s.len()), Some(4));
+	}
+
+	/// When the operator reports an order `lost` with `exit_coin`,
+	/// `refresh-resting` and `cancel-resting` refuse with the lost message
+	/// naming `exit_coin` (never "has no coin yet"), and `resting_orders`
+	/// surfaces both `state: "lost"` and `exit_coin`.
+	#[test]
+	fn lost_order_surfaces_exit_coin_across_refresh_cancel_and_listing() {
+		use elements::hashes::Hash as _;
+		let exit_coin = "bb".repeat(32);
+		let order_id = "aa".repeat(32);
+		let rem_coin = "cc".repeat(32);
+		let server = super::super::wallet::operator_answering(json!({
+			"orders": [{
+				"order": order_id,
+				"state": "lost",
+				"coin": rem_coin,
+				"value": "700000",
+				"fills_left": 3,
+				"fills": [],
+				"hops": 1,
+				"whole_only": false,
+				"terms": {},
+				"exit_coin": exit_coin,
+			}],
+			"fills": {"refresh_keeps_order": true},
+		}));
+		let dir = std::env::temp_dir().join(format!("arca-resting-unit-{}-lost", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE),
+			"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about").unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		let operator = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", "http://127.0.0.1:1/"), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &elements::BlockHash::all_zeros().to_string()), ("chain_name", "elementsregtest"),
+			("operator", &operator.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		// Nonce has no leaf_id (as after the refresh round was lost), so
+		// without the lost_exit check this would fail with "has no coin yet".
+		let nonce = [0x33u8; 32];
+		store.put_nonce(&nonce, &operator.serialize(), "resting order").unwrap();
+		store.put_resting(&super::super::store::RestingRow {
+			id: "rest-1".into(), nonce, terms: "{}".into(), amount: 1_000_000,
+			credit_nonces: vec![], order_leaf: Some(order_id.clone()), state: "published".into(),
+		}).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		let err_cancel = w.order_cancel_resting_quote(&order_id).unwrap_err().to_string();
+		assert!(err_cancel.contains("is lost") && err_cancel.contains(&exit_coin), "cancel refusal: {}", err_cancel);
+		assert!(!err_cancel.contains("has no coin yet"), "cancel refusal: {}", err_cancel);
+
+		let err_refresh = w.order_refresh_plan(&json!({"fills": {"refresh_keeps_order": true}}), &order_id, None)
+			.err().expect("refused").to_string();
+		assert!(err_refresh.contains("is lost") && err_refresh.contains(&exit_coin), "refresh refusal: {}", err_refresh);
+
+		let listed = w.resting_orders(&[], false).unwrap();
+		let op = &listed["orders"][0]["operator"];
+		assert_eq!(op["state"], json!("lost"), "{}", listed);
+		assert_eq!(op["exit_coin"], json!(exit_coin), "operator view must include exit_coin: {}", listed);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A wallet whose one coin is its resting order, four reassignments from
+	/// a round ([`order_at_depth`]).
+	struct DeepOrder {
+		w: Wallet,
+		/// The order's id: its round leaf.
+		order: String,
+		/// The coin the order rests at now.
+		coin: String,
+		asset: AssetId,
+		/// Each participation posted to the operator, as posted.
+		posted: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+		dir: std::path::PathBuf,
+	}
+
+	/// A wallet holding resting order `order` of 10,000,000 of X for Y, made
+	/// in a round, filled in part (4,000,000) by a taker whose coin of Y lay
+	/// three reassignments from its board, so that what rests again
+	/// (6,000,000 of X) is four from a round. The wallet holds no other coin.
+	/// Its operator publishes `depth_limit` and a refresh fee of 1,000 ppm
+	/// (6,000 for the order's coin), keeps an order through a refresh, and
+	/// takes every participation posted to it. Every coin's record is
+	/// signed and checked as the operator's would be.
+	fn order_at_depth(tag: &str, depth_limit: usize) -> DeepOrder {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use elements::confidential;
+		use elements::hashes::Hash as _;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		use arca_covenant::order::SeqdexVersion;
+		use arca_covenant::transfer::{FillCoin, FillLeaf, OrderFill};
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use arca_covenant::{MedianTime, TransferInput};
+		use super::super::pay::tests::{make_coin_at_depth, mock_pay_node};
+
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let op_kp = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let (x, y) = (AssetId::from_slice(&[9; 32]).unwrap(), AssetId::from_slice(&[10; 32]).unwrap());
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let chain = arca_covenant::Chain::new(genesis);
+		let now = 1_800_000_000u32;
+		let delay = RelativeTime::from_units(254).unwrap();
+		let policy = arca_covenant::WalletPolicy::new(chain, op, MedianTime::from_consensus(now).unwrap());
+
+		// The taker's coin of Y, three reassignments from its board.
+		let (taker_rec, taker, board_tx, taker_nonce) = make_coin_at_depth(&keys, &op_kp, genesis, y, 30_000_000, 3, 0x40);
+		let taker_kp = keys.leaf(&taker_nonce).unwrap();
+
+		// The order's leaf in its round.
+		let order_nonce = [0xa2; 32];
+		let maker_kp = keys.leaf(&order_nonce).unwrap();
+		let maker = maker_kp.x_only_public_key().0;
+		let refund_key = keys.leaf_xonly(&[0xa7; 32]).unwrap();
+		let refund_spk = elements::script::Builder::new().push_int(1).push_slice(&refund_key.serialize()).into_script();
+		let terms = OrderLeafTerms {
+			landed: SeqdexOrder { terms: OrderTerms { asset_a: x, asset_b: y, rate_num: 2, rate_den: 1, min_lot: 1_000_000 },
+				maker: sha256(refund_spk.as_bytes()), expiry: now + 30 * 86_400, refund_key, version: SeqdexVersion::V2 },
+			credits: [[0xa3u8; 32], [0xa4; 32], [0xa5; 32], [0xa6; 32]].map(|n| keys.leaf_xonly(&n).unwrap().serialize()),
+		};
+		let issuance = elements::TxIn {
+			previous_output: OutPoint::new(elements::Txid::from_byte_array([0xa8; 32]), 0),
+			asset_issuance: elements::AssetIssuance { asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK, asset_entropy: [0xa9; 32],
+				amount: confidential::Value::Explicit(1), inflation_keys: confidential::Value::Null, ..Default::default() },
+			..Default::default()
+		};
+		let token = issuance.issuance_ids().0;
+		let schedule = arca_covenant::ClockSchedule::new(token, op, delay, vec![MedianTime::from_consensus(now + 29 * 86_400).unwrap()]).unwrap();
+		let preimage = [0xaa; 32];
+		let tree = Tree::build(TreeParams { asset: x, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 1_000, entry: 1_000 }, min_leaf: 1_000 },
+			&[LeafSpec { claim: None, template: Template::Order3, owner: maker, value: 10_000_000, owner_nonce: order_nonce,
+				operator_nonce: [0xab; 32], exit_delay: delay, unlock_hash: sha256(&preimage), htlc: None, order: Some(terms), landing: None,
+				channel: None }]).unwrap();
+		let round_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![issuance], output: vec![
+			tree.batch_output().txout(),
+			elements::TxOut { asset: confidential::Asset::Explicit(token), value: confidential::Value::Explicit(1),
+				nonce: confidential::Nonce::Null, script_pubkey: schedule.clock0_script_pubkey(), witness: Default::default() },
+		] };
+		let leaf = tree.record(0);
+		let valid_leaf = leaf.validate(&round_tx, &policy, &maker, &order_nonce).unwrap();
+		let auth_at = MedianTime::from_consensus(leaf.schedule.expiries()[0].to_consensus_u32().min(now) - 3_600).unwrap();
+		let auths = super::super::round::NewValid::Tree(valid_leaf).sign_auths(&maker_kp, auth_at);
+		let order_rec = CoinRecord::Leaf { record: leaf, preimage, auths };
+		let order_coin = order_rec.validate(std::slice::from_ref(&round_tx), &policy, &maker, &order_nonce).unwrap();
+		assert_eq!(order_coin.hops, 0, "a round's leaf");
+
+		// The taker's part fill, which the operator signs: the maker's
+		// credit, the order resting again, the taker's X and change of Y.
+		let op_policy = order_coin.leaf.order_policy().unwrap();
+		let plan = op_policy.plan(order_coin.value, 4_000_000).unwrap();
+		let theirs = |n: u8| NewLeaf { lock: None, v2: false, owner: keys.leaf_xonly(&[n; 32]).unwrap(), owner_nonce: [n; 32],
+			creator_nonce: [n.wrapping_add(1); 32], exit_delay: delay, htlc: None, landing: None };
+		let outputs = vec![plan.credit.clone(), plan.rest.clone().expect("a part fill"),
+			ExplicitOutput::new(x, 4_000_000, theirs(0xb1).policy(op, chain).script_pubkey()),
+			ExplicitOutput::new(y, taker.value - plan.credit.value - 2_000, theirs(0xb3).policy(op, chain).script_pubkey())];
+		let txouts: Vec<_> = outputs.iter().map(|o| o.txout()).collect();
+		let digest = op_policy.fill_digest(order_coin.value, &txouts).unwrap();
+		let cp = taker.checkpoint();
+		let cp_out = ExplicitOutput::new(taker.asset, taker.value, cp.script_pubkey());
+		let m_cp = taker.leaf.collab_message(taker.asset, taker.value, std::slice::from_ref(&cp_out)).unwrap();
+		let m_fill = cp.collab_message(taker.asset, taker.value, &outputs).unwrap();
+		let rest_rec = CoinRecord::Fill(Box::new(FillCoin {
+			fill: OrderFill { order: order_rec, signature: sign(&op_kp, &digest), partial: true, outputs,
+				inputs: vec![TransferInput { lock: None, exit: false, coin: taker_rec, checkpoint_value: taker.value,
+					checkpoint: Pair { operator: sign(&op_kp, &m_cp.digest), owner: sign(&taker_kp, &m_cp.digest) },
+					reassignment: Pair { operator: sign(&op_kp, &m_fill.digest), owner: sign(&taker_kp, &m_fill.digest) } }] },
+			index: 1, leaf: FillLeaf::Rest { owner_nonce: order_nonce },
+		}));
+		let rest = rest_rec.validate(&[round_tx.clone(), board_tx.clone()], &policy, &maker, &order_nonce).unwrap();
+		assert_eq!((rest.hops, rest.value), (4, 6_000_000), "one past the taker's coin");
+
+		let (node, _) = mock_pay_node(vec![round_tx.clone(), board_tx.clone()], Some((x, 100_000_000)));
+		let floors: Vec<Value> = [x, y].iter().map(|a| json!({"asset": a.to_string(), "floor_per_kvb": "1000"})).collect();
+		let info = json!({
+			"genesis_hash": genesis.to_string(), "operator": op.to_string(),
+			"assets": [{"asset": x.to_string(), "min_leaf": "1000"}, {"asset": y.to_string(), "min_leaf": "1000"}],
+			"fees": {"floors": floors, "margin_multiple": 4, "max_margin_multiple": 25, "refresh_ppm": 1_000, "refresh_base": "0"},
+			"fills": {"refresh_keeps_order": true},
+			"depth_limit": depth_limit,
+			"signer_record": Value::Null,
+		});
+		let posted: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+		let (posted_bg, op_bg) = (posted.clone(), op_kp);
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				let _ = reader.read_exact(&mut body);
+				let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let answer = if first.contains("/v1/info") {
+					info.clone()
+				} else if first.contains("/v1/witness") {
+					let nonce = unhex32(body["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let end = [0u8; 32];
+					let digest = super::super::client::record_end_digest(&arca_covenant::Chain::new(genesis), 0, &end, &nonce);
+					json!({"end": {"entry": 0, "hash": hex(&end), "signature": hex(arca_covenant::sign::sign_digest(&op_bg, &digest, &[1; 32]).as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null})
+				} else if first.contains("/v1/challenge") {
+					json!({"challenge": hex(&[0xaa; 32])})
+				} else if first.contains("/v1/mailbox_read") {
+					json!({"messages": [], "notices": [], "next_after": "0"})
+				} else if first.contains("/v1/order_state") {
+					json!({"orders": []})
+				} else if first.contains("/v1/submit_participation") {
+					posted_bg.lock().unwrap().push(body);
+					json!({"state": "pending"})
+				} else {
+					json!({})
+				};
+				let answer = answer.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					answer.len(), answer);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-resting-unit-{}-{}", std::process::id(), tag));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		let coin = rest.id.to_string();
+		store.put_nonce(&order_nonce, &maker.serialize(), "resting order").unwrap();
+		store.use_nonce(&order_nonce, &coin).unwrap();
+		store.put_coin(&CoinRow { leaf_id: coin.clone(), owner_nonce: order_nonce, kind: "fill".into(), asset: x.to_string(),
+			value: rest.value, record: rest_rec.to_bytes().unwrap(), salt: rest.leaf.salt, state: "live".into(), note: String::new(),
+			expiry: rest.expiry.to_consensus_u32(), bases: vec![round_tx.txid().to_string(), board_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		let order = order_coin.id.to_string();
+		store.put_resting(&RestingRow { id: format!("rest-{}", tag), nonce: order_nonce, terms: "{}".into(), amount: 10_000_000,
+			credit_nonces: vec![], order_leaf: Some(order.clone()), state: "published".into() }).unwrap();
+		drop(store);
+		let w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+		assert!(is_order_coin(&w.store.coin(&coin).unwrap().unwrap()), "the order's coin");
+		DeepOrder { w, order, coin, asset: x, posted, dir }
+	}
+
+	/// arca #957: a resting order whose coin is at the operator's depth limit
+	/// (an operator that lowered its limit to where the order rests, as the
+	/// testnet's run lowers it from 5 to 4), whose refresh that keeps it
+	/// finds no other coin of the asset to pay the round's fee. The operator
+	/// co-signs no cancel of it out of a round there (`depth_limit`), so the
+	/// refusal never sends the maker to `cancel-resting`: it names the plain
+	/// refresh of the order's coin, by its id and as the command line takes
+	/// it (`arca refresh --leaf <coin>`), with what it costs and leaves. And
+	/// that refresh goes: the command's own calls (a quote of the coin
+	/// named, then the participation) give up the order's coin alone for a
+	/// plain leaf of the wallet's own, the fee paid from it, in a round,
+	/// where no depth limit counts. Where that refresh cannot go either (a
+	/// fee above the bound asked), the refusal says why and names neither.
+	#[test]
+	fn an_order_at_the_depth_limit_short_of_a_fee_coin_is_told_to_refresh_its_coin() {
+		let _serial = super::super::chain::gap_serial();
+		let mut d = order_at_depth("957-at-limit", 4);
+		let (order, coin) = (d.order.clone(), d.coin.clone());
+		let quoted = d.w.order_refresh_resting_quote(&order, None).unwrap_err().to_string();
+		assert!(!quoted.contains("cancel-resting"), "never the cancel the operator refuses here: {}", quoted);
+		assert!(quoted.contains(&format!("refreshing order {} costs a round's fee of 6000 of asset {}", order, d.asset)), "{}", quoted);
+		assert!(quoted.contains(&format!("the order's coin {} rests 4 reassignments from a round, at the operator's depth limit of 4", coin)),
+			"{}", quoted);
+		assert!(quoted.contains(&format!("receive some, or cancel the order in the operator's next round with a refresh naming coin {}, \
+			which gives up that coin alone, pays the round's fee of 6000 from it and leaves the wallet a leaf of its own of 5994000",
+			coin)), "{}", quoted);
+
+		// The command line names the command it takes, with the coin's id;
+		// the refresh itself refuses as its quote does, posting nothing.
+		d.w.spell(super::super::wallet::Spelling::command_line("arca"));
+		let refused = d.w.order_refresh_resting(&order, None, None).unwrap_err().to_string();
+		assert!(refused.contains(&format!("with `arca refresh --leaf {}`, which gives up that coin alone", coin)), "{}", refused);
+		assert!(!refused.contains("cancel-resting"), "{}", refused);
+		assert!(d.posted.lock().unwrap().is_empty(), "nothing posted");
+		assert_eq!(d.w.store.coin(&coin).unwrap().unwrap().state, "live");
+
+		// A bound below what that refresh costs: it is refused too, and said
+		// so, with no way named that cannot go.
+		let bound = d.w.order_refresh_resting_quote(&order, Some(500)).unwrap_err().to_string();
+		assert!(bound.contains("is refused too") && bound.contains("1000 ppm") && bound.ends_with(": receive some"), "{}", bound);
+		assert!(!bound.contains("cancel-resting") && !bound.contains("refresh --leaf"), "{}", bound);
+
+		// `arca refresh --leaf <coin>` (`Cmd::Participate`): the quote of the
+		// coin named, then the participation. It gives up the order's coin
+		// alone for a plain leaf of 5,994,000, the fee of 6,000 paid from it.
+		let q = d.w.refresh_quote(std::slice::from_ref(&coin), None).unwrap();
+		assert_eq!((q.coins().len(), q.coins()[0]["leaf_id"].as_str(), q.coins()[0]["fee"].as_str()), (1, Some(coin.as_str()), Some("6000")));
+		let made = d.w.participate(q, None).unwrap();
+		let posted = d.posted.lock().unwrap().clone();
+		assert_eq!(posted.len(), 1, "one participation: {}", made);
+		let p = &posted[0];
+		let gives: Vec<&str> = p["inputs"].as_array().unwrap().iter().map(|i| i["leaf_id"].as_str().unwrap()).collect();
+		assert_eq!(gives, [coin.as_str()], "the order's coin alone: {}", p);
+		let wants = p["outputs"].as_array().unwrap();
+		assert_eq!(wants.len(), 1, "{}", p);
+		assert_eq!((wants[0]["leaf"]["asset"].as_str(), wants[0]["leaf"]["value"].as_str()), (Some(d.asset.to_string().as_str()), Some("5994000")),
+			"{}", p);
+		assert!(wants[0]["leaf"].get("order").is_none() && wants[0]["leaf"]["template"] != "order-3", "a plain leaf: {}", p);
+		assert_eq!(p["fees"], json!([{"asset": d.asset.to_string(), "amount": "6000"}]), "{}", p);
+		assert_eq!(made["participations"][0]["state"], "pending", "{}", made);
+		assert_eq!(d.w.store.coin(&coin).unwrap().unwrap().state, "given", "the order's coin, in the round");
+		let _ = std::fs::remove_dir_all(&d.dir);
+	}
+
+	/// arca #957: one reassignment short of the operator's depth limit the
+	/// same order can still be cancelled out of a round (its cancel's coin
+	/// lands at the limit, which the operator co-signs), and the refusal of
+	/// its refresh says so as it always has.
+	#[test]
+	fn an_order_short_of_the_depth_limit_short_of_a_fee_coin_is_told_to_cancel() {
+		let _serial = super::super::chain::gap_serial();
+		let mut d = order_at_depth("957-short", 5);
+		let quoted = d.w.order_refresh_resting_quote(&d.order, None).unwrap_err().to_string();
+		assert_eq!(quoted, format!("refused: refreshing order {} costs a round's fee of 6000 of asset {}, which the wallet pays from another \
+			coin of the asset so the order keeps its whole amount, and its live coins of the asset hold none that pays it with change of \
+			none or at least 1000: receive some, or cancel the order (cancel-resting)", d.order, d.asset));
+		assert!(d.posted.lock().unwrap().is_empty());
+		let _ = std::fs::remove_dir_all(&d.dir);
 	}
 }

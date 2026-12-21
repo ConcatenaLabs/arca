@@ -32,7 +32,13 @@
 //!   taker's coin rests on is swept while the order's lineage needs it;
 //! - the coins it makes are within the depth limit (an order fills at most
 //!   four times along one lineage, which its credit keys hold in consensus
-//!   too);
+//!   too), and a fill that leaves part of the order resting leaves it at
+//!   least one reassignment short of the limit: the order's maker can always
+//!   cancel what rests, which is one reassignment more. A part fill that
+//!   would land the rest at the limit is refused under `order`, a code
+//!   every wallet library knows, so one that predates the rule gives the
+//!   taker's coins back; the message names the whole remainder, which can
+//!   still be taken, and the state view says so beforehand (`whole_only`);
 //! - the fill holds by the program's rules (`OrderPolicy::plan`, then
 //!   `judge` by the signer itself), the taker's leaves are within the
 //!   published bounds, and every owner signature verifies; the fill's margin
@@ -55,6 +61,36 @@
 //! collaborative path: a transfer into a leaf of its own (or a forfeit in a
 //! refresh). The signer's one spend per salt keeps a cancel and a fill of one
 //! coin apart.
+//!
+//! **Refresh.** A round can also give the order a fresh coin, as it gives
+//! any coin one: the maker's participation gives up the coin the order rests
+//! at and wants an `order-3` leaf of the same order (the same landed terms,
+//! so the same pair, rate, lot, expiry and landing, and the same value) under
+//! new keys. Once the round is final, the maker publishes the new leaf as it
+//! publishes any order ([`Orders::publish`]); the server finds the
+//! participation that made it, sees that the participation gave up exactly
+//! one coin an order rests at, of that order, and the order goes on at the
+//! new coin: the same id, the new coin's record, credit keys and mailbox, its
+//! depth back to that of a round's leaf and four fills ahead of it again. The
+//! participation's attestation by the old coin's key, over everything it
+//! wants, is the maker's consent; no fill of the old coin can be co-signed
+//! while a participation holds it, and a participation that never runs gives
+//! it back, the order resting where it was. While a refresh is under way the
+//! order reads `refreshing`. Which leaf continues which order is fixed when
+//! the participation is taken in, never at publication: its order coins are
+//! paired with the order leaves it wants by position among those of the same
+//! landed terms and value, published orders or not, and each pair whose coin
+//! a published order rests at is recorded. Publishing a leaf continues the
+//! order bound to it, or none; a pair whose leaf is never published leaves
+//! its order as it is (`refreshing`, or `lost` should the round be lost).
+//!
+//! **Lost.** A round can leave the chain for good after the maker handed over
+//! its forfeit (an anchor rollback, and another transaction took the round's
+//! input). The participation is then void, never run again, and the operator
+//! co-signs nothing more of the coin it gave up, whose forfeit names a round
+//! that is gone; a new coin already published is lost with its round. The
+//! order reads `lost`, and names the coin whose exit brings its value home
+//! whole (`exit_coin`): the coin the refresh gave up.
 //!
 //! **The state view** ([`Orders::state`]) says, per order, where it rests,
 //! what it has filled and what is left, and the terms a taker builds a fill
@@ -229,7 +265,7 @@ impl FillRequest {
 			let checkpoint_value = u64_of(take(8)?);
 			let checkpoint_sig = Signature::from_slice(take(64)?).map_err(|e| e.to_string())?;
 			let reassignment_sig = Signature::from_slice(take(64)?).map_err(|e| e.to_string())?;
-			inputs.push(InputRequest { leaf_id, checkpoint_value, checkpoint_sig, reassignment_sig, delegation_sig: None });
+			inputs.push(InputRequest { leaf_id, checkpoint_value, checkpoint_sig, reassignment_sig, delegation_sig: None, lock: None });
 		}
 		let m = take(1)?[0] as usize;
 		let mut outputs = Vec::with_capacity(m);
@@ -249,8 +285,8 @@ impl FillRequest {
 				0 => None,
 				_ => Some(u32::from_le_bytes(take(4)?.try_into().expect("4 bytes"))),
 			};
-			outputs.push(OutputRequest {
-				asset, value, leaf: arca_covenant::NewLeaf { v2: false, owner, owner_nonce, creator_nonce, exit_delay, htlc: None, landing: None },
+			outputs.push(OutputRequest { payer_mailbox: None,
+				asset, value, leaf: arca_covenant::NewLeaf { lock: None, v2: false, owner, owner_nonce, creator_nonce, exit_delay, htlc: None, landing: None },
 				mailbox, until,
 			});
 		}
@@ -299,17 +335,37 @@ pub struct OrderView {
 	/// Whether the coin it rests at, live, is on the chain: brought there to
 	/// land, by its maker or by the operator at its exit deadline.
 	pub landed: bool,
+	/// Whether a participation gives up the coin it rests at, or gave it up,
+	/// for a coin of the same order (a refresh that keeps it), and the
+	/// order has not gone on at that coin yet.
+	pub refreshing: bool,
+	/// How many reassignments the coin it rests at is from a round or a
+	/// board.
+	pub hops: u16,
+	/// Whether a fill of it is co-signed only for the whole of what rests:
+	/// a part fill would leave the rest at the operator's depth limit, where
+	/// it could no longer be cancelled.
+	pub whole_only: bool,
+	/// When the round that took the coin it rests at left the chain for
+	/// good, and the operator co-signs nothing of it any more: the coin
+	/// whose exit brings its value home whole ([`Orders::lost_exit`]).
+	pub exit_coin: Option<[u8; 32]>,
 }
 
 impl OrderView {
-	/// `resting`, `filling`, `filled`, `cancelled`, `exhausted`, `landed`,
-	/// `pending` or `unknown`. `filled` is said only of a fill the operator
-	/// signed.
+	/// `resting`, `filling`, `filled`, `cancelled`, `refreshing`, `lost`,
+	/// `exhausted`, `landed`, `pending` or `unknown`. `filled` is said only
+	/// of a fill the operator signed.
 	pub fn state(&self) -> &'static str {
+		if self.exit_coin.is_some() {
+			return "lost";
+		}
 		match self.coin_state {
 			LeafState::Live if self.landed => "landed",
+			LeafState::Live if self.refreshing => "refreshing",
 			LeafState::Live if self.policy.fills_left() == 0 => "exhausted",
 			LeafState::Live => "resting",
+			LeafState::Spent if self.given_up && self.refreshing => "refreshing",
 			LeafState::Spent if self.given_up => "cancelled",
 			LeafState::Spent if self.filling => "filling",
 			LeafState::Spent => "filled",
@@ -429,8 +485,9 @@ impl Orders {
 		MedianTime::from_consensus(tip.median_time as u32).map_err(internal)
 	}
 
-	/// Publishes a resting order: see the [module documentation](self). The
-	/// same publication again gets the order's state.
+	/// Publishes a resting order, or the coin a refresh of one made: see the
+	/// [module documentation](self). The same publication again gets the
+	/// order's state.
 	pub async fn publish(&self, req: &PublishRequest) -> Result<OrderView, OrderError> {
 		let CoinRecord::Leaf { record, .. } = &req.record else {
 			return Err(OrderError::NotAnOrder("a resting order is published by the record of the coin a round made of it".into()));
@@ -439,8 +496,11 @@ impl Orders {
 			return Err(OrderError::NotAnOrder(format!("the coin's template is {}, not an order", record.template)));
 		}
 		let id = record.leaf_id().map_err(|e| OrderError::Malformed(e.to_string()))?;
-		if self.store.resting_order(&id.0).await?.is_some() {
-			return self.view(&id).await?.ok_or_else(|| internal("a published order is gone"));
+		if let Some(o) = self.store.resting_order_of_leaf(&id.0).await? {
+			let made_by_round = o.order_id == id.0 || o.record_leaf() == Some(id.0);
+			if made_by_round {
+				return self.view(&LeafId(o.order_id)).await?.ok_or_else(|| internal("a published order is gone"));
+			}
 		}
 		let p = &self.params;
 		let digest = publish_digest(&p.chain, &p.operator, &id, &req.credit_nonces, &req.mailbox);
@@ -458,10 +518,63 @@ impl Orders {
 			return Err(OrderError::NotAnOrder("the record published is not the record of the coin the server holds".into()));
 		}
 		let bytes = req.record.to_bytes().map_err(internal)?;
+		if let Some((order, from, (pid, idx))) = self.refreshed_order(&id, &coin).await? {
+			let o = self.store.continue_resting_order((&pid, idx), &order.order_id, &from, &id.0, &record.owner.serialize(),
+				&req.mailbox.serialize(), &bytes, &req.credit_nonces, &req.record_formats).await.map_err(|e| match e {
+					StoreError::LeafSpent(_) => OrderError::Moved(format!("order {} no longer rests at coin {}, which the refresh that made \
+						coin {} gave up", LeafId(order.order_id), LeafId(from), id)),
+					other => other.into(),
+				})?;
+			log::info!("resting order {} refreshed: it rests at coin {} (was {}), {} of {}, after {} fills", LeafId(o.order_id), id,
+				LeafId(from), coin.value, coin.asset, o.fills_before);
+			return self.view(&LeafId(o.order_id)).await?.ok_or_else(|| internal("a published order is gone"));
+		}
 		self.store.insert_resting_order(&id.0, &record.owner.serialize(), &req.mailbox.serialize(), &bytes, &req.credit_nonces,
 			&req.record_formats).await?;
 		log::info!("resting order {} published, {} of {} resting", id, coin.value, coin.asset);
 		self.view(&id).await?.ok_or_else(|| internal("a published order is gone"))
+	}
+
+	/// The published order the coin `id` (holding `coin`) continues, and
+	/// the coin that order rested at: the order bound to the output of which
+	/// a round made `id`, when the participation that wants that output was
+	/// taken in ([`crate::store::orders::bind_refreshes`]). The order goes on
+	/// at `id` only if it still rests at that coin, given up, and `id` is of
+	/// its landed terms and value. `None` when no order is bound to it: the
+	/// coin is then an order of its own. Nothing is worked out from what
+	/// other leaves are published by now.
+	async fn refreshed_order(&self, id: &LeafId, coin: &ValidCoin) -> Result<Option<(RestingOrderRow, [u8; 32], ([u8; 32], i16))>, OrderError> {
+		let Some(new) = coin.leaf.order_policy() else { return Ok(None) };
+		let Some((pid, idx, order_id, from)) = self.store.refresh_bound_to(&id.0).await? else { return Ok(None) };
+		let Some(o) = self.store.resting_order(&order_id).await? else { return Ok(None) };
+		let Some(row) = self.store.leaf(&from).await? else { return Ok(None) };
+		let Some(old) = CoinRecord::from_bytes(&row.record).ok().and_then(|r| r.order_policy()) else { return Ok(None) };
+		if o.current_leaf != from || matches!(row.state, LeafState::Live | LeafState::Pending) || old.landed != new.landed
+			|| row.value != coin.value
+		{
+			return Ok(None);
+		}
+		Ok(Some((o, from, (pid, idx))))
+	}
+
+	/// Whether a refresh of the order resting at `leaf` is under way: bound
+	/// by a participation that may still run, or ran, and not gone on yet.
+	async fn refresh_under_way(&self, leaf: &[u8; 32]) -> Result<bool, OrderError> {
+		Ok(self.store.refresh_under_way(leaf).await?)
+	}
+
+	/// The coin whose exit brings an order's value home whole when the
+	/// operator can no longer co-sign anything of it: the round that took
+	/// the coin it rests at (`row`, `leaf`) left the chain for good. Before
+	/// the new coin was published, the coin itself, given up to a
+	/// participation that will never run (void or expired) and not given
+	/// back, its forfeit for a round that is gone; after it, whether the
+	/// order still rests at the refreshed coin, rests at a partial-fill
+	/// remainder of it, or was filled, filling, or cancelled there, the
+	/// coin the lost refresh gave up (walking through any chained refresh
+	/// whose own round was also lost). `None` otherwise.
+	async fn lost_exit(&self, leaf: &[u8; 32], row: &crate::store::LeafRow) -> Result<Option<[u8; 32]>, OrderError> {
+		resolve_lost_exit(&self.store, leaf, LeafInfo::from_row(row)).await
 	}
 
 	/// The order whose first coin is `id`, as the state view shows it.
@@ -474,9 +587,13 @@ impl Orders {
 		let whole = fills.iter().any(|f| f.order_leaf == order.current_leaf);
 		let filling = fills.iter().any(|f| f.order_leaf == order.current_leaf && f.signature.is_none());
 		let landed = row.state == LeafState::Live && !self.store.sightings_of(&row.script_pubkey).await?.is_empty();
+		let refreshing = !whole && matches!(row.state, LeafState::Live | LeafState::Spent)
+			&& self.refresh_under_way(&order.current_leaf).await?;
+		let exit_coin = if refreshing { None } else { self.lost_exit(&order.current_leaf, &row).await? };
 		Ok(Some(OrderView {
 			value: row.value, coin_state: row.state, expiry: cosign::first_expiry(&record),
-			given_up: row.state == LeafState::Spent && !whole, filling, landed,
+			given_up: row.state == LeafState::Spent && !whole, filling, landed, refreshing, exit_coin,
+			hops: row.hops, whole_only: row.hops as usize + 1 >= self.params.depth_limit,
 			order, policy, fills,
 		}))
 	}
@@ -690,6 +807,21 @@ impl Orders {
 		if hops > p.depth_limit {
 			return Err(OrderError::Cosign(CosignError::DepthLimit { hops, limit: p.depth_limit }));
 		}
+		// What rests after a part fill is cancelled by one reassignment more:
+		// a part fill that left it at the limit would leave an order nobody
+		// could fill, cancel or refresh but its maker in a round. So it is
+		// refused, and only the whole of what rests is taken.
+		if plan.rest.is_some() && hops >= p.depth_limit {
+			let why = if oc.coin.hops + 1 >= p.depth_limit {
+				format!("order {} rests at coin {}, {} reassignments from a round", req.order, req.coin, oc.coin.hops)
+			} else {
+				format!("the coins it pays with bring it to {} reassignments from a round (pay with coins fewer than {} deep)", hops,
+					p.depth_limit - 1)
+			};
+			return Err(OrderError::Terms(format!("{}: a fill of part of it would leave the rest {} reassignments deep, the operator's \
+				depth limit, where its maker could no longer cancel it; the operator co-signs only a fill of the whole remainder, {} atoms",
+				why, hops, oc.coin.value)));
+		}
 
 		// The values: the checkpoints keep at least what the outputs take in
 		// the asset paid, and what is left is the fill's margin.
@@ -707,7 +839,7 @@ impl Orders {
 		}
 		let dummy = Signature::from_slice(&[1; 64]).expect("64 bytes");
 		let pair = Pair { operator: dummy, owner: dummy };
-		let sized: Vec<ValidInput> = checked.iter().zip(&req.inputs).map(|(c, i)| ValidInput {
+		let sized: Vec<ValidInput> = checked.iter().zip(&req.inputs).map(|(c, i)| ValidInput { lock: None,
 			coin: c.coin.clone(), checkpoint: c.coin.checkpoint_of(req.checkpoint_exit && c.coin.exit_allowed(), i.checkpoint_value),
 			checkpoint_value: i.checkpoint_value, checkpoint_pair: pair,
 			reassignment_pair: pair,
@@ -735,7 +867,7 @@ impl Orders {
 		}
 
 		// The taker's signatures.
-		let tplan = TransferPlan { checkpoint_exit: req.checkpoint_exit,
+		let tplan = TransferPlan { locks: vec![], checkpoint_exit: req.checkpoint_exit,
 			inputs: checked.iter().zip(&req.inputs).map(|(c, i)| (c.coin.clone(), i.checkpoint_value)).collect(),
 			outputs: outputs.clone(),
 		};
@@ -787,23 +919,59 @@ impl Orders {
 		let new_ids: Vec<LeafId> = leaves.iter().enumerate().map(|(j, l)| LeafId::compute(&hash, &[j as u8], &l.program())).collect();
 		// The fill's place along the order's lineage: its own row's when it is
 		// recorded already, the next otherwise.
-		let seq = match self.store.order_fill_by_transfer(&transfer).await? {
+		// `seq` counts every fill of the order; its current lineage (since
+		// the latest refresh) began after `fills_before` of them, and its
+		// coin's credit keys are counted from there.
+		let known = self.store.order_fill_by_transfer(&transfer).await?;
+		if let Some(f) = &known {
+			if f.signature.is_some() {
+				return self.answer(&transfer, f).await;
+			}
+		}
+		let seq = match &known {
 			Some(f) => f.seq,
 			None => self.store.order_fills(&order.order_id).await?.len() as u32,
 		};
-		if seq >= 4 {
-			return Err(OrderError::Terms(format!("order {} has filled {} times; an order fills at most four times", req.order, seq)));
+		let k = seq.checked_sub(order.fills_before).ok_or_else(|| internal("a fill counted before the order's current lineage"))?;
+		if k >= 4 {
+			return Err(OrderError::Terms(format!("order {} has filled {} times since a round last made its coin; an order fills at most \
+				four times between refreshes: it rests until its maker refreshes or cancels it", req.order, k)));
 		}
 		let maker_nonce = match CoinRecord::from_bytes(&order.record).map_err(internal)? {
 			CoinRecord::Leaf { record, .. } => record.owner_nonce,
-			_ => return Err(internal("a resting order's first record is not a round's leaf")),
+			_ => return Err(internal("a resting order's lineage record is not a round's leaf")),
 		};
+
+		// Bound each completable RECLAIM-D lowest node's consent tree to
+		// RECLAIM_STEPS (32), counting both the order coin (whose maker
+		// delegates asynchronously via `Orders::delegate`) and any delegating
+		// taker inputs.
+		let taker_delegating_coins: Vec<&ValidCoin> = checked.iter().zip(&req.inputs)
+			.filter(|(c, i)| i.delegation_sig.is_some() && !c.coin.is_rest() && !c.coin.release_nodes().is_empty())
+			.map(|(c, _)| &c.coin)
+			.collect();
+		let mut step_coins: Vec<&ValidCoin> = vec![];
+		if !oc.coin.is_rest() && !oc.coin.release_nodes().is_empty() {
+			step_coins.push(&oc.coin);
+		}
+		step_coins.extend(taker_delegating_coins.iter().copied());
+		let lock_coins: Vec<&ValidCoin> = std::iter::once(&oc.coin)
+			.chain(checked.iter().map(|c| &c.coin))
+			.filter(|c| !c.is_rest() && !c.release_nodes().is_empty())
+			.collect();
+		let del_rows: Vec<([u8; 32], [u8; 64])> = delegations.iter().map(|(id, d)| (id.0, cosign::sig_bytes(d))).collect();
+		let step_cost = 1 + outputs.len();
 
 		// A new fill is first asked of the signer, with nothing recorded or
 		// signed: whether it would sign each of its messages. One it refuses
 		// for what it asks is refused here and recorded nowhere.
+		if known.is_none() && !step_coins.is_empty() {
+			if let Some(v) = self.store.check_reclaim_steps(&step_coins, step_cost).await? {
+				return Err(OrderError::Cosign(CosignError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit }));
+			}
+		}
 		let mut asked_first = false;
-		if !recorded {
+		if known.is_none() {
 			match self.check_fill(&checked, req, &tplan, &oc, &op, plan.rest.is_some(), &outputs).await {
 				Ok(()) => asked_first = true,
 				Err(e) if matches!(e, SignerError::Declined(_) | SignerError::Frozen(_)) => {
@@ -814,73 +982,90 @@ impl Orders {
 				Err(_) => {},
 			}
 		}
-		if !recorded {
-			let ins: Vec<NewTransferInput> = req.inputs.iter().enumerate().map(|(k, i)| NewTransferInput {
-				leaf_id: i.leaf_id.0, checkpoint_value: i.checkpoint_value, checkpoint_owner_sig: cosign::sig_bytes(&i.checkpoint_sig),
-				reassignment_owner_sig: cosign::sig_bytes(&i.reassignment_sig), checkpoint_script: tplan.checkpoint(k).script_pubkey().to_bytes(),
-			}).collect();
-			let until = std::iter::once(&oc).chain(&checked).filter_map(|c| cosign::first_expiry(&c.record)).min();
-			let mut outs = Vec::with_capacity(m);
-			for (j, (out, id)) in outputs.iter().zip(&new_ids).enumerate() {
-				let (owner, nonce, mailbox, salt, rest) = match j {
-					0 => (credit_leaf.owner, order.credit_nonces[seq as usize], order.mailbox_key, credit_leaf.salt, true),
-					1 if plan.rest.is_some() => (op.owner, maker_nonce, order.mailbox_key, rest_leaf.salt, true),
-					_ => {
-						let o = &req.outputs[j + req.outputs.len() - m];
-						(o.leaf.owner, o.leaf.owner_nonce, o.mailbox.unwrap_or(o.leaf.owner).serialize(), o.leaf.salt(), false)
-					},
-				};
-				outs.push(NewTransferOutput {
-					coin: NewCoin {
-						leaf_id: id.0, kind: LeafKind::Transfer, asset: out.asset.into_inner().to_byte_array(), value: out.value,
-						owner_key: owner.serialize(), script_pubkey: out.script_pubkey.to_bytes(), hops: hops as u16, record: vec![],
-						state: LeafState::Pending, salt, promised_to: None, operator_nonce: None,
-						scripts: vec![NewScript { script_pubkey: out.script_pubkey.to_bytes(), kind: ScriptKind::Leaf }],
-						maker_coin: rest,
-					},
-					mailbox_key: mailbox,
-					notice: serde_json::to_vec(&crate::api::MailboxNotice {
-						transfer_id: hex(&transfer), leaf_id: id.to_string(), asset: Some(out.asset.to_string()),
-						value: Some(out.value.to_string()), owner: Some(hex(&owner.serialize())), owner_nonce: Some(hex(&nonce)), until,
-						reason: None,
-					}).expect("a notice"),
-				});
-			}
-			let spent: Vec<(LeafId, u64)> = tplan.inputs.iter().map(|(c, v)| (c.id, *v)).collect();
-			let reassignment = NewReassignment {
-				first_output: arca_covenant::script::sha256(&outputs[0].record()),
-				inputs: cosign::encode_inputs(&spent),
-				outputs: cosign::encode_outputs(&outputs),
-			};
-			let admit = |seen: &[(Vec<u8>, Vec<u8>)]| -> Result<(), String> {
-				let mut known = SeenReassignments::new();
-				for (i, o) in seen {
-					known.admit(&cosign::decode_inputs(i)?, &cosign::decode_outputs(o)?).map_err(|e| e.to_string())?;
+		match known {
+			Some(f) if f.signature.is_some() => return self.answer(&transfer, &f).await,
+			Some(_) => {
+				// New taker delegations supplied on replay are step-checked
+				// under the node locks before insertion; already-stored ones
+				// are no-ops.
+				if !del_rows.is_empty() {
+					let nodes = crate::delegations::delegated_node_hashes(&taker_delegating_coins);
+					let _step_guards = self.store.node_step_locks().lock_all(&nodes).await;
+					self.store.record_replay_delegations(&transfer, &nodes, &taker_delegating_coins, &del_rows, &[], true).await?;
 				}
-				tplan.admit(&mut known).map_err(|e| e.to_string())
-			};
-			let mut signer_messages = vec![SignerMessage { owner: op.owner.serialize(), salt: op.salt, digest: fill_digest, forfeit: false }];
-			for (k, c) in checked.iter().enumerate() {
-				let cp = tplan.checkpoint(k);
-				signer_messages.push(SignerMessage { owner: c.coin.leaf.owner.serialize(), salt: c.coin.leaf.salt, digest: messages[k].0,
-					forfeit: false });
-				signer_messages.push(SignerMessage { owner: cp.owner.serialize(), salt: cp.salt, digest: messages[k].1, forfeit: false });
-			}
-			let new_fill = NewOrderFill {
-				order_id: order.order_id, order_leaf: req.coin.0, seq, filled: req.filled, credited: price, partial: plan.rest.is_some(),
-				m: m as u8, request: req.to_bytes(),
-			};
-			self.store.record_order_fill(&transfer, &reassignment, admit, &ins, &outs, &signer_messages, &new_fill).await
-				.map_err(|e| match e {
-					StoreError::LeafSpent(id) => OrderError::Cosign(CosignError::DoubleSpend(id.parse().unwrap_or(req.coin))),
-					other => other.into(),
-				})?;
-		}
-
-		// The taker's delegations, kept with the fill recorded; one given
-		// again with a repeated request stays as it was.
-		for (id, d) in &delegations {
-			self.store.insert_delegation(&id.0, &transfer, &cosign::sig_bytes(d)).await?;
+			},
+			None => {
+				let lock_nodes = crate::delegations::delegated_node_hashes(&lock_coins);
+				let _step_guards = if !lock_nodes.is_empty() {
+					self.store.node_step_locks().lock_all(&lock_nodes).await
+				} else {
+					vec![]
+				};
+				let ins: Vec<NewTransferInput> = req.inputs.iter().enumerate().map(|(k, i)| NewTransferInput {
+					leaf_id: i.leaf_id.0, checkpoint_value: i.checkpoint_value, checkpoint_owner_sig: cosign::sig_bytes(&i.checkpoint_sig),
+					reassignment_owner_sig: cosign::sig_bytes(&i.reassignment_sig), checkpoint_script: tplan.checkpoint(k).script_pubkey().to_bytes(),
+				}).collect();
+				let until = std::iter::once(&oc).chain(&checked).filter_map(|c| cosign::first_expiry(&c.record)).min();
+				let mut outs = Vec::with_capacity(m);
+				for (j, (out, id)) in outputs.iter().zip(&new_ids).enumerate() {
+					let (owner, nonce, mailbox, salt, rest) = match j {
+						0 => (credit_leaf.owner, order.credit_nonces[k as usize], order.mailbox_key, credit_leaf.salt, true),
+						1 if plan.rest.is_some() => (op.owner, maker_nonce, order.mailbox_key, rest_leaf.salt, true),
+						_ => {
+							let o = &req.outputs[j + req.outputs.len() - m];
+							(o.leaf.owner, o.leaf.owner_nonce, o.mailbox.unwrap_or(o.leaf.owner).serialize(), o.leaf.salt(), false)
+						},
+					};
+					outs.push(NewTransferOutput {
+						coin: NewCoin {
+							leaf_id: id.0, kind: LeafKind::Transfer, asset: out.asset.into_inner().to_byte_array(), value: out.value,
+							owner_key: owner.serialize(), script_pubkey: out.script_pubkey.to_bytes(), hops: hops as u16, record: vec![],
+							state: LeafState::Pending, salt, promised_to: None, operator_nonce: None,
+							scripts: vec![NewScript { script_pubkey: out.script_pubkey.to_bytes(), kind: ScriptKind::Leaf }],
+							maker_coin: rest,
+						},
+						mailbox_key: mailbox,
+						notice: serde_json::to_vec(&crate::api::MailboxNotice {
+							transfer_id: hex(&transfer), leaf_id: id.to_string(), asset: Some(out.asset.to_string()),
+							value: Some(out.value.to_string()), owner: Some(hex(&owner.serialize())), owner_nonce: Some(hex(&nonce)), until,
+							reason: None,
+						}).expect("a notice"),
+					});
+				}
+				let spent: Vec<(LeafId, u64)> = tplan.inputs.iter().map(|(c, v)| (c.id, *v)).collect();
+				let reassignment = NewReassignment {
+					first_output: arca_covenant::script::sha256(&outputs[0].record()),
+					inputs: cosign::encode_inputs(&spent),
+					outputs: cosign::encode_outputs(&outputs),
+				};
+				let admit = |seen: &[(Vec<u8>, Vec<u8>)]| -> Result<(), String> {
+					let mut known = SeenReassignments::new();
+					for (i, o) in seen {
+						known.admit(&cosign::decode_inputs(i)?, &cosign::decode_outputs(o)?).map_err(|e| e.to_string())?;
+					}
+					tplan.admit(&mut known).map_err(|e| e.to_string())
+				};
+				let mut signer_messages = vec![SignerMessage { owner: op.owner.serialize(), salt: op.salt, digest: fill_digest, forfeit: false }];
+				for (k, c) in checked.iter().enumerate() {
+					let cp = tplan.checkpoint(k);
+					signer_messages.push(SignerMessage { owner: c.coin.leaf.owner.serialize(), salt: c.coin.leaf.salt, digest: messages[k].0,
+						forfeit: false });
+					signer_messages.push(SignerMessage { owner: cp.owner.serialize(), salt: cp.salt, digest: messages[k].1, forfeit: false });
+				}
+				let new_fill = NewOrderFill {
+					order_id: order.order_id, order_leaf: req.coin.0, seq, filled: req.filled, credited: price, partial: plan.rest.is_some(),
+					m: m as u8, request: req.to_bytes(),
+				};
+				let step_check = crate::store::ReclaimStepCheck {
+					lock_nodes: &lock_nodes,
+					check: Some((step_coins.as_slice(), step_cost)),
+				};
+				self.store.record_order_fill(&transfer, &reassignment, admit, &ins, &outs, &signer_messages, &new_fill, &del_rows, &step_check).await
+					.map_err(|e| match e {
+						StoreError::LeafSpent(id) => OrderError::Cosign(CosignError::DoubleSpend(id.parse().unwrap_or(req.coin))),
+						other => other.into(),
+					})?;
+			},
 		}
 
 		// Nothing is signed while the signer holds anything else under the
@@ -971,7 +1156,7 @@ impl Orders {
 			order: oc.record.clone(),
 			signature: fill_sig,
 			partial: plan.rest.is_some(),
-			inputs: checked.iter().zip(&req.inputs).zip(&sigs).enumerate().map(|(k, ((c, i), (cp, re)))| TransferInput { exit: tplan.exit(k),
+			inputs: checked.iter().zip(&req.inputs).zip(&sigs).enumerate().map(|(k, ((c, i), (cp, re)))| TransferInput { lock: None, exit: tplan.exit(k),
 				coin: c.record.clone(), checkpoint_value: i.checkpoint_value,
 				checkpoint: Pair { operator: *cp, owner: i.checkpoint_sig },
 				reassignment: Pair { operator: *re, owner: i.reassignment_sig },
@@ -979,9 +1164,10 @@ impl Orders {
 			outputs: outputs.clone(),
 		};
 		// The order coin's record as the maker published it carries its
-		// preimage and authorisations; a remainder's record is the server's own.
+		// preimage and authorisations (the first coin of its lineage, a
+		// round's); a remainder's record is the server's own.
 		let fill = match self.store.resting_order(&order.order_id).await? {
-			Some(o) if o.order_id == req.coin.0 => OrderFill { order: CoinRecord::from_bytes(&o.record).map_err(internal)?, ..fill },
+			Some(o) if o.record_leaf() == Some(req.coin.0) => OrderFill { order: CoinRecord::from_bytes(&o.record).map_err(internal)?, ..fill },
 			_ => fill,
 		};
 		let mut bases: Vec<Transaction> = std::iter::once(&oc).chain(&checked).flat_map(|c| c.bases.clone()).collect();
@@ -991,8 +1177,8 @@ impl Orders {
 		let mut records = Vec::with_capacity(m);
 		for (j, id) in new_ids.iter().enumerate() {
 			let (leaf, owner, nonce) = match j {
-				0 => (FillLeaf::Credit { owner_nonce: order.credit_nonces[seq as usize] }, credit_leaf.owner,
-					order.credit_nonces[seq as usize]),
+				0 => (FillLeaf::Credit { owner_nonce: order.credit_nonces[k as usize] }, credit_leaf.owner,
+					order.credit_nonces[k as usize]),
 				1 if plan.rest.is_some() => (FillLeaf::Rest { owner_nonce: maker_nonce }, op.owner, maker_nonce),
 				_ => {
 					let o = &req.outputs[j + req.outputs.len() - m];
@@ -1094,4 +1280,335 @@ pub fn coin_of(fill: &OrderFill, index: u8, leaf: FillLeaf) -> CoinRecord {
 /// Whether `coin` is a coin of a resting order (an `order-2` leaf).
 pub fn is_order(coin: &ValidCoin) -> bool {
 	coin.leaf.order.is_some()
+}
+
+/// Bound on fill-remainder lineage hops walked when finding an order's
+/// lineage root.
+const MAX_FILL_LINEAGE: usize = 64;
+
+/// The root order coin (the round's leaf that started this order's current
+/// lineage) that `record` descends from along fill remainders, if `record` is
+/// a fill coin (`CoinRecord::Fill`).
+fn fill_order_root(record: &CoinRecord) -> Option<LeafId> {
+	let mut cur = record;
+	let mut depth = 0usize;
+	while let CoinRecord::Fill(f) = cur {
+		depth += 1;
+		if depth > MAX_FILL_LINEAGE {
+			return None;
+		}
+		cur = &f.fill.order;
+	}
+	if depth == 0 {
+		return None;
+	}
+	match cur {
+		CoinRecord::Leaf { record, .. } => record.leaf_id().ok(),
+		CoinRecord::Accumulator { record, .. } => record.leaf_id().ok(),
+		CoinRecord::Board(b) => Some(b.leaf_id()),
+		CoinRecord::Transfer(_) | CoinRecord::Fill(_) => None,
+	}
+}
+
+/// What [`resolve_lost_exit`] reads about a coin: its leaf state, what spent
+/// it, and the lineage root coin it descends from when it is a fill remainder.
+#[derive(Debug, Clone, Copy)]
+struct LeafInfo {
+	state: LeafState,
+	spent_by: Option<[u8; 32]>,
+	fill_root: Option<[u8; 32]>,
+}
+
+impl LeafInfo {
+	fn from_row(row: &crate::store::LeafRow) -> Self {
+		let spent_by = row.spent_by.as_ref().and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok());
+		let fill_root = CoinRecord::from_bytes(&row.record).ok().and_then(|r| fill_order_root(&r)).map(|l| l.0);
+		Self { state: row.state, spent_by, fill_root }
+	}
+}
+
+trait LostLookup {
+	async fn leaf_info(&self, leaf: &[u8; 32]) -> Result<Option<LeafInfo>, OrderError>;
+	async fn round_lost(&self, leaf: &[u8; 32]) -> Result<bool, OrderError>;
+	async fn refresh_into(&self, leaf: &[u8; 32]) -> Result<Option<[u8; 32]>, OrderError>;
+	async fn participation_gone(&self, pid: &[u8; 32]) -> Result<bool, OrderError>;
+}
+
+impl LostLookup for Store {
+	async fn leaf_info(&self, leaf: &[u8; 32]) -> Result<Option<LeafInfo>, OrderError> {
+		Ok(self.leaf(leaf).await?.as_ref().map(LeafInfo::from_row))
+	}
+
+	async fn round_lost(&self, leaf: &[u8; 32]) -> Result<bool, OrderError> {
+		let Some(bl) = self.batch_leaf(leaf).await? else { return Ok(false) };
+		Ok(self.round(bl.round_id).await?.is_some_and(|r| r.state == crate::store::RoundState::Lost))
+	}
+
+	async fn refresh_into(&self, leaf: &[u8; 32]) -> Result<Option<[u8; 32]>, OrderError> {
+		Ok(Store::refresh_into(self, leaf).await?)
+	}
+
+	async fn participation_gone(&self, pid: &[u8; 32]) -> Result<bool, OrderError> {
+		Ok(self.participation(pid).await?
+			.is_some_and(|p| matches!(p.state, crate::store::ParticipationState::Void | crate::store::ParticipationState::Expired)))
+	}
+}
+
+/// Whether `leaf`'s lineage root is lost: either its leaf row is lost (or
+/// expired when `include_expired` is set) or its batch round is lost (the
+/// latter holds even when the refreshed root coin was already `Spent` by a
+/// fill or cancel before the round left the chain).
+async fn root_is_lost<L: LostLookup>(lookup: &L, leaf: &[u8; 32], info: &LeafInfo, include_expired: bool)
+	-> Result<(bool, [u8; 32]), OrderError>
+{
+	let root = info.fill_root.unwrap_or(*leaf);
+	let state_lost = |s: LeafState| s == LeafState::Lost || (include_expired && s == LeafState::Expired);
+	let lost = if root == *leaf {
+		state_lost(info.state) || lookup.round_lost(&root).await?
+	} else {
+		let root_state_lost = lookup.leaf_info(&root).await?.is_some_and(|r| state_lost(r.state));
+		root_state_lost || lookup.round_lost(&root).await?
+	};
+	Ok((lost, root))
+}
+
+/// Walks from `leaf` back to the surviving coin whose exit brings the order's
+/// value home whole when a refresh round left the chain for good.
+async fn resolve_lost_exit<L: LostLookup>(lookup: &L, leaf: &[u8; 32], info: LeafInfo) -> Result<Option<[u8; 32]>, OrderError> {
+	if info.state == LeafState::Pending {
+		return Ok(None);
+	}
+	let mut seen = HashSet::new();
+	let gone_spend = info.state == LeafState::Spent && match info.spent_by {
+		Some(by) => lookup.participation_gone(&by).await?,
+		None => false,
+	};
+	let mut exit = if gone_spend {
+		*leaf
+	} else {
+		let (lost, root) = root_is_lost(lookup, leaf, &info, true).await?;
+		if !lost {
+			return Ok(None);
+		}
+		seen.insert(*leaf);
+		seen.insert(root);
+		let Some(from) = lookup.refresh_into(&root).await? else { return Ok(None) };
+		from
+	};
+	loop {
+		if !seen.insert(exit) {
+			return Ok(None);
+		}
+		let Some(exit_info) = lookup.leaf_info(&exit).await? else { break };
+		// An expired batch coin whose own round was final must not walk back
+		// to an even earlier coin whose forfeit was spent in a final round.
+		let (lost, exit_root) = root_is_lost(lookup, &exit, &exit_info, false).await?;
+		if !lost {
+			break;
+		}
+		seen.insert(exit_root);
+		let Some(prev) = lookup.refresh_into(&exit_root).await? else { return Ok(None) };
+		exit = prev;
+	}
+	Ok(Some(exit))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use std::collections::HashMap;
+
+	#[derive(Default)]
+	struct MockStore {
+		leaves: HashMap<[u8; 32], LeafInfo>,
+		lost_rounds: HashSet<[u8; 32]>,
+		refreshes: HashMap<[u8; 32], [u8; 32]>,
+		gone_participations: HashSet<[u8; 32]>,
+	}
+
+	impl LostLookup for MockStore {
+		async fn leaf_info(&self, leaf: &[u8; 32]) -> Result<Option<LeafInfo>, OrderError> {
+			Ok(self.leaves.get(leaf).copied())
+		}
+
+		async fn round_lost(&self, leaf: &[u8; 32]) -> Result<bool, OrderError> {
+			Ok(self.lost_rounds.contains(leaf))
+		}
+
+		async fn refresh_into(&self, leaf: &[u8; 32]) -> Result<Option<[u8; 32]>, OrderError> {
+			Ok(self.refreshes.get(leaf).copied())
+		}
+
+		async fn participation_gone(&self, pid: &[u8; 32]) -> Result<bool, OrderError> {
+			Ok(self.gone_participations.contains(pid))
+		}
+	}
+
+	#[test]
+	fn fill_order_root_walks_chained_fills_back_to_origin_coin() {
+		let dummy_sig = Signature::from_slice(&[1; 64]).unwrap();
+		let key = XOnlyPublicKey::from_slice(&[2; 32]).unwrap();
+		let asset = AssetId::from_slice(&[3; 32]).unwrap();
+		let board = arca_covenant::BoardRecord {
+			template: arca_covenant::Template::Board1,
+			owner: key, owner_nonce: [4; 32], operator_nonce: [5; 32],
+			exit_delay: arca_covenant::RelativeTime::from_units(254).unwrap(),
+			asset, value: 1_000_000,
+			chain: arca_covenant::Chain::new(elements::BlockHash::all_zeros()),
+			operator: key, landing: None,
+		};
+		let root_id = board.leaf_id();
+		let root_record = CoinRecord::Board(board);
+		assert_eq!(fill_order_root(&root_record), None, "a non-fill record has no fill root");
+
+		let fill1 = CoinRecord::Fill(Box::new(FillCoin {
+			fill: OrderFill { order: root_record, signature: dummy_sig, partial: true, inputs: vec![], outputs: vec![] },
+			index: 1,
+			leaf: FillLeaf::Rest { owner_nonce: [4; 32] },
+		}));
+		assert_eq!(fill_order_root(&fill1), Some(root_id), "one fill walks back to root");
+
+		let fill2 = CoinRecord::Fill(Box::new(FillCoin {
+			fill: OrderFill { order: fill1, signature: dummy_sig, partial: true, inputs: vec![], outputs: vec![] },
+			index: 1,
+			leaf: FillLeaf::Rest { owner_nonce: [4; 32] },
+		}));
+		assert_eq!(fill_order_root(&fill2), Some(root_id), "two chained fills walk back to root");
+	}
+
+	#[tokio::test]
+	async fn lost_exit_follows_fill_lineage_and_round_loss_to_refresh_origin() {
+		let c0 = [0x01; 32];
+		let c_new = [0x02; 32];
+		let r1 = [0x03; 32];
+		let r2 = [0x04; 32];
+		let fill1 = [0x11; 32];
+		let fill2 = [0x12; 32];
+		let part1 = [0x21; 32];
+
+		let mut store = MockStore::default();
+		store.leaves.insert(c0, LeafInfo { state: LeafState::Spent, spent_by: Some(part1), fill_root: None });
+		// C_new was already Spent by fill1 before its refresh round was lost,
+		// so its leaf row stayed Spent while its round became Lost.
+		store.leaves.insert(c_new, LeafInfo { state: LeafState::Spent, spent_by: Some(fill1), fill_root: None });
+		store.leaves.insert(r1, LeafInfo { state: LeafState::Spent, spent_by: Some(fill2), fill_root: Some(c_new) });
+		store.leaves.insert(r2, LeafInfo { state: LeafState::Lost, spent_by: None, fill_root: Some(c_new) });
+		store.refreshes.insert(c_new, c0);
+		store.lost_rounds.insert(c_new);
+
+		// 1-fill remainder (still Live in a pre-fix DB) and 2-fill remainder (Lost):
+		let r1_live = LeafInfo { state: LeafState::Live, spent_by: None, fill_root: Some(c_new) };
+		assert_eq!(resolve_lost_exit(&store, &r1, r1_live).await.unwrap(), Some(c0), "1-fill remainder while still Live");
+		assert_eq!(resolve_lost_exit(&store, &r2, store.leaves[&r2]).await.unwrap(), Some(c0), "2-fill chained remainder marked Lost");
+
+		// If the refresh round is NOT lost (e.g. only a taker's round was lost
+		// making R2 Lost), C0 was forfeited for the live refresh round and must
+		// NOT be returned as exit_coin.
+		store.lost_rounds.remove(&c_new);
+		assert_eq!(resolve_lost_exit(&store, &r2, store.leaves[&r2]).await.unwrap(), None, "taker round lost does not return refresh from_leaf");
+		assert_eq!(resolve_lost_exit(&store, &r1, r1_live).await.unwrap(), None, "healthy live remainder is not lost");
+	}
+
+	#[tokio::test]
+	async fn lost_exit_walks_chained_lost_refreshes_and_stops_on_cycles() {
+		let c0 = [0x01; 32];
+		let c1 = [0x02; 32];
+		let r1 = [0x03; 32];
+		let c2 = [0x04; 32];
+		let r2 = [0x05; 32];
+		let part2 = [0x22; 32];
+		let cancel = [0x33; 32];
+
+		let mut store = MockStore::default();
+		store.leaves.insert(c0, LeafInfo { state: LeafState::Spent, spent_by: Some([0x21; 32]), fill_root: None });
+		store.leaves.insert(c1, LeafInfo { state: LeafState::Spent, spent_by: Some([0x11; 32]), fill_root: None });
+		store.leaves.insert(r1, LeafInfo { state: LeafState::Spent, spent_by: Some(part2), fill_root: Some(c1) });
+		store.leaves.insert(c2, LeafInfo { state: LeafState::Spent, spent_by: Some([0x12; 32]), fill_root: None });
+		store.leaves.insert(r2, LeafInfo { state: LeafState::Lost, spent_by: None, fill_root: Some(c2) });
+		store.refreshes.insert(c1, c0);
+		store.refreshes.insert(c2, r1);
+		store.lost_rounds.insert(c2);
+
+		// Only R2's refresh round lost -> R1 is still live on chain via R1's round.
+		assert_eq!(resolve_lost_exit(&store, &r2, store.leaves[&r2]).await.unwrap(), Some(r1));
+		// Both R2's and R1's refresh rounds lost -> walks through R1 -> C1 -> C0.
+		store.lost_rounds.insert(c1);
+		assert_eq!(resolve_lost_exit(&store, &r2, store.leaves[&r2]).await.unwrap(), Some(c0));
+
+		// Pre-publication lost refresh (Spent by a void participation) when R1 is also lost.
+		store.gone_participations.insert(part2);
+		assert_eq!(resolve_lost_exit(&store, &r1, store.leaves[&r1]).await.unwrap(), Some(c0));
+		store.lost_rounds.remove(&c1);
+		assert_eq!(resolve_lost_exit(&store, &r1, store.leaves[&r1]).await.unwrap(), Some(r1));
+
+		// Cancelled order at a coin whose refresh round is lost must still
+		// report the surviving pre-refresh coin; when its root round is final,
+		// it is not lost.
+		let cancelled = LeafInfo { state: LeafState::Spent, spent_by: Some(cancel), fill_root: Some(c2) };
+		assert_eq!(resolve_lost_exit(&store, &r2, cancelled).await.unwrap(), Some(r1));
+		store.lost_rounds.insert(c1);
+		assert_eq!(resolve_lost_exit(&store, &r2, cancelled).await.unwrap(), Some(c0));
+		store.lost_rounds.remove(&c2);
+		store.lost_rounds.remove(&c1);
+		assert_eq!(resolve_lost_exit(&store, &r2, cancelled).await.unwrap(), None);
+
+		// Whole fill, unsigned fill, and cancel directly at a refreshed coin
+		// C_new whose refresh round is lost all resolve back to C0; when
+		// C_new's refresh round is final, none reports lost.
+		let mut spent_cases = MockStore::default();
+		let c_orig = [0x41; 32];
+		let c_ref = [0x42; 32];
+		let r_part = [0x43; 32];
+		let whole_fill = [0x51; 32];
+		let unsigned_fill = [0x52; 32];
+		let cancel_tx = [0x53; 32];
+		spent_cases.leaves.insert(c_orig, LeafInfo { state: LeafState::Spent, spent_by: Some([0x61; 32]), fill_root: None });
+		spent_cases.leaves.insert(c_ref, LeafInfo { state: LeafState::Spent, spent_by: Some(whole_fill), fill_root: None });
+		spent_cases.refreshes.insert(c_ref, c_orig);
+		spent_cases.lost_rounds.insert(c_ref);
+
+		let at_ref_whole = LeafInfo { state: LeafState::Spent, spent_by: Some(whole_fill), fill_root: None };
+		let at_ref_unsigned = LeafInfo { state: LeafState::Spent, spent_by: Some(unsigned_fill), fill_root: None };
+		let at_ref_cancel = LeafInfo { state: LeafState::Spent, spent_by: Some(cancel_tx), fill_root: None };
+		let at_rem_whole = LeafInfo { state: LeafState::Spent, spent_by: Some(whole_fill), fill_root: Some(c_ref) };
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_whole).await.unwrap(), Some(c_orig), "whole fill at lost refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_unsigned).await.unwrap(), Some(c_orig), "unsigned fill at lost refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_cancel).await.unwrap(), Some(c_orig), "cancel at lost refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &r_part, at_rem_whole).await.unwrap(), Some(c_orig), "whole fill at remainder of lost refreshed coin");
+
+		spent_cases.lost_rounds.remove(&c_ref);
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_whole).await.unwrap(), None, "whole fill at final refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_unsigned).await.unwrap(), None, "unsigned fill at final refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &c_ref, at_ref_cancel).await.unwrap(), None, "cancel at final refreshed coin");
+		assert_eq!(resolve_lost_exit(&spent_cases, &r_part, at_rem_whole).await.unwrap(), None, "whole fill at remainder of final refreshed coin");
+
+		// Chained walk stops on an Expired coin whose own round was final:
+		// its forfeit was spent in a final round, so walking past it to an
+		// even earlier coin would name a spent coin.
+		let mut expired_chain = MockStore::default();
+		let e0 = [0x70; 32];
+		let e1 = [0x71; 32];
+		let e2 = [0x72; 32];
+		expired_chain.leaves.insert(e0, LeafInfo { state: LeafState::Spent, spent_by: Some([0x80; 32]), fill_root: None });
+		expired_chain.leaves.insert(e1, LeafInfo { state: LeafState::Expired, spent_by: None, fill_root: None });
+		expired_chain.leaves.insert(e2, LeafInfo { state: LeafState::Lost, spent_by: None, fill_root: None });
+		expired_chain.refreshes.insert(e1, e0);
+		expired_chain.refreshes.insert(e2, e1);
+		expired_chain.lost_rounds.insert(e2);
+		assert_eq!(resolve_lost_exit(&expired_chain, &e2, expired_chain.leaves[&e2]).await.unwrap(), Some(e1),
+			"chained walk stops at an Expired coin whose own round was final");
+		expired_chain.lost_rounds.insert(e1);
+		assert_eq!(resolve_lost_exit(&expired_chain, &e2, expired_chain.leaves[&e2]).await.unwrap(), Some(e0),
+			"chained walk continues past an Expired coin only if its own round was also lost");
+
+		// Defensive cycle guard in refresh chain.
+		let mut cyclic = MockStore::default();
+		let a = [0xa1; 32];
+		let b = [0xb1; 32];
+		cyclic.leaves.insert(a, LeafInfo { state: LeafState::Lost, spent_by: None, fill_root: None });
+		cyclic.leaves.insert(b, LeafInfo { state: LeafState::Lost, spent_by: None, fill_root: None });
+		cyclic.refreshes.insert(a, b);
+		cyclic.refreshes.insert(b, a);
+		assert_eq!(resolve_lost_exit(&cyclic, &a, cyclic.leaves[&a]).await.unwrap(), None);
+	}
 }

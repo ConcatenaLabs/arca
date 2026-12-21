@@ -51,7 +51,7 @@ use arca_covenant::{ExplicitOutput, LeafId, OffboardPolicy, RelativeTime};
 use super::chain::{hex, unhex, unhex32};
 use super::client::{key_proof_digest, participation_id, Wanted};
 use super::keys::{ORDERS, RECEIVE};
-use super::pay::{In, Margins};
+use super::pay::In;
 use super::round::{fee_within, refresh_fee, schedule_of, DEFAULT_MAX_FEE_PPM};
 use super::take::offboard_fee;
 use super::wallet::{amount, sign, Wallet};
@@ -188,7 +188,7 @@ impl Wallet {
 		let schedule = schedule_of(info, a);
 		// The margin the round's offboard output holds for its unlock, as the
 		// operator prices it: the unlock's size does not depend on the keys.
-		let m = Margins::of(info, a)?;
+		let m = self.margins(info, a)?;
 		let probe = OffboardPolicy { unlock_hash: [0; 32], destination: ExplicitOutput::new(a, ask.amount, terms.script_pubkey()),
 			operator: self.operator, reclaim_delay: RelativeTime::from_units(1).map_err(|e| Error::Refused(e.to_string()))? };
 		let margin = probe.unlock_margin(m.floor, m.multiple);
@@ -391,6 +391,11 @@ impl Wallet {
 		let mut out = vec![];
 		let now = self.now()?.to_consensus_u32();
 		for (id, terms, _, amount, placed_at, unlock_after) in self.store.orders()? {
+			match self.slice_item(&id) {
+				super::slice::Item::Go => {},
+				super::slice::Item::Skip => continue,
+				super::slice::Item::Stop => break,
+			}
 			let Some((_, _, _, _, state, preimage, _)) = self.store.participation(&id)? else { continue };
 			let Some(at) = placed_at else {
 				if state == "released" {

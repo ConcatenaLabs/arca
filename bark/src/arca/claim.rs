@@ -462,10 +462,10 @@ impl Wallet {
 		let leaf = self.own_leaf_for("distribution")?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let probe = ExplicitOutput::new(asset, need, leaf.policy(self.operator, self.genesis).script_pubkey());
-		let (inputs, _margin, change) = self.choose_coins(info, asset, need, &probe, min)?;
-		let mut outs = vec![Out { asset, value: need, leaf: leaf.clone(), mailbox, until: None }];
+		let (inputs, _margin, change) = self.choose_coins(info, asset, need, &probe, min).map_err(Error::without_figures)?;
+		let mut outs = vec![Out { payer_mailbox: None, asset, value: need, leaf: leaf.clone(), mailbox, until: None }];
 		if change > 0 {
-			outs.push(Out { asset, value: change, leaf: self.own_leaf_for("change")?, mailbox, until: None });
+			outs.push(Out { payer_mailbox: None, asset, value: change, leaf: self.own_leaf_for("change")?, mailbox, until: None });
 		}
 		self.transfer_back(&inputs, &outs)?;
 		let id = self.store.nonce(&leaf.owner_nonce)?.and_then(|n| n.leaf_id)
@@ -672,7 +672,7 @@ impl Wallet {
 			Some(h) => self.chain.median_time_at(h)?.and_then(|t| MedianTime::from_consensus(t).ok()).map_or(now, |t| t.min(now)),
 			None => now,
 		};
-		let (policy, _) = self.leaf_policy(record.asset(), as_of)?;
+		let (policy, _, _) = self.batch_leaf_policy(&batch, record.asset(), as_of)?;
 		let valid = record.validate(&round, &policy, &owner, &nonce)
 			.map_err(|e| Error::Refused(format!("the claim leaf in round {} fails the wallet's checks: {}", round_txid, e)))?;
 		// A claim-1 leaf lapses on the terms its record names, which the
@@ -714,7 +714,7 @@ impl Wallet {
 		}
 		let t = MedianTime::from_consensus(now.to_consensus_u32().saturating_sub(3600)).map_err(|e| Error::Node(e.to_string()))?;
 		let auths = valid.sign_auths(&key, t);
-		let answer = self.server.post("claim_leaf", &json!({"leaf_id": valid.leaf_id().to_string(),
+		let answer = self.hand_over("claim_leaf", &json!({"leaf_id": valid.leaf_id().to_string(),
 			"auths": auths.iter().map(|(s, t)| json!({"signature": hex(s.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()}))?;
 		let coin = record.coin(preimage, auths)?;
 		let first = record.first_expiry();

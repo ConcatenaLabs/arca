@@ -1,44 +1,61 @@
 //! The wallet's chain source: a `sequentiad` reached over JSON-RPC.
 //!
 //! The wallet never counts confirmations. A transaction it relies on (a round,
-//! a board) is **final** when its block is in the node's active chain,
-//! certified by the committee (the node reports the certificate for that block
-//! or for one above it), and its Bitcoin anchor is buried: the anchor height of
-//! the tip less the block's is at least the anchor depth, while the node
-//! reports its tip's anchor as validated and `ok`. That is the server's rule
-//! and SeqLN's. Sequentia reorganises whenever its anchor does, with no depth
-//! limit, so finality is read from the node in every view it is asked in
-//! (below), and never remembered past it. Only a block's certificate is
-//! kept, by the block's hash: the committee's countersignatures for a block
-//! are only added, so a block certified stays certified. Whether it is still
-//! in the active chain, how deep its anchor is buried and the node's anchor
-//! status are read again in every view.
+//! a board) is **final** when the active chain holds its block, the block
+//! has the required PoS evidence and its Bitcoin anchor is buried.
+//! A header reporting `posfinal` needs its own final proof, a standing
+//! anchor, no unresolved conflict, an operational chain and an integer
+//! `anchordepth` of at least 1. For a legacy block, a committee certificate
+//! on it or a descendant suffices, as does a live final proof on the first
+//! explicit descendant. Burial is the difference in anchor heights from the tip, capped by the node's
+//! reported depth. The tip's anchor must also be validated and `ok`.
+//! Sequentia follows Bitcoin reorganisations without a depth limit.
+//! Only legacy certificates are kept by block hash. Explicit proofs are
+//! read again at every look and command. The active chain, anchor burial
+//! and the anchor status are checked in each view.
 //!
 //! **The anchor depth** is the operator's: the wallet judges finality as the
 //! operator it uses does, from the `finality.anchor_depth` its `info`
 //! publishes ([`ChainSource::follow_anchor_depth`]), so that a coin the
 //! operator takes into a round is one the wallet calls final, and the other
-//! way round. An operator that publishes none is held to [`ANCHOR_DEPTH`].
-//! On the main chain (`sequentia`) the wallet never goes below
-//! [`ANCHOR_DEPTH`], whatever the operator publishes. At depth 0 a coin is
-//! final once its block is certified while the node's anchor status is `ok`:
-//! a Bitcoin reorganisation of the anchored block still takes the block, and
-//! everything built on it, out of the chain, and the wallet follows that as
-//! it follows any other.
+//! way round, on every chain. An operator that publishes none is held to
+//! [`ANCHOR_DEPTH`], which is 0: a coin is final once its block is certified
+//! while the node's anchor status is `ok`. An operator may publish a deeper
+//! depth for its own protection, and the wallet then waits for that many
+//! Bitcoin blocks too. Final is never irreversible against Bitcoin: at any
+//! depth a Bitcoin reorganisation of the anchored block still takes the
+//! block, and everything built on it, out of the chain, and the wallet
+//! follows that as it follows any other.
 //!
 //! The node must run with `-txindex`, so the wallet can fetch any transaction
 //! by its id, and with `-validateanchor`, without which it has no notion of
 //! finality.
 //!
-//! **The view.** Every answer the wallet reads of the chain is fixed by three
+//! **The blocks seen.** A search of the chain (who pays a script, who spends
+//! an outpoint) reads each block it crosses once and keeps a summary of it
+//! by its hash: short digests of what it pays and spends, its height, its
+//! parent ([`BlockSeen`]). Each block's bytes are checked against the hash
+//! asked before anything of it is kept. The wallet keeps the summaries in its
+//! store too (`chain_seen`), so a new session (a page reloaded, a command of
+//! its own process) reads only the blocks it has not seen. When every block
+//! up to the view's tip is already in memory, a search walks that chain from
+//! the tip down through each block's parent with no extra RPCs; otherwise it
+//! advances from the start height in [`BATCH_MOST`]-block windows, verifying
+//! parent-hash continuity across windows and stopping as soon as it is
+//! answered, so a summary of a block a reorganisation took out, of any depth,
+//! is never used. At most [`SEEN_MOST`] are kept, the lowest heights dropped
+//! first.
+//!
+//! **The view.** Most answers the wallet reads of the chain is fixed by three
 //! things: the tip of the active chain (`bestblockhash`), the node's view of
 //! its anchors (`getanchorstatus`), and the transactions in its mempool
 //! (`getrawmempool`). A reorganisation of any depth, an anchor-driven one
 //! included, changes the tip; a parent chain the node can no longer follow
 //! changes the anchor status; a broadcast, a replacement or an eviction
 //! changes the mempool. While those three stand, the node gives the same
-//! answer to the same read, so the source keeps each read's answer for the
-//! view it was read in ([`ChainSource::new_command`]): the reads of a block
+//! answer for most reads. Explicit proofs can change even at a fixed tip,
+//! so they expire at each look and command. Other answers are kept for the
+//! view they were read in ([`ChainSource::new_command`]): the reads of a block
 //! header, a transaction, an output, a scan of the set of unspent outputs, a
 //! block, an address. It looks at the three again before it answers anything
 //! at the start of every command, after anything else may have moved the
@@ -46,7 +63,14 @@
 //! of the wallet's own; [`gap`]), and at least once a second; any change to
 //! one of them drops every answer kept but those fixed by what they name (a
 //! transaction's bytes by its id, a header's or a block's by its hash, a
-//! script's address), which no view changes. What the node values at broadcast
+//! script's address), which no view changes, and what a scan of the set of
+//! unspent outputs found for a script, which a new block leaves as it was
+//! unless it pays the script or spends an output found for it: such an answer
+//! is carried into the next view while the chain only grew and the anchor
+//! status stands ([`ChainSource::carry_scanned`]), so a wallet watching
+//! scripts no block touches scans the node's whole set once, not at every
+//! block. Every scan carries the scripts the wallet watches
+//! ([`ChainSource::scan_also`]), so a view needs one at most. What the node values at broadcast
 //! (its fee whitelist, its rates, its relay floor) can change while the view
 //! stands, and is read again in every command. The wallet's checks run as
 //! often as before; they read the chain as it is when they run, at the price
@@ -85,15 +109,15 @@ use serde_json::{json, Value};
 
 use serde::de::DeserializeOwned;
 
-use sequentia_ext::rpc::{Auth, BlockchainInfo, Client, Error as RpcError};
+use sequentia_ext::rpc::{Auth, BlockchainInfo, Client, Error as RpcError, HeaderFinality};
 use sequentia_ext::{Block, BlockHeader, BlockHeaderExt};
 
 use super::Error;
 
-/// The Bitcoin blocks that bury a final block's anchor, when the operator
-/// publishes no depth of its own, and the least the wallet accepts on the
-/// main chain ([`ChainSource::follow_anchor_depth`]).
-pub const ANCHOR_DEPTH: u64 = 2;
+/// The Bitcoin blocks that bury a final block's anchor when the operator
+/// publishes no depth of its own: none, so a block is final once it is
+/// certified ([`ChainSource::follow_anchor_depth`]).
+pub const ANCHOR_DEPTH: u64 = 0;
 
 /// The most transactions [`ChainSource::gone`] reads walking back through
 /// parents that are off the chain.
@@ -104,6 +128,27 @@ pub const GONE_REACH: usize = 512;
 struct GoneWalk {
 	left: usize,
 	cut: bool,
+}
+
+/// The seconds a block of the chain takes, nominally: what turns a coin's
+/// exit delay into the blocks a search for a spend of its path reads
+/// ([`ChainSource::spender_within`]).
+pub const BLOCK_SECONDS: u64 = 60;
+
+/// What a search of a bounded stretch of the chain found
+/// ([`ChainSource::spender_within`], [`ChainSource::find_payment_within`]).
+#[derive(Debug, Clone)]
+pub enum Search<T> {
+	/// What it looked for.
+	Found(T),
+	/// Nothing, wherever it could be: an output unspent in the chain and in
+	/// the mempool, or a payment in no block from the search's start up to
+	/// the tip.
+	Absent,
+	/// Not in the blocks read, which end at height `to`, below the tip: the
+	/// search was cut short, as [`ChainSource::gone`] is past
+	/// [`GONE_REACH`], and says nothing of the blocks above them.
+	CutShort { to: u64 },
 }
 
 /// The most transactions [`ChainSource::rebroadcast_with_parents`] sends
@@ -174,6 +219,8 @@ pub struct ChainSource {
 	/// node's route refuses a scan of that many, then [`SCAN_MOST`]
 	/// ([`ChainSource::coins_at`]).
 	scan_most: Arc<AtomicU64>,
+	#[cfg(test)]
+	busy_patience: std::time::Duration,
 }
 
 /// How long a view stands, at most, before the source looks at the node again.
@@ -302,7 +349,7 @@ struct Memo {
 	/// The requests made of the node one read at a time, by method: what a
 	/// command's cost names when it made many ([`ChainSource::asked_by_method`]).
 	alone: BTreeMap<String, u64>,
-	/// Blocks the node reported certified by the committee, by hash. A block's
+	/// Legacy blocks the node reported certified by the committee, by hash. A block's
 	/// certificate is judged against the stake state its parent leaves, so every
 	/// node answers alike for that hash, and the committee's countersignatures
 	/// it counts are only ever added: once certified, a block of that hash stays
@@ -322,48 +369,236 @@ struct Memo {
 	/// ([`ChainSource::seen_range`]). So a block is read and decoded once for
 	/// every search that crosses it, in every later command too: a wallet with
 	/// hundreds of coins resting on outputs spent long ago searched the same
-	/// blocks once for each coin, in each command.
+	/// blocks once for each coin, in each command. The wallet keeps them in
+	/// its store as well ([`ChainSource::seen_to_keep`]), so a new session
+	/// reads only the blocks it has not seen; at most [`SEEN_MOST`].
 	seen: HashMap<BlockHash, Arc<BlockSeen>>,
+	/// Highest block height currently held in [`Memo::seen`], updated on
+	/// inserts and evictions so searches can detect warm indexes near the tip.
+	seen_max_height: Option<u64>,
+	/// The blocks of [`Memo::seen`] read since the wallet last kept them.
+	unkept: Vec<BlockHash>,
 	/// Blocks decoded from the node's bytes ([`ChainSource::blocks_decoded`]).
 	decoded: u64,
 	/// What each script scanned for in this view's set of unspent outputs
 	/// pays there (outpoint and height), whether found or not. A scan reads
 	/// the set at the tip, so its answer for a script stands until the tip
 	/// or the anchor status moves, when it is dropped with every answer of
-	/// the view: a later scan for scripts all scanned before is answered
-	/// from here, and one for some new ones scans only those.
+	/// the view, and carried into the next view where the blocks between
+	/// leave it standing ([`Memo::carried`]): a later scan for scripts all
+	/// scanned before is answered from here, and one for some new ones scans
+	/// only those.
 	scanned: HashMap<Script, Vec<(OutPoint, u64)>>,
+	/// The block at whose tip each answer of [`Memo::scanned`] was read (the
+	/// scan's `bestblock`, or the tip it was carried to): only an answer read
+	/// at the view's own tip is carried to the next view.
+	scanned_at: HashMap<Script, BlockHash>,
+	/// What the views before scanned, when the tip moved and the anchor
+	/// status did not: carried into the new view, script by script, where the
+	/// blocks between pay nothing to the script and spend none of what it
+	/// found ([`ChainSource::carry_scanned`]).
+	carried: Option<Carried>,
+	/// Scripts every scan carries beside the ones asked for
+	/// ([`ChainSource::scan_also`]).
+	also: Vec<Script>,
 	/// Counts each drop of the view's answers: what tells a scan answered in
 	/// one view from one answered in the next.
 	view_drops: u64,
+	/// How many scans of the set this source asked the node for, and how many
+	/// scripts' answers it carried into a later view ([`ChainSource::scans`]).
+	scans: u64,
+	carried_count: u64,
+	/// Tests only: the source is held still ([`ChainSource::held_still`]).
+	#[cfg(test)]
+	still: Option<Still>,
 }
 
-/// What a block pays and spends, as a search of the chain needs it: each
-/// output's script and each input's outpoint, with the place of its
-/// transaction in the block; and the block's parent, which links the blocks
-/// of a search to the hash at its top.
+/// Tests only: what holds a source still ([`ChainSource::held_still`]). It
+/// counts only the gaps its own test calls for, never those other tests'
+/// requests to an operator count in the process ([`GAPS`]), and its clock
+/// stands until its test moves it. A test that counts a source's requests
+/// then counts the same whatever else runs and however loaded the machine.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy)]
+struct Still {
+	gaps: u64,
+	now: Option<web_time::Instant>,
+}
+
+impl Memo {
+	/// The gaps come so far ([`gaps`]); a source held still counts its own.
+	fn gaps_now(&self) -> u64 {
+		#[cfg(test)]
+		if let Some(s) = self.still {
+			return s.gaps;
+		}
+		GAPS.load(Ordering::SeqCst)
+	}
+
+	/// The instant now, on the source's clock.
+	fn now(&self) -> web_time::Instant {
+		#[cfg(test)]
+		if let Some(now) = self.still.and_then(|s| s.now) {
+			return now;
+		}
+		web_time::Instant::now()
+	}
+
+	/// How long ago `t` was, on the source's clock.
+	fn since(&self, t: web_time::Instant) -> std::time::Duration {
+		#[cfg(test)]
+		if let Some(now) = self.still.and_then(|s| s.now) {
+			return now.saturating_duration_since(t);
+		}
+		t.elapsed()
+	}
+}
+
+/// What a view scanned, kept past it ([`Memo::carried`]): its tip, that
+/// tip's height, the node's anchor status then, and each script's answer.
 #[derive(Debug)]
+struct Carried {
+	tip: BlockHash,
+	height: u64,
+	anchors: String,
+	scanned: HashMap<Script, Vec<(OutPoint, u64)>>,
+}
+
+/// The most blocks a scan's answers are carried across ([`ChainSource::carry_scanned`]):
+/// past them the set is scanned again.
+pub const CARRY_MOST: u64 = 120;
+
+/// What a block pays and spends, as a search of the chain needs it: a short
+/// digest ([`digest`]) of each output's script and of each input's outpoint;
+/// the block's height; and its parent, which links the blocks of a search to
+/// the hash at its top. A digest only says where to look: a block whose
+/// digests match what a search looks for is read again and its transactions
+/// compared in full, so a digest that matches by chance costs one read and
+/// never a wrong answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockSeen {
 	prev: BlockHash,
-	/// Each output's script, with its transaction's place and its index.
-	pays: Vec<(Script, u32, u32)>,
-	/// Each input's outpoint, with its transaction's place.
-	spends: Vec<(OutPoint, u32)>,
+	height: u64,
+	pays: Box<[u64]>,
+	spends: Box<[u64]>,
+}
+
+/// The most blocks the wallet keeps a [`BlockSeen`] of, in memory and in its
+/// store: 100,000, about 69 days of one-minute blocks. A block of ten
+/// outputs and ten inputs costs about 315 bytes in the store and 200 to 330
+/// bytes in memory, so the index holds some 30 MB at the bound, and more
+/// where blocks are larger. Past it, the blocks of the
+/// lowest heights are dropped first ([`ChainSource::seen_to_keep`]); a search
+/// below them reads them again.
+pub const SEEN_MOST: usize = 100_000;
+
+/// The most off-chain headers [`ChainSource::fork_height`] walks before
+/// giving up so a corrupt RPC reporting huge heights cannot spin forever.
+pub const FORK_WALK_MAX: usize = SEEN_MOST;
+
+/// The merkle root of `block`'s transactions, by their txids, as a header
+/// commits to it (an odd last node paired with itself); `None` for a block
+/// with none.
+fn merkle_root(block: &Block) -> Option<elements::TxMerkleNode> {
+	use elements::hashes::{sha256d, Hash};
+	let mut level: Vec<[u8; 32]> = block.txdata.iter().map(|t| t.txid().to_byte_array()).collect();
+	if level.is_empty() {
+		return None;
+	}
+	while level.len() > 1 {
+		if level.len() % 2 == 1 {
+			level.push(*level.last().expect("one at least"));
+		}
+		level = level.chunks(2).map(|p| {
+			let mut b = [0u8; 64];
+			b[..32].copy_from_slice(&p[0]);
+			b[32..].copy_from_slice(&p[1]);
+			sha256d::Hash::hash(&b).to_byte_array()
+		}).collect();
+	}
+	Some(elements::TxMerkleNode::from_byte_array(level[0]))
+}
+
+/// The first eight bytes of the SHA-256 of `bytes`, as a number.
+fn digest(bytes: &[u8]) -> u64 {
+	use elements::hashes::{sha256, Hash};
+	let h = sha256::Hash::hash(bytes);
+	u64::from_le_bytes(h.to_byte_array()[..8].try_into().expect("eight bytes"))
+}
+
+/// [`digest`] of an output's script.
+fn script_digest(script: &Script) -> u64 {
+	digest(script.as_bytes())
+}
+
+/// [`digest`] of an outpoint, as a transaction's input serialises it.
+fn outpoint_digest(o: &OutPoint) -> u64 {
+	digest(&elements::encode::serialize(o))
 }
 
 impl BlockSeen {
-	fn of(block: &Block) -> BlockSeen {
+	fn of(block: &Block, height: u64) -> BlockSeen {
 		let mut pays = vec![];
 		let mut spends = vec![];
-		for (t, tx) in block.txdata.iter().enumerate() {
-			for (v, o) in tx.output.iter().enumerate() {
-				pays.push((o.script_pubkey.clone(), t as u32, v as u32));
-			}
-			for i in &tx.input {
-				spends.push((i.previous_output, t as u32));
-			}
+		for tx in &block.txdata {
+			pays.extend(tx.output.iter().map(|o| script_digest(&o.script_pubkey)));
+			spends.extend(tx.input.iter().map(|i| outpoint_digest(&i.previous_output)));
 		}
-		BlockSeen { prev: block.header.prev_blockhash, pays, spends }
+		pays.sort_unstable();
+		pays.dedup();
+		spends.sort_unstable();
+		spends.dedup();
+		BlockSeen { prev: block.header.prev_blockhash, height, pays: pays.into(), spends: spends.into() }
+	}
+
+	fn may_pay(&self, d: u64) -> bool {
+		self.pays.binary_search(&d).is_ok()
+	}
+
+	fn may_spend(&self, d: u64) -> bool {
+		self.spends.binary_search(&d).is_ok()
+	}
+}
+
+/// A [`BlockSeen`] as the wallet's store keeps it: the block's hash, height
+/// and parent, and its digests, eight bytes each, little-endian.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeenRow {
+	pub hash: BlockHash,
+	pub height: u64,
+	pub prev: BlockHash,
+	pub pays: Vec<u8>,
+	pub spends: Vec<u8>,
+}
+
+impl SeenRow {
+	fn of(hash: BlockHash, b: &BlockSeen) -> SeenRow {
+		let bytes = |d: &[u64]| d.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+		SeenRow { hash, height: b.height, prev: b.prev, pays: bytes(&b.pays), spends: bytes(&b.spends) }
+	}
+
+	/// The summary the row keeps; `None` for a row whose digests are not a
+	/// whole number of eight bytes or not in order (a store damaged or of
+	/// another kind): the block is then read again.
+	fn seen(&self) -> Option<BlockSeen> {
+		if self.prev == self.hash {
+			return None;
+		}
+		let digests = |b: &[u8]| -> Option<Box<[u64]>> {
+			if b.len() % 8 != 0 {
+				return None;
+			}
+			let d: Vec<u64> = b.chunks(8).map(|c| u64::from_le_bytes(c.try_into().expect("eight bytes"))).collect();
+			d.windows(2).all(|w| w[0] < w[1]).then(|| d.into())
+		};
+		Some(BlockSeen { prev: self.prev, height: self.height, pays: digests(&self.pays)?, spends: digests(&self.spends)? })
+	}
+}
+
+impl Memo {
+	// A conflict can arise or clear without a change of tip or anchor.
+	fn forget_proofs(&mut self) {
+		self.view.retain(|k, a| !(k.starts_with("getblockheader ") && matches!(a, Ok(v) if !v["posfinal"].is_null())));
 	}
 }
 
@@ -406,7 +641,7 @@ fn scan_too_large(e: &RpcError) -> bool {
 /// makes of the request: a gateway or a proxy restarting or out of upstream
 /// slots (5xx), a rate limit (429), a request that ran out of time (408), a
 /// credential refused while a restarted node's cookie is read again (401).
-fn transient_status(status: i32) -> bool {
+pub(crate) fn transient_status(status: i32) -> bool {
 	status >= 500 || matches!(status, 401 | 408 | 429)
 }
 
@@ -524,8 +759,8 @@ pub const BUSY_PATIENCE: std::time::Duration = std::time::Duration::from_secs(12
 fn kept_of(r: Result<Value, RpcError>) -> Result<Kept, RpcError> {
 	match r {
 		Ok(v) => Ok(Ok(v)),
-		// Busy is no answer of the view: never kept.
-		Err(RpcError::Rpc { code, message }) if busy(code, &message) => Err(RpcError::Rpc { code, message }),
+		// Busy or warming up (-28) is no answer of the view: never kept.
+		Err(RpcError::Rpc { code, message }) if busy(code, &message) || code == -28 => Err(RpcError::Rpc { code, message }),
 		Err(RpcError::Rpc { code, message }) => Ok(Err((code, message))),
 		Err(e) => Err(e),
 	}
@@ -545,17 +780,40 @@ fn node(e: RpcError) -> Error {
 }
 
 fn not_found(e: &RpcError) -> bool {
-	matches!(e, RpcError::Rpc { code: -5, .. } | RpcError::Rpc { code: -8, .. })
+	match e {
+		RpcError::Rpc { code, message } if busy(*code, message) => false,
+		RpcError::Rpc { code: -5 | -8, .. } => true,
+		_ => false,
+	}
 }
 
 /// The anchor depth the wallet counts for an operator that publishes
-/// `published` on the chain named `chain_name` ([`ChainSource::follow_anchor_depth`]).
-pub fn anchor_depth_of(published: Option<u64>, chain_name: &str) -> u64 {
-	match published {
-		None => ANCHOR_DEPTH,
-		Some(d) if chain_name == "sequentia" => d.max(ANCHOR_DEPTH),
-		Some(d) => d,
-	}
+/// `published`, on any chain: the operator's own, or [`ANCHOR_DEPTH`] when it
+/// publishes none ([`ChainSource::follow_anchor_depth`]).
+pub fn anchor_depth_of(published: Option<u64>) -> u64 {
+	published.unwrap_or(ANCHOR_DEPTH)
+}
+
+/// Maximum windowed walk attempts before falling back to a single
+/// [`ChainSource::seen_range`] call when consecutive windows encounter
+/// mid-search reorganisations.
+const WINDOW_ATTEMPTS: usize = 2;
+
+/// Control flow returned by a [`ChainSource::walk_seen_windows`] visitor.
+enum WalkStep {
+	Continue,
+	Done,
+}
+
+/// Outcome of an anchored windowed walk ([`ChainSource::walk_seen_windows_anchored`]).
+enum AnchoredWalk<S> {
+	/// Every visited block belongs to one unbroken chain hanging from the
+	/// required anchor (when one is given).
+	Complete(S, Option<(u64, BlockHash)>),
+	/// No block was present at or above `from` (the chain shortened mid-view).
+	Empty,
+	/// The first block at `from` did not hang from the required anchor.
+	AnchorMismatch,
 }
 
 impl ChainSource {
@@ -572,7 +830,53 @@ impl ChainSource {
 			client: Client::new(url, auth).with_timeout(60), memo: Arc::new(Mutex::new(Memo::default())),
 			anchor_depth: Arc::new(AtomicU64::new(ANCHOR_DEPTH)),
 			scan_most: Arc::new(AtomicU64::new(SCAN_WHOLE as u64)),
+			#[cfg(test)]
+			busy_patience: BUSY_PATIENCE,
 		}
+	}
+
+	fn busy_patience(&self) -> std::time::Duration {
+		#[cfg(test)]
+		{ self.busy_patience }
+		#[cfg(not(test))]
+		{ BUSY_PATIENCE }
+	}
+
+	#[cfg(test)]
+	fn with_busy_patience(mut self, patience: std::time::Duration) -> Self {
+		self.busy_patience = patience;
+		self
+	}
+
+	/// Tests only: the source held still ([`Still`]), its clock standing at
+	/// the moment it is held.
+	#[cfg(test)]
+	fn held_still(self) -> Self {
+		self.memo.lock().expect("the chain memo").still = Some(Still { gaps: 0, now: Some(web_time::Instant::now()) });
+		self
+	}
+
+	/// Tests only: isolates this source from process-wide operator gaps while
+	/// keeping the real wall clock running (for tests that verify view-window
+	/// timing against a slow node).
+	#[cfg(test)]
+	fn with_own_gaps(self) -> Self {
+		self.memo.lock().expect("the chain memo").still = Some(Still { gaps: 0, now: None });
+		self
+	}
+
+	/// Tests only: a gap ([`gap`]) for a source held still.
+	#[cfg(test)]
+	fn still_gap(&self) {
+		self.memo.lock().expect("the chain memo").still.as_mut().expect("a source held still").gaps += 1;
+	}
+
+	/// Tests only: moves the clock of a source held still on by `d`.
+	#[cfg(test)]
+	fn still_pass(&self, d: std::time::Duration) {
+		let mut m = self.memo.lock().expect("the chain memo");
+		let now = m.still.as_mut().expect("a source held still").now.as_mut().expect("a frozen clock");
+		*now += d;
 	}
 
 	/// The Bitcoin blocks that must bury a certified block's anchor for the
@@ -584,13 +888,12 @@ impl ChainSource {
 	}
 
 	/// Follows the anchor depth an operator publishes (`published`, its
-	/// `info`'s `finality.anchor_depth`) on the chain named `chain_name`, and
-	/// returns the depth finality counts from now on: the operator's;
-	/// [`ANCHOR_DEPTH`] when it publishes none; and never less than
-	/// [`ANCHOR_DEPTH`] on the main chain. Every clone of the source follows
-	/// it.
-	pub fn follow_anchor_depth(&self, published: Option<u64>, chain_name: &str) -> u64 {
-		let d = anchor_depth_of(published, chain_name);
+	/// `info`'s `finality.anchor_depth`), and returns the depth finality
+	/// counts from now on: the operator's, on every chain, or
+	/// [`ANCHOR_DEPTH`] when it publishes none. Every clone of the source
+	/// follows it.
+	pub fn follow_anchor_depth(&self, published: Option<u64>) -> u64 {
+		let d = anchor_depth_of(published);
 		self.anchor_depth.store(d, Ordering::SeqCst);
 		d
 	}
@@ -605,6 +908,7 @@ impl ChainSource {
 	pub fn new_command(&self) {
 		let mut m = self.memo.lock().expect("the chain memo");
 		m.looked_this_command = false;
+		m.forget_proofs();
 		m.shared = false;
 		m.last_command = std::mem::take(&mut m.command);
 	}
@@ -623,6 +927,24 @@ impl ChainSource {
 		}
 	}
 
+
+	/// Drops all view-scoped answers cached in [`Memo`] (`view`, `pool`,
+	/// `gone`, `scanned`, `scanned_at`, `carried`, `key`, `looked`) without
+	/// disturbing immutable entries (`named`, `certified`, `headers`, `seen`).
+	/// The next read looks at the node again and fetches fresh answers even
+	/// when the tip hash has not changed.
+	pub fn drop_view(&self) {
+		let mut m = self.memo.lock().expect("the chain memo");
+		m.key = None;
+		m.looked = None;
+		m.view.clear();
+		m.pool.clear();
+		m.gone.clear();
+		m.scanned.clear();
+		m.scanned_at.clear();
+		m.carried = None;
+		m.view_drops += 1;
+	}
 
 	/// The requests this source made of the node (a batch is one), and the
 	/// reads it answered from what it kept for the view, since it was made.
@@ -643,7 +965,7 @@ impl ChainSource {
 	/// since the command's look.
 	fn look_due(m: &Memo) -> bool {
 		let window = if m.looked_this_command { VIEW_FOR } else if m.shared { BURST_VIEW_FOR } else { return true };
-		!(m.gaps == GAPS.load(Ordering::SeqCst) && m.looked.is_some_and(|t| t.elapsed() < window))
+		!(m.gaps == m.gaps_now() && m.looked.is_some_and(|t| m.since(t) < window))
 	}
 
 	/// Looks at the view again when it is due ([`Self::look_due`]): the tip,
@@ -664,7 +986,7 @@ impl ChainSource {
 		if !Self::look_due(m) {
 			return Ok(None);
 		}
-		let gaps = GAPS.load(Ordering::SeqCst);
+		let gaps = m.gaps_now();
 		if m.gaps != gaps {
 			m.command.clear();
 		}
@@ -702,14 +1024,14 @@ impl ChainSource {
 					m.asked += 1;
 					if reads.len() == 1 {
 						m.unbatched.insert(reads[0].0.clone());
-						m.refused_batch = Some(web_time::Instant::now());
+						m.refused_batch = Some(m.now());
 					}
 					return self.look_with(m, &[]).map(|_| None);
 				},
 				_ => {
 					m.asked += 1;
 					m.batch = Some(false);
-					m.refused_batch = Some(web_time::Instant::now());
+					m.refused_batch = Some(m.now());
 					None
 				},
 			},
@@ -743,21 +1065,105 @@ impl ChainSource {
 			// transactions a command reads stay as they were.
 			Some(k) if k.tip == key.tip && k.anchors == key.anchors => if k.mempool != key.mempool { m.pool.clear(); m.gone.clear() },
 			_ => {
+				let carried = Self::carried_of(m, &key);
 				m.view.clear();
 				m.scanned.clear();
+				m.scanned_at.clear();
+				m.carried = carried;
 				m.view_drops += 1;
 				m.pool.clear();
 				m.gone.clear();
 			},
 		}
+		m.forget_proofs();
 		m.key = Some(key);
 		m.view.insert(Self::read_key("getblockchaininfo", &[]), info);
 		m.view.insert(Self::read_key("getanchorstatus", &[]), anchors);
 		m.pool.insert(Self::read_key("getrawmempool", &[]), pool);
-		m.looked = Some(web_time::Instant::now());
+		m.looked = Some(m.now());
 		m.looked_this_command = true;
 		m.gaps = gaps;
 		Ok(extra)
+	}
+
+	/// What the view `m` stands in keeps of its scans for the view `next`
+	/// (a new tip): each answer read at the old tip, with that tip and its
+	/// height. Nothing when the node's anchor status changed (a parent chain
+	/// it can no longer follow is not a chain that only grew), and the
+	/// answers an older view kept when this one scanned nothing.
+	fn carried_of(m: &mut Memo, next: &ViewKey) -> Option<Carried> {
+		let old = m.key.as_ref()?;
+		if old.anchors != next.anchors {
+			return None;
+		}
+		let kept = m.carried.take().filter(|c| c.anchors == next.anchors);
+		let (Ok(tip), Some(height)) = (BlockHash::from_str(&old.tip), m.view.get(&Self::read_key("getblockchaininfo", &[]))
+			.and_then(|a| a.as_ref().ok()).and_then(|v| v["blocks"].as_u64())) else { return kept };
+		let scanned: HashMap<Script, Vec<(OutPoint, u64)>> = m.scanned.iter()
+			.filter(|(s, _)| m.scanned_at.get(*s) == Some(&tip)).map(|(s, f)| (s.clone(), f.clone())).collect();
+		if scanned.is_empty() {
+			return kept;
+		}
+		Some(Carried { tip, height, anchors: old.anchors.clone(), scanned })
+	}
+
+	/// Carries what an earlier view scanned (`c`) into the view that stood
+	/// when `drops` was read: each script's answer, where no block between
+	/// that view's tip and this one's pays the script or spends an output it
+	/// found ([`BlockSeen`]: a digest that matches by chance drops an answer,
+	/// never keeps a wrong one). Such a block leaves the script's unspent
+	/// outputs as they were, so the answer stands. Only along a chain that
+	/// grew from that tip, by [`CARRY_MOST`] blocks at most, with the node's
+	/// anchor status as it was: after a reorganisation of any depth, an
+	/// anchor-driven one included, nothing is carried and the set is scanned
+	/// again. Carries nothing when the view moved meanwhile.
+	fn carry_scanned(&self, c: Carried, drops: u64) {
+		let Ok(tip) = self.tip() else { return };
+		if tip.height <= c.height || tip.height - c.height > CARRY_MOST {
+			return;
+		}
+		let Ok(range) = self.seen_range(c.height + 1, tip.height) else { return };
+		let grew = range.len() as u64 == tip.height - c.height && range.first().is_some_and(|(_, _, b)| b.prev == c.tip)
+			&& range.last().is_some_and(|(h, hash, _)| *h == tip.height && *hash == tip.hash);
+		if !grew {
+			return;
+		}
+		let kept: Vec<(Script, Vec<(OutPoint, u64)>)> = c.scanned.into_iter().filter(|(s, found)| {
+			let d = script_digest(s);
+			!range.iter().any(|(_, _, b)| b.may_pay(d) || found.iter().any(|(op, _)| b.may_spend(outpoint_digest(op))))
+		}).collect();
+		let mut m = self.memo.lock().expect("the chain memo");
+		if m.view_drops != drops || m.key.as_ref().is_none_or(|k| k.anchors != c.anchors || k.tip != tip.hash.to_string()) {
+			return;
+		}
+		m.carried_count += kept.len() as u64;
+		for (s, found) in kept {
+			if !m.scanned.contains_key(&s) {
+				m.scanned_at.insert(s.clone(), tip.hash);
+				m.scanned.insert(s, found);
+			}
+		}
+	}
+
+	/// Scripts every scan of the set of unspent outputs carries from now on,
+	/// beside the ones it is made for: what the wallet will ask of the set in
+	/// any view (each exit's path, its on-chain windows). The node reads its
+	/// whole set for a scan whatever it looks for, so the first scan of a
+	/// view answers them all, and the next reads of them in that view ask
+	/// the node nothing. Replaces the last call's scripts.
+	pub fn scan_also(&self, scripts: Vec<Script>) {
+		let mut scripts = scripts;
+		scripts.sort();
+		scripts.dedup();
+		self.memo.lock().expect("the chain memo").also = scripts;
+	}
+
+	/// How many scans of the set of unspent outputs this source made (a scan
+	/// in parts counts each part), and how many scripts' answers it carried
+	/// into a later view instead of scanning for them again.
+	pub fn scans(&self) -> (u64, u64) {
+		let m = self.memo.lock().expect("the chain memo");
+		(m.scans, m.carried_count)
 	}
 
 	fn read_key(method: &str, params: &[Value]) -> String {
@@ -791,7 +1197,7 @@ impl ChainSource {
 			// What is kept within a command needs no look either, only that
 			// no gap came since it was read.
 			if matches!(keep, Keep::Command) {
-				if m.gaps != GAPS.load(Ordering::SeqCst) {
+				if m.gaps != m.gaps_now() {
 					m.command.clear();
 				}
 				if let Some(a) = m.command.get(&k).cloned() {
@@ -852,10 +1258,11 @@ impl ChainSource {
 	/// for [`BUSY_PATIENCE`] at most, as [`Self::ask`] does for one call.
 	fn batch_patiently(&self, calls: &[(String, Vec<Value>)]) -> Result<Vec<Result<Value, RpcError>>, RpcError> {
 		let start = web_time::Instant::now();
+		let patience = self.busy_patience();
 		let mut pause = std::time::Duration::from_millis(250);
 		loop {
 			match self.client.batch(calls) {
-				Err(e) if batch_busy(&e) && start.elapsed() < BUSY_PATIENCE => {
+				Err(e) if batch_busy(&e) && start.elapsed() < patience => {
 					sequentia_ext::platform::sleep(pause);
 					pause = (pause * 2).min(std::time::Duration::from_secs(2));
 				},
@@ -870,10 +1277,11 @@ impl ChainSource {
 	/// commands of one wallet, share a node.
 	fn ask(&self, method: &str, params: &[Value]) -> Result<Value, RpcError> {
 		let start = web_time::Instant::now();
+		let patience = self.busy_patience();
 		let mut pause = std::time::Duration::from_millis(50);
 		loop {
 			match self.client.call::<Value>(method, params) {
-				Err(RpcError::Rpc { code, message }) if busy(code, &message) && start.elapsed() < BUSY_PATIENCE => {
+				Err(RpcError::Rpc { code, message }) if busy(code, &message) && start.elapsed() < patience => {
 					sequentia_ext::platform::sleep(pause);
 					pause = (pause * 2).min(std::time::Duration::from_secs(1));
 				},
@@ -942,7 +1350,7 @@ impl ChainSource {
 				Err(e) if !refuses_batch(&e) => return,
 				Err(_) => {
 					m.batch = Some(false);
-					m.refused_batch = Some(web_time::Instant::now());
+					m.refused_batch = Some(m.now());
 					return;
 				},
 			}
@@ -952,7 +1360,7 @@ impl ChainSource {
 	/// Forgets a route's refusal of batches, and of methods in one, once it
 	/// is [`BATCH_AGAIN_AFTER`] old: the next look tries a batch again.
 	fn batch_again(m: &mut Memo) {
-		if m.refused_batch.is_some_and(|t| t.elapsed() >= BATCH_AGAIN_AFTER) {
+		if m.refused_batch.is_some_and(|t| m.since(t) >= BATCH_AGAIN_AFTER) {
 			m.refused_batch = None;
 			m.unbatched.clear();
 			if m.batch == Some(false) {
@@ -1012,10 +1420,65 @@ impl ChainSource {
 		self.call("getblockchaininfo", &[])
 	}
 
+	/// The block of hash `hash`, as the node serves it, refused unless its
+	/// bytes hash to `hash`: a node or a route serving another block's bytes
+	/// for it would otherwise have the wallet take that block's payments and
+	/// spends as this one's, and keep them ([`Memo::seen`]).
 	fn raw_block(&self, hash: &BlockHash) -> Result<Block, RpcError> {
-		let hex: String = self.call("getblock", &[json!(hash.to_string()), json!(0)])?;
+		let params = [json!(hash.to_string()), json!(0)];
+		let hex: String = self.call("getblock", &params)?;
 		self.memo.lock().expect("the chain memo").decoded += 1;
-		decode("block", &hex)
+		let block: Block = decode("block", &hex)?;
+		if block.block_hash() != *hash {
+			self.memo.lock().expect("the chain memo").named.remove(&Self::read_key("getblock", &params));
+			return Err(RpcError::Decode { what: "block", error: format!("the node served block {} for block {}", block.block_hash(), hash) });
+		}
+		// The header's hash binds the header alone: the transactions are bound
+		// to it by the merkle root of their txids, which commits to every
+		// output's script and every input's outpoint a summary keeps (none of
+		// it is witness data). A block served with a transaction left out,
+		// added or changed is refused.
+		if merkle_root(&block) != Some(block.header.merkle_root) {
+			self.memo.lock().expect("the chain memo").named.remove(&Self::read_key("getblock", &params));
+			return Err(RpcError::Decode { what: "block", error: format!("the node served block {} with transactions its header does not commit to", hash) });
+		}
+		Ok(block)
+	}
+
+	/// Takes `rows`, the blocks a wallet's store kept ([`Self::seen_to_keep`]),
+	/// as blocks seen: a search reaches each only through the parent hashes
+	/// from the top of the active chain, so one a reorganisation took out is
+	/// never used, however deep it was. A row that does not read is left out.
+	pub fn see_kept(&self, rows: &[SeenRow]) {
+		let mut m = self.memo.lock().expect("the chain memo");
+		for r in rows {
+			if let Some(b) = r.seen() {
+				let h = m.seen.entry(r.hash).or_insert_with(|| Arc::new(b)).height;
+				m.seen_max_height = Some(m.seen_max_height.map_or(h, |cur| cur.max(h)));
+			}
+		}
+	}
+
+	/// The blocks seen since the last call, for the wallet's store to keep;
+	/// and, when more than [`SEEN_MOST`] are seen, the height below which
+	/// every block is dropped, here and from the store, the lowest first (to
+	/// nine tenths of the bound, so the drop is not made at every command).
+	/// Run between commands, never in a search: a search holds what it walks.
+	pub fn seen_to_keep(&self) -> (Vec<SeenRow>, Option<u64>) {
+		let mut m = self.memo.lock().expect("the chain memo");
+		let unkept = std::mem::take(&mut m.unkept);
+		let mut below = None;
+		if m.seen.len() > SEEN_MOST {
+			let mut heights: Vec<u64> = m.seen.values().map(|b| b.height).collect();
+			let drop = m.seen.len() - SEEN_MOST * 9 / 10;
+			let (_, cut, _) = heights.select_nth_unstable(drop);
+			let cut = *cut;
+			m.seen.retain(|_, b| b.height >= cut);
+			m.seen_max_height = m.seen.values().map(|b| b.height).max();
+			below = Some(cut);
+		}
+		let rows = unkept.iter().filter_map(|h| m.seen.get(h).map(|b| SeenRow::of(*h, b))).collect();
+		(rows, below)
 	}
 
 	/// How many blocks this source has decoded from the node's bytes: what a
@@ -1046,6 +1509,57 @@ impl ChainSource {
 			Err(e) if not_found(&e) => Ok(None),
 			Err(e) => Err(node(e)),
 		}
+	}
+
+	/// The height and hash of the highest ancestor of `hash` (or `hash` itself)
+	/// in the active chain, walking back through `previousblockhash`; `None`
+	/// when the node no longer holds an off-chain header along the way, when a
+	/// header disagrees with the active chain or exceeds `max_height`, or when
+	/// the header chain ends, exceeds [`FORK_WALK_MAX`] steps, or is malformed
+	/// before reaching the active chain.
+	pub fn fork_height(&self, hash: &BlockHash, max_height: Option<u64>) -> Result<Option<(u64, BlockHash)>, Error> {
+		self.fork_height_bounded(hash, max_height, FORK_WALK_MAX)
+	}
+
+	fn fork_height_bounded(&self, hash: &BlockHash, max_height: Option<u64>, max_steps: usize) -> Result<Option<(u64, BlockHash)>, Error> {
+		let mut cur = *hash;
+		let mut last_height: Option<u64> = None;
+		for _ in 0..max_steps {
+			let v: Value = match self.call("getblockheader", &[json!(cur.to_string()), json!(true)]) {
+				Ok(v) => v,
+				Err(RpcError::Rpc { code, message }) if busy(code, &message) => return Err(node(RpcError::Rpc { code, message })),
+				Err(e) if not_found(&e) => return Ok(None),
+				Err(e) => return Err(node(e)),
+			};
+			if v["hash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) != Some(cur) {
+				return Ok(None);
+			}
+			let Some(height) = v["height"].as_u64() else {
+				return Ok(None);
+			};
+			if max_height.is_some_and(|max| height > max) {
+				return Ok(None);
+			}
+			if last_height.is_some_and(|prev| height >= prev) {
+				return Ok(None);
+			}
+			if self.block_hash(height)?.as_ref() == Some(&cur) {
+				return Ok(Some((height, cur)));
+			}
+			if v["confirmations"].as_i64().is_some_and(|c| c >= 1) {
+				// Header view disagrees with active chain (mid-reorg or corrupt RPC): do not trust.
+				return Ok(None);
+			}
+			if height == 0 {
+				return Ok(None);
+			}
+			last_height = Some(height);
+			let Some(parent) = v["previousblockhash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) else {
+				return Ok(None);
+			};
+			cur = parent;
+		}
+		Ok(None)
 	}
 
 	/// A transaction from the chain or the mempool, if the node has it.
@@ -1099,19 +1613,45 @@ impl ChainSource {
 		Ok(Some((hash, h["height"].as_u64().unwrap_or(0))))
 	}
 
-	fn header(&self, hash: &BlockHash) -> Result<(u64, Option<bool>), Error> {
-		let hex: String = self.call("getblockheader", &[json!(hash.to_string()), json!(false)]).map_err(node)?;
-		let raw: BlockHeader = decode("block header", &hex).map_err(node)?;
-		// A block found certified stays so ([`Memo::certified`]).
+	fn header_finality(&self, hash: &BlockHash) -> Result<HeaderFinality, Error> {
+		// A legacy certificate persists by block hash. Explicit proofs never enter this set.
 		if self.memo.lock().expect("the chain memo").certified.contains(hash) {
-			return Ok((raw.bitcoin_anchor().height as u64, Some(true)));
+			return Ok(HeaderFinality::Legacy(Some(true)));
 		}
 		let v: Value = self.call("getblockheader", &[json!(hash.to_string()), json!(true)]).map_err(node)?;
-		let certified = v["poscertified"].as_bool();
-		if certified == Some(true) {
+		let proof = HeaderFinality::from_header(&v);
+		if proof == HeaderFinality::Legacy(Some(true)) {
 			self.memo.lock().expect("the chain memo").certified.insert(*hash);
 		}
-		Ok((raw.bitcoin_anchor().height as u64, certified))
+		Ok(proof)
+	}
+
+	pub(super) fn explicit_finality(&self, hash: &BlockHash) -> Result<bool, Error> {
+		Ok(matches!(self.header_finality(hash)?, HeaderFinality::Explicit { .. }))
+	}
+
+	fn header(&self, hash: &BlockHash) -> Result<(u64, HeaderFinality), Error> {
+		let hex: String = self.call("getblockheader", &[json!(hash.to_string()), json!(false)]).map_err(node)?;
+		let raw: BlockHeader = decode("block header", &hex).map_err(node)?;
+		Ok((raw.bitcoin_anchor().height as u64, self.header_finality(hash)?))
+	}
+
+	/// An explicit verdict is conclusive even if a descendant has a proof.
+	fn certified(&self, proof: HeaderFinality, height: u64, tip: u64) -> Result<bool, Error> {
+		match proof {
+			HeaderFinality::Explicit { finalized, .. } => return Ok(finalized),
+			HeaderFinality::Legacy(None | Some(true)) => return Ok(true),
+			HeaderFinality::Legacy(Some(false)) => {},
+		}
+		for h in (height + 1)..=tip.min(height + CERT_LOOKAHEAD) {
+			let Some(hash) = self.block_hash(h)? else { break };
+			match self.header_finality(&hash)? {
+				HeaderFinality::Legacy(Some(true)) => return Ok(true),
+				HeaderFinality::Explicit { finalized, .. } => return Ok(finalized),
+				_ => {},
+			}
+		}
+		Ok(false)
 	}
 
 	/// Where `txid` stands now. See the [module documentation](self).
@@ -1120,30 +1660,14 @@ impl ChainSource {
 			return Ok(Finality::NotInChain { in_mempool: self.in_mempool(txid)? });
 		};
 		let tip = self.tip()?;
-		let (anchor, certified) = self.header(&block)?;
-		// A chain without a committee reports no certificate at all; on a
-		// committee chain a block is certified when it or a block above it is.
-		let certified = match certified {
-			None => true,
-			Some(true) => true,
-			Some(false) => {
-				let mut found = false;
-				let top = tip.height.min(height + CERT_LOOKAHEAD);
-				for h in (height + 1)..=top {
-					let Some(hash) = self.block_hash(h)? else { break };
-					if self.header(&hash)?.1 == Some(true) {
-						found = true;
-						break;
-					}
-				}
-				found
-			},
-		};
-		if !certified {
+		let (anchor, proof) = self.header(&block)?;
+		if !self.certified(proof, height, tip.height)? {
 			return Ok(Finality::Unsettled { height });
 		}
 		let (tip_anchor, _) = self.header(&tip.hash)?;
-		let depth = tip_anchor.saturating_sub(anchor);
+		let Some(depth) = proof.depth(tip_anchor.saturating_sub(anchor)) else {
+			return Ok(Finality::Unsettled { height });
+		};
 		let anchor_ok = {
 			let v: Value = self.call("getanchorstatus", &[]).map_err(node)?;
 			v["validateanchor"].as_bool().unwrap_or(false) && v["anchorstatus"].as_str() == Some("ok")
@@ -1419,15 +1943,30 @@ impl ChainSource {
 		let found = loop {
 			// The view as it stands now: a look that is due is made first, and
 			// drops what an earlier view scanned.
-			let (drops, missing) = {
+			let (drops, missing, tip, carried) = {
 				let mut m = self.memo.lock().expect("the chain memo");
 				self.look(&mut m).map_err(node)?;
 				let mut missing: Vec<Script> = scripts.iter().filter(|s| !m.scanned.contains_key(*s)).cloned().collect();
+				// What an earlier view scanned is carried first, where the
+				// blocks since leave it standing ([`Self::carry_scanned`]).
+				let carried = if missing.is_empty() { None } else { m.carried.take() };
+				// A scan carries the scripts the wallet will ask for in this
+				// view as well ([`Self::scan_also`]).
+				if !missing.is_empty() && carried.is_none() {
+					missing.extend(m.also.iter().filter(|s| !m.scanned.contains_key(*s)).cloned());
+				}
 				missing.sort();
 				missing.dedup();
-				(m.view_drops, missing)
+				(m.view_drops, missing, m.key.as_ref().and_then(|k| BlockHash::from_str(&k.tip).ok()), carried)
 			};
+			if let Some(c) = carried {
+				self.carry_scanned(c, drops);
+				continue;
+			}
 			if !missing.is_empty() {
+				// The tip every part of the scan read the set at: an answer is
+				// carried to a later view only when it is the view's own.
+				let mut at: Option<Option<BlockHash>> = None;
 				let mut by: HashMap<Script, Vec<(OutPoint, u64)>> = missing.iter().map(|s| (s.clone(), vec![])).collect();
 				// In parts of at most `scan_most` scripts, each part a scan of
 				// its own: all in one where the node's route takes it, else
@@ -1437,6 +1976,7 @@ impl ChainSource {
 				let mut parts: std::collections::VecDeque<&[Script]> = missing.chunks(self.scan_most() as usize).collect();
 				while let Some(part) = parts.pop_front() {
 					let descs: Vec<Value> = part.iter().map(|s| json!(format!("raw({})", hex(s.as_bytes())))).collect();
+					self.memo.lock().expect("the chain memo").scans += 1;
 					let v: Value = match self.call("scantxoutset", &[json!("start"), Value::Array(descs)]) {
 						Ok(v) => v,
 						Err(e) if part.len() > SCAN_MOST && scan_too_large(&e) => {
@@ -1448,6 +1988,14 @@ impl ChainSource {
 						},
 						Err(e) => return Err(node(e)),
 					};
+					// A scan another client aborted answers part of the set
+					// (`success` false, arca #684): never carried to another view.
+					let best = v["bestblock"].as_str().and_then(|h| BlockHash::from_str(h).ok()).filter(|_| v["success"] == json!(true));
+					at = Some(match at {
+						None => best,
+						Some(a) if a == best => a,
+						Some(_) => None,
+					});
 					for u in v["unspents"].as_array().cloned().unwrap_or_default() {
 						let txid = Txid::from_str(u["txid"].as_str().unwrap_or("")).map_err(|e| Error::Node(e.to_string()))?;
 						let vout = u["vout"].as_u64().unwrap_or(0) as u32;
@@ -1462,6 +2010,11 @@ impl ChainSource {
 				// the next view, the rest of the last. Read again.
 				if m.view_drops != drops {
 					continue;
+				}
+				if let (Some(Some(best)), Some(tip)) = (at, tip) {
+					if best == tip {
+						m.scanned_at.extend(by.keys().map(|s| (s.clone(), tip)));
+					}
 				}
 				m.scanned.extend(by);
 			}
@@ -1512,7 +2065,7 @@ impl ChainSource {
 				// of commands shares.
 				if k > 0 {
 					let mut m = self.memo.lock().expect("the chain memo");
-					if m.looked.is_none_or(|t| t.elapsed() > VIEW_FOR / 2) {
+					if m.looked.is_none_or(|t| m.since(t) > VIEW_FOR / 2) {
 						m.looked = None;
 					}
 				}
@@ -1623,23 +2176,37 @@ impl ChainSource {
 
 	/// Which of `scripts` an output of the active chain from `from_height` up,
 	/// or of the mempool, pays: the index of the chain the lineage check asks.
+	/// Stops as soon as every requested script has been seen, and checks the
+	/// mempool only when some scripts remain unseen on-chain.
 	pub fn scripts_seen(&self, scripts: &BTreeSet<Script>, from_height: u64) -> Result<BTreeSet<Script>, Error> {
-		let mut seen = BTreeSet::new();
 		if scripts.is_empty() {
-			return Ok(seen);
+			return Ok(BTreeSet::new());
 		}
-		let tip = self.tip()?.height;
-		for (_, _, b) in self.seen_range(from_height, tip)? {
-			for (script, _, _) in &b.pays {
-				if scripts.contains(script) {
-					seen.insert(script.clone());
+		let digests: Vec<(u64, &Script)> = scripts.iter().map(|s| (script_digest(s), s)).collect();
+		let (mut seen, _) = self.walk_seen_windows(from_height, BTreeSet::new, |seen, window| {
+			for (_, hash, b) in window {
+				if !digests.iter().any(|(d, s)| !seen.contains(*s) && b.may_pay(*d)) {
+					continue;
+				}
+				for tx in self.raw_block(hash).map_err(node)?.txdata {
+					for o in tx.output {
+						if scripts.contains(&o.script_pubkey) {
+							seen.insert(o.script_pubkey);
+						}
+					}
+				}
+				if seen.len() == scripts.len() {
+					return Ok(WalkStep::Done);
 				}
 			}
-		}
-		for tx in self.mempool_txs()? {
-			for o in &tx.output {
-				if scripts.contains(&o.script_pubkey) {
-					seen.insert(o.script_pubkey.clone());
+			Ok(WalkStep::Continue)
+		})?;
+		if seen.len() < scripts.len() {
+			for tx in self.mempool_txs()? {
+				for o in &tx.output {
+					if scripts.contains(&o.script_pubkey) {
+						seen.insert(o.script_pubkey.clone());
+					}
 				}
 			}
 		}
@@ -1653,44 +2220,163 @@ impl ChainSource {
 		Ok(self.find_payments(&[(output.clone(), from_height)])?.pop().flatten())
 	}
 
+	/// [`Self::find_payment`], reading at most `reach` blocks from
+	/// `from_height`: a payment in them is found as [`Self::find_payment`]
+	/// finds it; the answer says the search was cut short
+	/// ([`Search::CutShort`]) when they end below the tip and none of them
+	/// pays it.
+	pub fn find_payment_within(&self, output: &TxOut, from_height: u64, reach: u64) -> Result<Search<(Transaction, u64)>, Error> {
+		let wanted = [(output.clone(), from_height)];
+		let (by_script, by_digest) = Self::index_wanted(&wanted);
+		let to = Some(from_height.saturating_add(reach.max(1) - 1));
+		let ((mut found, _), _) = self.walk_seen_windows_to(
+			from_height,
+			to,
+			|| (vec![None], 1usize),
+			|(found, left), window| self.payments_in_indexed(&wanted, &by_script, &by_digest, window, found.as_mut_slice(), left),
+		)?;
+		match found.pop().flatten() {
+			Some(f) => Ok(Search::Found(f)),
+			None => self.not_found_to(to),
+		}
+	}
+
 	/// [`Self::find_payment`] of each of `wanted` (an output, and the height
 	/// it is looked for from), in one pass over the blocks: from the lowest
-	/// of those heights to the tip, each block read and decoded once for all
-	/// of them, ending as soon as every one is found. Each answer is the one
-	/// [`Self::find_payment`] gives for it alone: the first transaction from
-	/// its own height up that pays it.
+	/// of those heights up in [`BATCH_MOST`]-block windows, each block read
+	/// and decoded once for all of them, ending as soon as every one is found.
+	/// Each answer is the one [`Self::find_payment`] gives for it alone: the
+	/// first transaction from its own height up that pays it.
 	pub fn find_payments(&self, wanted: &[(TxOut, u64)]) -> Result<Vec<Option<(Transaction, u64)>>, Error> {
-		let mut found: Vec<Option<(Transaction, u64)>> = vec![None; wanted.len()];
-		let Some(from) = wanted.iter().map(|(_, h)| *h).min() else { return Ok(found) };
+		let Some(from) = wanted.iter().map(|(_, h)| *h).min() else { return Ok(vec![]) };
+		let (by_script, by_digest) = Self::index_wanted(wanted);
+		let ((found, _), _) = self.walk_seen_windows(
+			from,
+			|| (vec![None; wanted.len()], wanted.len()),
+			|(found, left), window| self.payments_in_indexed(wanted, &by_script, &by_digest, window, found.as_mut_slice(), left),
+		)?;
+		Ok(found)
+	}
+
+	/// [`Self::find_payment`] from `from_height`, or, when `after` names a
+	/// block (height and hash) an earlier search of it read up to and found
+	/// nothing, from the block above it, provided the stretch read now hangs
+	/// from that very block: its lowest block's parent is it. Every block the
+	/// earlier search read is then this chain's, since a hash names all its
+	/// ancestors; otherwise (a reorganisation below it, of any depth) the
+	/// search reads from `from_height`. With the answer, the block at the top
+	/// of the stretch read: every block read is it or one of its ancestors,
+	/// so it is what a later search may start above.
+	/// The payment of forfeit `f`'s output `output` in the active chain, as
+	/// `watch_forfeit` follows it across sessions: searched from above the
+	/// block the store says the last empty search reached
+	/// (`forfeit.searched`), on the terms of [`Self::find_payment_after`],
+	/// and, when none is found, the top of the stretch read kept as the next
+	/// search's start. `between` runs after the mark is read and before the
+	/// search (a test's node moving meanwhile; `watch_forfeit` passes
+	/// nothing).
+	pub(crate) fn find_forfeit_payment(&self, store: &super::store::Store, f: &super::store::ForfeitRow, output: &TxOut,
+		between: impl FnOnce()) -> Result<Option<(Transaction, u64)>, Error>
+	{
+		let after = store.forfeit_searched(&f.leaf_id, &f.round)?
+			.and_then(|(h, hash)| BlockHash::from_str(&hash).ok().map(|b| (h, b)));
+		between();
+		let (found, top) = self.find_payment_after(output, f.from_height, after)?;
+		if let (None, Some((h, hash))) = (&found, top) {
+			store.set_forfeit_searched(&f.leaf_id, &f.round, h, &hash.to_string())?;
+		}
+		Ok(found)
+	}
+
+	pub fn find_payment_after(&self, output: &TxOut, from_height: u64, after: Option<(u64, BlockHash)>)
+		-> Result<(Option<(Transaction, u64)>, Option<(u64, BlockHash)>), Error>
+	{
+		let wanted = [(output.clone(), from_height)];
+		let (by_script, by_digest) = Self::index_wanted(&wanted);
+		let tip = self.tip()?;
+		if let Some((h, hash)) = after.filter(|(h, _)| *h >= from_height) {
+			if h >= tip.height {
+				// Nothing above it: the block itself must still stand.
+				if self.block_hash(h)? == Some(hash) {
+					return Ok((None, Some((h, hash))));
+				}
+				self.drop_view();
+			} else {
+				let res = self.walk_seen_windows_anchored(
+					h + 1,
+					Some((h, hash)),
+					None,
+					|| (vec![None], 1usize),
+					|(found, left), window| self.payments_in_indexed(&wanted, &by_script, &by_digest, window, found.as_mut_slice(), left),
+				)?;
+				match res {
+					AnchoredWalk::Complete((mut found, _), top) => return Ok((found.pop().flatten(), top)),
+					AnchoredWalk::Empty if self.block_hash(h)? == Some(hash) => return Ok((None, Some((h, hash)))),
+					AnchoredWalk::Empty | AnchoredWalk::AnchorMismatch => {
+						self.drop_view();
+					},
+				}
+			}
+		}
+		let ((mut found, _), top) = self.walk_seen_windows(
+			from_height,
+			|| (vec![None], 1usize),
+			|(found, left), window| self.payments_in_indexed(&wanted, &by_script, &by_digest, window, found.as_mut_slice(), left),
+		)?;
+		Ok((found.pop().flatten(), top))
+	}
+
+	/// Groups `wanted` indices by script and by script digest for fast lookup
+	/// across every window of a payment search.
+	fn index_wanted(wanted: &[(TxOut, u64)]) -> (HashMap<&Script, Vec<usize>>, HashMap<u64, Vec<usize>>) {
 		let mut by_script: HashMap<&Script, Vec<usize>> = HashMap::new();
+		let mut by_digest: HashMap<u64, Vec<usize>> = HashMap::new();
 		for (i, (o, _)) in wanted.iter().enumerate() {
 			by_script.entry(&o.script_pubkey).or_default().push(i);
+			by_digest.entry(script_digest(&o.script_pubkey)).or_default().push(i);
 		}
-		let tip = self.tip()?.height;
-		let mut left = wanted.len();
-		for (h, hash, b) in self.seen_range(from, tip)? {
+		(by_script, by_digest)
+	}
+
+	/// The first payment of each of `wanted` in the blocks of `range` (lowest
+	/// first), into `found`, returning [`WalkStep::Done`] once every wanted
+	/// output has been found (`*left == 0`).
+	fn payments_in_indexed(
+		&self,
+		wanted: &[(TxOut, u64)],
+		by_script: &HashMap<&Script, Vec<usize>>,
+		by_digest: &HashMap<u64, Vec<usize>>,
+		range: &[(u64, BlockHash, Arc<BlockSeen>)],
+		found: &mut [Option<(Transaction, u64)>],
+		left: &mut usize,
+	) -> Result<WalkStep, Error> {
+		if *left == 0 {
+			return Ok(WalkStep::Done);
+		}
+		for (h, hash, b) in range {
+			let h = *h;
 			// A script that one of them pays is in this block: the block is
 			// decoded and its outputs compared in full, in order.
-			if !b.pays.iter().any(|(script, _, _)| by_script.get(script).is_some_and(|ix| ix.iter().any(|&i| found[i].is_none() && h >= wanted[i].1))) {
+			if !by_digest.iter().any(|(d, ix)| ix.iter().any(|&i| found[i].is_none() && h >= wanted[i].1) && b.may_pay(*d)) {
 				continue;
 			}
-			let block = self.raw_block(&hash).map_err(node)?;
+			let block = self.raw_block(hash).map_err(node)?;
 			for tx in &block.txdata {
 				for o in &tx.output {
 					let Some(ix) = by_script.get(&o.script_pubkey) else { continue };
 					for &i in ix {
 						if found[i].is_none() && h >= wanted[i].1 && *o == wanted[i].0 {
 							found[i] = Some((tx.clone(), h));
-							left -= 1;
+							*left -= 1;
 						}
 					}
 				}
 			}
-			if left == 0 {
-				break;
+			if *left == 0 {
+				return Ok(WalkStep::Done);
 			}
 		}
-		Ok(found)
+		Ok(WalkStep::Continue)
 	}
 
 	/// The transaction that spends `outpoint`, in the mempool or in a block
@@ -1699,26 +2385,326 @@ impl ChainSource {
 	/// none, and no block is read for it; a spent one's spender is in no
 	/// block below the one holding the output.
 	pub fn spender(&self, outpoint: &OutPoint, from_height: u64) -> Result<Option<(Transaction, Option<u64>)>, Error> {
+		Ok(match self.spender_to(outpoint, from_height, None)? {
+			Search::Found(s) => Some(s),
+			Search::Absent | Search::CutShort { .. } => None,
+		})
+	}
+
+	/// [`Self::spender`], reading at most `reach` blocks from where its
+	/// search starts (the higher of `from_height` and the block holding the
+	/// output): a spender in the mempool or in those blocks is found as
+	/// [`Self::spender`] finds it, and one above them is not looked for; the
+	/// answer says so ([`Search::CutShort`]) when they end below the tip. An
+	/// output unspent is [`Search::Absent`], and no block is read for it.
+	pub fn spender_within(&self, outpoint: &OutPoint, from_height: u64, reach: u64) -> Result<Search<(Transaction, Option<u64>)>, Error> {
+		self.spender_to(outpoint, from_height, Some(reach))
+	}
+
+	fn spender_to(&self, outpoint: &OutPoint, from_height: u64, reach: Option<u64>) -> Result<Search<(Transaction, Option<u64>)>, Error> {
 		if self.unspent(outpoint)? {
-			return Ok(None);
+			return Ok(Search::Absent);
 		}
 		let spends = |tx: &Transaction| tx.input.iter().any(|i| i.previous_output == *outpoint);
 		if let Some(tx) = self.mempool_txs()?.into_iter().find(|tx| spends(tx)) {
-			return Ok(Some((tx, None)));
+			return Ok(Search::Found((tx, None)));
 		}
 		let from = match self.tx_block(&outpoint.txid)? {
 			Some((_, h)) => from_height.max(h),
 			None => from_height,
 		};
-		let tip = self.tip()?.height;
-		for (h, hash, b) in self.seen_range(from, tip)? {
-			let Some((_, t)) = b.spends.iter().find(|(o, _)| o == outpoint) else { continue };
-			let block = self.raw_block(&hash).map_err(node)?;
-			let tx = block.txdata.into_iter().nth(*t as usize).filter(|tx| spends(tx))
-				.ok_or_else(|| Error::Node(format!("block {} does not hold the spend of {} it held", hash, outpoint)))?;
-			return Ok(Some((tx, Some(h))));
+		let to = reach.map(|r| from.saturating_add(r.max(1) - 1));
+		let wanted = outpoint_digest(outpoint);
+		let (found, _) = self.walk_seen_windows_to(from, to, || None, |found, window| {
+			for (h, hash, b) in window {
+				if !b.may_spend(wanted) {
+					continue;
+				}
+				// A digest that matched by chance: the block holds no such spend.
+				if let Some(tx) = self.raw_block(hash).map_err(node)?.txdata.into_iter().find(|tx| spends(tx)) {
+					*found = Some((tx, Some(*h)));
+					return Ok(WalkStep::Done);
+				}
+			}
+			Ok(WalkStep::Continue)
+		})?;
+		match found {
+			Some(s) => Ok(Search::Found(s)),
+			None => self.not_found_to(to),
 		}
-		Ok(None)
+	}
+
+	/// What a search that read up to height `to` (to the tip, without one)
+	/// and found nothing says: [`Search::CutShort`] when `to` is below the
+	/// tip, else [`Search::Absent`].
+	fn not_found_to<T>(&self, to: Option<u64>) -> Result<Search<T>, Error> {
+		Ok(match to {
+			Some(to) if to < self.tip()?.height => Search::CutShort { to },
+			_ => Search::Absent,
+		})
+	}
+
+	/// Returns the verified chain `from..=top_height` ending at `top_hash`
+	/// directly from [`Memo::seen`] when every block in the stretch is already
+	/// cached in memory with matching heights and acyclic parent links, making
+	/// zero RPCs and zero block decodes.
+	fn cached_seen_range(&self, from: u64, top_height: u64, top_hash: BlockHash) -> Option<Vec<(u64, BlockHash, Arc<BlockSeen>)>> {
+		if from > top_height {
+			return Some(vec![]);
+		}
+		let m = self.memo.lock().expect("the chain memo");
+		let Some(need) = (top_height - from).checked_add(1) else {
+			return None;
+		};
+		if (m.seen.len() as u64) < need || m.seen.get(&top_hash).is_none_or(|b| b.height != top_height || b.prev == top_hash) {
+			return None;
+		}
+		let mut out = Vec::with_capacity(need as usize);
+		let mut h = top_height;
+		let mut hash = top_hash;
+		loop {
+			let b = m.seen.get(&hash)?.clone();
+			if b.height != h || b.prev == hash {
+				return None;
+			}
+			let prev = b.prev;
+			out.push((h, hash, b));
+			if h == from {
+				break;
+			}
+			hash = prev;
+			h -= 1;
+		}
+		out.reverse();
+		Some(out)
+	}
+
+	/// Walks the active chain from `from` up to the tip in bottom-up windows
+	/// of at most [`BATCH_MOST`] blocks, stopping as soon as `visit` returns
+	/// [`WalkStep::Done`]. Reuses [`Memo::seen`] directly with zero extra RPCs
+	/// when `from..=tip` is already cached, catches up a warm index in O(1)
+	/// RPCs when the tip advances within one window, batches warm window-top
+	/// hashes, and prefetches each cold window in a single hash batch before
+	/// fetching its blocks. Verifies parent-hash continuity across window
+	/// boundaries and restarts cleanly on a mid-search reorganisation or
+	/// shortening (bounded by [`WINDOW_ATTEMPTS`] before falling back to a
+	/// single [`Self::seen_range`] call).
+	fn walk_seen_windows<S>(
+		&self,
+		from: u64,
+		make_state: impl Fn() -> S,
+		visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
+	) -> Result<(S, Option<(u64, BlockHash)>), Error> {
+		self.walk_seen_windows_to(from, None, make_state, visit)
+	}
+
+	/// [`Self::walk_seen_windows`], up to height `to` at most when it is
+	/// given: the blocks above it are not read, and the top of the stretch
+	/// read is the block at `to` (or the tip, when lower).
+	fn walk_seen_windows_to<S>(
+		&self,
+		from: u64,
+		to: Option<u64>,
+		make_state: impl Fn() -> S,
+		visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
+	) -> Result<(S, Option<(u64, BlockHash)>), Error> {
+		match self.walk_seen_windows_anchored(from, None, to, &make_state, visit)? {
+			AnchoredWalk::Complete(state, top) => Ok((state, top)),
+			AnchoredWalk::Empty | AnchoredWalk::AnchorMismatch => Ok((make_state(), None)),
+		}
+	}
+
+	/// Walks the active chain from `from` up to the view's tip in bottom-up
+	/// windows of at most [`BATCH_MOST`] blocks, stopping as soon as `visit`
+	/// returns [`WalkStep::Done`].
+	///
+	/// When `anchor` is `Some((ah, ahash))`, the first block at `from` must sit
+	/// at `ah + 1` with `prev == ahash`; otherwise [`AnchoredWalk::AnchorMismatch`]
+	/// is returned immediately without reading higher windows, and an empty
+	/// stretch returns [`AnchoredWalk::Empty`].
+	///
+	/// Uses [`Self::cached_seen_range`] directly when `from..=tip` is already in
+	/// [`Memo::seen`], catches up only the top window when a warm index is within
+	/// [`BATCH_MOST`] blocks of the tip, batches up to [`BATCH_MOST`] warm
+	/// window-top `getblockhash` calls per request when walking warm history, and
+	/// prefetches each cold window's `getblockhash` range in one batch so cold
+	/// windows cost two RPCs each. Verifies parent-hash continuity across window
+	/// boundaries, retries with [`Self::drop_view`] on mid-search reorgs or
+	/// shortening below visited windows (up to [`WINDOW_ATTEMPTS`] attempts),
+	/// drops any view proven stale on completion, and falls back to a single
+	/// [`Self::seen_range`] call if retries are exhausted.
+	///
+	/// With `limit`, the walk ends at that height when it is below the tip:
+	/// no block above it is read.
+	fn walk_seen_windows_anchored<S>(
+		&self,
+		from: u64,
+		anchor: Option<(u64, BlockHash)>,
+		limit: Option<u64>,
+		make_state: impl Fn() -> S,
+		mut visit: impl FnMut(&mut S, &[(u64, BlockHash, Arc<BlockSeen>)]) -> Result<WalkStep, Error>,
+	) -> Result<AnchoredWalk<S>, Error> {
+		let contradicts_tip = |top: Option<(u64, BlockHash)>, hi: u64, tip: &Tip| -> bool {
+			top.is_some_and(|(h, hash)| h < hi || (h == tip.height && hash != tip.hash))
+		};
+		for _ in 0..WINDOW_ATTEMPTS {
+			let mut state = make_state();
+			let tip = self.tip()?;
+			let top = limit.map_or(tip.height, |l| l.min(tip.height));
+			if from > top {
+				return Ok(if anchor.is_some() { AnchoredWalk::Empty } else { AnchoredWalk::Complete(state, None) });
+			}
+			let mut cached = self.cached_seen_range(from, tip.height, tip.hash);
+			if cached.is_none() {
+				let catch_lo = from.max(tip.height.saturating_sub(BATCH_MOST as u64 - 1));
+				let catch_up = {
+					let m = self.memo.lock().expect("the chain memo");
+					(m.seen.len() as u64) >= catch_lo.saturating_sub(from)
+						&& !m.seen.is_empty()
+						&& m.seen_max_height.is_some_and(|max_h| {
+							max_h >= from && tip.height.saturating_sub(max_h) <= BATCH_MOST as u64
+						})
+				};
+				// The tail caught up ends at `top`: a walk within a limit below
+				// the tip reads no block above it, the tail's top named by its
+				// height rather than by the tip's hash.
+				let top_hash = if !catch_up || top < catch_lo {
+					None
+				} else if top == tip.height {
+					Some(tip.hash)
+				} else {
+					self.block_hash(top)?
+				};
+				if let Some(top_hash) = top_hash {
+					if self.cached_seen_range(catch_lo, top, top_hash).is_none() {
+						self.see_blocks(catch_lo, top, &top_hash)?;
+					}
+					cached = self.cached_seen_range(from, top, top_hash);
+				}
+			}
+			if let Some(mut range) = cached {
+				// Below the limit only: the range runs from `from` up, a block a height.
+				range.truncate((top - from + 1) as usize);
+				if let Some((ah, ahash)) = anchor {
+					match range.first() {
+						None => return Ok(AnchoredWalk::Empty),
+						Some((first_h, _, first_b)) if *first_h == ah + 1 && first_b.prev == ahash => {},
+						Some(_) => return Ok(AnchoredWalk::AnchorMismatch),
+					}
+				}
+				let top = range.last().map(|(h, hash, _)| (*h, *hash));
+				if !range.is_empty() {
+					let _ = visit(&mut state, &range)?;
+				}
+				return Ok(AnchoredWalk::Complete(state, top));
+			}
+			let (seen_max, seen_len) = {
+				let m = self.memo.lock().expect("the chain memo");
+				(m.seen_max_height, m.seen.len() as u64)
+			};
+			let mut warm_prefetched_to: Option<u64> = None;
+			let mut lo = from;
+			let mut prev_top: Option<(u64, BlockHash)> = None;
+			let mut last_hi = from;
+			let mut broke = false;
+			while lo <= top {
+				let hi = lo.saturating_add(BATCH_MOST as u64 - 1).min(top);
+				last_hi = hi;
+				if seen_max.is_none_or(|max_h| hi > max_h) || seen_len < (hi - lo) + 1 {
+					// Cold window: prefetch all hashes in lo..=hi so seen_range's
+					// block_hash(hi) and see_blocks's lo..=hi share one batch RPC.
+					self.read_ahead((lo..=hi).map(|x| ("getblockhash".to_string(), vec![json!(x)])).collect());
+				} else if let Some(max_h) = seen_max {
+					// Warm window: batch up to BATCH_MOST warm window-top hashes
+					// in a single RPC (covers up to 4,096 warm blocks per round trip).
+					if warm_prefetched_to.is_none_or(|to| hi > to) {
+						let mut tops = Vec::new();
+						let mut w_lo = lo;
+						while tops.len() < BATCH_MOST && w_lo <= top {
+							let w_hi = w_lo.saturating_add(BATCH_MOST as u64 - 1).min(top);
+							if w_hi > max_h {
+								break;
+							}
+							tops.push(("getblockhash".to_string(), vec![json!(w_hi)]));
+							warm_prefetched_to = Some(w_hi);
+							if w_hi == top {
+								break;
+							}
+							w_lo = w_hi + 1;
+						}
+						if tops.len() >= 2 {
+							self.read_ahead(tops);
+						}
+					}
+				}
+				let window = self.seen_range(lo, hi)?;
+				let Some((first_h, _, first_b)) = window.first() else {
+					if prev_top.is_some() {
+						broke = true;
+						break;
+					}
+					self.drop_view();
+					if anchor.is_some() {
+						return Ok(AnchoredWalk::Empty);
+					}
+					return Ok(AnchoredWalk::Complete(state, None));
+				};
+				if let Some((prev_h, prev_hash)) = prev_top {
+					if *first_h != prev_h + 1 || first_b.prev != prev_hash {
+						broke = true;
+						break;
+					}
+				} else if let Some((ah, ahash)) = anchor {
+					if *first_h != ah + 1 || first_b.prev != ahash {
+						if contradicts_tip(window.last().map(|(h, hash, _)| (*h, *hash)), hi, &tip) {
+							self.drop_view();
+						}
+						return Ok(AnchoredWalk::AnchorMismatch);
+					}
+				} else if *first_h != lo {
+					broke = true;
+					break;
+				}
+				let win_top = window.last().map(|(h, hash, _)| (*h, *hash));
+				prev_top = win_top;
+				if matches!(visit(&mut state, &window)?, WalkStep::Done) {
+					if contradicts_tip(prev_top, hi, &tip) {
+						self.drop_view();
+					}
+					return Ok(AnchoredWalk::Complete(state, prev_top));
+				}
+				if win_top.is_none_or(|(h, _)| h < hi) || hi == top {
+					break;
+				}
+				lo = hi + 1;
+			}
+			if !broke {
+				if contradicts_tip(prev_top, last_hi, &tip) {
+					self.drop_view();
+				}
+				return Ok(AnchoredWalk::Complete(state, prev_top));
+			}
+			self.drop_view();
+		}
+		let mut state = make_state();
+		let tip = self.tip()?;
+		let to = limit.map_or(tip.height, |l| l.min(tip.height));
+		let range = self.seen_range(from, to)?;
+		let top = range.last().map(|(h, hash, _)| (*h, *hash));
+		if (range.is_empty() && from <= to) || contradicts_tip(top, to, &tip) {
+			self.drop_view();
+		}
+		if let Some((ah, ahash)) = anchor {
+			match range.first() {
+				None => return Ok(AnchoredWalk::Empty),
+				Some((first_h, _, first_b)) if *first_h == ah + 1 && first_b.prev == ahash => {},
+				Some(_) => return Ok(AnchoredWalk::AnchorMismatch),
+			}
+		}
+		if !range.is_empty() {
+			let _ = visit(&mut state, &range)?;
+		}
+		Ok(AnchoredWalk::Complete(state, top))
 	}
 
 	/// The blocks of the active chain from `from` to `to` (the tip at most),
@@ -1730,9 +2716,15 @@ impl ChainSource {
 	/// [`BATCH_MOST`] at a time, where the node takes a batch.
 	pub(crate) fn seen_range(&self, from: u64, to: u64) -> Result<Vec<(u64, BlockHash, Arc<BlockSeen>)>, Error> {
 		let mut out = vec![];
-		let to = to.min(self.tip()?.height);
+		let tip = self.tip()?;
+		let to = to.min(tip.height);
 		if from > to {
 			return Ok(out);
+		}
+		if to == tip.height {
+			if let Some(cached) = self.cached_seen_range(from, tip.height, tip.hash) {
+				return Ok(cached);
+			}
 		}
 		// The node's chain may be shorter than the view's tip (a
 		// reorganisation since the look): start at the highest height it
@@ -1747,12 +2739,14 @@ impl ChainSource {
 			}
 		};
 		loop {
-			let known = self.memo.lock().expect("the chain memo").seen.get(&hash).cloned();
+			let known = self.memo.lock().expect("the chain memo").seen.get(&hash).cloned()
+				.filter(|b| b.height == h && b.prev != hash);
 			let b = match known {
 				Some(b) => b,
 				None => {
 					self.see_blocks(from.max(h.saturating_sub(BATCH_MOST as u64 - 1)), h, &hash)?;
 					self.memo.lock().expect("the chain memo").seen.get(&hash).cloned()
+						.filter(|b| b.height == h && b.prev != hash)
 						.ok_or_else(|| Error::Node(format!("block {} at height {} could not be read", hash, h)))?
 				},
 			};
@@ -1775,29 +2769,37 @@ impl ChainSource {
 	/// another.
 	fn see_blocks(&self, lo: u64, hi: u64, top: &BlockHash) -> Result<(), Error> {
 		self.read_ahead((lo..=hi).map(|x| ("getblockhash".to_string(), vec![json!(x)])).collect());
-		let mut wanted: Vec<BlockHash> = vec![*top];
+		let mut wanted: Vec<(BlockHash, u64)> = vec![(*top, hi)];
 		for x in lo..=hi {
 			if let Some(hash) = self.block_hash(x)? {
 				if hash != *top {
-					wanted.push(hash);
+					wanted.push((hash, x));
 				}
 			}
 		}
 		{
 			let m = self.memo.lock().expect("the chain memo");
-			wanted.retain(|hash| !m.seen.contains_key(hash));
+			wanted.retain(|(hash, height)| m.seen.get(hash).is_none_or(|b| b.height != *height || b.prev == *hash));
 		}
-		self.read_ahead(wanted.iter().map(|hash| ("getblock".to_string(), vec![json!(hash.to_string()), json!(0)])).collect());
-		for hash in wanted {
+		self.read_ahead(wanted.iter().map(|(hash, _)| ("getblock".to_string(), vec![json!(hash.to_string()), json!(0)])).collect());
+		for (hash, height) in wanted {
 			let block = self.raw_block(&hash).map_err(node)?;
-			let b = Arc::new(BlockSeen::of(&block));
+			let b = Arc::new(BlockSeen::of(&block, height));
 			// What a search needs of the block is kept; its bytes are not, so a
 			// long search holds a few bytes a transaction rather than every
 			// block it crossed. A search that finds what it looks for in it
 			// reads the block again.
 			let mut m = self.memo.lock().expect("the chain memo");
 			m.named.remove(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
-			m.seen.insert(hash, b);
+			let prev_entry = m.seen.insert(hash, b);
+			if prev_entry.is_none() || prev_entry.as_ref().is_some_and(|old| old.height != height || old.prev == hash) {
+				m.unkept.push(hash);
+			}
+			if prev_entry.as_ref().is_some_and(|old| Some(old.height) == m.seen_max_height && old.height > height) {
+				m.seen_max_height = m.seen.values().map(|v| v.height).max();
+			} else {
+				m.seen_max_height = Some(m.seen_max_height.map_or(height, |cur| cur.max(height)));
+			}
 		}
 		Ok(())
 	}
@@ -1977,6 +2979,11 @@ pub fn unhex32(s: &str) -> Result<[u8; 32], Error> {
 }
 
 #[cfg(test)]
+pub(crate) fn gap_serial() -> std::sync::MutexGuard<'static, ()> {
+	test::serial()
+}
+
+#[cfg(test)]
 mod test {
 	use super::*;
 
@@ -1984,47 +2991,413 @@ mod test {
 	/// source's requests, or call for a gap, run one at a time.
 	static GAPS_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-	fn serial() -> std::sync::MutexGuard<'static, ()> {
+	pub(super) fn serial() -> std::sync::MutexGuard<'static, ()> {
 		GAPS_SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+	}
+
+	#[test]
+	fn posfinal_requires_the_blocks_own_standing_proof() {
+		let _serial = serial();
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		let check = |v: &Value| {
+			let proof = HeaderFinality::from_header(v);
+			if !v["posfinal"].is_null() {
+				// A lookup of a descendant would reach the unavailable node.
+				assert_eq!(chain.certified(proof, 1, 2).unwrap(), proof.certified().unwrap());
+			}
+			proof.certified()
+		};
+		assert_eq!(check(&json!({"poscertified": true})), Some(true));
+		assert_eq!(check(&json!({"poscertified": true, "posfinal": null})), Some(true));
+		assert_eq!(check(&json!({"poscertified": false})), Some(false));
+		assert_eq!(check(&json!({})), None);
+		let mut header = json!({
+			"poscertified": false, "posfinal": false, "anchorstatus": "standing",
+			"unresolvedconflict": false, "chain_operational": true, "anchordepth": 1
+		});
+		assert_eq!(check(&header), Some(false));
+		header["posfinal"] = json!(true);
+		assert_eq!(check(&header), Some(true));
+		header["poscertified"] = json!(true);
+		for (field, bad) in [
+			("posfinal", json!(false)),
+			("chain_operational", json!(false)),
+			("unresolvedconflict", json!(true)),
+			("anchorstatus", json!("undecided")),
+			("anchorstatus", json!("replaced")),
+		] {
+			let mut v = header.clone();
+			v[field] = bad;
+			assert_eq!(check(&v), Some(false), "{}", v);
+			v[field] = json!(1);
+			assert_eq!(check(&v), Some(false), "{}", v);
+			if field != "posfinal" {
+				v.as_object_mut().unwrap().remove(field);
+				assert_eq!(check(&v), Some(false), "{}", v);
+			}
+		}
+	}
+
+	#[test]
+	fn legacy_tail_uses_the_live_activation_proof() {
+		let _serial = serial();
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None).held_still();
+		let hash = json!("01".repeat(32));
+		let key = ChainSource::read_key("getblockheader", &[hash.clone(), json!(true)]);
+		for operational in [true, false, true] {
+			chain.new_command();
+			{
+				let mut m = chain.memo.lock().unwrap();
+				assert!(!m.view.contains_key(&key));
+				m.looked = Some(m.now());
+				m.looked_this_command = true;
+				m.gaps = m.gaps_now();
+				m.view.insert(ChainSource::read_key("getblockhash", &[json!(11)]), Ok(hash.clone()));
+				m.view.insert(key.clone(), Ok(json!({
+					"posfinal": true, "anchorstatus": "standing", "anchordepth": 2,
+					"chain_operational": operational, "unresolvedconflict": false
+				})));
+			}
+			let legacy = HeaderFinality::Legacy(Some(false));
+			assert_eq!(chain.certified(legacy, 10, 11).unwrap(), operational);
+		}
+	}
+
+	#[test]
+	fn invalid_activation_depth_cannot_release_the_legacy_tail_at_zero() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None).held_still();
+		assert_eq!(chain.follow_anchor_depth(Some(0)), 0);
+		let mut prev = BlockHash::all_zeros();
+		let headers: Vec<_> = (1..=3).map(|height| {
+			let header = BlockHeader {
+				version: 0x20000000, prev_blockhash: prev, merkle_root: elements::TxMerkleNode::all_zeros(),
+				time: 0, height, bitcoin_anchor: Some((100, BlockHash::all_zeros())),
+				ext: elements::BlockExtData::Proof { challenge: Script::new(), solution: Script::new() },
+			};
+			prev = header.block_hash();
+			header
+		}).collect();
+		let hashes: Vec<_> = headers.iter().map(|h| json!(h.block_hash())).collect();
+		let txids = [Txid::from_byte_array([1; 32]), Txid::from_byte_array([2; 32])];
+		let mut first = json!({"height": 2, "confirmations": 2, "posfinal": true, "anchorstatus": "standing",
+			"unresolvedconflict": false, "chain_operational": true});
+		for depth in [None, Some(Value::Null), Some(json!("1")), Some(json!(true)),
+			Some(json!(1.5)), Some(json!(0)), Some(json!(-1)), Some(json!(1)), Some(json!(2))] {
+			if let Some(depth) = &depth {
+				first["anchordepth"] = depth.clone();
+			} else {
+				first.as_object_mut().unwrap().remove("anchordepth");
+			}
+			chain.new_command();
+			{
+				let mut m = chain.memo.lock().unwrap();
+				m.looked = Some(m.now());
+				m.looked_this_command = true;
+				m.gaps = m.gaps_now();
+				m.view.insert(ChainSource::read_key("getblockchaininfo", &[]), Ok(json!({
+					"chain": "test", "blocks": 3, "headers": 3, "bestblockhash": hashes[2], "mediantime": 0,
+					"initialblockdownload": false
+				})));
+				m.view.insert(ChainSource::read_key("getanchorstatus", &[]), Ok(json!({
+					"validateanchor": true, "anchorstatus": "ok"
+				})));
+				for (i, header) in headers.iter().enumerate() {
+					let hash = hashes[i].clone();
+					let verbose = match i {
+						0 => json!({"height": 1, "confirmations": 3, "poscertified": false}),
+						1 => first.clone(),
+						_ => json!({"height": 3, "confirmations": 1, "posfinal": true, "anchorstatus": "standing",
+							"unresolvedconflict": false, "chain_operational": true, "anchordepth": 1}),
+					};
+					m.view.insert(ChainSource::read_key("getblockhash", &[json!(header.height)]), Ok(hash.clone()));
+					m.view.insert(ChainSource::read_key("getblockheader", &[hash.clone(), json!(true)]), Ok(verbose));
+					m.named.insert(ChainSource::read_key("getblockheader", &[hash, json!(false)]),
+						json!(hex(&elements::encode::serialize(header))));
+				}
+				for (i, txid) in txids.iter().enumerate() {
+					m.view.insert(ChainSource::read_key("getrawtransaction", &[json!(txid), json!(true)]),
+						Ok(json!({"blockhash": hashes[i]})));
+				}
+			}
+			let valid = first["anchordepth"].as_i64().is_some_and(|d| d >= 1);
+			for (i, txid) in txids.iter().enumerate() {
+				let height = i as u64 + 1;
+				let expected = if valid { Finality::Final { height, depth: 0 } }
+					else { Finality::Unsettled { height } };
+				assert_eq!(chain.finality(txid).unwrap(), expected, "{depth:?} at height {height}");
+			}
+		}
+	}
+
+	#[test]
+	fn posfinal_expires_even_when_the_tip_stands() {
+		let mut memo = Memo::default();
+		for (key, value) in [
+			("getblockheader legacy", json!({"poscertified": true})),
+			("getblockheader explicit", json!({"posfinal": true})),
+		] {
+			ChainSource::keep(&mut memo, &Keep::View, key.into(), &Ok(value));
+		}
+		memo.forget_proofs();
+		assert!(memo.view.contains_key("getblockheader legacy"));
+		assert!(!memo.view.contains_key("getblockheader explicit"));
+	}
+
+	#[test]
+	fn the_anchor_depth_is_the_operators_on_every_chain_and_zero_when_it_publishes_none() {
+		assert_eq!(ANCHOR_DEPTH, 0, "a block is final once certified unless the operator asks for more");
+		assert_eq!(anchor_depth_of(None), 0, "an operator that publishes none is held to 0");
+		assert_eq!(anchor_depth_of(Some(0)), 0, "an operator's 0 is followed, the main chain's included");
+		assert_eq!(anchor_depth_of(Some(5)), 5, "a deeper depth is followed");
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		let other = chain.clone();
+		assert_eq!(chain.anchor_depth(), 0, "0 until the operator's is read");
+		assert_eq!(chain.follow_anchor_depth(Some(3)), 3);
+		assert_eq!(other.anchor_depth(), 3, "every clone follows it");
+		assert_eq!(chain.follow_anchor_depth(Some(0)), 0, "no floor: an operator's 0 is followed after a deeper one");
+		assert_eq!(chain.follow_anchor_depth(None), 0);
+	}
+
+	/// `fork_height` walks off-chain headers back to the active fork point,
+	/// returns `Ok(None)` when headers are missing, cyclic, malformed, or
+	/// exceed height/step bounds, and propagates transient `-28` RPC errors
+	/// without caching them in `Memo::view`.
+	#[test]
+	fn fork_height_walks_to_active_ancestor_and_handles_edge_cases() {
+		let _serial = gap_serial();
+		use elements::hashes::Hash;
+		use std::io::{BufRead, BufReader, Read, Write};
+		let h = |b: u8| BlockHash::from_byte_array([b; 32]);
+		let (fork, a1, a2, missing, cyc1, cyc2, no_prev, transient) = (h(1), h(2), h(3), h(4), h(5), h(6), h(7), h(8));
+		let bogus_start = h(9);
+		let transient_calls = Arc::new(AtomicU64::new(0));
+		let transient_calls_srv = transient_calls.clone();
+		let bogus_calls = Arc::new(AtomicU64::new(0));
+		let bogus_calls_srv = bogus_calls.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => json!({"bestblockhash": fork.to_string(), "blocks": 50}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => json!([]),
+					"getblockhash" => match call["params"][0].as_u64() {
+						Some(50) => json!(fork.to_string()),
+						_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+					},
+					"getblockheader" => {
+						let q = call["params"][0].as_str().unwrap_or("");
+						if q == fork.to_string() {
+							json!({"hash": fork.to_string(), "confirmations": 1, "height": 50})
+						} else if q == a1.to_string() {
+							json!({"hash": a1.to_string(), "confirmations": -1, "height": 51, "previousblockhash": fork.to_string()})
+						} else if q == a2.to_string() {
+							json!({"hash": a2.to_string(), "confirmations": -1, "height": 52, "previousblockhash": a1.to_string()})
+						} else if q == cyc1.to_string() {
+							json!({"hash": cyc1.to_string(), "confirmations": -1, "height": 100, "previousblockhash": cyc2.to_string()})
+						} else if q == cyc2.to_string() {
+							json!({"hash": cyc2.to_string(), "confirmations": -1, "height": 100, "previousblockhash": cyc1.to_string()})
+						} else if q == no_prev.to_string() {
+							json!({"hash": no_prev.to_string(), "confirmations": -1, "height": 10})
+						} else if q == transient.to_string() {
+							let n = transient_calls_srv.fetch_add(1, Ordering::SeqCst);
+							if n == 0 {
+								return json!({"id": id, "result": null, "error": {"code": -28, "message": "Loading block index..."}});
+							}
+							json!({"hash": transient.to_string(), "confirmations": -1, "height": 51, "previousblockhash": fork.to_string()})
+						} else if let Some(cur) = BlockHash::from_str(q).ok().filter(|bh| bh.to_byte_array()[0] == 9) {
+							let step = bogus_calls_srv.fetch_add(1, Ordering::SeqCst);
+							let mut next_bytes = [0u8; 32];
+							next_bytes[0] = 9;
+							next_bytes[1..9].copy_from_slice(&(step + 1).to_le_bytes());
+							let next = BlockHash::from_byte_array(next_bytes);
+							json!({"hash": cur.to_string(), "confirmations": -1, "height": u64::MAX - step, "previousblockhash": next.to_string()})
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+						}
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		assert_eq!(chain.fork_height(&a2, Some(52)).unwrap(), Some((50, fork)));
+		assert_eq!(chain.fork_height(&a2, Some(51)).unwrap(), None, "header height exceeding max_height must return None");
+		assert_eq!(chain.fork_height(&fork, Some(50)).unwrap(), Some((50, fork)));
+		assert_eq!(chain.fork_height(&missing, None).unwrap(), None);
+		assert_eq!(chain.fork_height(&cyc1, None).unwrap(), None);
+		assert_eq!(chain.fork_height(&no_prev, None).unwrap(), None);
+		assert!(matches!(chain.fork_height(&transient, None), Err(Error::Node(_))));
+		assert_eq!(transient_calls.load(Ordering::SeqCst), 1);
+		// Second call in the same view must hit the node again (proving -28 was not cached in Memo::view).
+		assert_eq!(chain.fork_height(&transient, None).unwrap(), Some((50, fork)));
+		assert_eq!(transient_calls.load(Ordering::SeqCst), 2, "-28 warmup error must not be cached in Memo::view");
+		// Bogus u64::MAX height is rejected immediately when max_height is given,
+		// and terminates cleanly at the step bound when max_height is None.
+		assert_eq!(chain.fork_height(&bogus_start, Some(50)).unwrap(), None);
+		assert_eq!(bogus_calls.load(Ordering::SeqCst), 1, "max_height must reject bogus u64::MAX on first header");
+		chain.drop_view();
+		bogus_calls.store(0, Ordering::SeqCst);
+		assert_eq!(chain.fork_height_bounded(&bogus_start, None, 8).unwrap(), None);
+		assert_eq!(bogus_calls.load(Ordering::SeqCst), 8, "standalone walk must stop cleanly at step bound");
+		// drop_view clears view-scoped entries while preserving named and certified.
+		{
+			let mut m = chain.memo.lock().unwrap();
+			m.named.insert("getrawtransaction [\"abc\"]".into(), json!("deadbeef"));
+			m.certified.insert(fork);
+			m.view.insert("getblockhash [50]".into(), Ok(json!(fork.to_string())));
+		}
+		chain.drop_view();
+		{
+			let m = chain.memo.lock().unwrap();
+			assert!(m.view.is_empty() && m.pool.is_empty() && m.key.is_none() && m.looked.is_none(), "drop_view must clear view state");
+			assert!(m.named.contains_key("getrawtransaction [\"abc\"]"), "drop_view must preserve named");
+			assert!(m.certified.contains(&fork), "drop_view must preserve certified");
+		}
+	}
+
+	/// `fork_height` validates the returned header `"hash"`, proves active-chain
+	/// membership via `getblockhash` (rejecting stale `confirmations: 1` and
+	/// handling `confirmations: 0` on both active and off-chain blocks), and
+	/// never treats `-8` busy errors as not-found.
+	#[test]
+	fn fork_height_verifies_hash_active_chain_confirmations_and_busy_errors() {
+		let _serial = gap_serial();
+		use elements::hashes::Hash;
+		use std::io::{BufRead, BufReader, Read, Write};
+		let h = |b: u8| BlockHash::from_byte_array([b; 32]);
+		let (fork, other, wrong_hash, stale_conf1, active_conf0, offchain_conf0, parent_unused, busy_hdr) =
+			(h(10), h(11), h(12), h(13), h(14), h(15), h(16), h(17));
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => json!({"bestblockhash": fork.to_string(), "blocks": 50}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => json!([]),
+					"getblockhash" => match call["params"][0].as_u64() {
+						Some(50) => json!(fork.to_string()),
+						Some(49) => json!(active_conf0.to_string()),
+						_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+					},
+					"getblockheader" => {
+						let q = call["params"][0].as_str().unwrap_or("");
+						if q == fork.to_string() {
+							json!({"hash": fork.to_string(), "confirmations": 1, "height": 50})
+						} else if q == wrong_hash.to_string() {
+							json!({"hash": other.to_string(), "confirmations": 1, "height": 50})
+						} else if q == stale_conf1.to_string() {
+							json!({"hash": stale_conf1.to_string(), "confirmations": 1, "height": 50, "previousblockhash": active_conf0.to_string()})
+						} else if q == active_conf0.to_string() {
+							json!({"hash": active_conf0.to_string(), "confirmations": 0, "height": 49, "previousblockhash": parent_unused.to_string()})
+						} else if q == offchain_conf0.to_string() {
+							json!({"hash": offchain_conf0.to_string(), "confirmations": 0, "height": 51, "previousblockhash": fork.to_string()})
+						} else if q == busy_hdr.to_string() {
+							return json!({"id": id, "result": null, "error": {"code": -8, "message": "Scan already in progress, use action \"abort\" or \"status\""}});
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+						}
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).with_busy_patience(std::time::Duration::ZERO);
+		assert_eq!(chain.fork_height(&wrong_hash, None).unwrap(), None, "header hash mismatch must return None");
+		assert_eq!(chain.fork_height(&stale_conf1, None).unwrap(), None, "stale confirmations=1 disagreeing with getblockhash must return None");
+		assert_eq!(chain.fork_height(&active_conf0, None).unwrap(), Some((49, active_conf0)), "active block with confirmations=0 must match via getblockhash");
+		assert_eq!(chain.fork_height(&offchain_conf0, None).unwrap(), Some((50, fork)), "off-chain block with confirmations=0 must keep walking to fork");
+		assert!(matches!(chain.fork_height(&busy_hdr, None), Err(Error::Node(_))), "-8 busy error must return Err(Error::Node(_)), not Ok(None)");
 	}
 
 	/// A command that shares the view answers from another's look made within
 	/// BURST_VIEW_FOR; one that does not looks when it starts; one started
 	/// later looks again, and a gap calls for a look at once.
 	#[test]
-	fn the_anchor_depth_is_the_operators_and_never_below_two_on_the_main_chain() {
-		assert_eq!(anchor_depth_of(None, "test"), ANCHOR_DEPTH, "an operator that publishes none is held to the constant");
-		assert_eq!(anchor_depth_of(Some(0), "test"), 0, "the testnet operator's 0 is followed");
-		assert_eq!(anchor_depth_of(Some(5), "elementsregtest"), 5);
-		assert_eq!(anchor_depth_of(Some(0), "sequentia"), ANCHOR_DEPTH, "the main chain keeps its depth");
-		assert_eq!(anchor_depth_of(Some(3), "sequentia"), 3);
-		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
-		let other = chain.clone();
-		assert_eq!(chain.anchor_depth(), ANCHOR_DEPTH, "the constant until the operator's is read");
-		assert_eq!(chain.follow_anchor_depth(Some(0), "test"), 0);
-		assert_eq!(other.anchor_depth(), 0, "every clone follows it");
-		assert_eq!(chain.follow_anchor_depth(None, "test"), ANCHOR_DEPTH);
-	}
-
-	#[test]
 	fn a_burst_of_commands_shares_one_look() {
 		let _serial = serial();
-		let mut m = Memo { looked: Some(web_time::Instant::now()), gaps: GAPS.load(Ordering::SeqCst), ..Default::default() };
+		let now = web_time::Instant::now();
+		let mut m = Memo { looked: Some(now), still: Some(Still { gaps: 0, now: Some(now) }), ..Default::default() };
 		m.looked_this_command = true;
 		assert!(!ChainSource::look_due(&m), "this command's own fresh look stands");
 		m.looked_this_command = false;
 		assert!(ChainSource::look_due(&m), "a command that does not share the view looks when it starts");
 		m.shared = true;
 		assert!(!ChainSource::look_due(&m), "the next command that shares it answers from it");
-		m.looked = Some(web_time::Instant::now() - BURST_VIEW_FOR - std::time::Duration::from_millis(1));
+		m.looked = Some(now - BURST_VIEW_FOR - std::time::Duration::from_millis(1));
 		assert!(ChainSource::look_due(&m), "a look older than the burst window is not shared");
-		m.looked = Some(web_time::Instant::now() - VIEW_FOR - std::time::Duration::from_millis(1));
+		m.looked = Some(now - VIEW_FOR - std::time::Duration::from_millis(1));
 		m.looked_this_command = true;
 		assert!(ChainSource::look_due(&m), "within a command, a view stands a second at most");
-		m.looked = Some(web_time::Instant::now());
+		m.looked = Some(now);
 		m.looked_this_command = false;
-		gap();
+		assert!(!ChainSource::look_due(&m));
+		m.still.as_mut().unwrap().gaps += 1;
 		assert!(ChainSource::look_due(&m), "a gap calls for a look at once");
+		// A source not held still counts the process's gaps: every request
+		// to the operator is one.
+		let m = Memo { looked: Some(web_time::Instant::now()), gaps: gaps(), looked_this_command: true, ..Default::default() };
+		gap();
+		assert!(ChainSource::look_due(&m), "a request to the operator calls for a look at once");
 	}
 
 	/// A broadcast calls for a look before the next read, within a command
@@ -2034,7 +3407,7 @@ mod test {
 	fn a_broadcast_calls_for_a_look_before_the_next_read() {
 		let _serial = serial();
 		let (url, requests) = picky_proxy();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let sent = || requests.load(Ordering::SeqCst);
 		assert!(chain.validates_anchors().unwrap());
 		let n = sent();
@@ -2053,7 +3426,7 @@ mod test {
 	fn a_burst_shares_the_rates_read_with_its_look() {
 		let _serial = serial();
 		let (url, requests) = picky_proxy();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let sent = || requests.load(Ordering::SeqCst);
 		chain.new_command();
 		chain.fee_rates().unwrap();
@@ -2068,7 +3441,7 @@ mod test {
 		chain.fee_rates().unwrap();
 		assert!(sent() > n, "a command that does not share the view reads them again");
 		let m = sent();
-		gap();
+		chain.still_gap();
 		chain.new_command();
 		chain.share_view();
 		chain.fee_rates().unwrap();
@@ -2109,6 +3482,8 @@ mod test {
 		assert!(matches!(answer_of(&Err((-8, "out of range".into()))), Err(RpcError::Rpc { code: -8, .. })));
 		let busy = RpcError::Rpc { code: -8, message: "Scan already in progress, use action \"abort\" or \"status\"".into() };
 		assert!(kept_of(Err(busy)).is_err(), "a node busy with another scan gave no answer of the view");
+		let warmup = RpcError::Rpc { code: -28, message: "Loading block index...".into() };
+		assert!(kept_of(Err(warmup)).is_err(), "a node warming up gave no answer of the view");
 	}
 
 	/// A node on a local port that answers the view's three reads the same
@@ -2241,7 +3616,7 @@ mod test {
 	fn a_new_tip_scans_again() {
 		let _serial = serial();
 		let (url, counts) = moving_tip();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let asked = |m: &str| counts.lock().unwrap().get(m).copied().unwrap_or(0);
 		let a = Script::from(vec![0x51]);
 		for n in 1..=3 {
@@ -2426,7 +3801,7 @@ mod test {
 			// The read ahead of the mempool's 40 transactions fails once.
 			let first = failure.clone();
 			let (url, _, alone) = mempool_route(txs.clone(), Arc::new(move |big, n| (big == 0 && n > LOOK.len()).then(|| first.clone())));
-			let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+			let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 			let asked = |m: &str| alone.lock().unwrap().get(m).copied().unwrap_or(0);
 			assert_eq!(chain.locate(std::slice::from_ref(&wanted)).unwrap(), vec![Some(OutPoint::new(txs[17].txid(), 0))], "{}", what);
 			let (lone, outputs) = (asked("getrawtransaction"), asked("gettxout"));
@@ -2442,7 +3817,7 @@ mod test {
 			// A look carrying one read fails once: the method stays batched.
 			let first = failure.clone();
 			let (url, _, alone) = mempool_route(txs.clone(), Arc::new(move |big, n| (big == 0 && n > LOOK.len()).then(|| first.clone())));
-			let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+			let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 			let asked = |m: &str| alone.lock().unwrap().get(m).copied().unwrap_or(0);
 			assert!(chain.validates_anchors().unwrap(), "{}", what);
 			chain.new_command();
@@ -2470,7 +3845,7 @@ mod test {
 		];
 		for (what, refusal) in refusals {
 			let (url, requests, alone) = mempool_route(txs.clone(), Arc::new(move |_, _| Some(refusal.clone())));
-			let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+			let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 			let asked = |m: &str| alone.lock().unwrap().get(m).copied().unwrap_or(0);
 			assert_eq!(chain.mempool_txs().unwrap().len(), 10, "{}", what);
 			chain.new_command();
@@ -2479,7 +3854,7 @@ mod test {
 			assert_eq!((asked("getrawtransaction"), asked("gettxout")), (10, 20), "{}: each read alone", what);
 			let n = requests.load(Ordering::SeqCst);
 			// Ten minutes on, a batch is tried once again.
-			chain.memo.lock().unwrap().refused_batch = Some(web_time::Instant::now() - BATCH_AGAIN_AFTER);
+			chain.still_pass(BATCH_AGAIN_AFTER);
 			chain.new_command();
 			assert!(chain.unspent_many(&ops).unwrap().iter().all(|u| *u), "{}", what);
 			assert_eq!(asked("batch"), 2, "{}: tried again after a while", what);
@@ -2521,7 +3896,7 @@ mod test {
 			asset, 100_000, Script::from(vec![0x51, i]))).collect();
 		let wanted = txs[17].output[0].clone();
 		let (url, requests, alone) = mempool_node(txs.clone());
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let found = chain.locate(std::slice::from_ref(&wanted)).unwrap();
 		assert_eq!(found, vec![Some(OutPoint::new(txs[17].txid(), 0))]);
 		let alone = alone.lock().unwrap().clone();
@@ -2592,7 +3967,7 @@ mod test {
 	fn a_look_rides_with_a_read_and_a_refused_method_is_asked_alone() {
 		let _serial = serial();
 		let (url, requests) = picky_proxy();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let sent = || requests.load(Ordering::SeqCst);
 		// The first look learns that the node takes a batch: one request.
 		assert!(chain.validates_anchors().unwrap());
@@ -2684,7 +4059,7 @@ mod test {
 	fn a_change_of_the_mempool_keeps_what_the_tip_fixes() {
 		let _serial = serial();
 		let (url, counts) = busy_mempool();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let asked = |m: &str| counts.lock().unwrap().get(m).copied().unwrap_or(0);
 		let hash = BlockHash::from_str(&"22".repeat(32)).unwrap();
 		let op = OutPoint::new(Txid::from_str(&"33".repeat(32)).unwrap(), 0);
@@ -2766,14 +4141,14 @@ mod test {
 	fn a_certified_block_is_not_asked_again() {
 		let _serial = serial();
 		let (url, counts) = moving_tip();
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let asked = |m: &str| counts.lock().unwrap().get(m).copied().unwrap_or(0);
 		let (yes, no) = (BlockHash::from_str(CERTIFIED).unwrap(), BlockHash::from_str(&"bb".repeat(32)).unwrap());
 		let before = chain.asked_by_method();
 		for _ in 0..3 {
 			chain.new_command();
-			assert_eq!(chain.header(&yes).unwrap().1, Some(true));
-			assert_eq!(chain.header(&no).unwrap().1, Some(false));
+			assert_eq!(chain.header(&yes).unwrap().1, HeaderFinality::Legacy(Some(true)));
+			assert_eq!(chain.header(&no).unwrap().1, HeaderFinality::Legacy(Some(false)));
 		}
 		assert!(asked("getblockchaininfo") >= 3, "a look in each command, at a new tip each time");
 		assert_eq!(asked("getblockheader"), 2, "each header's bytes once: named by its hash");
@@ -2805,7 +4180,7 @@ mod test {
 		}
 		assert!(alone(&before) > 300, "the read ahead lost to the next look: {} asked alone", alone(&before));
 		let (url, counts) = busy_mempool_slow(40);
-		let chain = ChainSource::new(&url, Some("u"), Some("p"), None);
+		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).with_own_gaps();
 		chain.new_command();
 		assert!(chain.unspent_many(&ops).unwrap().iter().all(|u| *u));
 		assert_eq!(alone(&chain), 0, "every answer used in the view it was read in");
@@ -3016,7 +4391,7 @@ mod test {
 		let dir = tempfile::tempdir().unwrap();
 		let mut r = Regtest::pos_from_env(dir.path(), &["-acceptnonstdtxn=1"]);
 		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
-		let open = |_: ()| { let c = ChainSource::new(&url, Some("arca"), Some("arca"), None); c.follow_anchor_depth(Some(DEPTH), "elementsregtest"); c };
+		let open = |_: ()| { let c = ChainSource::new(&url, Some("arca"), Some("arca"), None); c.follow_anchor_depth(Some(DEPTH)); c };
 		let a = open(());
 		let op_true = Script::from(vec![0x51]);
 		let genesis = a.genesis().unwrap();
@@ -3032,7 +4407,7 @@ mod test {
 		r.node.client().send_raw_transaction(&t).unwrap();
 		let b = r.produce_block().unwrap();
 		let (b_anchor, b_cert) = a.header(&b).unwrap();
-		assert_eq!(b_cert, Some(true), "the committee certified it");
+		assert_eq!(b_cert, HeaderFinality::Legacy(Some(true)), "the committee certified it");
 		r.mine_parent(3).unwrap();
 		r.anchor_to_parent_tip().unwrap();
 		// Reads `t` in the open source A (memo kept), and in one closed and
@@ -3177,6 +4552,271 @@ mod test {
 		// root's block: never below it.
 		assert_eq!(chain.spender(&root, 0).unwrap().map(|(t, _)| t.txid()), Some(unroll.txid()));
 		println!("AFTER (block {}): the lineage output is found, the root's spender {}", height, unroll.txid());
+	}
+
+	/// A scan's answers stand across blocks that pay none of its scripts and
+	/// spend none of what it found: they are carried into the next view, and
+	/// only the scripts a block touched are scanned for again, with what the
+	/// wallet watches ([`ChainSource::scan_also`]), in one scan. After a
+	/// reorganisation nothing is carried. Every answer is the one a source
+	/// opened afresh gives, which scans everything.
+	#[test]
+	fn a_scan_is_carried_across_blocks_that_touch_none_of_its_scripts() {
+		let _serial = serial();
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		let chain = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let op_true = Script::from(vec![0x51]);
+		let genesis = chain.genesis().unwrap();
+		let block = chain.raw_block(&genesis).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 1_000_000)).expect("free coins");
+		let asset = coin.asset.explicit().unwrap();
+		let value = coin.value.explicit().unwrap();
+		// Bare scripts anyone spends: `<b> OP_DROP OP_TRUE`.
+		let (b, c, d) = (Script::from(vec![0x01, 0xbb, 0x75, 0x51]), Script::from(vec![0x01, 0xcc, 0x75, 0x51]),
+			Script::from(vec![0x01, 0xdd, 0x75, 0x51]));
+		let all = [op_true.clone(), b.clone(), c.clone()];
+		let answer = |src: &ChainSource, s: &[Script]| -> Vec<(OutPoint, u64)> {
+			let mut v: Vec<(OutPoint, u64)> = src.coins_at(s).unwrap().into_iter().map(|(op, _, h)| (op, h)).collect();
+			v.sort();
+			v
+		};
+		let fresh = |s: &[Script]| answer(&ChainSource::new(&url, Some("arca"), Some("arca"), None), s);
+		// A new view: blocks made outside the source.
+		let next_view = || {
+			gap();
+			chain.new_command();
+		};
+		let scans = || chain.scans();
+		let check = |what: &str, scans_made: u64, carried: u64, s: &[Script]| {
+			let (s0, c0) = scans();
+			let got = answer(&chain, s);
+			let (s1, c1) = scans();
+			println!("{}: {} scans, {} answers carried, {} outputs", what, s1 - s0, c1 - c0, got.len());
+			assert_eq!(got, fresh(s), "{}: the answer is the chain's", what);
+			assert_eq!(s1 - s0, scans_made, "{}: scans", what);
+			assert_eq!(c1 - c0, carried, "{}: answers carried", what);
+			got
+		};
+
+		// The node's anchor status is `not_validated` at genesis and `ok` from
+		// the first block on: a change of it carries nothing, so the views
+		// below start past it.
+		r.produce_block().unwrap();
+		next_view();
+		check("the first view", 1, 0, &all);
+		check("the same view", 0, 0, &all);
+
+		for k in 0..3 {
+			r.produce_block().unwrap();
+			next_view();
+			check(&format!("an empty block ({})", k), 0, 3, &all);
+		}
+		// A block spending the free coin (found at OP_TRUE) to b: both are
+		// scanned again, c is carried, in one scan. (A block's coinbase pays
+		// its fees to OP_TRUE here: every block with a transaction touches it.)
+		let to_b = spend_to(free, asset, value, b.clone());
+		r.node.client().send_raw_transaction(&to_b).unwrap();
+		r.produce_block().unwrap();
+		next_view();
+		let got = check("a block spending OP_TRUE's coin to b", 1, 1, &all);
+		assert!(got.iter().any(|(op, _)| op.txid == to_b.txid()), "b's new output found");
+		// Several blocks at once, one of them paying c from b's output.
+		let to_c = spend_to(OutPoint::new(to_b.txid(), 0), asset, value - 10_000, c.clone());
+		r.produce_block().unwrap();
+		r.node.client().send_raw_transaction(&to_c).unwrap();
+		r.produce_block().unwrap();
+		r.produce_block().unwrap();
+		next_view();
+		check("three blocks, one paying c from b", 1, 0, &all);
+		// What the wallet watches rides with the next scan; read alone after,
+		// it asks the node nothing.
+		chain.scan_also(vec![d.clone()]);
+		r.produce_block().unwrap();
+		let again_c = spend_to(OutPoint::new(to_c.txid(), 0), asset, value - 20_000, c.clone());
+		r.node.client().send_raw_transaction(&again_c).unwrap();
+		r.produce_block().unwrap();
+		next_view();
+		check("a block paying c, with d watched", 1, 1, &all);
+		check("d, watched", 0, 0, std::slice::from_ref(&d));
+		// A reorganisation: the tip replaced by another block at its height.
+		// Nothing is carried, whatever the blocks hold.
+		let tip = chain.tip().unwrap();
+		let _: Value = r.node.client().call("invalidateblock", &[json!(tip.hash.to_string())]).unwrap();
+		// Another block in its place: the one taken out held `again_c`, which
+		// is back in the mempool; this one holds a spend of it to d as well.
+		r.node.client().send_raw_transaction(&spend_to(OutPoint::new(again_c.txid(), 0), asset, value - 30_000, d.clone())).unwrap();
+		r.produce_block().unwrap();
+		next_view();
+		assert_ne!(chain.tip().unwrap().hash, tip.hash);
+		check("after a reorganisation", 1, 0, &all);
+		r.produce_block().unwrap();
+		next_view();
+		check("an empty block after it, d watched", 0, 4, &all);
+	}
+
+	// ---- What a carried scan answer must not outlive (against a regtest node) ----
+	fn regtest_node() -> Option<(tempfile::TempDir, sequentia_ext::regtest::Regtest, String)> {
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return None;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		Some((dir, r, url))
+	}
+	fn free_coin(chain: &ChainSource) -> (OutPoint, AssetId, u64) {
+		let op_true = Script::from(vec![0x51]);
+		let block = chain.raw_block(&chain.genesis().unwrap()).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 1_000_000)).expect("free coins");
+		(free, coin.asset.explicit().unwrap(), coin.value.explicit().unwrap())
+	}
+	fn coins_of(src: &ChainSource, s: &[Script]) -> Vec<(OutPoint, u64)> {
+		let mut v: Vec<(OutPoint, u64)> = src.coins_at(s).unwrap().into_iter().map(|(op, _, h)| (op, h)).collect();
+		v.sort();
+		v
+	}
+
+	/// A reorganisation to a LONGER chain whose replaced block pays the script:
+	/// the carry's height guard does not apply, only the link to the scan's tip.
+	#[test]
+	fn a_reorg_to_a_longer_chain_carries_nothing() {
+		let _serial = serial();
+		let Some((_dir, r, url)) = regtest_node() else { return };
+		let chain = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let (free, asset, value) = free_coin(&chain);
+		let c = Script::from(vec![0x01, 0xcc, 0x75, 0x51]);
+		r.produce_block().unwrap();
+		gap(); chain.new_command();
+		assert!(coins_of(&chain, std::slice::from_ref(&c)).is_empty());
+		let t1 = chain.tip().unwrap();
+		let _: Value = r.node.client().call("invalidateblock", &[json!(t1.hash.to_string())]).unwrap();
+		let to_c = spend_to(free, asset, value, c.clone());
+		r.node.client().send_raw_transaction(&to_c).unwrap();
+		r.produce_block().unwrap();
+		r.produce_block().unwrap();
+		gap(); chain.new_command();
+		let tip = chain.tip().unwrap();
+		assert_eq!(tip.height, t1.height + 1);
+		let (s0, c0) = chain.scans();
+		let got = coins_of(&chain, std::slice::from_ref(&c));
+		let (s1, c1) = chain.scans();
+		let fresh = coins_of(&ChainSource::new(&url, Some("arca"), Some("arca"), None), std::slice::from_ref(&c));
+				assert!(fresh.iter().any(|(op, _)| op.txid == to_c.txid()), "the fresh answer has the coin");
+		assert_eq!(got, fresh, "a carried answer hid the coin paid in the replaced block");
+	}
+
+	/// The anchor status changes (not_validated at genesis, ok from the first
+	/// block): nothing is carried across it.
+	#[test]
+	fn an_anchor_status_change_carries_nothing() {
+		let _serial = serial();
+		let Some((_dir, r, url)) = regtest_node() else { return };
+		let chain = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let c = Script::from(vec![0x01, 0xcc, 0x75, 0x51]);
+		gap(); chain.new_command();
+		let a0: Value = r.node.client().call("getanchorstatus", &[]).unwrap();
+		coins_of(&chain, std::slice::from_ref(&c));
+		r.produce_block().unwrap();
+		gap(); chain.new_command();
+		let a1: Value = r.node.client().call("getanchorstatus", &[]).unwrap();
+		let (s0, c0) = chain.scans();
+		coins_of(&chain, std::slice::from_ref(&c));
+		let (s1, c1) = chain.scans();
+				assert_ne!(a0["anchorstatus"], a1["anchorstatus"], "the status changed");
+		assert_eq!((s1 - s0, c1 - c0), (1, 0), "nothing carried across an anchor status change");
+	}
+
+	/// A node's RPC behind a proxy that answers the first `n` scans of the
+	/// set of unspent outputs as a scan another client aborted: `success`
+	/// false and no unspents.
+	fn aborting_proxy(upstream: String, n: u64) -> String {
+		use std::io::{BufRead, BufReader, Read, Write};
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		let upstream = upstream.trim_start_matches("http://").trim_end_matches('/').to_string();
+		std::thread::spawn(move || {
+			let left = AtomicU64::new(n);
+			// One HTTP message off a stream: its head and its body.
+			let read_message = |r: &mut BufReader<std::net::TcpStream>| -> Option<(String, Vec<u8>)> {
+				let (mut head, mut length) = (String::new(), 0usize);
+				loop {
+					let mut line = String::new();
+					if r.read_line(&mut line).ok()? == 0 {
+						return None;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().ok()?;
+					}
+					if line == "\r\n" {
+						break;
+					}
+					head.push_str(&line);
+				}
+				let mut body = vec![0u8; length];
+				r.read_exact(&mut body).ok()?;
+				Some((head, body))
+			};
+			let abort = |call: &Value, answer: &mut Value| {
+				if call["method"] == json!("scantxoutset") && answer["result"].is_object()
+					&& left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |l| l.checked_sub(1)).is_ok() {
+					answer["result"]["success"] = json!(false);
+					answer["result"]["unspents"] = json!([]);
+				}
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let Some((head, body)) = read_message(&mut BufReader::new(stream.try_clone().unwrap())) else { continue };
+				let Ok(mut up) = std::net::TcpStream::connect(&upstream) else { continue };
+				let _ = write!(up, "{}Content-Length: {}\r\nConnection: close\r\n\r\n", head, body.len());
+				let _ = up.write_all(&body);
+				let Some((_, reply)) = read_message(&mut BufReader::new(up)) else { continue };
+				let mut out: Value = serde_json::from_slice(&reply).unwrap_or(Value::Null);
+				match (serde_json::from_slice::<Value>(&body), &mut out) {
+					(Ok(Value::Array(calls)), Value::Array(answers)) => calls.iter().zip(answers.iter_mut()).for_each(|(c, a)| abort(c, a)),
+					(Ok(call), answer) => abort(&call, answer),
+					_ => {},
+				}
+				let out = out.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", out.len(), out);
+			}
+		});
+		url
+	}
+
+	/// A scan answered `success: false` (another client aborted it, arca
+	/// #684) is kept for its own view and never carried to the next one.
+	#[test]
+	fn an_aborted_scan_is_never_carried() {
+		let _serial = serial();
+		let Some((_dir, r, url)) = regtest_node() else { return };
+		let direct = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let (free, asset, value) = free_coin(&direct);
+		let c = Script::from(vec![0x01, 0xcc, 0x75, 0x51]);
+		let to_c = spend_to(free, asset, value, c.clone());
+		r.produce_block().unwrap();
+		r.node.client().send_raw_transaction(&to_c).unwrap();
+		r.produce_block().unwrap();
+		let chain = ChainSource::new(&aborting_proxy(url.clone(), 1), Some("arca"), Some("arca"), None);
+		gap(); chain.new_command();
+		let first = coins_of(&chain, std::slice::from_ref(&c));
+		assert!(first.is_empty(), "the first scan was answered as aborted");
+		r.produce_block().unwrap();
+		gap(); chain.new_command();
+		let got = coins_of(&chain, std::slice::from_ref(&c));
+		let fresh = coins_of(&ChainSource::new(&url, Some("arca"), Some("arca"), None), std::slice::from_ref(&c));
+		assert!(fresh.iter().any(|(op, _)| op.txid == to_c.txid()), "the fresh answer has the coin");
+		assert_eq!(got, fresh, "an aborted scan's answer was carried into the next view");
 	}
 
 	// ---- The searches over the block index, against the searches they replaced ----
@@ -3525,5 +5165,2149 @@ mod test {
 		println!("stage 4 (tip {}): {} answers agree", tip4, n);
 
 		assert!(stage_s.is_none(), "STAGE S: the tip moved down within one view: {}", stage_s.unwrap_or_default());
+	}
+
+	/// The index a wallet keeps in its store serves a new source, as a new
+	/// session of the wallet (a page reloaded) starts one (#838): the new
+	/// source reads only the blocks above what was kept, and answers every
+	/// search as the block-by-block search does, through a reorganisation
+	/// that takes kept blocks out of the active chain. A block the node
+	/// serves for another hash is refused, never kept (#836).
+	#[test]
+	fn a_kept_index_serves_a_new_source_and_follows_every_reorganisation() {
+		let _serial = serial();
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1", "-par=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		let open = || ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let node = r.node.client();
+		let op_true = Script::from(vec![0x51]);
+		let first = open();
+		let genesis = first.genesis().unwrap();
+		let block = first.raw_block(&genesis).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 100_000_000)).expect("free coins");
+		let (asset, value) = (coin.asset.explicit().unwrap(), coin.value.explicit().unwrap());
+		let mine = |n: u64| for _ in 0..n { r.produce_block().unwrap(); };
+		const V: u64 = 1_000_000;
+		let fee = 10_000;
+		let fan = spending_tx(&[(free, u32::MAX)], vec![explicit_out(asset, V, test_script(0x31)), explicit_out(asset, V, test_script(0x32)),
+			explicit_out(asset, value - 2 * V - fee, op_true.clone()), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&fan).unwrap();
+		mine(5);
+		let pay = spending_tx(&[(OutPoint::new(fan.txid(), 0), u32::MAX)], vec![explicit_out(asset, V - fee, test_script(0x33)), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&pay).unwrap();
+		mine(150);
+		gap();
+		first.new_command();
+		let paid = explicit_out(asset, V - fee, test_script(0x33));
+		let scripts: BTreeSet<Script> = [0x31u8, 0x32, 0x33, 0x34].into_iter().map(test_script).collect();
+		let outs = vec![("paid", paid.clone()), ("absent", explicit_out(asset, 1, test_script(0x3f)))];
+		let points = vec![("fan:0", OutPoint::new(fan.txid(), 0)), ("fan:1", OutPoint::new(fan.txid(), 1))];
+		assert!(first.spender(&OutPoint::new(fan.txid(), 0), 0).unwrap().is_some());
+		assert!(first.find_payment(&paid, 0).unwrap().is_some());
+		let tip = first.tip().unwrap().height;
+		let early_seen = first.memo.lock().unwrap().seen.len();
+		assert!(early_seen <= BATCH_MOST + 1, "early spender and find_payment stop in the first window: saw {} of {}", early_seen, tip + 1);
+		// Searching an absent output walks the remaining windows to tip so the
+		// kept index covers the full chain before persisting to the store.
+		assert!(first.find_payment(&outs[1].1, 0).unwrap().is_none());
+		let (rows, below) = first.seen_to_keep();
+		println!("kept: {} blocks of a chain of {} (first window saw {})", rows.len(), tip + 1, early_seen);
+		assert_eq!(rows.len() as u64, tip + 1, "every block the searches read, once");
+		assert!(below.is_none());
+		assert!(first.seen_to_keep().0.is_empty(), "each block is handed over once");
+
+		// The store keeps them as they are.
+		let store = super::super::store::Store::open(&dir.path().join("kept.sqlite")).unwrap();
+		store.keep_chain_seen(&rows, None).unwrap();
+		let mut back = store.chain_seen().unwrap();
+		back.sort_by_key(|r| r.height);
+		let mut sorted = rows.clone();
+		sorted.sort_by_key(|r| r.height);
+		assert_eq!(back, sorted);
+
+		// A new source over what was kept, five blocks later: it reads the
+		// five, and the blocks a search finds something in, no more.
+		mine(5);
+		let second = open();
+		second.see_kept(&store.chain_seen().unwrap());
+		gap();
+		second.new_command();
+		let (n, decoded) = compare_with_block_by_block_new_only(&second, &outs, &points, &scripts);
+		println!("a new source over the kept index: {} answers agree; blocks decoded by its searches {} (5 new)", n, decoded);
+		let fresh = open();
+		let (_, fresh_decoded) = compare_with_block_by_block_new_only(&fresh, &outs, &points, &scripts);
+		println!("a fresh source without it: blocks decoded {}", fresh_decoded);
+		// The five, and the blocks a search finds something in: a payment, a
+		// spend, and the two blocks paying the scripts.
+		assert!(decoded <= 5 + 4, "{} blocks decoded over a kept index, 5 new", decoded);
+		assert!(fresh_decoded > tip, "a fresh source reads the whole chain: {}", fresh_decoded);
+		store.keep_chain_seen(&second.seen_to_keep().0, None).unwrap();
+
+		// A reorganisation of the top: thirty blocks, the kept ones among
+		// them, replaced by thirty-one others, one of which pays 0x34.
+		let tip = second.tip().unwrap().height;
+		let cut = node.block_hash(tip - 29).unwrap();
+		let _: Value = node.call("invalidateblock", &[json!(cut.to_string())]).unwrap();
+		let later = spending_tx(&[(OutPoint::new(fan.txid(), 1), u32::MAX)], vec![explicit_out(asset, V - fee, test_script(0x34)), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&later).unwrap();
+		mine(31);
+		let third = open();
+		third.see_kept(&store.chain_seen().unwrap());
+		gap();
+		third.new_command();
+		let outs2 = vec![("paid", paid.clone()), ("later", later.output[0].clone())];
+		let (n, decoded) = compare_with_block_by_block_new_only(&third, &outs2, &points, &scripts);
+		println!("after a reorganisation of 30 blocks by 31: {} answers agree; blocks decoded {}", n, decoded);
+		// The 31 new blocks, and each block a search finds what it looks for
+		// in, read again for its transactions: two payments, two spends, and
+		// the three blocks paying the scripts.
+		assert!(decoded <= 31 + 7, "{} decoded: the 31 new blocks and the ones found in", decoded);
+		assert_eq!(third.find_payment(&later.output[0], 0).unwrap().map(|(t, _)| t.txid()), Some(later.txid()));
+
+		// #836: the bytes of another block served for a hash are refused,
+		// and nothing of them is kept.
+		let liar = open();
+		let h = node.block_hash(10).unwrap();
+		let other = node.block_hash(11).unwrap();
+		let wrong: String = node.call("getblock", &[json!(other.to_string()), json!(0)]).unwrap();
+		let key = ChainSource::read_key("getblock", &[json!(h.to_string()), json!(0)]);
+		liar.memo.lock().unwrap().named.insert(key.clone(), json!(wrong));
+		let e = liar.raw_block(&h).unwrap_err().to_string();
+		println!("a block served for another hash: {}", e);
+		assert!(e.contains(&format!("served block {} for block {}", other, h)), "{}", e);
+		assert!(!liar.memo.lock().unwrap().named.contains_key(&key), "its bytes are not kept");
+		liar.memo.lock().unwrap().named.insert(key, json!(wrong));
+		assert!(liar.seen_range(5, 20).is_err(), "a search over it stops");
+		assert!(!liar.memo.lock().unwrap().seen.contains_key(&h), "and nothing of it is kept");
+	}
+
+	/// Every search of `c` against the block-by-block search, from height 0;
+	/// with the blocks `c`'s own searches decoded, before the block-by-block
+	/// ones read anything.
+	fn compare_with_block_by_block_new_only(c: &ChainSource, outs: &[(&str, TxOut)], points: &[(&str, OutPoint)], scripts: &BTreeSet<Script>) -> (usize, u64) {
+		let d0 = c.blocks_decoded();
+		for (_, o) in outs {
+			c.find_payment(o, 0).unwrap();
+		}
+		for (_, p) in points {
+			c.spender(p, 0).unwrap();
+		}
+		c.scripts_seen(scripts, 0).unwrap();
+		let decoded = c.blocks_decoded() - d0;
+		let mut n = 0;
+		for (name, o) in outs {
+			assert_eq!(c.find_payment(o, 0).unwrap().map(|(t, h)| (t.txid(), h)), find_block_by_block(c, o, 0), "find_payment {}", name);
+			n += 1;
+		}
+		for (name, p) in points {
+			assert_eq!(c.spender(p, 0).unwrap().map(|(t, h)| (t.txid(), h)), spender_block_by_block(c, p, 0), "spender of {}", name);
+			n += 1;
+		}
+		assert_eq!(c.scripts_seen(scripts, 0).unwrap(), seen_block_by_block(c, scripts, 0), "scripts_seen");
+		(n + 1, decoded)
+	}
+
+	/// The index is bounded (#835): past [`SEEN_MOST`] blocks, those of the
+	/// lowest heights are dropped first, to nine tenths of the bound, here
+	/// and, by the height returned, from the store.
+	#[test]
+	fn the_kept_index_drops_its_lowest_blocks_past_its_bound() {
+		use elements::hashes::Hash;
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		{
+			let mut m = chain.memo.lock().unwrap();
+			for h in 0..(SEEN_MOST as u64 + 10) {
+				let mut b = [0u8; 32];
+				b[..8].copy_from_slice(&h.to_le_bytes());
+				let hash = BlockHash::from_byte_array(b);
+				let mut pb = [0u8; 32];
+				pb[..8].copy_from_slice(&h.wrapping_sub(1).to_le_bytes());
+				let prev = BlockHash::from_byte_array(pb);
+				m.seen.insert(hash, Arc::new(BlockSeen { prev, height: h, pays: vec![h].into(), spends: vec![].into() }));
+				m.unkept.push(hash);
+			}
+		}
+		let (rows, below) = chain.seen_to_keep();
+		let m = chain.memo.lock().unwrap();
+		println!("{} blocks kept of {}, below {:?}; {} rows handed to the store", m.seen.len(), SEEN_MOST + 10, below, rows.len());
+		assert_eq!(m.seen.len(), SEEN_MOST * 9 / 10);
+		let cut = below.expect("a height to drop below");
+		assert!(m.seen.values().all(|b| b.height >= cut), "the lowest dropped first");
+		assert_eq!(cut, (SEEN_MOST as u64 + 10) - (SEEN_MOST * 9 / 10) as u64);
+		assert_eq!(rows.len(), SEEN_MOST * 9 / 10, "only what is kept goes to the store");
+		assert_eq!(rows.iter().map(|r| r.seen().unwrap()).filter(|b| b.may_pay(b.height)).count(), rows.len(), "each row reads back");
+	}
+
+
+	/// A search resumed above the block an earlier one reached
+	/// ([`ChainSource::find_payment_after`]) reads only the blocks above it
+	/// while the chain still hangs from that block, and never misses a
+	/// payment a reorganisation put at or below it: it then reads from the
+	/// start again. The case a forfeit followed across sessions meets.
+	#[test]
+	fn a_resumed_search_reads_only_new_blocks_and_misses_no_payment_after_a_reorganisation() {
+		let _serial = serial();
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1", "-par=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		let open = || ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let node = r.node.client();
+		let op_true = Script::from(vec![0x51]);
+		let c = open();
+		let genesis = c.genesis().unwrap();
+		let block = c.raw_block(&genesis).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 100_000_000)).expect("free coins");
+		let (asset, value) = (coin.asset.explicit().unwrap(), coin.value.explicit().unwrap());
+		let mine = |n: u64| for _ in 0..n { r.produce_block().unwrap(); };
+		const V: u64 = 1_000_000;
+		let fee = 10_000;
+		let fan = spending_tx(&[(free, u32::MAX)], vec![explicit_out(asset, V, test_script(0x41)), explicit_out(asset, V, test_script(0x42)),
+			explicit_out(asset, value - 2 * V - fee, op_true.clone()), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&fan).unwrap();
+		mine(100);
+		let wanted = explicit_out(asset, V - fee, test_script(0x4f));
+		let fresh = || { gap(); let s = open(); s.new_command(); s };
+
+		// The first search finds nothing and reaches the tip.
+		let s1 = fresh();
+		let (none, top) = s1.find_payment_after(&wanted, 1, None).unwrap();
+		assert!(none.is_none());
+		let (h, hash) = top.expect("a stretch was read");
+		assert_eq!((h, hash), (s1.tip().unwrap().height, s1.tip().unwrap().hash));
+
+		// Five blocks later, a new source resumed above it reads the five.
+		mine(5);
+		let s2 = fresh();
+		let d0 = s2.blocks_decoded();
+		let (none, top2) = s2.find_payment_after(&wanted, 1, Some((h, hash))).unwrap();
+		println!("resumed above {}: {} blocks decoded, top {:?}", h, s2.blocks_decoded() - d0, top2.map(|t| t.0));
+		assert!(none.is_none());
+		assert_eq!(s2.blocks_decoded() - d0, 5, "only the blocks above the one reached");
+		let (h2, hash2) = top2.unwrap();
+		assert_eq!(h2, h + 5);
+
+		// No block since: nothing read, the same top.
+		let s3 = fresh();
+		let d0 = s3.blocks_decoded();
+		assert_eq!(s3.find_payment_after(&wanted, 1, Some((h2, hash2))).unwrap(), (None, Some((h2, hash2))));
+		assert_eq!(s3.blocks_decoded() - d0, 0);
+
+		// A reorganisation below the block reached: the last 20 blocks
+		// replaced by 25, the first of them, 19 below the old top, paying the
+		// output. The resumed search does not hang from the block it reached
+		// any more, reads from the start, and finds the payment.
+		let cut = node.block_hash(h2 - 19).unwrap();
+		let _: Value = node.call("invalidateblock", &[json!(cut.to_string())]).unwrap();
+		let pay = spending_tx(&[(OutPoint::new(fan.txid(), 0), u32::MAX)], vec![wanted.clone(), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&pay).unwrap();
+		mine(25);
+		let s4 = fresh();
+		let (got, _) = s4.find_payment_after(&wanted, 1, Some((h2, hash2))).unwrap();
+		let at = s4.tx_block(&pay.txid()).unwrap().map(|(_, x)| x).unwrap();
+		println!("after the reorganisation: the payment at {} (the block reached was {}): found {:?}", at, h2, got.as_ref().map(|(_, x)| *x));
+		assert!(at <= h2, "the payment sits at or below the height reached");
+		assert_eq!(got.map(|(t, x)| (t.txid(), x)), Some((pay.txid(), at)), "a resumed search misses no payment a reorganisation put below it");
+		assert_eq!(s4.find_payment(&wanted, 1).unwrap().map(|(t, x)| (t.txid(), x)), Some((pay.txid(), at)));
+	}
+
+
+	// ---- From review RV50 of arca #854. ----
+
+	/// `watch_forfeit`'s resumed search (bark/src/arca/round.rs), the very
+	/// helper it calls ([`ChainSource::find_forfeit_payment`]), over the
+	/// store's `forfeit.searched`: the search resumes above the block the
+	/// last empty search reached only when the stretch it reads hangs from
+	/// that block, and keeps the top of the stretch it read. `between` runs
+	/// before the search: the node moving while a command runs.
+	fn rv50_watch_forfeit_resume(c: &ChainSource, store: &super::super::store::Store, f: &super::super::store::ForfeitRow, out: &TxOut,
+		between: impl FnOnce()) -> Option<(Txid, u64)> {
+		c.find_forfeit_payment(store, f, out, between).unwrap().map(|(t, h)| (t.txid(), h))
+	}
+
+	fn rv50_forfeit_row(from_height: u64) -> super::super::store::ForfeitRow {
+		super::super::store::ForfeitRow { leaf_id: "rv50-leaf".into(), participation: "rv50-p".into(), round: "rv50-round".into(),
+			connector_vout: 0, unlock_hash: "00".repeat(32), refund_units: 0, margin: 0, from_height, state: "signed".into(), note: String::new() }
+	}
+
+	/// A session of the wallet: a new source over what the store kept, as
+	/// `Wallet::open` makes one.
+	fn rv50_session(url: &str, store: &super::super::store::Store) -> ChainSource {
+		let c = ChainSource::new(url, Some("arca"), Some("arca"), None);
+		c.see_kept(&store.chain_seen().unwrap());
+		gap();
+		c.new_command();
+		c
+	}
+
+	fn rv50_keep(c: &ChainSource, store: &super::super::store::Store) {
+		let (rows, below) = c.seen_to_keep();
+		store.keep_chain_seen(&rows, below).unwrap();
+	}
+
+	/// Brief RV50, item 1: a resumed search answers as the search from the
+	/// forfeit's own height. Here the node moves to another branch while the
+	/// command runs (after the wallet read the tip, before its search walked
+	/// the chain), and later moves back, as a Bitcoin reorganisation that is
+	/// itself undone moves a Sequentia node. The search walked branch B and
+	/// found nothing; the wallet keeps branch A's tip, which it never walked,
+	/// as searched. Once A is the active chain again, every later search
+	/// starts above A's old tip, and the forfeit's payment in A is never seen.
+	#[test]
+	fn rv50_a_resumed_forfeit_search_never_skips_a_branch_it_did_not_walk() {
+		let _serial = serial();
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1", "-par=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		let node = r.node.client();
+		let op_true = Script::from(vec![0x51]);
+		let first = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let genesis = first.genesis().unwrap();
+		let block = first.raw_block(&genesis).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 100_000_000)).expect("free coins");
+		let (asset, value) = (coin.asset.explicit().unwrap(), coin.value.explicit().unwrap());
+		let mine = |n: u64| for _ in 0..n { r.produce_block().unwrap(); };
+		let empty = |n: u64| -> Vec<BlockHash> { (0..n).map(|_| node.generate_block("raw(51)", &[]).unwrap()).collect() };
+		const V: u64 = 1_000_000;
+		let fee = 10_000;
+		let fan = spending_tx(&[(free, u32::MAX)], vec![explicit_out(asset, V, test_script(0x41)),
+			explicit_out(asset, value - V - fee, op_true.clone()), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&fan).unwrap();
+		mine(3);
+		let from_height = first.tip().unwrap().height;
+		// The forfeit's output: what the claim's transaction pays.
+		let out = explicit_out(asset, V - fee, test_script(0x42));
+		let pay = spending_tx(&[(OutPoint::new(fan.txid(), 0), u32::MAX)], vec![out.clone(), TxOut::new_fee(fee, asset)]);
+
+		let store = super::super::store::Store::open(&dir.path().join("w.sqlite")).unwrap();
+		let f = rv50_forfeit_row(from_height);
+		store.put_forfeit(&f).unwrap();
+
+		// Session 1: nothing pays the output yet.
+		mine(4);
+		let s1 = rv50_session(&url, &store);
+		assert_eq!(rv50_watch_forfeit_resume(&s1, &store, &f, &out, || {}), None);
+		rv50_keep(&s1, &store);
+		println!("session 1: searched {:?}", store.forfeit_searched(&f.leaf_id, &f.round).unwrap());
+
+		// Branch A: the payment, then three more blocks.
+		let fork = s1.tip().unwrap().height;
+		node.send_raw_transaction(&pay).unwrap();
+		mine(1);
+		let a_first = node.block_hash(fork + 1).unwrap();
+		mine(3);
+		let a_tip = node.block_hash(fork + 4).unwrap();
+
+		// Session 2: the wallet reads A's tip; while it runs, the node moves
+		// to branch B (longer, the payment back in the mempool, not mined).
+		let s2 = rv50_session(&url, &store);
+		let mut b_first = None;
+		let found = rv50_watch_forfeit_resume(&s2, &store, &f, &out, || {
+			let _: Value = node.call("invalidateblock", &[json!(a_first.to_string())]).unwrap();
+			let b = empty(6);
+			b_first = Some(b[0]);
+			// The view is looked at again, as it is a second later.
+			gap();
+		});
+		rv50_keep(&s2, &store);
+		let kept = store.forfeit_searched(&f.leaf_id, &f.round).unwrap();
+		println!("session 2: found {:?}; the node's tip is now {} at {}; searched kept {:?}; A's tip was {} at {}",
+			found, node.best_block_hash().unwrap(), node.block_count().unwrap(), kept, a_tip, fork + 4);
+
+		// Branch A comes back: B leaves, A is the active chain again.
+		let _: Value = node.call("invalidateblock", &[json!(b_first.unwrap().to_string())]).unwrap();
+		let _: Value = node.call("reconsiderblock", &[json!(a_first.to_string())]).unwrap();
+		assert_eq!(node.best_block_hash().unwrap(), a_tip, "A is the active chain again");
+		mine(2);
+
+		// Session 3 and later: the resumed search against the block-by-block
+		// search from the forfeit's height.
+		for n in 3..5 {
+			let s = rv50_session(&url, &store);
+			let resumed = rv50_watch_forfeit_resume(&s, &store, &f, &out, || {});
+			let whole = find_block_by_block(&s, &out, from_height);
+			rv50_keep(&s, &store);
+			println!("session {}: resumed search {:?}; block-by-block from height {} {:?}", n, resumed, from_height, whole);
+			assert_eq!(resumed, whole, "session {}: the resumed search must find the claim's payment the whole search finds", n);
+		}
+	}
+
+	/// Brief RV50, item 1: with the node still between two sessions (its
+	/// moves made between commands), a resumed search answers as the search
+	/// from the forfeit's height through every place of a reorganisation:
+	/// above the resume point, at it (its block replaced by another at the
+	/// same height), below it; a branch that leaves and comes back; the store
+	/// reopened in a new process's way for every session.
+	#[test]
+	fn rv50_resumed_searches_agree_with_the_whole_search_through_reorganisations_between_sessions() {
+		let _serial = serial();
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1", "-par=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		let node = r.node.client();
+		let op_true = Script::from(vec![0x51]);
+		let first = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let genesis = first.genesis().unwrap();
+		let block = first.raw_block(&genesis).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 100_000_000)).expect("free coins");
+		let (asset, value) = (coin.asset.explicit().unwrap(), coin.value.explicit().unwrap());
+		// Each block to another coinbase script, so a block made in place of
+		// one taken out is never that block again.
+		let made = std::cell::Cell::new(0u32);
+		// Sequentia's coinbase pays no subsidy, so the script alone does not
+		// tell two blocks apart: each block also gets a time of its own.
+		let clock = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs() + 600;
+		let mine = |n: u64| for _ in 0..n {
+			made.set(made.get() + 1);
+			let _: Value = node.call("setmocktime", &[json!(clock + made.get() as u64)]).unwrap();
+			if let Err(e) = node.generate_to_descriptor(1, &format!("raw(02{:04x})", made.get())) {
+				let log = std::fs::read_to_string(r.node.datadir().join("elementsregtest/debug.log")).or_else(|_| std::fs::read_to_string(r.node.datadir().join("debug.log"))).unwrap_or_default();
+				let tail: Vec<&str> = log.lines().rev().take(15).collect();
+				panic!("{}: {:#?}", e, tail);
+			}
+		};
+		let empty = |n: u64| -> Vec<BlockHash> { (0..n).map(|_| { made.set(made.get() + 1);
+			let _: Value = node.call("setmocktime", &[json!(clock + made.get() as u64)]).unwrap(); node.generate_block(&format!("raw(02{:04x})", made.get()), &[]).unwrap() }).collect() };
+		let _ = &r;
+		const V: u64 = 1_000_000;
+		let fee = 10_000;
+		// Four coins, each to pay one forfeit's output in one stage.
+		let mut outs = vec![explicit_out(asset, V, test_script(0x50)), explicit_out(asset, V, test_script(0x51)),
+			explicit_out(asset, V, test_script(0x52)), explicit_out(asset, V, test_script(0x53))];
+		outs.push(explicit_out(asset, value - 4 * V - fee, op_true.clone()));
+		outs.push(TxOut::new_fee(fee, asset));
+		let fan = spending_tx(&[(free, u32::MAX)], outs);
+		node.send_raw_transaction(&fan).unwrap();
+		mine(3);
+		let from_height = first.tip().unwrap().height;
+		let path = dir.path().join("w.sqlite");
+		let pays: Vec<(TxOut, Transaction)> = (0..4u32).map(|i| {
+			let out = explicit_out(asset, V - fee, test_script(0x60 + i as u8));
+			(out.clone(), spending_tx(&[(OutPoint::new(fan.txid(), i), u32::MAX)], vec![out, TxOut::new_fee(fee, asset)]))
+		}).collect();
+		let rows: Vec<super::super::store::ForfeitRow> = (0..4).map(|i| super::super::store::ForfeitRow { leaf_id: format!("rv50-{}", i),
+			..rv50_forfeit_row(from_height) }).collect();
+		{
+			let store = super::super::store::Store::open(&path).unwrap();
+			for f in &rows {
+				store.put_forfeit(f).unwrap();
+			}
+		}
+		// One session: the store opened anew, a new source over its index,
+		// every forfeit's resumed search against the whole search.
+		let session = |stage: &str| {
+			let store = super::super::store::Store::open(&path).unwrap();
+			let s = rv50_session(&url, &store);
+			let mut answers = vec![];
+			for (f, (out, _)) in rows.iter().zip(&pays) {
+				let resumed = rv50_watch_forfeit_resume(&s, &store, f, out, || {});
+				let whole = find_block_by_block(&s, out, from_height);
+				assert_eq!(resumed, whole, "{}: forfeit {}", stage, f.leaf_id);
+				answers.push(resumed.map(|(_, h)| h));
+			}
+			rv50_keep(&s, &store);
+			println!("{}: tip {}; answers {:?}; searched {:?}", stage, s.tip().unwrap().height, answers,
+				rows.iter().map(|f| store.forfeit_searched(&f.leaf_id, &f.round).unwrap().map(|(h, _)| h)).collect::<Vec<_>>());
+		};
+		mine(5);
+		session("start");
+		let h0 = node.block_count().unwrap();
+
+		// Above the resume point: the top two blocks replaced, the first
+		// payment in the replacement.
+		let _: Value = node.call("invalidateblock", &[json!(node.block_hash(h0).unwrap().to_string())]).unwrap();
+		mine(2);
+		session("growth");
+		let h1 = node.block_count().unwrap();
+		let top = node.block_hash(h1 - 1).unwrap();
+		let _: Value = node.call("invalidateblock", &[json!(top.to_string())]).unwrap();
+		node.send_raw_transaction(&pays[0].1).unwrap();
+		mine(3);
+		session("above the resume point, payment 0 in the new top");
+
+		// At the resume point: its block replaced by another at the same
+		// height, which carries payment 1.
+		let h2 = node.block_count().unwrap();
+		let _: Value = node.call("invalidateblock", &[json!(node.block_hash(h2).unwrap().to_string())]).unwrap();
+		node.send_raw_transaction(&pays[1].1).unwrap();
+		mine(1);
+		assert_eq!(node.block_count().unwrap(), h2, "the same height, another block");
+		session("at the resume point, payment 1 in its replacement");
+
+		// Below the resume point: five blocks taken out, payment 2 at the
+		// lowest of their replacements.
+		mine(4);
+		session("growth 2");
+		let h3 = node.block_count().unwrap();
+		let a_first = node.block_hash(h3 - 4).unwrap();
+		let a_tip = node.block_hash(h3).unwrap();
+		let _: Value = node.call("invalidateblock", &[json!(a_first.to_string())]).unwrap();
+		node.send_raw_transaction(&pays[2].1).unwrap();
+		mine(7);
+		session("below the resume point, payment 2 in the new branch");
+
+		// The old branch comes back (it holds none of the payments the new
+		// one had above its fork: payment 2 goes back to the mempool and is
+		// mined again on it), payment 3 with it.
+		let b_first = node.block_hash(h3 - 4).unwrap();
+		let _: Value = node.call("invalidateblock", &[json!(b_first.to_string())]).unwrap();
+		let _: Value = node.call("reconsiderblock", &[json!(a_first.to_string())]).unwrap();
+		assert_eq!(node.best_block_hash().unwrap(), a_tip, "the old branch is back");
+		node.send_raw_transaction(&pays[3].1).unwrap();
+		mine(2);
+		session("the old branch back, payments 2 and 3 above it");
+		empty(3);
+		session("three empty blocks later");
+	}
+
+	/// Brief RV50, item 2: an input's outpoint digest is the outpoint's,
+	/// whatever flags the input's serialisation carries in its index (an
+	/// issuance, a peg-in): the digest of a spend read back from a block's
+	/// bytes is the digest of the outpoint the wallet watches.
+	#[test]
+	fn rv50_an_inputs_digest_ignores_the_flags_its_serialisation_carries() {
+		use elements::hashes::Hash;
+		let watched = OutPoint::new(Txid::from_byte_array([7u8; 32]), 3);
+		let mut issuing = elements::TxIn { previous_output: watched, ..Default::default() };
+		issuing.asset_issuance = elements::AssetIssuance { asset_entropy: [1u8; 32], amount: elements::confidential::Value::Explicit(5),
+			..Default::default() };
+		let mut pegin = elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([8u8; 32]), 1), ..Default::default() };
+		pegin.is_pegin = true;
+		let tx = Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![issuing, pegin],
+			output: vec![TxOut::new_fee(1, AssetId::from_slice(&[9u8; 32]).unwrap())] };
+		let bytes = elements::encode::serialize(&tx);
+		let back: Transaction = elements::encode::deserialize(&bytes).unwrap();
+		assert!(back.input[0].has_issuance() && back.input[1].is_pegin, "the flags are read back");
+		let header = first_header();
+		let block = Block { header: header.clone(), txdata: vec![back] };
+		let seen = BlockSeen::of(&block, 1);
+		assert!(seen.may_spend(outpoint_digest(&watched)), "a spend with an issuance is seen by its outpoint");
+		assert!(seen.may_spend(outpoint_digest(&OutPoint::new(Txid::from_byte_array([8u8; 32]), 1))), "a peg-in's outpoint likewise");
+		// And as a store row read back.
+		let row = SeenRow::of(header.block_hash(), &seen);
+		assert_eq!(row.seen().unwrap(), seen);
+		println!("issuance and peg-in inputs: digests {:?}", seen.spends);
+	}
+
+	fn first_header() -> elements::BlockHeader {
+		use elements::hashes::Hash;
+		elements::BlockHeader { version: 0x20000000, prev_blockhash: BlockHash::all_zeros(), merkle_root: elements::TxMerkleNode::all_zeros(),
+			time: 0, height: 1, ext: Default::default(), bitcoin_anchor: Some((0, BlockHash::all_zeros())) }
+	}
+
+	/// Brief RV50, item 4: what a store holding the whole bound costs: its
+	/// size on disk, the time a session takes to load it (`Wallet::open`
+	/// reads every row), and the heap the loaded index holds. Rows of ten
+	/// outputs and ten inputs a block, a busier block than the testnet's
+	/// usual.
+	#[test]
+	fn rv50_what_a_full_kept_index_costs_a_session() {
+		use elements::hashes::Hash;
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("w.sqlite");
+		let store = super::super::store::Store::open(&path).unwrap();
+		let mut rows = vec![];
+		for h in 0..SEEN_MOST as u64 {
+			let mut b = [0u8; 32];
+			b[..8].copy_from_slice(&h.to_le_bytes());
+			let hash = BlockHash::from_byte_array(b);
+			let mut p = [0u8; 32];
+			p[..8].copy_from_slice(&h.wrapping_sub(1).to_le_bytes());
+			let mut pays: Vec<u64> = (0..10).map(|i| digest(&[h.to_le_bytes(), [i; 8]].concat())).collect();
+			pays.sort_unstable();
+			let mut spends: Vec<u64> = (10..20).map(|i| digest(&[h.to_le_bytes(), [i; 8]].concat())).collect();
+			spends.sort_unstable();
+			rows.push(SeenRow::of(hash, &BlockSeen { prev: BlockHash::from_byte_array(p), height: h, pays: pays.into(), spends: spends.into() }));
+		}
+		let t = std::time::Instant::now();
+		store.keep_chain_seen(&rows, None).unwrap();
+		let write_ms = t.elapsed().as_millis();
+		drop(store);
+		let size = std::fs::metadata(&path).unwrap().len();
+		let t = std::time::Instant::now();
+		let store = super::super::store::Store::open(&path).unwrap();
+		let back = store.chain_seen().unwrap();
+		let read_ms = t.elapsed().as_millis();
+		let c = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		let t = std::time::Instant::now();
+		c.see_kept(&back);
+		let see_ms = t.elapsed().as_millis();
+		assert_eq!(c.memo.lock().unwrap().seen.len(), SEEN_MOST);
+		let rss = std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l| l.starts_with("VmRSS")).unwrap_or("").to_string();
+		drop(back);
+		let rss_after = std::fs::read_to_string("/proc/self/status").unwrap().lines().find(|l| l.starts_with("VmRSS")).unwrap_or("").to_string();
+		println!("{} rows (10 pays, 10 spends each): written in {} ms; store file {} bytes ({} a block); loaded in {} ms; taken as seen in {} ms; {} with the rows, {} without",
+			SEEN_MOST, write_ms, size, size / SEEN_MOST as u64, read_ms, see_ms, rss, rss_after);
+	}
+
+	/// Brief RV50, item 3 (#836): the block's bytes are checked against the
+	/// hash asked by the header alone. A node or route that serves the right
+	/// header with a transaction left out of its list is not refused; the
+	/// summary of that list is kept in the store, and a later session, with
+	/// an honest node, answers from it: the spend is never seen while the
+	/// block is kept.
+	#[test]
+	fn rv50_a_block_served_without_one_of_its_transactions_is_refused() {
+		let _serial = serial();
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1", "-par=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		let node = r.node.client();
+		let op_true = Script::from(vec![0x51]);
+		let first = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let genesis = first.genesis().unwrap();
+		let block = first.raw_block(&genesis).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 100_000_000)).expect("free coins");
+		let (asset, value) = (coin.asset.explicit().unwrap(), coin.value.explicit().unwrap());
+		let mine = |n: u64| for _ in 0..n { r.produce_block().unwrap(); };
+		const V: u64 = 1_000_000;
+		let fee = 10_000;
+		let fan = spending_tx(&[(free, u32::MAX)], vec![explicit_out(asset, V, test_script(0x71)),
+			explicit_out(asset, value - V - fee, op_true.clone()), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&fan).unwrap();
+		mine(2);
+		let watched = OutPoint::new(fan.txid(), 0);
+		let claim = spending_tx(&[(watched, u32::MAX)], vec![explicit_out(asset, V - fee, test_script(0x72)), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&claim).unwrap();
+		mine(1);
+		let h = node.block_count().unwrap();
+		let hash = node.block_hash(h).unwrap();
+		mine(3);
+
+		// The route serves block `hash` with its header and without the claim.
+		let liar = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let mut real = liar.raw_block(&hash).unwrap();
+		assert!(real.txdata.iter().any(|t| t.txid() == claim.txid()));
+		real.txdata.retain(|t| t.txid() != claim.txid());
+		let forged = elements::encode::serialize_hex(&real);
+		let key = ChainSource::read_key("getblock", &[json!(hash.to_string()), json!(0)]);
+		liar.memo.lock().unwrap().named.insert(key, json!(forged));
+		let served = liar.raw_block(&hash);
+		println!("a block served with its header and without the claim: {}", match &served { Ok(_) => "taken".to_string(), Err(e) => e.to_string() });
+		let store = super::super::store::Store::open(&dir.path().join("w.sqlite")).unwrap();
+		if served.is_ok() {
+			let liar = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+			liar.memo.lock().unwrap().named.insert(ChainSource::read_key("getblock", &[json!(hash.to_string()), json!(0)]), json!(forged));
+			gap();
+			liar.new_command();
+			let _ = liar.spender(&watched, 0);
+			rv50_keep(&liar, &store);
+		}
+
+		// A later session, the node honest: the kept index against the
+		// block-by-block search.
+		let s = rv50_session(&url, &store);
+		let kept = s.spender(&watched, 0).unwrap().map(|(t, h)| (t.txid(), h));
+		let whole = spender_block_by_block(&s, &watched, 0);
+		println!("a later session with an honest node: spender over the kept index {:?}; block by block {:?}", kept, whole);
+		assert_eq!(kept, whole, "the spend in block {} must be seen", hash);
+		assert!(served.is_err(), "a block whose transactions do not make its header's merkle root must be refused");
+	}
+
+	/// The fault of `rv50_a_resumed_forfeit_search_never_skips_a_branch_it_did_not_walk`,
+	/// driven by Bitcoin: the blocks of branch A leave the chain because the
+	/// parent block they are anchored to is orphaned, during the command,
+	/// and come back when the parent chain reorganises back to it.
+	#[test]
+	fn rv50_a_resumed_forfeit_search_through_an_anchor_reorganisation_undone() {
+		let _serial = serial();
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1", "-par=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		let node = r.node.client();
+		let parent = r.parent.client();
+		let op_true = Script::from(vec![0x51]);
+		let first = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+		let genesis = first.genesis().unwrap();
+		let block = first.raw_block(&genesis).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 100_000_000)).expect("free coins");
+		let (asset, value) = (coin.asset.explicit().unwrap(), coin.value.explicit().unwrap());
+		const V: u64 = 1_000_000;
+		let fee = 10_000;
+		let fan = spending_tx(&[(free, u32::MAX)], vec![explicit_out(asset, V, test_script(0x41)),
+			explicit_out(asset, value - V - fee, op_true.clone()), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&fan).unwrap();
+		r.mine_parent(3).unwrap();
+		r.anchor_to_parent_tip().unwrap();
+		let from_height = first.tip().unwrap().height;
+		let out = explicit_out(asset, V - fee, test_script(0x42));
+		let pay = spending_tx(&[(OutPoint::new(fan.txid(), 0), u32::MAX)], vec![out.clone(), TxOut::new_fee(fee, asset)]);
+		let store = super::super::store::Store::open(&dir.path().join("w.sqlite")).unwrap();
+		let f = rv50_forfeit_row(from_height);
+		store.put_forfeit(&f).unwrap();
+		let s1 = rv50_session(&url, &store);
+		assert_eq!(rv50_watch_forfeit_resume(&s1, &store, &f, &out, || {}), None);
+		rv50_keep(&s1, &store);
+
+		// Branch A, anchored to a new parent block T: the payment in it.
+		r.mine_parent(1).unwrap();
+		let t = parent.block_count().unwrap();
+		r.anchor_to_parent_tip().unwrap();
+		let anchored_at = |h: u64| sequentia_ext::BlockHeaderExt::bitcoin_anchor(&node.block_header(&node.block_hash(h).unwrap()).unwrap()).height as u64;
+		node.send_raw_transaction(&pay).unwrap();
+		for _ in 0..3 { r.produce_block().unwrap(); }
+		let a_tip = node.best_block_hash().unwrap();
+		let a_height = node.block_count().unwrap();
+		let at = (from_height..=a_height).find(|h| first.raw_block(&node.block_hash(*h).unwrap()).map(|b| b.txdata.iter().any(|x| x.txid() == pay.txid())).unwrap_or(false));
+		println!("branch A: tip {} at {}; payment at {:?}, anchored to parent height {:?} (T = {})", a_tip, a_height, at, at.map(anchored_at), t);
+
+		// Session 2: while it runs, Bitcoin orphans T, and A leaves the chain.
+		let s2 = rv50_session(&url, &store);
+		let mut orphaned = vec![];
+		let found = rv50_watch_forfeit_resume(&s2, &store, &f, &out, || {
+			orphaned = r.orphan_parent_from(t).unwrap();
+			gap();
+		});
+		rv50_keep(&s2, &store);
+		println!("session 2: found {:?}; the node's tip now {} at {}; searched kept {:?}", found, node.best_block_hash().unwrap(),
+			node.block_count().unwrap(), store.forfeit_searched(&f.leaf_id, &f.round).unwrap());
+
+		// Bitcoin reorganises back to T's branch, longer.
+		let new_first = parent.block_hash(t).unwrap();
+		let _: Value = parent.call("invalidateblock", &[json!(new_first.to_string())]).unwrap();
+		let _: Value = parent.call("reconsiderblock", &[json!(orphaned[0].to_string())]).unwrap();
+		r.mine_parent(4).unwrap();
+		let start = std::time::Instant::now();
+		while node.best_block_hash().unwrap() != a_tip && node.block_count().unwrap() <= a_height && start.elapsed() < std::time::Duration::from_secs(20) {
+			std::thread::sleep(std::time::Duration::from_millis(250));
+		}
+		let came_back = node.block_hash(a_height).ok() == Some(a_tip);
+		println!("A back by itself after Bitcoin's reorganisation back: {} (tip {} at {})", came_back, node.best_block_hash().unwrap(), node.block_count().unwrap());
+		if !came_back {
+			// The anchor watcher marked A's blocks invalid: the node takes
+			// them back when told to, as an operator does.
+			let first_a = (from_height..=a_height).find(|h| anchored_at(*h) >= t);
+			println!("A's first block anchored to T: {:?}", first_a);
+			let tips: Value = node.call("getchaintips", &[]).unwrap();
+			for tip in tips.as_array().unwrap() {
+				if tip["status"] == "invalid" {
+					let _: Value = node.call("reconsiderblock", &[tip["hash"].clone()]).unwrap();
+				}
+			}
+			let _: Value = node.call("reconsiderblock", &[json!(a_tip.to_string())]).unwrap();
+			println!("after reconsiderblock: tip {} at {}; A's tip at its height: {}", node.best_block_hash().unwrap(), node.block_count().unwrap(),
+				node.block_hash(a_height).ok() == Some(a_tip));
+		}
+		for n in 3..5 {
+			let s = rv50_session(&url, &store);
+			let resumed = rv50_watch_forfeit_resume(&s, &store, &f, &out, || {});
+			let whole = find_block_by_block(&s, &out, from_height);
+			rv50_keep(&s, &store);
+			println!("session {}: resumed search {:?}; block-by-block from height {} {:?}", n, resumed, from_height, whole);
+			assert_eq!(resumed, whole, "session {}: the resumed search must find the claim's payment the whole search finds", n);
+		}
+	}
+
+	/// Build a valid synthetic Sequentia chain of `len` blocks (heights
+	/// `start_height..start_height + len`) hanging from `prev`, with optional
+	/// extra transactions at given heights and `salt` in the header time to
+	/// distinguish forks.
+	fn make_synthetic_chain(
+		start_height: u64,
+		len: u64,
+		mut prev: BlockHash,
+		salt: u32,
+		extra_txs: &HashMap<u64, Vec<Transaction>>,
+	) -> Vec<(u64, BlockHash, String)> {
+		use elements::hashes::Hash;
+		let mut out = Vec::with_capacity(len as usize);
+		for i in 0..len {
+			let h = start_height + i;
+			let mut coinbase_script = vec![0x01, (salt & 0xff) as u8];
+			coinbase_script.extend_from_slice(&h.to_le_bytes());
+			let coinbase = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::null(),
+					script_sig: Script::from(coinbase_script),
+					sequence: elements::Sequence::MAX,
+					..Default::default()
+				}],
+				output: vec![TxOut::default()],
+			};
+			let mut txdata = vec![coinbase];
+			if let Some(txs) = extra_txs.get(&h) {
+				txdata.extend(txs.iter().cloned());
+			}
+			let mut block = Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: salt.wrapping_mul(100_000).wrapping_add(h as u32),
+					height: h as u32,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+				},
+				txdata,
+			};
+			block.header.merkle_root = merkle_root(&block).expect("coinbase present");
+			let hash = block.block_hash();
+			let hex = elements::encode::serialize_hex(&block);
+			out.push((h, hash, hex));
+			prev = hash;
+		}
+		out
+	}
+
+	/// Bottom-up 64-block windowed chain searches stop in the first window
+	/// containing the spend, payment, or scripts, and reuse a warm `seen`
+	/// cache with zero extra `getblockhash` RPCs and zero block decodes.
+	#[test]
+	fn windowed_search_stops_early_and_warm_cache_uses_zero_extra_rpcs() {
+		let _serial = serial();
+		use sequentia_ext::regtest::Regtest;
+		if std::env::var_os("SEQUENTIAD_EXEC").is_none() {
+			eprintln!("SEQUENTIAD_EXEC is not set: skipped");
+			return;
+		}
+		let dir = tempfile::tempdir().unwrap();
+		let r = Regtest::from_env(dir.path(), &["-acceptnonstdtxn=1", "-par=1"]);
+		let url = format!("http://127.0.0.1:{}/", r.node.rpc_port());
+		let open = || {
+			gap();
+			let c = ChainSource::new(&url, Some("arca"), Some("arca"), None);
+			c.new_command();
+			c
+		};
+		let node = r.node.client();
+		let op_true = Script::from(vec![0x51]);
+		let setup = open();
+		let genesis = setup.genesis().unwrap();
+		let block = setup.raw_block(&genesis).unwrap();
+		let (free, coin) = block.txdata.iter().flat_map(|t| t.output.iter().enumerate().map(move |(i, o)| (OutPoint::new(t.txid(), i as u32), o.clone())))
+			.find(|(_, o)| o.script_pubkey == op_true && o.value.explicit().is_some_and(|v| v > 100_000_000)).expect("free coins");
+		let (asset, value) = (coin.asset.explicit().unwrap(), coin.value.explicit().unwrap());
+		let mine = |n: u64| for _ in 0..n { r.produce_block().unwrap(); };
+		const V: u64 = 1_000_000;
+		let fee = 10_000;
+		let fan = spending_tx(&[(free, u32::MAX)], vec![
+			explicit_out(asset, V, test_script(0x71)),
+			explicit_out(asset, V, test_script(0x72)),
+			explicit_out(asset, V, test_script(0x73)),
+			explicit_out(asset, V, test_script(0x74)),
+			explicit_out(asset, V, test_script(0x75)),
+			explicit_out(asset, value - 5 * V - fee, op_true.clone()),
+			TxOut::new_fee(fee, asset),
+		]);
+		node.send_raw_transaction(&fan).unwrap();
+		mine(1);
+		let h_fan = node.block_count().unwrap();
+		mine(3);
+		// Early spend/payment (~4 blocks above h_fan): sits in window 1.
+		let out1 = explicit_out(asset, V - fee, test_script(0x76));
+		let pay1 = spending_tx(&[(OutPoint::new(fan.txid(), 0), u32::MAX)], vec![out1.clone(), TxOut::new_fee(fee, asset)]);
+		// Also pay out2 early (below its own from_height later) to prove per-output from_height filtering.
+		let out2 = explicit_out(asset, V - fee, test_script(0x77));
+		let pay2_early = spending_tx(&[(OutPoint::new(fan.txid(), 1), u32::MAX)], vec![out2.clone(), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&pay1).unwrap();
+		node.send_raw_transaction(&pay2_early).unwrap();
+		mine(1);
+		let h_pay1 = node.block_count().unwrap();
+		assert_eq!(h_pay1, h_fan + 4);
+
+		// Mine past window 1, then confirm pay2 in window 2.
+		mine(BATCH_MOST as u64 + 10);
+		let h_after = node.block_count().unwrap();
+		let hash_after = node.block_hash(h_after).unwrap();
+		mine(4);
+		let pay2 = spending_tx(&[(OutPoint::new(fan.txid(), 2), u32::MAX)], vec![out2.clone(), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&pay2).unwrap();
+		mine(1);
+		let h_pay2 = node.block_count().unwrap();
+		assert_eq!(h_pay2, h_after + 5);
+
+		// Mine >= 200 blocks on top so tip is far above both pay1 and pay2.
+		mine(210);
+		let tip_h = node.block_count().unwrap();
+		let tip_hash = node.block_hash(tip_h).unwrap();
+		assert!(tip_h >= h_pay2 + 200);
+
+		let mut bound_failures: Vec<String> = vec![];
+		let mut check_bound = |cond: bool, msg: String| {
+			if !cond {
+				bound_failures.push(msg);
+			}
+		};
+
+		// 1. Fresh process early stop: spender.
+		let s_sp = open();
+		let sp = s_sp.spender(&OutPoint::new(fan.txid(), 0), h_fan).unwrap();
+		let (sp_calls, _) = s_sp.calls();
+		let sp_decoded = s_sp.blocks_decoded();
+		println!("fresh spender (pay1 at {}, tip {}): decoded={}, rpc_calls={}", h_pay1, tip_h, sp_decoded, sp_calls);
+		assert_eq!(sp.map(|(t, h)| (t.txid(), h)), Some((pay1.txid(), Some(h_pay1))));
+		check_bound(sp_decoded <= BATCH_MOST as u64 + 1, format!("spender should stop in window 1, decoded {} (tip {})", sp_decoded, tip_h));
+
+		// 2. Fresh process early stop: find_payment.
+		let s_fp = open();
+		let fp = s_fp.find_payment(&out1, h_fan).unwrap();
+		let (fp_calls, _) = s_fp.calls();
+		let fp_decoded = s_fp.blocks_decoded();
+		println!("fresh find_payment (pay1 at {}, tip {}): decoded={}, rpc_calls={}", h_pay1, tip_h, fp_decoded, fp_calls);
+		assert_eq!(fp.map(|(t, h)| (t.txid(), h)), Some((pay1.txid(), h_pay1)));
+		check_bound(fp_decoded <= BATCH_MOST as u64 + 1, format!("find_payment should stop in window 1, decoded {} (tip {})", fp_decoded, tip_h));
+
+		// 3. Multi-output find_payments with different from_heights stops once all found.
+		let s_fps = open();
+		let wanted = [(out1.clone(), h_fan), (out2.clone(), h_after)];
+		let fps = s_fps.find_payments(&wanted).unwrap();
+		let (fps_calls, _) = s_fps.calls();
+		let fps_decoded = s_fps.blocks_decoded();
+		println!("fresh find_payments (pay1 at {}, pay2 at {}, tip {}): decoded={}, rpc_calls={}", h_pay1, h_pay2, tip_h, fps_decoded, fps_calls);
+		assert_eq!(fps[0].as_ref().map(|(t, h)| (t.txid(), *h)), Some((pay1.txid(), h_pay1)));
+		assert_eq!(fps[1].as_ref().map(|(t, h)| (t.txid(), *h)), Some((pay2.txid(), h_pay2)), "out2 must match at >= h_after, not pay2_early");
+		check_bound(fps_decoded <= 2 * BATCH_MOST as u64 + 2, format!("find_payments should stop in window 2, decoded {} (tip {})", fps_decoded, tip_h));
+
+		// 4. scripts_seen stops early once every script is found.
+		let s_ss = open();
+		let early_scripts: BTreeSet<Script> = [test_script(0x76)].into();
+		let got_ss = s_ss.scripts_seen(&early_scripts, h_fan).unwrap();
+		let (ss_calls, _) = s_ss.calls();
+		let ss_decoded = s_ss.blocks_decoded();
+		println!("fresh scripts_seen (1 script at {}, tip {}): decoded={}, rpc_calls={}", h_pay1, tip_h, ss_decoded, ss_calls);
+		assert_eq!(got_ss, early_scripts);
+		check_bound(ss_decoded <= BATCH_MOST as u64 + 1, format!("scripts_seen should stop in window 1, decoded {} (tip {})", ss_decoded, tip_h));
+
+		// 5a. find_payment_after early stop when payment is in window 1 above after.
+		let s_fpa = open();
+		let (got_fpa, top_fpa) = s_fpa.find_payment_after(&out2, h_fan, Some((h_after, hash_after))).unwrap();
+		let (fpa_calls, _) = s_fpa.calls();
+		let fpa_decoded = s_fpa.blocks_decoded();
+		println!("fresh find_payment_after (after {}, pay2 at {}, tip {}): decoded={}, rpc_calls={}, top={:?}",
+			h_after, h_pay2, tip_h, fpa_decoded, fpa_calls, top_fpa.map(|(h, _)| h));
+		assert_eq!(got_fpa.map(|(t, h)| (t.txid(), h)), Some((pay2.txid(), h_pay2)));
+		let expected_win_top_h = (h_after + BATCH_MOST as u64).min(tip_h);
+		check_bound(top_fpa == Some((expected_win_top_h, node.block_hash(expected_win_top_h).unwrap())),
+			format!("find_payment_after top {:?} != expected window top {}", top_fpa.map(|(h, _)| h), expected_win_top_h));
+		check_bound(fpa_decoded <= BATCH_MOST as u64 + 1,
+			format!("find_payment_after should stop in window 1 above after, decoded {} (tip {})", fpa_decoded, tip_h));
+
+		// 5b. find_payment_after empty search returns exact top at tip and next call resumes cleanly.
+		let absent = explicit_out(asset, 1, test_script(0x7f));
+		let s_empty = open();
+		let (none_empty, top_empty) = s_empty.find_payment_after(&absent, h_fan, Some((h_after, hash_after))).unwrap();
+		assert!(none_empty.is_none());
+		assert_eq!(top_empty, Some((tip_h, tip_hash)));
+		let s_resume = open();
+		let d0 = s_resume.blocks_decoded();
+		assert_eq!(s_resume.find_payment_after(&absent, h_fan, top_empty).unwrap(), (None, Some((tip_h, tip_hash))));
+		assert_eq!(s_resume.blocks_decoded() - d0, 0);
+
+		// 6. Warm-cache fast path: after drop_view() + tip(), m.view holds no getblockhash,
+		//    yet m.seen covers 0..=tip; searches must do 0 getblockhash/getblock RPCs and 0 block decodes.
+		let warm = open();
+		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
+		warm.drop_view();
+		assert_eq!(warm.tip().unwrap().hash, tip_hash);
+		warm.new_command();
+		warm.share_view();
+		let (calls_before, _) = warm.calls();
+		let hashes_before = warm.asked_by_method().get("getblockhash").copied().unwrap_or(0);
+		let blocks_before = warm.asked_by_method().get("getblock").copied().unwrap_or(0);
+		let dec_before = warm.blocks_decoded();
+		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
+		assert_eq!(warm.find_payments(&[(absent.clone(), 0), (absent.clone(), h_after)]).unwrap(), vec![None, None]);
+		assert_eq!(warm.find_payment_after(&absent, 0, Some((h_after, hash_after))).unwrap(), (None, Some((tip_h, tip_hash))));
+		assert!(warm.scripts_seen(&[test_script(0x7f)].into(), 0).unwrap().is_empty());
+		let (calls_after, _) = warm.calls();
+		let hashes_after = warm.asked_by_method().get("getblockhash").copied().unwrap_or(0);
+		let blocks_after = warm.asked_by_method().get("getblock").copied().unwrap_or(0);
+		let dec_after = warm.blocks_decoded();
+		println!("warm cache (0..={}): extra_rpc_calls={}, extra_getblockhash={}, extra_getblock={}, extra_decoded={}",
+			tip_h, calls_after - calls_before, hashes_after - hashes_before, blocks_after - blocks_before, dec_after - dec_before);
+		check_bound(hashes_after == hashes_before, format!("warm cache made {} extra getblockhash RPCs", hashes_after - hashes_before));
+		check_bound(blocks_after == blocks_before, format!("warm cache made {} extra getblock RPCs", blocks_after - blocks_before));
+		check_bound(dec_after == dec_before, format!("warm cache decoded {} blocks", dec_after - dec_before));
+
+		// Mempool script still found when not all scripts are seen on-chain.
+		let mp_script = test_script(0x78);
+		let mp_tx = spending_tx(&[(OutPoint::new(fan.txid(), 3), u32::MAX)], vec![explicit_out(asset, V - fee, mp_script.clone()), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&mp_tx).unwrap();
+		let s_mp = open();
+		let both_scripts: BTreeSet<Script> = [test_script(0x76), mp_script.clone()].into();
+		assert_eq!(s_mp.scripts_seen(&both_scripts, h_fan).unwrap(), both_scripts, "mempool script must still be seen when unseen on-chain");
+
+		// 5c. find_payment_after reorg below `after`: detected on window 1 above `after`,
+		//     immediately falls back to from_height without decoding higher windows.
+		let cut_h = h_fan + 8;
+		let cut = node.block_hash(cut_h).unwrap();
+		let _: Value = node.call("invalidateblock", &[json!(cut.to_string())]).unwrap();
+		let out_reorg = explicit_out(asset, V - fee, test_script(0x79));
+		let pay_reorg = spending_tx(&[(OutPoint::new(fan.txid(), 4), u32::MAX)], vec![out_reorg.clone(), TxOut::new_fee(fee, asset)]);
+		node.send_raw_transaction(&pay_reorg).unwrap();
+		mine(220);
+		let tip_reorg = node.block_count().unwrap();
+		assert!(tip_reorg > h_after + 2 * BATCH_MOST as u64, "tip {} must be > 2 windows above old h_after {}", tip_reorg, h_after);
+		let s_reorg = open();
+		let (got_r, top_r) = s_reorg.find_payment_after(&out_reorg, h_fan, Some((h_after, hash_after))).unwrap();
+		let (reorg_calls, _) = s_reorg.calls();
+		let reorg_decoded = s_reorg.blocks_decoded();
+		let h_reorg = s_reorg.tx_block(&pay_reorg.txid()).unwrap().unwrap().1;
+		println!("find_payment_after reorg below after (old after {}, pay_reorg at {}, tip {}): decoded={}, rpc_calls={}, top={:?}",
+			h_after, h_reorg, tip_reorg, reorg_decoded, reorg_calls, top_r.map(|(h, _)| h));
+		assert_eq!(got_r.map(|(t, h)| (t.txid(), h)), Some((pay_reorg.txid(), h_reorg)));
+		let expected_fallback_top_h = h_fan + BATCH_MOST as u64 - 1;
+		check_bound(top_r == Some((expected_fallback_top_h, node.block_hash(expected_fallback_top_h).unwrap())),
+			format!("reorg fallback top {:?} != expected {}", top_r.map(|(h, _)| h), expected_fallback_top_h));
+		// At most 1 failed window above `after` (64) + 1 fallback window from `h_fan` (64) + 1 matching block = 129.
+		check_bound(reorg_decoded <= 2 * BATCH_MOST as u64 + 1,
+			format!("reorg below after decoded {} (tip {})", reorg_decoded, tip_reorg));
+
+		assert!(bound_failures.is_empty(), "windowed search bounds failed:\n{}", bound_failures.join("\n"));
+	}
+
+	/// Mid-search reorg between window 1 and window 2 (mock HTTP JSON-RPC server):
+	/// - detects parent-hash discontinuity on window 2,
+	/// - resets caller state and retries cleanly on the new fork,
+	/// - finds a payment that moved into window 1 on the new fork,
+	/// - never stitches outputs from two forks together,
+	/// - never returns a dishonest `top` for `find_payment_after`,
+	/// - terminates cleanly via bounded retry + fallback under repeated reorgs,
+	/// - stops cleanly without looping into missing heights when the chain shortens mid-search.
+	#[test]
+	fn windowed_search_handles_mid_search_reorg_and_shortening_safely() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		use std::io::{BufRead, BufReader, Read, Write};
+		let asset = AssetId::from_slice(&[0x11; 32]).unwrap();
+		let out_a = explicit_out(asset, 50_000, test_script(0xa1));
+		let out_1 = explicit_out(asset, 60_000, test_script(0xa2));
+		let out_2 = explicit_out(asset, 70_000, test_script(0xa3));
+		let out_c = explicit_out(asset, 80_000, test_script(0xa4));
+		let absent = explicit_out(asset, 90_000, test_script(0xaf));
+
+		let mk_tx = |tag: u8, out: TxOut| spending_tx(&[(OutPoint::new(Txid::from_byte_array([tag; 32]), 0), u32::MAX)], vec![out]);
+		let tx_a_out1 = mk_tx(1, out_1.clone());
+		let tx_b_out_a = mk_tx(2, out_a.clone());
+		let tx_b_out2 = mk_tx(3, out_2.clone());
+		let tx_c_out_c = mk_tx(4, out_c.clone());
+
+		// Shared prefix 0..=10, then three diverging forks 11..=150.
+		let prefix = make_synthetic_chain(0, 11, BlockHash::all_zeros(), 1, &HashMap::new());
+		let fork_prev = prefix.last().unwrap().1;
+
+		let mut extra_a: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra_a.insert(20, vec![tx_a_out1.clone()]);
+		let mut fork_a = prefix.clone();
+		fork_a.extend(make_synthetic_chain(11, 140, fork_prev, 2, &extra_a));
+
+		let mut extra_b: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra_b.insert(20, vec![tx_b_out_a.clone()]);
+		extra_b.insert(80, vec![tx_b_out2.clone()]);
+		let mut fork_b = prefix.clone();
+		fork_b.extend(make_synthetic_chain(11, 140, fork_prev, 3, &extra_b));
+
+		let mut extra_c: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra_c.insert(30, vec![tx_c_out_c.clone()]);
+		let mut fork_c = prefix.clone();
+		fork_c.extend(make_synthetic_chain(11, 140, fork_prev, 4, &extra_c));
+
+		// Shared block map by hash (all forks serve honest block bytes for any hash).
+		let mut all_blocks: HashMap<String, String> = HashMap::new();
+		for chain in [&fork_a, &fork_b, &fork_c] {
+			for (_, hash, hex) in chain {
+				all_blocks.insert(hash.to_string(), hex.clone());
+			}
+		}
+
+		#[derive(Clone)]
+		enum Mode {
+			/// Serve `chains[idx]`; whenever `getblockhash(h)` with `h >= trigger` is asked
+			/// and `idx + 1 < chains.len()`, advance `idx` before answering.
+			SwitchOnHigh { chains: Vec<Vec<(u64, BlockHash, String)>>, trigger: u64, idx: usize },
+			/// Serve `chain`, reporting tip `reported_tip`, then once `getblockhash(h >= trigger)`
+			/// is asked, shorten active chain to `short_tip` (heights above `short_tip` return -8).
+			ShortenOnHigh { chain: Vec<(u64, BlockHash, String)>, trigger: u64, short_tip: u64, shortened: bool },
+		}
+
+		let state = Arc::new(Mutex::new(Mode::SwitchOnHigh {
+			chains: vec![fork_a.clone(), fork_b.clone()],
+			trigger: BATCH_MOST as u64,
+			idx: 0,
+		}));
+		let state_srv = state.clone();
+		let blocks_srv = Arc::new(all_blocks);
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let answer = |call: &Value| -> Value {
+				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+				let result = match method {
+					"getblockchaininfo" => {
+						let st = state_srv.lock().unwrap();
+						let (tip_h, tip_hash) = match &*st {
+							Mode::SwitchOnHigh { chains, idx, .. } => {
+								let last = chains[*idx].last().unwrap();
+								(last.0, last.1)
+							},
+							Mode::ShortenOnHigh { chain, short_tip, shortened, .. } => {
+								let top = if *shortened { *short_tip as usize } else { chain.len() - 1 };
+								(chain[top].0, chain[top].1)
+							},
+						};
+						json!({
+							"chain": "elementsregtest",
+							"blocks": tip_h,
+							"headers": tip_h,
+							"bestblockhash": tip_hash.to_string(),
+							"mediantime": 1_700_000_000u64,
+							"initialblockdownload": false,
+						})
+					},
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => json!([]),
+					"getblockhash" => {
+						let h = call["params"][0].as_u64().unwrap_or(u64::MAX);
+						let mut st = state_srv.lock().unwrap();
+						match &mut *st {
+							Mode::SwitchOnHigh { chains, trigger, idx } => {
+								if h >= *trigger && *idx + 1 < chains.len() {
+									*idx += 1;
+								}
+								match chains[*idx].get(h as usize) {
+									Some((_, hash, _)) => json!(hash.to_string()),
+									None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+								}
+							},
+							Mode::ShortenOnHigh { chain, trigger, short_tip, shortened } => {
+								if h >= *trigger {
+									*shortened = true;
+								}
+								if *shortened && h > *short_tip {
+									return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}});
+								}
+								match chain.get(h as usize) {
+									Some((_, hash, _)) => json!(hash.to_string()),
+									None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+								}
+							},
+						}
+					},
+					"getblock" => {
+						let hash = call["params"][0].as_str().unwrap_or("");
+						match blocks_srv.get(hash) {
+							Some(hex) => json!(hex),
+							None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}}),
+						}
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			};
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		let fresh = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// Case 1: Mid-search reorg Fork A -> Fork B between window 1 and window 2.
+		// `out_a` is absent on Fork A, sits at height 20 (window 1) on Fork B.
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c1 = fresh();
+		let res1 = c1.find_payment(&out_a, 0).unwrap();
+		assert_eq!(res1.map(|(t, h)| (t.txid(), h)), Some((tx_b_out_a.txid(), 20)),
+			"mid-search reorg between windows must retry on Fork B and find out_a at height 20");
+
+		// Case 2: No fork stitching in find_payments.
+		// Fork A has out_1 at height 20 (window 1) and no out_2;
+		// Fork B has NO out_1 and has out_2 at height 80 (window 2).
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c2 = fresh();
+		let res2 = c2.find_payments(&[(out_1.clone(), 0), (out_2.clone(), 0)]).unwrap();
+		assert_eq!(res2[0].as_ref().map(|(t, h)| (t.txid(), *h)), None,
+			"stale out_1 from Fork A must be discarded on mid-search reorg retry");
+		assert_eq!(res2[1].as_ref().map(|(t, h)| (t.txid(), *h)), Some((tx_b_out2.txid(), 80)),
+			"out_2 from Fork B must be found cleanly");
+
+		// Case 3: find_payment_after never returns a dishonest `top` after mid-search reorg.
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c3 = fresh();
+		let (found3, top3) = c3.find_payment_after(&out_a, 0, None).unwrap();
+		assert_eq!(found3.map(|(t, h)| (t.txid(), h)), Some((tx_b_out_a.txid(), 20)));
+		assert_eq!(top3, Some((63, fork_b[63].1)), "top must be Fork B's window-1 top, never Fork A's");
+
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c3b = fresh();
+		let (found3b, top3b) = c3b.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found3b.is_none());
+		assert_eq!(top3b, Some((150, fork_b[150].1)), "empty search top must be Fork B's tip");
+
+		// Case 4: Repeated reorgs exhaust bounded retries and fall back to single seen_range cleanly.
+		*state.lock().unwrap() = Mode::SwitchOnHigh { chains: vec![fork_a.clone(), fork_b.clone(), fork_c.clone()], trigger: BATCH_MOST as u64, idx: 0 };
+		let c4 = fresh();
+		let res4 = c4.find_payment(&out_c, 0).unwrap();
+		assert_eq!(res4.map(|(t, h)| (t.txid(), h)), Some((tx_c_out_c.txid(), 30)),
+			"bounded retries must fall back to single seen_range and find out_c on Fork C");
+
+		// Case 5a: Chain shortens mid-search below window 2 (empty window 2).
+		*state.lock().unwrap() = Mode::ShortenOnHigh { chain: fork_a.clone(), trigger: BATCH_MOST as u64, short_tip: 63, shortened: false };
+		let c5a = fresh();
+		let (found5a, top5a) = c5a.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found5a.is_none());
+		assert_eq!(top5a, Some((63, fork_a[63].1)), "shortening to 63 must stop cleanly at 63");
+
+		// Case 5b: Chain shortens mid-search inside window 2 (ends below hi=127 at 90).
+		*state.lock().unwrap() = Mode::ShortenOnHigh { chain: fork_a.clone(), trigger: BATCH_MOST as u64, short_tip: 90, shortened: false };
+		let c5b = fresh();
+		let (found5b, top5b) = c5b.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found5b.is_none());
+		assert_eq!(top5b, Some((90, fork_a[90].1)), "shortening to 90 must stop cleanly at 90");
+	}
+
+	/// Start a minimal local mock HTTP JSON-RPC server driven by `handler`
+	/// (called per JSON-RPC call inside single or batch requests), returning
+	/// its URL and shared `(http_requests, method_counts)` counters.
+	fn spawn_mock_rpc<F>(handler: F) -> (String, Arc<Mutex<(usize, HashMap<String, usize>)>>)
+	where
+		F: Fn(&Value) -> Value + Send + Sync + 'static,
+	{
+		use std::io::{BufRead, BufReader, Read, Write};
+		let counts = Arc::new(Mutex::new((0usize, HashMap::<String, usize>::new())));
+		let counts_srv = counts.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let mut record = |call: &Value| -> Value {
+					let method = call["method"].as_str().unwrap_or("").to_string();
+					*counts_srv.lock().unwrap().1.entry(method).or_default() += 1;
+					handler(call)
+				};
+				counts_srv.lock().unwrap().0 += 1;
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(&mut record).collect()),
+					call => record(call),
+				}.to_string();
+				let _ = write!(
+					stream,
+					"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(),
+					out,
+				);
+			}
+		});
+		(url, counts)
+	}
+
+	/// Standard JSON-RPC answer for a single active chain plus block map.
+	fn mock_chain_answer(
+		call: &Value,
+		chain: &[(u64, BlockHash, String)],
+		blocks: &HashMap<String, String>,
+		spent: &std::collections::HashSet<OutPoint>,
+		tx_blocks: &HashMap<Txid, (BlockHash, u64)>,
+	) -> Value {
+		let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+		let result = match method {
+			"getblockchaininfo" => {
+				let last = chain.last().unwrap();
+				json!({
+					"chain": "elementsregtest",
+					"blocks": last.0,
+					"headers": last.0,
+					"bestblockhash": last.1.to_string(),
+					"mediantime": 1_700_000_000u64,
+					"initialblockdownload": false,
+				})
+			},
+			"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+			"getrawmempool" => json!([]),
+			"getblockhash" => {
+				let h = call["params"][0].as_u64().unwrap_or(u64::MAX);
+				match chain.get(h as usize) {
+					Some((_, hash, _)) => json!(hash.to_string()),
+					None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
+				}
+			},
+			"getblock" => {
+				let hash = call["params"][0].as_str().unwrap_or("");
+				match blocks.get(hash) {
+					Some(hex) => json!(hex),
+					None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}}),
+				}
+			},
+			"gettxout" => {
+				let txid = Txid::from_str(call["params"][0].as_str().unwrap_or("")).ok();
+				let vout = call["params"][1].as_u64().unwrap_or(0) as u32;
+				let is_spent = txid.is_some_and(|t| spent.contains(&OutPoint::new(t, vout)));
+				if is_spent { Value::Null } else { json!({"bestblock": chain.last().unwrap().1.to_string(), "confirmations": 1}) }
+			},
+			"getrawtransaction" => {
+				let txid = Txid::from_str(call["params"][0].as_str().unwrap_or("")).ok();
+				match txid.and_then(|t| tx_blocks.get(&t)) {
+					Some((bh, _)) => json!({"blockhash": bh.to_string()}),
+					None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
+				}
+			},
+			"getblockheader" => {
+				let bh = BlockHash::from_str(call["params"][0].as_str().unwrap_or("")).ok();
+				match bh.and_then(|h| chain.iter().find(|(_, ch, _)| *ch == h)) {
+					Some((height, hash, _)) => json!({
+						"hash": hash.to_string(),
+						"confirmations": (chain.len() as i64) - (*height as i64),
+						"height": height,
+						"mediantime": 1_700_000_000u64,
+					}),
+					None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}}),
+				}
+			},
+			_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+		};
+		json!({"id": id, "result": result, "error": null})
+	}
+
+	/// Warm index with a moved tip catches up in O(1) RPCs (and batches warm
+	/// window tops when offline > BATCH_MOST blocks), while a cold full walk
+	/// costs 2 RPCs per 64-block window rather than 3.
+	#[test]
+	fn windowed_search_warm_index_tip_advance_and_cold_walk_rpc_bounds() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x21; 32]).unwrap();
+		let absent = explicit_out(asset, 1, test_script(0x6f));
+
+		let full = make_synthetic_chain(0, 721, BlockHash::all_zeros(), 11, &HashMap::new());
+		let blocks: HashMap<String, String> = full.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let active_len = Arc::new(Mutex::new(301usize));
+		let active_srv = active_len.clone();
+		let full_srv = Arc::new(full.clone());
+		let blocks_srv = Arc::new(blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			let len = *active_srv.lock().unwrap();
+			mock_chain_answer(call, &full_srv[..len], &blocks_srv, &empty_spent, &empty_tx)
+		});
+
+		let open = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// 1. Cold full walk across 300 blocks (0..=300, 5 windows): <= 2*(300/64+1)+4 RPCs.
+		*active_len.lock().unwrap() = 301;
+		counts.lock().unwrap().0 = 0;
+		counts.lock().unwrap().1.clear();
+		let cold = open();
+		assert!(cold.find_payment(&absent, 0).unwrap().is_none());
+		let (cold_calls, _) = cold.calls();
+		let cold_http = counts.lock().unwrap().0;
+		let cold_bound = 2 * (300 / BATCH_MOST as u64 + 1) + 4;
+		println!("cold walk 0..=300: calls={}, http={}, bound={}", cold_calls, cold_http, cold_bound);
+		assert!(cold_calls <= cold_bound, "cold walk made {} RPCs (bound {} for 2 RPCs/window)", cold_calls, cold_bound);
+		assert!(cold_http as u64 <= cold_bound, "cold walk made {} HTTP requests (bound {})", cold_http, cold_bound);
+
+		// Keep rows covering 0..=300.
+		let (kept_rows, _) = cold.seen_to_keep();
+		assert_eq!(kept_rows.len(), 301);
+
+		// 2. Warm index covering 0..=300, chain advances by 5 blocks to 305:
+		//    must catch up in O(1) RPCs (<= 4 requests) and <= 5 blocks decoded.
+		*active_len.lock().unwrap() = 306;
+		counts.lock().unwrap().0 = 0;
+		counts.lock().unwrap().1.clear();
+		let warm5 = open();
+		warm5.see_kept(&kept_rows);
+		assert!(warm5.find_payment(&absent, 0).unwrap().is_none());
+		let (warm5_calls, _) = warm5.calls();
+		let warm5_http = counts.lock().unwrap().0;
+		let warm5_dec = warm5.blocks_decoded();
+		println!("warm index 0..=300 -> 305: calls={}, http={}, decoded={}", warm5_calls, warm5_http, warm5_dec);
+		assert!(warm5_calls <= 4, "warm index +5 blocks made {} RPCs (expected <= 4)", warm5_calls);
+		assert!(warm5_http <= 4, "warm index +5 blocks made {} HTTP requests (expected <= 4)", warm5_http);
+		assert!(warm5_dec <= 5, "warm index +5 blocks decoded {} blocks (expected <= 5)", warm5_dec);
+
+		// 3. Warm index covering 0..=640, chain advances by 80 blocks (> BATCH_MOST) to 720:
+		//    warm window-top hashes are batched in ONE RPC rather than 10 sequential calls.
+		*active_len.lock().unwrap() = 641;
+		let seed_640 = open();
+		assert!(seed_640.find_payment(&absent, 0).unwrap().is_none());
+		let (kept_640, _) = seed_640.seen_to_keep();
+		assert_eq!(kept_640.len(), 641);
+
+		*active_len.lock().unwrap() = 721;
+		counts.lock().unwrap().0 = 0;
+		counts.lock().unwrap().1.clear();
+		let warm80 = open();
+		warm80.see_kept(&kept_640);
+		assert!(warm80.find_payment(&absent, 0).unwrap().is_none());
+		let (warm80_calls, _) = warm80.calls();
+		let warm80_http = counts.lock().unwrap().0;
+		let warm80_dec = warm80.blocks_decoded();
+		println!("warm index 0..=640 -> 720: calls={}, http={}, decoded={}", warm80_calls, warm80_http, warm80_dec);
+		// 1 look + 1 warm window-top batch + 2 cold windows * 2 RPCs = 6 RPCs (vs >= 14 unbatched).
+		assert!(warm80_calls <= 8, "warm index +80 blocks made {} RPCs (expected <= 8)", warm80_calls);
+		assert!(warm80_http <= 8, "warm index +80 blocks made {} HTTP requests (expected <= 8)", warm80_http);
+		assert!(warm80_dec <= 80, "warm index +80 blocks decoded {} blocks (expected <= 80)", warm80_dec);
+	}
+
+	/// Deterministic mock-RPC proof of fresh early stop across every search
+	/// method and warm-cache zero `getblockhash` / `getblock` RPCs without
+	/// relying on `VIEW_FOR` wall-clock timing.
+	#[test]
+	fn windowed_search_early_stop_and_warm_cache_zero_rpcs_mock() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x22; 32]).unwrap();
+		let out1 = explicit_out(asset, 10_000, test_script(0x51));
+		let out2 = explicit_out(asset, 20_000, test_script(0x52));
+		let absent = explicit_out(asset, 30_000, test_script(0x5f));
+
+		let watched_op = OutPoint::new(Txid::from_byte_array([0x31; 32]), 0);
+		let pay1 = spending_tx(&[(watched_op, u32::MAX)], vec![out1.clone()]);
+		let pay2_early = spending_tx(&[(OutPoint::new(Txid::from_byte_array([0x32; 32]), 0), u32::MAX)], vec![out2.clone()]);
+		let pay2 = spending_tx(&[(OutPoint::new(Txid::from_byte_array([0x33; 32]), 0), u32::MAX)], vec![out2.clone()]);
+
+		let mut extra: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra.insert(5, vec![pay1.clone(), pay2_early.clone()]);
+		extra.insert(85, vec![pay2.clone()]);
+		let chain = make_synthetic_chain(0, 301, BlockHash::all_zeros(), 21, &extra);
+		let blocks: HashMap<String, String> = chain.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let mut spent = std::collections::HashSet::new();
+		spent.insert(watched_op);
+		let mut tx_blocks = HashMap::new();
+		tx_blocks.insert(watched_op.txid, (chain[1].1, 1));
+
+		let chain_srv = Arc::new(chain.clone());
+		let blocks_srv = Arc::new(blocks);
+		let spent_srv = Arc::new(spent);
+		let tx_srv = Arc::new(tx_blocks);
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			mock_chain_answer(call, &chain_srv, &blocks_srv, &spent_srv, &tx_srv)
+		});
+
+		let open = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// 1. spender early stop in window 1.
+		let s_sp = open();
+		assert_eq!(s_sp.spender(&watched_op, 1).unwrap().map(|(t, h)| (t.txid(), h)), Some((pay1.txid(), Some(5))));
+		assert!(s_sp.blocks_decoded() <= BATCH_MOST as u64 + 1, "spender decoded {}", s_sp.blocks_decoded());
+
+		// 2. find_payment early stop in window 1.
+		let s_fp = open();
+		assert_eq!(s_fp.find_payment(&out1, 1).unwrap().map(|(t, h)| (t.txid(), h)), Some((pay1.txid(), 5)));
+		assert!(s_fp.blocks_decoded() <= BATCH_MOST as u64 + 1, "find_payment decoded {}", s_fp.blocks_decoded());
+
+		// 3. find_payments stops in window 2 and respects per-output from_height.
+		let s_fps = open();
+		let res = s_fps.find_payments(&[(out1.clone(), 1), (out2.clone(), 70)]).unwrap();
+		assert_eq!(res[0].as_ref().map(|(t, h)| (t.txid(), *h)), Some((pay1.txid(), 5)));
+		assert_eq!(res[1].as_ref().map(|(t, h)| (t.txid(), *h)), Some((pay2.txid(), 85)));
+		assert!(s_fps.blocks_decoded() <= 2 * BATCH_MOST as u64 + 2, "find_payments decoded {}", s_fps.blocks_decoded());
+
+		// 4. scripts_seen stops in window 1.
+		let s_ss = open();
+		let set: BTreeSet<Script> = [test_script(0x51)].into();
+		assert_eq!(s_ss.scripts_seen(&set, 1).unwrap(), set);
+		assert!(s_ss.blocks_decoded() <= BATCH_MOST as u64 + 1, "scripts_seen decoded {}", s_ss.blocks_decoded());
+
+		// 5. find_payment_after stops in window 1 above after.
+		let s_fpa = open();
+		let (got, top) = s_fpa.find_payment_after(&out2, 1, Some((70, chain[70].1))).unwrap();
+		assert_eq!(got.map(|(t, h)| (t.txid(), h)), Some((pay2.txid(), 85)));
+		assert_eq!(top, Some((70 + BATCH_MOST as u64, chain[70 + BATCH_MOST].1)));
+		assert!(s_fpa.blocks_decoded() <= BATCH_MOST as u64 + 1, "find_payment_after decoded {}", s_fpa.blocks_decoded());
+
+		// 6. Warm-cache 0 getblockhash / 0 getblock / 0 decodes, immune to VIEW_FOR wall-clock.
+		let warm = open();
+		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
+		warm.drop_view();
+		assert_eq!(warm.tip().unwrap().hash, chain[300].1);
+		counts.lock().unwrap().1.clear();
+		let dec0 = warm.blocks_decoded();
+		assert!(warm.find_payment(&absent, 0).unwrap().is_none());
+		assert_eq!(warm.find_payments(&[(absent.clone(), 0), (absent.clone(), 70)]).unwrap(), vec![None, None]);
+		assert_eq!(warm.find_payment_after(&absent, 0, Some((70, chain[70].1))).unwrap(), (None, Some((300, chain[300].1))));
+		assert!(warm.scripts_seen(&[test_script(0x5f)].into(), 0).unwrap().is_empty());
+		let method_counts = counts.lock().unwrap().1.clone();
+		assert_eq!(method_counts.get("getblockhash").copied().unwrap_or(0), 0, "warm cache issued getblockhash RPCs: {:?}", method_counts);
+		assert_eq!(method_counts.get("getblock").copied().unwrap_or(0), 0, "warm cache issued getblock RPCs: {:?}", method_counts);
+		assert_eq!(warm.blocks_decoded() - dec0, 0, "warm cache decoded blocks");
+	}
+
+	/// Mid-search shortening below window 1 (`short_tip = 50 < 63`) and reorg
+	/// onto a shorter fork (`short_tip = 50` Fork B) discard stale window-1
+	/// results, search the true active fork, and return an honest `top`.
+	#[test]
+	fn windowed_search_shortening_below_window_and_shorter_fork_reorg() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x23; 32]).unwrap();
+		let out_a20 = explicit_out(asset, 10_000, test_script(0x41));
+		let out_a55 = explicit_out(asset, 20_000, test_script(0x42));
+		let out_b20 = explicit_out(asset, 30_000, test_script(0x43));
+		let absent = explicit_out(asset, 40_000, test_script(0x4f));
+		let mk_tx = |tag: u8, out: TxOut| spending_tx(&[(OutPoint::new(Txid::from_byte_array([tag; 32]), 0), u32::MAX)], vec![out]);
+		let tx_a20 = mk_tx(0x41, out_a20.clone());
+		let tx_a55 = mk_tx(0x42, out_a55.clone());
+		let tx_b20 = mk_tx(0x43, out_b20.clone());
+
+		let prefix = make_synthetic_chain(0, 11, BlockHash::all_zeros(), 31, &HashMap::new());
+		let fork_prev = prefix.last().unwrap().1;
+		let mut extra_a = HashMap::new();
+		extra_a.insert(20, vec![tx_a20.clone()]);
+		extra_a.insert(55, vec![tx_a55.clone()]);
+		let mut fork_a = prefix.clone();
+		fork_a.extend(make_synthetic_chain(11, 140, fork_prev, 32, &extra_a));
+
+		let mut extra_b = HashMap::new();
+		extra_b.insert(20, vec![tx_b20.clone()]);
+		let mut fork_b_short = prefix.clone();
+		fork_b_short.extend(make_synthetic_chain(11, 40, fork_prev, 33, &extra_b));
+		assert_eq!(fork_b_short.last().unwrap().0, 50);
+
+		let mut all_blocks = HashMap::new();
+		for chain in [&fork_a, &fork_b_short] {
+			for (_, h, hex) in chain {
+				all_blocks.insert(h.to_string(), hex.clone());
+			}
+		}
+
+		#[derive(Clone)]
+		struct SwitchState {
+			first: Vec<(u64, BlockHash, String)>,
+			second: Vec<(u64, BlockHash, String)>,
+			trigger: u64,
+			switched: bool,
+		}
+
+		let st = Arc::new(Mutex::new(SwitchState {
+			first: fork_a.clone(),
+			second: fork_a[..=50].to_vec(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		}));
+		let st_srv = st.clone();
+		let blocks_srv = Arc::new(all_blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let method = call["method"].as_str().unwrap_or("");
+			if method == "getblockhash" {
+				let h = call["params"][0].as_u64().unwrap_or(u64::MAX);
+				let mut s = st_srv.lock().unwrap();
+				if h >= s.trigger {
+					s.switched = true;
+				}
+			}
+			let s = st_srv.lock().unwrap();
+			let active = if s.switched { &s.second } else { &s.first };
+			mock_chain_answer(call, active, &blocks_srv, &empty_spent, &empty_tx)
+		});
+
+		let fresh = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// 1. Pure shortening below window 1 (short_tip = 50 < 63):
+		//    orphaned out_a55 from window 1 must be discarded, top must be 50.
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_a[..=50].to_vec(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c1 = fresh();
+		let res1 = c1.find_payments(&[(out_a55.clone(), 0), (absent.clone(), 0)]).unwrap();
+		assert_eq!(res1, vec![None, None], "orphaned output at height 55 must be discarded when chain shortens to 50");
+
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_a[..=50].to_vec(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c1b = fresh();
+		let (found1b, top1b) = c1b.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found1b.is_none());
+		assert_eq!(top1b, Some((50, fork_a[50].1)), "top must reflect shortened tip 50, not orphaned 63");
+
+		// 2. Reorg onto shorter Fork B (short_tip = 50, out_b20 at B_20):
+		//    stale Fork A out_a20 discarded, out_b20 found, top is (50, B_50).
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_b_short.clone(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c2 = fresh();
+		let res2 = c2.find_payments(&[(out_a20.clone(), 0), (out_b20.clone(), 0)]).unwrap();
+		assert_eq!(res2[0], None, "orphaned Fork A output at height 20 must be discarded");
+		assert_eq!(res2[1].as_ref().map(|(t, h)| (t.txid(), *h)), Some((tx_b20.txid(), 20)), "Fork B output at B_20 must be found");
+
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_b_short.clone(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c2b = fresh();
+		let (found2b, top2b) = c2b.find_payment_after(&out_b20, 0, None).unwrap();
+		assert_eq!(found2b.map(|(t, h)| (t.txid(), h)), Some((tx_b20.txid(), 20)));
+		assert_eq!(top2b, Some((50, fork_b_short[50].1)), "top must be Fork B tip at height 50");
+
+		// 3. Mid-search shortening inside window 2 (short_tip = 90) drops stale view
+		//    so the next tip() call within VIEW_FOR sees 90, not stale 150.
+		*st.lock().unwrap() = SwitchState {
+			first: fork_a.clone(),
+			second: fork_a[..=90].to_vec(),
+			trigger: BATCH_MOST as u64,
+			switched: false,
+		};
+		let c3 = fresh();
+		let (found3, top3) = c3.find_payment_after(&absent, 0, None).unwrap();
+		assert!(found3.is_none());
+		assert_eq!(top3, Some((90, fork_a[90].1)));
+		assert_eq!(c3.tip().unwrap().height, 90, "stale view must be dropped after mid-search shortening");
+	}
+
+	/// `find_payment_after` drops a stale view before falling back to a full
+	/// search when a warm-cache mid-view reorg occurs between `tip()` and
+	/// `block_hash(h)` (for `h == tip`) or on `AnchorMismatch`.
+	#[test]
+	fn find_payment_after_drops_stale_view_on_warm_mid_view_reorg() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x24; 32]).unwrap();
+		let out_b60 = explicit_out(asset, 50_000, test_script(0x31));
+		let out_b160 = explicit_out(asset, 60_000, test_script(0x32));
+		let absent = explicit_out(asset, 70_000, test_script(0x3f));
+		let mk_tx = |tag: u8, out: TxOut| spending_tx(&[(OutPoint::new(Txid::from_byte_array([tag; 32]), 0), u32::MAX)], vec![out]);
+		let tx_b60 = mk_tx(0x51, out_b60.clone());
+		let tx_b160 = mk_tx(0x52, out_b160.clone());
+
+		let prefix = make_synthetic_chain(0, 11, BlockHash::all_zeros(), 41, &HashMap::new());
+		let fork_prev = prefix.last().unwrap().1;
+		let mut fork_a = prefix.clone();
+		fork_a.extend(make_synthetic_chain(11, 140, fork_prev, 42, &HashMap::new()));
+
+		let mut extra_b = HashMap::new();
+		extra_b.insert(60, vec![tx_b60.clone()]);
+		extra_b.insert(160, vec![tx_b160.clone()]);
+		let mut fork_b = prefix.clone();
+		fork_b.extend(make_synthetic_chain(11, 170, fork_prev, 43, &extra_b));
+
+		let mut all_blocks = HashMap::new();
+		for chain in [&fork_a, &fork_b] {
+			for (_, h, hex) in chain {
+				all_blocks.insert(h.to_string(), hex.clone());
+			}
+		}
+
+		struct FlipState {
+			first: Vec<(u64, BlockHash, String)>,
+			second: Vec<(u64, BlockHash, String)>,
+			flip_after_info: bool,
+			flipped: bool,
+		}
+		let st = Arc::new(Mutex::new(FlipState {
+			first: fork_a[..=100].to_vec(),
+			second: fork_b[..=100].to_vec(),
+			flip_after_info: false,
+			flipped: false,
+		}));
+		let st_srv = st.clone();
+		let blocks_srv = Arc::new(all_blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let method = call["method"].as_str().unwrap_or("");
+			let resp = {
+				let s = st_srv.lock().unwrap();
+				let active = if s.flipped { &s.second } else { &s.first };
+				mock_chain_answer(call, active, &blocks_srv, &empty_spent, &empty_tx)
+			};
+			if method == "getblockchaininfo" {
+				let mut s = st_srv.lock().unwrap();
+				if s.flip_after_info && !s.flipped {
+					s.flipped = true;
+				}
+			}
+			resp
+		});
+
+		// Case 1: h == tip (100), warm Memo::seen loaded via see_kept holds A_0..=A_100;
+		// node flips to Fork B (height 100, out_b60 at B_60) between tip() and block_hash(100).
+		let seed = ChainSource::new(&url, Some("u"), Some("p"), None);
+		gap();
+		seed.new_command();
+		assert!(seed.find_payment(&absent, 0).unwrap().is_none());
+		let (kept_a, _) = seed.seen_to_keep();
+		assert_eq!(kept_a.len(), 101);
+		{
+			let mut s = st.lock().unwrap();
+			s.flip_after_info = true;
+			s.flipped = false;
+		}
+		let c1 = ChainSource::new(&url, Some("u"), Some("p"), None);
+		c1.see_kept(&kept_a);
+		gap();
+		c1.new_command();
+		let (found1, top1) = c1.find_payment_after(&out_b60, 0, Some((100, fork_a[100].1))).unwrap();
+		assert_eq!(found1.map(|(t, h)| (t.txid(), h)), Some((tx_b60.txid(), 60)),
+			"drop_view() must run on h == tip mismatch so Fork B is searched instead of warm dead Fork A");
+		assert_eq!(top1, Some((63, fork_b[63].1)), "top must be on Fork B");
+
+		// Case 2: AnchorMismatch mid-view reorg when hi < tip.height (after = 40,
+		// stale tip = 150 on Fork A, true tip = 180 on Fork B with payment at B_160).
+		*st.lock().unwrap() = FlipState {
+			first: fork_a.clone(),
+			second: fork_b.clone(),
+			flip_after_info: true,
+			flipped: false,
+		};
+		let c2 = ChainSource::new(&url, Some("u"), Some("p"), None);
+		gap();
+		c2.new_command();
+		let (found2, top2) = c2.find_payment_after(&out_b160, 0, Some((40, fork_a[40].1))).unwrap();
+		assert_eq!(found2.map(|(t, h)| (t.txid(), h)), Some((tx_b160.txid(), 160)),
+			"drop_view() must run on AnchorMismatch so fallback refreshes tip to 180 and finds payment at B_160");
+		assert_eq!(top2, Some((180, fork_b[180].1)), "fallback top must reach Fork B's true tip 180");
+	}
+
+	/// `cached_seen_range` rejects corrupt `BlockSeen` entries with wrong
+	/// `height` or a `prev` self-loop, and `seen_range` treats them as cache
+	/// misses so `see_blocks` re-reads and overwrites them cleanly from RPC.
+	#[test]
+	fn seen_range_rejects_corrupt_height_and_prev_cycle() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let chain = make_synthetic_chain(0, 81, BlockHash::all_zeros(), 51, &HashMap::new());
+		let blocks: HashMap<String, String> = chain.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let chain_srv = Arc::new(chain.clone());
+		let blocks_srv = Arc::new(blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+		let (url, _) = spawn_mock_rpc(move |call| {
+			mock_chain_answer(call, &chain_srv, &blocks_srv, &empty_spent, &empty_tx)
+		});
+
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+		gap();
+		c.new_command();
+		let initial = c.seen_range(0, 80).unwrap();
+		assert_eq!(initial.len(), 81);
+
+		// Subcase 1: Corrupt height at block 50 (height = 999 instead of 50).
+		let h50 = chain[50].1;
+		let h49 = chain[49].1;
+		let _ = c.seen_to_keep();
+		{
+			let mut m = c.memo.lock().unwrap();
+			m.seen.insert(h50, Arc::new(BlockSeen {
+				prev: h49,
+				height: 999,
+				pays: vec![].into(),
+				spends: vec![].into(),
+			}));
+			m.seen_max_height = Some(999);
+		}
+		assert!(c.cached_seen_range(0, 80, chain[80].1).is_none(), "cached_seen_range must reject wrong height");
+		let repaired1 = c.seen_range(0, 80).unwrap();
+		assert_eq!(repaired1.len(), 81);
+		assert_eq!(repaired1[50].1, h50);
+		assert_eq!(repaired1[50].2.height, 50, "seen_range must re-read and heal corrupt height");
+		assert_eq!(c.memo.lock().unwrap().seen.get(&h50).unwrap().height, 50);
+		assert_eq!(c.memo.lock().unwrap().seen_max_height, Some(80), "seen_max_height must recompute after corrupt overwrite");
+		let (requeued, _) = c.seen_to_keep();
+		assert!(requeued.iter().any(|r| r.hash == h50 && r.height == 50), "healed row must be re-queued for store persistence");
+
+		// Subcase 2: Corrupt prev self-loop at block 50 (prev == h50) & SeenRow::seen() rejection.
+		let bad_row = SeenRow { hash: h50, height: 999, prev: h50, pays: vec![], spends: vec![] };
+		assert!(bad_row.seen().is_none(), "SeenRow::seen must reject self-looping prev == hash");
+		{
+			let mut m = c.memo.lock().unwrap();
+			m.seen.insert(h50, Arc::new(BlockSeen {
+				prev: h50,
+				height: 50,
+				pays: vec![].into(),
+				spends: vec![].into(),
+			}));
+		}
+		assert!(c.cached_seen_range(0, 80, chain[80].1).is_none(), "cached_seen_range must reject prev self-loop");
+		let repaired2 = c.seen_range(0, 80).unwrap();
+		assert_eq!(repaired2.len(), 81);
+		assert_eq!(repaired2[50].2.prev, h49, "seen_range must re-read and heal prev self-loop");
+		assert_eq!(c.memo.lock().unwrap().seen.get(&h50).unwrap().prev, h49);
+	}
+
+	#[test]
+	fn sparse_tail_cache_does_not_trigger_catch_up_or_defeat_early_stop() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x55; 32]).unwrap();
+		let pay_out = explicit_out(asset, 5000, test_script(0x56));
+		let tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![],
+			output: vec![pay_out.clone()],
+		};
+		let mut extra = HashMap::new();
+		extra.insert(5u64, vec![tx.clone()]);
+		let chain = make_synthetic_chain(0, 260, BlockHash::all_zeros(), 61, &extra);
+		let blocks: HashMap<String, String> = chain.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let chain_srv = Arc::new(chain.clone());
+		let blocks_srv = Arc::new(blocks);
+		let empty_spent = Arc::new(std::collections::HashSet::new());
+		let empty_tx = Arc::new(HashMap::new());
+		let (url, _) = spawn_mock_rpc(move |call| {
+			mock_chain_answer(call, &chain_srv, &blocks_srv, &empty_spent, &empty_tx)
+		});
+
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+		// Simulate carry_scanned populating only 1 tail block near tip (height 258).
+		{
+			let mut m = c.memo.lock().unwrap();
+			let b258 = BlockSeen { prev: chain[257].1, height: 258, pays: vec![].into(), spends: vec![].into() };
+			m.seen.insert(chain[258].1, Arc::new(b258));
+			m.seen_max_height = Some(258);
+		}
+		gap();
+		c.new_command();
+		let d0 = c.blocks_decoded();
+		let found = c.find_payment(&pay_out, 0).unwrap();
+		let decoded = c.blocks_decoded() - d0;
+		assert_eq!(found.map(|(t, h)| (t.txid(), h)), Some((tx.txid(), 5)));
+		assert!(decoded <= BATCH_MOST as u64 + 1, "sparse tail must not trigger top catch-up: decoded {} blocks", decoded);
+		assert!(!c.memo.lock().unwrap().seen.contains_key(&chain[259].1), "tip block must not be fetched when match is in window 1");
+	}
+
+	/// Issue #780: a board spent thousands of blocks below the tip has its
+	/// spender looked for within a reach of blocks, never every block to the
+	/// tip. A spender in the reach is found as the whole search finds it; one
+	/// far above it is not looked for, and the search says it was cut short
+	/// having read the reach alone; an unspent output reads no block; and a
+	/// reach that covers the tip answers as the whole search does.
+	#[test]
+	fn a_search_within_a_reach_reads_no_block_above_it() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x23; 32]).unwrap();
+		let funding = |k: u8, value: u64, script: u8| spending_tx(&[(OutPoint::new(Txid::from_byte_array([k; 32]), 0), u32::MAX)],
+			vec![explicit_out(asset, value, test_script(script))]);
+		// Three boards at height 100: one spent at 150, in reach; one spent
+		// at 5,000, far above it; one unspent. And an output spent by no
+		// transaction of the chain (a spend the node holds nowhere).
+		let near_board = funding(0x41, 50_000, 0x61);
+		let far_board = funding(0x42, 60_000, 0x62);
+		let standing_board = funding(0x43, 70_000, 0x63);
+		let ghost_board = funding(0x44, 80_000, 0x64);
+		let (near_op, far_op) = (OutPoint::new(near_board.txid(), 0), OutPoint::new(far_board.txid(), 0));
+		let (standing_op, ghost_op) = (OutPoint::new(standing_board.txid(), 0), OutPoint::new(ghost_board.txid(), 0));
+		let near_spend = spending_tx(&[(near_op, u32::MAX)], vec![explicit_out(asset, 49_000, test_script(0x71))]);
+		let far_spend = spending_tx(&[(far_op, u32::MAX)], vec![explicit_out(asset, 59_000, test_script(0x72))]);
+		let never_paid = explicit_out(asset, 1, test_script(0x7f));
+
+		let mut extra: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra.insert(100, vec![near_board.clone(), far_board.clone(), standing_board.clone(), ghost_board.clone()]);
+		extra.insert(150, vec![near_spend.clone()]);
+		extra.insert(5_000, vec![far_spend.clone()]);
+		let chain = make_synthetic_chain(0, 6_001, BlockHash::all_zeros(), 17, &extra);
+		let tip = chain.last().unwrap().0;
+		let blocks: HashMap<String, String> = chain.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let height_of: HashMap<String, u64> = chain.iter().map(|(h, hash, _)| (hash.to_string(), *h)).collect();
+		let mut tx_blocks: HashMap<Txid, (BlockHash, u64)> = HashMap::new();
+		for (h, txs) in &extra {
+			for t in txs {
+				tx_blocks.insert(t.txid(), (chain[*h as usize].1, *h));
+			}
+		}
+		let spent: std::collections::HashSet<OutPoint> = [near_op, far_op, ghost_op].into_iter().collect();
+		// The highest block any request named, by height or by hash.
+		let top_read = Arc::new(AtomicU64::new(0));
+		let (chain_srv, top_srv) = (Arc::new(chain.clone()), top_read.clone());
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			let named = match call["method"].as_str() {
+				Some("getblockhash") => call["params"][0].as_u64(),
+				Some("getblock") => call["params"][0].as_str().and_then(|h| height_of.get(h).copied()),
+				_ => None,
+			};
+			if let Some(h) = named {
+				top_srv.fetch_max(h, Ordering::SeqCst);
+			}
+			mock_chain_answer(call, &chain_srv, &blocks, &spent, &tx_blocks)
+		});
+		let open = || {
+			gap();
+			counts.lock().unwrap().1.clear();
+			top_read.store(0, Ordering::SeqCst);
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+		let asked = |m: &str| counts.lock().unwrap().1.get(m).copied().unwrap_or(0);
+		const REACH: u64 = 512;
+
+		// In reach: found in the first window above the board, as the whole
+		// search finds it, nothing above that window read.
+		let c = open();
+		match c.spender_within(&near_op, 0, REACH).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (near_spend.txid(), Some(150))),
+			other => panic!("the spender in reach is found: {:?}", other),
+		}
+		assert!(top_read.load(Ordering::SeqCst) < 100 + BATCH_MOST as u64, "read above the window holding the spend: {}", top_read.load(Ordering::SeqCst));
+		assert_eq!(c.spender(&near_op, 0).unwrap().map(|(t, h)| (t.txid(), h)), Some((near_spend.txid(), Some(150))));
+
+		// Far above the reach: cut short at the reach's top, having read its
+		// blocks and none above them, nowhere near the tip.
+		let c = open();
+		match c.spender_within(&far_op, 0, REACH).unwrap() {
+			Search::CutShort { to } => assert_eq!(to, 100 + REACH - 1),
+			other => panic!("a spender above the reach is not looked for: {:?}", other),
+		}
+		assert_eq!(top_read.load(Ordering::SeqCst), 100 + REACH - 1, "the reach's blocks are read, none above them");
+		assert!(c.blocks_decoded() <= REACH, "decoded {} blocks for a reach of {}", c.blocks_decoded(), REACH);
+		assert!(asked("getblock") as u64 <= REACH, "{} getblock for a reach of {}", asked("getblock"), REACH);
+		// The same search, warm, reads no block again.
+		let before = asked("getblock");
+		assert!(matches!(c.spender_within(&far_op, 0, REACH).unwrap(), Search::CutShort { to } if to == 100 + REACH - 1));
+		assert_eq!(asked("getblock"), before, "a warm search within its reach reads no block again");
+
+		// The whole search still finds it (what an exit reads), and a reach
+		// covering the tip answers as it does.
+		let c = open();
+		assert_eq!(c.spender(&far_op, 0).unwrap().map(|(t, h)| (t.txid(), h)), Some((far_spend.txid(), Some(5_000))));
+		match c.spender_within(&far_op, 0, tip).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (far_spend.txid(), Some(5_000))),
+			other => panic!("a reach covering the spend finds it: {:?}", other),
+		}
+		// Once every block to the tip is known, a search within a reach is
+		// answered from them with no request, cut at its reach: the spend
+		// at 5,000 among them is not taken.
+		assert!(c.find_payment(&never_paid, 100).unwrap().is_none());
+		let before = (asked("getblock"), asked("getblockhash"));
+		assert!(matches!(c.spender_within(&far_op, 0, REACH).unwrap(), Search::CutShort { to } if to == 100 + REACH - 1));
+		assert!(matches!(c.find_payment_within(&far_spend.output[0], 100, REACH).unwrap(), Search::CutShort { to } if to == 100 + REACH - 1));
+		assert_eq!((asked("getblock"), asked("getblockhash")), before);
+
+		// Unspent: no block read at all.
+		let c = open();
+		assert!(matches!(c.spender_within(&standing_op, 0, REACH).unwrap(), Search::Absent));
+		assert_eq!((asked("getblock"), asked("getblockhash")), (0, 0), "an unspent output reads no block");
+
+		// Spent by nothing the chain holds: cut short within a reach below
+		// the tip, absent for one that reaches it.
+		let c = open();
+		assert!(matches!(c.spender_within(&ghost_op, 0, REACH).unwrap(), Search::CutShort { .. }));
+		assert!(matches!(c.spender_within(&ghost_op, 0, 10 * tip).unwrap(), Search::Absent));
+
+		// A payment: found in reach, cut short past it, absent when the
+		// reach covers the tip.
+		let c = open();
+		match c.find_payment_within(&near_spend.output[0], 100, REACH).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (near_spend.txid(), 150)),
+			other => panic!("the payment in reach is found: {:?}", other),
+		}
+		let c = open();
+		assert!(matches!(c.find_payment_within(&far_spend.output[0], 100, REACH).unwrap(), Search::CutShort { to } if to == 100 + REACH - 1));
+		assert_eq!(top_read.load(Ordering::SeqCst), 100 + REACH - 1);
+		assert!(matches!(c.find_payment_within(&never_paid, 100, tip).unwrap(), Search::Absent));
+	}
+
+	/// Issue #780: a search within a reach whose top lies in the tail a warm
+	/// index catches up (the index kept to 360, the tip at 400 since, the
+	/// reach ending at 379) reads the tail up to its top alone: no block
+	/// above it is asked for, by its height or by its hash, and what the
+	/// reach holds is found as before.
+	#[test]
+	fn a_warm_tail_crossing_the_reach_reads_no_block_above_it() {
+		let _serial = serial();
+		use elements::hashes::Hash;
+		let asset = AssetId::from_slice(&[0x24; 32]).unwrap();
+		let funding = |k: u8, script: u8| spending_tx(&[(OutPoint::new(Txid::from_byte_array([k; 32]), 0), u32::MAX)],
+			vec![explicit_out(asset, 10_000, test_script(script))]);
+		// Two outputs made at 100: one spent at 370, in the tail below the
+		// reach's top; one at 390, in the tail above it.
+		let near_fund = funding(0x45, 0x65);
+		let far_fund = funding(0x46, 0x66);
+		let (near_op, far_op) = (OutPoint::new(near_fund.txid(), 0), OutPoint::new(far_fund.txid(), 0));
+		let near_spend = spending_tx(&[(near_op, u32::MAX)], vec![explicit_out(asset, 9_000, test_script(0x75))]);
+		let far_spend = spending_tx(&[(far_op, u32::MAX)], vec![explicit_out(asset, 9_000, test_script(0x76))]);
+		let absent = explicit_out(asset, 1, test_script(0x7e));
+		let mut extra: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra.insert(100, vec![near_fund.clone(), far_fund.clone()]);
+		extra.insert(370, vec![near_spend.clone()]);
+		extra.insert(390, vec![far_spend.clone()]);
+		let full = make_synthetic_chain(0, 401, BlockHash::all_zeros(), 23, &extra);
+		let blocks: HashMap<String, String> = full.iter().map(|(_, h, hex)| (h.to_string(), hex.clone())).collect();
+		let height_of: HashMap<String, u64> = full.iter().map(|(h, hash, _)| (hash.to_string(), *h)).collect();
+		let mut tx_blocks: HashMap<Txid, (BlockHash, u64)> = HashMap::new();
+		for (h, txs) in &extra {
+			for t in txs {
+				tx_blocks.insert(t.txid(), (full[*h as usize].1, *h));
+			}
+		}
+		let spent: std::collections::HashSet<OutPoint> = [near_op, far_op].into_iter().collect();
+		let active_len = Arc::new(Mutex::new(361usize));
+		let top_read = Arc::new(AtomicU64::new(0));
+		let (active_srv, full_srv, top_srv) = (active_len.clone(), Arc::new(full.clone()), top_read.clone());
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			let len = *active_srv.lock().unwrap();
+			let named = match call["method"].as_str() {
+				Some("getblockhash") => call["params"][0].as_u64(),
+				Some("getblock") => call["params"][0].as_str().and_then(|h| height_of.get(h).copied()),
+				_ => None,
+			};
+			if let Some(h) = named {
+				top_srv.fetch_max(h, Ordering::SeqCst);
+			}
+			mock_chain_answer(call, &full_srv[..len], &blocks, &spent, &tx_blocks)
+		});
+		let open = || {
+			gap();
+			let c = ChainSource::new(&url, Some("u"), Some("p"), None);
+			c.new_command();
+			c
+		};
+
+		// The index kept from a walk of 0..=360, the tip then.
+		let seed = open();
+		assert!(seed.find_payment(&absent, 0).unwrap().is_none());
+		let (kept, _) = seed.seen_to_keep();
+		assert_eq!(kept.len(), 361);
+
+		// The tip at 400 since: the tail a warm index catches up starts at
+		// 337, below each reach's top, 379, and runs to the tip above it.
+		*active_len.lock().unwrap() = 401;
+		const TOP: u64 = 379;
+		let warm = || {
+			let c = open();
+			c.see_kept(&kept);
+			counts.lock().unwrap().1.clear();
+			top_read.store(0, Ordering::SeqCst);
+			c
+		};
+		let asked = |m: &str| counts.lock().unwrap().1.get(m).copied().unwrap_or(0) as u64;
+
+		// A payment above the reach's top: cut short at it, the tail read
+		// up to it and no further, the kept index read again for nothing.
+		let c = warm();
+		assert!(matches!(c.find_payment_within(&far_spend.output[0], 0, TOP + 1).unwrap(), Search::CutShort { to } if to == TOP));
+		assert_eq!(top_read.load(Ordering::SeqCst), TOP, "the tail is read to the reach's top, no block above it");
+		assert!(asked("getblock") <= TOP - 360, "{} blocks read for the {} of the tail above the index", asked("getblock"), TOP - 360);
+
+		// A spender above it, the same.
+		let c = warm();
+		assert!(matches!(c.spender_within(&far_op, 0, TOP - 100 + 1).unwrap(), Search::CutShort { to } if to == TOP));
+		assert_eq!(top_read.load(Ordering::SeqCst), TOP, "the tail is read to the reach's top, no block above it");
+		assert!(asked("getblock") <= TOP - 360);
+
+		// What the tail holds below the reach's top is found, nothing above
+		// the top read.
+		let c = warm();
+		match c.find_payment_within(&near_spend.output[0], 0, TOP + 1).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (near_spend.txid(), 370)),
+			other => panic!("the payment below the reach's top is found: {:?}", other),
+		}
+		assert!(top_read.load(Ordering::SeqCst) <= TOP, "read up to {}", top_read.load(Ordering::SeqCst));
+		let c = warm();
+		match c.spender_within(&near_op, 0, TOP - 100 + 1).unwrap() {
+			Search::Found((t, h)) => assert_eq!((t.txid(), h), (near_spend.txid(), Some(370))),
+			other => panic!("the spender below the reach's top is found: {:?}", other),
+		}
+		assert!(top_read.load(Ordering::SeqCst) <= TOP, "read up to {}", top_read.load(Ordering::SeqCst));
+
+		// A reach to the tip catches the whole tail up, as ever, and finds
+		// what is above 379.
+		let c = warm();
+		assert_eq!(c.spender(&far_op, 0).unwrap().map(|(t, h)| (t.txid(), h)), Some((far_spend.txid(), Some(390))));
+		assert_eq!(top_read.load(Ordering::SeqCst), 400);
 	}
 }

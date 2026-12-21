@@ -28,12 +28,17 @@ fn coin(n: u8, nonce: [u8; 32]) -> NewCoin {
 }
 
 /// The newest schema.
-const SCHEMA: i32 = 49;
+const SCHEMA: i32 = 53;
 
 /// What V17 and every migration after it add, taken away again, the latest
 /// first: with it, a test makes a database of an older schema from a new
 /// one, as a server before V17 left it.
-const UNDO_V17: &str = "DROP INDEX tx_block_by_block, block_by_anchor, nursery_tx_final, board_credited, round_final;
+const UNDO_V17: &str = "ALTER TABLE lightning_receive DROP COLUMN early_preimage; DROP TABLE leaf_cursor_epoch; DROP TRIGGER leaf_served_on_leaf ON leaf; DROP TRIGGER leaf_served_on_binding ON leaf_mailbox;
+	DROP TRIGGER leaf_served_on_output ON transfer_output; DROP FUNCTION leaf_served_of_leaf(); DROP FUNCTION leaf_served_of_binding();
+	DROP FUNCTION leaf_served_of_output(); DROP TABLE leaf_served; DROP TABLE leaf_served_claim; DROP FUNCTION leaf_served_claim_done();
+	DROP FUNCTION leaf_served_claim_all(BYTEA[]); DROP FUNCTION leaf_served_claim(BYTEA);
+	ALTER TABLE leaf_mailbox DROP COLUMN bound_xid; ALTER TABLE leaf DROP COLUMN made_xid;
+	DROP INDEX tx_block_by_block, block_by_anchor, nursery_tx_final, board_credited, round_final;
 	DROP INDEX watched_outpoint_watched_for; ALTER TABLE participation_output DROP COLUMN vest; DROP INDEX batch_token_issued; ALTER TABLE batch DROP COLUMN collect_mtp;
 	ALTER TABLE batch ADD CONSTRAINT batch_token_key UNIQUE (token);
 	ALTER TABLE distribution_claim DROP COLUMN lapsed_in; ALTER TABLE participation_output DROP COLUMN claim;
@@ -46,7 +51,7 @@ const UNDO_V17: &str = "DROP INDEX tx_block_by_block, block_by_anchor, nursery_t
 	DROP TABLE supervision_hold; ALTER TABLE participation_output DROP COLUMN landing;
 	DROP TABLE round_mint; ALTER TABLE watched_outpoint DROP CONSTRAINT watched_outpoint_kind_check;
 	ALTER TABLE watched_outpoint ADD CONSTRAINT watched_outpoint_kind_check CHECK (kind IN ('board', 'nursery', 'receive'));
-	DROP TABLE order_fill; DROP TABLE resting_order; ALTER TABLE participation_output DROP COLUMN order_terms;
+	DROP TABLE order_fill; DROP TABLE resting_order_refresh; DROP TABLE resting_order; ALTER TABLE participation_output DROP COLUMN order_terms;
 	DROP INDEX leaf_owner_key_key; ALTER TABLE leaf DROP COLUMN maker_coin;
 	CREATE UNIQUE INDEX leaf_owner_key_key ON leaf (owner_key) WHERE state NOT IN ('lost', 'expired');
 	DROP TABLE plan_step; DROP TABLE plan; DROP TABLE plan_quote; DROP TYPE plan_step_state; DROP TYPE plan_state;
@@ -76,7 +81,7 @@ async fn schema_from_nothing() {
 	assert_eq!(again.schema_version().await.unwrap(), SCHEMA);
 }
 
-/// The planner's statistics of what schema step 49 makes are there when the
+/// The planner's statistics of what schema step 53 makes are there when the
 /// step is done, and the log of open items is analyzed again once a pass
 /// first fills it: no pass after a move is planned on a table never
 /// analyzed (`reltuples` -1) or on the empty log the step left.
@@ -356,4 +361,231 @@ async fn a_challenge_is_checked_and_stored_nowhere() {
 	assert_eq!(check_challenge(&key, &c, 1_800_000_060, 120), Ok(()));
 	assert_eq!(check_challenge(&key, &[1; 32], 1_800_000_060, 120), Err(ChallengeError::Unknown));
 	assert_eq!(check_challenge(&key, &c, 1_800_000_121, 120), Err(ChallengeError::Expired));
+}
+
+/// `Store::in_flight_slots_of(&asset)` matches `Store::in_flight_slots()`
+/// filtered by `asset`, and summing `slot.value` once per unique `slot.given`
+/// matches `Store::in_flight()`, including multi-slot given coins, multi-asset
+/// rounds, swept batches and collected no-sweep batch leaves.
+#[tokio::test]
+async fn in_flight_slots_of_matches_unfiltered_and_totals() {
+	use std::collections::{BTreeMap, BTreeSet};
+	use server::store::InFlightSlot;
+
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (client, conn) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move {
+		let _ = conn.await;
+	});
+
+	let asset_a = [0xa1u8; 32];
+	let asset_b = [0xb2u8; 32];
+	let asset_c = [0xc3u8; 32];
+
+	// Round 1 (final): holds batches for asset A and asset B, plus one swept
+	// batch of asset A and one no-sweep collected batch of asset B.
+	let r1: i64 = client.query_one(
+		"INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp)
+		 VALUES ($1, $2, 'final', $3, 1000, 1000) RETURNING round_id",
+		&[&&[0x10u8; 32][..], &&[1u8][..], &&asset_a[..]],
+	).await.unwrap().get(0);
+
+	// Participation that originally received Round 1's batch leaves.
+	let p0 = [0x20u8; 32];
+	client.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 0, $4, 'released', 338)",
+		&[&&p0[..], &&[0x21u8; 32][..], &&[0x22u8; 32][..], &r1],
+	).await.unwrap();
+
+	let insert_batch = |vout: i32, asset: [u8; 32], value: i64, token: [u8; 32], collect_mtp: Option<i64>| {
+		let client = &client;
+		async move {
+			client.execute(
+				"INSERT INTO batch (round_id, vout, asset, value, token, token_vout, issuer_txid, issuer_vout,
+				                    schedule, burn, radix, reserve_kind, reserve_a, reserve_b, min_leaf, collect_mtp)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, false, 4, 'fixed', 10, 10, 100, $9)",
+				&[&r1, &vout, &&asset[..], &value, &&token[..], &(vout + 10), &&[0x30u8; 32][..], &&[0u8][..], &collect_mtp],
+			).await.unwrap();
+		}
+	};
+	let token_swept = [0x42u8; 32];
+	insert_batch(0, asset_a, 300, [0x40u8; 32], None).await;
+	insert_batch(1, asset_b, 700, [0x41u8; 32], None).await;
+	insert_batch(2, asset_a, 500, token_swept, None).await;
+	insert_batch(3, asset_b, 600, [0x43u8; 32], Some(100)).await;
+
+	let make_leaf = |n: u8, asset: [u8; 32], value: u64, kind: LeafKind, nonce: Option<[u8; 32]>| -> NewCoin {
+		let script = vec![0x51, 0x20, n, n, n];
+		NewCoin {
+			leaf_id: [n; 32],
+			kind,
+			asset,
+			value,
+			owner_key: [n; 32],
+			script_pubkey: script.clone(),
+			hops: 0,
+			record: vec![n; 8],
+			state: LeafState::Live,
+			salt: [n; 32],
+			promised_to: None,
+			operator_nonce: nonce,
+			scripts: vec![NewScript { script_pubkey: script, kind: ScriptKind::Leaf }],
+			maker_coin: false,
+		}
+	};
+
+	let insert_batch_leaf = |n: u8, asset: [u8; 32], value: u64, vout: i32, idx: i32| {
+		let client = &client;
+		async move {
+			let nonce = s.issue_nonce().await.unwrap();
+			s.insert_coins(&[make_leaf(n, asset, value, LeafKind::Batch, Some(nonce))]).await.unwrap();
+			client.execute(
+				"INSERT INTO batch_leaf (leaf_id, round_id, vout, idx, participation_id, output_idx, attempt,
+				                         template, owner_key, owner_nonce, operator_nonce, exit_delay_units,
+				                         value, unlock_hash, record)
+				 VALUES ($1, $2, $3, $4, $5, $6, 0, 'vtxo-2', $7, $8, $9, 10, $10, $11, $12)",
+				&[&&[n; 32][..], &r1, &vout, &idx, &&p0[..], &(idx as i16), &&[n; 32][..], &&[n; 32][..],
+				  &&nonce[..], &(value as i64), &&[n; 32][..], &&vec![n; 8][..]],
+			).await.unwrap();
+		}
+	};
+
+	// Asset A: two live leaves (1, 2) merged into transfer leaf (7), plus one swept leaf (3).
+	insert_batch_leaf(1, asset_a, 100, 0, 0).await;
+	insert_batch_leaf(2, asset_a, 200, 0, 1).await;
+	insert_batch_leaf(3, asset_a, 500, 2, 0).await;
+	// Asset B: two live leaves (4, 5), plus one collected no-sweep leaf (6).
+	insert_batch_leaf(4, asset_b, 300, 1, 0).await;
+	insert_batch_leaf(5, asset_b, 400, 1, 1).await;
+	insert_batch_leaf(6, asset_b, 600, 3, 0).await;
+
+	// Mark batch (r1, 2) swept and leaf 6 collected (forfeit final on collect_mtp batch).
+	let sweep_txid = [0x50u8; 32];
+	client.execute("INSERT INTO nursery_tx (txid, tx, kind, state) VALUES ($1, $2, 'watcher', 'final')",
+		&[&&sweep_txid[..], &&[1u8][..]]).await.unwrap();
+	client.execute("INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'sweep', $2, 'swept')",
+		&[&&sweep_txid[..], &&token_swept[..]]).await.unwrap();
+
+	let forfeit_txid = [0x51u8; 32];
+	client.execute("INSERT INTO nursery_tx (txid, tx, kind, state) VALUES ($1, $2, 'watcher', 'final')",
+		&[&&forfeit_txid[..], &&[1u8][..]]).await.unwrap();
+	client.execute("INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'forfeit', $2, 'collected')",
+		&[&&forfeit_txid[..], &&[6u8; 32][..]]).await.unwrap();
+
+	// Transfer merging batch leaves 1 and 2 into leaf 7 (a multi-slot given coin of asset A).
+	s.insert_coins(&[make_leaf(7, asset_a, 300, LeafKind::Transfer, None)]).await.unwrap();
+	let tx_id = [0x60u8; 32];
+	let sig = [0u8; 64];
+	client.execute("INSERT INTO transfer (transfer_id, request_hash, state) VALUES ($1, $2, 'signed')",
+		&[&&tx_id[..], &&[0x61u8; 32][..]]).await.unwrap();
+	client.execute(
+		"INSERT INTO transfer_input (transfer_id, idx, leaf_id, checkpoint_value, checkpoint_owner_sig, reassignment_owner_sig)
+		 VALUES ($1, 0, $2, 100, $3, $3), ($1, 1, $4, 200, $3, $3)",
+		&[&&tx_id[..], &&[1u8; 32][..], &&sig[..], &&[2u8; 32][..]],
+	).await.unwrap();
+	client.execute("INSERT INTO transfer_output (transfer_id, idx, leaf_id, mailbox_key) VALUES ($1, 0, $2, $3)",
+		&[&&tx_id[..], &&[7u8; 32][..], &&[0x62u8; 32][..]]).await.unwrap();
+
+	// Round 2 (built / held): multi-asset participations giving up leaf 7 (2 slots in A),
+	// leaf 3 (swept in A -> excluded), leaf 4 (1 slot in B), leaf 5 (1 slot in B),
+	// and leaf 6 (collected in B -> excluded).
+	let r2: i64 = client.query_one(
+		"INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp)
+		 VALUES ($1, $2, 'built', $3, 1000, 2000) RETURNING round_id",
+		&[&&[0x11u8; 32][..], &&[2u8][..], &&asset_a[..]],
+	).await.unwrap().get(0);
+
+	let p1 = [0x70u8; 32];
+	let p2 = [0x71u8; 32];
+	client.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 0, $4, 'issued', 338), ($5, $6, $7, 0, $4, 'released', 338)",
+		&[&&p1[..], &&[0x72u8; 32][..], &&[0x73u8; 32][..], &r2, &&p2[..], &&[0x74u8; 32][..], &&[0x75u8; 32][..]],
+	).await.unwrap();
+
+	client.execute(
+		"INSERT INTO participation_input (participation_id, idx, leaf_id, active, asset, value, margin, attestation)
+		 VALUES ($1, 0, $2, true, $3, 300, 10, $9),
+		        ($1, 1, $4, true, $3, 500, 10, $9),
+		        ($1, 2, $5, true, $6, 300, 10, $9),
+		        ($7, 0, $8, true, $6, 400, 10, $9),
+		        ($7, 1, $10, true, $6, 600, 10, $9)",
+		&[&&p1[..], &&[7u8; 32][..], &&asset_a[..], &&[3u8; 32][..], &&[4u8; 32][..], &&asset_b[..],
+		  &&p2[..], &&[5u8; 32][..], &&sig[..], &&[6u8; 32][..]],
+	).await.unwrap();
+
+	let key = |slot: &InFlightSlot| (slot.given, slot.asset, slot.value, slot.leaf_id, slot.round_id, slot.vout, slot.record.clone());
+	let sorted = |slots: &[InFlightSlot]| {
+		let mut out: Vec<_> = slots.iter().map(key).collect();
+		out.sort();
+		out
+	};
+
+	let all_slots = s.in_flight_slots().await.unwrap();
+	let slots_a = s.in_flight_slots_of(&asset_a).await.unwrap();
+	let slots_b = s.in_flight_slots_of(&asset_b).await.unwrap();
+	let slots_c = s.in_flight_slots_of(&asset_c).await.unwrap();
+
+	for (asset, got) in [(asset_a, &slots_a), (asset_b, &slots_b), (asset_c, &slots_c)] {
+		let expected: Vec<InFlightSlot> = all_slots.iter().filter(|slot| slot.asset == asset).cloned().collect();
+		assert_eq!(sorted(got), sorted(&expected), "in_flight_slots_of must match filtered in_flight_slots");
+	}
+
+	// Leaf 7 expands to both of its ancestor batch leaves (1 and 2); swept leaf 3 is absent.
+	assert_eq!(slots_a.len(), 2);
+	assert!(slots_a.iter().all(|slot| slot.given == [7u8; 32] && slot.value == 300));
+	let leaves_a: BTreeSet<[u8; 32]> = slots_a.iter().map(|slot| slot.leaf_id).collect();
+	assert_eq!(leaves_a, BTreeSet::from([[1u8; 32], [2u8; 32]]));
+
+	// Leaves 4 and 5 are held; collected leaf 6 is absent.
+	assert_eq!(slots_b.len(), 2);
+	let leaves_b: BTreeSet<[u8; 32]> = slots_b.iter().map(|slot| slot.leaf_id).collect();
+	assert_eq!(leaves_b, BTreeSet::from([[4u8; 32], [5u8; 32]]));
+	assert!(slots_c.is_empty());
+
+	// Summing slot.value once per unique slot.given must match Store::in_flight()
+	// (300 for asset A, never double-counted as 600; 700 for asset B).
+	let mut derived: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+	let mut seen: BTreeSet<[u8; 32]> = BTreeSet::new();
+	for slot in &all_slots {
+		if seen.insert(slot.given) {
+			*derived.entry(slot.asset).or_default() += slot.value;
+		}
+	}
+	let expected_totals = BTreeMap::from([(asset_a, 300), (asset_b, 700)]);
+	assert_eq!(derived, expected_totals);
+	assert_eq!(s.in_flight().await.unwrap(), derived);
+}
+
+/// #695: a second writer must not allocate a cursor while an earlier
+/// message for the same mailbox is still invisible.
+#[tokio::test]
+async fn mailbox_cursor_follows_commit_order() {
+	use std::time::Duration;
+	let db = TestDb::new().await;
+	let mailbox = [42u8; 32];
+	let leaf = [43u8; 32];
+	let (mut client, connection) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { connection.await.unwrap(); });
+	let t = client.transaction().await.unwrap();
+	let hash = arca_covenant::script::sha256(&mailbox);
+	let key = i32::from_be_bytes(hash[..4].try_into().unwrap());
+	t.execute("SELECT pg_advisory_xact_lock($1, $2)", &[&0x4D42_4F58i32, &key]).await.unwrap();
+	let first: i64 = t.query_one(
+		"INSERT INTO mailbox_message (mailbox_key, kind, leaf_id, payload) VALUES ($1, 'pending', NULL, $2) RETURNING cursor",
+		&[&&mailbox[..], &&b"{}"[..]],
+	).await.unwrap().get(0);
+	let later = db.store.post_notice_once(&mailbox, &leaf, b"{}");
+	tokio::pin!(later);
+	assert!(tokio::time::timeout(Duration::from_millis(200), &mut later).await.is_err());
+	assert!(db.store.mailbox_read(&mailbox, 0, 10, true).await.unwrap().is_empty());
+	t.commit().await.unwrap();
+	let visible = db.store.mailbox_read(&mailbox, 0, 10, true).await.unwrap();
+	assert_eq!(visible[0].cursor, first);
+	assert!(tokio::time::timeout(Duration::from_secs(5), &mut later).await.unwrap().unwrap());
+	let next = db.store.mailbox_read(&mailbox, first, 10, true).await.unwrap();
+	assert_eq!(next.len(), 1);
+	assert!(next[0].cursor > first);
 }

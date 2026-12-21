@@ -40,6 +40,9 @@ pub struct Config {
 	pub listen: String,
 	/// The PostgreSQL connection string.
 	pub database: String,
+	/// The database's connection pool ([`DatabasePool`]).
+	#[serde(default)]
+	pub database_pool: DatabasePool,
 	/// The signer's socket (`arca-signer --socket`).
 	pub signer_socket: PathBuf,
 	/// A file holding the on-chain wallet's BIP39 mnemonic.
@@ -66,8 +69,10 @@ pub struct Config {
 	/// its own wallets and services are still on such a library.
 	#[serde(default)]
 	pub holding_back_unauthenticated: bool,
-	/// How often a round is built when participations wait, in seconds; 0
-	/// builds none on a timer (a round is then built by `Rounds::run_round`).
+	/// Least time between automatic rounds, in seconds; rounds build right
+	/// after a new block becomes final, with a timer fallback when no block
+	/// arrives. 0 disables automatic rounds (a round is then built by
+	/// `Rounds::run_round`).
 	#[serde(default = "default_round_interval")]
 	pub round_interval_seconds: u64,
 	pub node: NodeConfig,
@@ -77,6 +82,14 @@ pub struct Config {
 	/// 48 hours when absent.
 	#[serde(default)]
 	pub exit_delay_units: Option<(u16, u16)>,
+	/// The most reassignments a coin may be from a round or a board when the
+	/// operator co-signs a spend of it out of round: the specification's 5
+	/// (`arca_covenant::transfer::DEPTH_LIMIT`) when absent, and never more.
+	/// A lower limit holds every coin to it from the start, those made under
+	/// a higher one included: they are spent only in a round, which a
+	/// resting order's maker reaches by refreshing it.
+	#[serde(default)]
+	pub depth_limit: Option<usize>,
 	/// The assets served, in the order `info` lists them; taken anew,
 	/// without a restart, by [`Server::reload`].
 	pub assets: Vec<AssetSection>,
@@ -475,6 +488,13 @@ pub struct LimitsSection {
 	pub read_source_per_second: u32,
 	#[serde(default = "default_read_source_burst")]
 	pub read_source_burst: u32,
+	/// How long `chain` serves the pool's flow it read from the database
+	/// before it reads it again, in seconds; the rounds waiting and the
+	/// wallet's holdings are read at most every 5 s, or this when it is
+	/// less. Anyone may call `chain`, so it reads the database at this pace
+	/// whoever calls it. 0 reads them on every call: for tests only.
+	#[serde(default = "default_chain_pool_seconds")]
+	pub chain_pool_seconds: u64,
 }
 
 impl Default for LimitsSection {
@@ -489,6 +509,7 @@ impl Default for LimitsSection {
 			witness_source_per_second: default_witness_source_per_second(), witness_source_burst: default_witness_source_burst(),
 			read_per_second: default_read_per_second(), read_burst: default_read_burst(),
 			read_source_per_second: default_read_source_per_second(), read_source_burst: default_read_source_burst(),
+			chain_pool_seconds: default_chain_pool_seconds(),
 		}
 	}
 }
@@ -507,6 +528,10 @@ fn default_read_source_per_second() -> u32 {
 
 fn default_read_source_burst() -> u32 {
 	200
+}
+
+fn default_chain_pool_seconds() -> u64 {
+	crate::http::POOL_FOR.as_secs()
 }
 
 fn default_witness_per_second() -> u32 {
@@ -660,6 +685,48 @@ pub struct FeesSection {
 	pub max_margin_multiple: Option<u64>,
 }
 
+/// The database's connection pool: how many connections it keeps, how long a
+/// task waits for one, the longest a statement may run, and the connections
+/// kept for mailbox reads beside it ([`crate::store::PoolSettings`], whose
+/// defaults these are).
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, default)]
+pub struct DatabasePool {
+	/// The most connections open at once.
+	pub size: u32,
+	/// How long a task waits for a connection, in seconds, before a request
+	/// is answered `busy` (503, with a `Retry-After`).
+	pub wait_seconds: u64,
+	/// The longest a statement may run, in seconds, before PostgreSQL
+	/// cancels it; 0 for no limit. Migrations run without one.
+	pub statement_timeout_seconds: u64,
+	/// The connections kept for the wallets' mailbox reads, beside `size`,
+	/// which nothing else draws from, so a read waits behind no round,
+	/// transfer or task; 0 reads mailboxes from the pool.
+	pub mailbox_reads: u32,
+}
+
+impl Default for DatabasePool {
+	fn default() -> DatabasePool {
+		let d = crate::store::PoolSettings::DEFAULT;
+		DatabasePool {
+			size: d.size, wait_seconds: d.wait.as_secs(), statement_timeout_seconds: d.statement_timeout.as_secs(),
+			mailbox_reads: d.mailbox_reads,
+		}
+	}
+}
+
+impl DatabasePool {
+	pub fn settings(&self) -> crate::store::PoolSettings {
+		crate::store::PoolSettings {
+			size: self.size.max(1),
+			wait: Duration::from_secs(self.wait_seconds.max(1)),
+			statement_timeout: Duration::from_secs(self.statement_timeout_seconds),
+			mailbox_reads: self.mailbox_reads,
+		}
+	}
+}
+
 fn default_fee_multiple() -> u64 {
 	2
 }
@@ -717,8 +784,11 @@ impl Default for FinalitySection {
 	}
 }
 
+/// No Bitcoin block need bury a certified block's anchor: a coin is final
+/// once its block is certified. An operator that wants more for its own
+/// protection sets `[finality] anchor_depth`.
 fn default_anchor_depth() -> u32 {
-	2
+	0
 }
 
 fn default_certification() -> String {
@@ -960,7 +1030,7 @@ pub async fn expired_salts(config: &Config) -> Result<Vec<[u8; 32]>, StartError>
 			_ => {},
 		}
 	}
-	let store = Store::connect(&config.database).await.map_err(err("the database"))?;
+	let store = Store::connect_with(&config.database, config.database_pool.settings()).await.map_err(err("the database"))?;
 	let now = store.tip_block().await.map_err(err("the database"))?
 		.ok_or_else(|| StartError("the database has followed no block yet".into()))?.median_time;
 	let mut out = vec![];
@@ -999,7 +1069,7 @@ pub async fn expired_salts(config: &Config) -> Result<Vec<[u8; 32]>, StartError>
 /// coin is found only in a block it connects after the address was handed
 /// out and after that first start.
 pub async fn receive_address(config: &Config) -> Result<(u32, elements::Script, String), StartError> {
-	let store = Store::connect(&config.database).await.map_err(err("the database"))?;
+	let store = Store::connect_with(&config.database, config.database_pool.settings()).await.map_err(err("the database"))?;
 	let mnemonic = std::fs::read_to_string(&config.wallet_mnemonic_file)
 		.map_err(err("wallet_mnemonic_file"))?.trim().to_string();
 	let (index, script) = Wallet::hand_out_receive_script(&store, &mnemonic).await.map_err(err("the wallet"))?;
@@ -1100,7 +1170,7 @@ pub async fn signed_twice(config: &Config) -> Result<Vec<String>, StartError> {
 		out.push(format!("the signer's record holds two different messages under {} salt(s), {} the first",
 			twice.len(), crate::signer::hex(first)));
 	}
-	let store = Store::connect(&config.database).await.map_err(err("the database"))?;
+	let store = Store::connect_with(&config.database, config.database_pool.settings()).await.map_err(err("the database"))?;
 	let (leaves, total) = store.leaves_forfeited_twice(1).await.map_err(err("the database"))?;
 	if let Some(first) = leaves.first() {
 		out.push(format!("the database holds operator-signed forfeits for more than one round of {} leaf (leaves), {} the first",
@@ -1164,7 +1234,7 @@ pub async fn bond_post(config: &Config, wallet: &str, asset: AssetId, atoms: u64
 /// operator's on-chain wallet (which pays their fees) and the bond.
 async fn bond_spender(config: &Config) -> Result<(crate::bond::Bond, Arc<FinalityService>, Wallet), StartError> {
 	let (bond, client) = configured_bond(config).await?;
-	let store = Store::connect(&config.database).await.map_err(err("the database"))?;
+	let store = Store::connect_with(&config.database, config.database_pool.settings()).await.map_err(err("the database"))?;
 	let source: Arc<dyn ChainSource> = Arc::new(NodeSource::new(client));
 	let certification = match config.finality.certification.as_str() {
 		"required" => Certification::Required,
@@ -1287,7 +1357,7 @@ pub async fn withdraw(config: &Config, asset: &str, atoms: &str, to: &str, fee_a
 	}
 	let spk = elements::Script::from(crate::signer::unhex(info["scriptPubKey"].as_str().unwrap_or_default()).map_err(err("the address's script"))?);
 	let operator = SignerClient::new(&config.signer_socket).pubkey().await.map_err(err("the signer"))?;
-	let store = Store::connect(&config.database).await.map_err(err("the database"))?;
+	let store = Store::connect_with(&config.database, config.database_pool.settings()).await.map_err(err("the database"))?;
 	let source: Arc<dyn ChainSource> = Arc::new(NodeSource::new(client));
 	let certification = match config.finality.certification.as_str() {
 		"required" => Certification::Required,
@@ -1557,6 +1627,7 @@ fn restart_only(a: &Config, b: &Config) -> Vec<String> {
 	let mut differ = |name: &str, same: bool| if !same { out.push(name.to_string()) };
 	differ("listen", a.listen == b.listen);
 	differ("database", a.database == b.database);
+	differ("database_pool", a.database_pool == b.database_pool);
 	differ("signer_socket", a.signer_socket == b.signer_socket);
 	differ("wallet_mnemonic_file", a.wallet_mnemonic_file == b.wallet_mnemonic_file);
 	differ("fee_multiple", a.fee_multiple == b.fee_multiple);
@@ -1567,6 +1638,7 @@ fn restart_only(a: &Config, b: &Config) -> Vec<String> {
 	differ("node", a.node == b.node);
 	differ("finality", a.finality == b.finality);
 	differ("exit_delay_units", a.exit_delay_units == b.exit_delay_units);
+	differ("depth_limit", a.depth_limit == b.depth_limit);
 	differ("fees.max_margin_multiple", a.fees.max_margin_multiple == b.fees.max_margin_multiple);
 	differ("watcher", a.watcher == b.watcher);
 	differ("limits", a.limits == b.limits);
@@ -1788,7 +1860,7 @@ impl Server {
 	/// boards, the co-signer, the rounds, the watcher, their tasks, and the
 	/// HTTP listener.
 	pub async fn start(config: &Config) -> Result<Server, StartError> {
-		let store = Store::connect(&config.database).await.map_err(err("the database"))?;
+		let store = Store::connect_with(&config.database, config.database_pool.settings()).await.map_err(err("the database"))?;
 		retired_enclave_coins(&store).await?;
 		let source: Arc<dyn ChainSource> = Arc::new(NodeSource::new(node_client(config)?));
 		let certification = match config.finality.certification.as_str() {
@@ -1860,6 +1932,12 @@ impl Server {
 		}
 		if config.fills.block_seconds == 0 {
 			return Err(StartError("fills.block_seconds is at least 1".into()));
+		}
+		if let Some(l) = config.depth_limit {
+			if !(1..=arca_covenant::transfer::DEPTH_LIMIT).contains(&l) {
+				return Err(StartError(format!("depth_limit is 1 to {}", arca_covenant::transfer::DEPTH_LIMIT)));
+			}
+			params.depth_limit = l;
 		}
 		params.order_margin_seconds = config.fills.order_margin_seconds;
 		params.order_block_seconds = config.fills.block_seconds;
@@ -2092,23 +2170,60 @@ impl Server {
 		});
 		tasks.push(housekeeping(store.clone(), Duration::from_secs(config.limits.nonce_ttl_seconds),
 			Duration::from_secs(config.limits.cleanup_interval_seconds.max(1))));
-		// Once a minute: the forfeits without the operator's half, the fills
-		// of resting orders left unsigned, and the keepers the signer names,
-		// against the pinned set.
+		// Once a minute, and at once when a round held for its forfeits that
+		// spends only the operator wallet's own coins goes to the node (handed
+		// to it by the rounds pass, or taken by it at a later broadcast of the
+		// nursery's, after a refusal), or when any round with unsigned
+		// forfeits (such as a fill or minting round) becomes final: the
+		// forfeits without the operator's half, the fills of resting orders
+		// left unsigned, and the keepers the signer names, against the pinned
+		// set. Filling any forfeit wakes the rounds pass so held
+		// participations in a final round release at once. The minute's run
+		// keeps its own schedule, whatever wakes it between.
 		let replaced: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
 		let pinned_keepers = Arc::new(std::sync::Mutex::new(keepers.clone()));
 		tasks.push({
-			let (forfeits, orders) = (forfeits.clone(), orders.clone());
+			let (forfeits, orders, rounds) = (forfeits.clone(), orders.clone(), rounds.clone());
 			let (signer, pinned, replaced) = (cosigner.signer().clone(), pinned_keepers.clone(), replaced.clone());
+			let fill_due = rounds.fill_due();
+			let (store, mut events) = (store.clone(), nursery.subscribe());
 			tokio::spawn(async move {
+				let mut minute = tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_secs(60), Duration::from_secs(60));
+				minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+				let mut listening = true;
 				loop {
-					tokio::time::sleep(Duration::from_secs(60)).await;
+					tokio::select! {
+						_ = minute.tick() => {},
+						_ = fill_due.notified() => {},
+						event = events.recv(), if listening => match event {
+							Ok(crate::nursery::NurseryEvent::Broadcast { txid, result }) if result == "accepted" => {
+								match held_round(&store, &txid).await {
+									Ok(true) => {},
+									Ok(false) => continue,
+									Err(e) => {
+										log::warn!("forfeits: whether {} is a round held for its forfeits: {}", txid, e);
+										continue;
+									},
+								}
+							},
+							Ok(_) => continue,
+							// Events missed: one of them may have been such a round.
+							Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {},
+							Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+								listening = false;
+								continue;
+							},
+						},
+					}
 					if crate::http::keepers_replaced(&signer, &pinned, &replaced).await {
 						continue;
 					}
 					match forfeits.fill_unsigned().await {
 						Ok(0) => {},
-						Ok(n) => log::info!("{} forfeit(s) given the operator's half", n),
+						Ok(n) => {
+							log::info!("{} forfeit(s) given the operator's half", n);
+							rounds.wake();
+						},
 						Err(e) => log::warn!("forfeits without the operator's half: {}", e),
 					}
 					match orders.finish_unsigned().await {
@@ -2120,12 +2235,16 @@ impl Server {
 			})
 		});
 
+		// The settled cursors' epoch, a new one on a database restored from a dump
+		// ([`Store::cursor_epoch_at_start`]).
+		store.cursor_epoch_at_start().await.map_err(err("the database"))?;
 		let app = Arc::new(App {
 			store: store.clone(), params: params.clone(), boards: boards.clone(), cosigner: cosigner.clone(),
 			participations: participations.clone(), plans: plans.clone(), orders: orders.clone(), rounds: rounds.clone(), forfeits: forfeits.clone(),
 			channels, certification, anchor_depth: config.finality.anchor_depth, max_request: config.max_request_bytes,
 			challenge_ttl: Duration::from_secs(config.challenge_ttl_seconds),
 			holding_back_unauthenticated: config.holding_back_unauthenticated,
+			chain_pool_for: Duration::from_secs(config.limits.chain_pool_seconds),
 			nonces: Limiter::new(config.limits.issue_per_second, config.limits.issue_burst, config.limits.source_per_second,
 				config.limits.source_burst),
 			witnesses: Limiter::new(config.limits.witness_per_second, config.limits.witness_burst, config.limits.witness_source_per_second,
@@ -2274,6 +2393,38 @@ mod tests {
 		let d = super::LimitsSection::default();
 		assert_eq!((c.limits.witness_per_second, c.limits.witness_burst, c.limits.witness_source_per_second, c.limits.witness_source_burst),
 			(d.witness_per_second, d.witness_burst, d.witness_source_per_second, d.witness_source_burst), "the example names the defaults");
+		assert_eq!(c.database_pool, super::DatabasePool::default(), "the example names the pool's defaults");
+	}
+
+	/// Mailbox reads keep connections of their own unless the operator sets
+	/// none, and a configuration written before them reads with the
+	/// default; the pool's settings carry them to the store.
+	#[test]
+	fn mailbox_reads_keep_connections_of_their_own() {
+		let pool = |toml: &str| -> super::DatabasePool { toml::from_str(toml).expect("parses") };
+		let before = pool("size = 32\nwait_seconds = 10\nstatement_timeout_seconds = 30\n");
+		assert_eq!(before.mailbox_reads, 4, "a configuration that names none keeps four");
+		assert_eq!(before.settings(), crate::store::PoolSettings::DEFAULT);
+		assert_eq!(pool("mailbox_reads = 0").settings().mailbox_reads, 0, "none: the reads draw from the pool");
+		let s = pool("size = 8\nmailbox_reads = 2").settings();
+		assert_eq!((s.size, s.mailbox_reads), (8, 2));
+		assert!(toml::from_str::<super::DatabasePool>("mailbox_read = 2").is_err(), "a misspelt setting is refused");
+	}
+
+	/// An operator that names no anchor depth calls a block final once it is
+	/// certified, and the example names that default; a deeper depth is the
+	/// operator's to set.
+	#[test]
+	fn the_anchor_depth_is_zero_unless_the_operator_asks_for_more() {
+		assert_eq!(super::FinalitySection::default().anchor_depth, 0);
+		let c: Config = toml::from_str(include_str!("../arcad.example.toml")).expect("the example parses");
+		assert_eq!(c.finality.anchor_depth, 0, "the example names the default");
+		let deeper = include_str!("../arcad.example.toml").replace("anchor_depth = 0", "anchor_depth = 3");
+		let c: Config = toml::from_str(&deeper).expect("a deeper depth parses");
+		assert_eq!(c.finality.anchor_depth, 3);
+		let none = include_str!("../arcad.example.toml").replace("anchor_depth = 0\n", "");
+		let c: Config = toml::from_str(&none).expect("a [finality] without a depth parses");
+		assert_eq!(c.finality.anchor_depth, 0);
 	}
 
 	/// An asset entry with a `restricted` section, whatever it holds, stops
@@ -2291,5 +2442,16 @@ mod tests {
 			let e = super::assets_of(&c).err().expect("a restricted section is refused").0;
 			assert!(e.contains(asset) && e.contains(arca_covenant::ENCLAVE_RETIRED), "{}", e);
 		}
+	}
+}
+
+/// Whether `txid` is a round whose forfeits the signer is asked for as soon
+/// as the node holds it in its mempool or a block
+/// ([`crate::store::Store::round_wakes_fill`]).
+async fn held_round(store: &Store, txid: &elements::Txid) -> Result<bool, crate::store::StoreError> {
+	use elements::hashes::Hash;
+	match store.round_by_txid(&txid.to_byte_array()).await? {
+		Some(r) => store.round_wakes_fill(r.round_id).await,
+		None => Ok(false),
 	}
 }

@@ -1,6 +1,7 @@
 //! Operator nonces, Arca scripts and the coins keyed by leaf id.
 
 use rand::RngCore;
+use tokio_postgres::GenericClient;
 
 use super::{array32, Store, StoreError};
 
@@ -154,7 +155,7 @@ pub struct LeafRow {
 	pub spent_by: Option<Vec<u8>>,
 }
 
-const LEAF_COLUMNS: &str = "leaf_id, kind::text, asset, value, owner_key, script_pubkey, hops, record, state::text, spent_by";
+pub(super) const LEAF_COLUMNS: &str = "leaf_id, kind::text, asset, value, owner_key, script_pubkey, hops, record, state::text, spent_by";
 
 pub(super) fn leaf_row(r: &tokio_postgres::Row) -> Result<LeafRow, StoreError> {
 	let value: i64 = r.get(3);
@@ -270,6 +271,18 @@ pub(super) async fn insert_coin(tx: &tokio_postgres::Transaction<'_>, coin: &New
 	}
 }
 
+/// Claims, in `t`, the owner keys of every leaf it will insert or bind,
+/// all at once in the keys' order (`leaf_served_claim_all`), before it
+/// claims any one of them by inserting: a transaction that claims several
+/// keys never waits on one while holding a later one, so no two wait on each
+/// other in a cycle.
+pub(crate) async fn claim_keys(t: &tokio_postgres::Transaction<'_>, keys: Vec<Vec<u8>>) -> Result<(), StoreError> {
+	if keys.len() > 1 {
+		t.execute("SELECT leaf_served_claim_all($1)", &[&keys]).await?;
+	}
+	Ok(())
+}
+
 impl Store {
 	/// A fresh operator nonce: 32 random bytes, recorded as issued before it
 	/// is returned, so it can be taken by one leaf and never handed out again.
@@ -323,6 +336,7 @@ impl Store {
 	pub async fn insert_coins(&self, coins: &[NewCoin]) -> Result<(), StoreError> {
 		let mut conn = self.conn().await?;
 		let tx = conn.transaction().await?;
+		claim_keys(&tx, coins.iter().map(|c| c.owner_key.to_vec()).collect()).await?;
 		for c in coins {
 			insert_coin(&tx, c).await?;
 		}
@@ -333,8 +347,7 @@ impl Store {
 	/// The coin with leaf id `leaf_id`.
 	pub async fn leaf(&self, leaf_id: &[u8; 32]) -> Result<Option<LeafRow>, StoreError> {
 		let conn = self.conn().await?;
-		let row = conn.query_opt(&format!("SELECT {} FROM leaf WHERE leaf_id = $1", LEAF_COLUMNS), &[&&leaf_id[..]]).await?;
-		row.as_ref().map(leaf_row).transpose()
+		leaf_on(&**conn, leaf_id).await
 	}
 
 	/// The coins owned by `key` (one that is not lost at most: a key owns one
@@ -392,4 +405,10 @@ impl Store {
 			Ok((kind, array32(r.get(1), "leaf id")?))
 		}).transpose()
 	}
+}
+
+/// [`Store::leaf`] on `conn`: a connection, or an open transaction.
+pub(crate) async fn leaf_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<Option<LeafRow>, StoreError> {
+	let row = conn.query_opt(&format!("SELECT {} FROM leaf WHERE leaf_id = $1", LEAF_COLUMNS), &[&&leaf_id[..]]).await?;
+	row.as_ref().map(leaf_row).transpose()
 }

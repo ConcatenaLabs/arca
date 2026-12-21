@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -163,10 +163,18 @@ async fn a_wallet_restored_from_its_mnemonic_ends_where_the_lost_one_was() {
 	p.rewrite(None);
 	println!("RS A's sync, the keeper down: participations {}", s["participations"]);
 	assert_eq!(coin_of(&a, &left[1])["state"], "forfeited");
-	// A board in a block, not final.
+	// A board in a block, not final; at anchor depth 0 its block, certified,
+	// is final at once.
 	let pending = a.ok(&["board", &xs, "1500000"])["leaf_id"].as_str().unwrap().to_string();
 	r.produce().await;
-	assert_eq!(coin_of(&a, &pending)["state"], "pending");
+	// At depth 0 the wallet calls it live once the operator has credited it,
+	// at the operator's next look at the chain: waited for.
+	let board_state = if r.anchor_depth() > 0 { "pending" } else { "live" };
+	if board_state == "live" {
+		r.synced().await;
+		r.wait("the operator to credit the board", || coin_of(&a, &pending)["state"] == "live").await;
+	}
+	assert_eq!(coin_of(&a, &pending)["state"], board_state);
 	let still = left[2].clone();
 	println!("RS A before the loss: paid from {}, change {}, batch leaf {}, board {}, forfeited {}, pending {}", &paid_from[..16], &change[..16],
 		&leaf[..16], &still[..16], &left[1][..16], &pending[..16]);
@@ -194,7 +202,7 @@ async fn a_wallet_restored_from_its_mnemonic_ends_where_the_lost_one_was() {
 	println!("RS coins differing (A | A2): {:?}", diff);
 	assert_eq!(by_id(&ca).len(), by_id(&before).len() + 1, "A holds the payment it read besides what it held");
 	for (id, want) in [(&paid_from, "spent"), (&change, "live"), (&left[0], "spent"), (&leaf, "live"), (&still, "live"), (&left[1], "forfeited"),
-		(&pending, "pending"), (&unread, "live")]
+		(&pending, board_state), (&unread, "live")]
 	{
 		assert_eq!(coin_of(&a2, id)["state"], want, "A2's coin {}", id);
 	}
@@ -1041,10 +1049,25 @@ async fn catch_up_due(r: &Running) {
 	r.synced().await;
 }
 
+/// What a sync of one store followed of another store of its mnemonic: the
+/// coins it gave up and the coins it took, by its mailbox read (a coin under
+/// a nonce the other store drew, such as its change, taken at once) and by
+/// its catch-up together.
+fn followed(s: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+	let ids = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|g| g["leaf_id"].as_str().map(String::from)).collect() };
+	let (mut gone, mut taken) = (BTreeSet::new(), BTreeSet::new());
+	for part in [&s["mailbox"]["from_other_stores"], &s["caught_up"]] {
+		gone.extend(ids(&part["given_elsewhere"]));
+		taken.extend(ids(&part["restored"]));
+	}
+	(gone, taken)
+}
+
 /// Two stores of one mnemonic, both kept, spending in turn: A pays B out of
 /// round; A2, restored from A's mnemonic before that, still shows what it
-/// held until its next sync catches up, then drops the coin A spent and
-/// takes A's change. A2 then offboards part of a coin to an address; A's next
+/// held until its next sync, whose mailbox read takes A's change at once
+/// (posted to the mailbox key both share) and drops the coin A spent, which
+/// the change's record spends, with no catch-up due. A2 then offboards part of a coin to an address; A's next
 /// sync drops that coin and takes A2's change. A pays again, and A2 follows.
 /// Each time both show the same coins and the same balance, and a third
 /// store restored from the mnemonic alone shows them too.
@@ -1065,20 +1088,18 @@ async fn two_stores_of_one_mnemonic_spending_in_turn_show_the_same_coins() {
 	let start = tree_balance(&a);
 	assert_eq!(tree_balance(&a2), start, "A2 restored holds what A holds");
 
-	// A spends. Until its next catch-up, A2 shows what it held: nothing is
-	// hidden while it has not looked.
+	// A spends. Until its next sync, A2 shows what it held: nothing is
+	// hidden while it has not looked. Its next sync's mailbox read takes A's
+	// change at once, and gives up the coin A spent, with no catch-up due.
 	let req_b = b.ok(&["receive"])["request"].as_str().unwrap().to_string();
 	let sent = a.ok(&["send", &req_b, "--amount", "600000", "--asset", &xs]);
 	let paid_from = sent["inputs"][0].as_str().unwrap().to_string();
 	b.ok(&["sync"]);
-	a2.ok(&["sync"]);
-	assert_eq!(tree_balance(&a2), start, "A2 has not caught up yet, and shows what it held");
-	catch_up_due(&r).await;
+	assert_eq!(tree_balance(&a2), start, "A2 has not looked yet, and shows what it held");
 	let s = a2.ok(&["sync"]);
-	println!("TS A2's catch-up after A's payment: {}", s["caught_up"]);
-	assert!(s["caught_up"]["error"].is_null(), "{}", s["caught_up"]);
-	let gone: Vec<&str> = s["caught_up"]["given_elsewhere"].as_array().unwrap().iter().filter_map(|g| g["leaf_id"].as_str()).collect();
-	assert_eq!(gone, vec![paid_from.as_str()], "A2 gives up the coin A spent: {}", s["caught_up"]);
+	println!("TS A2's sync after A's payment: mailbox {} | caught up {}", s["mailbox"]["from_other_stores"], s["caught_up"]);
+	assert!(s["caught_up"].is_null(), "no catch-up was due: {}", s["caught_up"]);
+	assert_eq!(followed(&s).0, BTreeSet::from([paid_from.clone()]), "A2 gives up the coin A spent: {}", s["mailbox"]);
 	a.ok(&["sync"]);
 	assert_eq!(live(&a2), live(&a), "the same coins after A's payment");
 	assert_eq!(tree_balance(&a2), tree_balance(&a), "the same balance after A's payment");
@@ -1114,9 +1135,9 @@ async fn two_stores_of_one_mnemonic_spending_in_turn_show_the_same_coins() {
 	assert!(s["caught_up"]["error"].is_null(), "{}", s["caught_up"]);
 	// The offboard's round spends the board A2 gave up (its forfeit, published from the board): A's
 	// re-check at the start of the sync finds the board spent and catches up at once, or the sync's
-	// own catch-up does.
+	// own mailbox read or catch-up does.
 	let early = s["recheck"]["changes"].as_array().is_some_and(|c| c.iter().any(|x| x["caught_up"] == true));
-	assert!(early || s["caught_up"]["given_elsewhere"].as_array().is_some_and(|g| !g.is_empty()),
+	assert!(early || !followed(&s).0.is_empty(),
 		"A gives up the coin A2 offboarded: {} {}", s["recheck"], s["caught_up"]);
 	a2.ok(&["sync"]);
 	assert_eq!(live(&a), live(&a2), "the same coins after A2's offboard");
@@ -1141,6 +1162,143 @@ async fn two_stores_of_one_mnemonic_spending_in_turn_show_the_same_coins() {
 	assert_eq!(live(&a3), live(&a), "a store restored now holds what both hold");
 	assert_eq!(tree_balance(&a3), tree_balance(&a), "and shows the same balance");
 	println!("TS the end: A {} | A2 {} | A3 {}", tree_balance(&a), tree_balance(&a2), tree_balance(&a3));
+	for w in [&a, &a2, &a3, &b] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
+}
+
+/// The mailbox read's coins, by id, that came from another store's request.
+fn from_another_store(mb: &Value) -> BTreeMap<String, Value> {
+	mb["accepted"].as_array().unwrap().iter().filter(|c| c["from"] == "another store")
+		.map(|c| (c["leaf_id"].as_str().unwrap().to_string(), c.clone())).collect()
+}
+
+/// The coin a payment made for its payee: its output the payer did not keep.
+fn paid_leaf(sent: &Value) -> String {
+	sent["transfer"]["outputs"].as_array().unwrap().iter().map(|o| o.as_str().unwrap().to_string())
+		.find(|o| !sent["transfer"]["kept"].as_array().unwrap().iter().any(|k| k["leaf_id"] == o.as_str())).expect("the payee's coin")
+}
+
+/// A JSON object encoded as the wallet encodes requests.
+fn encode(prefix: &str, v: &Value) -> String {
+	format!("{}{}", prefix, v.to_string().as_bytes().iter().map(|b| format!("{:02x}", b)).collect::<String>())
+}
+
+/// Two stores of one mnemonic each hand out a receive request and both are
+/// paid (arca #972): each store's mailbox read takes the coin paid to the
+/// other's request at once, as a coin from another store, with no catch-up
+/// (A2 was restored a moment before, so its next one is ten minutes away),
+/// and both show the same coins. The request is single use: the operator
+/// refuses a second payment to it, and after the ten minutes the catch-ups
+/// take nothing more, so no coin is counted twice. A coin paid to A's
+/// request that A took and spent before A2 read its mailbox is taken by A2
+/// and given up at once, counted nowhere. A coin of another mnemonic posted
+/// to A2's mailbox is still refused as a key it never drew. From an
+/// operator that reads no leaves by id, the coin is refused as before, and
+/// the next sync catches up at once, past the ten minutes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_payment_to_a_code_another_store_drew_is_taken_at_once() {
+	let mut r = Running::start_kept(1, None).await;
+	let (url, node) = (r.url(), r.node_url());
+	let x = r.x;
+	let xs = x.to_string();
+	let (a, a2, a3, b) = (Arca::new("PSA"), Arca::new("PSA2"), Arca::new("PSA3"), Arca::new("PSB"));
+	boarded(&mut r, &a, &url, &[]).await;
+	boarded(&mut r, &b, &url, &[(x, 3_000_000)]).await;
+	let mnemonic = std::fs::read_to_string(a.dir.join("mnemonic")).unwrap().trim().to_string();
+	let mut args = create_args(&url, &node);
+	args.extend(["--mnemonic", &mnemonic]);
+	let made = a2.ok(&args);
+	assert!(made["restore"]["error"].is_null(), "{}", made["restore"]);
+	let caught_up = |w: &Arca| w.ok(&["sync"])["caught_up"].clone();
+
+	// A coin A takes and spends before A2 reads its mailbox: A2 takes it and
+	// gives it up at once, as A spent it.
+	let req_a = a.ok(&["receive"])["request"].as_str().unwrap().to_string();
+	let spent = paid_leaf(&b.ok(&["send", &req_a, "--amount", "300000", "--asset", &xs]));
+	assert_eq!(a.ok(&["mailbox"])["accepted"][0]["leaf_id"], spent.as_str());
+	let req_b = b.ok(&["receive"])["request"].as_str().unwrap().to_string();
+	let back = pay_whole(&a, &req_b, &xs, 300_000);
+	assert_eq!(back["inputs"][0], spent.as_str(), "A pays the coin it took whole: {}", back);
+	let mb = a2.ok(&["mailbox"]);
+	println!("PS A2's mailbox, the coin A spent: {}", mb);
+	assert!(mb["refused"].as_array().unwrap().is_empty(), "nothing refused: {}", mb);
+	assert!(!mb["accepted"].as_array().unwrap().iter().any(|c| c["leaf_id"] == spent.as_str()), "the coin A spent is not counted: {}", mb);
+	assert_eq!(mb["from_other_stores"]["restored"][0]["leaf_id"], spent.as_str(), "{}", mb);
+	assert_eq!(coin_of(&a2, &spent)["state"], "spent", "A2 holds it spent, as A does: {}", coin_of(&a2, &spent));
+	assert!(live(&a2).is_empty() && live(&a).is_empty(), "neither store counts it: A2 {:?}, A {:?}", live(&a2), live(&a));
+
+	// Each store hands out a request, and B pays both.
+	let req_a = a.ok(&["receive"])["request"].as_str().unwrap().to_string();
+	let req_a2 = a2.ok(&["receive"])["request"].as_str().unwrap().to_string();
+	let to_a = paid_leaf(&b.ok(&["send", &req_a, "--amount", "200000", "--asset", &xs]));
+	let to_a2 = paid_leaf(&b.ok(&["send", &req_a2, "--amount", "100000", "--asset", &xs]));
+	// The request is single use: the operator refuses a second leaf under its key.
+	b.refused(&["send", &req_a, "--amount", "200000", "--asset", &xs], "key_reused");
+	let mb = a2.ok(&["mailbox"]);
+	println!("PS A2's mailbox: {}", mb);
+	assert!(mb["refused"].as_array().unwrap().is_empty(), "nothing refused: {}", mb);
+	let taken = from_another_store(&mb);
+	assert_eq!(taken.keys().collect::<Vec<_>>(), vec![&to_a], "A2 takes the coin paid to A's request at once: {}", mb);
+	assert_eq!((taken[&to_a]["asset"].as_str().unwrap(), taken[&to_a]["value"].as_str().unwrap(), taken[&to_a]["state"].as_str().unwrap()),
+		(xs.as_str(), "200000", "live"), "{}", mb);
+	assert!(mb["accepted"].as_array().unwrap().iter().any(|c| c["leaf_id"] == to_a2.as_str() && c["from"] == "mailbox"),
+		"and its own as ever: {}", mb);
+	let mb = a.ok(&["mailbox"]);
+	println!("PS A's mailbox: {}", mb);
+	assert!(mb["refused"].as_array().unwrap().is_empty(), "nothing refused: {}", mb);
+	assert_eq!(from_another_store(&mb).keys().collect::<Vec<_>>(), vec![&to_a2], "A takes the coin paid to A2's request at once: {}", mb);
+	assert_eq!(live(&a), live(&a2), "both stores hold the same coins, with no catch-up");
+	assert_eq!(live(&a).len(), 2, "the two coins paid: {:?}", live(&a));
+	assert_eq!(tree_balance(&a), tree_balance(&a2), "and show the same balance");
+	assert!(caught_up(&a2).is_null(), "A2's catch-up is not due yet: the coins came from the mailbox read alone");
+
+	// Read again, and caught up after ten minutes: nothing more, nothing twice.
+	assert_eq!(a2.ok(&["mailbox"])["accepted"], json!([]), "a mailbox read again holds nothing new");
+	let before = (live(&a), tree_balance(&a));
+	catch_up_due(&r).await;
+	for w in [&a, &a2] {
+		let c = caught_up(w);
+		println!("PS {}'s catch-up: {}", w.name, c);
+		assert!(c["error"].is_null() && !c.is_null(), "{}", c);
+		assert_eq!(c["restored"], json!([]), "the catch-up takes nothing the mailbox took: {}", c);
+	}
+	assert_eq!((live(&a), tree_balance(&a)), before, "A unchanged by its catch-up");
+	assert_eq!((live(&a2), tree_balance(&a2)), before, "A2 the same");
+
+	// A coin of another mnemonic, posted to A2's mailbox: still refused.
+	let a2_mailbox = a2.ok(&["info"])["mailbox_key"].as_str().unwrap().to_string();
+	let mut forged = b.ok(&["receive"])["details"].clone();
+	forged["mailbox"] = json!(a2_mailbox);
+	b.ok(&["send", &encode("arca:", &forged), "--amount", "150000", "--asset", &xs]);
+	let mb = a2.ok(&["mailbox"]);
+	println!("PS A2's mailbox, another mnemonic's coin: {}", mb);
+	assert!(mb["refused"][0]["reason"].as_str().unwrap().contains("which this wallet never drew"), "{}", mb);
+	assert!(mb["from_other_stores"].is_null() && mb["accepted"] == json!([]), "nothing taken, nothing asked: {}", mb);
+	assert_eq!(live(&a2), before.0, "nothing counted");
+
+	// An operator that reads no leaves by id: refused as before, and the
+	// next sync catches up at once.
+	let p = Proxy::start(&url);
+	p.rewrite(Some(Arc::new(|path: &str, _: &Value, status: u16, v: &mut Value| {
+		if status == 200 && path == "/v1/info" {
+			v["leaf_data"] = json!({"page": 0, "held": 0, "leaf_ids": 0, "epoch": ""});
+		}
+		None
+	})));
+	let mut args3 = create_args(&p.url, &node);
+	args3.extend(["--mnemonic", &mnemonic]);
+	let made = a3.ok(&args3);
+	assert!(made["restore"]["error"].is_null(), "{}", made["restore"]);
+	assert!(caught_up(&a3).is_null(), "A3's catch-up is not due after its restore");
+	let req_a = a.ok(&["receive"])["request"].as_str().unwrap().to_string();
+	let to_a = paid_leaf(&b.ok(&["send", &req_a, "--amount", "120000", "--asset", &xs]));
+	let mb = a3.ok(&["mailbox"]);
+	println!("PS A3's mailbox, no leaves by id: {}", mb);
+	assert!(mb["refused"][0]["reason"].as_str().unwrap().contains("the next sync catches up at once"), "{}", mb);
+	let c = caught_up(&a3);
+	println!("PS A3's sync: {}", c);
+	assert!(c["restored"].as_array().unwrap().iter().any(|v| v["leaf_id"] == to_a.as_str()), "taken by the catch-up at once: {}", c);
 	for w in [&a, &a2, &a3, &b] {
 		let _ = std::fs::remove_dir_all(&w.dir);
 	}
@@ -1302,10 +1460,9 @@ async fn a_long_history_is_restored_after_the_balance() {
 	b.ok(&["sync"]);
 	catch_up_due(&r).await;
 	let s = a2.ok(&["sync"]);
-	println!("LH A2's sync: caught up {} | history {}", s["caught_up"], s["history"]);
+	println!("LH A2's sync: mailbox {} | caught up {} | history {}", s["mailbox"]["from_other_stores"], s["caught_up"], s["history"]);
 	assert!(s["caught_up"]["error"].is_null(), "{}", s["caught_up"]);
-	let gone: Vec<&str> = s["caught_up"]["given_elsewhere"].as_array().unwrap().iter().filter_map(|g| g["leaf_id"].as_str()).collect();
-	assert_eq!(gone, vec![held[0].as_str()], "A2 gives up the coin A spent: {}", s["caught_up"]);
+	assert_eq!(followed(&s).0, BTreeSet::from([held[0].clone()]), "A2 gives up the coin A spent: {} {}", s["mailbox"], s["caught_up"]);
 	assert!(s["history"]["checked"].as_u64().unwrap() >= 1, "{}", s["history"]);
 	let mut left = s["history"]["left"].as_u64().unwrap();
 	a.ok(&["sync"]);
@@ -1689,4 +1846,766 @@ async fn a_restore_reads_each_block_once_whatever_the_coins_resting_on_a_spent_b
 	for w in ws.iter().chain([&rw, &rw2]) {
 		let _ = std::fs::remove_dir_all(&w.dir);
 	}
+}
+
+/// A restore's history keeps no ask waiting (web wallet #694): a program that
+/// answers a person from the wallet runs the history in slices while nobody
+/// asks, so an ask waits for one slice at most; and `sync` carries a slice of
+/// about a second, never a whole step. A pays B forty-five times out of round
+/// with a refresh after every four, as in `a_long_history_is_restored_after_the_balance`;
+/// A2 is restored from A's mnemonic, and then reaches the operator over a far
+/// link (each call waits 150 ms, about a browser's round trip to the
+/// testnet's operator). A2's sync takes one slice of its history, and every
+/// `restore-history --budget-ms 500` after it one more, until none is left:
+/// none runs much past its budget, whatever it costs to check a coin. The
+/// history done, A2's coins and birthday are A's, and those of A3, restored
+/// with every coin checked before its restore returned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_history_in_slices_keeps_no_ask_waiting() {
+	use std::time::Duration;
+	let mut r = Running::start_kept(1, None).await;
+	let (url, node) = (r.url(), r.node_url());
+	let x = r.x;
+	let xs = x.to_string();
+	let (a, a2, b) = (Arca::new("HSA"), Arca::new("HSA2"), Arca::new("HSB"));
+	boarded(&mut r, &a, &url, &[(x, 3_000_000)]).await;
+	boarded(&mut r, &b, &url, &[(x, 1_000_000)]).await;
+	let board_tx = a.ok(&["boards"])[0]["server"]["txid"].as_str().unwrap().to_string();
+	for k in 0..45 {
+		if k > 0 && k % 4 == 0 {
+			let coin: Vec<String> = live(&a).into_keys().collect();
+			a.ok(&["participate", "--leaf", &coin[0], "--max-fee-ppm", "1000000"]);
+			final_round(&r).await;
+			a.ok(&["sync"]);
+		}
+		let req_b = b.ok(&["receive"])["request"].as_str().unwrap().to_string();
+		a.ok(&["send", &req_b, "--amount", "20000", "--asset", &xs]);
+	}
+	b.ok(&["sync"]);
+	a.ok(&["sync"]);
+
+	let p = Proxy::start(&url);
+	let mnemonic = std::fs::read_to_string(a.dir.join("mnemonic")).unwrap().trim().to_string();
+	let mut args = create_args(&p.url, &node);
+	args.extend(["--mnemonic", &mnemonic]);
+	let made = a2.ok(&args);
+	let restore = &made["restore"];
+	assert!(restore["error"].is_null(), "{}", restore);
+	let mut left = restore["history"]["left"].as_u64().unwrap();
+	println!("HS A2's restore: served {} | history left {}", restore["served"], left);
+	assert!(left > 40, "a long history: {}", restore["history"]);
+	p.delay(Duration::from_millis(150));
+
+	// The sync's slice: about a second, then the coin it was checking.
+	const SLICE_BOUND_MS: u64 = 2_000;
+	// What a slice spends besides its coins: settling the coins held another
+	// way first, and the records' and the birthday's pass after.
+	let fixed_part = |h: &Value| h["parts"]["settle"].as_u64().unwrap() + h["parts"]["after"].as_u64().unwrap();
+	let s = a2.ok(&["sync"]);
+	let step = &s["cost_by_step"]["history"];
+	println!("HS A2's sync over the far link: {} ms in all; its history slice {} ms, checked {}, left {}, parts {}", s["cost_by_step"].as_object()
+		.map(|o| o.values().filter_map(|v| v["ms"].as_u64()).sum::<u64>()).unwrap_or(0), step["ms"], s["history"]["checked"], s["history"]["left"],
+		s["history"]["parts"]);
+	assert!(s["history"]["checked"].as_u64().unwrap() >= 1, "{}", s["history"]);
+	assert!(std::env::var_os("HS_MEASURE").is_some() || step["ms"].as_u64().unwrap() <= SLICE_BOUND_MS || s["history"]["checked"] == 1,
+		"the sync's history slice held the wallet {} ms over {} coins", step["ms"], s["history"]["checked"]);
+	assert!(std::env::var_os("HS_MEASURE").is_some() || fixed_part(&s["history"]) <= SLICE_BOUND_MS,
+		"the fixed part of the sync's history slice held the wallet {} ms: {}", fixed_part(&s["history"]), s["history"]["parts"]);
+	left = s["history"]["left"].as_u64().unwrap();
+
+	// Slices of half a second, as a page runs them while nobody asks.
+	let (mut slices, mut longest, mut checked_all) = (0, 0u64, 0u64);
+	while left > 0 {
+		let t = std::time::Instant::now();
+		let slice = a2.ok(&["restore-history", "--budget-ms", "500"]);
+		let whole = t.elapsed().as_millis() as u64;
+		let ms = slice["ms"].as_u64().expect("a slice says how long it ran");
+		println!("HS slice {}: {} ms ({} ms with the command's start), checked {}, left {}, parts {}", slices, ms, whole, slice["checked"],
+			slice["left"], slice["parts"]);
+		assert!(slice["checked"].as_u64().unwrap() >= 1 || slice["waiting_for_the_chain"].as_u64().unwrap_or(0) > 0, "{}", slice);
+		// A slice runs past its bound only by the one coin it checks: it takes
+		// no second coin once its time is spent, whatever this machine's load
+		// makes a coin cost.
+		if std::env::var_os("HS_MEASURE").is_none() {
+			assert!(ms <= SLICE_BOUND_MS || slice["checked"] == 1, "a slice of 500 ms held the wallet {} ms over {} coins", ms, slice["checked"]);
+			// And the slice's own part, before and after its coins, stays
+			// within the bound whatever a coin costs: a pass over every coin
+			// held in each slice would show here.
+			assert!(fixed_part(&slice) <= SLICE_BOUND_MS, "the fixed part of a slice held the wallet {} ms: {}", fixed_part(&slice), slice["parts"]);
+		}
+		longest = longest.max(ms);
+		checked_all += slice["checked"].as_u64().unwrap();
+		left = slice["left"].as_u64().unwrap();
+		slices += 1;
+		assert!(slices < 200, "the history ends");
+	}
+	println!("HS {} slices, the longest {} ms, {} coins checked", slices, longest, checked_all);
+	p.delay(Duration::ZERO);
+	assert!(a2.ok(&["balance"])["history"].is_null(), "the history is whole");
+	a2.ok(&["sync"]);
+	a.ok(&["sync"]);
+	let diff = differences(&a.ok(&["coins"]), &a2.ok(&["coins"]));
+	assert!(diff.is_empty(), "A2's coins are A's: {:?}", diff);
+	assert_eq!(tree_balance(&a2), tree_balance(&a));
+	assert_eq!(birthday(&a2), block_height(&r, &board_tx), "the birthday is the board's block");
+
+	let a3 = Arca::new("HSA3");
+	let mut args = create_args(&url, &node);
+	args.extend(["--mnemonic", &mnemonic, "--restore-at-once"]);
+	let made3 = a3.ok(&args);
+	assert!(made3["restore"]["error"].is_null(), "{}", made3["restore"]);
+	a2.ok(&["sync"]);
+	a3.ok(&["sync"]);
+	let diff = differences(&a3.ok(&["coins"]), &a2.ok(&["coins"]));
+	assert!(diff.is_empty(), "A2's coins, its history taken in slices, are A3's, taken at once: {:?}", diff);
+	assert_eq!(birthday(&a2), birthday(&a3));
+	for w in [&a, &a2, &a3, &b] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
+}
+
+/// The refreshes of a wallet's participations, each named by the start of
+/// its id with its state.
+fn states(w: &Arca) -> Vec<String> {
+	w.ok(&["participations"]).as_array().unwrap().iter()
+		.map(|p| format!("{}:{}", p["participation"].as_str().unwrap_or("?").chars().take(8).collect::<String>(), p["state"])).collect()
+}
+
+/// The participations of a wallet left half restored: in their forfeit step.
+fn half_restored(w: &Arca) -> Vec<Value> {
+	w.ok(&["participations"]).as_array().unwrap().iter().filter(|p| matches!(p["state"].as_str(), Some("forfeiting" | "issued"))).cloned().collect()
+}
+
+/// The new leaves of every participation a sync answers as released.
+fn released_leaves(s: &Value) -> Vec<String> {
+	s["participations"].as_array().unwrap().iter().filter(|p| p["state"] == "released")
+		.flat_map(|p| p["new_leaves"].as_array().cloned().unwrap_or_default()).map(|l| l["leaf_id"].as_str().unwrap().to_string()).collect()
+}
+
+/// A wallet whose history chains its refreshes, read back a coin a step:
+/// six boards refreshed one by one, their leaves in pairs, two of those
+/// together and the third alone, then one more link. Restored from the
+/// mnemonic, the history is taken a coin or two a step (every answer of the
+/// operator slowed, each step's budget a millisecond), with a sync after
+/// each step. Taking a coin completes the refresh it was given up in, whose
+/// new leaves, recovered from the published tree, are themselves coins of
+/// the history given up later: each is settled as given up in the same step.
+/// After every step a sync runs no forfeit step again, no participation is
+/// left in its forfeit step, and the balance is the lost wallet's: no spent
+/// coin is counted live (arca #879, #882, and the review of #885).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chained_history_read_a_coin_a_step_counts_no_spent_coin() {
+	let mut r = Running::start().await;
+	let x = r.x;
+	let a = Arca::new("CH1");
+	let url = r.url();
+	let b = boarded(&mut r, &a, &url, &[(x, 2_000_000); 6]).await;
+	// Round 1: each board alone.
+	for l in &b {
+		a.ok(&["participate", "--leaf", l]);
+	}
+	final_round(&r).await;
+	let n1 = released_leaves(&a.ok(&["sync"]));
+	assert_eq!(n1.len(), 6, "round 1");
+	// Round 2: pairs.
+	for p in n1.chunks(2) {
+		a.ok(&["participate", "--leaf", &p[0], "--leaf", &p[1]]);
+	}
+	final_round(&r).await;
+	let n2 = released_leaves(&a.ok(&["sync"]));
+	assert_eq!(n2.len(), 3, "round 2");
+	// Round 3: two of them together, the third alone.
+	a.ok(&["participate", "--leaf", &n2[0], "--leaf", &n2[1]]);
+	a.ok(&["participate", "--leaf", &n2[2]]);
+	final_round(&r).await;
+	let n3 = released_leaves(&a.ok(&["sync"]));
+	assert_eq!(n3.len(), 2, "round 3");
+	// Round 4: one more link.
+	a.ok(&["participate", "--leaf", &n3[0]]);
+	final_round(&r).await;
+	let n4 = released_leaves(&a.ok(&["sync"]));
+	assert_eq!(n4.len(), 1, "round 4");
+	let lost = a.ok(&["balance"]);
+	println!("CH1 the lost wallet: {}", lost["held"]);
+
+	let proxy = Proxy::start(&r.url());
+	let w = Arca::new("CH2");
+	let mnemonic = std::fs::read_to_string(a.dir.join("mnemonic")).unwrap();
+	let node = r.node_url();
+	let mut args = create_args(&proxy.url, &node);
+	args.extend(["--mnemonic", mnemonic.trim()]);
+	proxy.delay(std::time::Duration::from_millis(400));
+	w.ok(&args);
+	let mut bad = vec![];
+	let h = half_restored(&w);
+	println!("CH2 after the restore: half restored {} | states {:?} | balance {}", h.len(), states(&w), w.ok(&["balance"])["held"]);
+	if !h.is_empty() {
+		bad.push(format!("after the restore: half restored {:?}", h));
+	}
+	let mut steps = 0;
+	loop {
+		let hs = w.ok(&["restore-history", "--budget-ms", "1"]);
+		steps += 1;
+		let hh = half_restored(&w);
+		// A sync right after the step (it runs no re-check on start, as a
+		// program that keeps the wallet open runs none between its syncs).
+		let before = proxy.count("/v1/forfeit_leaves");
+		let s = w.ok(&["sync"]);
+		let after = proxy.count("/v1/forfeit_leaves");
+		let bal = w.ok(&["balance"])["held"].clone();
+		println!("CH2 step {}: checked {} left {} | half restored before the sync {} | forfeit_leaves {}->{} | balance {} | states {:?}", steps,
+			hs["checked"], hs["left"], hh.len(), before, after, bal, states(&w));
+		if !hh.is_empty() {
+			bad.push(format!("step {}: half restored {:?}", steps, hh.iter().map(|p| p["participation"].clone()).collect::<Vec<_>>()));
+		}
+		if after > before {
+			bad.push(format!("step {}: a forfeit step ran again: {}", steps, s["participations"]));
+		}
+		if bal != lost["held"] {
+			bad.push(format!("step {}: balance {} against the lost wallet's {}", steps, bal, lost["held"]));
+		}
+		if hs.is_null() || hs["left"] == 0 || steps > 30 {
+			break;
+		}
+	}
+	proxy.delay(std::time::Duration::ZERO);
+	for (n, x) in [("lost", &a), ("restored", &w)] {
+		for c in x.ok(&["coins"]).as_array().unwrap() {
+			if c["state"] != "spent" {
+				println!("CH coins {} {} {} {} {} {}", n, c["leaf_id"].as_str().unwrap_or("").chars().take(12).collect::<String>(), c["kind"], c["value"],
+					c["state"], c["note"]);
+			}
+		}
+	}
+	for x in [&a, &w] {
+		let _ = std::fs::remove_dir_all(&x.dir);
+	}
+	assert!(bad.is_empty(), "{:#?}", bad);
+}
+
+/// A refresh of two coins, released; restored through an operator that
+/// serves the wallet's own forfeit with one coin and none with the other,
+/// each way round. The refresh is finished: no sync runs its forfeit step
+/// again, the coin without its own forfeit is held as given (`handed`), not
+/// spent on the operator's word, and the balance is the lost wallet's
+/// (arca #886).
+#[tokio::test(flavor = "multi_thread")]
+async fn one_coins_forfeit_withheld_at_restore_is_neither_forfeited_again_nor_spent() {
+	let mut r = Running::start().await;
+	let x = r.x;
+	let a = Arca::new("FW1");
+	let url = r.url();
+	let b = boarded(&mut r, &a, &url, &[(x, 2_000_000), (x, 2_000_000)]).await;
+	a.ok(&["participate", "--leaf", &b[0], "--leaf", &b[1]]);
+	final_round(&r).await;
+	let n = released_leaves(&a.ok(&["sync"]));
+	assert_eq!(n.len(), 1);
+	let lost = a.ok(&["balance"]);
+	let mnemonic = std::fs::read_to_string(a.dir.join("mnemonic")).unwrap();
+	let node = r.node_url();
+	let mut bad = vec![];
+	for (strip, kept) in [(b[0].clone(), b[1].clone()), (b[1].clone(), b[0].clone())] {
+		let proxy = Proxy::start(&r.url());
+		let s2 = strip.clone();
+		proxy.rewrite(Some(Arc::new(move |path: &str, _: &Value, status: u16, v: &mut Value| {
+			if path == "/v1/leaf_data" && status == 200 {
+				for l in v["leaves"].as_array_mut().into_iter().flatten() {
+					if l["leaf_id"].as_str() != Some(s2.as_str()) {
+						continue;
+					}
+					for g in l["given"].as_array_mut().into_iter().flatten() {
+						if g["participation"].is_object() {
+							g["participation"]["forfeits"] = json!([]);
+						}
+					}
+				}
+			}
+			None
+		})));
+		let w = Arca::new(&format!("FW{}", &strip[..6]));
+		let mut args = create_args(&proxy.url, &node);
+		args.extend(["--mnemonic", mnemonic.trim()]);
+		w.ok(&args);
+		for _ in 0..3 {
+			w.ok(&["sync"]);
+		}
+		let (sc, kc, nc) = (coin_of(&w, &strip), coin_of(&w, &kept), coin_of(&w, &n[0]));
+		println!("FW strip {}: forfeit_leaves {} | stripped {} | kept {} | new {} | balance {} | states {:?}", &strip[..8],
+			proxy.count("/v1/forfeit_leaves"), sc["state"], kc["state"], nc["state"], w.ok(&["balance"])["held"], states(&w));
+		if proxy.count("/v1/forfeit_leaves") != 0 {
+			bad.push(format!("strip {}: a forfeit step ran again", &strip[..8]));
+		}
+		if sc["state"] != "handed" {
+			bad.push(format!("strip {}: the coin without its own forfeit is {}", &strip[..8], sc["state"]));
+		}
+		if kc["state"] != "spent" || nc["state"] != "live" || w.ok(&["balance"])["held"] != lost["held"] {
+			bad.push(format!("strip {}: kept {} new {} balance {}", &strip[..8], kc["state"], nc["state"], w.ok(&["balance"])["held"]));
+		}
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
+	let _ = std::fs::remove_dir_all(&a.dir);
+	assert!(bad.is_empty(), "{:#?}", bad);
+}
+
+/// What one `sync` of a wallet behind proxy `p` asked of the operator to
+/// catch up: `leaf_data` calls, the leaves their answers carried, the held
+/// coins and leaves by id they asked about, with the sync's `catch up` step.
+fn catch_up_reads(p: &Proxy, w: &Arca) -> Value {
+	let from = p.calls().len();
+	let s = w.ok(&["sync"]);
+	let calls = p.calls();
+	let new = &calls[from..];
+	// The catch-up's reads; not the mailbox read's ask for the leaves it was
+	// paid under another store's nonces (one leaf past the cursor, by id).
+	let by_id = |q: &Value| q["limit"] == 1 && q["leaf_ids"].as_array().is_some_and(|a| !a.is_empty());
+	let data: Vec<&(String, Value, u16, Value)> = new.iter().filter(|c| c.0 == "/v1/leaf_data" && !by_id(&c.1)).collect();
+	let leaves: usize = data.iter().map(|c| c.3["leaves"].as_array().map_or(0, |a| a.len())).sum();
+	let count = |f: &str| -> usize { data.iter().map(|c| c.1[f].as_array().map_or(0, |a| a.len())).sum() };
+	json!({"leaf_data": data.len(), "leaves": leaves, "held": count("held"), "leaf_ids": count("leaf_ids"),
+		"step": s["cost_by_step"]["catch up"], "caught_up": s["caught_up"], "sync": s})
+}
+
+/// Prints what `sync` answer `s` of wallet `w` spent on its participations:
+/// how many it moved, in how many milliseconds, and how many trees it read
+/// of the operator, which is once a round's batch in a call of `sync`, not
+/// once each of the round's participations (arca #946: that held one
+/// `sync` of a wallet of a thousand coins for minutes).
+fn participations_cost(w: &Arca, s: &Value) {
+	let c = &s["cost_by_step"]["participations"];
+	println!("{} sync: {} participation(s) moved in {} ms, {} tree read(s) of the operator in {} ms", w.name,
+		s["participations"].as_array().map_or(0, |a| a.len()), c["ms"], c["operator_calls"]["tree"][0], c["operator_calls"]["tree"][1]);
+}
+
+/// Has each wallet of `ws` give up each of its live coins in a
+/// participation of its own, cut into fifteen leaves (fourteen of its
+/// `piece` atoms and the rest), and builds the round, made final.
+async fn split_each(r: &Running, ws: &[(&Arca, u64)]) {
+	for (w, piece) in ws {
+		let coins: Vec<String> = live(w).into_keys().collect();
+		for c in &coins {
+			w.ok(&["participate", "--leaf", c, "--piece", &piece.to_string(), "--pieces", "14", "--max-fee-ppm", "1000000"]);
+		}
+	}
+	every_round(r).await;
+	for (w, _) in ws {
+		let s = w.ok(&["sync"]);
+		participations_cost(w, &s);
+	}
+}
+
+/// Builds every round that waits, each made final.
+async fn every_round(r: &Running) {
+	let (built, failed) = r.server.rounds.run_rounds().await.unwrap();
+	assert!(!built.is_empty() && failed.is_empty(), "{} built, failed: {:?}", built.len(), failed);
+	r.produce().await;
+	r.bury().await;
+	for b in &built {
+		r.round_state(&b.tx.txid(), RoundState::Final).await;
+	}
+}
+
+/// Has each wallet of `ws` give up every live coin in the next round,
+/// merged sixteen to a leaf.
+async fn merge_all(r: &Running, ws: &[&Arca]) {
+	for w in ws {
+		w.ok(&["participate", "--max-fee-ppm", "1000000"]);
+	}
+	every_round(r).await;
+	for w in ws {
+		let s = w.ok(&["sync"]);
+		participations_cost(w, &s);
+	}
+}
+
+/// A wallet's catch-up between the stores of its mnemonic reads what changed
+/// since the last one, not its whole history (arca #623). Two wallets'
+/// coins are split and merged back through rounds, so the leaves the
+/// operator serves to one's mailbox key are a few, and to the other's
+/// thousands, while each holds one coin; then each catches up twice, ten
+/// minutes apart, nothing done between. The second catch-up's reads of the
+/// operator are the same at either length of history.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catch_up_reads_what_changed_not_the_whole_history() {
+	let mut r = Running::start_kept(1, None).await;
+	let url = r.url();
+	let x = r.x;
+	let p = Proxy::start(&url);
+	let (short, long) = (Arca::new("CUS"), Arca::new("CUL"));
+	// Where the time goes, in the log: a test that held the job for half an
+	// hour, and seemed in its log to hang, did so in its merges (arca #946).
+	let started = std::time::Instant::now();
+	let phase = |what: &str| println!("CU {} at {} s", what, started.elapsed().as_secs());
+	boarded(&mut r, &short, &p.url, &[(x, 40_000_000)]).await;
+	boarded(&mut r, &long, &p.url, &[(x, 40_000_000)]).await;
+	// The operator pays every round's batch from its own coins.
+	r.fund_server(x, 2_000_000_000).await;
+	r.produce().await;
+	r.synced().await;
+	// A short history: a board split into fifteen and merged back. A long
+	// one: split three times over (1, 15, 225, 3375 coins) and merged back
+	// to one.
+	split_each(&r, &[(&short, 1_500_000), (&long, 1_500_000)]).await;
+	merge_all(&r, &[&short]).await;
+	split_each(&r, &[(&long, 80_000)]).await;
+	split_each(&r, &[(&long, 4_000)]).await;
+	println!("CU live coins after the splits: {}", live(&long).len());
+	phase("the splits done");
+	// A round takes so many leaves at most: merged until one coin is left.
+	for _ in 0..12 {
+		if live(&long).len() <= 1 {
+			break;
+		}
+		merge_all(&r, &[&long]).await;
+	}
+	assert_eq!(live(&long).len(), 1, "the long history ends with one coin");
+	println!("CU live coins after the merges: short {}, long {}", live(&short).len(), live(&long).len());
+	phase("the merges done");
+	let mut seconds = vec![];
+	for (name, w) in [("short", &short), ("long", &long)] {
+		// The first catch-up reads everything made since the cursor the wallet
+		// reached while its history was made, about a second of it a sync,
+		// each sync reading on: it runs until it says no more.
+		catch_up_due(&r).await;
+		let mut first = catch_up_reads(&p, w);
+		let mut syncs = 1;
+		while first["caught_up"]["more"] == true {
+			first = catch_up_reads(&p, w);
+			syncs += 1;
+			assert!(syncs < 100, "the first catch-up ends");
+		}
+		println!("CU {} history: the first catch-up took {} syncs", name, syncs);
+		catch_up_due(&r).await;
+		let second = catch_up_reads(&p, w);
+		println!("CU {} history: {} coins held or once held; first catch-up {}; second {}", name, w.ok(&["coins"]).as_array().unwrap().len(),
+			first, second);
+		seconds.push(second);
+	}
+	phase("both catch-ups done");
+	let (s, l) = (&seconds[0], &seconds[1]);
+	assert!(l["caught_up"]["error"].is_null(), "{}", l["caught_up"]);
+	assert!(std::env::var_os("CU_MEASURE").is_some() || l["leaves"].as_u64() <= s["leaves"].as_u64().map(|v| v + 2),
+		"the second catch-up read {} leaves at a long history, {} at a short one", l["leaves"], s["leaves"]);
+	assert!(std::env::var_os("CU_MEASURE").is_some() || l["leaf_data"].as_u64() <= s["leaf_data"].as_u64(),
+		"the second catch-up made {} leaf_data calls at a long history, {} at a short one", l["leaf_data"], s["leaf_data"]);
+
+	// From an operator without reads past a settled cursor, over a far link
+	// (each call waits 150 ms, about a browser's round trip to the testnet's
+	// operator), the long history is read every page from the first, as a
+	// restore reads it: about a second of it a sync, every sync reading on
+	// where the last stopped, until it is read to the end.
+	p.rewrite(Some(Arc::new(|path: &str, _: &Value, status: u16, v: &mut Value| {
+		if path == "/v1/info" && status == 200 {
+			v.as_object_mut().unwrap().remove("leaf_data");
+		}
+		None
+	})));
+	p.delay(std::time::Duration::from_millis(150));
+	catch_up_due(&r).await;
+	let (mut syncs, mut longest, mut read) = (0, 0u64, 0u64);
+	loop {
+		let c = catch_up_reads(&p, &long);
+		let ms = c["step"]["ms"].as_u64().unwrap();
+		println!("CU an older operator, sync {}: {}", syncs, c);
+		assert!(c["caught_up"]["error"].is_null(), "{}", c["caught_up"]);
+		assert_eq!(c["caught_up"]["read"], "every page", "{}", c);
+		read += c["caught_up"]["served"].as_u64().unwrap();
+		longest = longest.max(ms);
+		syncs += 1;
+		if c["caught_up"]["more"] != true {
+			break;
+		}
+		// A page past the budget, at most: the catch-up asks for what the pace
+		// says fits in it.
+		assert!(std::env::var_os("CU_MEASURE").is_some() || ms <= 3_000, "a sync's catch-up held the wallet {} ms: {}", ms, c);
+		assert!(syncs < 200, "the catch-up ends");
+	}
+	println!("CU an older operator: {} syncs, the longest catch-up step {} ms, {} leaves read", syncs, longest, read);
+	phase("the older operator's read done");
+	assert!(syncs > 1, "the long history is read over several syncs");
+	assert!(read >= 3_000, "every leaf is read: {}", read);
+	p.delay(std::time::Duration::ZERO);
+	p.rewrite(None);
+	for w in [&short, &long] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
+}
+
+/// Two stores of one mnemonic, the other acting between two catch-ups (arca
+/// #623): A2, restored from A's mnemonic, catches up once, reading from the
+/// first leaf. Then A pays B from one coin (its change made), refreshes
+/// another, and is paid by B. A2's next catch-up reads past the cursor the
+/// first reached and the coins it holds, not the whole history: it gives up
+/// the two coins A gave up and takes A's change, A's refreshed leaf and
+/// what B paid A. Then A refreshes again, and A2 catches up while that round
+/// is built and not final: the new leaf is served without its record, and
+/// A2 cannot take it yet. Once the round is final, A2's next catch-up asks
+/// for that leaf by id (its cursor is past it) and takes it. Each time both
+/// show the same coins and balance.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_store_learns_what_the_other_did_between_two_catch_ups() {
+	let mut r = Running::start_kept(1, None).await;
+	let (url, node) = (r.url(), r.node_url());
+	let x = r.x;
+	let xs = x.to_string();
+	let p = Proxy::start(&url);
+	let (a, a2, b) = (Arca::new("OAA"), Arca::new("OAA2"), Arca::new("OAB"));
+	boarded(&mut r, &a, &url, &[(x, 2_000_000), (x, 2_000_000), (x, 2_000_000)]).await;
+	boarded(&mut r, &b, &url, &[(x, 1_000_000)]).await;
+	r.fund_server(x, 200_000_000).await;
+	r.produce().await;
+	r.synced().await;
+	// A's coins made round leaves first: a board given to a round is spent on
+	// the chain by its forfeit, which has a store catch up at once from its
+	// re-check, and this test is of the catch-up a sync makes when it is due.
+	for c in live(&a).into_keys() {
+		a.ok(&["participate", "--leaf", &c, "--max-fee-ppm", "1000000"]);
+	}
+	every_round(&r).await;
+	a.ok(&["sync"]);
+	assert_eq!(live(&a).len(), 3);
+	let mnemonic = std::fs::read_to_string(a.dir.join("mnemonic")).unwrap().trim().to_string();
+	let mut args = create_args(&p.url, &node);
+	args.extend(["--mnemonic", &mnemonic]);
+	let made = a2.ok(&args);
+	assert!(made["restore"]["error"].is_null(), "{}", made["restore"]);
+	// The restore's history done (its end has the next catch-up read from
+	// the first leaf), A2 catches up.
+	for _ in 0..20 {
+		if a2.ok(&["balance"])["history"].is_null() {
+			break;
+		}
+		a2.ok(&["sync"]);
+	}
+	assert!(a2.ok(&["balance"])["history"].is_null(), "the history is done");
+	catch_up_due(&r).await;
+	let first = catch_up_reads(&p, &a2);
+	println!("OA A2's first catch-up: {}", first);
+	assert_eq!(first["caught_up"]["read"], "from the first leaf", "{}", first);
+	assert_eq!(live(&a2), live(&a));
+
+	// A acts: a payment to B, a refresh, a payment from B.
+	let coins: Vec<String> = live(&a).into_keys().collect();
+	let req_b = b.ok(&["receive"])["request"].as_str().unwrap().to_string();
+	let sent = a.ok(&["send", &req_b, "--amount", "600000", "--asset", &xs]);
+	let paid_from = sent["inputs"][0].as_str().unwrap().to_string();
+	let refreshed = coins.iter().find(|c| **c != paid_from).unwrap().clone();
+	a.ok(&["participate", "--leaf", &refreshed, "--max-fee-ppm", "1000000"]);
+	final_round(&r).await;
+	a.ok(&["sync"]);
+	let req_a = a.ok(&["receive"])["request"].as_str().unwrap().to_string();
+	b.ok(&["sync"]);
+	b.ok(&["send", &req_a, "--amount", "300000", "--asset", &xs]);
+	a.ok(&["sync"]);
+	catch_up_due(&r).await;
+	let second = catch_up_reads(&p, &a2);
+	println!("OA A2's catch-up after A acted: {}", second);
+	let c = &second["caught_up"];
+	assert!(c["error"].is_null(), "{}", c);
+	assert_eq!(c["read"], "past the settled cursor", "{}", c);
+	// A's change and B's payment to A come through A2's mailbox read at
+	// once; the catch-up takes the rest.
+	let (gone, taken) = followed(&second["sync"]);
+	assert_eq!(gone, BTreeSet::from([paid_from.clone(), refreshed.clone()]), "A2 gives up the coins A gave up: {} {}",
+		second["sync"]["mailbox"], c);
+	assert_eq!(taken.len(), 3, "A2 takes A's change, refreshed leaf and B's payment: {} {}", second["sync"]["mailbox"], c);
+	assert!(second["leaves"].as_u64().unwrap() < first["leaves"].as_u64().unwrap() + 4,
+		"A2 reads what changed, not the history again: {} then {}", first, second);
+	assert_eq!(live(&a2), live(&a), "the same coins after A acted");
+	assert_eq!(tree_balance(&a2), tree_balance(&a), "the same balance after A acted");
+
+	// A refreshes again; A2 catches up while the round is built and not final.
+	let coin: String = live(&a).into_keys().next().unwrap();
+	a.ok(&["participate", "--leaf", &coin, "--max-fee-ppm", "1000000"]);
+	let built = r.server.rounds.run_round().await.unwrap().unwrap();
+	catch_up_due(&r).await;
+	let third = catch_up_reads(&p, &a2);
+	println!("OA A2's catch-up while A's round is not final: {}", third);
+	assert!(third["caught_up"]["restored"].as_array().unwrap().is_empty(), "nothing to take yet: {}", third);
+	assert!(live(&a2).contains_key(&coin), "A2 still holds the coin A gave to a round not released");
+	r.produce().await;
+	r.bury().await;
+	r.round_state(&built.tx.txid(), RoundState::Final).await;
+	a.ok(&["sync"]);
+	catch_up_due(&r).await;
+	let fourth = catch_up_reads(&p, &a2);
+	println!("OA A2's catch-up once A's round is final: {}", fourth);
+	let asked_by_id = p.calls().iter().rev().filter(|c| c.0 == "/v1/leaf_data").take(fourth["leaf_data"].as_u64().unwrap() as usize)
+		.any(|c| c.1["leaf_ids"].as_array().is_some_and(|l| !l.is_empty()));
+	assert!(asked_by_id, "the leaf A2 could not take is asked for by id");
+	a.ok(&["sync"]);
+	assert_eq!(live(&a2), live(&a), "the same coins once A's round is final");
+	assert_eq!(tree_balance(&a2), tree_balance(&a), "the same balance once A's round is final");
+
+	// The operator's database restored from a dump (its transaction counter
+	// behind the transactions its leaves were served at): the server starts a
+	// new epoch of cursors, and A2's next catch-up reads from the first leaf,
+	// every leaf served to the mailbox key.
+	let (sql, conn) = tokio_postgres::connect(&r.db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(conn);
+	sql.execute("UPDATE leaf_served SET served_xid = '9000000000000'::xid8", &[]).await.unwrap();
+	r.server.store.cursor_epoch_at_start().await.unwrap();
+	let mailbox = a2.ok(&["info"])["mailbox_key"].as_str().map(|m| m.to_string()).expect("the wallet's mailbox key");
+	let a2_served: i64 = sql.query_one("SELECT count(*) FROM leaf_served WHERE mailbox_key = decode($1, 'hex')", &[&mailbox]).await.unwrap().get(0);
+	let a2_served = a2_served as usize;
+	catch_up_due(&r).await;
+	let fifth = catch_up_reads(&p, &a2);
+	println!("OA A2's catch-up after the operator's database was restored: {}", fifth);
+	assert_eq!(fifth["caught_up"]["read"], "from the first leaf", "{}", fifth);
+	assert_eq!(fifth["leaves"].as_u64().unwrap() as usize, a2_served, "every leaf served to the mailbox key: {}", fifth);
+	assert_eq!(live(&a2), live(&a), "the same coins after the restore of the operator's database");
+	for w in [&a, &a2, &b] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
+}
+
+/// A catch-up reads no further than the operator lets it end: an operator
+/// whose read past a settled cursor names, with a full page of leaves, a
+/// cursor that is not past the one asked is read no further at once (a
+/// note says so); one that names pages of a read from the first leaf
+/// without end is read for at most `LEAF_DATA_PAGES` pages, across the syncs
+/// that carry the read on. Each time the next sync ends, with what it read
+/// taken, and the cursor of the read the operator kept from ending is not
+/// kept: once the operator is honest again, the wallet reads on past the
+/// last settled cursor it gave. Without these guards both reads would go on
+/// in every sync for good.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_catch_up_reads_no_further_than_a_hostile_operator_lets_it_end() {
+	let mut r = Running::start_kept(1, None).await;
+	let url = r.url();
+	let x = r.x;
+	let p = Proxy::start(&url);
+	let w = Arca::new("HOC");
+	boarded(&mut r, &w, &p.url, &[(x, 40_000_000)]).await;
+	// The wallet's first catch-up, honest: a read from the first leaf.
+	catch_up_due(&r).await;
+	let mut first = catch_up_reads(&p, &w);
+	while first["caught_up"]["more"] == true {
+		first = catch_up_reads(&p, &w);
+	}
+	let leaf = p.calls().iter().filter(|c| c.0 == "/v1/leaf_data")
+		.find_map(|c| c.3["leaves"].as_array().and_then(|l| l.first().cloned())).expect("a leaf served");
+
+	// Past its settled cursor: a full page, and the cursor asked again.
+	let l = leaf.clone();
+	p.rewrite(Some(Arc::new(move |path: &str, req: &Value, status: u16, v: &mut Value| {
+		if path == "/v1/leaf_data" && status == 200 && req["since"].as_str().is_some_and(|s| s != "0") {
+			let n = req["limit"].as_u64().unwrap_or(100) as usize;
+			v["leaves"] = json!(vec![l.clone(); n]);
+			v["next"] = req["since"].clone();
+		}
+		None
+	})));
+	catch_up_due(&r).await;
+	let (mut syncs, mut s) = (0, json!(null));
+	loop {
+		s = catch_up_reads(&p, &w);
+		syncs += 1;
+		if s["caught_up"]["more"] != true || syncs >= 20 {
+			break;
+		}
+	}
+	println!("HOC a cursor that does not advance: {} sync(s), {}", syncs, s);
+	assert_eq!(syncs, 1, "the read ends in one sync: {}", s);
+	assert!(s["caught_up"]["note"].as_str().is_some_and(|n| n.contains("not past the one asked")), "{}", s);
+	assert!(s["leaf_data"].as_u64().unwrap() <= 2, "{}", s);
+
+	// A read from the first leaf (the operator's epoch changed) whose pages
+	// never end: each names a cursor a page further on.
+	p.rewrite(Some(Arc::new(move |path: &str, req: &Value, status: u16, v: &mut Value| {
+		if path == "/v1/info" && status == 200 {
+			v["leaf_data"]["epoch"] = json!("ffffffffffffffff");
+		}
+		if path == "/v1/leaf_data" && status == 200 {
+			let asked = req["since"].as_str().unwrap_or("0");
+			let q = asked.rsplit(':').next().and_then(|q| q.parse::<u64>().ok()).filter(|_| asked.contains(":W")).unwrap_or(0);
+			v["leaves"] = json!([]);
+			v["next"] = json!(format!("ffffffffffffffff:W7:{}", q + 1));
+		}
+		None
+	})));
+	catch_up_due(&r).await;
+	let (mut syncs, mut pages) = (0, 0u64);
+	loop {
+		s = catch_up_reads(&p, &w);
+		syncs += 1;
+		pages += s["leaf_data"].as_u64().unwrap();
+		if s["caught_up"]["more"] != true || syncs >= 400 {
+			break;
+		}
+	}
+	println!("HOC pages without end: {} sync(s), {} pages, {}", syncs, pages, s["caught_up"]);
+	assert!(s["caught_up"]["more"] != true, "the read ends: {}", s);
+	assert!(s["caught_up"]["note"].as_str().is_some_and(|n| n.contains("pages of leaves")), "{}", s);
+	assert!(pages <= 1_000, "at most a thousand pages: {}", pages);
+	// The next catch-up, of an honest operator again, goes on past the last
+	// settled cursor the honest operator gave: neither read the operator kept
+	// from ending left a cursor of its own behind.
+	p.rewrite(None);
+	catch_up_due(&r).await;
+	let next = catch_up_reads(&p, &w);
+	assert_eq!(next["caught_up"]["read"], json!("past the settled cursor"), "{}", next);
+	assert!(next["caught_up"]["note"].is_null() && next["caught_up"]["more"].is_null(), "{}", next);
+	let _ = std::fs::remove_dir_all(&w.dir);
+}
+
+/// A stand-in for `arca` for the runner's own tests: a shell script running
+/// `body` whatever it is asked, in a directory of its own under the test
+/// binary's.
+fn fake_arca(name: &str, body: &str) -> (Arca, std::path::PathBuf) {
+	use std::os::unix::fs::PermissionsExt;
+	let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("arca-cli-runner-{}-{}", std::process::id(), name));
+	std::fs::create_dir_all(&dir).unwrap();
+	let bin = dir.join("arca");
+	std::fs::write(&bin, format!("#!/bin/sh\n{}\n", body)).unwrap();
+	std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+	(Arca::built_from(name, &bin), dir)
+}
+
+/// The runner bounds each command (arca #946): one still running past its
+/// bound is killed, and its test fails at once, showing what the command
+/// wrote, rather than hold the job until it is cancelled.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_past_its_bound_is_killed_and_shows_what_it_wrote() {
+	let (w, dir) = fake_arca("RUNH", "echo '{\"partial\":'; echo 'still syncing' >&2; exec sleep 60");
+	let started = std::time::Instant::now();
+	let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| w.exec_within(&["sync"], std::time::Duration::from_secs(1))));
+	let _ = std::fs::remove_dir_all(&dir);
+	let why = *ran.err().expect("the command is stopped at its bound").downcast::<String>().expect("why");
+	assert!(started.elapsed() < std::time::Duration::from_secs(20), "stopped near its bound, not after {:?}", started.elapsed());
+	assert!(why.contains("RUNH arca [\"sync\"] was still running") && why.contains("past its bound of 1 s"), "{}", why);
+	assert!(why.contains("{\"partial\":") && why.contains("still syncing"), "what it wrote: {}", why);
+}
+
+/// A command that writes more than a pipe holds to its standard error
+/// before it writes its answer is read to its end, and its answer taken
+/// whole: the runner reads each pipe as the command writes it. What `ok`
+/// prints of a long answer is cut short of the 64 KiB line that ends the
+/// job's log as GitHub serves it (arca #946).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_writes_megabytes_to_both_pipes_is_read_whole() {
+	let (w, dir) = fake_arca("RUNB", "head -c 2000000 /dev/zero | tr '\\0' e >&2; printf '{\"coins\":\"'; head -c 2000000 /dev/zero | tr '\\0' c; printf '\"}'");
+	let (ok, v, err) = w.run_full(&["coins"]);
+	let _ = std::fs::remove_dir_all(&dir);
+	assert!(ok);
+	assert_eq!(v["coins"].as_str().map(str::len), Some(2_000_000));
+	assert_eq!(err.len(), 2_000_000);
+	if std::env::var_os("ARCA_TEST_FULL_OUTPUT").is_none() {
+		let answer = serde_json::to_string(&v).unwrap();
+		let printed = common::cli::shown(&answer);
+		assert!(printed.len() < 64 * 1024 && printed.ends_with(&format!("({} bytes in all; ARCA_TEST_FULL_OUTPUT=1 prints every one)", answer.len())),
+			"{}", &printed[printed.len().saturating_sub(120)..]);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_with_inherited_pipes_has_bounded_cleanup() {
+	let (w, dir) = fake_arca("RUNPIPE", "sleep 10 & exit 0");
+	let started = std::time::Instant::now();
+	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		w.exec_within(&["界".repeat(100).as_str()], std::time::Duration::from_millis(50))
+	}));
+	let why = *result.err().expect("deadline must expire").downcast::<String>().expect("timeout message");
+	assert!(why.contains("past its bound"), "{}", why);
+	assert!(started.elapsed() < std::time::Duration::from_secs(8));
+	let _ = std::fs::remove_dir_all(dir);
 }

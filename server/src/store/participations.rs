@@ -503,7 +503,7 @@ impl Store {
 	/// The participation `id`, with its inputs, outputs and fees.
 	pub async fn participation(&self, id: &[u8; 32]) -> Result<Option<ParticipationRow>, StoreError> {
 		let conn = self.conn().await?;
-		read_participation(&*conn, id).await
+		read_participation(&**conn, id).await
 	}
 
 	/// Begins the forfeit step of participation `id` at `attempt`, in the
@@ -548,16 +548,26 @@ impl Store {
 		Ok(())
 	}
 
-	/// Every forfeit recorded without the operator's half: the signer was
-	/// asked for it and the answer never stored (the server stopped, the
-	/// signer went away), or not asked yet.
+	/// Every forfeit recorded without the operator's half for an active
+	/// participation (`issued` or `released`) at its current attempt in a
+	/// `broadcast` or `final` round: the signer was asked for it and the
+	/// answer never stored (the server stopped, the signer went away), or
+	/// not asked yet. Forfeits of `built` or `lost` rounds, or of `void`,
+	/// `expired`, or superseded attempts, are excluded.
 	pub async fn unsigned_forfeits(&self) -> Result<Vec<ForfeitRow>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(
 			"SELECT f.leaf_id, f.owner_sig, f.refund_delay_units, f.margin, f.unlock_hash, f.connector_asset, f.round_id, f.participation_id,
 			        f.attempt
-			 FROM forfeit f JOIN round r ON r.round_id = f.round_id
-			 WHERE f.operator_sig IS NULL AND r.state <> 'built' ORDER BY f.created_at, f.leaf_id",
+			 FROM forfeit f
+			 JOIN round r ON r.round_id = f.round_id
+			 JOIN participation p ON p.participation_id = f.participation_id
+			 WHERE f.operator_sig IS NULL
+			   AND r.state IN ('broadcast', 'final')
+			   AND p.round_id = f.round_id
+			   AND p.attempt = f.attempt
+			   AND p.state IN ('issued', 'released')
+			 ORDER BY f.created_at, f.leaf_id",
 			&[],
 		).await?;
 		rows.iter().map(|r| {
@@ -577,6 +587,29 @@ impl Store {
 				attempt: r.get::<_, i32>(8) as u32,
 			})
 		}).collect()
+	}
+
+	/// Whether the round `round_id` (while `broadcast` or `final`) has any
+	/// forfeit recorded without the operator's half for an active
+	/// participation (`issued` or `released`) at its current attempt.
+	pub async fn round_has_unsigned_forfeits(&self, round_id: i64) -> Result<bool, StoreError> {
+		let conn = self.conn().await?;
+		let r = conn.query_one(
+			"SELECT EXISTS (
+			    SELECT 1
+			    FROM forfeit f
+			    JOIN round r ON r.round_id = f.round_id
+			    JOIN participation p ON p.participation_id = f.participation_id
+			    WHERE f.round_id = $1
+			      AND f.operator_sig IS NULL
+			      AND r.state IN ('broadcast', 'final')
+			      AND p.round_id = f.round_id
+			      AND p.attempt = f.attempt
+			      AND p.state IN ('issued', 'released')
+			)",
+			&[&round_id],
+		).await?;
+		Ok(r.get(0))
 	}
 
 	/// Completes the forfeit step of participation `id` at `attempt`, in the
@@ -1001,7 +1034,13 @@ impl Store {
 				"WITH RECURSIVE a(leaf_id) AS (
 				   SELECT $1::bytea
 				   UNION
-				   SELECT i.leaf_id FROM a JOIN transfer_output o ON o.leaf_id = a.leaf_id JOIN transfer_input i ON i.transfer_id = o.transfer_id)
+				   SELECT p.leaf_id FROM a
+				   JOIN transfer_output o ON o.leaf_id = a.leaf_id
+				   CROSS JOIN LATERAL (
+				     SELECT i.leaf_id FROM transfer_input i WHERE i.transfer_id = o.transfer_id
+				     UNION
+				     SELECT f.order_leaf AS leaf_id FROM order_fill f WHERE f.transfer_id = o.transfer_id
+				   ) p)
 				 SELECT EXISTS (SELECT 1 FROM a JOIN batch_leaf bl ON bl.leaf_id = a.leaf_id JOIN round r ON r.round_id = bl.round_id
 				                WHERE r.state = 'lost')
 				     OR EXISTS (SELECT 1 FROM a JOIN board b ON b.leaf_id = a.leaf_id WHERE b.state = 'lost')",
@@ -1273,12 +1312,17 @@ impl Store {
 	}
 }
 
-/// The coins a transfer made out of a leaf of the round `$1`, at any depth:
-/// the common table `d`.
+/// The coins a transfer or order fill made out of a leaf of the round `$1`,
+/// at any depth: the common table `d`.
 const DESCENDANTS: &str = "WITH RECURSIVE d(leaf_id) AS (
 	SELECT leaf_id FROM batch_leaf WHERE round_id = $1
 	UNION
-	SELECT o.leaf_id FROM d JOIN transfer_input i ON i.leaf_id = d.leaf_id JOIN transfer_output o ON o.transfer_id = i.transfer_id)";
+	SELECT n.leaf_id FROM d
+	CROSS JOIN LATERAL (
+		SELECT o.leaf_id FROM transfer_input i JOIN transfer_output o ON o.transfer_id = i.transfer_id WHERE i.leaf_id = d.leaf_id
+		UNION
+		SELECT o.leaf_id FROM order_fill f JOIN transfer_output o ON o.transfer_id = f.transfer_id WHERE f.order_leaf = d.leaf_id
+	) n)";
 
 /// [`Store::retire_round`] inside `t`, but the participations in `keep`,
 /// whose attempt in the round is kept with the others and which the caller
@@ -1575,5 +1619,6 @@ pub(super) async fn insert_participation_in(t: &tokio_postgres::Transaction<'_>,
 	if let Some(d) = &p.distribution {
 		super::distributions::insert_distribution(t, &p.id, d).await?;
 	}
+	super::orders::bind_refreshes(t, p).await?;
 	Ok(())
 }

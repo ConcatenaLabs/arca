@@ -36,7 +36,7 @@
 //! | `/round` | Builds a round of whatever participations stand, mines it, buries it and waits for it to be final; its txid, or `null` when none stood |
 //! | `/advance {seconds}` | Moves the chain's median time at least that far on |
 //! | `/rpc {method, params}` | One call to the node, its result |
-//! | `/fees {asset, refresh_ppm?, offboard_base?}` | Sets the asset's refresh fee, or the fixed part of its offboard fee (what a take pays), and reloads the server's configuration, as an operator's SIGHUP does |
+//! | `/fees {asset, refresh_ppm?, offboard_base?, in_flight_cap?}` | Sets the asset's refresh fee, the fixed part of its offboard fee (what a take pays), or its in-flight cap in atoms (`null`: none), and reloads the server's configuration, as an operator's SIGHUP does |
 //! | `/build` | Builds the rounds of whatever participations stand, and broadcasts none that waits on a take's forfeits: their txids, sizes and the orders each fills |
 //! | `/pass` | One pass over the rounds: a round held for takes' forfeits goes out once every one is in |
 //! | `/settle` | One pass of the watcher (releases, notices, sweeps, the return of unclaimed claims), a block buried two Bitcoin blocks deep, one pass of the nursery and another of the watcher, as an operator's timers do between them; the chain's tip |
@@ -45,7 +45,7 @@
 //! | `/restart` | Stops the server and starts it again on the same database, at the same address, as an operator's restart does; the chain and the signer keep running |
 //! | `/freeze {script}` | A freeze record of the supervised asset naming the script (hex), signed by its issuer and mined |
 //! | `/lift {script}` | Spends that record, lifting the freeze, and mines it |
-//! | `/bond_post {amount?}` | Posts the operator's equivocation bond in X (5,000,000 unless named), names it in the configuration, and starts the server again |
+//! | `/bond_post {amount?, instant_budget_fraction?}` | Posts the operator's equivocation bond in X (5,000,000 unless named), names it in the configuration with the share of it the operator suggests as an instant budget (none unless named), and starts the server again |
 //! | `/bond_notice` | Gives the bond's notice, names it, and starts the server again: the bond reads `noticed` |
 //! | `/bond_drop` | Names no bond in the configuration, and starts the server again: a wallet that saw one reads it `missing` |
 //! | `/quit` | Stops the server, the signer and the chain, and ends the test |
@@ -60,6 +60,12 @@
 //! chain at that interval (200 ms otherwise), so a wallet can see a round
 //! final before the operator does and waits for its release, as on an
 //! operator whose pass over the rounds is slow.
+//!
+//! With `ARCA_OPERATOR_DELEGATED_RECLAIM=1`, the operator builds new
+//! batches with RECLAIM-D on their lowest nodes, as the testnet's operator
+//! does: a node whose coins were paid on out of round comes back once every
+//! coin they became is refreshed, and `/settle` runs the watcher pass that
+//! reclaims it.
 //!
 //! With `ARCA_OPERATOR_SUPERVISED` set, the chain issues an asset Z under
 //! the supervision descriptor (pause allowed, listed for fees at 1:1), and
@@ -83,8 +89,10 @@
 //! on the chain that long after its round (`collect_after_seconds`): every
 //! refresh round is held until its forfeits are in, so drive it with
 //! `/build`, the wallets' syncs, `/pass`, then `/produce` and `/bury`, and
-//! the collection with `/advance` and `/settle`. It applies without
-//! `ARCA_OPERATOR_LIGHTNING` and `ARCA_OPERATOR_ISSUER` only.
+//! the collection with `/advance` and `/settle`. It applies with
+//! `ARCA_OPERATOR_LIGHTNING` too (and `ARCA_OPERATOR_FINALITY_POLL_MS` and
+//! `ARCA_OPERATOR_DELEGATED_RECLAIM` with it), so a trade of BTC runs at the
+//! testnet's settings; not with `ARCA_OPERATOR_ISSUER`.
 //!
 //! With `ARCA_OPERATOR_CHANNELS` set to a capacity in atoms, the operator
 //! makes channel leaves (`channel-1`) of every plain asset it serves, with up
@@ -456,6 +464,7 @@ async fn profile_handle(r: &mut Running, p: &mut Profiles, path: &str, b: &Value
 		},
 		"/bond_post" => {
 			let amount = b["amount"].as_u64().unwrap_or(5_000_000);
+			let fraction = b["instant_budget_fraction"].as_f64();
 			let w = keypair("browsers bond W");
 			let chain = arca_covenant::Chain::new(r.rt.client().genesis_hash().unwrap());
 			let policy = match BondPolicy::new(chain, keypair("operator").x_only_public_key().0, w.x_only_public_key().0,
@@ -470,7 +479,7 @@ async fn profile_handle(r: &mut Running, p: &mut Profiles, path: &str, b: &Value
 			let vout = tx.output.iter().position(|o| o.script_pubkey == policy.script_pubkey()).unwrap() as u32;
 			let op = OutPoint::new(tx.txid(), vout);
 			r.config.bond = Some(BondSection { withdraw_key: w.x_only_public_key().0.to_string(), notice_units: notice_units(),
-				outpoint: Some(format!("{}:{}", op.txid, op.vout)), notice: None, instant_budget_fraction: None, instant_limit_value: None });
+				outpoint: Some(format!("{}:{}", op.txid, op.vout)), notice: None, instant_budget_fraction: fraction, instant_limit_value: None });
 			r.restart_server().await;
 			r.synced().await;
 			p.bond = Some((w, op));
@@ -616,8 +625,10 @@ async fn handle(r: &mut Running, path: &str, b: &Value) -> Result<Value, String>
 			let asset = b["asset"].as_str().ok_or("no asset")?;
 			let ppm = b["refresh_ppm"].as_u64();
 			let offboard_base = b["offboard_base"].as_u64();
-			if ppm.is_none() && offboard_base.is_none() {
-				return Err("name refresh_ppm or offboard_base".into());
+			// `in_flight_cap`: atoms, or `null` for no cap.
+			let cap = b.get("in_flight_cap").map(|v| v.as_u64().map(|c| c.to_string()));
+			if ppm.is_none() && offboard_base.is_none() && cap.is_none() {
+				return Err("name refresh_ppm, offboard_base or in_flight_cap".into());
 			}
 			let mut config = r.config.clone();
 			let a = config.assets.iter_mut().find(|a| a.asset == asset).ok_or("the server does not serve that asset")?;
@@ -626,6 +637,9 @@ async fn handle(r: &mut Running, path: &str, b: &Value) -> Result<Value, String>
 			}
 			if let Some(base) = offboard_base {
 				a.offboard_base = Some(base.to_string());
+			}
+			if let Some(c) = cap {
+				a.in_flight_cap = c;
 			}
 			let reloaded = r.server.reload(&config).await.map_err(|e| e.to_string())?;
 			r.config = config;
@@ -649,6 +663,8 @@ async fn with_lightning() -> (Running, Vec<sequentia_ext::lightning::LightningNo
 		c.lightning.poll_seconds = 1;
 		c.lightning.retry_seconds = 10;
 		c.lightning.receive_window_seconds = 600;
+		finality_knobs(c);
+		no_sweep_knob(c);
 	}).await;
 	let x = r.x;
 	let (ox, px) = tokio::task::block_in_place(|| {
@@ -754,10 +770,27 @@ fn bitcoin_handle(side: &Option<BitcoinSide>, path: &str, b: &Value) -> Option<R
 	}
 }
 
-/// `ARCA_OPERATOR_FINALITY_POLL_MS`, when set.
+/// `ARCA_OPERATOR_FINALITY_POLL_MS`, when set; and `ARCA_OPERATOR_DELEGATED_RECLAIM=1`, new
+/// batches with RECLAIM-D on their lowest nodes, as a live operator builds them, so that a node
+/// whose coins were paid on out of round comes back once every coin they became is refreshed.
 fn finality_knobs(c: &mut server::server::Config) {
 	if let Ok(ms) = std::env::var("ARCA_OPERATOR_FINALITY_POLL_MS") {
 		c.finality.poll_interval_ms = ms.trim().parse().expect("ARCA_OPERATOR_FINALITY_POLL_MS is milliseconds");
+	}
+	if std::env::var("ARCA_OPERATOR_DELEGATED_RECLAIM").is_ok_and(|v| v.trim() == "1") {
+		c.batches.delegated_reclaim = true;
+	}
+}
+
+/// `ARCA_OPERATOR_NO_SWEEP` (seconds, a service horizon), when set: batches without a sweep,
+/// collected at that horizon, as the testnet's operator runs them. The Lightning server applies it
+/// too, so a Lightning scenario runs at the testnet's settings.
+fn no_sweep_knob(c: &mut server::server::Config) {
+	if let Ok(h) = std::env::var("ARCA_OPERATOR_NO_SWEEP") {
+		let h: u32 = h.trim().parse().expect("ARCA_OPERATOR_NO_SWEEP is a service horizon in seconds");
+		c.batches.no_sweep = true;
+		c.batches.holder_batches = Some(0);
+		c.batches.collect_after_seconds = Some(h);
 	}
 }
 
@@ -768,19 +801,11 @@ async fn operator_for_browsers() {
 	let (mut r, _nodes) = match std::env::var_os("ARCA_OPERATOR_LIGHTNING") {
 		Some(_) => with_lightning().await,
 		None if std::env::var_os("ARCA_OPERATOR_ISSUER").is_some() => (Running::start_on(&["-evbparams=simplicity:-1:::"], |_, _, _| {}).await, vec![]),
-		// Batches without a sweep, collected at the horizon named (seconds).
-		None => match std::env::var("ARCA_OPERATOR_NO_SWEEP") {
-			Ok(h) => {
-				let h: u32 = h.trim().parse().expect("ARCA_OPERATOR_NO_SWEEP is a service horizon in seconds");
-				(Running::start_with(|c, _, _| {
-					finality_knobs(c);
-					c.batches.no_sweep = true;
-					c.batches.holder_batches = Some(0);
-					c.batches.collect_after_seconds = Some(h);
-				}).await, vec![])
-			},
-			Err(_) => (Running::start_with(|c, _, _| finality_knobs(c)).await, vec![]),
-		},
+		// Batches without a sweep when ARCA_OPERATOR_NO_SWEEP names a horizon (no_sweep_knob).
+		None => (Running::start_with(|c, _, _| {
+			finality_knobs(c);
+			no_sweep_knob(c);
+		}).await, vec![]),
 	};
 	let mut profiles = Profiles::default();
 	serve_profiles(&mut r, &mut profiles).await;

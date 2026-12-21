@@ -1,5 +1,7 @@
 //! Payments over Lightning (`schema/V18__lightning_send.sql`).
 
+use tokio_postgres::GenericClient;
+
 use super::{array32, Store, StoreError};
 
 /// Where a payment out of the tree stands.
@@ -47,9 +49,9 @@ pub struct SendRow {
 	pub reason: Option<String>,
 }
 
-const COLUMNS: &str = "payment_hash, asset, invoice, amount, fee, transfer_id, htlc_leaf_id, state, preimage, reason";
+pub(super) const COLUMNS: &str = "payment_hash, asset, invoice, amount, fee, transfer_id, htlc_leaf_id, state, preimage, reason";
 
-fn row_of(r: &tokio_postgres::Row) -> Result<SendRow, StoreError> {
+pub(super) fn row_of(r: &tokio_postgres::Row) -> Result<SendRow, StoreError> {
 	Ok(SendRow {
 		payment_hash: array32(r.get(0), "payment hash")?,
 		asset: array32(r.get(1), "asset")?,
@@ -89,8 +91,7 @@ impl Store {
 	/// The payment whose htlc-1 coin is `leaf_id`.
 	pub async fn send_of_leaf(&self, leaf_id: &[u8; 32]) -> Result<Option<SendRow>, StoreError> {
 		let conn = self.conn().await?;
-		let r = conn.query_opt(&format!("SELECT {} FROM lightning_send WHERE htlc_leaf_id = $1", COLUMNS), &[&&leaf_id[..]]).await?;
-		r.as_ref().map(row_of).transpose()
+		send_of_leaf_on(&**conn, leaf_id).await
 	}
 
 	/// Every payment still `paying`.
@@ -196,6 +197,10 @@ pub struct ReceiveRow {
 	pub timeout: Option<u32>,
 	pub htlc_expiry: Option<u32>,
 	pub preimage: Option<[u8; 32]>,
+	/// A preimage posted while the receive is still `accepted` (its
+	/// participation pending or issued): moved into `preimage` once the
+	/// participation is released, or cleared if cancelled.
+	pub early_preimage: Option<[u8; 32]>,
 	pub settled: bool,
 	pub failed_back: bool,
 	pub reason: Option<String>,
@@ -207,7 +212,7 @@ pub struct ReceiveRow {
 }
 
 const RECEIVE_COLUMNS: &str = "payment_hash, asset, amount, fee, invoice, expires_at, owner_key, owner_nonce, exit_delay_units, state, \
-	participation_id, timeout, htlc_expiry, preimage, settled, failed_back, reason, held_by_send, send_timeout";
+	participation_id, timeout, htlc_expiry, preimage, early_preimage, settled, failed_back, reason, held_by_send, send_timeout";
 
 fn receive_of(r: &tokio_postgres::Row) -> Result<ReceiveRow, StoreError> {
 	Ok(ReceiveRow {
@@ -227,11 +232,12 @@ fn receive_of(r: &tokio_postgres::Row) -> Result<ReceiveRow, StoreError> {
 		timeout: r.get::<_, Option<i64>>(11).map(|t| t as u32),
 		htlc_expiry: r.get::<_, Option<i64>>(12).map(|t| t as u32),
 		preimage: r.get::<_, Option<Vec<u8>>>(13).map(|p| array32(p, "preimage")).transpose()?,
-		settled: r.get(14),
-		failed_back: r.get(15),
-		reason: r.get(16),
-		held_by_send: r.get(17),
-		send_timeout: r.get::<_, Option<i64>>(18).map(|t| t as u32),
+		early_preimage: r.get::<_, Option<Vec<u8>>>(14).map(|p| array32(p, "early preimage")).transpose()?,
+		settled: r.get(15),
+		failed_back: r.get(16),
+		reason: r.get(17),
+		held_by_send: r.get(18),
+		send_timeout: r.get::<_, Option<i64>>(19).map(|t| t as u32),
 	})
 }
 
@@ -329,12 +335,26 @@ impl Store {
 		Ok(n == 1)
 	}
 
+	/// Records an early-posted preimage on an `accepted` payment without
+	/// claiming it yet: it is claimed and settled once its participation is
+	/// released. Returns whether this call stored it.
+	pub async fn store_receive_preimage(&self, payment_hash: &[u8; 32], preimage: &[u8; 32]) -> Result<bool, StoreError> {
+		let conn = self.conn().await?;
+		let n = conn.execute(
+			"UPDATE lightning_receive SET early_preimage = $2, updated_at = now()
+			 WHERE payment_hash = $1 AND state = 'accepted' AND early_preimage IS NULL",
+			&[&&payment_hash[..], &&preimage[..]],
+		).await?;
+		Ok(n == 1)
+	}
+
 	/// Records the preimage of an `accepted` payment: `claimed`. Returns
 	/// whether this call recorded it.
 	pub async fn claim_receive(&self, payment_hash: &[u8; 32], preimage: &[u8; 32]) -> Result<bool, StoreError> {
 		let conn = self.conn().await?;
 		let n = conn.execute(
-			"UPDATE lightning_receive SET state = 'claimed', preimage = $2, updated_at = now() WHERE payment_hash = $1 AND state = 'accepted'",
+			"UPDATE lightning_receive SET state = 'claimed', preimage = $2, early_preimage = NULL, updated_at = now()
+			 WHERE payment_hash = $1 AND state = 'accepted'",
 			&[&&payment_hash[..], &&preimage[..]],
 		).await?;
 		Ok(n == 1)
@@ -349,11 +369,12 @@ impl Store {
 	}
 
 	/// Cancels an `open` or `accepted` payment, with the reason: it is to
-	/// be failed back. Returns whether this call cancelled it.
+	/// be failed back. Clears any early-posted preimage. Returns whether
+	/// this call cancelled it.
 	pub async fn cancel_receive(&self, payment_hash: &[u8; 32], reason: &str) -> Result<bool, StoreError> {
 		let conn = self.conn().await?;
 		let n = conn.execute(
-			"UPDATE lightning_receive SET state = 'cancelled', reason = $2, updated_at = now()
+			"UPDATE lightning_receive SET state = 'cancelled', reason = $2, early_preimage = NULL, updated_at = now()
 			 WHERE payment_hash = $1 AND state IN ('open', 'accepted')",
 			&[&&payment_hash[..], &reason],
 		).await?;
@@ -367,4 +388,10 @@ impl Store {
 			&[&&payment_hash[..]]).await?;
 		Ok(())
 	}
+}
+
+/// [`Store::send_of_leaf`] on `conn`: a connection, or an open transaction.
+pub(crate) async fn send_of_leaf_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<Option<SendRow>, StoreError> {
+	let r = conn.query_opt(&format!("SELECT {} FROM lightning_send WHERE htlc_leaf_id = $1", COLUMNS), &[&&leaf_id[..]]).await?;
+	r.as_ref().map(row_of).transpose()
 }

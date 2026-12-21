@@ -36,7 +36,7 @@ start; the Linux paths are the ones tested.
 | | `arca-signer` | Holds the operator key and signs for arcad on a Unix socket |
 | | `arcad` | The Arca operator's server: boards, transfers, rounds, the watcher |
 | | SeqLN (`lightningd`) | The Sequentia gateway: one channel per served asset, with the hold-invoice plugin |
-| | price server | The node's fee rates, from a price feed: an asset is accepted for fees only with a rate |
+| | price server | The node's fee whitelist, made from a price feed and published on this machine; the node is connected to it and reads it. An asset is accepted for fees only with a rate |
 | | watchtower (`arca watchtower serve`) | Watches the coins of the peer operator's users (`PEER_ARCA_URL`): takes their sealed deposits and, should a batch be released or a sender take an earlier coin home, brings each coin on the chain under its owner's key |
 | Bitcoin | `bitcoind` (Bitcoin Core) | testnet4, with a transaction index |
 | | fee proxy | The node's RPC with fee estimates from the live mempool, for Bark's server and the Bitcoin gateway (testnet4's own estimates often say a sat or two while its mempool queues at tens, or nothing at all, and a gateway with no estimate refuses every channel opened to it) |
@@ -75,7 +75,7 @@ socket, on the machine.
 
 - 4 cores, 8 GB of memory, and 60 GB of free disk: Bitcoin testnet4 with its
   transaction index is the largest part, 15 GB; the Sequentia chain about 1
-  GB. The first install builds four programs from source, which takes an hour
+  GB. The first install builds five programs from source, which takes an hour
   or more and about 10 GB of build space.
 - For a public operator: a DNS name pointing at the machine, and TCP 80, 443,
   9835 and 9935 reaching it from the internet (a router's port forwarding at
@@ -100,10 +100,17 @@ Every path reads the same settings, described line by line in
   only in the assets it has a rate for, and a gateway opens a channel in an
   asset with a fee in that asset, so each asset served over Lightning needs a
   rate. The bundle runs the price server that comes with Sequentia Core, which
-  reads the feed and the asset registry and gives the node a rate for every
-  asset the feed prices: on the public testnet its own feed, with nothing to
-  set. `none` turns it off; then set the rates yourself
-  (`sequentia-cli setfeeexchangerates`).
+  reads the feed and the asset registry and publishes a rate for every asset
+  the feed prices, on this machine at `PRICE_SERVER_PORT` (`/feewhitelist`;
+  its admin pages at `/admin`). The node is connected to it
+  (`feepriceserver=` in its configuration) and reads that list at start and
+  every minute, keeping the last one while the price server is down: its fee
+  whitelist is dynamic. The price server holds no login to the node. On the
+  public testnet the feed is its own, with nothing to set. `none` turns the
+  price server off; then write the list by hand
+  (`sequentia-cli setfeeexchangerates`), a static whitelist.
+- `PRICE_SERVER_PORT`: the loopback port the price server publishes on
+  (default 18890).
 - `DOMAIN`, `CONTACT_NAME`, `CONTACT_EMAIL`: the public route and who runs it.
   Without a domain the operator answers only on this machine.
 - `BACKUP_DIR` (native path): where the database's write-ahead log is

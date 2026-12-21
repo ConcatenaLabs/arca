@@ -1,5 +1,5 @@
 //! The watcher's whole pass reads only the batches something touched (the
-//! log the triggers of `V49__pass_reads.sql` fill), those a date called for,
+//! log the triggers of `V53__pass_reads.sql` fill), those a date called for,
 //! and those a step acted on in the last pass: what is settled is not read
 //! again. Each test runs with no slice of batches read in order
 //! (`[watcher] read_slice = 0`), so nothing but the log brings a batch back,

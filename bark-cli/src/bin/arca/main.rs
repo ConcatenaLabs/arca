@@ -70,14 +70,21 @@ enum Cmd {
 	#[command(visible_alias = "join")]
 	Create {
 		/// The Arca server's base URL.
-		#[arg(long, required_unless_present = "from_registry", conflicts_with = "from_registry")]
+		#[arg(long, required_unless_present_any = ["from_registry", "operator_record"], conflicts_with_all = ["from_registry", "operator_record"])]
 		server: Option<String>,
 		/// The operator key of an operator the registry lists: the wallet
 		/// reads its record, checks the operator's signature over it, takes
 		/// the server's address from it, and is created only when that server
 		/// shows the record's key, chain and keepers.
-		#[arg(long, requires = "registry")]
+		#[arg(long, requires = "registry", conflicts_with = "operator_record")]
 		from_registry: Option<String>,
+		/// A file holding an operator's registry entry (`{"record",
+		/// "signature"}`, from the registry or any copy of it): the wallet
+		/// checks the operator's signature over it and is created from it
+		/// alone, the server not asked, for a restore while the operator is
+		/// unreachable (`restore-trees`).
+		#[arg(long)]
+		operator_record: Option<PathBuf>,
 		/// The registry's base URL (`https://host/registry`).
 		#[arg(long, env = "ARCA_REGISTRY")]
 		registry: Option<String>,
@@ -126,6 +133,20 @@ enum Cmd {
 		/// the wallet's history with the rest (`restore --at-once`).
 		#[arg(long)]
 		restore_at_once: bool,
+	},
+	/// What a pass of `sync` in slices would cost on the store at `store`
+	/// (a wallet's SQLite file, opened read-only; with `offset`, the bytes
+	/// before the database, as a browser's storage file has, are passed
+	/// over by reading a copy): the items of each step and the reads it
+	/// makes before its first, timed. Needs no wallet or phrase, asks no
+	/// operator or node and writes nothing to the store.
+	SyncSize {
+		/// The store's SQLite file.
+		store: std::path::PathBuf,
+		/// Bytes before the database in the file (4096 in a browser's
+		/// storage file).
+		#[arg(long, default_value_t = 0)]
+		offset: u64,
 	},
 	/// The operators the registry lists, each record's signature checked
 	/// here; needs no wallet.
@@ -180,8 +201,9 @@ enum Cmd {
 		/// Atoms of the reference unit, or off.
 		value: String,
 	},
-	/// Every coin in its place (settled, proceeds, counted, arriving), the
-	/// totals of each place by asset, and the instant limit.
+	/// Every coin in its place (settled, proceeds, counted, arriving) and
+	/// whether it counts at risk against the bond (`at_risk`), the totals of
+	/// each place by asset, and the instant limit.
 	CoinPlaces,
 	/// Puts through the operator's next round the coins a refusal of kind
 	/// settle_first named (or, with --asset alone, every coin of it that
@@ -197,6 +219,11 @@ enum Cmd {
 		/// The most each refresh may cost, in millionths of each coin.
 		#[arg(long)]
 		max_fee_ppm: Option<u64>,
+		/// Cut each asset's new value into a few coins (at most four with
+		/// the others the wallet holds), so the wallet trades on from one
+		/// while another goes through a round; a small holding stays one.
+		#[arg(long)]
+		spread: bool,
 	},
 	/// Every message the operator key signed that the wallet's coins rest
 	/// on, as evidence lines (`{"lines": […]}`): what the wallet hands a
@@ -320,9 +347,29 @@ enum Cmd {
 		#[arg(long)]
 		at_once: bool,
 	},
+	/// Restores the wallet's leaves from published trees alone, the server
+	/// not asked: every `.json` file of `dir`, each a tree as `/v1/tree`
+	/// serves it (or a list of them), from any copy of them. Each tree is
+	/// rebuilt and checked against the chain; a leaf is the wallet's when
+	/// its owner nonce carries the wallet's tag. Then `exit` takes each coin
+	/// home.
+	RestoreTrees {
+		/// The directory of published trees.
+		dir: PathBuf,
+		/// Also looks, by their keys, at leaves whose nonces carry no tag
+		/// (made before nonces were tagged): one key derivation a leaf.
+		#[arg(long)]
+		untagged: bool,
+	},
 	/// One step of the history a restore left: at most 20 of its coins,
-	/// checked as the restore checks a coin. `sync` runs one step too.
-	RestoreHistory,
+	/// checked as the restore checks a coin. `sync` runs a slice of about a
+	/// second.
+	RestoreHistory {
+		/// A slice of about this many milliseconds, past the coin it is
+		/// checking when they run out, rather than a whole step.
+		#[arg(long = "budget-ms")]
+		budget_ms: Option<u64>,
+	},
 	/// The refresh fee of each coin a participation would give up (every
 	/// live coin when none is named), priced by its asset's schedule, before
 	/// anything is signed: what `participate --shown` takes.
@@ -436,6 +483,11 @@ enum Cmd {
 		/// The most the refresh may cost, in millionths of each coin.
 		#[arg(long)]
 		max_fee_ppm: Option<u64>,
+		/// Gives up these received coins alone (what one rule of
+		/// `refresh-needed` names, as its `arriving` coins or its `give_up`),
+		/// leaving every other one live to pay with. Repeat for each coin.
+		#[arg(long = "leaf")]
+		leaves: Vec<String>,
 	},
 	/// Takes back a participation of the wallet's that the operator holds
 	/// pending, before a round takes it: its coins are live again.
@@ -527,6 +579,15 @@ enum Cmd {
 		/// ahead only on that very fee and those coins.
 		#[arg(long)]
 		shown: Option<String>,
+		/// The caller's name for this payment, kept with it (at most 128
+		/// bytes, not white space alone). Asked again under it, the same way
+		/// (`--amount` or `--coins`), it is the same payment, never paid
+		/// twice; under another, it is another payment, even of the same
+		/// amount to the same address while the first is under way. Without
+		/// it, the same asset, amount and address the wallet has not finished
+		/// paying is the same payment.
+		#[arg(long, conflicts_with = "quote")]
+		payment_id: Option<String>,
 	},
 	/// Every offboard the wallet asked for, and where it stands on the
 	/// chain. Asks the node only.
@@ -706,6 +767,11 @@ enum Cmd {
 	/// the asset through the operator, the BTC through Bark.
 	#[command(subcommand, name = "btc-swap")]
 	BtcSwap(BtcSwapCmd),
+	/// A lock between two holders (`htlc-2`): a payer's coin locked to a
+	/// payee under a payment hash, out of round, claimed by the payee with
+	/// the preimage or refunded to the payer from its timeout.
+	#[command(subcommand)]
+	Lock(LockCmd),
 	/// Every refusal the wallet made, with its reason.
 	Refusals,
 	/// The Bitcoin side: Bark's wallet for Bitcoin arks, in `<datadir>/bitcoin`.
@@ -935,6 +1001,23 @@ enum OrderCmd {
 		#[arg(long)]
 		shown: Option<String>,
 	},
+	/// Gives an order the wallet rests in the tree a fresh coin in the
+	/// operator's next round, and keeps it: the same id, terms and amount,
+	/// its depth back to that of a round's leaf and four fills ahead of it.
+	/// The round's fee is paid from another coin of the asset the order
+	/// sells; `sync` publishes the new coin once the round is final.
+	RefreshResting {
+		order: String,
+		/// The most the refresh's fee may be, in millionths of what it gives up.
+		#[arg(long)]
+		max_fee_ppm: Option<u64>,
+		/// Only says what the refresh would give up and cost, signing nothing.
+		#[arg(long, conflicts_with = "shown")]
+		quote: bool,
+		/// The quote shown to the user, as `--quote` answered it.
+		#[arg(long)]
+		shown: Option<String>,
+	},
 	/// Takes back what an order holds where it rests, by its REFUND, once
 	/// the chain's median time has passed its expiry: to an address of the
 	/// wallet's.
@@ -960,6 +1043,11 @@ enum SwapCmd {
 		want_asset: String,
 		#[arg(long)]
 		want: u64,
+		/// Pays from these coins alone (each a live coin of the asset given
+		/// that the wallet can pay from now, else refused before anything is
+		/// held); unnamed, the wallet chooses.
+		#[arg(long = "leaf")]
+		leaves: Vec<String>,
 	},
 	/// Takes an offer, signing the wallet's side. The coins the swap gives
 	/// the wallet carry the earliest dates of every coin it spends, which are
@@ -985,6 +1073,60 @@ enum SwapCmd {
 	},
 	/// Cancels an offer or acceptance not completed.
 	Cancel { swap: String },
+}
+
+#[derive(Subcommand)]
+enum LockCmd {
+	/// As the payee: asks for a lock of `--amount` of `--asset` under
+	/// `--hash`, timing out no earlier than `--min-timeout` (a median time)
+	/// when named. Prints the request the payer locks to.
+	Request {
+		#[arg(long)]
+		asset: String,
+		#[arg(long)]
+		amount: u64,
+		#[arg(long)]
+		hash: String,
+		#[arg(long)]
+		min_timeout: Option<u32>,
+	},
+	/// As the payer: locks the request's amount to its payee under its hash,
+	/// out of round, until `--timeout` (a median time) or `--timeout-in`
+	/// seconds from the chain's median time.
+	To {
+		request: String,
+		#[arg(long)]
+		timeout: Option<u32>,
+		#[arg(long)]
+		timeout_in: Option<u32>,
+	},
+	/// As the payee: whether the lock under `hash` is held, its home date at
+	/// least `--need` seconds away.
+	Ready {
+		hash: String,
+		#[arg(long, default_value_t = 0)]
+		need: u64,
+	},
+	/// As the payee: claims the lock under `hash` with `preimage`.
+	Claim { hash: String, preimage: String },
+	/// As the payer: refunds the lock under `hash`, from its timeout.
+	Refund { hash: String },
+	/// As the payee: notes that the other leg is being paid for the
+	/// preimage of `hash`, before paying it: from the lock's home date it is
+	/// taken on the chain unless claimed.
+	Paid { hash: String },
+	/// As the payee: clears that mark once the payment of the other leg
+	/// has failed for good, so the lock goes back to its payer from its
+	/// timeout, out of round. Refused while the payment may still complete
+	/// or once the preimage is known.
+	Unpaid { hash: String },
+	/// As the payee: the preimage of `hash`, learnt elsewhere: kept, posted
+	/// to the operator, and the lock claimed when it is held.
+	Preimage { hash: String, preimage: String },
+	/// The operator's word on the locks under `hash`.
+	Status { hash: String },
+	/// Every lock the wallet takes part in.
+	List,
 }
 
 #[derive(Subcommand)]
@@ -1109,7 +1251,9 @@ fn btc_swap(w: &mut Wallet, datadir: &Path, c: BtcSwapCmd) -> Result<Value, bark
 						Some("cancel_receive") => bitcoin::cancel_receive(datadir, inv),
 						_ => continue,
 					};
-					acted |= result["state"] != "waiting" && result["state"] != "pending";
+					// A payment in flight, or one Bark could not be read on, is asked
+					// again after a pause.
+					acted |= !matches!(result["state"].as_str(), Some("waiting" | "pending" | "unknown"));
 					let after = w.btc_swap_bitcoin(id, &result)?;
 					ran.push(json!({"swap": id, "bitcoin": result, "after": after}));
 				}
@@ -1284,6 +1428,11 @@ enum LightningCmd {
 		/// seconds; `sync` follows it after that.
 		#[arg(long, default_value_t = 60)]
 		wait: u64,
+		/// Pays from these coins alone (each a live coin of the invoice's
+		/// asset that the wallet can pay from now, else refused before
+		/// anything is signed); unnamed, the wallet chooses.
+		#[arg(long = "leaf")]
+		leaves: Vec<String>,
 	},
 	/// Every payment over Lightning the wallet made, with where it stands.
 	Payments,
@@ -1387,10 +1536,13 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		},
 		_ => {},
 	}
+	if let Cmd::SyncSize { store, offset } = &cli.command {
+		return sync_size(store, *offset);
+	}
 	if let Cmd::Operators { registry, genesis } = &cli.command {
 		return bark::arca::command::operators(registry, genesis.as_deref());
 	}
-	if let Cmd::Create { server, from_registry, registry, node_url, node_user, node_password_file, node_cookie, mnemonic, mnemonic_file,
+	if let Cmd::Create { server, from_registry, operator_record, registry, node_url, node_user, node_password_file, node_cookie, mnemonic, mnemonic_file,
 		account, exit_delay_units, min_exit_delay_units, max_exit_delay_units, restore_at_once } = cli.command
 	{
 		// `-` reads the standard input itself: a path such as /dev/stdin
@@ -1409,9 +1561,17 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		};
 		// From the registry: the record's signature checked here, the server's
 		// address taken from it, and what the server must show to be pinned.
-		let (server, joined) = match (server, from_registry) {
-			(Some(s), None) => (s, None),
-			(None, Some(key)) => {
+		let offline = operator_record.is_some();
+		let (server, joined) = match (server, from_registry, operator_record) {
+			(None, None, Some(f)) => {
+				let text = std::fs::read_to_string(&f).map_err(|e| bark::arca::Error::Io(format!("{}: {}", f.display(), e)))?;
+				let entry: serde_json::Value = serde_json::from_str(&text)
+					.map_err(|e| bark::arca::Error::Parse(format!("{}: {}", f.display(), e)))?;
+				let (listing, expect) = bark::arca::registry::verified(&entry)?;
+				(entry["record"]["api"].as_str().unwrap_or("").to_string(), Some((expect, listing)))
+			},
+			(Some(s), None, None) => (s, None),
+			(None, Some(key), None) => {
 				let r = bark::arca::registry::RegistryClient::new(registry.as_deref().unwrap_or(""))?;
 				let (record, listing) = r.operator(&key)?;
 				let expect = bark::arca::registry::Expected::of(&record)?;
@@ -1424,6 +1584,7 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 			cfg.expect = Some(e);
 			l
 		});
+		cfg.offline = offline;
 		cfg.node_user = node_user;
 		cfg.node_password = match node_password_file {
 			Some(f) => Some(std::fs::read_to_string(&f).map_err(|e| bark::arca::Error::Io(format!("{}: {}", f.display(), e)))?
@@ -1456,7 +1617,10 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		}
 		// A mnemonic given may have held coins: they are restored from what
 		// the server serves to the wallet's mailbox key, every record checked.
-		if restoring {
+		if restoring && offline {
+			info["restore"] = json!({"note": "created from the operator's signed record alone, the server not asked: restore-trees takes \
+				the wallet's coins from the trees the operator published"});
+		} else if restoring {
 			info["restore"] = w.restore_with(restore_at_once).unwrap_or_else(|e| json!({"error": {"kind": e.kind(), "message": e.to_string(),
 				"note": "the restore stopped at this error: what it took before it is kept (`arca coins`, `arca participations`), and \
 				`arca restore` takes the rest once the cause is gone"}}));
@@ -1477,7 +1641,7 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 	// spend through the operator, and refuses while no witness succeeds.
 	// `sync` takes the exit steps whose date has come before it asks the
 	// operator anything, and witnesses itself, patiently.
-	if !matches!(cli.command, Cmd::Address | Cmd::OpenampKey | Cmd::Balance { .. } | Cmd::Coins | Cmd::Record { .. } | Cmd::Refusals | Cmd::Participations
+	if !matches!(cli.command, Cmd::Address | Cmd::RestoreTrees { .. } | Cmd::OpenampKey | Cmd::Balance { .. } | Cmd::Coins | Cmd::Record { .. } | Cmd::Refusals | Cmd::Participations
 		| Cmd::Exit { .. } | Cmd::SpeedUp { .. } | Cmd::Schedule | Cmd::Sync { .. } | Cmd::Orders | Cmd::Offboards | Cmd::Order(OrderCmd::Refund { .. }) | Cmd::Claims { .. }
 		| Cmd::Channel(ChannelCmd::List) | Cmd::Channel(ChannelCmd::Exit { .. })
 		| Cmd::Distributions | Cmd::Plans | Cmd::Watchtower(_))
@@ -1506,8 +1670,8 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 			eprintln!("arca: re-check on start: {}", v);
 		}
 	}
-	match cli.command {
-		Cmd::Create { .. } | Cmd::Bitcoin { .. } | Cmd::Operators { .. } | Cmd::BtcWatchtower(_) => unreachable!("handled above"),
+	let out = match cli.command {
+		Cmd::Create { .. } | Cmd::Bitcoin { .. } | Cmd::Operators { .. } | Cmd::SyncSize { .. } | Cmd::BtcWatchtower(_) => unreachable!("handled above"),
 		Cmd::Info => w.info(),
 		Cmd::Supply { asset: a } => w.supply(asset(&a)?),
 		Cmd::LeafTemplate { template } => w.leaf_template(template.as_deref()),
@@ -1522,7 +1686,8 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		Cmd::InstantBudget { share } => w.set_instant_budget_text(&share),
 		Cmd::InstantLimit { value } => w.set_instant_limit_text(&value),
 		Cmd::CoinPlaces => w.coin_places(),
-		Cmd::SettleFirst { coins, asset: a, max_fee_ppm } => w.settle_first(&coins, a.as_deref().map(asset).transpose()?, max_fee_ppm),
+		Cmd::SettleFirst { coins, asset: a, max_fee_ppm, spread } =>
+			w.settle_first_spread(&coins, a.as_deref().map(asset).transpose()?, max_fee_ppm, spread),
 		Cmd::WatchBond { evidence, fee_asset } => {
 			// A file is what `bond-evidence` printed, or one line a line.
 			let mut lines = vec![];
@@ -1571,8 +1736,9 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		Cmd::SendQuote { request, amount, asset: a, route } =>
 			w.send_quote_routed(&request, amount, a.as_deref().map(asset).transpose()?, route.as_deref()),
 		Cmd::Mailbox => w.mailbox(),
-		Cmd::Lightning(LightningCmd::Pay { invoice, asset: a, max_fee_ppm, timeout, wait }) => {
-			let mut v = w.lightning_pay_until(&invoice, a.as_deref().map(asset).transpose()?, max_fee_ppm, timeout)?;
+		Cmd::Lightning(LightningCmd::Pay { invoice, asset: a, max_fee_ppm, timeout, wait, leaves }) => {
+			let from = a.as_deref().map(asset).transpose()?;
+			let mut v = w.paying_from(&leaves, |w| w.lightning_pay_until(&invoice, from, max_fee_ppm, timeout))?;
 			let hash = v["paying"]["payment_hash"].as_str().unwrap_or("").to_string();
 			v["payment"] = w.lightning_follow(&hash, std::time::Duration::from_secs(wait))?;
 			Ok(v)
@@ -1588,7 +1754,21 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		Cmd::Lightning(LightningCmd::Receives) => w.lightning_receives(),
 		Cmd::Lightning(LightningCmd::Claim { .. }) => unreachable!("handled above"),
 		Cmd::Restore { at_once } => w.restore_with(at_once),
-		Cmd::RestoreHistory => match w.restore_history()? {
+		Cmd::RestoreTrees { dir, untagged } => {
+			let mut trees = vec![];
+			let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).map_err(|e| bark::arca::Error::Io(format!("{}: {}", dir.display(), e)))?
+				.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.extension().is_some_and(|x| x == "json")).collect();
+			files.sort();
+			for f in files {
+				let text = std::fs::read_to_string(&f).map_err(|e| bark::arca::Error::Io(format!("{}: {}", f.display(), e)))?;
+				match serde_json::from_str::<serde_json::Value>(&text).map_err(|e| bark::arca::Error::Parse(format!("{}: {}", f.display(), e)))? {
+					serde_json::Value::Array(l) => trees.extend(l),
+					t => trees.push(t),
+				}
+			}
+			w.restore_from_trees(&trees, untagged)
+		},
+		Cmd::RestoreHistory { budget_ms } => match w.restore_history_within(budget_ms)? {
 			Some(v) => Ok(v),
 			None => Ok(json!({"left": 0})),
 		},
@@ -1641,7 +1821,8 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 			let txid = bark::arca::elements::Txid::from_str(&txid).map_err(|e| bark::arca::Error::Parse(format!("the transaction: {}", e)))?;
 			w.speed_up(txid, fee_asset.as_deref().map(asset).transpose()?, rate, max_fee)
 		},
-		Cmd::RefreshReceived { max_fee_ppm } => w.refresh_received(max_fee_ppm),
+		Cmd::RefreshReceived { max_fee_ppm, leaves } if leaves.is_empty() => w.refresh_received(max_fee_ppm),
+		Cmd::RefreshReceived { max_fee_ppm, leaves } => w.refresh_received_of(max_fee_ppm, Some(&leaves)),
 		Cmd::WithdrawParticipation { participation } => w.withdraw_participation(&participation),
 		Cmd::Exit { leaf_id, fee_asset, quote: true, .. } => w.exit_quote(&leaf_id, fee_asset.as_deref().map(asset).transpose()?),
 		Cmd::Exit { leaf_id, fee_asset, quote: false, shown } => {
@@ -1712,8 +1893,16 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 				.map_err(|e| bark::arca::Error::Parse(format!("the cancel shown: {}", e)))).transpose()?;
 			w.order_cancel_resting(&order, shown.as_ref())
 		},
+		Cmd::Order(OrderCmd::RefreshResting { order, max_fee_ppm, quote, shown }) => {
+			if quote {
+				return w.order_refresh_resting_quote(&order, max_fee_ppm);
+			}
+			let shown = shown.map(|s| serde_json::from_str::<Value>(&s)
+				.map_err(|e| bark::arca::Error::Parse(format!("the refresh shown: {}", e)))).transpose()?;
+			w.order_refresh_resting(&order, max_fee_ppm, shown.as_ref())
+		},
 		Cmd::Orders => w.orders(),
-		Cmd::Offboard { asset: a, amount, coins, value, expiry, address, script, fee_asset, max_fee_ppm, quote, shown } => {
+		Cmd::Offboard { asset: a, amount, coins, value, expiry, address, script, fee_asset, max_fee_ppm, quote, shown, payment_id } => {
 			let a = asset(&a)?;
 			let script = w.offboard_script(address.as_deref(), script.as_deref())?;
 			if let (Some(value), Some(expiry)) = (value, expiry) {
@@ -1729,14 +1918,35 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 			}
 			let shown = shown.map(|s| serde_json::from_str::<Value>(&s)
 				.map_err(|e| bark::arca::Error::Parse(format!("the offboard shown: {}", e)))).transpose()?;
-			w.offboard_of(a, of, &script, fee_asset.as_deref().map(asset).transpose()?, max_fee_ppm, shown.as_ref())
+			w.offboard_of(a, of, &script, fee_asset.as_deref().map(asset).transpose()?, max_fee_ppm, shown.as_ref(), payment_id.as_deref())
 		},
 		Cmd::Offboards => w.offboards(),
-		Cmd::Swap(SwapCmd::Offer { give_asset, give, want_asset, want }) => w.swap_offer(asset(&give_asset)?, give, asset(&want_asset)?, want),
+		Cmd::Swap(SwapCmd::Offer { give_asset, give, want_asset, want, leaves }) => {
+			let (g, wa) = (asset(&give_asset)?, asset(&want_asset)?);
+			w.paying_from(&leaves, |w| w.swap_offer(g, give, wa, want))
+		},
 		Cmd::Swap(SwapCmd::Accept { offer, accept_near_deadline }) => w.swap_accept(&offer, accept_near_deadline),
 		Cmd::Swap(SwapCmd::Complete { accept, accept_near_deadline }) => w.swap_complete(&accept, accept_near_deadline),
 		Cmd::Swap(SwapCmd::Cancel { swap }) => w.swap_cancel(&swap),
 		Cmd::BtcSwap(c) => btc_swap(&mut w, &datadir, c),
+		Cmd::Lock(LockCmd::Request { asset: a, amount, hash, min_timeout }) => w.lock_request(asset(&a)?, amount, unhex32(&hash)?, min_timeout),
+		Cmd::Lock(LockCmd::To { request, timeout, timeout_in }) => {
+			let req: Value = serde_json::from_str(&request).map_err(|e| bark::arca::Error::Parse(format!("the lock request: {}", e)))?;
+			let t = match (timeout, timeout_in) {
+				(Some(t), None) => t,
+				(None, Some(d)) => w.median_time()?.saturating_add(d),
+				_ => return Err(bark::arca::Error::Parse("name the lock's timeout: --timeout or --timeout-in".into())),
+			};
+			w.lock_to(&req, t)
+		},
+		Cmd::Lock(LockCmd::Ready { hash, need }) => w.lock_ready(&hash.to_lowercase(), need),
+		Cmd::Lock(LockCmd::Claim { hash, preimage }) => w.lock_claim(&hash.to_lowercase(), unhex32(&preimage)?),
+		Cmd::Lock(LockCmd::Refund { hash }) => w.lock_refund(&hash.to_lowercase()),
+		Cmd::Lock(LockCmd::Paid { hash }) => w.lock_paid(&hash.to_lowercase()),
+		Cmd::Lock(LockCmd::Unpaid { hash }) => w.lock_unpaid(&hash.to_lowercase()),
+		Cmd::Lock(LockCmd::Preimage { hash, preimage }) => w.lock_preimage_known(&hash.to_lowercase(), unhex32(&preimage)?),
+		Cmd::Lock(LockCmd::Status { hash }) => w.lock_status(&hash.to_lowercase()),
+		Cmd::Lock(LockCmd::List) => w.locks(),
 		Cmd::Refusals => w.refusals(),
 		Cmd::Participations => w.participations(),
 		Cmd::Distribute { list, asset: a, return_address, quote, shown, days, vest } => {
@@ -1796,7 +2006,12 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		},
 		Cmd::Claims { scan } => w.claims(scan),
 		Cmd::Claim { claims, scan } => w.claim(&claims, scan),
-	}
+	};
+	// What the command's searches read of the chain is kept for the next
+	// command, each a process of its own: a store that cannot keep it costs
+	// that command the reads, no more.
+	let _ = w.keep_chain_seen();
+	out
 }
 
 /// The claims of a distribution's list: a file, or `-` for standard input,
@@ -1872,6 +2087,25 @@ fn read_order(arg: &str) -> Result<String, bark::arca::Error> {
 		Some(path) => std::fs::read_to_string(path).map_err(|e| bark::arca::Error::Io(format!("the order {}: {}", path, e))),
 		None => Ok(arg.to_string()),
 	}
+}
+
+/// `arca sync-size`: the store read where it is, or from a private copy of
+/// what follows `offset`, removed after.
+fn sync_size(path: &std::path::Path, offset: u64) -> Result<serde_json::Value, bark::arca::Error> {
+	use std::io::{Read, Seek};
+	let io = |e: std::io::Error| bark::arca::Error::Store(format!("{}: {}", path.display(), e));
+	if offset == 0 {
+		return bark::arca::size::sync_size(&bark::arca::store::Store::open_read_only(path)?);
+	}
+	let copy = std::env::temp_dir().join(format!("arca-sync-size-{}.sqlite", std::process::id()));
+	let mut f = std::fs::File::open(path).map_err(io)?;
+	f.seek(std::io::SeekFrom::Start(offset)).map_err(io)?;
+	let mut out = std::fs::File::create(&copy).map_err(io)?;
+	std::io::copy(&mut f.take(u64::MAX), &mut out).map_err(io)?;
+	drop(out);
+	let sized = bark::arca::store::Store::open_read_only(&copy).and_then(|s| bark::arca::size::sync_size(&s));
+	let _ = std::fs::remove_file(&copy);
+	sized
 }
 
 fn main() {

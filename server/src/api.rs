@@ -22,6 +22,17 @@ pub struct ErrorDetail {
 	pub message: String,
 }
 
+/// One entry of a batched read's answer (`trees`, `participation_statuses`):
+/// exactly what the call made alone answers for that item, its answer or its
+/// refusal (an [`ErrorBody`], `{"error": …}`), so an item the server refuses
+/// fails its own entry alone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Each<T> {
+	Refused(ErrorBody),
+	Answered(Box<T>),
+}
+
 /// Every code a refusal carries (`ErrorDetail::code`), each answered with
 /// the status `crate::http::status_of` gives it: a 4xx says the request was
 /// not taken, and nothing it asked for was done; a 5xx (`internal`,
@@ -30,17 +41,17 @@ pub struct ErrorDetail {
 /// codes out of the source and compares them with this list, and the wallet's
 /// own test compares it with the codes the wallet knows.
 pub const REFUSAL_CODES: &[&str] = &[
-	"bad_attestation", "bad_forfeit", "bad_signature", "board_exists", "board_not_final", "board_output", "channel_state", "conflict",
+	"bad_attestation", "bad_forfeit", "bad_signature", "board_exists", "board_not_final", "board_output", "busy", "channel_state", "conflict",
 	"declined", "delegated", "depth_limit", "double_spend", "fee", "forfeit_set", "frozen", "hash_reused", "htlc", "in_round", "in_use", "internal", "invalid_coin",
 	"invalid_leaf", "invalid_record", "invoice",
-	"invalid_transaction", "key_reused", "lapsed", "leaf_set", "lightning_unavailable", "malformed", "margin", "merge", "no_lightning",
+	"invalid_transaction", "key_reused", "lapsed", "leaf_set", "lightning_unavailable", "lock", "malformed", "margin", "merge", "no_lightning",
 	"no_lowest_node", "nonce_unknown",
-	"nonce_used", "not_accepted", "not_an_order", "not_in_round", "not_live", "not_on_node", "not_participating", "not_synced", "not_withdrawable", "on_chain", "open_reassignment",
+	"nonce_used", "not_accepted", "not_an_order", "not_declined", "not_in_round", "not_live", "not_on_node", "not_participating", "not_synced", "not_withdrawable", "on_chain", "open_reassignment",
 	"operator_key", "order", "order_expiring", "order_moved", "order_not_final", "order_spent", "order_taken", "out_of_bounds", "owed_claimed",
 	"owed_withdrawn", "planned", "rate_limited", "rate_stale", "receive_cap", "release_early", "request_lapsed", "request_too_large",
 	"round_not_final", "salt",
 	"script_reused", "signer_replaced", "signer_unavailable", "template", "unauthenticated", "unbalanced", "unknown_batch", "unknown_board",
-	"unknown_fill", "unknown_leaf", "unknown_order", "unknown_participation", "unknown_payment", "unknown_plan", "value", "vesting", "wrong_chain", "wrong_operator", "wrong_round",
+	"unknown_fill", "unknown_leaf", "unknown_lock", "unknown_order", "unknown_participation", "unknown_payment", "unknown_plan", "value", "vesting", "wrong_chain", "wrong_operator", "wrong_round",
 ];
 
 /// `GET /v1/chain`: where the operator's finality service stands, so an
@@ -91,6 +102,84 @@ pub struct ChainProgress {
 	pub rounds_waiting: Vec<RoundWaiting>,
 	/// How many rounds are broadcast and not yet final.
 	pub rounds_waiting_count: u64,
+	/// How old the figures read from the database are, and which of them
+	/// could not be read again at the last try.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub reads: Option<ChainReads>,
+	/// The database's connection pool: its settings, and how often tasks
+	/// waited for a connection or were refused one since the server started.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub database_pool: Option<DatabasePoolInfo>,
+}
+
+/// `chain`'s reads of the database: the age of each part in seconds
+/// (`rounds_waiting`, `holdings`, `pool`), and the parts whose latest read
+/// failed (`failed`). A part named there is shown as last read, however old
+/// its age says it is; a part never read yet is not shown at all, the call
+/// refused (`busy` when the database's pool was busy, else `internal`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChainReads {
+	pub rounds_waiting_age_seconds: u64,
+	pub holdings_age_seconds: u64,
+	pub pool_age_seconds: u64,
+	pub failed: Vec<String>,
+}
+
+/// The database's connection pool, in `/v1/chain`: its settings, what is
+/// open now, and counts since the server started. `timed_out` is the line to
+/// watch: each is a task or a request refused because every connection was
+/// in use for the whole of `wait_ms` (a request is answered `busy`).
+/// `waited` and `wait_ms_total` rising faster than `gets` say the pool is
+/// near that point before anyone is refused. `closed_stuck` counts
+/// connections handed back with a statement still running on them and
+/// taken out of the pool, `set_aside` those of them still waiting for
+/// their statement to end (each keeps a place of `size`), and
+/// `statements_cancelled` the statements PostgreSQL cancelled: past the
+/// statement limit, unless an administrator cancelled them.
+/// `mailbox_reads` is the same of the connections kept for mailbox reads,
+/// apart from the pool's; absent when the reads draw from the pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabasePoolInfo {
+	pub size: u32,
+	pub wait_ms: u64,
+	pub statement_timeout_ms: u64,
+	pub connections: u32,
+	pub idle: u32,
+	pub gets: u64,
+	pub waited: u64,
+	pub timed_out: u64,
+	pub wait_ms_total: u64,
+	pub closed_stuck: u64,
+	#[serde(default)]
+	pub set_aside: u64,
+	#[serde(default)]
+	pub statements_cancelled: u64,
+	pub closed_broken: u64,
+	pub created: u64,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub mailbox_reads: Option<DatabaseLaneInfo>,
+}
+
+/// The connections kept for mailbox reads ([`DatabasePoolInfo::mailbox_reads`]),
+/// each count as the pool's of the same name. `timed_out` above zero says
+/// mailbox reads were refused `busy` for want of one; `waited` climbing
+/// toward `gets` says the lane is near full.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseLaneInfo {
+	pub size: u32,
+	pub connections: u32,
+	pub idle: u32,
+	pub gets: u64,
+	pub waited: u64,
+	pub timed_out: u64,
+	pub wait_ms_total: u64,
+	pub closed_stuck: u64,
+	pub set_aside: u64,
+	pub closed_broken: u64,
+	pub created: u64,
 }
 
 /// One asset's pool flow, in atoms as decimal strings.
@@ -195,6 +284,16 @@ pub struct Info {
 	/// whose wallets read each key's mailbox with `mailbox_read`.
 	#[serde(default)]
 	pub mailbox_reads: u32,
+	/// The most items one `trees` or `participation_statuses` names; 0 for a
+	/// server without them, whose wallets ask for each item alone (`tree`,
+	/// `participation_status`), as they do when one answers them 404.
+	#[serde(default)]
+	pub batched_reads: u32,
+	/// What `leaf_data` reads past a settled cursor (`since`) take; zeros
+	/// for a server without such reads, whose wallets read every leaf served
+	/// to their mailbox key from the first page to catch up.
+	#[serde(default)]
+	pub leaf_data: LeafDataInfo,
 	/// Whether the operator co-signs a transfer or a fill whose checkpoints
 	/// carry their owners' exit (`checkpoint_exit` in the request): false
 	/// for an operator that does not, or a server that predates it.
@@ -210,6 +309,10 @@ pub struct Info {
 	/// to their destinations.
 	#[serde(default)]
 	pub offboards: OffboardsInfo,
+	/// How the operator bounds `htlc-2` locks; it co-signs them when
+	/// `templates.list` names `htlc-2`.
+	#[serde(default)]
+	pub locks: LocksInfo,
 }
 
 /// How the operator moves a released participation's offboard outputs to
@@ -314,10 +417,11 @@ pub struct FillsInfo {
 	/// seconds of the round being built (by the chain's median time) is
 	/// voided, and the round is built again without it.
 	pub forfeit_window_seconds: u32,
-	/// The seconds between the operator's rounds while participations wait,
-	/// a fill round among them; 0 when it builds rounds only when asked. A
-	/// wallet with a take pending wakes within this and within half the
-	/// forfeit window, so it hands its forfeits over in time.
+	/// The minimum spacing in seconds between block-triggered rounds while
+	/// participations wait, a fill round among them, with a bounded fallback
+	/// grace when no block becomes final; 0 when it builds rounds only when
+	/// asked. A wallet with a take pending wakes within this and within half
+	/// the forfeit window, so it hands its forfeits over in time.
 	#[serde(default)]
 	pub round_interval_seconds: u64,
 	/// The most seconds one pass over the rounds (following the chain,
@@ -332,6 +436,14 @@ pub struct FillsInfo {
 	/// together, and one round fills their sum and pays each its own leaf.
 	#[serde(default)]
 	pub shared: bool,
+	/// Whether a resting order's maker can give it a fresh coin in a round
+	/// and keep it (the same id, terms and amount): a participation that
+	/// gives up the coin it rests at for an `order-3` leaf of the same order,
+	/// published once the round is final. A part fill is co-signed only
+	/// while what rests stays short of the depth limit, so the order can
+	/// always be cancelled.
+	#[serde(default)]
+	pub refresh_keeps_order: bool,
 }
 
 /// An asset's Lightning leg: the operator's SeqLN node in that asset.
@@ -480,6 +592,11 @@ pub struct ParticipationsInfo {
 	/// in a refresh that may wait and still pay with it.
 	#[serde(default)]
 	pub withdraw: bool,
+	/// The operator takes a participation out of the round it is in for the
+	/// owners of its coins (`decline_participation`), so a wallet that
+	/// refuses a new leaf of that round has its coins back at once.
+	#[serde(default)]
+	pub decline: bool,
 	/// The operator reads `forfeits_before_broadcast` on a participation:
 	/// a wallet that hands over its forfeits against a round's transaction
 	/// before it is broadcast says so, and one that does not is refused, in
@@ -496,8 +613,9 @@ pub struct ParticipationsInfo {
 	#[serde(default)]
 	pub record_formats: bool,
 	/// The operator reads `arriving` on a participation: a refresh of
-	/// payments arriving, as its records bear them out, runs ahead of other
-	/// refreshes and past the in-flight cap, up to twice it.
+	/// payments arriving, as its records bear them out coin by coin, runs
+	/// ahead of other refreshes, and what those coins open may run past the
+	/// in-flight cap within the asset's lane (`assets[].arriving_lane`).
 	#[serde(default)]
 	pub arriving: bool,
 }
@@ -1014,6 +1132,92 @@ pub struct TransferInput {
 	/// output order, `SHA256("Arca/delegate" ‖ genesis_hash ‖ K_1 ‖ … ‖ K_m)`.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub delegation_sig: Option<String>,
+	/// For a coin that is an `htlc-2` lock, the ending it is given up by
+	/// ([`crate::locks`]): `{"path": "claim", "preimage": hex}` or
+	/// `{"path": "refund"}`. Its signatures are then that path's holder's.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lock: Option<LockSpendJson>,
+}
+
+/// How an `htlc-2` lock is ended: its claim, with the preimage, or its refund.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockSpendJson {
+	/// `claim` or `refund`.
+	pub path: String,
+	/// The claim's preimage; absent for a refund.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub preimage: Option<String>,
+}
+
+/// An `htlc-2` leaf's terms beside its owner's (the payee's) key, nonces
+/// and exit delay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockTermsJson {
+	pub payment_hash: String,
+	/// `T`, the median time from which the refund opens.
+	pub timeout: u32,
+	/// The payer's key for this lock, x-only.
+	pub refunder: String,
+	pub refund_delay_units: u16,
+	/// The mailbox the lock's record goes to for the payer, beside the
+	/// payee's: the one its wallet and its restore read. The payer's key
+	/// for the lock when absent. Not part of the leaf.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub payer_mailbox: Option<String>,
+}
+
+/// `POST /v1/lock_status`: the locks under a payment hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockStatusRequest {
+	pub payment_hash: String,
+}
+
+/// `POST /v1/lock_preimage`: the preimage of a lock's hash, from anyone who
+/// has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockPreimage {
+	pub payment_hash: String,
+	pub preimage: String,
+}
+
+/// The answer to `lock_status` and `lock_preimage`: every lock the operator
+/// keeps under the hash, and the preimage once it knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockStatus {
+	pub payment_hash: String,
+	pub locks: Vec<LockInfo>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub preimage: Option<String>,
+}
+
+/// One lock.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockInfo {
+	pub leaf_id: String,
+	pub payee: String,
+	pub payer: String,
+	pub timeout: u32,
+	/// `open`, `claimed` or `refunded`.
+	pub state: String,
+}
+
+/// How the operator bounds `htlc-2` locks ([`crate::locks`]); zeros from a
+/// server that predates them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocksInfo {
+	/// The furthest a lock's timeout may lie, in seconds from now.
+	pub max_seconds: u32,
+	/// How long before its timeout a lock's claim is no longer co-signed.
+	pub claim_margin_seconds: u32,
+	/// What the operator allows for unrolling a lock's lineage on the chain:
+	/// a lock's timeout lies at least its payee's delay and this out, and
+	/// its timeout, its payer's delay and this fit before the batches' expiry.
+	pub unroll_seconds: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1053,9 +1257,13 @@ pub struct TransferOutput {
 	/// is `arca/collab-2` (its receive request asks for it); absent or
 	/// `vtxo-1` for the tapscript path; `landing-2` for a landing leaf that
 	/// lands at its own index (its receive request asks for it).
-	/// `htlc-1` and `landing-1` are named by their terms.
+	/// `htlc-1`, `htlc-2` and `landing-1` are named by their terms.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub template: Option<String>,
+	/// The terms of an `htlc-2` leaf, a lock between two holders whose
+	/// payee is the owner ([`crate::locks`]).
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub lock: Option<LockTermsJson>,
 	/// Reserved: an output naming it is refused as malformed with
 	/// [`arca_covenant::ENCLAVE_RETIRED`].
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1192,12 +1400,12 @@ pub struct LightningReceived {
 	/// For a payment held by a send: that send leaf's timeout, a median time.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub send_timeout: Option<u32>,
-	/// The preimage, once the operator knows it.
+	/// The preimage, once the payment is claimed.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub preimage: Option<String>,
 }
 
-/// `POST /v1/lightning_preimage`: the preimage of a payment into the tree,
+/// `POST /v1/lightning_preimage`: the preimage of a held payment into the tree,
 /// from anyone who has it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LightningPreimage {
@@ -1436,7 +1644,12 @@ pub struct OrderStates {
 pub struct OrderState {
 	pub order: String,
 	/// `resting` (a taker can fill it), `exhausted` (it rests, and fills no
-	/// more: its credit keys are used), `filling` (a fill of the coin it
+	/// more: its credit keys are used, until its maker refreshes it),
+	/// `refreshing` (a round gives it a fresh coin of the same order, at its
+	/// maker's request: it takes no fill until it rests at that coin, under
+	/// the same id), `lost` (the round of its refresh left the chain for
+	/// good: the operator co-signs nothing of it, and `exit_coin` names the
+	/// coin whose exit brings its value home whole), `filling` (a fill of the coin it
 	/// rests at is recorded and not yet signed: it takes no other fill, and
 	/// the fill is either signed or dropped), `filled` (filled whole, the fill
 	/// signed), `cancelled` (its maker gave its coin up otherwise), `landed`
@@ -1457,6 +1670,18 @@ pub struct OrderState {
 	pub exit_delay_units: u16,
 	pub terms: serde_json::Value,
 	pub fills_left: u8,
+	/// How many reassignments the coin it rests at is from a round or a
+	/// board.
+	#[serde(default)]
+	pub hops: u16,
+	/// Whether the operator co-signs only a fill of the whole of what rests:
+	/// a part fill would leave the rest at its depth limit, where the order
+	/// could no longer be cancelled. Its maker's refresh lifts it.
+	#[serde(default)]
+	pub whole_only: bool,
+	/// For a `lost` order: the coin whose exit brings its value home whole.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub exit_coin: Option<String>,
 	/// The earliest first expiry of the batches the coin rests on.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub expiry: Option<u32>,
@@ -1608,6 +1833,21 @@ pub struct MailboxMessage {
 /// key bound them to it, and the transfer outputs posted to it as a mailbox.
 /// The proof binds the cursor and the page size as a `mailbox_read`'s does;
 /// a request without them reads the first page, its proof over nothing.
+///
+/// With `since` in place of `after`, a read past a settled cursor (`"0"`,
+/// or the `next` such a read answered). From `"0"` (or a cursor of another
+/// epoch) it reads every leaf from the base tables in `seq` order, as the
+/// `after` read does, its cursor `"<epoch>:W<xid>:<seq>"` while it reads on,
+/// and ends on a settled cursor. Past a settled cursor: the leaves in the order they came
+/// to be served to the key (the later of the transaction that made the leaf
+/// and the one that bound its owner key to the key), only those of
+/// transactions older than every one still running, so no leaf can still
+/// appear behind the cursor (`leaf.made_xid`, `leaf_mailbox.bound_xid`). It also answers, for each coin of `held` served to the
+/// key, its state, with the whole entry of each given up for good (in a
+/// transfer the operator co-signed, or a participation it released); and
+/// the whole entry of each leaf of `leaf_ids` served to the key. Its proof
+/// binds all of it (`auth::leaf_since_request`). `info.leaf_data` says how
+/// many of each a server reads; a server without it publishes zeros.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LeafDataRequest {
@@ -1616,6 +1856,39 @@ pub struct LeafDataRequest {
 	pub after: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub limit: Option<u32>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub since: Option<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub held: Vec<String>,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub leaf_ids: Vec<String>,
+}
+
+/// A coin a `leaf_data` read past a settled cursor was asked about as held:
+/// its state at the server, and whether it was given up for good, whose
+/// whole entry the read then serves in `asked`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HeldLeaf {
+	pub leaf_id: String,
+	pub state: String,
+	pub given: bool,
+}
+
+/// How many of each `leaf_data` reads past a settled cursor (`since`) take:
+/// the leaves of a page, the held coins and the leaves asked for by id, and
+/// the cursors' epoch. All zero for a server that reads no such cursor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LeafDataInfo {
+	pub page: u32,
+	pub held: u32,
+	pub leaf_ids: u32,
+	/// The epoch of the settled cursors (hex), which every cursor names: one
+	/// of another epoch reads from the first leaf. A database restored from
+	/// a dump starts a new one.
+	#[serde(default)]
+	pub epoch: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1626,13 +1899,22 @@ pub struct LeafData {
 	/// absent when this page holds nothing.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub next: Option<String>,
-	/// On the first page: every payment into the tree asked under a key
-	/// bound to the authenticated key and not yet claimed or failed back
-	/// (`open` or `accepted`), with the operator's participation for its
-	/// leaf once held, so a wallet restored from its mnemonic takes the leaf
-	/// up (D70).
+	/// On the first page, and on every read past a settled cursor: every
+	/// payment into the tree asked under a key bound to the authenticated
+	/// key and not yet claimed or failed back (`open` or `accepted`), with
+	/// the operator's participation for its leaf once held, so a wallet
+	/// restored from its mnemonic takes the leaf up (D70).
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub receives: Vec<ServedReceive>,
+	/// To a read past a settled cursor: each coin of `held` the server
+	/// serves to the key.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub held: Vec<HeldLeaf>,
+	/// To a read past a settled cursor: the whole entry of each leaf of
+	/// `leaf_ids`, and of each coin of `held` given up for good, that the
+	/// server serves to the key.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub asked: Vec<LeafEntry>,
 }
 
 /// A payment into the tree as `leaf_data` serves it to the mailbox key its
@@ -1933,10 +2215,14 @@ pub struct SubmitParticipation {
 	pub record_formats: Vec<String>,
 	/// The coins among `inputs` the wallet names as payments arriving
 	/// (received out of round, past what it counts as its own at once), by
-	/// leaf id, when the operator reads them (`info.participations.arriving`):
-	/// a refresh whose names the operator's records bear out runs ahead of
-	/// other refreshes and past the in-flight cap, up to twice it. Not part
-	/// of the participation's id.
+	/// leaf id, when the operator reads them (`info.participations.arriving`).
+	/// Each name is judged on its own: one the operator's records bear out
+	/// runs its refresh ahead of other refreshes, and what that coin opens
+	/// may run past the in-flight cap within the asset's lane
+	/// (`assets[].arriving_lane`); one they do not (the wallet's own change,
+	/// a round's coin) is judged as any coin, and takes nothing from the
+	/// others. A name that is not one of `inputs` is refused. Not part of the
+	/// participation's id.
 	#[serde(default, skip_serializing_if = "Vec::is_empty")]
 	pub arriving: Vec<String>,
 }
@@ -2214,6 +2500,20 @@ pub struct WithdrawParticipation {
 	pub signatures: Vec<String>,
 }
 
+/// `POST /v1/decline_participation`: the owners of the coins a participation
+/// gives up take it out of the round it is in, whose new leaf their wallet
+/// refuses; each signs the decline digest for that round
+/// (`participations::decline_digest`). `reason` is the wallet's, logged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclineParticipation {
+	pub participation_id: String,
+	pub round_txid: String,
+	pub signatures: Vec<String>,
+	#[serde(default)]
+	pub reason: String,
+}
+
 /// `POST /v1/holding_back`: of a wallet's coins ([`HOLDING_BACK_ASKED`] at
 /// most), whether on a batch leaf or paid on out of round from one, the ones
 /// that alone keep a lowest node's fronted value from coming back. `keys`
@@ -2253,6 +2553,29 @@ pub struct HoldingBackLeaf {
 #[serde(deny_unknown_fields)]
 pub struct ParticipationStatusRequest {
 	pub participation_id: String,
+}
+
+/// `POST /v1/participation_statuses`: how several participations stand at
+/// once, each named by its id as `participation_status` names it, at most
+/// `info.batched_reads` of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticipationStatusesRequest {
+	pub ids: Vec<String>,
+}
+
+/// The answer to a [`ParticipationStatusesRequest`]: for each id, in the
+/// order asked, what `participation_status` answers for it alone ([`Each`]).
+/// Entries are serialized from the first id until they reach the answer's
+/// bound on bytes (`crate::http::BATCHED_READ_BYTES`), the first always
+/// answered, or until the ids the reads' tokens taken for it pay for are
+/// read; the answer stops before the entry that would pass either bound.
+/// The ids left out, that entry's among them (it may have been read), are
+/// asked for again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParticipationStatuses {
+	pub statuses: Vec<Each<ParticipationStatus>>,
 }
 
 /// A participation: `pending` until a round takes it, `issued` once it is in
@@ -2356,6 +2679,28 @@ pub struct ParticipationOutputStatus {
 pub struct TreeRequest {
 	pub txid: String,
 	pub vout: u32,
+}
+
+/// `POST /v1/trees`: the published trees of several batches at once, each
+/// named as `tree` names it, at most `info.batched_reads` of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TreesRequest {
+	pub batches: Vec<TreeRequest>,
+}
+
+/// The answer to a [`TreesRequest`]: for each batch, in the order asked,
+/// what `tree` answers for it alone ([`Each`]). Entries are serialized from
+/// the first batch until they reach the answer's bound on bytes
+/// (`crate::http::BATCHED_READ_BYTES`), the first always answered, or until
+/// the batches the reads' tokens taken for it pay for are read; the answer
+/// stops before the entry that would pass either bound. The batches left
+/// out, that entry's among them (it may have been read), are asked for
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Trees {
+	pub trees: Vec<Each<PublishedTree>>,
 }
 
 /// A batch as the operator publishes it: its kind and everything its builder

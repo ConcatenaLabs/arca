@@ -1,5 +1,5 @@
 //! The passes over the whole history read only the items logged as they may
-//! have opened (`pass_open`, filled by the triggers of `V49__pass_reads.sql`;
+//! have opened (`pass_open`, filled by the triggers of `V53__pass_reads.sql`;
 //! `store::open`): the sightings of coins given up, the forfeited coins of
 //! transfers, the forfeits not claimed, the boards to recover, and the coins
 //! whose value is in flight. Each check is the store's own recount: the

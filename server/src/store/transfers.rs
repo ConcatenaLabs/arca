@@ -146,23 +146,38 @@ impl Store {
 	}
 
 	/// Records a transfer before it is signed: see the [module
-	/// documentation](self). First `admit` is given every reassignment
+	/// documentation](self). First acquires the two-argument RECLAIM-D node
+	/// advisory locks and runs the final in-transaction step-bound check when
+	/// `steps.check` is set. Then `admit` is given every reassignment
 	/// already recorded with the same output 0 (`(inputs, outputs)` as
 	/// encoded), under a lock on that output, and refuses the transfer when
 	/// one transaction could satisfy it and one of them. Then refuses an input
 	/// that is not live or is spent already, a nonce not issued or taken, a
 	/// key or script already known. `messages`, the ones the signer is to
-	/// sign for it, are recorded with it, and each output's notice is posted
-	/// to its mailbox as pending.
+	/// sign for it, `delegations`, and `locks` are recorded atomically in the
+	/// same transaction, and each output's notice is posted to its mailbox as
+	/// pending.
 	#[allow(clippy::too_many_arguments)]
-	pub async fn record_transfer<F>(&self, transfer_id: &[u8; 32], reassignment: &NewReassignment, admit: F,
-		inputs: &[NewTransferInput], outputs: &[NewTransferOutput], messages: &[super::SignerMessage]) -> Result<(), StoreError>
+	pub(crate) async fn record_transfer<F>(&self, transfer_id: &[u8; 32], reassignment: &NewReassignment, admit: F,
+		inputs: &[NewTransferInput], outputs: &[NewTransferOutput], messages: &[super::SignerMessage],
+		delegations: &[([u8; 32], [u8; 64])], locks: &[super::NewLock], steps: &super::ReclaimStepCheck<'_>)
+		-> Result<(), StoreError>
 	where
 		F: FnOnce(&[(Vec<u8>, Vec<u8>)]) -> Result<(), String>,
 	{
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		super::delegations::lock_reclaim_nodes(&t, steps.lock_nodes).await?;
+		if let Some((coins, cost)) = steps.check {
+			if !coins.is_empty() {
+				if let Some(v) = crate::delegations::check_reclaim_steps_on(&t, coins, cost).await? {
+					return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+				}
+			}
+		}
 		record_transfer_in(&t, transfer_id, reassignment, admit, inputs, outputs, messages).await?;
+		super::delegations::insert_delegations_in(&t, transfer_id, delegations).await?;
+		super::locks::insert_locks_on(&t, transfer_id, locks).await?;
 		t.commit().await?;
 		Ok(())
 	}
@@ -179,6 +194,13 @@ impl Store {
 		if state.get::<_, &str>(0) == "signed" {
 			return Ok(());
 		}
+		let destinations = t.query(
+			"SELECT mailbox_key FROM transfer_output WHERE transfer_id = $1
+			 UNION SELECT payer_mailbox FROM swap_lock WHERE made_by = $1",
+			&[&&transfer_id[..]],
+		).await?;
+		let mailboxes: Vec<Vec<u8>> = destinations.iter().map(|r| r.get(0)).collect();
+		super::mailbox::lock_mailboxes(&t, mailboxes.iter().map(Vec::as_slice)).await?;
 		for (k, (cp, re)) in sigs.iter().enumerate() {
 			t.execute(
 				"UPDATE transfer_input SET checkpoint_operator_sig = $3, reassignment_operator_sig = $4
@@ -192,6 +214,14 @@ impl Store {
 			t.execute(
 				"INSERT INTO mailbox_message (mailbox_key, kind, leaf_id, payload)
 				 SELECT mailbox_key, 'coin', leaf_id, $2 FROM transfer_output WHERE transfer_id = $1 AND leaf_id = $3",
+				&[&&transfer_id[..], &record, &&leaf_id[..]],
+			).await?;
+			// A lock's record goes to its payer too, to the mailbox it names
+			// (its key for the lock when it names none), so that a restore
+			// of either holder finds it.
+			t.execute(
+				"INSERT INTO mailbox_message (mailbox_key, kind, leaf_id, payload)
+				 SELECT payer_mailbox, 'coin', leaf_id, $2 FROM swap_lock WHERE made_by = $1 AND leaf_id = $3",
 				&[&&transfer_id[..], &record, &&leaf_id[..]],
 			).await?;
 		}
@@ -222,6 +252,8 @@ impl Store {
 		let posted = t.query("SELECT leaf_id, mailbox_key FROM transfer_output WHERE transfer_id = $1 ORDER BY idx",
 			&[&&transfer_id[..]]).await?;
 		let outputs: Vec<Vec<u8>> = posted.iter().map(|r| r.get(0)).collect();
+		let mailboxes: Vec<Vec<u8>> = posted.iter().map(|r| r.get(1)).collect();
+		super::mailbox::lock_mailboxes(&t, mailboxes.iter().map(Vec::as_slice)).await?;
 		for r in &posted {
 			let leaf: Vec<u8> = r.get(0);
 			let mailbox: Vec<u8> = r.get(1);
@@ -243,6 +275,10 @@ impl Store {
 		// will never exist, and each coin given back may delegate again.
 		t.execute("DELETE FROM delegation WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
 		t.execute("DELETE FROM transfer WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
+		// A lock it made goes with it; one it ended is open again.
+		t.execute("DELETE FROM swap_lock WHERE made_by = $1", &[&&transfer_id[..]]).await?;
+		t.execute("UPDATE swap_lock SET state = 'open', ended_by = NULL, updated_at = now() WHERE ended_by = $1",
+			&[&&transfer_id[..]]).await?;
 		let back = t.query(
 			"UPDATE leaf SET state = 'live', spent_by = NULL, updated_at = now()
 			 WHERE leaf_id = ANY($1) AND state = 'spent' AND spent_by = $2 RETURNING leaf_id",
@@ -263,14 +299,17 @@ impl Store {
 	/// notice of that coin, pending or withdrawn, is in the mailbox already.
 	/// Returns whether it posted one.
 	pub async fn post_notice_once(&self, mailbox: &[u8; 32], leaf_id: &[u8; 32], notice: &[u8]) -> Result<bool, StoreError> {
-		let conn = self.conn().await?;
-		let n = conn.execute(
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		super::mailbox::lock_mailboxes(&t, [&mailbox[..]]).await?;
+		let n = t.execute(
 			"INSERT INTO mailbox_message (mailbox_key, kind, leaf_id, payload)
 			 SELECT $1, 'pending', NULL, $3 WHERE NOT EXISTS (
 			     SELECT 1 FROM mailbox_message WHERE mailbox_key = $1
 			     AND CASE WHEN kind IN ('pending', 'withdrawn') THEN convert_from(payload, 'UTF8')::jsonb->>'leaf_id' END = $2)",
 			&[&&mailbox[..], &super::hex(leaf_id), &notice],
 		).await?;
+		t.commit().await?;
 		Ok(n == 1)
 	}
 
@@ -307,6 +346,7 @@ pub(crate) async fn record_transfer_in<F>(t: &tokio_postgres::Transaction<'_>, t
 where
 	F: FnOnce(&[(Vec<u8>, Vec<u8>)]) -> Result<(), String>,
 {
+	super::coins::claim_keys(t, outputs.iter().map(|o| o.coin.owner_key.to_vec()).collect()).await?;
 	// One reassignment at a time per output 0: two that could be merged
 	// always agree there.
 	let lock = i64::from_le_bytes(reassignment.first_output[..8].try_into().expect("8 bytes"));
@@ -357,6 +397,7 @@ where
 			return Err(e.into());
 		}
 	}
+	super::mailbox::lock_mailboxes(t, outputs.iter().map(|o| &o.mailbox_key[..])).await?;
 	for (k, o) in outputs.iter().enumerate() {
 		insert_coin(&t, &o.coin).await?;
 		t.execute("INSERT INTO transfer_output (transfer_id, idx, leaf_id, mailbox_key) VALUES ($1, $2, $3, $4)",

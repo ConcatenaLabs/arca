@@ -100,6 +100,11 @@ pub struct InputRequest {
 	/// it, or without it, is the same transfer. Without it the node the coin
 	/// rests on comes back only at its batch's expiry.
 	pub delegation_sig: Option<Signature>,
+	/// For a coin that is an `htlc-2` lock, the ending it is given up by:
+	/// its claim, with the preimage, or its refund ([`crate::locks`]). The
+	/// owner's signatures are then the path's holder's: the payee's for the
+	/// claim, the payer's for the refund.
+	pub lock: Option<arca_covenant::LockSpend>,
 }
 
 /// One new leaf.
@@ -116,6 +121,9 @@ pub struct OutputRequest {
 	/// the request's hash, so a request posted again with it, or without it,
 	/// is the same transfer.
 	pub until: Option<u32>,
+	/// For an `htlc-2` leaf, the mailbox its record goes to for the payer
+	/// beside the payee's; the payer's key for the lock when `None`.
+	pub payer_mailbox: Option<XOnlyPublicKey>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,6 +174,8 @@ pub enum CosignError {
 	OnChain { leaf: LeafId, what: String },
 	#[error("the new coins would be {hops} reassignments from a round or a board; the limit is {limit}: refresh in a round first")]
 	DepthLimit { hops: usize, limit: usize },
+	#[error("lowest node {} would need {steps} RECLAIM-D consent steps; the limit is {limit}: refresh in a round first", crate::signer::hex(node))]
+	ReclaimSteps { node: [u8; 32], steps: usize, limit: usize },
 	#[error("an output is outside the operator's published bounds: {0}")]
 	OutOfBounds(String),
 	/// A coin given up is of an asset the operator does not serve now.
@@ -211,6 +221,9 @@ pub enum CosignError {
 	/// A coin of a template no transfer spends.
 	#[error("{0}")]
 	Template(String),
+	/// A rule of `htlc-2` locks ([`crate::locks`]).
+	#[error("{0}")]
+	Lock(String),
 	#[error("the signer: {0}")]
 	Signer(#[from] SignerError),
 	#[error(transparent)]
@@ -228,6 +241,7 @@ impl CosignError {
 	pub fn code(&self) -> &'static str {
 		use CosignError::*;
 		match self {
+			Store(e) if e.is_busy() => "busy",
 			Malformed(_) => "malformed",
 			UnknownLeaf(_) => "unknown_leaf",
 			NotLive(..) => "not_live",
@@ -237,7 +251,7 @@ impl CosignError {
 			BoardNotFinal(_) => "board_not_final",
 			RoundNotFinal(_) => "round_not_final",
 			OnChain { .. } => "on_chain",
-			DepthLimit { .. } => "depth_limit",
+			DepthLimit { .. } | ReclaimSteps { .. } => "depth_limit",
 			OutOfBounds(_) | NotServed(_) => "out_of_bounds",
 			Value(_) => "value",
 			Margin(_) => "margin",
@@ -253,6 +267,7 @@ impl CosignError {
 			RequestLapsed { .. } => "request_lapsed",
 			Htlc(_) => "htlc",
 			Template(_) => "template",
+			Lock(_) => "lock",
 			Signer(SignerError::AlreadySigned(_)) => "double_spend",
 			Signer(SignerError::Frozen(_)) => crate::supervision::FROZEN,
 			Signer(SignerError::Declined(_)) => "declined",
@@ -271,6 +286,7 @@ impl From<StoreError> for CosignError {
 			StoreError::ScriptReused => CosignError::ScriptReused,
 			StoreError::SaltReused(h) => CosignError::SaltReused(h),
 			StoreError::Mergeable(m) => CosignError::Mergeable(m),
+			StoreError::ReclaimSteps { node, steps, limit } => CosignError::ReclaimSteps { node, steps, limit },
 			other => CosignError::Store(other),
 		}
 	}
@@ -289,6 +305,7 @@ impl From<CoinError> for CosignError {
 			CoinError::PastBoardDate { leaf, expiry, .. } => CosignError::PastBoardDate { leaf, expiry },
 			CoinError::Channel(id) => CosignError::Template(format!("coin {} is a channel-1 coin: it pays by its channel's states, and \
 				is given up only in a round", id)),
+			e @ CoinError::Lock(_) => CosignError::Lock(e.to_string()),
 			CoinError::Lapsed { leaf, deadline } => CosignError::Lapsed(leaf, deadline),
 			CoinError::Vesting { leaf, vest } => CosignError::Vesting(leaf, vest),
 			CoinError::Store(e) => e.into(),
@@ -366,6 +383,36 @@ impl TransferRequest {
 		if self.checkpoint_exit {
 			e.input(&[0xfb, 1]);
 		}
+		// The terms of each htlc-2 leaf, the same way as htlc-1's.
+		if self.outputs.iter().any(|o| o.leaf.lock.is_some()) {
+			e.input(&[0xfa]);
+			for o in &self.outputs {
+				match &o.leaf.lock {
+					None => e.input(&[0]),
+					Some(t) => {
+						e.input(&[1]);
+						e.input(&t.payment_hash);
+						e.input(&t.timeout.to_consensus_u32().to_le_bytes());
+						e.input(&t.refunder.serialize());
+						e.input(&t.refund_delay.units().to_le_bytes());
+					},
+				}
+			}
+		}
+		// The ending each input that is a lock is given up by.
+		if self.inputs.iter().any(|i| i.lock.is_some()) {
+			e.input(&[0xf9]);
+			for i in &self.inputs {
+				match &i.lock {
+					None => e.input(&[0]),
+					Some(arca_covenant::LockSpend::Claim { preimage }) => {
+						e.input(&[1]);
+						e.input(preimage);
+					},
+					Some(arca_covenant::LockSpend::Refund) => e.input(&[2]),
+				}
+			}
+		}
 		sha256::Hash::from_engine(e).to_byte_array()
 	}
 }
@@ -399,7 +446,8 @@ impl Cosigner {
 		if let Some(why) = crate::plans::blocks_transfer(&self.store, &id.0).await? {
 			return Err(CosignError::Planned(why));
 		}
-		Ok(coins::check_plain(&self.store, &self.params.policy(now), id, transfer, coins::BoardDates::WithinUnlessRecorded(WalletPolicy::EXIT_DEADLINE)).await?)
+		Ok(coins::check_transfer_input(&self.store, &self.params.policy(now), id, transfer,
+			coins::BoardDates::WithinUnlessRecorded(WalletPolicy::EXIT_DEADLINE)).await?)
 	}
 
 	/// The freeze check of the supervised profile on the coins `leaves`
@@ -473,6 +521,7 @@ impl Cosigner {
 				return Err(CosignError::OutOfBounds(format!("asset {} is supervised: no htlc-1 leaf holds it, as its paths pay a key a \
 					freeze cannot follow", o.asset)));
 			}
+			crate::locks::check_output(&self.params, &o.leaf, &o.asset)?;
 			let landing = o.leaf.landing.map(|t| t.landing(o.asset, o.value)).transpose()
 				.map_err(|e| CosignError::OutOfBounds(e.to_string()))?;
 			self.params.check_landing(o.asset, o.value, landing.as_ref()).map_err(CosignError::OutOfBounds)?;
@@ -532,11 +581,19 @@ impl Cosigner {
 					owner takes it on the chain", i.leaf_id, c.coin.asset)));
 			}
 			self.check_htlc_input(&i.leaf_id, &c.coin).await?;
+			crate::locks::check_input(&self.store, &c.coin, i.lock, now, recorded, &transfer).await?;
 			checked.push(c);
 		}
 		let hops = 1 + checked.iter().map(|c| c.coin.hops).max().expect("an input");
 		if hops > self.params.depth_limit {
 			return Err(CosignError::DepthLimit { hops, limit: self.params.depth_limit });
+		}
+		// A lock leaves room for its ending, and its timeout fits.
+		if !recorded {
+			let coins: Vec<&arca_covenant::ValidCoin> = checked.iter().map(|c| &c.coin).collect();
+			for o in &req.outputs {
+				crate::locks::check_output_in(&self.store, &self.params, &o.leaf, now, hops, &coins).await?;
+			}
 		}
 
 		// The values.
@@ -567,18 +624,21 @@ impl Cosigner {
 		}
 
 		// The owners' signatures.
-		let plan = TransferPlan { checkpoint_exit: req.checkpoint_exit,
+		let plan = TransferPlan { locks: req.inputs.iter().map(|i| i.lock).collect(), checkpoint_exit: req.checkpoint_exit,
 			inputs: checked.iter().zip(&req.inputs).map(|(c, i)| (c.coin.clone(), i.checkpoint_value)).collect(),
 			outputs: outputs.clone(),
 		};
 		let mut messages = Vec::with_capacity(n);
-		for (k, (c, i)) in checked.iter().zip(&req.inputs).enumerate() {
+		for (k, i) in req.inputs.iter().enumerate() {
 			let cp = plan.checkpoint_message(k).map_err(|e| CosignError::Internal(e.to_string()))?.digest;
 			let re = plan.reassignment_message(k).map_err(|e| CosignError::Internal(e.to_string()))?.digest;
-			if !verify_digest(&i.checkpoint_sig, &cp, &c.coin.leaf.owner) {
+			// The checkpoint's owner signs both: the coin's owner, or for a
+			// lock the holder of the path it is ended by.
+			let signer = plan.checkpoint(k).owner;
+			if !verify_digest(&i.checkpoint_sig, &cp, &signer) {
 				return Err(CosignError::BadSignature { input: k, which: "checkpoint" });
 			}
-			if !verify_digest(&i.reassignment_sig, &re, &c.coin.leaf.owner) {
+			if !verify_digest(&i.reassignment_sig, &re, &signer) {
 				return Err(CosignError::BadSignature { input: k, which: "reassignment" });
 			}
 			messages.push((cp, re));
@@ -599,17 +659,46 @@ impl Cosigner {
 			}
 		}
 
+		// Bound each completable RECLAIM-D lowest node's consent tree to
+		// RECLAIM_STEPS (32). Pure 1-output lock endings with no new lock
+		// output are exempt from the step check (while still acquiring the
+		// node locks so they cannot race with ordinary transfers); each new
+		// lock output reserves +1 extra step so its later ending fits.
+		let step_cost = reclaim_step_cost(req, outputs.len());
+		let delegating_coins: Vec<&arca_covenant::ValidCoin> = checked.iter().zip(&req.inputs)
+			.filter(|(c, i)| i.delegation_sig.is_some() && !c.coin.is_rest() && !c.coin.release_nodes().is_empty())
+			.map(|(c, _)| &c.coin)
+			.collect();
+		let lock_coins: Vec<&arca_covenant::ValidCoin> = checked.iter()
+			.filter(|c| !c.coin.is_rest() && !c.coin.release_nodes().is_empty())
+			.map(|c| &c.coin)
+			.collect();
+		let del_rows: Vec<([u8; 32], [u8; 64])> = delegations.iter().map(|(id, d)| (id.0, sig_bytes(d))).collect();
+
 		// The new coins' ids, from the reassignment.
 		let parts: Vec<(LeafId, [u8; 32])> = checked.iter().enumerate()
 			.map(|(k, c)| (c.coin.id, plan.checkpoint(k).taproot().program())).collect();
 		let new_ids: Vec<LeafId> = req.outputs.iter().enumerate()
 			.map(|(j, o)| transfer_id(&parts, &outputs, j as u8, &o.leaf.policy(s, chain).program())).collect();
+		let made: Vec<crate::store::NewLock> = req.outputs.iter().zip(&new_ids).filter_map(|(o, id)| o.leaf.lock.map(|t| crate::store::NewLock {
+			leaf_id: id.0, payment_hash: t.payment_hash, payee: o.leaf.owner.serialize(), payer: t.refunder.serialize(),
+			payer_mailbox: o.payer_mailbox.unwrap_or(t.refunder).serialize(),
+			timeout: t.timeout.to_consensus_u32(),
+		})).collect();
 
 		// A new transfer is first asked of the signer, with nothing recorded
 		// or signed: whether it would sign each message. One it refuses for
 		// what it asks is refused here and recorded nowhere, and the same
 		// request again gets the same answer.
 		let known = self.store.transfer(&transfer).await?;
+		let was_recorded = known.is_some();
+		if let (None, Some(cost)) = (&known, step_cost) {
+			if !delegating_coins.is_empty() {
+				if let Some(v) = self.store.check_reclaim_steps(&delegating_coins, cost).await? {
+					return Err(CosignError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+				}
+			}
+		}
 		let mut asked_first = false;
 		if known.is_none() {
 			match self.check_messages(&checked, req, &plan, &outputs).await? {
@@ -628,8 +717,28 @@ impl Cosigner {
 		match known {
 			Some(t) if t.signed => return self.answer(&transfer).await,
 			// Recorded, not yet signed: the signer was not reached last time.
-			Some(_) => {},
+			// New delegations supplied on replay are step-checked under the
+			// node locks before insertion; already-stored ones are no-ops.
+			Some(_) => {
+				if !made.is_empty() || !del_rows.is_empty() {
+					let nodes = crate::delegations::delegated_node_hashes(&lock_coins);
+					let _step_guards = if !nodes.is_empty() {
+						self.store.node_step_locks().lock_all(&nodes).await
+					} else {
+						vec![]
+					};
+					self.store.record_replay_delegations(
+						&transfer, &nodes, &delegating_coins, &del_rows, &made, step_cost.is_some(),
+					).await?;
+				}
+			},
 			None => {
+				let lock_nodes = crate::delegations::delegated_node_hashes(&lock_coins);
+				let _step_guards = if !lock_nodes.is_empty() {
+					self.store.node_step_locks().lock_all(&lock_nodes).await
+				} else {
+					vec![]
+				};
 				let ins: Vec<NewTransferInput> = req.inputs.iter().enumerate().map(|(k, i)| NewTransferInput {
 					leaf_id: i.leaf_id.0,
 					checkpoint_value: i.checkpoint_value,
@@ -685,22 +794,32 @@ impl Cosigner {
 				let signer_messages: Vec<SignerMessage> = checked.iter().enumerate().flat_map(|(k, c)| {
 					let cp = plan.checkpoint(k);
 					[
-						SignerMessage { owner: c.coin.leaf.owner.serialize(), salt: c.coin.leaf.salt, digest: messages[k].0, forfeit: false },
+						SignerMessage { owner: cp.owner.serialize(), salt: c.coin.leaf.salt, digest: messages[k].0, forfeit: false },
 						SignerMessage { owner: cp.owner.serialize(), salt: cp.salt, digest: messages[k].1, forfeit: false },
 					]
 				}).collect();
-				self.store.record_transfer(&transfer, &reassignment, admit, &ins, &outs, &signer_messages).await.map_err(|e| match e {
-					StoreError::LeafSpent(id) => CosignError::DoubleSpend(id.parse().unwrap_or(req.inputs[0].leaf_id)),
-					StoreError::LeafNotLive(id, state) => CosignError::NotLive(id.parse().unwrap_or(req.inputs[0].leaf_id), state),
-					other => other.into(),
-				})?;
+				let step_check = crate::store::ReclaimStepCheck {
+					lock_nodes: &lock_nodes,
+					check: step_cost.map(|c| (delegating_coins.as_slice(), c)),
+				};
+				self.store.record_transfer(&transfer, &reassignment, admit, &ins, &outs, &signer_messages, &del_rows, &made, &step_check)
+					.await.map_err(|e| match e {
+						StoreError::LeafSpent(id) => CosignError::DoubleSpend(id.parse().unwrap_or(req.inputs[0].leaf_id)),
+						StoreError::LeafNotLive(id, state) => CosignError::NotLive(id.parse().unwrap_or(req.inputs[0].leaf_id), state),
+						other => other.into(),
+					})?;
 			},
 		}
 
-		// The delegations, kept with the transfer recorded; one given again
-		// with a repeated request stays as it was.
-		for (id, d) in &delegations {
-			self.store.insert_delegation(&id.0, &transfer, &sig_bytes(d)).await?;
+		// The locks it ends are marked ended by it before anything is signed;
+		// a repeated request changes nothing.
+		for (c, i) in checked.iter().zip(&req.inputs) {
+			let Some(spend) = i.lock else { continue };
+			let (state, preimage) = crate::locks::ending(spend);
+			if !self.store.end_lock(&c.coin.id.0, state, preimage.as_ref(), &transfer).await? {
+				return Err(CosignError::Lock(format!("the lock {} was ended by another transfer: the operator co-signs one ending of a \
+					lock", c.coin.id)));
+			}
 		}
 
 		// Nothing of it is signed while the signer holds anything else under
@@ -737,7 +856,7 @@ impl Cosigner {
 		};
 		for (k, (c, i)) in checked.iter().zip(&req.inputs).enumerate() {
 			let cp_out = plan.checkpoint_output(k);
-			let owner = c.coin.leaf.owner;
+			let owner = plan.checkpoint(k).owner;
 			let cp = self.signer.rebind_recorded(&owner, &i.checkpoint_sig, &c.coin.leaf.salt, crate::signer::After::of(&c.coin.leaf),
 				c.coin.asset, c.coin.value, std::slice::from_ref(&cp_out), alone(&c.coin)).await;
 			let (cp, h) = match cp {
@@ -764,11 +883,11 @@ impl Cosigner {
 		// passed a batch's exit deadline since, and only the expiry refuses.
 		let mut bases: Vec<Transaction> = checked.iter().flat_map(|c| c.bases.clone()).collect();
 		bases.dedup_by_key(|t| t.txid());
-		let policy = if recorded { WalletPolicy { horizon: 0, ..self.params.policy(now) } } else { self.params.policy(now) };
+		let policy = if was_recorded { WalletPolicy { horizon: 0, ..self.params.policy(now) } } else { self.params.policy(now) };
 		let mut records = Vec::with_capacity(m);
 		for (j, o) in req.outputs.iter().enumerate() {
 			let record = CoinRecord::Transfer(Box::new(Transfer {
-				inputs: checked.iter().zip(&req.inputs).zip(&sigs).enumerate().map(|(k, ((c, i), (cp, re)))| TransferInput { exit: plan.exit(k),
+				inputs: checked.iter().zip(&req.inputs).zip(&sigs).enumerate().map(|(k, ((c, i), (cp, re)))| TransferInput { lock: i.lock, exit: plan.exit(k),
 					coin: c.record.clone(),
 					checkpoint_value: i.checkpoint_value,
 					checkpoint: Pair { operator: *cp, owner: i.checkpoint_sig },
@@ -854,8 +973,9 @@ impl Cosigner {
 		let first = checked[0].coin.asset;
 		let mut sized = Vec::with_capacity(checked.len());
 		for (k, (i, c)) in req.inputs.iter().zip(checked).enumerate() {
-			let vi = ValidInput {
-				coin: c.coin.clone(), checkpoint: c.coin.checkpoint_of(req.checkpoint_exit && c.coin.exit_allowed(), c.coin.value),
+			// A lock's checkpoint is sized by the ending it is given up by.
+			let vi = ValidInput { lock: i.lock,
+				coin: c.coin.clone(), checkpoint: c.coin.checkpoint_spent(i.lock, req.checkpoint_exit && c.coin.exit_allowed(), c.coin.value),
 				checkpoint_value: c.coin.value,
 				checkpoint_pair: pair, reassignment_pair: pair,
 			};
@@ -1028,7 +1148,7 @@ impl Cosigner {
 		for (k, (c, i)) in checked.iter().zip(&req.inputs).enumerate() {
 			let cp_out = plan.checkpoint_output(k);
 			let checkpoint = plan.checkpoint(k);
-			let cp = self.signer.check_rebind(&c.coin.leaf.owner, &i.checkpoint_sig, &c.coin.leaf.salt,
+			let cp = self.signer.check_rebind(&checkpoint.owner, &i.checkpoint_sig, &c.coin.leaf.salt,
 				crate::signer::After::of(&c.coin.leaf), c.coin.asset, c.coin.value, std::slice::from_ref(&cp_out), alone(&c.coin)).await;
 			let asked = match cp {
 				Ok(()) => self.signer.check_rebind(&checkpoint.owner, &i.reassignment_sig, &checkpoint.salt, crate::signer::After::NONE, c.coin.asset,
@@ -1223,6 +1343,22 @@ fn named_for(plan: &TransferPlan, k: usize, n: usize) -> Option<WireNamed> {
 	plan.checkpoint(k).v2.then(|| WireNamed::new(k as u32, &(0..n).map(|j| plan.checkpoint_output(j)).collect::<Vec<_>>()))
 }
 
+/// The RECLAIM-D step cost for a proposed transfer (`1 + outputs_len +
+/// lock_outputs_count`), or `None` when the transfer is exempt from the
+/// step bound: a pure 1-output ending of `htlc-2` lock(s) with no new lock
+/// output (an HTLC claim or refund is never blocked).
+fn reclaim_step_cost(req: &TransferRequest, outputs_len: usize) -> Option<usize> {
+	let pure_lock_ending = !req.inputs.is_empty()
+		&& req.inputs.iter().all(|i| i.lock.is_some())
+		&& outputs_len == 1
+		&& req.outputs.iter().all(|o| o.leaf.lock.is_none());
+	if pure_lock_ending {
+		return None;
+	}
+	let lock_reserve = req.outputs.iter().filter(|o| o.leaf.lock.is_some()).count();
+	Some(1 + outputs_len + lock_reserve)
+}
+
 /// What the signer is told of a coin spent alone at input 0 (into its
 /// checkpoint, or its forfeit): for a `vtxo-2` coin the one input its
 /// message names, itself; nothing for any other.
@@ -1262,10 +1398,10 @@ mod test {
 
 	fn output(seed: u8, htlc: Option<HtlcTerms>) -> OutputRequest {
 		let key = Keypair::from_seckey_slice(&Secp256k1::new(), &[seed; 32]).unwrap();
-		OutputRequest {
+		OutputRequest { payer_mailbox: None,
 			asset: AssetId::from_byte_array([0xff; 32]),
 			value: 1_000,
-			leaf: NewLeaf {
+			leaf: NewLeaf { lock: None,
 				owner: key.x_only_public_key().0, owner_nonce: [seed; 32], creator_nonce: [seed; 32],
 				exit_delay: RelativeTime::from_units(254).unwrap(), htlc,
 				landing: None, v2: false,
@@ -1277,7 +1413,7 @@ mod test {
 
 	#[test]
 	fn an_htlc_leaf_s_terms_and_place_are_in_the_request_hash() {
-		let input = InputRequest {
+		let input = InputRequest { lock: None,
 			leaf_id: LeafId([1; 32]), checkpoint_value: 900, checkpoint_sig: Signature::from_slice(&[2; 64]).unwrap(),
 			reassignment_sig: Signature::from_slice(&[3; 64]).unwrap(), delegation_sig: None,
 		};
@@ -1321,5 +1457,78 @@ mod test {
 			e.input(&o.leaf.owner.serialize());
 		}
 		assert_eq!(plain, sha256::Hash::from_engine(e).to_byte_array());
+	}
+
+	#[test]
+	fn reclaim_steps_refusal_reuses_depth_limit_code_and_422_status() {
+		let node = [0xab; 32];
+		let err = CosignError::ReclaimSteps { node, steps: 33, limit: arca_covenant::node::RECLAIM_STEPS };
+		assert_eq!(err.code(), "depth_limit");
+		assert_eq!(crate::http::status_of(err.code()).as_u16(), 422);
+		let msg = err.to_string();
+		assert!(msg.contains(&crate::signer::hex(&node)), "{}", msg);
+		assert!(msg.contains("33"), "{}", msg);
+		assert!(msg.contains("32"), "{}", msg);
+		assert!(msg.contains("refresh"), "{}", msg);
+	}
+
+	#[test]
+	fn reclaim_step_cost_reserves_for_lock_outputs_and_narrowly_exempts_pure_lock_endings() {
+		let input = InputRequest {
+			lock: None,
+			leaf_id: LeafId([1; 32]),
+			checkpoint_value: 900,
+			checkpoint_sig: Signature::from_slice(&[2; 64]).unwrap(),
+			reassignment_sig: Signature::from_slice(&[3; 64]).unwrap(),
+			delegation_sig: None,
+		};
+		let plain_out = output(4, None);
+		let plain_out2 = output(8, None);
+		let mut lock_out = output(5, None);
+		let refunder = Keypair::from_seckey_slice(&Secp256k1::new(), &[6; 32]).unwrap().x_only_public_key().0;
+		lock_out.leaf.lock = Some(arca_covenant::LockTerms {
+			payment_hash: [7; 32],
+			timeout: MedianTime::from_consensus(1_800_000_000).unwrap(),
+			refunder,
+			refund_delay: RelativeTime::from_units(270).unwrap(),
+		});
+
+		// Ordinary 2-output transfer: 1 delegation + 2 outputs = 3.
+		let normal = TransferRequest { inputs: vec![input.clone()], outputs: vec![plain_out.clone(), plain_out2.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&normal, 2), Some(3));
+
+		// Creating 1 lock + 1 change: 1 delegation + 2 outputs + 1 lock reserve = 4.
+		let one_lock = TransferRequest { inputs: vec![input.clone()], outputs: vec![lock_out.clone(), plain_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&one_lock, 2), Some(4));
+
+		// Creating 2 locks: 1 delegation + 2 outputs + 2 lock reserves = 5.
+		let two_locks = TransferRequest { inputs: vec![input.clone()], outputs: vec![lock_out.clone(), lock_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&two_locks, 2), Some(5));
+
+		// (a) Pure 1-output lock endings (all lock inputs, 1 output, no new lock): exempt.
+		let mut claim_in = input.clone();
+		claim_in.lock = Some(arca_covenant::LockSpend::Claim { preimage: [9; 32] });
+		let claim_req = TransferRequest { inputs: vec![claim_in.clone()], outputs: vec![plain_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&claim_req, 1), None);
+
+		let mut refund_in = input.clone();
+		refund_in.lock = Some(arca_covenant::LockSpend::Refund);
+		let refund_req = TransferRequest { inputs: vec![refund_in.clone()], outputs: vec![plain_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&refund_req, 1), None);
+
+		let two_lock_ins = TransferRequest { inputs: vec![claim_in.clone(), refund_in], outputs: vec![plain_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&two_lock_ins, 1), None);
+
+		// (b) Multi-input mixing 1 lock + 1 non-lock input: NOT exempt.
+		let mixed = TransferRequest { inputs: vec![claim_in.clone(), input], outputs: vec![plain_out.clone()], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&mixed, 1), Some(2));
+
+		// (c) Lock ending with 2+ outputs: NOT exempt.
+		let multi_out = TransferRequest { inputs: vec![claim_in.clone()], outputs: vec![plain_out, plain_out2], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&multi_out, 2), Some(3));
+
+		// (d) Lock ending creating a new lock output: NOT exempt (1 + 1 + 1 = 3).
+		let new_lock = TransferRequest { inputs: vec![claim_in], outputs: vec![lock_out], checkpoint_exit: false };
+		assert_eq!(reclaim_step_cost(&new_lock, 1), Some(3));
 	}
 }

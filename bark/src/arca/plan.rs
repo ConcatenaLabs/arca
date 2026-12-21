@@ -57,7 +57,7 @@ use super::keys::{p2wpkh, RECEIVE};
 use super::round::{fee_within, LeafTerms, NewRecord, FREE_WINDOW};
 use super::store::CoinRow;
 use super::wallet::{amount, sign, Wallet};
-use super::{random32, Error, DEFAULT_MAX_FEE_PPM};
+use super::{Error, DEFAULT_MAX_FEE_PPM};
 
 /// The tag of the hash a step's preimage is: `SHA256(T ‖ secret(A) ‖ nonce)`.
 pub const PREIMAGE_TAG: &[u8] = b"Arca/plan-preimage";
@@ -215,12 +215,12 @@ impl Wallet {
 	/// The refusal of a payment of `asset` that the coins it may spend leave
 	/// `short` atoms short of: [`Error::Planned`] naming the fewest current
 	/// coins of open or stopped plans of the wallet's, live in `asset` and
-	/// largest first, whose values make up `short`, when they do; `refused`
-	/// as it is when they do not. A released coin comes back as a new leaf
-	/// less its refresh fee (none in its free window) and its own margins,
-	/// so a payment asked again after the release can still fall short by
-	/// those, and is refused again naming the next coin.
-	pub(crate) fn short_of(&self, asset: AssetId, short: u64, refused: String) -> Result<Error, Error> {
+	/// largest first, whose values make up `short`, when they do; `None` when
+	/// they do not. A released coin comes back as a new leaf less its refresh
+	/// fee (none in its free window) and its own margins, so a payment asked
+	/// again after the release can still fall short by those, and is refused
+	/// again naming the next coin.
+	pub(crate) fn short_of_plans(&self, asset: AssetId, short: u64, refused: &str) -> Result<Option<Error>, Error> {
 		let mut current: HashSet<String> = HashSet::new();
 		for (_, coin, body, state, _) in self.plan_rows()? {
 			if state == "open" || state == "stopped" {
@@ -233,7 +233,7 @@ impl Wallet {
 		held.sort_by_key(|(id, v)| (std::cmp::Reverse(*v), id.clone()));
 		let total: u64 = held.iter().map(|(_, v)| v).sum();
 		if total == 0 || total < short {
-			return self.in_channel(asset, short, refused);
+			return Ok(None);
 		}
 		let (mut release, mut sum) = (vec![], 0u64);
 		for (id, v) in held {
@@ -246,7 +246,16 @@ impl Wallet {
 		let message = format!("{}; {} more is in coins an offline-refresh plan names, which carry refund halves the wallet signed and are \
 			paid out of round only once given up in a round for a leaf no plan names ({}, which ends the coin's plan): releasing {} of them \
 			covers it", refused, total, self.spelling.say("{plan_release}"), release.len());
-		Ok(Error::Planned { asset: asset.to_string(), release, message })
+		Ok(Some(Error::Planned { asset: asset.to_string(), release, message }))
+	}
+
+	/// [`Self::short_of_plans`], falling back to [`Self::in_channel`] when
+	/// plans cannot make up `short`.
+	pub(crate) fn short_of(&self, asset: AssetId, short: u64, refused: String) -> Result<Error, Error> {
+		if let Some(e) = self.short_of_plans(asset, short, &refused)? {
+			return Ok(e);
+		}
+		self.in_channel(asset, short, refused)
 	}
 
 	/// The refusal of a payment of `asset` its spendable coins fall `short`
@@ -370,7 +379,7 @@ impl Wallet {
 		let rows = self.plan_coins(coins)?;
 		let mut out = vec![];
 		for c in rows {
-			let nonces: Vec<[u8; 32]> = (0..steps).map(|_| random32()).collect();
+			let nonces: Vec<[u8; 32]> = (0..steps).map(|_| self.keys.owner_nonce()).collect::<Result<_, _>>()?;
 			let q = self.quote_plan(&c, &nonces)?;
 			out.push(self.quote_json(&c, &q, steps, max_fee_ppm)?);
 		}
@@ -433,7 +442,7 @@ impl Wallet {
 		};
 		let key = self.coin_key(&c.owner_nonce)?;
 		let mailbox = self.keys.mailbox()?;
-		let nonces: Vec<[u8; 32]> = (0..steps).map(|_| random32()).collect();
+		let nonces: Vec<[u8; 32]> = (0..steps).map(|_| self.keys.owner_nonce()).collect::<Result<_, _>>()?;
 		let keys: Vec<elements::secp256k1_zkp::Keypair> = nonces.iter().map(|n| self.keys.leaf(n)).collect::<Result<_, _>>()?;
 		let q = self.quote_plan(c, &nonces)?;
 		let shown = self.quote_json(c, &q, steps, max_fee_ppm)?;
@@ -500,7 +509,7 @@ impl Wallet {
 		})?;
 		let body = json!({"quote": q["quote"], "coin": c.leaf_id, "mailbox": hex(&mailbox.x_only_public_key().0.serialize()),
 			"attestation": hex(sign(&key, &id).as_ref()), "steps": body_steps});
-		let st = self.server.post("submit_plan", &body)?;
+		let st = self.hand_over("submit_plan", &body)?;
 		if st["plan_id"].as_str() != Some(hex(&id).as_str()) {
 			return Err(Error::Refused(format!("the operator answers for another plan than the wallet made: {}", st)));
 		}
@@ -696,7 +705,7 @@ impl Wallet {
 	fn cancel_at_operator(&mut self, id: &str) -> Result<Value, Error> {
 		let pid = unhex32(id)?;
 		let mailbox = self.keys.mailbox()?;
-		let st = self.server.post("cancel_plan", &json!({"plan_id": id,
+		let st = self.hand_over("cancel_plan", &json!({"plan_id": id,
 			"signature": hex(sign(&mailbox, &cancel_digest(&self.genesis, &self.operator, &pid)).as_ref())}))?;
 		let state = st["state"].as_str().unwrap_or("cancelled").to_string();
 		self.store.set_plan(id, &state, Some(&st.to_string()))?;
@@ -726,6 +735,11 @@ impl Wallet {
 			HashMap::new()
 		};
 		for (id, _, body, state, _) in rows {
+			match self.slice_item(&id) {
+				super::slice::Item::Go => {},
+				super::slice::Item::Skip => continue,
+				super::slice::Item::Stop => break,
+			}
 			let st = match listed.get(&id).cloned().map(Ok).unwrap_or_else(|| self.server.post("plan_status", &json!({"plan_id": id}))) {
 				Ok(s) => s,
 				Err(e) => {
@@ -826,13 +840,23 @@ impl Wallet {
 						transaction, final. The step did not happen, and this coin is the wallet's again", j + 1, id, round);
 					let mut kept = body.clone();
 					kept["steps"][j]["lost"] = json!(true);
+					let swap_held = self.accepted_swap_coins()?;
+					let swap_sid = swap_held.get(&gave_up).cloned();
 					let back = self.store.atomically(|st| {
 						let back = st.unspend_coin(&gave_up, &by, &why)?;
+						if back && let Some(sid) = &swap_sid {
+							st.set_coin_state(&gave_up, "offered", &format!("swap {}", sid))?;
+						}
 						st.update_plan_body(&id, &kept.to_string())?;
 						Ok(back)
 					})?;
+					let to_state = if back {
+						json!(if swap_sid.is_some() { "offered" } else { "live" })
+					} else {
+						Value::Null
+					};
 					out.push(json!({"leaf_id": gave_up, "plan": id, "step": j + 1, "round": round, "can_never_return": true,
-						"from": if back { json!("spent") } else { Value::Null }, "to": if back { json!("live") } else { Value::Null },
+						"from": if back { json!("spent") } else { Value::Null }, "to": to_state,
 						"why": why, "lost_leaf": leaf}));
 					break;
 				}
@@ -866,12 +890,12 @@ impl Wallet {
 	/// against the chain as of its expiry, as any leaf read again, and left
 	/// lost when a final sweep or another spend has cut its path. Whether the
 	/// wallet holds it now.
-	fn revive_step_leaf(&mut self, leaf: &str, round: &str) -> Result<bool, Error> {
+	pub(crate) fn revive_step_leaf(&mut self, leaf: &str, round: &str) -> Result<bool, Error> {
 		let Some(c) = self.store.coin(leaf)? else { return Ok(false) };
 		if matches!(c.state.as_str(), "live" | "pending") {
 			return Ok(true);
 		}
-		if c.state != "lost" {
+		if c.state != "lost" || !self.store.can_revive_lost_coin(&c)? {
 			return Ok(false);
 		}
 		let record = Self::record_of(&c)?;
@@ -885,8 +909,16 @@ impl Wallet {
 		for t in &bases {
 			fin &= self.chain.finality(&t.txid())?.is_final();
 		}
-		let (to, why) = if fin { ("live", format!("round {} is final in the chain again", round)) } else {
-			("pending", format!("round {} is in the chain again, not yet final", round)) };
+		let swap_held = self.accepted_swap_coins()?;
+		let (to, why) = if fin {
+			if let Some(sid) = swap_held.get(&c.leaf_id) {
+				("offered", format!("swap {}", sid))
+			} else {
+				("live", format!("round {} is final in the chain again", round))
+			}
+		} else {
+			("pending", format!("round {} is in the chain again, not yet final", round))
+		};
 		self.store.set_coin_state(&c.leaf_id, to, &why)?;
 		Ok(true)
 	}
@@ -1012,7 +1044,7 @@ impl Wallet {
 		// to answer with that step's refund, whose record it built itself.
 		let kept_on = s_next_done(body, j);
 		if !kept_on {
-			self.server.post("plan_leaf", &json!({"leaf_id": valid.leaf_id().to_string(), "auths": auths.iter().map(|(sg, t)|
+			self.hand_over("plan_leaf", &json!({"leaf_id": valid.leaf_id().to_string(), "auths": auths.iter().map(|(sg, t)|
 				json!({"signature": hex(sg.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()}))?;
 		}
 		let coin = record.coin(preimage, auths)?;

@@ -49,7 +49,7 @@ use super::client::key_proof_digest;
 use super::pay::{leaf_probe, In, Out};
 use super::round::{fee_within, schedule_of, DEFAULT_MAX_FEE_PPM};
 use super::wallet::{sign, Wallet};
-use super::{random32, Error};
+use super::Error;
 
 /// An order as the wallet read it: where it rests, its terms, what it holds,
 /// and the terms as they were handed to the wallet.
@@ -155,7 +155,8 @@ impl Wallet {
 			Some(_) => None,
 			None => {
 				let probe = ExplicitOutput::new(b, need, leaf_probe());
-				let (inputs, margin, change) = self.choose_coins(info, b, need, &probe, Self::min_leaf(info, b)?)?;
+				let (inputs, margin, change) = self.choose_coins(info, b, need, &probe, Self::min_leaf(info, b)?)
+					.map_err(Error::without_figures)?;
 				let margins: u64 = inputs.iter().map(|i| i.coin.value - i.checkpoint_value).sum();
 				// The change rests on every coin the payment spends: the earliest
 				// expiry among them, for a program that settles it in a round
@@ -212,14 +213,15 @@ impl Wallet {
 			None => {
 				let own = self.own_leaf_for("take")?;
 				let mailbox = self.keys.mailbox()?.x_only_public_key().0;
-				let out = Out { asset: b, value: need, leaf: own, mailbox, until: None };
+				let out = Out { payer_mailbox: None, asset: b, value: need, leaf: own, mailbox, until: None };
 				let min_leaf = Self::min_leaf(&info, b)?;
 				let explicit = ExplicitOutput::new(b, need, own.policy(self.operator, self.genesis).script_pubkey());
-				let (inputs, _, change): (Vec<In>, u64, u64) = self.choose_coins(&info, b, need, &explicit, min_leaf)?;
+				let (inputs, _, change): (Vec<In>, u64, u64) = self.choose_coins(&info, b, need, &explicit, min_leaf)
+					.map_err(Error::without_figures)?;
 				let mut outs = vec![out];
 				if change > 0 {
 					let back = self.own_leaf_for("change")?;
-					outs.push(Out { asset: b, value: change, leaf: back, mailbox, until: None });
+					outs.push(Out { payer_mailbox: None, asset: b, value: change, leaf: back, mailbox, until: None });
 				}
 				let paid = self.transfer_back(&inputs, &outs)?;
 				let leaf = self.store.nonce(&own.owner_nonce)?.and_then(|n| n.leaf_id)
@@ -229,7 +231,7 @@ impl Wallet {
 		};
 		let row = self.store.coin(&coin)?.ok_or_else(|| Error::Store(format!("no coin {}", coin)))?;
 		// The leaf wanted, under a fresh key the wallet holds.
-		let nonce = random32();
+		let nonce = self.keys.owner_nonce()?;
 		let owner = self.keys.leaf_xonly(&nonce)?;
 		self.store.put_nonce(&nonce, &owner.serialize(), "take")?;
 		let exit_delay: RelativeTime = self.exit_delay();

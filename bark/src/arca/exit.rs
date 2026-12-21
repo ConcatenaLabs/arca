@@ -49,18 +49,19 @@
 //! transaction outside it has cut (the operator's sweep of the batch it
 //! rests on), once that transaction is final, is lost, and shown so.
 
-use std::collections::BTreeMap;
+use std::cell::Cell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::str::FromStr;
 
 use elements::secp256k1_zkp::Keypair;
-use elements::{AssetId, OutPoint, Script, Transaction, TxOut};
+use elements::{AssetId, OutPoint, Script, Transaction, TxOut, Txid};
 use serde_json::{json, Value};
 
 use arca_covenant::accumulator::read_spend;
 use arca_covenant::spend::{FeeSource, KeySpend};
 use arca_covenant::{AccumulatorPolicy, CoinRecord, ExplicitOutput, HtlcDirection, UnrollTx, ValidAccumulatorLeaf, ValidCoin, ValidOrigin};
 
-use super::chain::hex;
+use super::chain::{hex, Search};
 use super::keys::CHANGE;
 use super::wallet::{sign, Home, Wallet};
 use super::Error;
@@ -103,6 +104,60 @@ enum BatchNow {
 	Missing,
 }
 
+/// How far a check of a coin's path reads the chain for the spends that
+/// cut it ([`Wallet::swept`], [`Wallet::paid_elsewhere`]): the spenders
+/// the path names where it stands now, read by their ids
+/// ([`Wallet::named_spenders`]), without a block; and, for any other spend,
+/// at most `blocks` blocks from where each search starts, to the tip
+/// without it. A search that stops at `blocks`, below the tip, without its
+/// answer says so (`short`), as [`super::chain::ChainSource::gone`] does
+/// past [`super::chain::GONE_REACH`]: the check then finds no spend it did
+/// not read.
+struct Reach {
+	blocks: Option<u64>,
+	named: HashMap<OutPoint, (Transaction, Option<u64>)>,
+	short: Cell<bool>,
+}
+
+impl Reach {
+	/// Every search to the tip, nothing named.
+	fn whole() -> Reach {
+		Reach::named(HashMap::new())
+	}
+
+	/// Every search to the tip, with the spenders `named`.
+	fn named(named: HashMap<OutPoint, (Transaction, Option<u64>)>) -> Reach {
+		Reach { blocks: None, named, short: Cell::new(false) }
+	}
+}
+
+/// What [`Wallet::final_cut`] found of a coin's path.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Cut {
+	/// A final spend that is no step of the path has cut it.
+	pub(crate) cut: bool,
+	/// A search for such a spend read the coin's exit window of blocks
+	/// ([`exit_window_blocks`]) and stopped there, below the tip: a spend
+	/// above them was not looked for.
+	pub(crate) short: bool,
+}
+
+/// The blocks a search for a spend that cut `coin`'s path reads from where
+/// it starts: the coin's exit window, the longest exit delay of the coin and
+/// of every coin its record rests on, at [`super::chain::BLOCK_SECONDS`] a
+/// block; [`super::chain::BATCH_MOST`] at least.
+pub(crate) fn exit_window_blocks(coin: &ValidCoin) -> u64 {
+	fn longest(c: &ValidCoin) -> u64 {
+		let own = c.leaf.exit_delay.seconds();
+		match &c.origin {
+			ValidOrigin::Transfer { inputs, .. } => inputs.iter().map(|i| longest(&i.coin)).fold(own, u64::max),
+			ValidOrigin::Fill { order, inputs, .. } => inputs.iter().map(|i| longest(&i.coin)).fold(own.max(longest(order)), u64::max),
+			ValidOrigin::Leaf { .. } | ValidOrigin::Board { .. } | ValidOrigin::Accumulator { .. } => own,
+		}
+	}
+	longest(coin).div_ceil(super::chain::BLOCK_SECONDS).max(super::chain::BATCH_MOST as u64)
+}
+
 /// Who pays the fees an output's own reserve cannot.
 pub(crate) struct Payer {
 	pub(crate) asset: Option<AssetId>,
@@ -122,12 +177,17 @@ pub(crate) struct Payer {
 	/// mempool ([`Wallet::speed_up`]). The wallet's own exits do; a
 	/// watchtower's and the operator's steps keep the reserve whole.
 	pub(crate) anchor: bool,
+	/// Whether every step must pay its fee from its own reserve: a step that
+	/// cannot is refused rather than given a fee coin, which would change
+	/// its txid. The endings a lock's watchtower holds are signed over the
+	/// leaf such steps make ([`Wallet::lock_deposit`]).
+	pub(crate) reserve_only: bool,
 }
 
 impl Payer {
 	/// A payer of fees in `asset`, when named.
 	pub(crate) fn new(asset: Option<AssetId>) -> Payer {
-		Payer { asset, moved: None, coin: None, change: None, used: vec![], min_fee: 0, anchor: false }
+		Payer { asset, moved: None, coin: None, change: None, used: vec![], min_fee: 0, anchor: false, reserve_only: false }
 	}
 }
 
@@ -169,8 +229,13 @@ pub(crate) fn bid_share_ppm(from: u32, timeout: u32, now: u32) -> u64 {
 /// output, about 227, priced at 240; an `htlc-1` leaf's claim or refund, its
 /// longer script and a received leaf's preimage in its witness, about 250,
 /// priced at 300.
+/// What a lock's ending alone on the chain weighs at most, in vbytes, into
+/// one output with its reserve paying (CLAIM, with its preimage, is the
+/// larger), for its fee.
+pub(crate) const LOCK_ENDING_VSIZE: u64 = 300;
+
 fn claim_vsize(leaf: &arca_covenant::LeafPolicy) -> u64 {
-	if leaf.htlc.is_some() { 300 } else if leaf.landing.is_some() { 240 } else { 220 }
+	if leaf.htlc.is_some() || leaf.lock.is_some() { 300 } else if leaf.landing.is_some() { 240 } else { 220 }
 }
 
 impl Wallet {
@@ -178,7 +243,7 @@ impl Wallet {
 	/// a landing leaf of a supervised asset, its landing, P2WPKH of the
 	/// wallet's landing key, the only output its exit can pay, where a freeze
 	/// of the asset binds on the chain.
-	fn claim_script(&self, coin: &ValidCoin, claim_index: u32) -> Result<Script, Error> {
+	pub(crate) fn claim_script(&self, coin: &ValidCoin, claim_index: u32) -> Result<Script, Error> {
 		match coin.leaf.landing {
 			Some(l) => Ok(l.script_pubkey()),
 			None => self.keys.onchain_script(super::keys::RECEIVE, claim_index),
@@ -193,7 +258,7 @@ impl Wallet {
 
 	/// Whether `tx`, as built, pays at least the node's floor in one asset the
 	/// node accepts.
-	fn pays_floor(&self, tx: &Transaction) -> Result<bool, Error> {
+	pub(crate) fn pays_floor(&self, tx: &Transaction) -> Result<bool, Error> {
 		let fees = txs_fee(tx);
 		if fees.len() != 1 {
 			return Ok(false);
@@ -241,6 +306,9 @@ impl Wallet {
 				}
 				return Ok(u.clone());
 			}
+		}
+		if payer.reserve_only {
+			return Err(Error::Refused("a step of the path does not pay the node's floor from its own reserve".into()));
 		}
 		let (op, coin, key) = self.fee_coin(payer)?;
 		let asset = payer.asset.expect("a fee coin has an asset");
@@ -323,6 +391,14 @@ impl Wallet {
 	/// leaf received over Lightning comes home by its owner's claim with the
 	/// payment's preimage (which the operator then reads there).
 	fn claim_witness(&self, coin: &ValidCoin, nonce: &[u8; 32]) -> Result<Vec<Vec<u8>>, Error> {
+		// A lock comes home to its payee by CLAIM with the preimage, to its
+		// payer by REFUND with nothing more.
+		if let Some(p) = coin.leaf.lock_policy() {
+			if self.keys.leaf_xonly(nonce)? == p.terms.refunder {
+				return Ok(vec![]);
+			}
+			return Ok(vec![self.lock_preimage(&hex(&p.terms.payment_hash))?.to_vec()]);
+		}
 		Ok(match coin.leaf.htlc {
 			Some(t) if t.direction == arca_covenant::HtlcDirection::Receive => vec![self.received_preimage(&t.payment_hash, nonce)?.to_vec()],
 			_ => vec![],
@@ -335,7 +411,7 @@ impl Wallet {
 	/// wallet never splits its own claim. An `htlc-1` leaf of a payment out
 	/// of the tree comes home by its refund, after its timeout and its exit
 	/// delay on the chain.
-	fn claim_tx(&self, payer: &mut Payer, key: &Keypair, coin: &ValidCoin, leaf_at: OutPoint, to: &Script, after: &[Vec<u8>])
+	pub(crate) fn claim_tx(&self, payer: &mut Payer, key: &Keypair, coin: &ValidCoin, leaf_at: OutPoint, to: &Script, after: &[Vec<u8>])
 		-> Result<UnrollTx, Error>
 	{
 		let (asset, value, leaf) = (coin.asset, coin.value, coin.leaf);
@@ -347,8 +423,8 @@ impl Wallet {
 			return self.with_fee(payer, &|f| o.landing_tx(leaf_at, value, f).map_err(|e| Error::Refused(e.to_string())));
 		}
 		let min_fee = payer.min_fee;
-		self.key_spend_with(payer, key, after, &|f| {
-			let out = match f {
+		let out_for = |f: &FeeSource| -> Result<ExplicitOutput, Error> {
+			Ok(match f {
 				FeeSource::Reserve | FeeSource::Split { .. } => {
 					let fee = self.fee_for(asset, claim_vsize(&leaf))?.max(min_fee);
 					if fee >= value {
@@ -357,7 +433,31 @@ impl Wallet {
 					ExplicitOutput::new(asset, value - fee, to.clone())
 				},
 				FeeSource::Coin { .. } | FeeSource::Burning { .. } => ExplicitOutput::new(asset, value, to.clone()),
-			};
+			})
+		};
+		// A lock: CLAIM by its payee (with the preimage, past its delay),
+		// REFUND by its payer (from its timeout, past the payer's delay),
+		// each signing the message its script builds over its outputs.
+		if let Some(p) = leaf.lock_policy() {
+			let refund = key.x_only_public_key().0 == p.terms.refunder;
+			let preimage: Option<[u8; 32]> = after.first().and_then(|a| <[u8; 32]>::try_from(a.as_slice()).ok());
+			if !refund && preimage.is_none() {
+				return Err(Error::Refused("a lock's claim needs its preimage".into()));
+			}
+			return self.with_fee(payer, &|f| {
+				let out = [out_for(f)?];
+				let built = if refund {
+					let m = p.refund_message(asset, value, &out).map_err(|e| Error::Refused(e.to_string()))?;
+					p.refund_tx(leaf_at, asset, value, &out, f, &sign(key, &m.digest))
+				} else {
+					let m = p.claim_message(asset, value, &out).map_err(|e| Error::Refused(e.to_string()))?;
+					p.claim_tx(leaf_at, asset, value, &out, f, &sign(key, &m.digest), &preimage.expect("checked"))
+				};
+				built.map_err(|e| Error::Refused(e.to_string()))
+			});
+		}
+		self.key_spend_with(payer, key, after, &|f| {
+			let out = out_for(f)?;
 			match leaf.htlc {
 				Some(t) if t.direction == arca_covenant::HtlcDirection::Send => leaf.refund_tx(leaf_at, asset, value, &[out], f),
 				Some(_) => leaf.claim_tx(leaf_at, asset, value, &[out], f),
@@ -455,7 +555,7 @@ impl Wallet {
 		let key = self.keys.leaf(&row.owner_nonce)?;
 		let to = self.claim_script(coin, claim_index as u32)?;
 		let after = self.claim_witness(coin, &row.owner_nonce)?;
-		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false };
+		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false, reserve_only: false };
 		let new = self.claim_tx(&mut payer, &key, coin, leaf_at, &to, &after)?;
 		let txid = self.chain.broadcast_any_fee(&new.tx).map_err(|e| Error::Refused(format!("coin {}'s output is spent in the mempool \
 			by {}, which is not the wallet's; the node refused the claim that outbids it: {}", leaf_id, other.txid(), e)))?;
@@ -521,7 +621,7 @@ impl Wallet {
 			}
 			need = need.max(b);
 		}
-		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false };
+		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false, reserve_only: false };
 		let new = match self.claim_tx(&mut payer, &key, coin, leaf_at, &to, &after) {
 			Ok(c) => c,
 			Err(e) => {
@@ -605,7 +705,7 @@ impl Wallet {
 				let at = match here.or_built(txs, &valid.entry_output()) {
 					Some(at) => at,
 					None => {
-						let (state, batch_at, held) = match self.accumulator_now(valid, txs)? {
+						let (state, batch_at, held) = match self.accumulator_now(valid, txs, &Reach::whole())? {
 							BatchNow::At(state, at, held) => (state, at, held),
 							BatchNow::Swept(_, at, sp) => return Err(Error::Refused(format!("the accumulator batch of leaf {} at {} is spent by \
 								{}, which is no exit of it: the operator's sweep, past its expiry and notice", coin.id, at, sp.txid()))),
@@ -688,7 +788,9 @@ impl Wallet {
 	/// the mempool, or among `built`, the transactions an exit built already
 	/// (two coins of one transfer can rest on one batch). An exit whose
 	/// witness names another state than the one before it is refused.
-	fn accumulator_now(&self, valid: &ValidAccumulatorLeaf, built: &[UnrollTx]) -> Result<BatchNow, Error> {
+	/// Each spend is looked for within `reach` ([`Self::spender_in`]): one
+	/// past it leaves the batch [`BatchNow::Missing`].
+	fn accumulator_now(&self, valid: &ValidAccumulatorLeaf, built: &[UnrollTx], reach: &Reach) -> Result<BatchNow, Error> {
 		let mut at = OutPoint::new(valid.round_txid, valid.batch_vout);
 		let mut state = valid.policy;
 		let mut held = valid.total;
@@ -703,7 +805,7 @@ impl Wallet {
 				None if built.iter().any(|u| u.tx.txid() == at.txid) || self.chain.unspent(&at)? => {
 					return Ok(BatchNow::At(state, at, held));
 				},
-				None => match self.chain.spender(&at, from)? {
+				None => match self.spender_in(&at, from, reach)? {
 					Some((t, h)) => {
 						if let Some(h) = h {
 							from = h;
@@ -786,7 +888,8 @@ impl Wallet {
 	/// Refuses what the exit would refuse for the same reason.
 	pub fn exit_quote(&mut self, leaf_id: &str, fee_asset: Option<AssetId>) -> Result<Value, Error> {
 		let row = self.store.coin(leaf_id)?.ok_or_else(|| Error::Refused(format!("no coin {}", leaf_id)))?;
-		if !matches!(row.state.as_str(), "live" | "pending" | "exiting" | "offered" | "given" | "forfeited" | "sending" | "paying" | "receiving") {
+		if !matches!(row.state.as_str(), "live" | "pending" | "exiting" | "offered" | "given" | "forfeited" | "sending" | "paying" | "receiving" | super::lock::LOCK_IN | super::lock::LOCK_OUT
+			| super::round::HANDED) {
 			return Err(Error::Refused(format!("coin {} is {}: there is nothing of the wallet's to exit", leaf_id, row.state)));
 		}
 		if self.channel_worth(&row)?.is_some() {
@@ -822,7 +925,7 @@ impl Wallet {
 		// that of every P2WPKH change.
 		let dummy = self.keys.onchain(CHANGE, 0)?;
 		let mut payer = Payer { asset: fee_asset, moved: Some(coin.asset), coin: None,
-			change: Some((super::keys::p2wpkh(&dummy), dummy)), used: vec![], min_fee: 0, anchor: true };
+			change: Some((super::keys::p2wpkh(&dummy), dummy)), used: vec![], min_fee: 0, anchor: true, reserve_only: false };
 		let mut path = vec![];
 		Self::path_outputs(&coin, &mut path);
 		let here = Here { outputs: path.clone(), at: self.chain.locate(&path)? };
@@ -846,8 +949,9 @@ impl Wallet {
 		// 32 bytes, whatever it is).
 		let (asset, value, leaf) = (coin.asset, coin.value, coin.leaf);
 		let to = Script::from(vec![0u8; 22]);
-		let after = match leaf.htlc {
-			Some(t) if t.direction == arca_covenant::HtlcDirection::Receive => vec![vec![0u8; 32]],
+		let after = match (leaf.htlc, leaf.lock_policy()) {
+			(Some(t), _) if t.direction == arca_covenant::HtlcDirection::Receive => vec![vec![0u8; 32]],
+			(_, Some(p)) if key.x_only_public_key().0 != p.terms.refunder => vec![vec![0u8; 32]],
 			_ => vec![],
 		};
 		// The claim pays to the wallet already: it needs no anchor.
@@ -897,7 +1001,8 @@ impl Wallet {
 		// A coin handed over to a participation or a transfer is the wallet's
 		// until the chain shows otherwise: one taken by a round or a
 		// co-signed spend is `spent`, and is not exited.
-		if !matches!(row.state.as_str(), "live" | "pending" | "exiting" | "offered" | "given" | "forfeited" | "sending" | "paying" | "receiving") {
+		if !matches!(row.state.as_str(), "live" | "pending" | "exiting" | "offered" | "given" | "forfeited" | "sending" | "paying" | "receiving" | super::lock::LOCK_IN | super::lock::LOCK_OUT
+			| super::round::HANDED) {
 			return Err(Error::Refused(format!("coin {} is {}: there is nothing of the wallet's to exit", leaf_id, row.state)));
 		}
 		// A channel leaf closes on the chain by its own steps: its latest
@@ -933,7 +1038,7 @@ impl Wallet {
 			Some(a) => Some(a),
 			None => prior["fee_asset"].as_str().map(AssetId::from_str).transpose().map_err(|e| Error::Store(e.to_string()))?,
 		};
-		let mut payer = Payer { asset: fee_asset, moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true };
+		let mut payer = Payer { asset: fee_asset, moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true, reserve_only: false };
 		let mut path = vec![];
 		Self::path_outputs(&coin, &mut path);
 		let here = Here { outputs: path.clone(), at: self.chain.locate(&path)? };
@@ -941,6 +1046,10 @@ impl Wallet {
 		let leaf_at = match self.bring(&coin, &mut payer, &mut built, &here) {
 			Ok(at) => at,
 			Err(e) => {
+				// The spenders the path names where it stands now (a board's
+				// conversion, from the leaf it pays), read by their ids: no
+				// block is searched for those below.
+				let reach = Reach::named(self.named_spenders(&here.outputs, &here.at, &coin.roots())?);
 				// Nothing of the path is left unspent: someone else spent the coin.
 				if here.at.iter().all(Option::is_none) {
 					if let Some(v) = self.taken(leaf_id, &coin, &prior)? {
@@ -949,7 +1058,7 @@ impl Wallet {
 					// A transaction outside its path took a batch output it
 					// rests on: the operator's sweep, past the batch's expiry and
 					// notice. Once that is final the coin is gone.
-					if let Some((why, by)) = self.swept(&coin)? {
+					if let Some((why, by)) = self.swept_in(&coin, &reach)? {
 						self.store.refused(&format!("exit of {}", leaf_id), &why)?;
 						if self.chain.finality(&by)?.is_final() {
 							self.store.set_coin_state(leaf_id, "lost", &format!("lost: {}; that spend is final", why))?;
@@ -961,7 +1070,7 @@ impl Wallet {
 				}
 				// The path is cut: say where, when another spend cut it. Once
 				// that spend is final the coin is lost, and shown so.
-				return Err(match self.paid_elsewhere(&coin)? {
+				return Err(match self.paid_elsewhere_in(&coin, &reach)? {
 					Some((why, by)) => {
 						// The trade that made this coin may be dead: a coin of
 						// the wallet's own given into it comes home by its
@@ -1113,7 +1222,7 @@ impl Wallet {
 					"vsize": claim.tx.vsize(), "pays": claim.tx.output[0].value.explicit().map(|v| v.to_string()),
 					"to": self.chain.address(&to)?}}))
 			},
-			Err(e) if e.to_string().contains("non-BIP68-final") => {
+			Err(e) if e.to_string().contains("non-BIP68-final") || e.to_string().contains("non-final") => {
 				record_exit("waiting", payer.asset, self)?;
 				// When the claim's delay ends, from the leaf's block, for the
 				// schedule (`claim_from`); a refund of a payment out of the tree
@@ -1124,6 +1233,10 @@ impl Wallet {
 						if let Some(t) = leaf.htlc.filter(|t| t.direction == arca_covenant::HtlcDirection::Send) {
 							from = from.max(t.timeout.to_consensus_u32() as u64);
 						}
+						// A lock's payer refunds from its timeout and its own delay.
+						if let Some(p) = leaf.lock_policy().filter(|p| key.x_only_public_key().0 == p.terms.refunder) {
+							from = (mtp as u64 + p.terms.refund_delay.seconds()).max(p.terms.timeout.to_consensus_u32() as u64);
+						}
 						if let Some((st, j, c)) = self.store.exit(leaf_id)? {
 							let mut v: Value = serde_json::from_str(&j).map_err(|e| Error::Store(e.to_string()))?;
 							v["claim_from"] = json!(from);
@@ -1132,8 +1245,12 @@ impl Wallet {
 					}
 				}
 				Ok(json!({"leaf_id": leaf_id, "state": "waiting", "broadcast": steps,
-					"next": format!("the exit delay of {} s runs from the leaf's confirmation; the node refused the claim before it: {}",
-						leaf.exit_delay.seconds(), e)}))
+					"next": match leaf.lock_policy().filter(|p| key.x_only_public_key().0 == p.terms.refunder) {
+						Some(p) => format!("the lock's refund opens at its timeout (median time {}) and {} s after the leaf's confirmation, \
+							whichever is later; the node refused it before: {}", p.terms.timeout.to_consensus_u32(), p.terms.refund_delay.seconds(), e),
+						None => format!("the exit delay of {} s runs from the leaf's confirmation; the node refused the claim before it: {}",
+							leaf.exit_delay.seconds(), e),
+					}}))
 			},
 			Err(e) => Ok(json!({"leaf_id": leaf_id, "state": "waiting", "broadcast": steps, "error": e.to_string()})),
 		}
@@ -1149,6 +1266,7 @@ impl Wallet {
 			"given" => {
 				for (pid, _, given, _, pstate, _, _) in self.store.participations_in(&["submitting", "pending", "issued"])? {
 					if matches!(pstate.as_str(), "submitting" | "pending" | "issued") && given.contains(&format!("\"{}\"", leaf_id)) {
+						self.store.delete_meta(&super::round::round_refused_key(&pid))?;
 						self.store.set_participation(&pid, "withdrawn", None, None)?;
 					}
 				}
@@ -1217,8 +1335,7 @@ impl Wallet {
 					// The wallet's own claim: the coin is exited once it is final.
 					let f = self.chain.finality(&sp.txid())?;
 					if f.is_final() {
-						self.store.set_coin_state(leaf_id, "exited", &format!("claimed by {}, final", txid))?;
-						return Ok(Some(json!({"leaf_id": leaf_id, "state": "exited", "claim": txid})));
+						return self.exited_by_claim(leaf_id, coin.leaf.lock_policy().as_ref(), &sp, at).map(Some);
 					}
 					if f.in_chain() {
 						// Mined: the schedule follows it at its finality's pace.
@@ -1247,6 +1364,34 @@ impl Wallet {
 				leaf_id, txid)));
 		}
 		Ok(None)
+	}
+
+	/// Coin `leaf_id` is exited: `claim`, the wallet's own spend of its leaf
+	/// at `at`, is final. A lock's leaf (`lock`) ends its lock in the same
+	/// write, as the claim's witness says ([`super::lock::lock_ending`]):
+	/// CLAIM marks the payee's lock claimed, REFUND the payer's refunded, and
+	/// a refund never reads as claimed ([`Wallet::lock_ended`]). Otherwise
+	/// the lock's record would keep saying what it said before the chain
+	/// took it, `held` or `locked`, and nothing would end it later.
+	pub(crate) fn exited_by_claim(&mut self, leaf_id: &str, lock: Option<&arca_covenant::LockPolicy>, claim: &Transaction, at: OutPoint)
+		-> Result<Value, Error>
+	{
+		let txid = claim.txid().to_string();
+		let ended = match lock.and_then(|p| super::lock::lock_ending(p, claim, at).map(|e| (p, e))) {
+			Some((p, e)) => Some(self.lock_ended(p, e, &txid)?),
+			None => None,
+		};
+		self.store.atomically(|s| {
+			if let Some((role, hash, rec)) = &ended {
+				super::lock::put_lock(s, role, hash, rec.clone())?;
+			}
+			s.set_coin_state(leaf_id, "exited", &format!("claimed by {}, final", txid))
+		})?;
+		let mut v = json!({"leaf_id": leaf_id, "state": "exited", "claim": txid});
+		if let Some((role, hash, rec)) = &ended {
+			v["lock"] = json!({"payment_hash": hash, "role": role, "state": rec["state"]});
+		}
+		Ok(v)
 	}
 
 	/// Whether the output `out` is on the chain and spent by a transaction
@@ -1578,7 +1723,7 @@ impl Wallet {
 			}
 		}
 		let fee_asset = fee_asset.or(prior["fee_asset"].as_str().and_then(|a| AssetId::from_str(a).ok()));
-		let mut payer = Payer { asset: fee_asset, moved: Some(asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true };
+		let mut payer = Payer { asset: fee_asset, moved: Some(asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true, reserve_only: false };
 		let mut path = vec![];
 		Self::path_outputs(&i.coin, &mut path);
 		path.push(cp_out.clone());
@@ -1644,6 +1789,16 @@ impl Wallet {
 	/// co-signed another spend of the coin, which reached the chain first.
 	/// Says so, or `None`.
 	pub(crate) fn paid_elsewhere(&self, coin: &ValidCoin) -> Result<Option<(String, elements::Txid)>, Error> {
+		self.paid_elsewhere_in(coin, &Reach::whole())
+	}
+
+	/// [`Self::paid_elsewhere`], reading the chain within `reach`. A board is
+	/// read where its record names it, and its spender, when it is the
+	/// board's conversion into the coin's leaf, is followed to the leaf's; a
+	/// checkpoint where the spend that pays it is. Nothing is read of a coin
+	/// while every output it rests on on the chain stands
+	/// ([`ValidCoin::roots`]).
+	fn paid_elsewhere_in(&self, coin: &ValidCoin, reach: &Reach) -> Result<Option<(String, elements::Txid)>, Error> {
 		let (order, inputs) = match &coin.origin {
 			ValidOrigin::Transfer { inputs, .. } => (None, inputs),
 			ValidOrigin::Fill { order, inputs, .. } => (Some(order), inputs),
@@ -1651,10 +1806,19 @@ impl Wallet {
 		};
 		let from = self.store.meta("birthday")?.and_then(|b| b.parse::<u64>().ok()).unwrap_or(0).saturating_sub(1000);
 		let mine = coin.output().txout();
-		let spent_by = |out: &TxOut| -> Result<Option<(Transaction, Transaction)>, Error> {
-			let Some((tx, h)) = self.chain.find_payment(out, from)? else { return Ok(None) };
+		// What spends `out`, the output of a coin resting on `roots`, found
+		// on the chain.
+		let spent_by = |out: &TxOut, roots: &[OutPoint]| -> Result<Option<(Transaction, Option<u64>)>, Error> {
+			let Some(start) = self.path_from(roots, from, reach)? else { return Ok(None) };
+			let Some((tx, h)) = self.payment_in(out, start, reach)? else { return Ok(None) };
 			let vout = tx.output.iter().position(|o| o == out).expect("pays it") as u32;
-			Ok(self.chain.spender(&OutPoint::new(tx.txid(), vout), h)?.map(|(sp, _)| (tx, sp)))
+			self.spender_in(&OutPoint::new(tx.txid(), vout), h, reach)
+		};
+		// What spends `out`, paid by `tx` at height `h` (`None`: in the
+		// mempool, where alone its spender can be then).
+		let then = |tx: &Transaction, h: Option<u64>, out: &TxOut| -> Result<Option<(Transaction, Option<u64>)>, Error> {
+			let Some(vout) = tx.output.iter().position(|o| o == out) else { return Ok(None) };
+			self.spender_in(&OutPoint::new(tx.txid(), vout as u32), h.unwrap_or(u64::MAX), reach)
 		};
 		let elsewhere = |id: &arca_covenant::LeafId, sp: &Transaction| (format!("coin {} it rests on is spent on the chain by {}, which \
 			is not this coin's way out: the operator co-signed another spend of coin {} (a payment, or a forfeit), which reached the \
@@ -1662,39 +1826,44 @@ impl Wallet {
 		// A fill's order coin, spent on the chain by anything but this fill
 		// (another fill, a cancel, its landing), leaves this coin out.
 		if let Some(o) = order {
-			if let Some((_, sp)) = spent_by(&o.output().txout())? {
+			if let Some((sp, _)) = spent_by(&o.output().txout(), &o.roots())? {
 				if !sp.output.contains(&mine) {
 					return Ok(Some(elsewhere(&o.id, &sp)));
 				}
 			}
-			if let Some(why) = self.paid_elsewhere(o)? {
+			if let Some(why) = self.paid_elsewhere_in(o, reach)? {
 				return Ok(Some(why));
 			}
 		}
 		for i in inputs {
 			let cp = i.checkpoint_output().txout();
 			let own = i.coin.output().txout();
-			let mut sources = vec![own.clone()];
-			if let Some((board, _)) = i.coin.board() {
-				sources.push(board.output().txout());
-			}
-			for src in &sources {
-				let Some((_, sp)) = spent_by(src)? else { continue };
-				if sp.output.contains(&cp) {
-					// This coin's checkpoint of it: then this coin's reassignment.
-					if let Some((_, re)) = spent_by(&cp)? {
-						if !re.output.contains(&mine) {
-							return Ok(Some(elsewhere(&i.coin.id, &re)));
-						}
+			let spent = match i.coin.board() {
+				// The board output, where the record names it: spent by the
+				// board's conversion into the coin's leaf, the leaf is looked
+				// at as well, its own spender then. Its spender is in no block
+				// while the board is in none.
+				Some((_, at)) => {
+					let h = self.chain.tx_block(&at.txid)?.map_or(u64::MAX, |(_, h)| h);
+					match self.spender_in(&at, h, reach)? {
+						Some((sp, sh)) if !sp.output.contains(&cp) && sp.output.contains(&own) => then(&sp, sh, &own)?,
+						other => other,
 					}
-				} else if *src != own && sp.output.contains(&own) {
-					// The board's conversion into the coin's leaf: the leaf is
-					// looked at as well.
-				} else {
+				},
+				None => spent_by(&own, &i.coin.roots())?,
+			};
+			if let Some((sp, sh)) = spent {
+				if !sp.output.contains(&cp) {
 					return Ok(Some(elsewhere(&i.coin.id, &sp)));
 				}
+				// This coin's checkpoint of it: then this coin's reassignment.
+				if let Some((re, _)) = then(&sp, sh, &cp)? {
+					if !re.output.contains(&mine) {
+						return Ok(Some(elsewhere(&i.coin.id, &re)));
+					}
+				}
 			}
-			if let Some(why) = self.paid_elsewhere(&i.coin)? {
+			if let Some(why) = self.paid_elsewhere_in(&i.coin, reach)? {
 				return Ok(Some(why));
 			}
 		}
@@ -1708,11 +1877,17 @@ impl Wallet {
 	/// otherwise, and for a coin resting on boards alone (a board has no
 	/// sweep).
 	pub(crate) fn swept(&self, coin: &ValidCoin) -> Result<Option<(String, elements::Txid)>, Error> {
+		self.swept_in(coin, &Reach::whole())
+	}
+
+	/// [`Self::swept`], reading the chain within `reach`; nothing is read of
+	/// a batch whose output stands.
+	fn swept_in(&self, coin: &ValidCoin, reach: &Reach) -> Result<Option<(String, elements::Txid)>, Error> {
 		match &coin.origin {
 			ValidOrigin::Accumulator { valid, .. } => {
 				// The batch output, followed through its exits, spent while
 				// this leaf was still in it by a transaction that is no exit.
-				if let BatchNow::Swept(state, at, sp) = self.accumulator_now(valid, &[])? {
+				if let BatchNow::Swept(state, at, sp) = self.accumulator_now(valid, &[], reach)? {
 					if !state.bitmap.is_left(valid.exit.slot) {
 						return Ok(Some((format!("coin {} rests on output {} of its accumulator batch, which {} spent on the chain: no exit \
 							from the batch, but the operator's sweep of it past its expiry and notice", coin.id, at, sp.txid()), sp.txid())));
@@ -1721,10 +1896,11 @@ impl Wallet {
 				// The entry an exit paid, spent by something other than its
 				// unlock into the leaf: its sweep after the notice.
 				let from = self.store.meta("birthday")?.and_then(|b| b.parse::<u64>().ok()).unwrap_or(0).saturating_sub(1000);
+				let Some(start) = self.path_from(&coin.roots(), from, reach)? else { return Ok(None) };
 				let entry = valid.entry_output().txout();
-				if let Some((tx, h)) = self.chain.find_payment(&entry, from)? {
+				if let Some((tx, h)) = self.payment_in(&entry, start, reach)? {
 					let vout = tx.output.iter().position(|o| *o == entry).expect("pays it") as u32;
-					if let Some((sp, _)) = self.chain.spender(&OutPoint::new(tx.txid(), vout), h)? {
+					if let Some((sp, _)) = self.spender_in(&OutPoint::new(tx.txid(), vout), h, reach)? {
 						if !sp.output.contains(&coin.output().txout()) {
 							return Ok(Some((format!("coin {} rests on its entry {}:{}, which {} spent on the chain: not its unlock into the \
 								leaf, but the operator's sweep past the batch's expiry and notice", coin.id, tx.txid(), vout, sp.txid()),
@@ -1736,14 +1912,15 @@ impl Wallet {
 			},
 			ValidOrigin::Leaf { valid, .. } => {
 				let from = self.store.meta("birthday")?.and_then(|b| b.parse::<u64>().ok()).unwrap_or(0).saturating_sub(1000);
+				let Some(start) = self.path_from(&coin.roots(), from, reach)? else { return Ok(None) };
 				let b = &valid.branch;
 				let mut steps: Vec<TxOut> = b.nodes.iter().map(|n| n.output().txout()).collect();
 				steps.push(b.entry_output().txout());
 				steps.push(coin.output().txout());
 				for pair in steps.windows(2) {
-					let Some((tx, h)) = self.chain.find_payment(&pair[0], from)? else { continue };
+					let Some((tx, h)) = self.payment_in(&pair[0], start, reach)? else { continue };
 					let vout = tx.output.iter().position(|o| *o == pair[0]).expect("pays it") as u32;
-					let Some((sp, _)) = self.chain.spender(&OutPoint::new(tx.txid(), vout), h)? else { continue };
+					let Some((sp, _)) = self.spender_in(&OutPoint::new(tx.txid(), vout), h, reach)? else { continue };
 					if !sp.output.contains(&pair[1]) {
 						return Ok(Some((format!("coin {} rests on output {}:{} of its batch, which {} spent on the chain: no step of the \
 							coin's exit, but the operator's sweep of the batch past its expiry and notice", coin.id, tx.txid(), vout, sp.txid()),
@@ -1754,18 +1931,18 @@ impl Wallet {
 			},
 			ValidOrigin::Transfer { inputs, .. } => {
 				for i in inputs {
-					if let Some(w) = self.swept(&i.coin)? {
+					if let Some(w) = self.swept_in(&i.coin, reach)? {
 						return Ok(Some(w));
 					}
 				}
 				Ok(None)
 			},
 			ValidOrigin::Fill { order, inputs, .. } => {
-				if let Some(w) = self.swept(order)? {
+				if let Some(w) = self.swept_in(order, reach)? {
 					return Ok(Some(w));
 				}
 				for i in inputs {
-					if let Some(w) = self.swept(&i.coin)? {
+					if let Some(w) = self.swept_in(&i.coin, reach)? {
 						return Ok(Some(w));
 					}
 				}
@@ -1775,19 +1952,152 @@ impl Wallet {
 		}
 	}
 
+	/// Where a search for an output of a coin resting on `roots` starts:
+	/// `None` while every root stands, in the chain and the mempool (nothing
+	/// made from one can be on the chain: [`ValidCoin::roots`]); else the
+	/// lowest block holding a spent root, below which nothing of the path
+	/// can be, and, for a search to the tip, never below `from`.
+	fn path_from(&self, roots: &[OutPoint], from: u64, reach: &Reach) -> Result<Option<u64>, Error> {
+		Ok(self.chain.descendants_from(roots, from)?.map(|h| if reach.blocks.is_some() { h } else { h.max(from) }))
+	}
+
+	/// The first transaction from `from` up that pays `out`, and its height,
+	/// read within `reach`.
+	fn payment_in(&self, out: &TxOut, from: u64, reach: &Reach) -> Result<Option<(Transaction, u64)>, Error> {
+		let Some(blocks) = reach.blocks else { return self.chain.find_payment(out, from) };
+		Ok(match self.chain.find_payment_within(out, from, blocks)? {
+			Search::Found(f) => Some(f),
+			Search::Absent => None,
+			Search::CutShort { .. } => {
+				reach.short.set(true);
+				None
+			},
+		})
+	}
+
+	/// The transaction that spends `at`, and its height (`None`: in the
+	/// mempool): the one the path names ([`Self::named_spenders`]), or found
+	/// in the mempool or the blocks from `from` up, within `reach`.
+	fn spender_in(&self, at: &OutPoint, from: u64, reach: &Reach) -> Result<Option<(Transaction, Option<u64>)>, Error> {
+		if let Some(s) = reach.named.get(at) {
+			return Ok(Some(s.clone()));
+		}
+		let Some(blocks) = reach.blocks else { return self.chain.spender(at, from) };
+		Ok(match self.chain.spender_within(at, from, blocks)? {
+			Search::Found(s) => Some(s),
+			Search::Absent => None,
+			Search::CutShort { .. } => {
+				reach.short.set(true);
+				None
+			},
+		})
+	}
+
+	/// The spenders of outputs of a coin's path that where the path stands
+	/// now names, each read by its id and no block read: from the
+	/// transaction of each output of `path` found at `at` (unspent, in a block
+	/// or the mempool: [`super::chain::ChainSource::locate`]), back through
+	/// every input of it that spends an output of the path, transaction by
+	/// transaction, up to the outputs `roots` the path starts from. An input
+	/// of a transaction in the chain or the mempool names the one transaction
+	/// there that spends its output: a board's conversion found from the
+	/// leaf it pays, a checkpoint from the reassignment that spends it. At
+	/// most one transaction for each output of the path is read back so.
+	fn named_spenders(&self, path: &[TxOut], at: &[Option<OutPoint>], roots: &[OutPoint])
+		-> Result<HashMap<OutPoint, (Transaction, Option<u64>)>, Error>
+	{
+		let mut named = HashMap::new();
+		let mut todo: Vec<Txid> = at.iter().flatten().map(|o| o.txid).collect();
+		let mut read: HashSet<Txid> = HashSet::new();
+		while let Some(txid) = todo.pop() {
+			// A root's transaction is where the path starts: what it spends
+			// is none of it.
+			if read.len() >= path.len() || roots.iter().any(|r| r.txid == txid) || !read.insert(txid) {
+				continue;
+			}
+			let Some(tx) = self.chain.transaction(&txid)? else { continue };
+			let height = self.chain.tx_block(&txid)?.map(|(_, h)| h);
+			for i in &tx.input {
+				let prev = i.previous_output;
+				if roots.contains(&prev) {
+					named.insert(prev, (tx.clone(), height));
+					continue;
+				}
+				let Some(parent) = self.chain.transaction(&prev.txid)? else { continue };
+				if parent.output.get(prev.vout as usize).is_some_and(|o| path.contains(o)) {
+					named.insert(prev, (tx.clone(), height));
+					todo.push(prev.txid);
+				}
+			}
+		}
+		Ok(named)
+	}
+
+	/// The reach of a check of `coin`'s path for a final spend that cut it
+	/// ([`Self::final_cut_in`]): `blocks` of the chain from where each search
+	/// starts (the coin's exit window, [`exit_window_blocks`]), or every block
+	/// to the tip without them; and the spenders where its path stands now
+	/// names ([`Self::named_spenders`]), read by their ids in either.
+	fn reach_of(&self, coin: &ValidCoin, blocks: Option<u64>) -> Result<Reach, Error> {
+		let mut path = vec![];
+		Self::path_outputs(coin, &mut path);
+		let at = self.chain.locate(&path)?;
+		let named = self.named_spenders(&path, &at, &coin.roots())?;
+		Ok(Reach { blocks, named, short: Cell::new(false) })
+	}
+
 	/// Whether a spend that is no step of `coin`'s exit, and is final, has cut
 	/// its path: the operator's sweep of a batch it rests on
 	/// ([`Self::swept`]), or another spend the operator co-signed of a coin it
 	/// rests on ([`Self::paid_elsewhere`]). While it has, the coin is lost,
 	/// whatever round it rests on stands; a rollback that leaves that spend
 	/// not final makes it the wallet's again.
+	///
+	/// This is what decides whether a lost coin is the wallet's again (a
+	/// round or a board it rests on final in the chain again), so it reads
+	/// the whole answer, as an exit does: nothing while every output the coin
+	/// rests on stands; a spend the path names where it stands now (a board's
+	/// conversion into the coin's leaf, a checkpoint of it) by its id, no
+	/// block read ([`Self::named_spenders`]); any other in every block from
+	/// where it can be to the tip, never within a window of them alone
+	/// ([`Self::final_cut`]). A search cut short would be held a cut: a coin
+	/// is never made spendable again past a spend the wallet did not read.
 	pub(crate) fn cut_by_final_spend(&self, coin: &ValidCoin) -> Result<bool, Error> {
-		for (_, by) in [self.swept(coin)?, self.paid_elsewhere(coin)?].into_iter().flatten() {
-			if self.chain.finality(&by)?.is_final() {
-				return Ok(true);
+		let cut = self.final_cut_in(coin, None)?;
+		Ok(cut.cut || cut.short)
+	}
+
+	/// [`Self::cut_by_final_spend`] as a mailbox read asks it, and whether its
+	/// search was cut short. Nothing is read while every output the coin rests
+	/// on on the chain stands ([`ValidCoin::roots`]); a spend the path names
+	/// where it stands now is read by its id ([`Self::named_spenders`]); any
+	/// other is looked for in the coin's exit window of blocks from where it
+	/// can be ([`exit_window_blocks`]), never every block to the tip. A search
+	/// that stops there, below the tip, says so (`short`), and the spend above
+	/// those blocks it did not read is not called a cut: a final cut is only
+	/// ever one the wallet saw. A coin kept so is held out of every spend and
+	/// its exit, which reads to the tip, taken at once.
+	pub(crate) fn final_cut(&self, coin: &ValidCoin) -> Result<Cut, Error> {
+		self.final_cut_in(coin, Some(exit_window_blocks(coin)))
+	}
+
+	/// [`Self::final_cut`], each search reading at most `blocks` blocks, or to
+	/// the tip without them ([`Self::reach_of`]).
+	fn final_cut_in(&self, coin: &ValidCoin, blocks: Option<u64>) -> Result<Cut, Error> {
+		if self.chain.descendants_from(&coin.roots(), 0)?.is_none() {
+			return Ok(Cut::default());
+		}
+		let reach = self.reach_of(coin, blocks)?;
+		let mut cut = false;
+		if let Some((_, by)) = self.swept_in(coin, &reach)? {
+			cut = self.chain.finality(&by)?.is_final();
+		}
+		if !cut {
+			if let Some((_, by)) = self.paid_elsewhere_in(coin, &reach)? {
+				cut = self.chain.finality(&by)?.is_final();
 			}
 		}
-		Ok(false)
+		Ok(Cut { cut, short: reach.short.get() })
 	}
 
 	/// Moves on every exit the wallet has started, with the fee asset each was
@@ -1795,6 +2105,11 @@ impl Wallet {
 	pub(crate) fn progress_exits(&mut self) -> Result<Vec<Value>, Error> {
 		let mut out = vec![];
 		for c in self.store.coins_in("exiting")? {
+			match self.slice_item(&c.leaf_id) {
+				super::slice::Item::Go => {},
+				super::slice::Item::Skip => continue,
+				super::slice::Item::Stop => break,
+			}
 			let mut v = self.exit(&c.leaf_id, None).unwrap_or_else(|e| json!({"leaf_id": c.leaf_id, "error": e.to_string()}));
 			// A step that waits in the mempool is sped up, by itself.
 			match self.speed_up_exit(&c.leaf_id) {
@@ -1896,17 +2211,22 @@ impl Wallet {
 	/// they were last taken, taken at once, so an operator that answers
 	/// slowly holds back no claim. A step of `sync`, and of each page of its
 	/// mailbox read.
-	pub(crate) fn exits_meanwhile(&mut self) {
-		let Some(since) = *self.exit_watch.borrow() else { return };
-		let Ok(now) = self.now().map(|n| n.to_consensus_u32()) else { return };
+	pub(crate) fn exits_meanwhile(&mut self) -> bool {
+		let Some(since) = *self.exit_watch.borrow() else { return false };
+		let Ok(now) = self.now().map(|n| n.to_consensus_u32()) else { return false };
 		if !self.exit_date_between(since, now).unwrap_or(false) {
-			return;
+			return false;
 		}
+		// Outside the slice of the step under way: these steps are not its
+		// items.
+		let slice = self.slice.borrow_mut().take();
 		let (home, exits) = self.exit_steps();
+		*self.slice.borrow_mut() = slice;
 		*self.exit_watch.borrow_mut() = Some(now);
 		let mut done = self.exits_done.borrow_mut();
 		done.0.extend(home);
 		done.1.extend(exits);
+		true
 	}
 
 	/// The exit steps whose date has come, and nothing else: no call to the
@@ -1950,274 +2270,527 @@ impl Wallet {
 	/// others from the wallet (a maker's firm offer) then finds the library
 	/// free between the two. The deposits answer nothing anyone waits on.
 	pub fn sync_parts(&mut self, catch_up: bool, deposits: bool) -> Result<Value, Error> {
-		self.sync_with(catch_up, deposits, true)
+		self.sync_with(catch_up, deposits, true, None)
 	}
 
-	/// [`Self::sync_parts`]; with `history` false, without the step of a
+	/// [`Self::sync_parts`]; with `budget_ms`, in slices ([`super::slice`]):
+	/// it stops at the first safe point past that many milliseconds, answers
+	/// `more: true`, and the next call with the same arguments goes on.
+	pub fn sync_sliced(&mut self, catch_up: bool, deposits: bool, budget_ms: Option<u64>) -> Result<Value, Error> {
+		self.sync_with(catch_up, deposits, true, budget_ms)
+	}
+
+	/// [`Self::sync_sliced`]; with `history` false, without the step of a
 	/// restore's history ([`Self::restore_history`]): the sync that ends a
 	/// restore, which leaves the history to the syncs after it.
-	pub(crate) fn sync_with(&mut self, catch_up: bool, deposits: bool, history: bool) -> Result<Value, Error> {
-		// The schedule's relative times count from this sync.
-		let start = self.now()?.to_consensus_u32();
-		self.store.set_meta(super::wallet::LAST_SYNC, &start.to_string())?;
-		// D67: the re-check against the chain, then the exit steps whose date
-		// has come, before the operator is asked anything, and the steps again
-		// whenever one comes while it is.
-		let recheck = self.recheck()?;
-		let (mut early_home, mut early_exits) = self.exit_steps();
-		*self.exit_watch.borrow_mut() = Some(start);
+	pub(crate) fn sync_with(&mut self, catch_up: bool, deposits: bool, history: bool, budget_ms: Option<u64>) -> Result<Value, Error> {
+		let guard = SyncGuard(self);
+		guard.0.statuses_read.borrow_mut().clear();
+		*guard.0.trees_read.borrow_mut() = Some(Default::default());
+		guard.0.pass_works(false);
+		guard.0.sync_slice(catch_up, deposits, history, budget_ms)
+	}
+
+	/// Whether a step of `sync` works with the operator now: the pass's
+	/// witness succeeded and proved no rollback (`talk`), no witness has
+	/// failed since ([`Self::pass_lost`]), and one stands within
+	/// [`super::wallet::WITNESS_FOR`], taken again here when the last is
+	/// older ([`Self::witnessed_now`]). So no step starts its work with the
+	/// operator on a witness that is not current, in one call or in slices.
+	fn talks(&self, talk: bool) -> bool {
+		talk && self.witnessed_now().is_ok()
+	}
+
+	/// What `sync` says when the operator cannot be reached, `e` being why.
+	fn unreachable_said(&self, e: &str) -> Value {
+		let busy = e.contains("rate_limited");
+		json!({"why": e, "note": self.spelling.say(if busy {
+			"the server asks the wallet to slow down (rate_limited): nothing is decided on that; the wallet asks again at its next \
+			sync. Nothing is taken on the chain for want of an answer before a coin's home_from (a day before its exit date); run \
+			{sync} at least once a day while the wallet holds a coin off the chain or waits for a payment"
+		} else {
+			"the operator cannot be reached now: nothing is taken on the chain for that before a coin's home_from (a day before its \
+			exit date, exit_by); from then sync takes it on the chain unless its refresh has completed. Run {sync} at least \
+			once a day while the wallet holds a coin off the chain or waits for a payment"
+		})})
+	}
+
+	/// [`Self::sync_with`], one call of it.
+	fn sync_slice(&mut self, catch_up: bool, deposits: bool, history: bool, budget_ms: Option<u64>) -> Result<Value, Error> {
+		let budget = budget_ms.map(std::time::Duration::from_millis);
+		let now = self.now()?.to_consensus_u32();
+		let args = json!([catch_up, deposits, history]);
+		let resumed = match budget_ms {
+			Some(_) => self.sync_resume(now, &args)?,
+			// A whole pass ends every pass under way.
+			None => {
+				self.store.delete_meta(super::slice::SYNC_RESUME)?;
+				None
+			},
+		};
+		let again;
+		// Whether the pass's witness and `info` stand for this slice: it
+		// resumes the pass on the tip they were taken at, and a witness
+		// stands in this process (one that succeeded within
+		// [`super::wallet::WITNESS_FOR`]). A pass's witness is never taken
+		// as good on its record alone.
+		let mut kept = false;
+		// What each part of the slice cost, from here: the re-check and the
+		// exit steps before the pass's own steps are counted as steps too
+		// (`recheck`, `early exits`), so no work of a slice goes unnamed.
+		let mut steps = Steps::start(self);
+		// One scan of the node's set of unspent outputs a view answers every
+		// exit's path and the on-chain windows ([`Self::scan_watched`]).
+		self.scan_watched();
+		let mut r = match resumed {
+			Some(mut r) => {
+				r.slices += 1;
+				// The re-check every other command runs at its start, as the
+				// chain may have moved since the last slice: the lineage watch
+				// while the tip is the one the last complete re-check ran at,
+				// the whole re-check when it is not. Its changes join the
+				// pass's.
+				again = match self.tip_rechecked()? {
+					Some(tip) => {
+						kept = r.witnessed.as_deref() == Some(tip.as_str()) && self.witness_stands();
+						self.recheck_lineages()?
+					},
+					None => self.recheck()?,
+				};
+				steps.lap(self, "recheck");
+				if let (Some(all), Some(new)) = (r.out.get_mut("recheck").and_then(|v| v["changes"].as_array_mut()),
+					again["changes"].as_array())
+				{
+					all.extend(new.iter().cloned());
+				}
+				// A reorganisation any slice's re-check found is the pass's.
+				if again["reorganised"] == json!(true) {
+					if let Some(all) = r.out.get_mut("recheck").filter(|v| v.is_object()) {
+						all["reorganised"] = json!(true);
+					}
+				}
+				r
+			},
+			None => {
+				// The schedule's relative times count from this sync.
+				self.store.set_meta(super::wallet::LAST_SYNC, &now.to_string())?;
+				// D67: the re-check against the chain, then the exit steps whose
+				// date has come, before the operator is asked anything, and the
+				// steps again whenever one comes while it is.
+				let recheck = self.recheck()?;
+				steps.lap(self, "recheck");
+				again = recheck.clone();
+				let (home, exits) = self.exit_steps();
+				steps.lap(self, "early exits");
+				let mut r = super::slice::Resume::new(args, now);
+				r.out.insert("recheck".into(), recheck);
+				r.out.insert("early home".into(), Value::Array(home));
+				r.out.insert("early exits".into(), Value::Array(exits));
+				r
+			},
+		};
+		*self.exit_watch.borrow_mut() = Some(r.watch);
 		*self.exits_done.borrow_mut() = (vec![], vec![]);
-		let out = self.sync_asking(recheck, catch_up, deposits, history);
-		*self.exit_watch.borrow_mut() = None;
+		let out = self.sync_asking(&mut r, catch_up, deposits, history, budget, kept, steps);
+		r.watch = self.exit_watch.borrow_mut().take().unwrap_or(now);
+		*self.slice.borrow_mut() = None;
 		let (h, e) = std::mem::take(&mut *self.exits_done.borrow_mut());
-		early_home.extend(h);
-		early_exits.extend(e);
-		let mut out = out?;
-		if !early_home.is_empty() {
-			let mut all = Value::Array(early_home);
-			if let (Some(a), Some(later)) = (all.as_array_mut(), out.get("home").and_then(|h| h.as_array())) {
-				a.extend(later.iter().cloned());
+		for (k, v) in [("early home", h), ("early exits", e)] {
+			if let Some(a) = r.out.get_mut(k).and_then(|x| x.as_array_mut()) {
+				a.extend(v);
 			}
-			out["home"] = all;
 		}
-		if !early_exits.is_empty() {
-			let mut all = Value::Array(early_exits);
-			if let (Some(a), Some(later)) = (all.as_array_mut(), out["exits"].as_array()) {
-				a.extend(later.iter().cloned());
+		let more = match out {
+			Ok(more) => more,
+			Err(e) => {
+				let _ = self.drop_resume(&r.args);
+				return Err(e);
+			},
+		};
+		if let Some(next) = more {
+			r.progressed = now;
+			self.keep_resume(&r)?;
+			let mut v = json!({"more": true, "next": next, "slice": r.slices, "cost_by_step": std::mem::take(&mut r.last)});
+			if !r.again.is_empty() {
+				v["budget_again"] = json!(std::mem::take(&mut r.again));
 			}
-			out["exits"] = all;
+			if !again.is_null() {
+				v["recheck"] = again;
+			}
+			return Ok(v);
 		}
-		Ok(out)
+		self.drop_resume(&r.args)?;
+		Ok(Self::sync_answer(r, budget_ms.is_some()))
+	}
+
+	/// Runs step `name` of a pass, `at` in [`super::slice::STEPS`], unless
+	/// the pass has done it, or the slice is spent and a step ran in it:
+	/// `Some(answer)` when it ran (stored in `r`), `None` when it was done
+	/// before; `Err(())` when the slice stops before it, or inside it.
+	#[allow(clippy::too_many_arguments)]
+	fn step(&mut self, r: &mut super::slice::Resume, ran: &mut usize, deadline: Option<web_time::Instant>, budget: Option<std::time::Duration>,
+		steps: &mut Steps, name: &str, at: usize,
+		run: impl FnOnce(&mut Self) -> Value) -> Result<(), ()>
+	{
+		debug_assert_eq!(super::slice::STEPS.get(at).copied(), Some(name), "step {} is not at {} in slice::STEPS", name, at);
+		// A next step the pass cannot place runs the pass from its first
+		// step, never past its last: each step run again finds its finished
+		// items finished.
+		let next = super::slice::Resume::index(&r.next).unwrap_or(0);
+		if at < next {
+			return Ok(());
+		}
+		if *ran > 0 && deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+			return Err(());
+		}
+		// Only a step cut between its items runs in the slice; another runs
+		// whole, a nested loop over items included.
+		if let Some(d) = deadline.filter(|_| super::slice::ITEMS.contains(&name)) {
+			*self.slice.borrow_mut() = Some(super::slice::Slice { deadline: d, budget: budget.unwrap_or_default(), again: false,
+				done: std::mem::take(&mut r.done), ran: 0, cut: false,
+				memo: std::mem::take(&mut r.memo) });
+		}
+		let v = run(self);
+		let mut slice = self.slice.borrow_mut().take();
+		if let Some(s) = slice.as_mut() {
+			r.memo = std::mem::take(&mut s.memo);
+			if s.again {
+				r.again.push(name.to_string());
+			}
+		}
+		steps.lap(self, name);
+		if self.exits_meanwhile() {
+			steps.lap(self, "exits meanwhile");
+		}
+		*ran += 1;
+		// A step stopped inside answers in parts, one a slice: arrays joined.
+		match (r.out.get_mut(name), v) {
+			(Some(Value::Array(a)), Value::Array(b)) => a.extend(b),
+			(_, v) => {
+				r.out.insert(name.to_string(), v);
+			},
+		}
+		match slice {
+			Some(s) if s.cut => {
+				r.done = s.done;
+				Err(())
+			},
+			_ => {
+				r.done.clear();
+				r.next = super::slice::STEPS.get(at + 1).copied().unwrap_or(super::slice::LAST).to_string();
+				Ok(())
+			},
+		}
 	}
 
 	/// The part of [`Self::sync`] that asks the operator, with every exit step
-	/// whose date comes meanwhile taken at once ([`Self::exits_meanwhile`]).
-	fn sync_asking(&mut self, recheck: Value, catch_up: bool, with_deposits: bool, with_history: bool) -> Result<Value, Error> {
+	/// whose date comes meanwhile taken at once ([`Self::exits_meanwhile`]):
+	/// each step of the pass `r` not done yet, until the slice has spent
+	/// `budget` on them (the witness's own time not counted). With `kept`, the
+	/// slice resumes the pass on the tip its witness and `info` succeeded at,
+	/// and takes them as the pass found them. `Some(next step)` when it
+	/// stopped before the end.
+	fn sync_asking(&mut self, r: &mut super::slice::Resume, catch_up: bool, with_deposits: bool, with_history: bool,
+		budget: Option<std::time::Duration>, kept: bool, mut steps: Steps) -> Result<Option<String>, Error>
+	{
+		// The slice's budget counts from here: what came before it in this
+		// call (the command's start, the re-check) is not the pass's work.
+		let mut deadline = budget.map(|b| web_time::Instant::now() + b);
 		// What each step cost (milliseconds, and requests of the node and of
-		// the operator): `cost_by_step`, for a program that logs a slow sync.
-		let mut steps = Steps::start(self);
-		// Deposits a restore left owed, before anything else: the coins it
-		// took are safe with a watchtower only once they are made, and none
-		// of them waits on the operator ([`super::tower::DEPOSITS_OWED`]).
-		let owed = self.store.meta(super::tower::DEPOSITS_OWED)?.is_some();
-		let owed_deposits = if owed && with_deposits {
-			Some(self.progress_deposits().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()})))
-		} else { None };
-		if owed_deposits.is_some() {
-			steps.lap(self, "owed deposits");
+		// the operator): `cost_by_step`, for a program that logs a slow sync;
+		// the slice's re-check and early exit steps are in it already.
+		let mut ran = 0usize;
+		// The steps this pass has come to, in the order they come: each must
+		// be the next of [`super::slice::STEPS`].
+		let mut came = 0usize;
+		let err = |e: Error| json!({"error": e.to_string()});
+		let arr = |v: Result<Vec<Value>, Error>| v.map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()}));
+		// A step is named once, here, and placed in the pass by its name in
+		// [`super::slice::STEPS`]: a name missing from it does not build, and
+		// one out of its order fails at once in every build with debug
+		// assertions, so a step never maps past the end and silently skips
+		// every step after it (arca #927).
+		macro_rules! step {
+			($name:literal, $run:expr) => {
+				let at = const {
+					match super::slice::position($name) {
+						Some(at) => at,
+						None => panic!(concat!("the step `", $name, "` of sync is missing from slice::STEPS")),
+					}
+				};
+				debug_assert_eq!(at, came, "the step `{}` of sync runs out of the order of slice::STEPS", $name);
+				came = at + 1;
+				if self.step(r, &mut ran, deadline, budget, &mut steps, $name, at, $run).is_err() {
+					r.add_cost(steps.done());
+					return Ok(Some(r.next.clone()));
+				}
+				// A witness that failed while the step ran ends the pass's
+				// work with the operator ([`Self::pass_lost`]): what is left
+				// of the pass is the wallet's own and short, and runs here, as
+				// after a witness that fails at a slice's start.
+				if deadline.is_some() && self.pass_stopped().is_some() {
+					deadline = None;
+				}
+			};
 		}
-		// The witness first, patiently: after a rollback of the operator's
-		// signer's record the wallet does only what it does on the chain, and
-		// while no witness succeeds it takes no coin and signs no spend
-		// through the operator: it does only what it does on the chain.
-		let (witness, info_failed, tries) = self.reach_operator();
-		steps.lap(self, "witness");
-		self.exits_meanwhile();
+		// Deposits a restore left owed, before anything else: the coins it
+		// took are safe with a watchtower only once they are made, and none of
+		// them waits on the operator ([`super::tower::DEPOSITS_OWED`]).
+		step!("owed deposits", |w: &mut Self| {
+			if with_deposits && w.store.meta(super::tower::DEPOSITS_OWED).ok().flatten().is_some() { arr(w.progress_deposits()) }
+			else { Value::Null }
+		});
+		// The witness, patiently: after a rollback of the operator's signer's
+		// record the wallet does only what it does on the chain, and while no
+		// witness succeeds it takes no coin and signs no spend through the
+		// operator. A slice that resumes the pass on the tip its witness and
+		// `info` succeeded at, while a witness stands in this process, takes
+		// them as the pass found them (`kept`); any other slice takes them
+		// afresh. The witness's own time is not counted in the slice's
+		// budget.
+		let (witness, info_failed, tries) = if kept {
+			(Ok(r.out.get("witness").cloned().unwrap_or(Value::Null)), None, 1)
+		} else {
+			let t = web_time::Instant::now();
+			let reached = self.reach_operator();
+			steps.lap(self, "witness");
+			if let Some(d) = deadline.as_mut() {
+				*d += t.elapsed();
+			}
+			if reached.0.is_ok() && reached.1.is_none() {
+				r.witnessed = self.tip_rechecked()?;
+			}
+			reached
+		};
+		if self.exits_meanwhile() {
+			steps.lap(self, "exits meanwhile");
+		}
 		let witnessed = witness.is_ok();
 		let failed = witness.as_ref().err().map(|e| e.to_string());
+		// A slice whose witness or `info` failed has waited out the patience:
+		// it runs the rest of the pass, as one call does, rather than leave
+		// it to slices that would each wait the patience again. Without the
+		// operator every step after is the wallet's own and short, and the
+		// steps that take coins home when the operator cannot be reached
+		// (`home`, D57) come in every pass.
+		if failed.is_some() || info_failed.is_some() {
+			deadline = None;
+		}
 		let mut witness = witness.unwrap_or_else(|e| json!({"error": e.to_string()}));
 		if tries > 1 {
 			witness["tries"] = json!(tries);
 		}
+		r.out.insert("witness".into(), witness);
 		let gone = self.rolled_back()?.is_some();
 		let talk = witnessed && !gone;
+		// From here the pass works with the operator on a witness that
+		// succeeded. Each step that does so takes one again when the last is
+		// older than a witness stands ([`Self::talks`]); each signature it
+		// hands over takes one anew ([`Self::hand_over`]); one that fails
+		// ends the pass's work with the operator ([`Self::pass_lost`]).
+		self.pass_works(talk);
 		let waiting = || json!({"note": "the witness of the operator's signer's record did not succeed: the wallet takes no coin and \
 			signs no spend through the operator until one does"});
+		// What a slice may spend of the catch-up and the history: what is left
+		// of it, at most their usual second.
+		let within = |deadline: Option<web_time::Instant>, most: u64| -> u64 {
+			match deadline {
+				Some(d) => (d.saturating_duration_since(web_time::Instant::now()).as_millis() as u64).clamp(1, most),
+				None => most,
+			}
+		};
 		// The forfeits of every round the operator holds for them, first: a
 		// held round is dropped when they do not come within its window, and
 		// nothing after this needs them.
-		let held = if talk { self.progress_held().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()})) }
-			else { Value::Array(vec![]) };
-		steps.lap(self, "held");
-		self.exits_meanwhile();
-		let boards = if talk { self.retry_boards()? } else { vec![] };
-		steps.lap(self, "boards");
-		self.exits_meanwhile();
-		let transfers = if talk { self.retry_transfers()? } else { vec![] };
-		steps.lap(self, "transfers");
-		self.exits_meanwhile();
+		step!("held", |w: &mut Self| if w.talks(talk) { arr(w.progress_held()) } else { json!([]) });
+		step!("boards", |w: &mut Self| if w.talks(talk) { arr(w.retry_boards()) } else { json!([]) });
+		step!("transfers", |w: &mut Self| if w.talks(talk) { arr(w.retry_transfers()) } else { json!([]) });
 		// Payments over Lightning the operator has not decided: a paid one
 		// closed with its preimage, a failed one taken back.
-		let mut lightning = if talk { self.progress_lightning().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()})) }
-			else { Value::Array(vec![]) };
-		steps.lap(self, "lightning");
-		self.exits_meanwhile();
+		step!("lightning", |w: &mut Self| if w.talks(talk) { arr(w.progress_lightning()) } else { json!([]) });
 		// Payments received over Lightning: a held one's participation taken
 		// up as the wallet's own, a leaf the wallet holds claimed.
-		if talk {
-			match self.progress_receives() {
-				Ok(v) => if let Some(a) = lightning.as_array_mut() { a.extend(v) },
-				Err(e) => lightning = json!({"error": e.to_string()}),
-			}
-		}
-		self.exits_meanwhile();
-		let mailbox = if talk || gone { self.mailbox().unwrap_or_else(|e| json!({"error": e.to_string()})) } else { waiting() };
-		steps.lap(self, "mailbox");
-		self.exits_meanwhile();
+		step!("receives", |w: &mut Self| if w.talks(talk) { arr(w.progress_receives()) } else { json!([]) });
+		step!("mailbox", |w: &mut Self| if gone || w.talks(talk) { w.mailbox().unwrap_or_else(err) } else { waiting() });
+		// Locks between two holders: a held one claimed once its preimage is
+		// known, one the wallet made marked paid once claimed, or refunded
+		// from its timeout.
+		step!("locks", |w: &mut Self| {
+			let talk = w.talks(talk);
+			arr(w.progress_locks(talk))
+		});
 		// What other stores of the mnemonic did: coins they made taken, coins
 		// held here that they gave up given up here too. At most once every
-		// ten minutes ([`super::restore::CATCH_UP_EVERY`]).
-		let caught_up = if talk && catch_up && self.catch_up_due()? {
-			self.catch_up().unwrap_or_else(|e| json!({"error": e.to_string()}))
-		} else { Value::Null };
-		steps.lap(self, "catch up");
-		self.exits_meanwhile();
+		// ten minutes ([`super::restore::CATCH_UP_EVERY`]), and at every sync
+		// while a coin is held out as spent elsewhere, until a catch-up
+		// settles it ([`Self::spent_elsewhere`]). About a second of it a sync
+		// ([`super::restore::SYNC_CATCH_UP_MS`]), less what a slice has left:
+		// one that reads longer reads on at the next.
+		step!("catch up", |w: &mut Self| {
+			let talk = catch_up && w.talks(talk);
+			if talk && !w.spent_elsewhere().map(|s| s.is_empty()).unwrap_or(true) {
+				w.settle_spent_elsewhere().map(|v| v.unwrap_or(Value::Null)).unwrap_or_else(err)
+			} else if talk && w.catch_up_due().unwrap_or(false) {
+				w.catch_up_within(Some(within(deadline, super::restore::SYNC_CATCH_UP_MS))).map(|v| v.0).unwrap_or_else(err)
+			} else { Value::Null }
+		});
 		// The coins a restore left to be checked after it (the wallet's
-		// history): one bounded step of them ([`Self::restore_history`]).
-		let history = if talk && with_history {
-			self.restore_history().map(|v| v.unwrap_or(Value::Null)).unwrap_or_else(|e| json!({"error": e.to_string()}))
-		} else { Value::Null };
-		steps.lap(self, "history");
-		self.exits_meanwhile();
+		// history): one slice of them, of about a second
+		// ([`super::restore::SYNC_HISTORY_MS`]); a program that runs slices
+		// of its own while nobody asks it anything finishes it sooner.
+		step!("history", |w: &mut Self| if with_history && w.talks(talk) {
+			w.restore_history_within(Some(within(deadline, super::restore::SYNC_HISTORY_MS))).map(|v| v.unwrap_or(Value::Null)).unwrap_or_else(err)
+		} else { Value::Null });
 		// Every coin kept before the wallet named its mailbox key is bound to
 		// it, so that a restore from the mnemonic finds it.
-		let bound = if talk { self.bind_unbound().unwrap_or_else(|e| json!({"error": e.to_string()})) } else { Value::Null };
-		steps.lap(self, "bound");
-		self.exits_meanwhile();
+		step!("bound", |w: &mut Self| if w.talks(talk) { w.bind_unbound().unwrap_or_else(err) } else { Value::Null });
 		// Every coin a sweep took from the wallet, owed by the operator:
 		// claimed, its repayment taken up as a participation of the wallet's.
-		let owed = if talk { self.progress_owed().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()})) }
-			else { Value::Array(vec![]) };
-		steps.lap(self, "owed");
-		self.exits_meanwhile();
-		let participations = if talk {
-			self.progress_participations().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()}))
-		} else if gone { Value::Array(vec![]) } else { waiting() };
-		steps.lap(self, "participations");
-		self.exits_meanwhile();
+		step!("owed", |w: &mut Self| if w.talks(talk) { arr(w.progress_owed()) } else { json!([]) });
+		step!("participations", |w: &mut Self| if w.talks(talk) { arr(w.progress_participations()) } else if gone { json!([]) } else { waiting() });
 		// Offline-refresh plans: each step whose round is final taken up, a
 		// stopped plan cancelled.
-		let plans = if talk { self.progress_plans().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()})) }
-			else { Value::Array(vec![]) };
-		steps.lap(self, "plans");
-		self.exits_meanwhile();
+		step!("plans", |w: &mut Self| if w.talks(talk) { arr(w.progress_plans()) } else { json!([]) });
 		// Each order placed on the chain: its offboard recorded once released,
 		// and unlocked by the wallet when the operator has not.
-		let orders = self.progress_orders().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()}));
-		steps.lap(self, "orders");
-		self.exits_meanwhile();
+		step!("orders", |w: &mut Self| arr(w.progress_orders()));
 		// Each offboard: its output recorded once released, and unlocked by
 		// the wallet when the operator has not.
-		let offboards = self.progress_offboards().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()}));
-		steps.lap(self, "offboards");
-		self.exits_meanwhile();
+		step!("offboards", |w: &mut Self| arr(w.progress_offboards()));
 		// Each order resting in the tree: published once its round is final
 		// and its participation released; each fill the wallet sent and has
 		// no answer to sent again.
-		let resting = if talk { self.progress_resting().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()})) }
-			else { Value::Array(vec![]) };
-		steps.lap(self, "resting");
-		self.exits_meanwhile();
+		step!("resting", |w: &mut Self| if w.talks(talk) { arr(w.progress_resting()) } else { json!([]) });
 		// A leaf received over Lightning that those participations brought
 		// in is claimed at once.
-		if talk {
-			if let (Ok(v), Some(a)) = (self.progress_receives(), lightning.as_array_mut()) {
-				a.extend(v.into_iter().filter(|s| s["state"] == "received" || s["state"] == "failed"));
-			}
-		}
+		// Only while a witness succeeds: the operator is asked nothing about a
+		// payment received while none does.
+		step!("receives again", |w: &mut Self| match if w.talks(talk) { w.progress_receives() } else { Ok(vec![]) } {
+			Ok(v) => Value::Array(v.into_iter().filter(|s| s["state"] == "received" || s["state"] == "failed").collect()),
+			Err(_) => json!([]),
+		});
 		// D57: the refresh of every live coin in its refresh window, asked for
 		// by the wallet itself.
-		self.exits_meanwhile();
-		let refresh = if talk && info_failed.is_none() {
-			self.refresh_due().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()}))
-		} else { Value::Array(vec![]) };
-		steps.lap(self, "refresh");
-		self.exits_meanwhile();
-		let forfeits = self.watch_forfeits().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()}));
-		steps.lap(self, "forfeits");
+		step!("refresh", |w: &mut Self| if info_failed.is_none() && w.talks(talk) { arr(w.refresh_due()) } else { json!([]) });
+		step!("forfeits", |w: &mut Self| arr(w.watch_forfeits()));
 		// Every live coin resting on a batch deposited with the watchtowers,
 		// every deposit of a coin no longer the wallet's withdrawn: none of
-		// it needs the operator.
-		self.exits_meanwhile();
-		let deposits = if let Some(d) = owed_deposits {
-			d
-		} else if with_deposits {
-			self.progress_deposits().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()}))
-		} else { json!({"note": "left to the command deposits"}) };
-		steps.lap(self, "deposits");
+		// it needs the operator. Made already when a restore left them owed.
+		let owed_ran = r.out.get("owed deposits").is_some_and(|v| !v.is_null());
+		step!("deposits", |w: &mut Self| {
+			if !owed_ran && with_deposits { arr(w.progress_deposits()) }
+			else if with_deposits { json!([]) } else { json!({"note": "left to the command deposits"}) }
+		});
 		// D57: a coin the wallet cannot have refreshed goes home before its
 		// date, whatever the reason: every coin whose refresh has not
 		// completed a day before its exit date, and after a stop every coin
 		// within three days of it. Before that day nothing is taken on the
 		// chain because the operator does not answer: the coins are shown
 		// with their dates, and sync tries again.
+		// A witness that failed while the pass ran counts as the operator not
+		// reached, with what it said.
 		let cannot = match (gone, failed) {
 			(true, _) => None,
 			(false, Some(e)) => Some(e),
-			(false, None) => info_failed.map(|e| e.to_string()),
+			(false, None) => info_failed.map(|e| e.to_string()).or_else(|| self.pass_stopped()),
 		};
 		let (why, unreachable) = match (gone, cannot) {
 			(true, _) => (Home::Stopped, Value::Null),
 			(false, Some(e)) => {
 				self.set_unreachable(Some(&e))?;
-				let busy = e.contains("rate_limited");
-				(Home::Unreachable(e.clone()), json!({"why": e, "note": self.spelling.say(if busy {
-					"the server asks the wallet to slow down (rate_limited): nothing is decided on that; the wallet asks again at its next \
-					sync. Nothing is taken on the chain for want of an answer before a coin's home_from (a day before its exit date); run \
-					{sync} at least once a day while the wallet holds a coin off the chain or waits for a payment"
-				} else {
-					"the operator cannot be reached now: nothing is taken on the chain for that before a coin's home_from (a day before its \
-					exit date, exit_by); from then sync takes it on the chain unless its refresh has completed. Run {sync} at least \
-					once a day while the wallet holds a coin off the chain or waits for a payment"
-				})}))
+				(Home::Unreachable(e.clone()), self.unreachable_said(&e))
 			},
 			(false, None) => {
 				self.set_unreachable(None)?;
 				(Home::Answering, Value::Null)
 			},
 		};
-		let home = self.home(true, &why).map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()}));
-		steps.lap(self, "home");
-		let exits = self.progress_exits().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()}));
-		steps.lap(self, "exits");
+		r.out.insert("unreachable".into(), unreachable);
+		r.out.insert("answering".into(), json!(matches!(why, Home::Answering)));
+		step!("home", |w: &mut Self| arr(w.home(true, &why)));
+		step!("exits", |w: &mut Self| arr(w.progress_exits()));
 		// A coin kept safe on the chain while the wallet was away, its claim
 		// final: boarded back.
-		let reboards = if talk { self.progress_reboards().map(Value::Array).unwrap_or_else(|e| json!({"error": e.to_string()})) }
-			else { Value::Array(vec![]) };
-		steps.lap(self, "reboards");
+		step!("reboards", |w: &mut Self| if w.talks(talk) { arr(w.progress_reboards()) } else { json!([]) });
+		debug_assert_eq!(came, super::slice::STEPS.len(), "a step of slice::STEPS that sync never runs");
+		// A witness that failed in a step after `home` is said as well.
+		if let Some(e) = self.pass_stopped().filter(|_| !gone && r.out.get("unreachable").is_none_or(|v| v.is_null())) {
+			self.set_unreachable(Some(&e))?;
+			r.out.insert("unreachable".into(), self.unreachable_said(&e));
+			r.out.insert("answering".into(), json!(false));
+		}
+		// The schedule, in a slice of its own when the slice is spent.
+		if ran > 0 && deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+			r.next = super::slice::LAST.into();
+			r.add_cost(steps.done());
+			return Ok(Some(r.next.clone()));
+		}
 		if let Ok(now) = self.now() {
 			self.store.set_meta(super::wallet::LAST_EXITS, &now.to_consensus_u32().to_string())?;
 		}
+		// The pass is done: the schedule is not held due for it.
+		self.drop_resume(&r.args)?;
 		let schedule = self.sync_schedule().unwrap_or_else(|e| json!({"error": e.to_string()}));
-		let mut out = json!({"witness": witness, "boards": boards, "recheck": recheck, "transfers": transfers, "mailbox": mailbox,
-			"caught_up": caught_up,
-			"participations": participations, "forfeits": forfeits, "exits": exits, "schedule": schedule});
+		r.out.insert("schedule".into(), schedule);
 		steps.lap(self, "schedule");
-		out["cost_by_step"] = steps.done();
+		r.add_cost(steps.done());
+		Ok(None)
+	}
+
+	/// What a whole pass `r` answers, as `sync` always has; `slices` when it
+	/// ran in slices.
+	fn sync_answer(r: super::slice::Resume, sliced: bool) -> Value {
+		let mut o = r.out;
+		let mut take = |k: &str| o.remove(k).unwrap_or(Value::Null);
+		let (witness, recheck, mailbox, caught_up) = (take("witness"), take("recheck"), take("mailbox"), take("catch up"));
+		let (participations, forfeits, exits, schedule) = (take("participations"), take("forfeits"), take("exits"), take("schedule"));
+		let (boards, transfers, history, refresh, held) = (take("boards"), take("transfers"), take("history"), take("refresh"), take("held"));
+		let (mut lightning, receives, again) = (take("lightning"), take("receives"), take("receives again"));
+		let (offboards, owed, deposits, owed_deposits) = (take("offboards"), take("owed"), take("deposits"), take("owed deposits"));
+		let (reboards, orders, resting, plans, home) = (take("reboards"), take("orders"), take("resting"), take("plans"), take("home"));
+		let locks = take("locks");
+		let (unreachable, answering, bound) = (take("unreachable"), take("answering"), take("bound"));
+		let (early_home, early_exits) = (take("early home"), take("early exits"));
+		match (lightning.as_array_mut(), receives) {
+			(Some(a), Value::Array(v)) => a.extend(v),
+			(_, e @ Value::Object(_)) => lightning = e,
+			_ => {},
+		}
+		if let (Some(a), Value::Array(v)) = (lightning.as_array_mut(), again) {
+			a.extend(v);
+		}
+		let deposits = if owed_deposits.is_null() { deposits } else { owed_deposits };
+		let join = |early: Value, later: Value| -> Value {
+			match (early, later) {
+				(Value::Array(mut a), Value::Array(b)) => {
+					a.extend(b);
+					Value::Array(a)
+				},
+				(Value::Array(a), later) if a.is_empty() => later,
+				(early, Value::Null) => early,
+				(_, later) => later,
+			}
+		};
+		let home = join(early_home, home);
+		let exits = join(early_exits, exits);
+		let mut out = json!({"witness": witness, "boards": boards, "recheck": recheck, "transfers": transfers, "mailbox": mailbox,
+			"caught_up": caught_up, "participations": participations, "forfeits": forfeits, "exits": exits, "schedule": schedule});
+		out["cost_by_step"] = Value::Object(r.cost);
+		if sliced {
+			out["slices"] = json!(r.slices);
+		}
+		let some = |v: &Value| !v.is_null() && v.as_array().is_none_or(|a| !a.is_empty());
 		if !history.is_null() {
 			out["history"] = history;
 		}
-		if refresh.as_array().is_none_or(|r| !r.is_empty()) {
-			out["refresh"] = refresh;
+		for (k, v) in [("refresh", refresh), ("held", held), ("lightning", lightning), ("offboards", offboards), ("owed", owed),
+			("deposits", deposits), ("reboards", reboards), ("orders", orders), ("resting", resting), ("plans", plans), ("locks", locks)]
+		{
+			if some(&v) {
+				out[k] = v;
+			}
 		}
-		if held.as_array().is_none_or(|h| !h.is_empty()) {
-			out["held"] = held;
-		}
-		if lightning.as_array().is_none_or(|l| !l.is_empty()) {
-			out["lightning"] = lightning;
-		}
-		if offboards.as_array().is_none_or(|o| !o.is_empty()) {
-			out["offboards"] = offboards;
-		}
-		if owed.as_array().is_none_or(|o| !o.is_empty()) {
-			out["owed"] = owed;
-		}
-		if deposits.as_array().is_none_or(|d| !d.is_empty()) {
-			out["deposits"] = deposits;
-		}
-		if reboards.as_array().is_none_or(|d| !d.is_empty()) {
-			out["reboards"] = reboards;
-		}
-		if orders.as_array().is_none_or(|o| !o.is_empty()) {
-			out["orders"] = orders;
-		}
-		if resting.as_array().is_none_or(|o| !o.is_empty()) {
-			out["resting"] = resting;
-		}
-		if plans.as_array().is_none_or(|p| !p.is_empty()) {
-			out["plans"] = plans;
-		}
-		if !matches!(why, Home::Answering) || home.as_array().is_none_or(|h| !h.is_empty()) {
+		if answering != json!(true) || some(&home) {
 			out["home"] = home;
 		}
 		if !unreachable.is_null() {
@@ -2228,7 +2801,7 @@ impl Wallet {
 		{
 			out["bound"] = bound;
 		}
-		Ok(out)
+		out
 	}
 
 	/// The decoded coin record of `leaf_id`, for people.
@@ -2305,6 +2878,27 @@ impl Steps {
 			step["operator_ms"] = json!(waited);
 			step["operator_calls"] = calls;
 		}
+		// A part that comes more than once in a slice (the exit steps taken
+		// after several steps) adds up under its one name.
+		if let Some(Value::Object(was)) = self.out.get(name) {
+			for (k, v) in was {
+				match (v, step.get(k)) {
+					(Value::Number(a), Some(Value::Number(b))) => step[k] = json!(a.as_u64().unwrap_or(0) + b.as_u64().unwrap_or(0)),
+					(Value::Number(_), None) => step[k] = v.clone(),
+					(Value::Object(a), _) => {
+						let mut sum = a.clone();
+						if let Some(Value::Object(b)) = step.get(k) {
+							for (m, n) in b {
+								let total = sum.get(m).and_then(Value::as_u64).unwrap_or(0) + n.as_u64().unwrap_or(0);
+								sum.insert(m.clone(), json!(total));
+							}
+						}
+						step[k] = Value::Object(sum);
+					},
+					_ => {},
+				}
+			}
+		}
 		self.out.insert(name.to_string(), step);
 		*self = Steps { at: web_time::Instant::now(), node, blocks, operator, by, op, out: std::mem::take(&mut self.out) };
 	}
@@ -2312,4 +2906,26 @@ impl Steps {
 	pub(crate) fn done(self) -> Value {
 		Value::Object(self.out)
 	}
+}
+
+struct SyncGuard<'a>(&'a mut Wallet);
+impl Drop for SyncGuard<'_> {
+	fn drop(&mut self) {
+		*self.0.trees_read.borrow_mut() = None;
+		self.0.statuses_read.borrow_mut().clear();
+		self.0.pass_works(false);
+	}
+}
+#[test]
+fn sync_guard_clears_caches_on_unwind() {
+	let mut wallet = super::wallet::wallet_for_tests("http://127.0.0.1:1");
+	let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+		let guard = SyncGuard(&mut wallet);
+		*guard.0.trees_read.borrow_mut() = Some(Default::default());
+		guard.0.statuses_read.borrow_mut().insert("test".into(), Value::Null);
+		panic!("sync interrupted");
+	}));
+	assert!(result.is_err());
+	assert!(wallet.trees_read.borrow().is_none());
+	assert!(wallet.statuses_read.borrow().is_empty());
 }

@@ -39,6 +39,17 @@ fn the_wallet_knows_every_refusal_the_server_answers_with() {
 	println!("the wallet takes {} of the server's {} codes for refusals", REFUSALS.len(), REFUSAL_CODES.len());
 }
 
+/// An item's refusal in a batched read's answer carries its code alone: the
+/// wallet gives it the status the server answers that code with alone, so
+/// the item comes back as the call alone would have (arca #784).
+#[test]
+fn the_wallet_knows_the_status_of_every_refusal() {
+	use server::api::REFUSAL_CODES;
+	for code in REFUSAL_CODES.iter().chain(&["policy", "policy_unavailable", "a code nobody knows"]) {
+		assert_eq!(bark::arca::client::refusal_status(code), i32::from(server::http::status_of(code).as_u16()), "{}", code);
+	}
+}
+
 #[test]
 fn the_wallets_owed_claim_is_the_servers() {
 	let chain = Chain::new(BlockHash::from_str("3ce8ab6c8f9836c0cebca304f3cbed3e824e6c53f4cacd2822f6f8441eed1a3e").unwrap());
@@ -74,6 +85,18 @@ fn the_wallets_digests_are_the_servers() {
 		assert_ne!(auth_digest(&chain, call, &[7; 32], &k, &mailbox_read_request(0, 100)),
 			auth_digest(&chain, call, &[7; 32], &k, &mailbox_read_request(1, 100)), "the request is bound");
 	}
+	// A read past a settled cursor binds the cursor, the page size, the held
+	// coins and the leaves asked by id, and is never a paged read's request.
+	let cases: [(&str, u32, Vec<[u8; 32]>, Vec<[u8; 32]>); 4] = [("0", 100, vec![], vec![]), ("743.17", 25, vec![[1; 32], [2; 32]], vec![]),
+		("743.17", 25, vec![], vec![[1; 32], [2; 32]]), ("743.18", 25, vec![[1; 32]], vec![[2; 32]])];
+	let mut seen = std::collections::BTreeSet::new();
+	for (since, limit, held, ids) in &cases {
+		let mine = bark::arca::client::leaf_since_request(since, *limit, held, ids);
+		assert_eq!(mine, server::auth::leaf_since_request(since, *limit, held, ids));
+		assert_ne!(mine.len(), 12, "never a paged read's request");
+		assert!(seen.insert(mine.clone()), "each read past a settled cursor is bound: {:?}", (since, limit, held, ids));
+		assert_eq!(auth_digest(&chain, "leaf_data", &[7; 32], &k, &mine), server::auth::auth_digest(&chain, "leaf_data", &[7; 32], &k, &mine));
+	}
 	let s = key("operator").x_only_public_key().0;
 	let a = AssetId::from_slice(&[0x28; 32]).unwrap();
 	let d = RelativeTime::from_units(253).unwrap();
@@ -106,6 +129,15 @@ fn the_wallets_digests_are_the_servers() {
 		assert_eq!(bark::arca::client::withdraw_digest(&chain, &s, &mine), server::participations::withdraw_digest(&chain, &s, &theirs));
 		assert_ne!(bark::arca::client::withdraw_digest(&chain, &s, &mine), mine, "a withdrawal never signs the id an attestation signs");
 		assert_ne!(bark::arca::client::withdraw_digest(&chain, &s, &mine), key_proof_digest(&mine), "nor a key proof's digest");
+		// A decline names its round: one signed for a round declines no other,
+		// and is no withdrawal.
+		let round = elements::Txid::from_byte_array([7; 32]);
+		let other = elements::Txid::from_byte_array([8; 32]);
+		let decline = bark::arca::client::decline_digest(&chain, &s, &mine, &round);
+		assert_eq!(decline, server::participations::decline_digest(&chain, &s, &theirs, &round));
+		assert_ne!(decline, bark::arca::client::decline_digest(&chain, &s, &mine, &other), "another round, another digest");
+		assert_ne!(decline, bark::arca::client::withdraw_digest(&chain, &s, &mine), "a decline is no withdrawal");
+		assert_ne!(decline, mine, "nor the attestation's id");
 		assert_ne!(key_proof_digest(&mine), mine, "a key proof is not the attestation of a coin");
 		ids_seen.push(mine);
 	}

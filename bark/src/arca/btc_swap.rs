@@ -13,7 +13,13 @@
 //! - **The hash is P's.** Bark makes every invoice's preimage itself and
 //!   takes no hash, so `H` is the hash of P's Bark invoice, and Q asks its
 //!   Arca receive under it ([`Wallet::lightning_receive_under`]).
-//! - **P locks first, on the Sequentia side** ([`Wallet::lightning_pay_until`]),
+//! - **P locks first, straight to Q when Q asked for it** and the operator
+//!   co-signs locks ([`super::lock`]): an `htlc-2` leaf of Q's, out of
+//!   round, held by Q at once ([`Wallet::lock_ready`]), its timeout an hour
+//!   past Q's earliest ([`Wallet::lock_min_timeout`]); nothing waits for a
+//!   round and the operator fronts nothing. Q still asks the receive below,
+//!   for a P that locks the older way.
+//! - **Otherwise P locks through the operator** ([`Wallet::lightning_pay_until`]),
 //!   with a send leaf timing out at `t_S` ([`send_timeout`]) late enough that
 //!   Q can take `R` home after the latest moment the Bitcoin leg can reveal
 //!   the preimage or give Q its BTC back ([`bitcoin_latest`]); the operator
@@ -111,6 +117,15 @@ pub fn send_timeout(median_now: u64, wall_now: u64, latest: u64, exit_q: u64, wi
 	median_now + after_latest.max(least) + gap + 3600
 }
 
+/// Whether swap `s` will pay nothing more and paid nothing under its hash:
+/// `offered` (nothing taken), `taken` (its last payment, if any, definitely
+/// failed back: an unknown reading of Bark's keeps it `paying`), or ended
+/// unpaid (`lapsed`, `abandoned`, `btc_failed`, `cancelled`). Any other
+/// state, one this wallet does not know or none, may still pay or has paid.
+pub(crate) fn pays_nothing_more(s: &Value) -> bool {
+	matches!(s["state"].as_str(), Some("offered" | "taken" | "lapsed" | "abandoned" | "btc_failed" | "cancelled"))
+}
+
 fn wall_now() -> u64 {
 	web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -176,7 +191,7 @@ impl Wallet {
 		Ok(self.store.meta(SWAPS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default())
 	}
 
-	fn set_btc_swap(&self, id: &str, mut v: Value) -> Result<(), Error> {
+	pub(crate) fn set_btc_swap(&self, id: &str, mut v: Value) -> Result<(), Error> {
 		v["updated_at"] = json!(wall_now());
 		let mut m = self.btc_swaps_map()?;
 		m.insert(id.to_string(), v);
@@ -267,6 +282,14 @@ impl Wallet {
 		});
 		let mut rec = json!({"role": role, "maker": true, "state": "offered", "asset": asset.to_string(), "atoms": atoms.to_string(),
 			"sats": sats.to_string(), "created_at": wall_now()});
+		// Q, the maker giving BTC, offers to take the asset as a lock straight
+		// from P (`htlc-2`) when the operator co-signs locks and the asset
+		// fits its instant room: the key for it now, the hash from P's take.
+		if role == "Q" && Self::operator_locks(&info) && self.lock_fits_room(asset, atoms)? {
+			let key = self.lock_key()?;
+			offer["lock"] = key.clone();
+			rec["lock_key"] = key;
+		}
 		if role == "P" {
 			let invoice = bitcoin["invoice"].as_str().ok_or_else(|| Error::Refused("P's offer carries its Bark invoice for the BTC, and \
 				the Bitcoin side gave none".into()))?;
@@ -372,6 +395,13 @@ impl Wallet {
 				rec["hash"] = json!(hash);
 				rec["invoice_btc"] = json!(invoice);
 				rec["invoice_btc_expiry"] = json!(expiry);
+				// The asset as a lock straight from P when the operator co-signs
+				// locks and it fits the instant room; the receive under the hash
+				// stays, for a P that locks the older way.
+				if Self::operator_locks(&info) && self.lock_fits_room(t.asset, t.atoms)? {
+					let min = self.lock_min_timeout(&bitcoin["ark_info"], expiry)?;
+					take["lock"] = self.lock_request(t.asset, t.atoms, inv.payment_hash, Some(min))?;
+				}
 				let r = self.lightning_receive_under(t.asset, t.atoms, Some("btc swap"), None, Some(inv.payment_hash))?;
 				rec["invoice_x"] = r["invoice"].clone();
 			},
@@ -383,6 +413,10 @@ impl Wallet {
 				rec["invoice_btc"] = json!(invoice);
 				rec["invoice_btc_expiry"] = json!(expiry);
 				take["invoice"] = json!(invoice);
+				// Q offered to take the asset as a lock straight from the wallet.
+				if offer["lock"].is_object() {
+					rec["lock_request"] = self.lock_request_of(&offer["lock"], t.asset, t.atoms, &hex(&inv.payment_hash));
+				}
 			},
 		}
 		self.set_btc_swap(&id, rec.clone())?;
@@ -409,8 +443,21 @@ impl Wallet {
 			rec["hash"] = json!(hex(&inv.payment_hash));
 			rec["invoice_btc"] = json!(invoice);
 			rec["invoice_btc_expiry"] = json!(expiry);
+			if rec["lock_key"].is_object() {
+				let min = self.lock_min_timeout(&bitcoin["ark_info"], expiry)?;
+				let key = rec["lock_key"].clone();
+				self.lock_request_keyed(&key, t.asset, t.atoms, inv.payment_hash, Some(min))?;
+			}
 			let r = self.lightning_receive_under(t.asset, t.atoms, Some("btc swap"), None, Some(inv.payment_hash))?;
 			rec["invoice_x"] = r["invoice"].clone();
+		} else if take["lock"].is_object() {
+			// Q asks the asset as a lock straight from the wallet: under the
+			// swap's hash, for its atoms of its asset.
+			let l = &take["lock"];
+			if l["payment_hash"] != rec["hash"] || l["asset"].as_str() != Some(&t.asset.to_string()) || l["value"] != json!(t.atoms.to_string()) {
+				return Err(Error::Refused("the take's lock request is not for the swap's hash, asset and atoms".into()));
+			}
+			rec["lock_request"] = l.clone();
 		}
 		rec["state"] = json!("taken");
 		self.set_btc_swap(&id, rec.clone())?;
@@ -444,6 +491,16 @@ impl Wallet {
 		if !matches!(rec["state"].as_str(), Some("offered") | Some("taken")) {
 			return Err(Error::Refused(format!("swap {} is {}: only one not locked yet can be cancelled", id, rec["state"])));
 		}
+		// Q's lock, marked paid before a payment that then failed back: its
+		// mark is cleared first, as when the swap ends unpaid, or the swap
+		// is not cancelled (an operator that does not answer is asked again).
+		let hash = rec["hash"].as_str().unwrap_or("").to_string();
+		if rec["role"] != "P" && self.lock_rec("payee", &hash)?.is_some_and(|l| l["paid"] == true) {
+			self.clear_lock_paid(&hash, true).map_err(|e| match e {
+				Error::Refused(why) => Error::Refused(format!("swap {} is not cancelled: its lock stays marked paid: {}", id, why)),
+				e => e,
+			})?;
+		}
 		rec["state"] = json!("cancelled");
 		rec["outcome"] = json!("cancelled before anything was locked");
 		self.set_btc_swap(id, rec.clone())?;
@@ -465,9 +522,24 @@ impl Wallet {
 		if hex(&inv.payment_hash) != hash {
 			return Err(Error::Refused("the swap's invoice is under another hash than its receive".into()));
 		}
+		// A lock straight from P, once it has come, is the asset leg; the
+		// receive through the operator otherwise.
+		if self.lock_row("payee", hash)?.is_some() {
+			let wall = wall_now();
+			let latest = bitcoin_latest(ark_info, expiry, wall)?;
+			let need = latest.saturating_sub(wall) + REACTION;
+			let r = self.lock_ready(hash, need)?;
+			if r["ready"] != true {
+				return Ok(Some(r["why"].as_str().unwrap_or("the lock is not held yet").to_string()));
+			}
+			if r["asset"].as_str() != rec["asset"].as_str() || r["value"] != json!(atoms.to_string()) {
+				return Err(Error::Refused(format!("the lock under {} is not the swap's: {} of {}", hash, r["value"], r["asset"])));
+			}
+			return Ok(None);
+		}
 		let (asset, value, home_in) = match self.received_held(hash)? {
 			Ok(h) => h,
-			Err(why) => return Ok(Some(why)),
+			Err(not) => return Ok(Some(not.why)),
 		};
 		if asset.to_string() != rec["asset"].as_str().unwrap_or("") || value > atoms {
 			return Err(Error::Refused(format!("the received leaf is not the swap's: {} of {} under {}, the swap's {} of {}",
@@ -548,6 +620,34 @@ impl Wallet {
 		Self::note(rec, outcome);
 	}
 
+	/// Ends Q's swap from `taken` (nothing paid, or its last payment
+	/// definitely failed back) in `state`, unpaid. The lock under `hash`,
+	/// marked paid before a payment, is first cleared of its mark
+	/// ([`Wallet::lock_unpaid`]), so it is not taken on the chain at its home
+	/// date and goes back to its payer out of round from its timeout. A
+	/// refusal is noted, and the swap ends. While the operator cannot be
+	/// asked, the swap does not end: it stays `taken`, pays nothing, and
+	/// asks again at its next follow.
+	fn end_unpaid(&mut self, rec: &mut Value, hash: &str, state: &str, outcome: &str) -> Result<(), Error> {
+		if !self.lock_rec("payee", hash)?.is_some_and(|l| l["paid"] == true) {
+			Self::end(rec, state, outcome);
+			return Ok(());
+		}
+		match self.clear_lock_paid(hash, false) {
+			Ok(_) => {
+				Self::end(rec, state, outcome);
+				Self::note(rec, "the lock is no longer marked paid: it goes back to its payer from its timeout");
+			},
+			Err(Error::Refused(why)) => {
+				Self::end(rec, state, outcome);
+				Self::note(rec, &format!("the lock stays marked paid: {}", why));
+			},
+			Err(e) => Self::note(rec, &format!("{}; the swap ends once the lock's paid mark is cleared, which waits for the operator: {}",
+				outcome, e)),
+		}
+		Ok(())
+	}
+
 	/// P: gives the asset, gets the BTC.
 	fn follow_p(&mut self, rec: &mut Value, bitcoin: &Value) -> Result<Value, Error> {
 		let hash = rec["hash"].as_str().unwrap_or("").to_string();
@@ -568,6 +668,9 @@ impl Wallet {
 				if expiry < wall + LOCK_LEFT {
 					Self::end(rec, "lapsed", "the Bitcoin invoice has too little time left to lock the asset; nothing was locked");
 					return Ok(cancel());
+				}
+				if let Some(step) = self.follow_p_lock(rec, bitcoin)? {
+					return Ok(step);
 				}
 				let st = match self.lightning_lookup(&hash) {
 					Ok(st) => st,
@@ -623,6 +726,29 @@ impl Wallet {
 					},
 				}
 			},
+			"locking" if rec["leg"] == "htlc-2" => {
+				match self.lock_rec("payer", &hash)?.and_then(|l| l["state"].as_str().map(String::from)).as_deref() {
+					Some("locking") => {
+						// Still asked: answered once `sync` posts it again.
+						if self.lock_row("payer", &hash)?.is_some() {
+							rec["state"] = json!("locked");
+							return self.follow_p_locked(rec);
+						}
+						Self::note(rec, "the lock is asked and not answered yet");
+						Ok(Value::Null)
+					},
+					Some("refused") | None => {
+						rec["state"] = json!("taken");
+						rec["leg"] = json!("htlc-1");
+						self.follow_p(rec, bitcoin)
+					},
+					_ => {
+						rec["state"] = json!("locked");
+						self.follow_p_locked(rec)
+					},
+				}
+			},
+			"locked" | "claimed" | "btc_lost" if rec["leg"] == "htlc-2" => self.follow_p_locked(rec),
 			"locking" => {
 				// A restart between recording the lock and the operator's answer:
 				// the payment, if the wallet made it, is in its sends.
@@ -732,6 +858,129 @@ impl Wallet {
 		u32::try_from(t).map_err(|_| Error::Refused("a timeout past 2106".into()))
 	}
 
+	/// The earliest timeout Q takes for a lock straight from P (a median
+	/// time): the lock's home date ([`Wallet::lock_ready`]) at least
+	/// [`REACTION`] past the Bitcoin leg's latest moment, allowing
+	/// [`UNROLL`] for its lineage and ten minutes.
+	pub(crate) fn lock_min_timeout(&self, ark_info: &Value, invoice_expiry: u64) -> Result<u32, Error> {
+		let (median, wall) = (self.now()?.to_consensus_u32() as u64, wall_now());
+		let latest = bitcoin_latest(ark_info, invoice_expiry, wall)?;
+		let t = median + latest.saturating_sub(wall) + REACTION + self.exit_delay().seconds() + UNROLL + 600;
+		u32::try_from(t).map_err(|_| Error::Refused("a timeout past 2106".into()))
+	}
+
+	/// P's timeout for a lock straight to Q: Q's earliest, recomputed from
+	/// the Bitcoin leg with Q's delay, and an hour more; within the
+	/// operator's furthest.
+	fn lock_timeout(&self, req: &Value, rec: &Value, bitcoin: &Value) -> Result<u32, Error> {
+		let (median, wall) = (self.now()?.to_consensus_u32() as u64, wall_now());
+		let latest = bitcoin_latest(&bitcoin["ark_info"], rec["invoice_btc_expiry"].as_u64().unwrap_or(0), wall)?;
+		let exit_q = req["exit_delay_units"].as_u64().unwrap_or(0) * 512;
+		let need = (median + latest.saturating_sub(wall) + REACTION + exit_q + UNROLL + 600).max(req["min_timeout"].as_u64().unwrap_or(0));
+		let t = need + 3600;
+		let most = median + self.server_info()?["locks"]["max_seconds"].as_u64().unwrap_or(14 * 86400);
+		if t > most {
+			return Err(Error::Refused(format!("the swap needs the asset locked until median time {}, past the operator's furthest, {}", t, most)));
+		}
+		u32::try_from(t).map_err(|_| Error::Refused("a timeout past 2106".into()))
+	}
+
+	/// P's lock straight to Q (`htlc-2`), when Q asked for it and the
+	/// operator co-signs locks: `Some` with the step taken, `None` when the
+	/// swap takes the older path (`htlc-1` through the operator) instead.
+	fn follow_p_lock(&mut self, rec: &mut Value, bitcoin: &Value) -> Result<Option<Value>, Error> {
+		let req = rec["lock_request"].clone();
+		if !req.is_object() || rec["leg"] == "htlc-1" || !Self::operator_locks(&self.server_info()?) {
+			// The older path: the swap's record names it, as it names the new.
+			rec["leg"] = json!("htlc-1");
+			return Ok(None);
+		}
+		let hash = rec["hash"].as_str().unwrap_or("").to_string();
+		let invoice_btc = rec["invoice_btc"].clone();
+		let t = match self.lock_timeout(&req, rec, bitcoin) {
+			Ok(t) => t,
+			Err(e) => {
+				Self::note(rec, &format!("not locking straight to the taker: {}; locking through the operator", e));
+				rec["leg"] = json!("htlc-1");
+				return Ok(None);
+			},
+		};
+		rec["leg"] = json!("htlc-2");
+		rec["send_timeout"] = json!(t);
+		rec["state"] = json!("locking");
+		self.set_btc_swap(rec["id"].as_str().unwrap_or(""), rec.clone())?;
+		match self.lock_to(&req, t) {
+			Ok(l) => {
+				rec["state"] = json!("locked");
+				rec["lock"] = json!({"leaf_id": l["leaf_id"], "timeout": t});
+				Self::note(rec, &format!("the asset is locked straight to the taker (htlc-2) until median time {}; claiming the BTC", t));
+				Ok(Some(json!({"action": "claim", "invoice": invoice_btc})))
+			},
+			Err(e) => {
+				let standing = self.lock_rec("payer", &hash)?.is_some_and(|r| r["state"] == "locking");
+				if standing {
+					// Asked and not answered: the transfer stands, posted again by
+					// `sync`, and nothing else is locked meanwhile.
+					Self::note(rec, &format!("the lock is asked and not answered yet: {}", e));
+					return Ok(Some(Value::Null));
+				}
+				// Refused before anything was signed (no coin shallow enough, a
+				// timeout the operator does not take): the older path.
+				rec["state"] = json!("taken");
+				rec["leg"] = json!("htlc-1");
+				Self::note(rec, &format!("not locking straight to the taker: {}; locking through the operator", e));
+				Ok(None)
+			},
+		}
+	}
+
+	/// Where P's lock straight to Q stands, once made.
+	fn follow_p_locked(&mut self, rec: &mut Value) -> Result<Value, Error> {
+		let hash = rec["hash"].as_str().unwrap_or("").to_string();
+		let invoice_btc = rec["invoice_btc"].clone();
+		let cancel = json!({"action": "cancel_receive", "invoice": invoice_btc});
+		let expiry = rec["invoice_btc_expiry"].as_u64().unwrap_or(0);
+		let lock = self.lock_rec("payer", &hash)?.unwrap_or(Value::Null);
+		match (rec["state"].as_str().unwrap_or(""), lock["state"].as_str().unwrap_or("")) {
+			("claimed", "claimed") if rec["btc_settled"] == true => {
+				Self::end(rec, "done", "the BTC is claimed, and the taker claimed the lock");
+				Ok(Value::Null)
+			},
+			("claimed", _) => {
+				if rec["posted"] != true {
+					let pre = rec["preimage"].as_str().unwrap_or("").to_string();
+					match self.server.post("lock_preimage", &json!({"payment_hash": hash, "preimage": pre})) {
+						Ok(_) => rec["posted"] = json!(true),
+						Err(e) => Self::note(rec, &format!("the preimage could not be posted to the operator yet: {}", e)),
+					}
+				}
+				Self::note(rec, "the BTC is claimed; the taker claims the lock with the preimage");
+				Ok((rec["btc_settled"] != true).then(|| json!({"action": "claim", "invoice": invoice_btc})).unwrap_or(Value::Null))
+			},
+			(_, "claimed") => {
+				Self::end(rec, "done", "the taker claimed the lock with the preimage the BTC claim revealed");
+				Ok(Value::Null)
+			},
+			(_, "refunded") => {
+				Self::end(rec, "refunded", "the lock came back to the wallet from its timeout");
+				Ok(cancel)
+			},
+			("locked", _) if expiry <= wall_now() => {
+				rec["state"] = json!("btc_lost");
+				Self::note(rec, "the Bitcoin invoice expired unclaimed: the lock comes back to the wallet from its timeout");
+				Ok(cancel)
+			},
+			("locked", _) => {
+				Self::note(rec, "the asset is locked straight to the taker; claiming the BTC while the payer pays");
+				Ok(json!({"action": "claim", "invoice": invoice_btc}))
+			},
+			_ => {
+				Self::note(rec, "the BTC leg ended unclaimed; the lock comes back to the wallet from its timeout");
+				Ok(Value::Null)
+			},
+		}
+	}
+
 	/// Q: gives the BTC, gets the asset.
 	fn follow_q(&mut self, rec: &mut Value, bitcoin: &Value) -> Result<Value, Error> {
 		let hash = rec["hash"].as_str().unwrap_or("").to_string();
@@ -748,8 +997,11 @@ impl Wallet {
 				Ok(Value::Null)
 			},
 			"taken" => {
+				// A lock straight from P makes the receive through the operator
+				// moot: its failing back ends nothing.
+				let locked = self.lock_row("payee", &hash)?.is_some() || self.lock_rec("payee", &hash)?.is_some_and(|l| l["state"] != "asked");
 				match r["state"].as_str() {
-					Some("failed") => {
+					Some("failed") if !locked => {
 						Self::end(rec, "abandoned", &format!("the receive failed back before the BTC was paid: {}; nothing was paid",
 							r["reason"].as_str().unwrap_or("")));
 						return Ok(Value::Null);
@@ -760,12 +1012,25 @@ impl Wallet {
 					},
 					_ => {},
 				}
+				if self.lock_rec("payee", &hash)?.is_some_and(|l| l["state"] == "claimed") {
+					Self::end(rec, "done", "the lock is claimed");
+					return Ok(Value::Null);
+				}
+				// Its payments failed back every time: it pays no more, and
+				// ends once the lock's paid mark is cleared, so the lock goes
+				// back to its payer out of round.
+				let tries = rec["pay_tries"].as_u64().unwrap_or(0);
+				if tries >= PAY_TRIES {
+					self.end_unpaid(rec, &hash, "btc_failed", "the BTC payment did not go through; the asset leg fails back to its payer")?;
+					return Ok(Value::Null);
+				}
 				match self.btc_swap_ready(rec, &bitcoin["ark_info"]) {
 					Ok(None) => {
-						let tries = rec["pay_tries"].as_u64().unwrap_or(0);
-						if tries >= PAY_TRIES {
-							Self::end(rec, "btc_failed", "the BTC payment did not go through; the asset leg fails back to its payer");
-							return Ok(Value::Null);
+						// Paying: from the lock's home date it is taken on the chain
+						// unless claimed ([`Wallet::locks_home`]).
+						if self.lock_row("payee", &hash)?.is_some() {
+							self.lock_paid(&hash)?;
+							rec["leg"] = json!("htlc-2");
 						}
 						rec["pay_tries"] = json!(tries + 1);
 						rec["state"] = json!("paying");
@@ -774,14 +1039,14 @@ impl Wallet {
 					},
 					Ok(Some(why)) => {
 						if r["state"] == "waiting" && rec["invoice_btc_expiry"].as_u64().unwrap_or(0) < wall + PAY_LEFT {
-							Self::end(rec, "lapsed", "the Bitcoin invoice expired before the asset was locked; nothing was paid");
+							self.end_unpaid(rec, &hash, "lapsed", "the Bitcoin invoice expired before the asset was locked; nothing was paid")?;
 						} else {
 							Self::note(rec, &format!("not paying yet: {}", why));
 						}
 						Ok(Value::Null)
 					},
 					Err(e) => {
-						Self::end(rec, "abandoned", &format!("not paying, ever: {}; the asset leg fails back to its payer", e));
+						self.end_unpaid(rec, &hash, "abandoned", &format!("not paying, ever: {}; the asset leg fails back to its payer", e))?;
 						Ok(Value::Null)
 					},
 				}
@@ -789,12 +1054,24 @@ impl Wallet {
 			"paying" => {
 				// The preimage served by the operator (P posted it) does as well
 				// as Bark's.
-				if !r["preimage"].is_null() || matches!(r["state"].as_str(), Some("received") | Some("claiming")) {
+				let lock = self.lock_rec("payee", &hash)?.unwrap_or(Value::Null);
+				if !r["preimage"].is_null() || matches!(r["state"].as_str(), Some("received") | Some("claiming"))
+					|| !lock["preimage"].is_null() || lock["state"] == "claimed"
+				{
 					rec["state"] = json!("claiming");
 					return self.follow_q(rec, bitcoin);
 				}
 				Self::note(rec, "the BTC payment is with Bark");
 				Ok(json!({"action": "pay_status", "invoice": invoice_btc}))
+			},
+			"claiming" if rec["leg"] == "htlc-2" => {
+				let lock = self.lock_rec("payee", &hash)?.unwrap_or(Value::Null);
+				match lock["state"].as_str() {
+					Some("claimed") => Self::end(rec, "done", "the lock is claimed"),
+					Some("refunded") => Self::end(rec, "done", "the BTC was paid and the lock went back to its payer"),
+					_ => Self::note(rec, "claiming the lock with the preimage"),
+				}
+				Ok(Value::Null)
 			},
 			"claiming" => {
 				match r["state"].as_str() {
@@ -848,7 +1125,16 @@ impl Wallet {
 			(Some("Q"), Some("pay" | "pay_status"), Some("paid")) => {
 				let p = preimage.ok_or_else(|| Error::Refused("Bark paid, and named no preimage of the swap's hash".into()))?;
 				rec["preimage"] = json!(hex(&p));
-				self.lightning_receive_preimage(&hash, &p)?;
+				if rec["leg"] == "htlc-2" || self.lock_row("payee", &hash)?.is_some() {
+					rec["leg"] = json!("htlc-2");
+					// Kept, posted to the operator, and the lock claimed at once;
+					// a claim refused now is made by `sync`, or on the chain.
+					if let Err(e) = self.lock_preimage_known(&hash, p) {
+						Self::note(&mut rec, &format!("the lock's claim waits: {}", e));
+					}
+				} else {
+					self.lightning_receive_preimage(&hash, &p)?;
+				}
 				rec["state"] = json!("claiming");
 				Self::note(&mut rec, "the BTC is paid; claiming the asset leaf with the preimage");
 				self.set_btc_swap(id, rec)?;
@@ -861,13 +1147,23 @@ impl Wallet {
 				Self::note(&mut rec, "the BTC payment is in flight");
 				self.set_btc_swap(id, rec)?;
 			},
-			(Some("Q"), Some("pay" | "pay_status"), _) => {
-				// Not paid: tried again while the swap may still pay. A retry of
-				// a payment Bark failed back fails at once and refunds in full.
+			(Some("Q"), Some("pay" | "pay_status"), Some("failed")) => {
+				// Failed back, as Bark read it for certain: tried again while the
+				// swap may still pay. A retry of a payment Bark failed back fails
+				// at once and refunds in full.
 				rec["state"] = json!("taken");
 				let why = result["why"].as_str().map(String::from).unwrap_or_else(|| format!("Bark's status of the payment is {}, which \
 					it reads once it has failed a payment back", result["bark"]["state"].as_str().unwrap_or("unknown")));
 				Self::note(&mut rec, &format!("the BTC payment did not go through: {}", why));
+				self.set_btc_swap(id, rec)?;
+			},
+			(Some("Q"), Some("pay" | "pay_status"), _) => {
+				// Bark could not be read (busy, missing) or named a state the
+				// program does not know: the payment may still be in flight. It
+				// is followed as one, and uses no try.
+				rec["state"] = json!("paying");
+				let why = result["why"].as_str().map(String::from).unwrap_or_else(|| format!("Bark's reading is {}", result["state"]));
+				Self::note(&mut rec, &format!("how the BTC payment stands is not known ({}): followed as in flight", why));
 				self.set_btc_swap(id, rec)?;
 			},
 			_ => {
@@ -926,6 +1222,90 @@ mod test {
 		assert!(decode(TAKE_KIND, &s, "the take").is_err());
 		assert!(decode(OFFER_KIND, "btc-swap-offer:zz", "the offer").is_err());
 		assert!(decode(OFFER_KIND, "nothing", "the offer").is_err());
+	}
+
+	use super::super::wallet::{lock_status_for_tests as status, operator_answering, wallet_for_tests};
+
+	const PRE: [u8; 32] = [0x43; 32];
+
+	fn h() -> String {
+		hex(&sha256::Hash::hash(&PRE).to_byte_array())
+	}
+
+	/// A wallet at `server` with Q's swap `s1` in `state` after `tries`
+	/// payments, and its lock under the hash marked paid.
+	fn q_swap(server: &str, state: &str, tries: u64) -> Wallet {
+		let w = wallet_for_tests(server);
+		w.set_btc_swap("s1", json!({"id": "s1", "role": "Q", "hash": h(), "state": state, "pay_tries": tries, "leg": "htlc-2"})).unwrap();
+		w.set_lock("payee", &h(), json!({"role": "payee", "hash": h(), "state": "held", "paid": true})).unwrap();
+		w
+	}
+
+	fn marked(w: &Wallet) -> Value {
+		w.lock_rec("payee", &h()).unwrap().unwrap()["paid"].clone()
+	}
+
+	/// Bark could not be read, or named a state the program does not know:
+	/// the payment may be in flight, so the swap follows it as one, uses no
+	/// try and keeps the lock marked. Only a definite reading sends it back
+	/// to `taken`.
+	#[test]
+	fn an_unreadable_bark_reading_is_followed_as_in_flight() {
+		for result in [json!({"action": "pay_status", "state": "unknown", "why": "cannot run Bark (/nonexistent/bark): No such file"}),
+			json!({"action": "pay", "state": "something-new"}), json!({"action": "pay_status"})]
+		{
+			let mut w = q_swap("http://127.0.0.1:1", "paying", 1);
+			let after = w.btc_swap_bitcoin("s1", &result).unwrap();
+			println!("{} -> {}", result, after);
+			let rec = w.btc_swap("s1").unwrap();
+			assert_eq!((rec["state"].as_str(), rec["pay_tries"].as_u64()), (Some("paying"), Some(1)), "{}", rec);
+			assert_eq!(marked(&w), true);
+			assert!(w.lock_unpaid(&h()).is_err(), "a swap paying keeps the mark");
+		}
+		let mut w = q_swap("http://127.0.0.1:1", "paying", 1);
+		w.btc_swap_bitcoin("s1", &json!({"action": "pay_status", "state": "failed", "bark": {"state": "revocable-htlcs"}})).unwrap();
+		assert_eq!(w.btc_swap("s1").unwrap()["state"], "taken", "failed back for certain");
+	}
+
+	/// Three payments failed back: the swap ends `btc_failed` once the
+	/// lock's paid mark is cleared. While the operator cannot be asked it
+	/// stays `taken`, pays nothing more and keeps the mark.
+	#[test]
+	fn three_failed_payments_end_the_swap_once_its_lock_is_unmarked() {
+		let mut w = q_swap("http://127.0.0.1:1", "taken", PAY_TRIES);
+		let mut rec = w.btc_swap("s1").unwrap();
+		assert_eq!(w.follow_q(&mut rec, &json!({})).unwrap(), Value::Null, "nothing more to pay");
+		println!("the operator away: {} | {}", rec["state"], rec["note"]);
+		assert_eq!(rec["state"], "taken");
+		assert_eq!(rec["pay_tries"], PAY_TRIES);
+		assert_eq!(marked(&w), true);
+		let mut w = q_swap(&operator_answering(status(&h(), &["open"], None)), "taken", PAY_TRIES);
+		let mut rec = w.btc_swap("s1").unwrap();
+		assert_eq!(w.follow_q(&mut rec, &json!({})).unwrap(), Value::Null);
+		println!("the operator up: {} | {}", rec["state"], rec["note"]);
+		assert_eq!(rec["state"], "btc_failed");
+		assert_eq!(rec["pay_tries"], PAY_TRIES);
+		assert_eq!(marked(&w), false, "the lock goes back to its payer out of round");
+	}
+
+	/// Cancelling Q's swap whose payment failed back clears its lock's mark
+	/// first, or does not cancel.
+	#[test]
+	fn a_cancelled_swap_leaves_no_lock_marked() {
+		let mut w = q_swap("http://127.0.0.1:1", "taken", 1);
+		let e = w.btc_swap_cancel("s1").unwrap_err();
+		println!("cancel, the operator away: {}", e);
+		assert!(!matches!(e, Error::Refused(_)), "asked again, not refused: {}", e);
+		assert_eq!((w.btc_swap("s1").unwrap()["state"].clone(), marked(&w)), (json!("taken"), json!(true)));
+		let op = operator_answering(status(&h(), &["open"], Some(hex(&PRE))));
+		let mut w = q_swap(&op, "taken", 1);
+		let e = w.btc_swap_cancel("s1").unwrap_err();
+		println!("cancel, the preimage served: {}", e);
+		assert!(matches!(&e, Error::Refused(why) if why.contains("is not cancelled")), "{}", e);
+		assert_eq!((w.btc_swap("s1").unwrap()["state"].clone(), marked(&w)), (json!("taken"), json!(true)));
+		let mut w = q_swap(&operator_answering(status(&h(), &["open"], None)), "taken", 1);
+		assert_eq!(w.btc_swap_cancel("s1").unwrap()["state"], "cancelled");
+		assert_eq!(marked(&w), false);
 	}
 
 	#[test]

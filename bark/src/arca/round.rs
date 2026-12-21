@@ -24,7 +24,7 @@
 //! from the published tree or from a claim on the chain), retried at each
 //! `sync` until the server takes them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use elements::hashes::{sha256, Hash};
@@ -41,7 +41,7 @@ use arca_covenant::{connector_asset, AccumulatorRecord, Batch, BatchKind, Chain,
 
 use super::chain::{hex, unhex, unhex32};
 use super::store::ForfeitRow;
-use super::client::{key_proof_digest, participation_id, withdraw_digest, Wanted};
+use super::client::{decline_digest, key_proof_digest, participation_id, withdraw_digest, Wanted};
 use super::pay::MARGIN_MULTIPLE;
 use super::wallet::{amount, sign, Wallet};
 use super::Error;
@@ -164,7 +164,7 @@ pub(crate) fn participation_parts(per: &BTreeMap<AssetId, (u64, u64)>, assets: &
 /// more coins of an asset is made in as many participations as it needs;
 /// every other selection stops at this many coins, the largest first when
 /// the wallet holds more.
-pub const MAX_GIVEN: usize = 16;
+pub const MAX_GIVEN: usize = arca_covenant::transfer::MAX_INPUTS;
 
 /// Whether a coin whose first expiry is `expiry` is in its free window at
 /// `now`.
@@ -474,6 +474,10 @@ fn profile_agrees(info: &Value, asset: AssetId, burn: bool) -> Result<(), String
 	}
 }
 
+/// How the wallet's refusal of a new leaf a round gives it begins: a refusal
+/// that round cannot cure ([`Wallet::refused_round`]).
+pub(crate) const LEAF_REFUSED: &str = "the new leaf in round ";
+
 /// The batch a published batch describes, of the kind it names (a tree when
 /// it names none), rebuilt by the wallet from the published parts alone and
 /// refused unless it lists what they build ([`check_published`]).
@@ -487,6 +491,109 @@ pub fn rebuild_batch(t: &Value) -> Result<Batch, Error> {
 	let batch = Batch::build(kind, params, &leaves).map_err(|e| Error::Refused(format!("the published {} does not build: {}", kind, e)))?;
 	check_published(t, &batch)?;
 	Ok(batch)
+}
+
+/// A batch the operator published for a round, as one call of `sync` read
+/// it ([`Wallet::trees_read`]). The batch of a round's output never changes:
+/// the round commits to it, and each leaf taken from it is validated against
+/// the round. Its preimages do: the operator publishes each as it releases
+/// the participation it opens, so a read may lack one released since; and a
+/// preimage opens only the leaves whose unlock hash is its hash, whenever it
+/// was read.
+#[derive(Default)]
+pub(crate) struct TreeRead {
+	/// The preimages its leaves carried when it was last read.
+	preimages: Vec<[u8; 32]>,
+	/// The batch rebuilt from a read of it whose signer's record was
+	/// witnessed ([`Wallet::batch_read`]); none while it was read only for a
+	/// preimage ([`Wallet::released_preimage`]).
+	batch: Option<std::sync::Arc<Batch>>,
+}
+
+/// The preimages published tree `t` carries.
+fn tree_preimages(t: &Value) -> Vec<[u8; 32]> {
+	t["leaves"].as_array().into_iter().flatten().filter_map(|l| l["preimage"].as_str().and_then(|p| unhex32(p).ok())).collect()
+}
+
+/// Whether preimage `p` opens the leaves locked to `unlock`.
+fn opens(p: &[u8; 32], unlock: &[u8; 32]) -> bool {
+	sha256::Hash::hash(p).to_byte_array() == *unlock
+}
+
+const SYNC_TREE_CACHE_MAX: usize = 16;
+
+/// Eviction only discards a memoized read; misses still fetch the tree.
+fn bound_tree_cache(cache: &mut std::collections::HashMap<(String, String), TreeRead>, key: &(String, String)) {
+	if cache.len() >= SYNC_TREE_CACHE_MAX && !cache.contains_key(key) {
+		if let Some(old) = cache.keys().next().cloned() {
+			cache.remove(&old);
+		}
+	}
+}
+
+#[test]
+fn sync_tree_cache_is_bounded() {
+	let mut cache = std::collections::HashMap::new();
+	for n in 0..100 {
+		let key = (n.to_string(), "0".to_string());
+		bound_tree_cache(&mut cache, &key);
+		cache.insert(key.clone(), TreeRead::default());
+		assert!(cache.contains_key(&key));
+		assert!(cache.len() <= SYNC_TREE_CACHE_MAX);
+	}
+}
+
+impl Wallet {
+	/// Batch `vout` of round `txid` as the operator publishes it: read, its
+	/// round checked, its signer's record witnessed and the batch rebuilt,
+	/// with the preimages it carried. In a call of `sync` it is read once and
+	/// kept for the rest of the call ([`Self::trees_read`]), unless `fresh`;
+	/// outside one it is read at every ask.
+	pub(crate) fn batch_read(&self, txid: &str, vout: &Value, fresh: bool) -> Result<(std::sync::Arc<Batch>, Vec<[u8; 32]>), Error> {
+		let key = (txid.to_string(), vout.to_string());
+		if !fresh {
+			if let Some(TreeRead { preimages, batch: Some(batch) }) = self.trees_read.borrow().as_ref().and_then(|m| m.get(&key)) {
+				return Ok((batch.clone(), preimages.clone()));
+			}
+		}
+		let tree = self.server.post("tree", &json!({"txid": txid, "vout": vout}))?;
+		if tree["round_txid"].as_str() != Some(txid) {
+			return Err(Error::Refused("the server published the tree of another round".into()));
+		}
+		self.witness_record(&tree["signer_record"], false)?;
+		let preimages = tree_preimages(&tree);
+		let batch = std::sync::Arc::new(rebuild_batch(&tree)?);
+		if let Some(kept) = self.trees_read.borrow_mut().as_mut() {
+			bound_tree_cache(kept, &key);
+			kept.insert(key, TreeRead { preimages: preimages.clone(), batch: Some(batch.clone()) });
+		}
+		Ok((batch, preimages))
+	}
+
+	/// The preimage batch `vout` of round `txid` publishes for the leaves
+	/// locked to `unlock`, if it publishes one: from the read of it this call
+	/// of `sync` kept when that carries it, else from the tree read again, its
+	/// round checked. Nothing else of the tree is taken: the preimage proves
+	/// itself against `unlock`.
+	pub(crate) fn released_preimage(&self, txid: &str, vout: u64, unlock: &[u8; 32]) -> Result<Option<[u8; 32]>, Error> {
+		let key = (txid.to_string(), json!(vout).to_string());
+		let kept = self.trees_read.borrow().as_ref().and_then(|m| m.get(&key))
+			.and_then(|t| t.preimages.iter().copied().find(|p| opens(p, unlock)));
+		if kept.is_some() {
+			return Ok(kept);
+		}
+		let tree = self.server.post("tree", &json!({"txid": txid, "vout": vout}))?;
+		if tree["round_txid"].as_str() != Some(txid) {
+			return Err(Error::Refused("the server published the tree of another round".into()));
+		}
+		let preimages = tree_preimages(&tree);
+		let found = preimages.iter().copied().find(|p| opens(p, unlock));
+		if let Some(kept) = self.trees_read.borrow_mut().as_mut() {
+			bound_tree_cache(kept, &key);
+			kept.entry(key).or_default().preimages = preimages;
+		}
+		Ok(found)
+	}
 }
 
 /// What a published batch is built from: its parameters (the radix read by
@@ -724,7 +831,7 @@ impl Wallet {
 	/// the participation's unlock hash and the reclaim delay the status names,
 	/// and found in `round` exactly once, at the index the status names,
 	/// holding at least the destination's value.
-	fn offboard_shown(&self, j: usize, o: &Value, w: &Value, unlock_hash: &[u8; 32], round: &Transaction)
+	pub(crate) fn offboard_shown(&self, j: usize, o: &Value, w: &Value, unlock_hash: &[u8; 32], round: &Transaction)
 		-> Result<(OffboardPolicy, u32), Error>
 	{
 		if o["kind"].as_str() != Some("offboard") || o["asset"] != w["asset"] || o["value"] != w["value"] {
@@ -769,8 +876,6 @@ impl Wallet {
 	}
 
 	fn refresh_quote_as(&self, leaf_ids: &[String], max_fee_ppm: Option<u64>, waived: bool) -> Result<RefreshQuote, Error> {
-		let info = self.server_info()?;
-		let now = self.now()?;
 		let rows: Vec<_> = if leaf_ids.is_empty() {
 			// Every live coin but a resting order's: refreshing one cancels
 			// the order, which only naming it does.
@@ -787,6 +892,21 @@ impl Wallet {
 		if rows.is_empty() {
 			return Err(Error::Refused("no live coin to refresh".into()));
 		}
+		self.refresh_quote_rows(rows, max_fee_ppm, waived)
+	}
+
+	/// Quotes a refresh of `rows` directly, without requiring them to be in
+	/// state `live` (used both by [`Self::refresh_quote_as`] after checking
+	/// live coins and by [`Wallet::swap_cancel`] when refreshing `offered`
+	/// coins blocked by the operator's depth limit).
+	pub(crate) fn refresh_quote_rows(&self, rows: Vec<super::store::CoinRow>, max_fee_ppm: Option<u64>, waived: bool)
+		-> Result<RefreshQuote, Error>
+	{
+		if rows.is_empty() {
+			return Err(Error::Refused("no coin to refresh".into()));
+		}
+		let info = self.server_info()?;
+		let now = self.now()?;
 		let mut per: BTreeMap<AssetId, (u64, u64)> = BTreeMap::new();
 		let mut ids = vec![];
 		let mut assets = vec![];
@@ -884,6 +1004,11 @@ impl Wallet {
 		let mut out = vec![];
 		let mut first_error = None;
 		let parts = participation_parts(&per, &assets, &coins, channel.is_some());
+		// A channel leaf is one participation, which the operator takes with
+		// at most MAX_GIVEN coins: more is refused here, nothing signed.
+		if channel.is_some() && parts.iter().any(|p| p.3.len() > MAX_GIVEN) {
+			return Err(Error::Refused(format!("a channel opens from at most {} coins: {} are named", MAX_GIVEN, rows.len())));
+		}
 		for (asset, total, fee, mine) in &parts {
 			let rows: Vec<&super::store::CoinRow> = mine.iter().map(|k| &rows[*k]).collect();
 			let ids: Vec<arca_covenant::LeafId> = mine.iter().map(|k| ids[*k]).collect();
@@ -944,7 +1069,7 @@ impl Wallet {
 		// landing key, landing-2 where the operator makes it; the operator's
 		// statement is checked against the wallet's node.
 		let landing = self.landing_rule(info, asset)?;
-		let nonce = super::random32();
+		let nonce = self.keys.owner_nonce()?;
 		let owner = self.keys.leaf_xonly(&nonce)?;
 		self.store.put_nonce(&nonce, &owner.serialize(), "refresh")?;
 		// A channel leaf: the operator's side on top of the wallet's, with
@@ -978,7 +1103,7 @@ impl Wallet {
 				let (n, o) = if k == 0 {
 					(nonce, owner)
 				} else {
-					let n = super::random32();
+					let n = self.keys.owner_nonce()?;
 					let o = self.keys.leaf_xonly(&n)?;
 					self.store.put_nonce(&n, &o.serialize(), "refresh")?;
 					(n, o)
@@ -1017,7 +1142,7 @@ impl Wallet {
 			}
 			let mut nonces = vec![entry];
 			if let Some(k) = kept {
-				let n2 = super::random32();
+				let n2 = self.keys.owner_nonce()?;
 				let o2 = self.keys.leaf_xonly(&n2)?;
 				self.store.put_nonce(&n2, &o2.serialize(), "refresh")?;
 				let t2 = if self.asks_vtxo2() { Template::Vtxo2 } else { Template::Vtxo1 };
@@ -1127,6 +1252,94 @@ impl Wallet {
 		Ok(Value::Array(out))
 	}
 
+	/// Whether the operator takes a participation out of the round it is in
+	/// for the owners of its coins (`info` `participations.decline`).
+	pub(crate) fn operator_declines(info: &Value) -> bool {
+		info["participations"]["decline"].as_bool() == Some(true)
+	}
+
+	/// What the wallet does when it refuses participation `pid`'s forfeit
+	/// step for its round (`st`, the operator's status) with `e`. A refusal of
+	/// the reserves of a new leaf the round gives ([`LEAF_REFUSED`],
+	/// [`super::wallet::is_reserve_refusal`]) is one that round cannot cure:
+	/// its reserves stay as built. So, where the operator takes
+	/// participations out of their round ([`Self::operator_declines`]) and the
+	/// wallet signed no forfeit for that round, the wallet declines it at once
+	/// ([`Self::decline_round`]), says so in its refusals, and has its coins
+	/// back: the participation void, its round dropped unbroadcast, when the
+	/// round is held for its forfeits; expired when the round is out. Any
+	/// other refusal, or an operator that takes no decline, is recorded, and
+	/// the step is tried again at the next sync until the operator's
+	/// forfeit deadline. Until a later step completes it, the participation
+	/// is marked as in a round the wallet refused ([`round_refused_key`]):
+	/// its coins come back from no round, and no spend counts them as
+	/// arriving ([`Self::in_refused_rounds`]).
+	pub(crate) fn refused_round(&mut self, pid: &str, st: &Value, given: &[String], e: Error) -> Result<Value, Error> {
+		let why = e.to_string();
+		self.store.refused(&format!("participation {}", pid), &why)?;
+		let refused = json!({"participation": pid, "state": st["state"], "refused": why});
+		let round = st["round"]["txid"].as_str().unwrap_or("").to_string();
+		if !round.is_empty() {
+			self.store.set_meta(&round_refused_key(pid), &round)?;
+		}
+		if !matches!(&e, Error::Refused(m) if m.starts_with(LEAF_REFUSED) && super::wallet::is_reserve_refusal(m)) || round.is_empty() {
+			return Ok(refused);
+		}
+		match self.decline_round(pid, &round, given, &why) {
+			Ok(Some(v)) => {
+				self.store.refused(&format!("participation {}", pid), &format!("declined round {}: its coins are the wallet's again ({})",
+					round, v["state"].as_str().unwrap_or("")))?;
+				Ok(json!({"participation": pid, "state": v["state"], "refused": why, "declined": round, "given_back": v}))
+			},
+			Ok(None) => Ok(refused),
+			Err(e2 @ Error::Unreachable(_)) => Err(e2),
+			Err(e2) => {
+				self.store.refused(&format!("participation {}", pid), &format!("could not decline round {}: {}", round, e2))?;
+				Ok(json!({"participation": pid, "state": st["state"], "refused": why, "decline_error": e2.to_string()}))
+			},
+		}
+	}
+
+	/// Takes participation `pid` out of round `round`, whose new leaf the
+	/// wallet refuses for `why`: each coin it gives up signs the decline
+	/// digest for that round under its own key ([`decline_digest`]), and the
+	/// operator answers the participation void or expired; each coin it gives
+	/// back is live again ([`Self::give_back`]). `None`, and nothing asked,
+	/// when the operator takes no decline, or when the wallet signed a
+	/// forfeit of one of the coins for that round (the operator may hold it:
+	/// the participation is completed or expires as any other), or when the
+	/// operator answers `not_declined`.
+	pub(crate) fn decline_round(&mut self, pid: &str, round: &str, given: &[String], why: &str) -> Result<Option<Value>, Error> {
+		if !Self::operator_declines(&self.server_info()?) {
+			return Ok(None);
+		}
+		for l in given {
+			if self.store.forfeits_of(l)?.iter().any(|f| f.participation == pid && f.round == round) {
+				return Ok(None);
+			}
+		}
+		let id = unhex32(pid).map_err(|e| Error::Store(e.to_string()))?;
+		let rtx = Txid::from_str(round).map_err(|e| Error::Parse(format!("round {}: {}", round, e)))?;
+		let digest = decline_digest(&self.genesis, &self.operator, &id, &rtx);
+		let mut sigs = vec![];
+		for l in given {
+			let row = self.store.coin(l)?.ok_or_else(|| Error::Store(format!("no coin {}", l)))?;
+			sigs.push(hex(sign(&self.coin_key(&row.owner_nonce)?, &digest).as_ref()));
+		}
+		let reason: String = why.chars().take(400).collect();
+		let st = match self.hand_over("decline_participation", &json!({"participation_id": pid, "round_txid": round, "signatures": sigs,
+			"reason": reason})) {
+			Ok(st) => st,
+			Err(Error::Server { code, .. }) if code == "not_declined" => return Ok(None),
+			Err(e) => return Err(e),
+		};
+		match st["state"].as_str().unwrap_or("") {
+			s @ ("void" | "expired") => Ok(Some(self.give_back(pid, given, s, &st)?)),
+			other => Err(Error::Refused(format!("the operator answers the decline of participation {} with its state {}, not void or \
+				expired", pid, other))),
+		}
+	}
+
 	/// Whether the operator takes back a pending participation for the owners
 	/// of its coins (`info` `participations.withdraw`).
 	pub(crate) fn operator_withdraws(info: &Value) -> bool {
@@ -1158,7 +1371,7 @@ impl Wallet {
 			sigs.push(hex(sign(&self.coin_key(&row.owner_nonce)?, &digest).as_ref()));
 			leaves.push(l.to_string());
 		}
-		let st = match self.server.post("withdraw_participation", &json!({"participation_id": pid, "signatures": sigs})) {
+		let st = match self.hand_over("withdraw_participation", &json!({"participation_id": pid, "signatures": sigs})) {
 			Ok(st) => st,
 			Err(Error::Server { code, message, .. }) if code == "in_round" => {
 				return Ok(json!({"participation": pid, "state": "in_round", "note": message}));
@@ -1176,11 +1389,26 @@ impl Wallet {
 				back.push(l.clone());
 			}
 		}
+		let swap_held = self.accepted_swap_coins()?;
+		let mut live_again = vec![];
+		let mut held_for_swap = vec![];
 		for l in &back {
-			self.store.set_coin_state(l, "live", "")?;
+			if let Some(sid) = swap_held.get(l) {
+				self.store.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+				held_for_swap.push(l.clone());
+			} else {
+				self.store.set_coin_state(l, "live", "")?;
+				live_again.push(l.clone());
+			}
 		}
+		// A round of it the wallet refused is behind it now: its mark goes.
+		self.store.delete_meta(&round_refused_key(pid))?;
 		self.store.set_participation(pid, "void", None, None)?;
-		Ok(json!({"participation": pid, "state": "void", "live_again": back, "void_reason": st["void_reason"]}))
+		let mut out = json!({"participation": pid, "state": "void", "live_again": live_again, "void_reason": st["void_reason"]});
+		if !held_for_swap.is_empty() {
+			out["held_for_swap"] = json!(held_for_swap);
+		}
+		Ok(out)
 	}
 
 	/// The participation that gave up or spent coin `c`, as its `spent_by`
@@ -1225,9 +1453,18 @@ impl Wallet {
 	///   by `given_back_key`): the coins themselves, the wallet's again once
 	///   that round can no longer confirm. A coin the operator keeps under a
 	///   forfeit is not among them: no round returns it.
+	///
+	/// What comes back of one waiting for a round again is what it wants,
+	/// its fee taken, as [`Self::news_value`] counts it ([`plain_wanted`]).
+	/// A participation whose round the wallet refused
+	/// ([`Self::in_refused_rounds`]) owes nothing: that round makes the
+	/// wallet no coin.
 	pub(crate) fn owed_by_own_rounds(&self, asset: AssetId) -> Result<Vec<(String, Vec<String>, u64)>, Error> {
 		let mut out = vec![];
-		for (pid, _, given, _, state, _, _) in self.store.participations_in(&["issued", "forfeiting", "pending", "void", "expired"])? {
+		for (pid, body, given, _, state, _, _) in self.store.participations_in(&["issued", "forfeiting", "pending", "void", "expired"])? {
+			if self.round_refused(&pid, &state)?.is_some() {
+				continue;
+			}
 			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
 			let mut held = vec![];
 			let mut value = 0u64;
@@ -1241,7 +1478,7 @@ impl Wallet {
 				}
 				if let Some(c) = self.store.coin(&l)?.filter(|c| c.state == "forfeited") {
 					if c.asset == asset.to_string() {
-						value = value.saturating_add(c.value);
+						value = value.saturating_add(self.channel_worth(&c)?.unwrap_or(c.value));
 					}
 					held.push(l);
 				}
@@ -1249,9 +1486,45 @@ impl Wallet {
 			if held.is_empty() {
 				continue;
 			}
-			let back = if matches!(state.as_str(), "issued" | "forfeiting") { self.news_value(&pid, asset)? } else { value };
+			let back = match state.as_str() {
+				"issued" | "forfeiting" => self.news_value(&pid, asset)?,
+				"pending" => plain_wanted(&serde_json::from_str(&body).map_err(|e| Error::Store(e.to_string()))?, asset).unwrap_or(value),
+				_ => value,
+			};
 			if back > 0 {
 				out.push((pid, held, back));
+			}
+		}
+		Ok(out)
+	}
+
+	/// The round the wallet refused for participation `pid`, in `state`,
+	/// while it is still open before its forfeits ([`round_refused_key`]).
+	pub(crate) fn round_refused(&self, pid: &str, state: &str) -> Result<Option<String>, Error> {
+		if !matches!(state, "pending" | "issued") {
+			return Ok(None);
+		}
+		self.store.meta(&round_refused_key(pid))
+	}
+
+	/// The coins given up in participations of the wallet's own whose round
+	/// it refused in the forfeit step and has not completed since
+	/// ([`Self::refused_round`]), by leaf id, each with that round: still
+	/// given (or held under a forfeit signed for an earlier round of it that
+	/// was dropped) while the wallet tries the step again at each sync, until
+	/// the operator voids the participation or lets it expire and gives them
+	/// back. No round brings them back as new coins, so no spend counts
+	/// them as arriving ([`Self::round_first`], [`Self::owed_by_own_rounds`]),
+	/// and `settle_first` leaves them, saying why.
+	pub(crate) fn in_refused_rounds(&self) -> Result<BTreeMap<String, String>, Error> {
+		let mut out = BTreeMap::new();
+		for (pid, _, given, _, state, _, _) in self.store.participations_in(&["pending", "issued"])? {
+			let Some(round) = self.round_refused(&pid, &state)? else { continue };
+			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
+			for l in given {
+				if self.store.coin(&l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
+					out.insert(l, round.clone());
+				}
 			}
 		}
 		Ok(out)
@@ -1312,6 +1585,7 @@ impl Wallet {
 	/// a spend never takes such a refresh back.
 	fn pending_refreshes_of(&self, asset: AssetId) -> Result<Vec<(String, Vec<String>)>, Error> {
 		let asked = self.settle_asked()?;
+		let swap_held = self.accepted_swap_coins()?;
 		let mut out = vec![];
 		for (pid, body, given, _, state, _, _) in self.store.participations_in(&["pending"])? {
 			if state != "pending" {
@@ -1322,7 +1596,7 @@ impl Wallet {
 				continue;
 			}
 			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
-			if given.iter().any(|l| asked.contains(l)) {
+			if given.iter().any(|l| asked.contains(l) || swap_held.contains_key(l)) {
 				continue;
 			}
 			let mut of_asset = false;
@@ -1453,6 +1727,10 @@ impl Wallet {
 	}
 
 	fn submit(&mut self, pid: &str, body: &Value, given: &[String]) -> Result<Value, Error> {
+		// The participation carries the wallet's signatures, made now or
+		// kept from a post the operator never answered: a hand-over
+		// ([`Self::hand_over`]), after the `info` read below. Without a
+		// current witness it stands, and `sync` posts it again.
 		let call = if Self::is_take(body) {
 			"take_order"
 		} else if body.get("claims").is_some() {
@@ -1480,14 +1758,15 @@ impl Wallet {
 		//
 		// And, to an operator that reads it (`info.participations.arriving`),
 		// which coins it gives up are payments arriving
-		// ([`super::places`]): an operator whose records bear the names out
-		// runs that refresh ahead of the others, and past its in-flight cap up
-		// to twice it.
+		// ([`super::places`]): those another paid it, never its own change
+		// ([`Wallet::arriving_names`]). An operator runs a refresh with a name
+		// its records bear out ahead of the others, and the coins so named
+		// past its in-flight cap within the asset's lane; a name they do not
+		// bear out is judged as any coin, and takes nothing from the others.
 		let told;
 		let reads = |key: &str| info.as_ref().is_some_and(|i| i["participations"][key].as_bool() == Some(true));
 		let arriving: Vec<String> = if reads("arriving") && call == "submit_participation" && self.own_instant_limit()?.is_some() {
-			let p = self.places()?;
-			given.iter().filter(|l| p.of(l) == Some(super::places::Place::Arriving)).cloned().collect()
+			self.arriving_names(&self.places()?, given)
 		} else {
 			vec![]
 		};
@@ -1508,23 +1787,50 @@ impl Wallet {
 			},
 			_ => body,
 		};
-		match self.server.post(call, body) {
+		match self.hand_over(call, body) {
 			Ok(a) => {
 				self.store.set_participation(pid, a["state"].as_str().unwrap_or("pending"), None, None)?;
 				Ok(a)
 			},
 			Err(e @ Error::Server { .. }) => {
+				let swap_held = self.accepted_swap_coins()?;
 				self.store.atomically(|s| {
 					for l in given {
-						s.set_coin_state(l, "live", "")?;
+						if let Some(sid) = swap_held.get(l) {
+							s.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+						} else {
+							s.set_coin_state(l, "live", "")?;
+						}
 					}
 					s.set_participation(pid, "refused", None, None)?;
 					s.refused(&format!("participation {}", pid), &e.to_string())
 				})?;
+				if let Error::Server { code, message, .. } = &e
+					&& matches!(code.as_str(), "double_spend" | "not_live" | "in_use")
+					&& let Some(l) = super::pay::leaf_named(message).filter(|l| given.contains(l))
+					&& (code != "in_use" || !self.given_in_open_participation(&l)?)
+				{
+					self.caught_up_after_spent(&l)?;
+				}
 				Err(e)
 			},
 			Err(e) => Err(e),
 		}
+	}
+
+	/// Whether coin `leaf` is given up in a participation of this store's
+	/// own that is still unfinished (including a submission whose reply was
+	/// lost, or a withdrawal waiting on its exit): the operator's `in_use`
+	/// for it then names this store's own participation, not another device's.
+	fn given_in_open_participation(&self, leaf: &str) -> Result<bool, Error> {
+		// The same terminal states as `progress_participations`.
+		for (_, _, given, ..) in self.store.participations_not_in(&["released", "void", "expired", "refused", "lost"])? {
+			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
+			if given.iter().any(|g| g == leaf) {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	/// Hands over the forfeits of each of the wallet's participations whose
@@ -1555,6 +1861,11 @@ impl Wallet {
 			if given.iter().any(|l| self.store.coin(l).ok().flatten().is_some_and(|c| c.state == "exiting")) {
 				continue;
 			}
+			match self.slice_item(&pid) {
+				super::slice::Item::Go => {},
+				super::slice::Item::Skip => continue,
+				super::slice::Item::Stop => break,
+			}
 			let st = match self.server.post("participation_status", &json!({"participation_id": pid})) {
 				Ok(st) => st,
 				Err(e @ Error::Unreachable(_)) => return Err(e),
@@ -1564,6 +1875,7 @@ impl Wallet {
 				},
 			};
 			if st["state"] != "issued" || !st["round"]["tx"].is_string() {
+				self.statuses_read.borrow_mut().insert(pid.clone(), st);
 				continue;
 			}
 			if self.handed_held(&pid, &st)? {
@@ -1573,10 +1885,8 @@ impl Wallet {
 			let wanted: Value = serde_json::from_str(&wanted).map_err(|e| Error::Store(e.to_string()))?;
 			match self.complete(&pid, &st, &given, &wanted, &body) {
 				Ok(v) => out.push(v),
-				Err(e) => {
-					self.store.refused(&format!("participation {}", pid), &e.to_string())?;
-					out.push(json!({"participation": pid, "state": "issued", "refused": e.to_string()}));
-				},
+				Err(e @ Error::Unreachable(_)) => return Err(e),
+				Err(e) => out.push(self.refused_round(&pid, &st, &given, e)?),
 			}
 		}
 		Ok(out)
@@ -1625,11 +1935,42 @@ impl Wallet {
 		// those whose news holds releases not sent are read, not every
 		// participation a wallet ever completed.
 		for pid in self.store.released_with_releases_unsent()? {
+			match self.slice_item(&format!("releases {}", pid)) {
+				super::slice::Item::Go => {},
+				super::slice::Item::Skip => continue,
+				super::slice::Item::Stop => break,
+			}
 			if let Some(r) = self.send_releases(&pid)? {
 				out.push(json!({"participation": pid, "state": "released", "released": r}));
 			}
 		}
-		for (pid, body, given, wanted, state, _, _) in self.store.participations_not_in(&["released", "void", "expired", "refused", "lost"])? {
+		const UNDONE: [&str; 5] = ["released", "void", "expired", "refused", "lost"];
+		// Participations a restore found in their forfeit step, on the
+		// wallet's own forfeits, whose new leaves it has not recorded yet: the
+		// restore's own pass rebuilds them from the published tree and
+		// completes those the operator released ([`Self::restore_participations`]),
+		// once for all of them; one it cannot rebuild now stops no other.
+		// Their forfeit step is not run again.
+		let mut rebuilt = BTreeSet::new();
+		for (pid, body, _, _, state, _, _) in self.store.participations_not_in(&UNDONE)? {
+			if state == "forfeiting" && serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true))
+				&& self.store.participation_news(&pid)?.is_none()
+			{
+				rebuilt.insert(pid);
+			}
+		}
+		if !rebuilt.is_empty() {
+			let (mut restored, mut not_recovered) = (vec![], vec![]);
+			let now = self.now()?;
+			let notes = self.restore_participations(&mut BTreeMap::new(), now, &mut restored, &mut not_recovered)?;
+			out.push(json!({"participations": rebuilt, "state": "forfeiting", "restored": notes, "not_recovered": not_recovered}));
+		}
+		for (pid, body, given, wanted, state, _, _) in self.store.participations_not_in(&UNDONE)? {
+			match self.slice_item(&pid) {
+				super::slice::Item::Go => {},
+				super::slice::Item::Skip => continue,
+				super::slice::Item::Stop => break,
+			}
 			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
 			if state == "released" {
 				continue;
@@ -1645,7 +1986,8 @@ impl Wallet {
 				}
 				continue;
 			}
-			let st = match self.server.post("participation_status", &json!({"participation_id": pid})) {
+			let read = self.statuses_read.borrow_mut().remove(&pid);
+			let st = match read.map_or_else(|| self.server.post("participation_status", &json!({"participation_id": pid})), Ok) {
 				Ok(st) => st,
 				Err(e) => {
 					out.push(json!({"participation": pid, "state": state, "error": e.to_string()}));
@@ -1692,6 +2034,13 @@ impl Wallet {
 							},
 						}
 					}
+					// Rebuilt by the restore's pass above in this sync, and not
+					// released: its forfeit step is not run again in the same sync.
+					if rebuilt.contains(&pid) {
+						out.push(json!({"participation": pid, "state": "forfeiting", "note": "a restore found it in its forfeit step; rebuilt \
+							from the published tree in this sync"}));
+						continue;
+					}
 					if self.handed_held(&pid, &st)? {
 						out.push(Self::handed_note(&pid, &st));
 						continue;
@@ -1700,10 +2049,7 @@ impl Wallet {
 					let body: Value = serde_json::from_str(&body).map_err(|e| Error::Store(e.to_string()))?;
 					match self.complete(&pid, &st, &given, &wanted, &body) {
 						Ok(v) => out.push(v),
-						Err(e) => {
-							self.store.refused(&format!("participation {}", pid), &e.to_string())?;
-							out.push(json!({"participation": pid, "state": st["state"], "refused": e.to_string()}));
-						},
+						Err(e) => out.push(self.refused_round(&pid, &st, &given, e)?),
 					}
 				},
 				other => out.push(json!({"participation": pid, "state": other})),
@@ -1776,8 +2122,22 @@ impl Wallet {
 			Some(r) => format!("the server will not run participation {}: {}", pid, r),
 			None => format!("the server will not run participation {}", pid),
 		};
+		let swap_held = self.accepted_swap_coins()?;
+		let mut live_again = vec![];
+		let mut held_for_swap = vec![];
+		for l in &back {
+			if swap_held.contains_key(l) {
+				held_for_swap.push(l.clone());
+			} else {
+				live_again.push(l.clone());
+			}
+		}
 		self.store.atomically(|s| {
-			for l in &back {
+			for l in &held_for_swap {
+				let sid = &swap_held[l];
+				s.set_coin_state(l, "offered", &format!("swap {}", sid))?;
+			}
+			for l in &live_again {
 				s.set_coin_state(l, "live", "")?;
 			}
 			for (l, standing) in &until_gone {
@@ -1795,6 +2155,7 @@ impl Wallet {
 						the coin's exit or this forfeit's refund is final")?;
 				}
 			}
+			s.delete_meta(&round_refused_key(pid))?;
 			s.set_participation(pid, why, None, None)
 		})?;
 		let mut out_held = vec![];
@@ -1817,10 +2178,20 @@ impl Wallet {
 		let until: Vec<Value> = until_gone.iter().map(|(l, standing)| json!({"leaf_id": l,
 			"forfeit_for_round": standing.iter().map(|f| f.round.clone()).collect::<Vec<_>>(),
 			"note": "given back by the operator; held until the round its forfeit was signed for is gone"})).collect();
-		let mut out = json!({"participation": pid, "state": why, "live_again": back, "held": out_held, "held_until_gone": until,
-			"note": if held.is_empty() { format!("{}; its coins are live again", note) } else {
+		let mut out = json!({"participation": pid, "state": why, "live_again": live_again, "held": out_held, "held_until_gone": until,
+			"note": if held.is_empty() {
+				if !held_for_swap.is_empty() && live_again.is_empty() {
+					format!("{}; its coins stay held for their swap acceptance", note)
+				} else {
+					format!("{}; its coins are live again", note)
+				}
+			} else {
 				format!("{}; a coin under a forfeit that may still be claimed or confirm stays given up: its forfeit is followed on \
-				the chain and refunded once its delay has run, and one whose forfeit is not on the chain is exited", note) }});
+				the chain and refunded once its delay has run, and one whose forfeit is not on the chain is exited", note)
+			}});
+		if !held_for_swap.is_empty() {
+			out["held_for_swap"] = json!(held_for_swap);
+		}
 		if let Some(r) = reason {
 			out["void_reason"] = json!(r);
 		}
@@ -1926,8 +2297,29 @@ impl Wallet {
 		let mut offboards: Vec<(OffboardPolicy, u32)> = vec![];
 		// Each batch's published tree, read, witnessed and rebuilt once for
 		// every new leaf it holds: a refresh of many coins has all its new
-		// leaves in one batch, and the tree is the whole batch's.
-		let mut batches: std::collections::HashMap<String, Batch> = std::collections::HashMap::new();
+		// leaves in one batch, and the tree is the whole batch's. In a call of
+		// `sync`, once for every participation in the round too
+		// ([`Self::batch_read`]).
+		let mut batches: std::collections::HashMap<String, std::sync::Arc<Batch>> = std::collections::HashMap::new();
+		// The batch outputs they were read at, as the status names them.
+		let mut vouts: Vec<Value> = vec![];
+		// Whether the wallet itself holds a forfeit it signed, for this
+		// round, of every coin it gives up (as after a forfeit step that
+		// completed before, or a restore that found its own signed
+		// forfeits): taking the new leaves then gives up nothing more, and it
+		// signs no forfeit but those again (checked below). What the operator
+		// says of the participation counts for nothing here.
+		let rtx = round_txid.to_string();
+		let mut forfeited = !given.is_empty();
+		for l in given {
+			forfeited &= self.store.forfeits_of(l)?.iter().any(|f| f.participation == pid && f.round == rtx);
+		}
+		// The refusals of new leaves whose reserves fall short of the bound
+		// in a round final at the wallet's node; and each published tree's
+		// preimages, which open the new leaves once the operator releases
+		// them.
+		let mut short: Vec<String> = vec![];
+		let mut preimages: Vec<[u8; 32]> = vec![];
 		for (j, (o, w)) in outputs.iter().zip(&wanted).enumerate() {
 			if let Some(ow) = w.get("offboard") {
 				let policy = self.offboard_shown(j, o, ow, &unlock_hash, &round)?;
@@ -1941,14 +2333,12 @@ impl Wallet {
 			let nonce = unhex32(w["nonce"].as_str().unwrap_or(""))?;
 			let vout = o["batch_vout"].to_string();
 			if !batches.contains_key(&vout) {
-				let tree = self.server.post("tree", &json!({"txid": round_txid.to_string(), "vout": o["batch_vout"]}))?;
-				if tree["round_txid"].as_str() != Some(&round_txid.to_string()) {
-					return Err(Error::Refused("the server published the tree of another round".into()));
-				}
-				self.witness_record(&tree["signer_record"], false)?;
-				batches.insert(vout.clone(), rebuild_batch(&tree)?);
+				let (batch, published) = self.batch_read(&rtx, &o["batch_vout"], false)?;
+				preimages.extend(published);
+				batches.insert(vout.clone(), batch);
+				vouts.push(o["batch_vout"].clone());
 			}
-			let batch = &batches[&vout];
+			let batch: &Batch = &batches[&vout];
 			let index = o["leaf_index"].as_u64().ok_or_else(|| Error::Parse("no leaf_index".into()))? as usize;
 			if index >= batch.len() {
 				return Err(Error::Refused("the server names a leaf the published batch does not have".into()));
@@ -1964,14 +2354,51 @@ impl Wallet {
 				},
 				None => self.keys.leaf_xonly(&nonce)?,
 			};
-			// The reserves, at four times the node's floor in the leaf's asset
-			// when it accepts that asset for fees, one atom when it does not.
-			let (accept, fee_coin) = self.leaf_policy(record.asset(), as_of)?;
-			if fee_coin {
-				needs_fee_coin.push(record.asset().to_string());
-			}
-			let valid = record.validate(&round, &accept, &owner, &nonce)
-				.map_err(|e| Error::Refused(format!("the new leaf in round {} fails the wallet's checks: {}", round_txid, e)))?;
+			// The reserves: built at the published rule's floor and multiple
+			// (the batch rebuilt from it above, by the builder's own sizes),
+			// a multiple of at least four and a floor that keeps three times
+			// the node's floor in the leaf's asset now, each spend paying its
+			// way at that floor, when the node accepts that asset for fees; one
+			// atom when it does not. That bound is for what the wallet signs.
+			let refused = |why: String| Error::Refused(format!("{}{} fails the wallet's checks: {}", LEAF_REFUSED, round_txid, why));
+			let reserves_short = match self.batch_leaf_policy(batch, record.asset(), as_of) {
+				Ok((accept, fee_coin, floor)) => {
+					if fee_coin {
+						needs_fee_coin.push(record.asset().to_string());
+					}
+					match record.validate(&round, &accept, &owner, &nonce) {
+						Ok(valid) => Ok(valid),
+						Err(e) if super::wallet::is_reserve_refusal(&e) =>
+							Err(format!("{} ({})", e, super::wallet::reserve_context(batch.reserve(), floor))),
+						Err(e) => return Err(refused(e)),
+					}
+				},
+				Err(Error::Refused(m)) if super::wallet::is_reserve_refusal(&m) => Err(m),
+				Err(e) => return Err(refused(match e { Error::Refused(m) => m, e => e.to_string() })),
+			};
+			let valid = match reserves_short {
+				Ok(valid) => valid,
+				// Reserves short of the bound: the leaf is checked again with
+				// every other check and one-atom reserves, so the record is
+				// matched against the round before the refusal is taken as one
+				// of its reserves, which the round cannot cure and the wallet
+				// declines. A record that fails then (a published tree that is
+				// not the round's) is refused for that, and asked again.
+				Err(why) => {
+					let unsigned = self.unsigned_leaf_policy(record.asset(), as_of)?;
+					let valid = record.validate(&round, &unsigned, &owner, &nonce).map_err(refused)?;
+					// In a round that is final at the wallet's node, a leaf that
+					// pays the wallet's key is the wallet's money whatever its
+					// reserves: it is taken below if the operator has released
+					// it, and nothing is signed for it. In a round that is not
+					// final the refusal stands.
+					if finality.is_none() {
+						return Err(refused(why));
+					}
+					short.push(why);
+					valid
+				},
+			};
 			check_profile(&info, &record).map_err(|why| Error::Refused(format!("the new leaf in round {}: {}", round_txid, why)))?;
 			// The supervised profile: a leaf of a supervised asset lands at the
 			// wallet's own key, with the published allowance, and its round
@@ -2020,6 +2447,18 @@ impl Wallet {
 		}
 		if news.is_empty() && offboards.is_empty() {
 			return Err(Error::Refused("the participation has no new leaf".into()));
+		}
+		if !short.is_empty() {
+			// A batch kept for this call of `sync` carries the preimages the
+			// operator had released when it was read: when none opens these
+			// new leaves, each batch is read again, as the operator publishes
+			// it now.
+			if self.trees_read.borrow().is_some() && !preimages.iter().any(|p| opens(p, &unlock_hash)) {
+				for v in &vouts {
+					preimages.extend(self.batch_read(&rtx, v, true)?.1);
+				}
+			}
+			return self.take_unsigned(pid, &round_txid, &round, &news, &claim_leaf, &preimages, &unlock_hash, &offboards, &short, now);
 		}
 		// Every forfeit's refund must run out before the new leaves' exit
 		// deadline, or withholding the preimage strands the owner.
@@ -2073,7 +2512,7 @@ impl Wallet {
 			// publishes, as a transfer's margins are, whatever the wallet's
 			// own node makes of the asset. More is value handed to the
 			// broadcaster.
-			let ceiling = match super::pay::Margins::of(&info, old.asset)?.floor {
+			let ceiling = match self.margins(&info, old.asset)?.floor {
 				Some(f) => margin_for(1000, f, MARGIN_MULTIPLE),
 				None => 1,
 			};
@@ -2087,6 +2526,13 @@ impl Wallet {
 				(None, Some(p)) => Forfeit::for_offboard(old.leaf, (old.asset, old.value), old.id, p, &round, c, refund, margin),
 				(None, None) => unreachable!("refused above"),
 			}.map_err(|e| Error::Refused(format!("the forfeit of {}: {}", l, e)))?;
+			// Leaves taken with one-atom reserves on the strength of forfeits
+			// the wallet already signed: it signs only those forfeits again.
+			if forfeited && !self.store.forfeits_of(l)?.iter().any(|h| h.participation == pid && h.round == rtx && h.connector_vout == c
+				&& h.unlock_hash == hex(&unlock_hash) && h.refund_units == refund.units() && h.margin == margin) {
+				return Err(Error::Refused(format!("the forfeit of {} for round {} is not the one the wallet signed before, and the wallet took \
+					the new leaves on the strength of that one: it signs no other", l, rtx)));
+			}
 			let key = self.coin_key(&row.owner_nonce)?;
 			forfeits.push(json!({"leaf_id": l, "signature": hex(sign(&key, &f.message().digest).as_ref())}));
 			signed.push((l.clone(), margin));
@@ -2181,6 +2627,13 @@ impl Wallet {
 			Some(f) => f.height().unwrap_or(0).saturating_sub(100),
 			None => self.chain.tip()?.height.saturating_sub(100),
 		};
+		// The forfeits go to the operator below, after the tree's read and
+		// the checks that took what time they took: on a witness asked anew
+		// for them ([`Self::hand_over`]), whatever the age of the last one,
+		// taken before the store marks them signed, so that without one the
+		// participation stands as it was and the next sync completes it
+		// again. Nothing but local work from here to the post.
+		self.witnessed_anew()?;
 		self.store.put_tx(&round_txid.to_string(), &elements::encode::serialize(&round), "round")?;
 		self.store.atomically(|s| {
 			for (l, margin) in &signed {
@@ -2194,6 +2647,8 @@ impl Wallet {
 				}
 			}
 			s.set_participation_news(pid, &news_json.to_string())?;
+			// A round of it the wallet refused before is behind it now.
+			s.delete_meta(&round_refused_key(pid))?;
 			s.set_participation(pid, "forfeiting", None, Some(&round_txid.to_string()))
 		})?;
 		let done = match self.server.post("forfeit_leaves", &json!({"participation_id": pid, "forfeits": forfeits, "leaves": leaves})) {
@@ -2217,7 +2672,13 @@ impl Wallet {
 				from a claim of it, and takes the refund when its delay passes with no claim"}));
 		};
 		let preimage = unhex32(pre)?;
-		let kept = self.finish(pid, preimage, "settled")?;
+		let kept = match self.finish(pid, preimage, "settled")? {
+			Finish::Settled(kept) => kept,
+			Finish::Deferred { round, finality } => {
+				return Ok(json!({"participation": pid, "state": "forfeiting", "round": round,
+					"note": format!("the round is {}; the wallet waits for finality before settling", finality)}));
+			},
+		};
 		// The release of each old batch leaf's lowest node, now that the
 		// preimage is in hand, the new leaves validated and their round final.
 		let released = self.send_releases(pid)?.unwrap_or(Value::Array(vec![]));
@@ -2229,32 +2690,49 @@ impl Wallet {
 	}
 
 	/// Participation `pid`, which the server answers `released` (status
-	/// `st`), when the wallet already signed and recorded the forfeit of every
-	/// coin it gave up (`given`) and the new leaves it validated before
-	/// signing them: the server released it on those forfeits, so the wallet
-	/// signs nothing for it again, and the checks it makes before signing,
-	/// dated now, are not made again (they guard a forfeit about to leave the
-	/// wallet, and these left it long ago). It takes the preimage from the
-	/// published tree of the round it recorded, and completes the new leaves
-	/// it validated then ([`Self::finish`], which checks the preimage opens
-	/// them). `None` when the wallet holds no such forfeits, the server says
-	/// it was released in another round, or the server publishes no
-	/// preimage there: the participation is then completed as one not yet
-	/// released.
+	/// `st`), when `given` is empty or the wallet already signed and recorded
+	/// the forfeit of at least one coin it gave up (`given`) for the recorded
+	/// round, together with the new leaves it validated before signing: the
+	/// server released it on those forfeits, so the wallet signs nothing for
+	/// it again, and the checks it makes before signing, dated now, are not
+	/// made again (they guard a forfeit about to leave the wallet, and these
+	/// left it long ago). It takes the preimage from the published tree of
+	/// the round it recorded, and completes the new leaves it validated then
+	/// ([`Self::finish`], which checks the preimage opens them and settles
+	/// each coin in `given` independently as `spent` with its own verified
+	/// forfeit or `handed` without one). `None` when `given` is non-empty and
+	/// the wallet holds no forfeit for any coin in `given` for that round,
+	/// the server says it was released in another round, or the server
+	/// publishes no preimage there: the participation is then completed as
+	/// one not yet released.
 	fn take_released(&mut self, pid: &str, st: &Value, given: &[String]) -> Result<Option<Value>, Error> {
 		let Some(news) = self.store.participation_news(pid)? else { return Ok(None) };
 		let news: Value = serde_json::from_str(&news).map_err(|e| Error::Store(e.to_string()))?;
 		let round = news["round"].as_str().unwrap_or("").to_string();
-		for l in given {
-			if !self.store.forfeits_of(l)?.iter().any(|f| f.participation == pid && f.round == round) {
-				return Ok(None);
-			}
+		if !given.is_empty() && !given.iter().any(|l| {
+			self.store.forfeits_of(l).ok().is_some_and(|fs| fs.iter().any(|f| f.participation == pid && f.round == round))
+		}) {
+			return Ok(None);
 		}
 		// Released in another round than the one the wallet signed for: the
 		// participation is completed as one not yet released, every check
 		// made.
 		if st["round"]["txid"].as_str() != Some(round.as_str()) {
 			return Ok(None);
+		}
+		// A restored participation settles only once its round is final in the
+		// chain: provisional or rolled-back `participation_news` must not settle
+		// given coins while new leaves would still be `pending`.
+		let is_restored = self.store.participation(pid)?
+			.and_then(|p| serde_json::from_str::<Value>(&p.1).ok())
+			.is_some_and(|b| b["restored"] == json!(true));
+		if is_restored {
+			let rtx = Txid::from_str(&round).map_err(|e| Error::Store(e.to_string()))?;
+			let finality = self.chain.finality(&rtx)?;
+			if !finality.is_final() {
+				return Ok(Some(json!({"participation": pid, "state": "forfeiting", "round": round,
+					"note": format!("the round is {}; the wallet waits for finality before settling", finality.word())})));
+			}
 		}
 		// The unlock hash the wallet's new leaves carry, as it validated them
 		// (a distribution's claim leaves, for a distribution).
@@ -2269,22 +2747,21 @@ impl Wallet {
 			// An offboard pays the chain and sits in no batch: no tree of its
 			// carries the preimage, and asking for one with no vout is refused.
 			let Some(vout) = o["batch_vout"].as_u64() else { continue };
-			let tree = self.server.post("tree", &json!({"txid": round, "vout": vout}))?;
-			if tree["round_txid"].as_str() != Some(round.as_str()) {
-				return Err(Error::Refused("the server published the tree of another round".into()));
-			}
-			for l in tree["leaves"].as_array().cloned().unwrap_or_default() {
-				let Some(p) = l["preimage"].as_str().and_then(|p| unhex32(p).ok()) else { continue };
-				if sha256::Hash::hash(&p).to_byte_array() == unlock {
-					preimage = Some(p);
-				}
-			}
+			// From the tree read for another participation of the round in
+			// this call of `sync` when that read carries it.
+			preimage = self.released_preimage(&round, vout, &unlock)?;
 			if preimage.is_some() {
 				break;
 			}
 		}
 		let Some(preimage) = preimage else { return Ok(None) };
-		let kept = self.finish(pid, preimage, "settled")?;
+		let kept = match self.finish(pid, preimage, "settled")? {
+			Finish::Settled(kept) => kept,
+			Finish::Deferred { round, finality } => {
+				return Ok(Some(json!({"participation": pid, "state": "forfeiting", "round": round,
+					"note": format!("the round is {}; the wallet waits for finality before settling", finality)})));
+			},
+		};
 		let released = self.send_releases(pid)?.unwrap_or(Value::Array(vec![]));
 		Ok(Some(json!({"participation": pid, "state": "released", "round": round, "new_leaves": kept, "released": released,
 			"note": "released by the server on the forfeits the wallet handed over before: the preimage taken from the published tree, \
@@ -2313,7 +2790,11 @@ impl Wallet {
 			return Ok(None);
 		}
 		let later = |code: &str| matches!(code, "release_early" | "round_not_final" | "not_synced" | "internal");
-		let answer = match self.server.post("release_leaves", &json!({"participation_id": pid, "releases": pending})) {
+		// The releases were signed when the participation completed: each
+		// post of them, the set's and each one's alone after it, is a hand-over
+		// ([`Self::hand_over`]); without a current witness they are kept for
+		// the next sync.
+		let answer = match self.hand_over("release_leaves", &json!({"participation_id": pid, "releases": pending})) {
 			Ok(v) => v["released"].clone(),
 			Err(Error::Server { code, .. }) if later(&code) => return Ok(Some(json!({"waiting": code}))),
 			// Refused for good as a set (one coin of it, say, now under an
@@ -2322,7 +2803,7 @@ impl Wallet {
 			Err(Error::Server { .. }) => {
 				let mut taken = vec![];
 				for r in &pending {
-					match self.server.post("release_leaves", &json!({"participation_id": pid, "releases": [r]})) {
+					match self.hand_over("release_leaves", &json!({"participation_id": pid, "releases": [r]})) {
 						Ok(v) => taken.extend(v["released"].as_array().cloned().unwrap_or_default()),
 						Err(Error::Server { code, .. }) if later(&code) => return Ok(Some(json!({"waiting": code}))),
 						Err(e @ Error::Server { .. }) => taken.push(json!({"leaf_id": r["leaf_id"], "refused": e.to_string()})),
@@ -2340,20 +2821,37 @@ impl Wallet {
 
 	/// Completes participation `pid` with `preimage`: its new leaves, as the
 	/// wallet validated them before signing its forfeits, opened and kept;
-	/// the coins it gave up spent; its forfeits `how` (`settled` with the
-	/// server's answer, `claimed` from a claim on the chain).
-	pub(crate) fn finish(&mut self, pid: &str, preimage: [u8; 32], how: &str) -> Result<Vec<Value>, Error> {
+	/// each coin it gave up of which the wallet holds its own verified forfeit
+	/// for this round and unlock hash marked `spent` (its forfeit `how`:
+	/// `settled` with the server's answer, `claimed` from a claim on the
+	/// chain), and any other given coin held as `handed` (counted nowhere,
+	/// still exitable).
+	///
+	/// A restored participation settles only once its round is final in the
+	/// chain: while the round is not final, nothing is written and
+	/// [`Finish::Deferred`] is returned.
+	pub(crate) fn finish(&mut self, pid: &str, preimage: [u8; 32], how: &str) -> Result<Finish, Error> {
 		let news: Value = serde_json::from_str(&self.store.participation_news(pid)?
 			.ok_or_else(|| Error::Store(format!("participation {} has no new leaves recorded", pid)))?)
 			.map_err(|e| Error::Store(e.to_string()))?;
-		let (given, round) = self.store.participation(pid)?
-			.map(|p| (p.2, news["round"].as_str().unwrap_or("").to_string()))
+		let (body, given, round) = self.store.participation(pid)?
+			.map(|p| (p.1, p.2, news["round"].as_str().unwrap_or("").to_string()))
 			.ok_or_else(|| Error::Store(format!("no participation {}", pid)))?;
+		let is_restored = serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true));
+		if is_restored {
+			let rtx = Txid::from_str(&round).map_err(|e| Error::Store(e.to_string()))?;
+			let finality = self.chain.finality(&rtx)?;
+			if !finality.is_final() {
+				return Ok(Finish::Deferred { round, finality: finality.word().to_string() });
+			}
+		}
 		let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
 		let now = self.now()?;
+		let unlock_bytes = sha256::Hash::hash(&preimage).to_byte_array();
+		let unlock = hex(&unlock_bytes);
 		for n in news["claims"].as_array().cloned().unwrap_or_default() {
 			let record = NewRecord::from_bytes(&unhex(n["record"].as_str().unwrap_or(""))?).map_err(Error::Store)?;
-			if sha256::Hash::hash(&preimage).to_byte_array() != record.unlock_hash() {
+			if unlock_bytes != record.unlock_hash() {
 				return Err(Error::Refused("the preimage does not open the distribution's claim leaves".into()));
 			}
 		}
@@ -2364,7 +2862,7 @@ impl Wallet {
 		for n in news["leaves"].as_array().cloned().unwrap_or_default() {
 			let record = NewRecord::from_bytes(&unhex(n["record"].as_str().unwrap_or(""))?).map_err(Error::Store)?;
 			let nonce = unhex32(n["nonce"].as_str().unwrap_or(""))?;
-			if sha256::Hash::hash(&preimage).to_byte_array() != record.unlock_hash() {
+			if unlock_bytes != record.unlock_hash() {
 				return Err(Error::Refused("the preimage does not open the new leaves".into()));
 			}
 			let mut auths = vec![];
@@ -2395,9 +2893,11 @@ impl Wallet {
 			};
 			if self.store.coin(&row.leaf_id)?.is_none() {
 				let id = row.leaf_id.clone();
+				let owner_key = record.owner().serialize();
 				self.store.atomically(|s| {
 					s.put_coin_bound(&row, bound)?;
-					s.use_nonce(&nonce, &id)
+					s.use_nonce(&nonce, &id)?;
+					s.supersede_reopened_nonce_coins(&owner_key, &id)
 				})?;
 			}
 			let mut k = json!({"leaf_id": row.leaf_id, "asset": record.asset().to_string(), "value": record.value().to_string(),
@@ -2407,14 +2907,84 @@ impl Wallet {
 			}
 			kept.push(k);
 		}
+		let mut own = BTreeSet::new();
+		for l in &given {
+			if self.store.forfeits_of(l)?.iter().any(|f| f.participation == pid && f.round == round && f.unlock_hash == unlock) {
+				own.insert(l.clone());
+			}
+		}
 		self.store.atomically(|s| {
 			for l in &given {
-				s.set_coin_spent(l, &format!("participation {}", pid))?;
+				if !own.contains(l) {
+					if !s.is_coin_superseded(l)? && s.coin(l)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "exited" | "lost")) {
+						s.set_coin_state(l, HANDED, &format!("participation {}: its new leaves in round {} were taken without a forfeit of the \
+							wallet's own of this coin; held as given, and exitable", pid, round))?;
+					}
+					continue;
+				}
+				if !s.is_coin_superseded(l)? && s.coin(l)?.is_some_and(|c| !matches!(c.state.as_str(), "spent" | "exited" | "lost")) {
+					s.set_coin_spent(l, &format!("participation {}", pid))?;
+				}
 				s.set_forfeit_state(l, &round, how, "")?;
 			}
 			s.set_participation(pid, "released", Some(&hex(&preimage)), Some(&round))
 		})?;
-		Ok(kept)
+		Ok(Finish::Settled(kept))
+	}
+
+	/// Participation `pid`, given up in a round final at the wallet's node,
+	/// whose new leaves the wallet takes without signing anything for them:
+	/// some of their reserves fall short of the bound it signs a forfeit
+	/// under (`short`, each a refusal it would make), and in a final round a
+	/// leaf that pays the wallet's key is the wallet's money whatever its
+	/// reserves. Taken only once the operator has released them, by the
+	/// preimage its published tree carries (`preimages`), which must open
+	/// them ([`Self::finish`] checks it). Without it the refusal stands, and
+	/// the round is declined ([`Self::refused_round`]); so it is for an
+	/// offboard or a distribution's claim leaf, which this does not take.
+	///
+	/// Nothing is signed: no forfeit, no release. A coin given up for it of
+	/// which the wallet holds its own forfeit for this round is spent, as
+	/// [`Self::take_released`] spends it. Any other is held as given,
+	/// `handed`: the operator's history says it went into this round, which
+	/// the wallet does not take as spending it. It counts in no balance and
+	/// pays nothing, and it can still be exited (D41). Should the round be
+	/// lost, it is given up to the participation's next run again, as every
+	/// coin of it is (`round_lost`), and given back or brought
+	/// home as they are.
+	#[allow(clippy::too_many_arguments)]
+	fn take_unsigned(&mut self, pid: &str, round_txid: &Txid, round: &Transaction, news: &[(NewValid, NewRecord, [u8; 32])], claim_leaf: &[bool],
+		preimages: &[[u8; 32]], unlock_hash: &[u8; 32], offboards: &[(OffboardPolicy, u32)], short: &[String], now: MedianTime)
+		-> Result<Value, Error>
+	{
+		let refusal = || Error::Refused(format!("{}{} fails the wallet's checks: {}", LEAF_REFUSED, round_txid, short[0]));
+		if !offboards.is_empty() || claim_leaf.iter().any(|c| *c) {
+			return Err(refusal());
+		}
+		let Some(preimage) = preimages.iter().copied().find(|p| sha256::Hash::hash(p).to_byte_array() == *unlock_hash) else {
+			return Err(refusal());
+		};
+		// Unroll authorisations of the new leaves, as a completed round's.
+		let t = MedianTime::from_consensus(now.to_consensus_u32().saturating_sub(3600)).map_err(|e| Error::Node(e.to_string()))?;
+		let mut leaves = vec![];
+		for (valid, record, nonce) in news {
+			let auths = valid.sign_auths(&self.keys.leaf(nonce)?, t);
+			leaves.push(json!({"record": hex(&record.to_bytes()?), "nonce": hex(nonce),
+				"auths": auths.iter().map(|(s, t)| json!({"signature": hex(s.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()}));
+		}
+		self.store.put_tx(&round_txid.to_string(), &elements::encode::serialize(round), "round")?;
+		self.store.set_participation_news(pid, &json!({"round": round_txid.to_string(), "leaves": leaves, "unsigned": true}).to_string())?;
+		let kept = match self.finish(pid, preimage, "settled")? {
+			Finish::Settled(kept) => kept,
+			Finish::Deferred { round, finality } => {
+				return Ok(json!({"participation": pid, "state": "forfeiting", "round": round,
+					"note": format!("the round is {}; the wallet waits for finality before settling", finality)}));
+			},
+		};
+		Ok(json!({"participation": pid, "state": "released", "round": round_txid.to_string(), "new_leaves": kept, "unsigned": short,
+			"note": "taken without signing anything: the round is final at the wallet's node and the operator released the new leaves, whose \
+				reserves are short of what the wallet signs a forfeit for; a coin given up for them of which the wallet holds no forfeit of its \
+				own is held as given (handed): counted nowhere, and exitable"}))
 	}
 }
 
@@ -2608,7 +3178,16 @@ impl Wallet {
 		}
 		// Published and spent: by a claim, which publishes the preimage, or by
 		// the wallet's own refund. Only a final spend decides the coin.
-		if let Some((ftx, h)) = self.chain.find_payment(&out, f.from_height)? {
+		// Searched from above the block the last empty search reached, when
+		// the stretch read now hangs from that very block (a hash names its
+		// ancestors, so the blocks below are the ones read); after a
+		// reorganisation below it, of any depth, from the forfeit's own
+		// height ([`super::chain::ChainSource::find_forfeit_payment`]). So a
+		// forfeit followed for days is read in the blocks since the last
+		// sync, not from its round at every session. What is kept is the top
+		// of the stretch the search itself read.
+		let found = self.chain.find_forfeit_payment(&self.store, f, &out, || ())?;
+		if let Some((ftx, h)) = found {
 			let vout = ftx.output.iter().position(|o| *o == out).expect("pays it") as u32;
 			let at = OutPoint::new(ftx.txid(), vout);
 			if let Some((spender, _)) = self.chain.spender(&at, h)? {
@@ -2618,17 +3197,45 @@ impl Wallet {
 				let preimage = spender.input.iter().filter(|i| i.previous_output == at)
 					.find_map(|i| arca_covenant::witness::find_preimage(&i.witness.script_witness, &unlock));
 				if let Some(pre) = preimage {
+					// A restored participation settles only once its round is
+					// final in the chain: while the round is not final, keep
+					// the forfeit followed in `claiming` without storing
+					// `pending` leaves or settling given coins.
+					let is_restored = self.store.participation(&f.participation)?
+						.and_then(|p| serde_json::from_str::<Value>(&p.1).ok())
+						.is_some_and(|b| b["restored"] == json!(true));
+					if is_restored {
+						let rtx = Txid::from_str(&f.round).map_err(|e| Error::Store(e.to_string()))?;
+						let rfin = self.chain.finality(&rtx)?;
+						if !rfin.is_final() {
+							self.store.set_forfeit_state(&f.leaf_id, &f.round, "claiming", &spent_by.to_string())?;
+							return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": "claiming",
+								"claim": spent_by.to_string(), "finality": finality.word(), "round_finality": rfin.word(),
+								"note": format!("the operator claimed the forfeit on the chain, and round {} is {}: the wallet waits \
+									for the round to be final before settling", f.round, rfin.word())})));
+						}
+					}
 					// The preimage is the wallet's from the moment it is seen,
 					// whatever becomes of the claim: the new leaves are kept.
 					let state = if finality.is_final() { "claimed" } else { "claiming" };
-					let kept = self.finish(&f.participation, pre, state)?;
-					// The claim is what decided this forfeit: followed while its
-					// new leaves' batch lives.
-					self.store.set_forfeit_state(&f.leaf_id, &f.round, state, &spent_by.to_string())?;
-					return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": state, "claim": spent_by.to_string(),
-						"finality": finality.word(),
-						"note": "the operator claimed the forfeit on the chain, which publishes the preimage: the new leaves are the wallet's",
-						"new_leaves": kept})));
+					match self.finish(&f.participation, pre, state)? {
+						Finish::Settled(kept) => {
+							// The claim is what decided this forfeit: followed while its
+							// new leaves' batch lives.
+							self.store.set_forfeit_state(&f.leaf_id, &f.round, state, &spent_by.to_string())?;
+							return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": state, "claim": spent_by.to_string(),
+								"finality": finality.word(),
+								"note": "the operator claimed the forfeit on the chain, which publishes the preimage: the new leaves are the wallet's",
+								"new_leaves": kept})));
+						},
+						Finish::Deferred { round, finality: rfin } => {
+							self.store.set_forfeit_state(&f.leaf_id, &f.round, "claiming", &spent_by.to_string())?;
+							return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": "claiming",
+								"claim": spent_by.to_string(), "finality": finality.word(), "round_finality": rfin,
+								"note": format!("the operator claimed the forfeit on the chain, and round {} is {}: the wallet waits \
+									for the round to be final before settling", round, rfin)})));
+						},
+					}
 				}
 				if finality.is_final() {
 					self.store.atomically(|s| {
@@ -2674,16 +3281,30 @@ impl Wallet {
 					let why = format!("round {} is gone: an input of it is spent by a final transaction of another, so its forfeit can \
 						never be claimed", f.round);
 					let key = given_back_key(&f.leaf_id);
+					let swap_held = if standing { BTreeMap::new() } else { self.accepted_swap_coins()? };
+					let coin_state = if standing {
+						"forfeited"
+					} else if swap_held.contains_key(&f.leaf_id) {
+						"offered"
+					} else {
+						"live"
+					};
 					self.store.atomically(|s| {
 						s.set_forfeit_state(&f.leaf_id, &f.round, "void", &why)?;
 						if !standing {
-							s.set_coin_state(&f.leaf_id, "live", "")?;
+							if let Some(sid) = swap_held.get(&f.leaf_id) {
+								s.set_coin_state(&f.leaf_id, "offered", &format!("swap {}", sid))?;
+							} else {
+								s.set_coin_state(&f.leaf_id, "live", "")?;
+							}
 							s.delete_meta(&key)?;
 						}
 						Ok(())
 					})?;
-					return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": "void", "coin": if standing { "forfeited" } else { "live" },
-						"note": if standing { format!("{}; the coin waits for another round its forfeit was signed for", why) } else {
+					return Ok(Some(json!({"leaf_id": f.leaf_id, "round": f.round, "state": "void", "coin": coin_state,
+						"note": if standing { format!("{}; the coin waits for another round its forfeit was signed for", why) } else if coin_state == "offered" {
+							format!("{}; the operator gave the coin back, and it stays held for its swap acceptance", why)
+						} else {
 							format!("{}; the operator gave the coin back, so it is live again", why) }})));
 				}
 				return Ok(None);
@@ -2740,10 +3361,11 @@ impl Wallet {
 		}
 		let opened = |round: &str, h: &str| -> Vec<usize> { opening.get(&(round, h.to_string())).cloned().unwrap_or_default() };
 		let state_of: std::collections::HashMap<&str, &str> = coins.iter().map(|c| (c.leaf_id.as_str(), c.state.as_str())).collect();
-		for (pid, _, given, _, state, _, pround) in self.store.participations_not_in(&["submitting", "withdrawn", "refused"])? {
+		for (pid, body, given, _, state, _, pround) in self.store.participations_not_in(&["submitting", "withdrawn", "refused"])? {
 			if matches!(state.as_str(), "submitting" | "withdrawn" | "refused") {
 				continue;
 			}
+			let is_restored = serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true));
 			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
 			// Its rounds, each with the unlock hash its forfeits name.
 			let mut rounds: BTreeMap<String, String> = BTreeMap::new();
@@ -2788,7 +3410,17 @@ impl Wallet {
 					continue;
 				}
 			}
+			if !already && is_restored {
+				// Restored participations settle only through paths that verify
+				// every wanted leaf and offboard and apply per-coin `spent` /
+				// `handed` rules (`try_complete_from_held_leaves`,
+				// `rebuild_participation`).
+				continue;
+			}
 			let Some((_, preimage, _)) = NewRecord::of_coin(&Self::record_of(leaves[0])?) else { continue };
+			let other_round_leaves: BTreeSet<String> = rounds.iter().filter(|(j, _)| *j != k)
+				.flat_map(|(j, h)| opened(j, h).into_iter().map(|i| coins[i].leaf_id.clone()))
+				.collect();
 			if !already {
 				let mut news = vec![];
 				for c in &leaves {
@@ -2800,13 +3432,20 @@ impl Wallet {
 				let why = format!("round {} of participation {} is final in the chain: the participation stands in it, and its leaves of \
 					any other round it was in are out of the chain", k, pid);
 				let given = given.clone();
+				let unlock = hex(&sha256::Hash::hash(&preimage).to_byte_array());
 				let leaves_ids: Vec<(String, [u8; 32])> = leaves.iter().map(|c| (c.leaf_id.clone(), c.owner_nonce)).collect();
 				self.store.atomically(|s| {
 					s.set_participation_news(&pid, &news.to_string())?;
 					s.set_participation(&pid, "released", Some(&hex(&preimage)), Some(k))?;
 					for l in &given {
-						if s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
-							s.set_coin_spent(l, &format!("participation {}", pid))?;
+						let own = s.forfeits_of(l)?.iter().any(|f| f.participation == pid && &f.round == k && f.unlock_hash == unlock);
+						if !s.is_coin_superseded(l)? && s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
+							if own {
+								s.set_coin_spent(l, &format!("participation {}", pid))?;
+							} else {
+								s.set_coin_state(l, HANDED, &format!("participation {}: its new leaves in round {} stand without a forfeit of the \
+									wallet's own of this coin; held as given, and exitable", pid, k))?;
+							}
 						}
 						for f in s.forfeits_of(l)? {
 							if f.participation == pid && &f.round == k && f.state == "void" {
@@ -2815,6 +3454,12 @@ impl Wallet {
 						}
 					}
 					for (leaf, nonce) in &leaves_ids {
+						if s.is_coin_superseded(leaf)? {
+							continue;
+						}
+						if s.nonce(nonce)?.and_then(|n| n.leaf_id).is_some_and(|cur| cur != *leaf && !other_round_leaves.contains(&cur)) {
+							continue;
+						}
 						s.wait_on_nonce(nonce)?;
 						s.use_nonce(nonce, leaf)?;
 					}
@@ -2822,13 +3467,29 @@ impl Wallet {
 				})?;
 				changes.push(json!({"participation": pid, "from": state, "to": "released", "round": k, "why": why}));
 			}
+			// Mark leaves of every other round out of the chain FIRST so the
+			// standing round's revival check never sees an out-of-chain sibling
+			// as live under the same owner key.
+			for (j, h) in rounds.iter().filter(|(j, _)| *j != k) {
+				for c in opened(j, h).into_iter().map(|i| &coins[i]).filter(|c| matches!(c.state.as_str(), "live" | "pending")) {
+					let why = format!("round {} is out of the chain: round {} of the same participation stands, and the wallet holds its \
+						leaves in their place", j, k);
+					self.store.set_coin_state(&c.leaf_id, "lost", &why)?;
+					changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "lost", "why": why}));
+				}
+			}
 			// Its leaves of the round that stands, the wallet's again; of every
 			// other round, out of the chain. A leaf read again past its expiry
 			// is checked as of that expiry: the round that stands holds its
 			// path, and its exit goes on until a sweep is final. One whose
-			// path a final sweep, or another spend, has cut stays lost.
+			// path a final sweep, or another spend, has cut — or one
+			// superseded under a reopened nonce — stays lost.
 			let now = self.now()?;
+			let swap_held = self.accepted_swap_coins()?;
 			for c in leaves.iter().filter(|c| c.state == "lost") {
+				if !self.store.can_revive_lost_coin(c)? {
+					continue;
+				}
 				let record = Self::record_of(c)?;
 				let Ok(bases) = self.accepted_bases(&record) else { continue };
 				let Ok(valid) = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now)) else { continue };
@@ -2839,27 +3500,33 @@ impl Wallet {
 				for t in &bases {
 					fin &= self.chain.finality(&t.txid())?.is_final();
 				}
-				let (to, why) = if fin { ("live", format!("round {} is final in the chain again", k)) } else {
-					("pending", format!("round {} is in the chain again, not yet final", k)) };
-				self.store.set_coin_state(&c.leaf_id, to, &why)?;
+				let (to, note, why) = if fin {
+					if let Some(sid) = swap_held.get(&c.leaf_id) {
+						("offered", format!("swap {}", sid), format!("round {} is final in the chain again; coin stays held for swap {}", k, sid))
+					} else {
+						let why = format!("round {} is final in the chain again", k);
+						("live", why.clone(), why)
+					}
+				} else {
+					let why = format!("round {} is in the chain again, not yet final", k);
+					("pending", why.clone(), why)
+				};
+				self.store.set_coin_state(&c.leaf_id, to, &note)?;
 				changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": to, "why": why}));
-			}
-			for (j, h) in rounds.iter().filter(|(j, _)| *j != k) {
-				for c in opened(j, h).into_iter().map(|i| &coins[i]).filter(|c| matches!(c.state.as_str(), "live" | "pending")) {
-					let why = format!("round {} is out of the chain: round {} of the same participation stands, and the wallet holds its \
-						leaves in their place", j, k);
-					self.store.set_coin_state(&c.leaf_id, "lost", &why)?;
-					changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "lost", "why": why}));
-				}
 			}
 		}
 		// A coin paid out of a leaf of a round that went out of the chain is
 		// lost with it; once every round and board it rests on is final in the
 		// chain again and its checks pass, it is the wallet's again, past its
 		// expiry as before it (checked as of that expiry), unless a final
-		// sweep, or another spend, has cut its path.
+		// sweep, another spend, or supersession under a reopened nonce blocks
+		// its revival.
 		let now = self.now()?;
+		let swap_held = self.accepted_swap_coins()?;
 		for c in self.store.coins_in("lost")?.into_iter().filter(|c| c.kind == "transfer") {
+			if !self.store.can_revive_lost_coin(&c)? {
+				continue;
+			}
 			let record = Self::record_of(&c)?;
 			let Ok(bases) = self.accepted_bases(&record) else { continue };
 			let Ok(valid) = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now)) else { continue };
@@ -2870,9 +3537,14 @@ impl Wallet {
 			if !fin || valid.check_boards(|op| self.chain.unspent(op).unwrap_or(false)).is_err() || self.cut_by_final_spend(&valid)? {
 				continue;
 			}
-			let why = "every round and board it rests on is final in the chain again".to_string();
-			self.store.set_coin_state(&c.leaf_id, "live", &why)?;
-			changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": "live", "why": why}));
+			let (to, note, why) = if let Some(sid) = swap_held.get(&c.leaf_id) {
+				("offered", format!("swap {}", sid), format!("every round and board it rests on is final in the chain again; coin stays held for swap {}", sid))
+			} else {
+				let why = "every round and board it rests on is final in the chain again".to_string();
+				("live", why.clone(), why)
+			};
+			self.store.set_coin_state(&c.leaf_id, to, &note)?;
+			changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": to, "why": why}));
 		}
 		Ok(changes)
 	}
@@ -2995,6 +3667,14 @@ impl Wallet {
 	}
 }
 
+/// Outcome of [`Wallet::finish`].
+pub(crate) enum Finish {
+	/// Participation settled; holds the kept new leaf summaries.
+	Settled(Vec<Value>),
+	/// Restored participation deferred because its round is not yet final.
+	Deferred { round: String, finality: String },
+}
+
 /// The states of a forfeit whose output's fate is not decided yet, which the
 /// wallet follows on the chain: `signed` (its preimage not in hand, the
 /// output unpublished or unspent), `refunding` (spent by the wallet's
@@ -3013,15 +3693,172 @@ pub(crate) fn given_back_key(leaf_id: &str) -> String {
 	format!("given_back_{}", leaf_id)
 }
 
+/// What participation `body` wants of `asset` in plain leaves of the
+/// wallet's own, which pay anything once taken (not an order's or a
+/// channel's): a refresh's new value after its fee; nothing for an
+/// offboard's outputs, which leave the Arca. `None` when an output of
+/// `asset` states no value the wallet can read.
+pub(crate) fn plain_wanted(body: &Value, asset: AssetId) -> Option<u64> {
+	let asset = asset.to_string();
+	let plain = |l: &Value| ["order", "channel"].iter().all(|k| l.get(*k).is_none_or(Value::is_null));
+	let value = |o: &Value| o["value"].as_str().and_then(|v| v.parse::<u64>().ok()).or_else(|| o["value"].as_u64());
+	let mut wanted = 0u64;
+	for o in body["outputs"].as_array().into_iter().flatten() {
+		let (out, leaf) = match (o.get("leaf"), o.get("offboard")) {
+			(Some(l), _) => (l, true),
+			(None, Some(f)) => (f, false),
+			_ => continue,
+		};
+		if out["asset"].as_str() != Some(asset.as_str()) {
+			continue;
+		}
+		let v = value(out)?;
+		if leaf && plain(out) {
+			wanted = wanted.saturating_add(v);
+		}
+	}
+	Some(wanted)
+}
+
+/// Where the wallet marks a participation of its own whose round it refused
+/// in the forfeit step ([`Wallet::refused_round`]): the round's txid. Read
+/// only while the participation is still open before its forfeits
+/// (`pending`, or `issued` as a restore records it); the step that
+/// completes it takes the mark away.
+pub(crate) fn round_refused_key(pid: &str) -> String {
+	format!("round_refused_{}", pid)
+}
+
 /// The states of a forfeit decided by a final spend of its output, which the
 /// wallet still looks at until its new leaves' batch has expired: `refunded`
 /// (the wallet's refund final), `claimed` (the operator's claim final). A
 /// rollback that leaves that spend not final makes it undecided again.
 pub(crate) const DECIDED: [&str; 2] = ["refunded", "claimed"];
 
+/// The state of a coin given up in a participation whose new leaves the
+/// wallet took without signing anything for them, and of which it holds no
+/// forfeit of its own ([`Wallet::take_unsigned`]): the operator's history
+/// says it went into that round, which the wallet does not take as spending
+/// it. It counts in no balance and pays nothing; it can still be exited.
+/// Should that round be lost, it is given up to the participation's next
+/// run again (`given`), as every coin of it is.
+pub const HANDED: &str = "handed";
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_open_participation_belongs_to_this_store_until_it_ends() {
+		let _serial = super::super::chain::gap_serial();
+		let (w, _, _, _, _, dir) = super::super::pay::tests::margin_bound_fixture_with(
+			"in-use-own-participation", &[], 150, Some(5), None, 25, json!({}),
+		);
+		w.store.put_participation("own", "{}", "[\"coin\"]", "[]").unwrap();
+		for state in ["submitting", "pending", "issued", "forfeiting", "withdrawn"] {
+			w.store.set_participation("own", state, None, None).unwrap();
+			assert!(w.given_in_open_participation("coin").unwrap(), "{}", state);
+			assert!(!w.given_in_open_participation("other").unwrap(), "{}", state);
+		}
+		for state in ["released", "void", "expired", "refused", "lost"] {
+			w.store.set_participation("own", state, None, None).unwrap();
+			assert!(!w.given_in_open_participation("coin").unwrap(), "{}", state);
+		}
+		w.store.put_participation("broken", "{}", "invalid", "[]").unwrap();
+		assert!(matches!(w.given_in_open_participation("coin"), Err(Error::Store(_))));
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// A tree the testnet's operator published, rebuilt by the wallet as it
+	/// rebuilds one before its forfeits, with its one leaf's record and a
+	/// policy whose terms that leaf meets, so that only the reserves decide.
+	fn published_leaf(json: &str) -> (Batch, arca_covenant::LeafRecord, WalletPolicy) {
+		let t: Value = serde_json::from_str(json).unwrap();
+		let batch = rebuild_batch(&t).unwrap();
+		let NewRecord::Tree(record) = NewRecord::of(&batch, 0) else { panic!("a tree leaf") };
+		let Batch::Tree(tree) = &batch else { panic!("a tree") };
+		let policy = WalletPolicy {
+			horizon: 0,
+			min_exit_delay: RelativeTime::from_units(1).unwrap(),
+			max_exit_delay: RelativeTime::from_units(u16::MAX).unwrap(),
+			min_notice: RelativeTime::from_units(1).unwrap(),
+			..WalletPolicy::new(tree.params().chain, tree.params().schedule.operator, MedianTime::from_consensus(500_000_000).unwrap())
+		};
+		(batch, record, policy)
+	}
+
+	/// The wallet's rule now: the published rule checked against the wallet's
+	/// floor `f`, then each reserve paying its spend at `f`.
+	fn accepts(batch: &Batch, record: &arca_covenant::LeafRecord, policy: &WalletPolicy, f: u64) -> Result<(), String> {
+		let min_reserve = super::super::wallet::round_leaf_floor(batch.reserve(), Some(f))?;
+		WalletPolicy { min_reserve, ..policy.clone() }.check(record).map_err(|e| e.to_string())
+	}
+
+	/// The two trees a wallet refused on the testnet on 2026-11-12 (arca
+	/// #868), as the operator publishes them. Round 58140a07…: built at 4
+	/// times a floor of 571, so level 0 keeps 592 for its 259 vB unroll; the
+	/// maker's node read 572 to 575 for three minutes, and its rule of 4 times
+	/// its own floor asked 596. Round db07379a…: built on 2026-10-31 at 4 times
+	/// 267, so 280; a restored wallet checked it on 2026-11-12 at that day's
+	/// floor of 568 to 571 (the asset's rate had halved) and asked 592. Under
+	/// the old rule both refuse exactly as on the testnet. Under the rule now
+	/// the first passes while the wallet's floor is at most a third above 571,
+	/// and is refused beyond; so is the same tree published at a floor of 143,
+	/// which keeps 152 on level 0. The second, twelve days and a halving
+	/// later, is beyond what the wallet signs a forfeit for, and passes every
+	/// other check with one-atom reserves, which is how a final round's leaf
+	/// is taken unsigned.
+	#[test]
+	fn the_two_refused_testnet_trees_against_the_wallets_floor_now() {
+		use arca_covenant::{RecordError, ReserveFloor, ReserveRule};
+		use super::super::wallet::RESERVE_MULTIPLE;
+		let old = |policy: &WalletPolicy, f: u64| WalletPolicy { min_reserve: ReserveFloor::FeeRate { floor_per_kvb: f, multiple: RESERVE_MULTIPLE },
+			..policy.clone() };
+
+		let case1 = include_str!("testdata/round_58140a07_batch0.json");
+		let (batch, record, policy) = published_leaf(case1);
+		assert_eq!(batch.reserve(), ReserveRule::FeeRate { floor_per_kvb: 571, multiple: 4 });
+		assert_eq!(record.upper.iter().map(|u| u.reserve).chain([record.lowest.reserve]).collect::<Vec<_>>(), vec![592]);
+		assert!(old(&policy, 571).check(&record).is_ok(), "the operator's own floor");
+		assert_eq!(old(&policy, 575).check(&record).unwrap_err(), RecordError::NodeReserve { level: 0, reserve: 592, min: 596 },
+			"the refusal seen at 13:06Z");
+		for f in [571, 572, 575, 600, 761] {
+			accepts(&batch, &record, &policy, f).unwrap_or_else(|e| panic!("floor {}: {}", f, e));
+		}
+		let first = (571..10_000).find(|f| accepts(&batch, &record, &policy, *f).is_err()).unwrap();
+		assert_eq!(first, 762, "a third above 571: 4 × 571 < 3 × 762");
+		let e = accepts(&batch, &record, &policy, first).unwrap_err();
+		assert!(e.contains("keeps less than 3 times"), "{}", e);
+		assert!(super::super::wallet::is_reserve_refusal(&e), "declined as a reserve refusal: {}", e);
+
+		// The same round published at a floor of 143: rebuilt, it keeps 152
+		// on level 0, and a wallet whose floor is 571 refuses it.
+		let mut low: Value = serde_json::from_str(case1).unwrap();
+		low["reserve"]["fee_rate"]["floor_per_kvb"] = json!("143");
+		low.as_object_mut().unwrap().remove("nodes");
+		for l in low["leaves"].as_array_mut().unwrap() {
+			l.as_object_mut().unwrap().remove("leaf_id");
+		}
+		let (batch, record, policy) = published_leaf(&low.to_string());
+		assert_eq!(record.upper.iter().map(|u| u.reserve).chain([record.lowest.reserve]).collect::<Vec<_>>(), vec![152]);
+		let e = accepts(&batch, &record, &policy, 571).unwrap_err();
+		assert!(e.contains("built at 4 times a floor of 143") && e.contains("keeps less than 3 times"), "{}", e);
+		assert!(accepts(&batch, &record, &policy, 190).is_ok(), "143 × 4 keeps 3 × 190");
+
+		let (batch, record, policy) = published_leaf(include_str!("testdata/round_db07379a_batch0.json"));
+		assert_eq!(batch.reserve(), ReserveRule::FeeRate { floor_per_kvb: 267, multiple: 4 });
+		assert_eq!(old(&policy, 571).check(&record).unwrap_err(), RecordError::NodeReserve { level: 0, reserve: 280, min: 592 },
+			"the refusal seen at 19:08Z");
+		for f in [267, 300, 356] {
+			accepts(&batch, &record, &policy, f).unwrap_or_else(|e| panic!("floor {}: {}", f, e));
+		}
+		let e = accepts(&batch, &record, &policy, 571).unwrap_err();
+		assert!(super::super::wallet::is_reserve_refusal(&e), "a halving later, the wallet signs nothing for it: {}", e);
+		// Nothing signed for it, the leaf is checked with one-atom reserves and
+		// every other term, and passes: in a round final at the wallet's node
+		// and released by the operator it is taken (`take_unsigned`).
+		WalletPolicy { min_reserve: ReserveFloor::Atoms(1), ..policy.clone() }.check(&record).unwrap();
+	}
 
 	/// A record of a leaf the wallet takes, of each kind, read back by its
 	/// first byte: an accumulator record of a batch with a sweep (version 1)
@@ -3207,5 +4044,139 @@ mod tests {
 		assert!(fee > 2_000_000);
 		assert!(!fee_within(fee, 2_000_000, DEFAULT_MAX_FEE_PPM));
 		assert!(2_000_000u64.checked_sub(fee).is_none());
+	}
+
+	/// The tree of round 58140a07… as the testnet's operator published it,
+	/// its signer's record without the signer's signature (no test wallet's
+	/// signer made it), and the round's txid.
+	fn published_tree() -> (Value, String) {
+		let mut t: Value = serde_json::from_str(include_str!("testdata/round_58140a07_batch0.json")).unwrap();
+		t["signer_record"].as_object_mut().unwrap().remove("signature");
+		let txid = t["round_txid"].as_str().unwrap().to_string();
+		(t, txid)
+	}
+
+	/// How many times the operator was asked for a tree, of the requests it
+	/// answered (`asked`).
+	fn trees_asked(asked: &std::sync::Mutex<Vec<String>>) -> usize {
+		asked.lock().unwrap().iter().filter(|p| p.as_str() == "/v1/tree").count()
+	}
+
+	/// Each leaf of `batch`, as its record encodes it.
+	fn records(batch: &Batch) -> Vec<Vec<u8>> {
+		(0..batch.len()).map(|i| NewRecord::of(batch, i).to_bytes().unwrap()).collect()
+	}
+
+	/// A call of `sync` reads, witnesses and rebuilds a round's batch once
+	/// for all the participations in the round, and outside one at every ask
+	/// (arca #946: a refresh of hundreds of coins in one round read and
+	/// rebuilt the round's whole tree once for each of its participations,
+	/// minutes a `sync`, and half an hour of the catch-up scenario). A read
+	/// again on purpose (`fresh`) asks the operator again; a tree of another
+	/// round is refused, and nothing of it is kept.
+	#[test]
+	fn a_rounds_batch_is_read_once_a_call_of_sync_and_at_every_ask_outside_one() {
+		let (t, txid) = published_tree();
+		let built = records(&rebuild_batch(&t).unwrap());
+		let (url, asked) = super::super::wallet::operator_counting(t.clone());
+		let w = super::super::wallet::wallet_for_tests(&url);
+		let vout = json!(0);
+		// Outside a call of `sync`: read at every ask, nothing kept.
+		for n in 1..=2 {
+			let (batch, preimages) = w.batch_read(&txid, &vout, false).unwrap();
+			assert_eq!(records(&batch), built);
+			assert_eq!(preimages, tree_preimages(&t));
+			assert_eq!(trees_asked(&asked), n);
+		}
+		assert!(w.trees_read.borrow().is_none());
+		// In a call of `sync`, which keeps the reads for the call: the batch
+		// of a round of a hundred participations is read once.
+		*w.trees_read.borrow_mut() = Some(Default::default());
+		for _ in 0..100 {
+			let (batch, preimages) = w.batch_read(&txid, &vout, false).unwrap();
+			assert_eq!(records(&batch), built);
+			assert_eq!(preimages, tree_preimages(&t));
+		}
+		assert_eq!(trees_asked(&asked), 3, "one read for the call");
+		w.batch_read(&txid, &vout, true).unwrap();
+		assert_eq!(trees_asked(&asked), 4, "a read again on purpose");
+		w.batch_read(&txid, &vout, false).unwrap();
+		assert_eq!(trees_asked(&asked), 4, "and kept");
+		// Another batch of the round is read for itself.
+		w.batch_read(&txid, &json!(1), false).unwrap();
+		assert_eq!(trees_asked(&asked), 5);
+		// The tree served is of another round than the one asked.
+		let other = "11".repeat(32);
+		for n in 1..=2 {
+			match w.batch_read(&other, &vout, false) {
+				Err(Error::Refused(m)) => assert!(m.contains("another round"), "{}", m),
+				r => panic!("a tree of another round taken: {:?}", r.map(|_| ())),
+			}
+			assert_eq!(trees_asked(&asked), 5 + n, "nothing kept of a refused read");
+		}
+	}
+
+	/// A participation the operator released takes its preimage from the
+	/// round's tree as read for another participation in the same call of
+	/// `sync` when that read carries it, and reads the tree again when it
+	/// does not (it was read before the operator released this one): a kept
+	/// read never hides a preimage the operator publishes now, and lends
+	/// none that does not open the leaves. Outside a call of `sync` the tree
+	/// is read at every ask.
+	#[test]
+	fn a_released_preimage_comes_from_a_kept_read_that_carries_it_or_a_read_again() {
+		let (t, txid) = published_tree();
+		let preimage = unhex32(t["leaves"][0]["preimage"].as_str().unwrap()).unwrap();
+		let unlock = sha256::Hash::hash(&preimage).to_byte_array();
+		assert_eq!(hex(&unlock), t["leaves"][0]["unlock_hash"].as_str().unwrap(), "the published leaf's own unlock hash");
+		let (url, asked) = super::super::wallet::operator_counting(t.clone());
+		let w = super::super::wallet::wallet_for_tests(&url);
+		*w.trees_read.borrow_mut() = Some(Default::default());
+		// Kept from a read before the operator released this participation:
+		// another's preimage alone.
+		w.trees_read.borrow_mut().as_mut().unwrap().insert((txid.clone(), "0".into()), TreeRead { preimages: vec![[7; 32]], batch: None });
+		assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+		assert_eq!(trees_asked(&asked), 1, "read again: the kept read lacks it");
+		assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+		assert_eq!(trees_asked(&asked), 1, "the read kept now carries it");
+		// A read for a preimage alone is neither witnessed nor rebuilt: the
+		// batch is read for the forfeits all the same, then kept.
+		w.batch_read(&txid, &json!(0), false).unwrap();
+		w.batch_read(&txid, &json!(0), false).unwrap();
+		assert_eq!(trees_asked(&asked), 2);
+		assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+		assert_eq!(trees_asked(&asked), 2);
+		// Leaves no published preimage opens: read again at every ask, and
+		// nothing taken.
+		for n in 1..=2 {
+			assert_eq!(w.released_preimage(&txid, 0, &[9; 32]).unwrap(), None);
+			assert_eq!(trees_asked(&asked), 2 + n);
+		}
+		assert!(matches!(w.released_preimage(&"11".repeat(32), 0, &unlock), Err(Error::Refused(m)) if m.contains("another round")));
+		// A full cache must still resolve a missing tree and stay bounded.
+		*w.trees_read.borrow_mut() = Some((0..SYNC_TREE_CACHE_MAX)
+			.map(|n| ((format!("old-{n}"), "0".into()), TreeRead::default())).collect());
+		assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+		assert_eq!(w.trees_read.borrow().as_ref().unwrap().len(), SYNC_TREE_CACHE_MAX);
+		// Outside a call of `sync`: read at every ask.
+		*w.trees_read.borrow_mut() = None;
+		let before = trees_asked(&asked);
+		for n in 1..=2 {
+			assert_eq!(w.released_preimage(&txid, 0, &unlock).unwrap(), Some(preimage));
+			assert_eq!(trees_asked(&asked), before + n);
+		}
+	}
+
+	/// A call of `sync` keeps no read of a batch past its end, however it
+	/// ended (here, an operator and a node it cannot reach): the next call,
+	/// the next slice of the same pass, or another command reads the batch
+	/// again.
+	#[test]
+	fn a_call_of_sync_keeps_no_read_of_a_batch_past_its_end() {
+		let mut w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
+		w.witness_patience = std::time::Duration::ZERO;
+		*w.trees_read.borrow_mut() = Some([(("aa".repeat(32), "0".to_string()), TreeRead::default())].into_iter().collect());
+		let _ = w.sync_parts(false, false);
+		assert!(w.trees_read.borrow().is_none());
 	}
 }

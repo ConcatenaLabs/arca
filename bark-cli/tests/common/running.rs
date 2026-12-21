@@ -38,6 +38,9 @@ pub struct Running {
 	pub purse: Purse,
 	pub x: AssetId,
 	pub y: AssetId,
+	/// Assets beyond X and Y, for a test that holds many (none unless it
+	/// asks, [`Running::start_with_assets`]).
+	pub more: Vec<AssetId>,
 	pub signer: SignerProcess,
 	pub db: TestDb,
 	/// The keepers of the signer's record, each on a port of its own, as on
@@ -84,6 +87,13 @@ impl Running {
 		Self::start_at(rt, 0, None, tune).await
 	}
 
+	/// [`Running::start`] with `more` assets beyond X and Y, each listed by
+	/// the operator and funded as Y is.
+	pub async fn start_with_assets(more: usize) -> Running {
+		let rt = tokio::task::block_in_place(node::start);
+		Self::start_more(rt, 0, None, more, |_, _, _| {}).await
+	}
+
 	async fn start_tuned<F: FnOnce(&mut Config, AssetId, AssetId)>(keepers: usize, required: Option<usize>, tune: F) -> Running {
 		let rt = tokio::task::block_in_place(node::start);
 		Self::start_at(rt, keepers, required, tune).await
@@ -92,12 +102,20 @@ impl Running {
 	async fn start_at<F: FnOnce(&mut Config, AssetId, AssetId)>(rt: Regtest, keepers: usize, required: Option<usize>, tune: F)
 		-> Running
 	{
+		Self::start_more(rt, keepers, required, 0, tune).await
+	}
+
+	async fn start_more<F: FnOnce(&mut Config, AssetId, AssetId)>(rt: Regtest, keepers: usize, required: Option<usize>, more: usize,
+		tune: F) -> Running
+	{
 		// The server's log, at the level RUST_LOG names.
 		let _ = env_logger::builder().is_test(true).try_init();
 		let db = TestDb::new().await;
 		let mut purse = tokio::task::block_in_place(|| Purse::new(&rt));
 		let x = tokio::task::block_in_place(|| purse.issue(&rt, "asset X", 100_000_000_000));
 		let y = tokio::task::block_in_place(|| purse.issue(&rt, "asset Y", 100_000_000_000));
+		let more: Vec<AssetId> = (0..more).map(|k| tokio::task::block_in_place(|| purse.issue(&rt, &format!("asset {}", k), 100_000_000_000)))
+			.collect();
 		node::list_fee_asset(&rt, x, 100_000_000);
 		let s = keypair("operator");
 		let genesis = rt.client().genesis_hash().unwrap();
@@ -135,21 +153,23 @@ impl Running {
 			max_request_bytes: 64 * 1024,
 			challenge_ttl_seconds: 120,
 			holding_back_unauthenticated: false,
+			database_pool: Default::default(),
 			// The test builds each round when it wants one.
 			round_interval_seconds: 0,
 			node: NodeConfig {
 				rpc_url: format!("http://127.0.0.1:{}/", rt.node.rpc_port()),
 				cookie_file: None, rpc_user: Some("arca".into()), rpc_password: Some("arca".into()),
 			},
-			// ARCA_TEST_ANCHOR_DEPTH runs the operator at another anchor depth than the default (the
-			// testnet's operator publishes its own), so a proof of anything that waits for finality
-			// runs at the settings it meets there too.
+			// The server's default anchor depth (0: final once certified), or ARCA_TEST_ANCHOR_DEPTH,
+			// so a whole suite can run at a deeper depth an operator may publish. A case that
+			// exercises a deeper depth itself sets it in its own tuning ([`DEEPER_ANCHOR_DEPTH`]).
 			finality: FinalitySection { poll_interval_ms: 200, anchor_depth: test_anchor_depth(), ..Default::default() },
 			exit_delay_units: Some((1, 338)),
+			depth_limit: None,
 			assets: vec![
 				AssetSection::new(x, MIN_LEAF),
 				AssetSection::new(y, MIN_LEAF),
-			],
+			].into_iter().chain(more.iter().map(|a| AssetSection::new(*a, MIN_LEAF))).collect(),
 			fee_assets: None,
 			fees: Default::default(),
 			// The watcher acts on the chain for the operator, as it does on a
@@ -161,6 +181,8 @@ impl Running {
 				issue_per_second: 10_000, issue_burst: 10_000, source_per_second: 10_000, source_burst: 10_000,
 				witness_per_second: 10_000, witness_burst: 10_000, witness_source_per_second: 10_000, witness_source_burst: 10_000,
 				read_per_second: 10_000, read_burst: 10_000, read_source_per_second: 10_000, read_source_burst: 10_000,
+				// The tests read `chain` right after what they check.
+				chain_pool_seconds: 0,
 				..Default::default()
 			},
 			metrics_listen: None,
@@ -178,10 +200,13 @@ impl Running {
 		};
 		tune(&mut config, x, y);
 		let server = Server::start(&config).await.unwrap();
-		let mut r = Running { server, config, rt, purse, x, y, signer, db, keepers };
+		let mut r = Running { server, config, rt, purse, x, y, more: more.clone(), signer, db, keepers };
 		r.fund_server(x, 50_000_000).await;
 		r.fund_server(x, 50_000_000).await;
 		r.fund_server(y, 50_000_000).await;
+		for a in more {
+			r.fund_server(a, 50_000_000).await;
+		}
 		r.produce().await;
 		r.bury().await;
 		r.synced().await;
@@ -190,6 +215,16 @@ impl Running {
 
 	pub fn url(&self) -> String {
 		format!("http://{}", self.server.addr)
+	}
+
+	/// The anchor depth the operator publishes in its `info`
+	/// (`finality.anchor_depth`): at 0 a certified block is final at once, so
+	/// a test asserting a state "in a block, not yet final" asserts the final
+	/// state there instead. Read while the operator runs.
+	pub fn anchor_depth(&self) -> u64 {
+		let info: serde_json::Value = serde_json::from_str(minreq::get(format!("{}/v1/info", self.url())).send().unwrap().as_str().unwrap())
+			.unwrap();
+		info["finality"]["anchor_depth"].as_u64().expect("the operator publishes its anchor depth")
 	}
 
 	/// Stops the server and starts a new one on the same database, at the
@@ -298,7 +333,12 @@ fn test_checkpoint_exit() -> bool {
 	}
 }
 
-/// The anchor depth the test operator runs at: ARCA_TEST_ANCHOR_DEPTH, else the server's default.
+/// The anchor depth a case sets for itself when it exercises a block certified
+/// but its anchor not yet buried, or a rollback past finality: a deeper depth
+/// than the server's default 0, which an operator may publish.
+pub const DEEPER_ANCHOR_DEPTH: u32 = 2;
+
+/// The anchor depth the test operator runs at: ARCA_TEST_ANCHOR_DEPTH, else the server's default (0).
 fn test_anchor_depth() -> u32 {
 	std::env::var("ARCA_TEST_ANCHOR_DEPTH").ok().and_then(|v| v.trim().parse().ok())
 		.unwrap_or_else(|| FinalitySection::default().anchor_depth)

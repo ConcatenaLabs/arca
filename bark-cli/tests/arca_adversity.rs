@@ -1670,17 +1670,345 @@ fn set_fee_rates(r: &Running, rates: &[(AssetId, u64)]) {
 /// A round whose tree in asset Y holds one-atom reserves, the operator's
 /// rule for an asset the node does not take for fees, while the wallet's
 /// node does take Y: the wallet refuses the leaf before it signs anything,
-/// since its reserves would not pay its own exit. Where the node does not
-/// take Y, one atom is the rule, and the wallet says, before it gives up a
-/// coin and again when it takes the leaf, that every exit of it needs a fee
-/// coin.
+/// since its reserves would not pay its own exit, and, the round being unable
+/// to cure that, declines it at once: the operator expires the participation
+/// and the coin is the wallet's again, live, in the same sync. Where the node
+/// does not take Y, one atom is the rule, and the wallet says, before it gives
+/// up a coin and again when it takes the leaf, that every exit of it needs a
+/// fee coin.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tree_whose_reserves_cannot_pay_its_exit_is_refused() {
 	let mut r = Running::start().await;
-	let url = r.url();
+	let proxy = Proxy::start(&r.url());
+	let url = proxy.url.clone();
 	let (x, y) = (r.x, r.y);
 	let c = Arca::new("F11");
-	c.ok(&create_args(&url, &r.node_url()));
+	let board = reserve_case_board(&mut r, &c, &url).await;
+	let round = final_round(&r).await;
+	println!("F11 round {} built while Y is not taken for fees", round.txid());
+	// The wallet's node now takes Y for fees.
+	common::node::list_fee_asset(&r.rt, y, 100_000_000);
+	let s = c.ok(&["sync"]);
+	let p = &s["participations"][0];
+	let why = p["refused"].as_str().unwrap_or_else(|| panic!("not refused: {}", s)).to_string();
+	println!("F11 one-atom reserves in an asset the node takes for fees: REFUSED: {}", why);
+	assert!(why.contains("reserve of 1"), "{}", why);
+	assert!(why.contains("fixed reserves"), "the refusal names the rule the batch was built by: {}", why);
+	assert_eq!(p["declined"], json!(round.txid().to_string()), "declined at once: {}", s);
+	assert_eq!(p["state"], "expired", "{}", s);
+	assert_eq!(proxy.count("/v1/forfeit_leaves"), 0, "no forfeit was signed");
+	assert_eq!(proxy.count("/v1/decline_participation"), 1);
+	assert_eq!(coin_of(&c, &board)["state"], "live", "the coin is the wallet's again in the same sync");
+	let pid = unhex(p["participation"].as_str().unwrap()).try_into().unwrap();
+	let row = r.server.store.participation(&pid).await.unwrap().unwrap();
+	assert_eq!(row.state.as_str(), "expired", "the operator expired it");
+	let refusals = c.ok(&["refusals"]);
+	assert!(refusals.to_string().contains(&format!("declined round {}", round.txid())), "said in its refusals: {}", refusals);
+	// The node no longer takes Y: one atom is the rule there, and the coin
+	// is refreshed in a round of its own.
+	set_fee_rates(&r, &[(x, 100_000_000)]);
+	let p = c.ok(&["participate", "--leaf", &board]);
+	assert_eq!(p["participations"][0]["exit_needs_fee_coin"]["assets"], json!([y.to_string()]), "{}", p);
+	final_round(&r).await;
+	let s = c.ok(&["sync"]);
+	let done = s["participations"].as_array().unwrap().iter().find(|p| p["state"] == "released").cloned()
+		.unwrap_or_else(|| panic!("the second refresh: {}", s));
+	println!("F11 the coin refreshed where the node does not take Y: {}", done["exit_needs_fee_coin"]);
+	assert_eq!(done["exit_needs_fee_coin"]["assets"], json!([y.to_string()]), "{}", s);
+	let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// F11's wallet against an operator that takes no decline (one whose `info`
+/// does not offer `participations.decline`, as before the operator learned
+/// it): the wallet refuses the leaf and asks nothing more of the operator;
+/// the coin stays given up, and the refresh completes once the node's view
+/// lets the wallet take the leaf. So a wallet of this library works with an
+/// operator a version behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_tree_waits_where_the_operator_takes_no_decline() {
+	let mut r = Running::start().await;
+	let proxy = Proxy::start(&r.url());
+	proxy.rewrite(Some(Arc::new(|path: &str, _: &Value, status: u16, v: &mut Value| {
+		if path == "/v1/info" && status == 200 {
+			v["participations"].as_object_mut().unwrap().remove("decline");
+		}
+		None
+	})));
+	let url = proxy.url.clone();
+	let (x, y) = (r.x, r.y);
+	let c = Arca::new("F11B");
+	let board = reserve_case_board(&mut r, &c, &url).await;
+	final_round(&r).await;
+	common::node::list_fee_asset(&r.rt, y, 100_000_000);
+	let s = c.ok(&["sync"]);
+	let p = &s["participations"][0];
+	let why = p["refused"].as_str().unwrap_or_else(|| panic!("not refused: {}", s)).to_string();
+	println!("F11B refused, the operator taking no decline: {}", why);
+	assert!(why.contains("reserve of 1"), "{}", why);
+	assert!(p["declined"].is_null(), "{}", s);
+	assert_eq!(proxy.count("/v1/decline_participation"), 0, "nothing asked of an operator that takes no decline");
+	assert_eq!(coin_of(&c, &board)["state"], "given", "no forfeit was signed");
+	set_fee_rates(&r, &[(x, 100_000_000)]);
+	let s = c.ok(&["sync"]);
+	assert_eq!(s["participations"][0]["state"], "released", "{}", s);
+	let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// F11 against an operator that calls the participation `released` while it
+/// holds no forfeit of it: the wallet holds no forfeit of its own for that
+/// round, so the word counts for nothing. It refuses the one-atom reserves,
+/// signs no forfeit, and declines the round; its coin is live again.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_operator_saying_released_gets_no_forfeit_for_a_refused_tree() {
+	let mut r = Running::start().await;
+	let proxy = Proxy::start(&r.url());
+	proxy.rewrite(Some(Arc::new(|path: &str, _: &Value, status: u16, v: &mut Value| {
+		if path == "/v1/participation_status" && status == 200 && v["state"] == "issued" {
+			v["state"] = json!("released");
+		}
+		None
+	})));
+	let url = proxy.url.clone();
+	let y = r.y;
+	let c = Arca::new("F11C");
+	let board = reserve_case_board(&mut r, &c, &url).await;
+	final_round(&r).await;
+	common::node::list_fee_asset(&r.rt, y, 100_000_000);
+	let s = c.ok(&["sync"]);
+	let p = &s["participations"][0];
+	let why = p["refused"].as_str().unwrap_or_else(|| panic!("not refused: {}", s)).to_string();
+	println!("F11C the operator says released, the wallet holds no forfeit: REFUSED: {}", why);
+	assert!(why.contains("reserve of 1"), "{}", why);
+	assert_eq!(proxy.count("/v1/forfeit_leaves"), 0, "no forfeit was signed");
+	assert_eq!(coin_of(&c, &board)["state"], "live", "declined: the coin is the wallet's again");
+	let _ = std::fs::remove_dir_all(&c.dir);
+}
+
+/// A wallet restored from its mnemonic, served no forfeit of its own for a
+/// refresh the operator released in a round final at its node (the case of
+/// round db07379a on the testnet), whose node's floor in the asset has since
+/// risen two and a half times: the leaf pays the wallet's key in a final
+/// round, so it is the wallet's whatever its reserves. The wallet signs
+/// nothing for it (no forfeit, no release), takes the new leaf, and holds the
+/// coin it gave up as `handed`: counted nowhere, exitable. Its balance is
+/// the lost wallet's, the coin counted once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restored_wallet_takes_a_released_leaf_of_a_final_round_signing_nothing() {
+	let mut r = Running::start().await;
+	let x = r.x;
+	let c = Arca::new("F11D");
+	let url = r.url();
+	let boards = boarded(&mut r, &c, &url, &[(x, 2_000_000)]).await;
+	c.ok(&["participate", "--leaf", &boards[0]]);
+	let round = final_round(&r).await;
+	let s = c.ok(&["sync"]);
+	assert!(s["participations"].as_array().unwrap().iter().any(|p| p["state"] == "released"), "{}", s);
+	let lost = c.ok(&["balance"]);
+	println!("F11D the lost wallet's balance: {}", lost["held"]);
+	// The node's floor in X rises two and a half times.
+	common::node::list_fee_asset(&r.rt, x, 40_000_000);
+	let mnemonic = std::fs::read_to_string(c.dir.join("mnemonic")).unwrap();
+	let node = r.node_url();
+	// Restored from the operator as it is, which serves the wallet's own
+	// forfeits with the coin: whole, nothing signed.
+	let honest = Proxy::start(&r.url());
+	let d1 = Arca::new("F11D1");
+	let mut args = create_args(&honest.url, &node);
+	args.extend(["--mnemonic", mnemonic.trim()]);
+	d1.ok(&args);
+	for _ in 0..3 {
+		d1.ok(&["sync"]);
+	}
+	assert_eq!(d1.ok(&["balance"])["held"], lost["held"], "restored whole after the floor rose");
+	assert_eq!(coin_of(&d1, &boards[0])["state"], "spent", "given up under the wallet's own forfeit, served and kept");
+	assert_eq!(honest.count("/v1/forfeit_leaves") + honest.count("/v1/decline_participation"), 0, "nothing signed");
+	// Restored through an operator that serves neither the forfeit nor the
+	// released batch leaf in `leaf_data` (so the leaf must be taken from the
+	// published tree on sync).
+	let proxy = Proxy::start(&r.url());
+	proxy.rewrite(Some(Arc::new(|path: &str, _: &Value, status: u16, v: &mut Value| {
+		if path == "/v1/leaf_data" && status == 200 {
+			if let Some(leaves) = v["leaves"].as_array_mut() {
+				leaves.retain(|l| l["kind"].as_str() != Some("batch"));
+				for l in leaves.iter_mut() {
+					for g in l["given"].as_array_mut().into_iter().flatten() {
+						if g["participation"].is_object() {
+							g["participation"]["forfeits"] = json!([]);
+						}
+					}
+				}
+			}
+		}
+		None
+	})));
+	let d = Arca::new("F11D2");
+	let mut args = create_args(&proxy.url, &node);
+	args.extend(["--mnemonic", mnemonic.trim()]);
+	d.ok(&args);
+	let mut taken = None;
+	for _ in 0..4 {
+		let s = d.ok(&["sync"]);
+		if let Some(p) = s["participations"].as_array().into_iter().flatten().find(|p| p["unsigned"].is_array()) {
+			taken = Some(p.clone());
+			break;
+		}
+	}
+	let p = taken.unwrap_or_else(|| panic!("the leaf not taken unsigned: {}", d.ok(&["participations"])));
+	println!("F11D taken unsigned: {}", p);
+	assert_eq!(p["state"], "released");
+	assert_eq!(p["round"], round.txid().to_string());
+	assert!(p["unsigned"][0].as_str().unwrap().contains("keeps less than 3 times"), "{}", p);
+	assert_eq!(proxy.count("/v1/forfeit_leaves"), 0, "no forfeit signed");
+	assert_eq!(proxy.count("/v1/release_leaves"), 0, "no release signed");
+	assert_eq!(proxy.count("/v1/decline_participation"), 0, "a final round's leaf is taken, not declined");
+	let old = coin_of(&d, &boards[0]);
+	assert_eq!(old["state"], "handed", "{}", old);
+	let new = p["new_leaves"][0]["leaf_id"].as_str().unwrap();
+	assert_eq!(coin_of(&d, new)["state"], "live");
+	assert_eq!(d.ok(&["balance"])["held"], lost["held"], "the restored balance is the lost wallet's, each coin counted once");
+	// The coin given up stays exitable.
+	let q = d.ok(&["exit", &boards[0], "--quote"]);
+	println!("F11D the handed coin's exit: {}", q);
+	for w in [&c, &d1, &d] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
+}
+
+/// F11D's take, from an operator whose info publishes no
+/// `participations.decline` (one built before declines: the testnet's): the
+/// leaf is still taken unsigned, nothing is forfeited, released or declined,
+/// and the balance is the lost wallet's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_released_leaf_is_taken_unsigned_from_an_operator_without_declines() {
+	let mut r = Running::start().await;
+	let x = r.x;
+	let c = Arca::new("F11V");
+	let url = r.url();
+	let boards = boarded(&mut r, &c, &url, &[(x, 2_000_000)]).await;
+	c.ok(&["participate", "--leaf", &boards[0]]);
+	final_round(&r).await;
+	c.ok(&["sync"]);
+	let lost = c.ok(&["balance"]);
+	common::node::list_fee_asset(&r.rt, x, 40_000_000);
+	let mnemonic = std::fs::read_to_string(c.dir.join("mnemonic")).unwrap();
+	let node = r.node_url();
+	let proxy = Proxy::start(&r.url());
+	proxy.rewrite(Some(Arc::new(|path: &str, _: &Value, status: u16, v: &mut Value| {
+		if path == "/v1/info" && status == 200 {
+			if let Some(p) = v["participations"].as_object_mut() {
+				p.remove("decline");
+			}
+		}
+		if path == "/v1/leaf_data" && status == 200 {
+			if let Some(leaves) = v["leaves"].as_array_mut() {
+				leaves.retain(|l| l["kind"].as_str() != Some("batch"));
+				for l in leaves.iter_mut() {
+					for g in l["given"].as_array_mut().into_iter().flatten() {
+						if g["participation"].is_object() {
+							g["participation"]["forfeits"] = json!([]);
+						}
+					}
+				}
+			}
+		}
+		None
+	})));
+	let d = Arca::new("F11V2");
+	let mut args = create_args(&proxy.url, &node);
+	args.extend(["--mnemonic", mnemonic.trim()]);
+	d.ok(&args);
+	let mut taken = None;
+	for _ in 0..4 {
+		let s = d.ok(&["sync"]);
+		if let Some(p) = s["participations"].as_array().into_iter().flatten().find(|p| p["unsigned"].is_array()) {
+			taken = Some(p.clone());
+			break;
+		}
+	}
+	common::node::list_fee_asset(&r.rt, x, 100_000_000);
+	println!("F11V taken: {:?} | forfeit_leaves {} release_leaves {} decline {} | old {} | balance {} (lost {})",
+		taken.as_ref().map(|p| p["state"].clone()), proxy.count("/v1/forfeit_leaves"), proxy.count("/v1/release_leaves"),
+		proxy.count("/v1/decline_participation"), coin_of(&d, &boards[0])["state"], d.ok(&["balance"])["held"], lost["held"]);
+	assert!(taken.is_some_and(|p| p["state"] == "released"), "the leaf taken unsigned");
+	assert_eq!(proxy.count("/v1/forfeit_leaves") + proxy.count("/v1/release_leaves") + proxy.count("/v1/decline_participation"), 0,
+		"nothing signed or declined");
+	assert_eq!(coin_of(&d, &boards[0])["state"], "handed");
+	assert_eq!(d.ok(&["balance"])["held"], lost["held"]);
+	for w in [&c, &d] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
+}
+
+/// A coin held `handed` whose round is then lost for good. The wallet's
+/// leaf L0 is refreshed in round R, final; restored through an operator that
+/// serves no forfeit of L0's, after the node's floor in X rose two and a
+/// half times, the wallet takes R's leaf unsigned and holds L0 `handed`.
+/// Then R goes out of the chain and X takes its input, buried. L0 is given
+/// up to the participation's next run again, as any coin of a lost round,
+/// and, the wallet away until a day past R's leaf's exit date, comes home
+/// on the chain: it is not left `handed`, counted nowhere.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handed_coin_whose_round_is_lost_comes_home() {
+	let mut r = Running::start().await;
+	let x = r.x;
+	let c = Arca::new("HL");
+	let (leaf0, leaf_r, rtx, p_r) = round_of_its_own(&mut r, &c).await;
+	common::node::list_fee_asset(&r.rt, x, 40_000_000);
+	let mnemonic = std::fs::read_to_string(c.dir.join("mnemonic")).unwrap();
+	let node = r.node_url();
+	let proxy = Proxy::start(&r.url());
+	let l0 = leaf0.clone();
+	proxy.rewrite(Some(Arc::new(move |path: &str, _: &Value, status: u16, v: &mut Value| {
+		if path == "/v1/leaf_data" && status == 200 {
+			for l in v["leaves"].as_array_mut().into_iter().flatten() {
+				if l["leaf_id"].as_str() != Some(l0.as_str()) {
+					continue;
+				}
+				for g in l["given"].as_array_mut().into_iter().flatten() {
+					if g["participation"].is_object() {
+						g["participation"]["forfeits"] = json!([]);
+					}
+				}
+			}
+		}
+		None
+	})));
+	let d = Arca::new("HL2");
+	let mut args = create_args(&proxy.url, &node);
+	args.extend(["--mnemonic", mnemonic.trim()]);
+	d.ok(&args);
+	for _ in 0..4 {
+		d.ok(&["sync"]);
+		if coin_of(&d, &leaf0)["state"] == "handed" {
+			break;
+		}
+	}
+	common::node::list_fee_asset(&r.rt, x, 100_000_000);
+	println!("HL restored: L0 {} | R's leaf {} | balance {}", coin_of(&d, &leaf0)["state"], coin_of(&d, &leaf_r)["state"], d.ok(&["balance"])["held"]);
+	assert_eq!(coin_of(&d, &leaf0)["state"], "handed", "R's leaf taken without a forfeit of L0's");
+	assert_eq!(coin_of(&d, &leaf_r)["state"], "live");
+	let by = d57_latest_exit_by(&d, std::slice::from_ref(&leaf_r));
+	round_out(&mut r, &rtx, p_r).await;
+	let s = sync_of(&d);
+	let (lr, l0) = (coin_of(&d, &leaf_r), coin_of(&d, &leaf0));
+	println!("HL R {} lost for good: participations {} | R's leaf {} | L0 {} | {}", rtx.txid(), s["participations"], lr["state"], l0["state"],
+		l0["note"]);
+	assert_ne!(l0["state"], "handed", "L0 is given up to the next run again: {}", l0);
+	// Away until a day past R's leaf's exit date, as a wallet whose round
+	// was lost for good brings the coin it gave up home.
+	d57_to(&r, by + 86_400).await;
+	let state = home_of(&r, &d, &leaf0, 24).await;
+	println!("HL in the end: L0 {} ({}) | balance on the chain {}", state, coin_of(&d, &leaf0)["note"], d.ok(&["balance"])["sequentia_onchain"]);
+	assert_eq!(state, "exited", "the coin given up for a lost round comes home");
+	let _ = std::fs::remove_dir_all(&c.dir);
+	let _ = std::fs::remove_dir_all(&d.dir);
+}
+
+/// A wallet of F11 boarded in Y with its fee in X, its refresh asked while
+/// the node does not take Y: the round builds Y's tree with one-atom reserves.
+async fn reserve_case_board(r: &mut Running, c: &Arca, url: &str) -> String {
+	let (x, y) = (r.x, r.y);
+	c.ok(&create_args(url, &r.node_url()));
 	for (a, v) in [(y, 5_000_000), (x, 1_000_000)] {
 		let s = script(&c.ok(&["address"]));
 		r.pay_to(s, a, v);
@@ -1694,25 +2022,9 @@ async fn a_tree_whose_reserves_cannot_pay_its_exit_is_refused() {
 	c.ok(&["sync"]);
 	let p = c.ok(&["participate", "--leaf", &board]);
 	let p = &p["participations"][0];
-	println!("F11 participate in Y, which the node does not take for fees: {}", p["exit_needs_fee_coin"]);
+	println!("participate in Y, which the node does not take for fees: {}", p["exit_needs_fee_coin"]);
 	assert_eq!(p["exit_needs_fee_coin"]["assets"], json!([y.to_string()]), "stated before the coin is given up: {}", p);
-	let round = final_round(&r).await;
-	println!("F11 round {} built while Y is not taken for fees", round.txid());
-	// The wallet's node now takes Y for fees.
-	common::node::list_fee_asset(&r.rt, y, 100_000_000);
-	let s = c.ok(&["sync"]);
-	let why = s["participations"][0]["refused"].as_str().unwrap_or_else(|| panic!("not refused: {}", s)).to_string();
-	println!("F11 one-atom reserves in an asset the node takes for fees: REFUSED: {}", why);
-	assert!(why.contains("reserve of 1"), "{}", why);
-	assert_eq!(coin_of(&c, &board)["state"], "given", "no forfeit was signed");
-	// The node no longer takes Y: one atom is the rule there.
-	set_fee_rates(&r, &[(x, 100_000_000)]);
-	let s = c.ok(&["sync"]);
-	let done = &s["participations"][0];
-	println!("F11 the same tree where the node does not take Y: {}", done["exit_needs_fee_coin"]);
-	assert_eq!(done["state"], "released", "{}", s);
-	assert_eq!(done["exit_needs_fee_coin"]["assets"], json!([y.to_string()]), "{}", s);
-	let _ = std::fs::remove_dir_all(&c.dir);
+	board
 }
 
 /// D51. A swap's taker sees the dates of the coins it would get before it
@@ -2105,6 +2417,8 @@ async fn a_refund_replaced_by_the_operators_claim_leaves_the_wallet_its_new_leaf
 	let mut r = Running::start().await;
 	let proxy = Proxy::start(&r.url());
 	let c = Arca::new("P2claim");
+	// Read while the operator answers: the test stops it.
+	let depth = r.anchor_depth();
 	let (board, pid, forfeit_txid, atom_txid, preimage) = forfeit_left_unclaimed(&mut r, &proxy, &c).await;
 	let (units, cvout, margin, unlock) = stored_status(&r, &pid);
 
@@ -2149,19 +2463,25 @@ async fn a_refund_replaced_by_the_operators_claim_leaves_the_wallet_its_new_leaf
 	println!("P2 the operator's claim {} replaced the refund and confirmed", claim.txid());
 
 	// The wallet reads the preimage from the claim at once, and holds the
-	// new leaf; the forfeit is followed until the claim is final.
+	// new leaf; the forfeit is followed until the claim is final. At anchor
+	// depth 0 the claim's block, certified, is final at once.
 	let s = c.ok(&["sync"]);
 	let f = s["forfeits"].as_array().unwrap().iter().find(|f| f["leaf_id"] == board.as_str()).cloned()
 		.unwrap_or_else(|| panic!("the forfeit is followed: {}", s));
-	println!("P2 the claim in a block, not yet final: {}", f);
-	assert_eq!(f["state"], "claiming", "{}", f);
 	let leaf = f["new_leaves"][0]["leaf_id"].as_str().unwrap().to_string();
-	r.bury().await;
-	let s = c.ok(&["sync"]);
-	let f = s["forfeits"].as_array().unwrap().iter().find(|f| f["leaf_id"] == board.as_str()).cloned()
-		.unwrap_or_else(|| panic!("the forfeit is followed until final: {}", s));
-	println!("P2 the claim final: {}", f);
-	assert_eq!(f["state"], "claimed", "{}", f);
+	if depth > 0 {
+		println!("P2 the claim in a block, not yet final: {}", f);
+		assert_eq!(f["state"], "claiming", "{}", f);
+		r.bury().await;
+		let s = c.ok(&["sync"]);
+		let f = s["forfeits"].as_array().unwrap().iter().find(|f| f["leaf_id"] == board.as_str()).cloned()
+			.unwrap_or_else(|| panic!("the forfeit is followed until final: {}", s));
+		println!("P2 the claim final: {}", f);
+		assert_eq!(f["state"], "claimed", "{}", f);
+	} else {
+		println!("P2 the claim in a block, final at anchor depth 0: {}", f);
+		assert_eq!(f["state"], "claimed", "{}", f);
+	}
 	c.ok(&["sync"]);
 	println!("P2 RESULT: the coin given up is {}, the new leaf {} is {}", coin_of(&c, &board)["state"], leaf, coin_of(&c, &leaf)["state"]);
 	assert_eq!(coin_of(&c, &board)["state"], "spent", "the coin given up is the operator's: {}", coin_of(&c, &board));
@@ -2177,6 +2497,8 @@ async fn a_refund_decides_the_coin_only_once_it_is_final() {
 	let mut r = Running::start().await;
 	let proxy = Proxy::start(&r.url());
 	let c = Arca::new("P2refund");
+	// Read while the operator answers: the test stops it.
+	let depth = r.anchor_depth();
 	let (board, _, _, _, _) = forfeit_left_unclaimed(&mut r, &proxy, &c).await;
 	let s = c.ok(&["sync"]);
 	let f = s["forfeits"].as_array().unwrap().iter().find(|f| f["leaf_id"] == board.as_str()).cloned().unwrap();
@@ -2185,13 +2507,16 @@ async fn a_refund_decides_the_coin_only_once_it_is_final() {
 	r.produce().await;
 	assert!(confirmations(&r, &refund) >= 1);
 	let s = c.ok(&["sync"]);
-	let f = s["forfeits"].as_array().unwrap().iter().find(|f| f["leaf_id"] == board.as_str()).cloned().unwrap();
-	println!("P2 the refund in a block, not yet final: {} (coin {})", f["state"], coin_of(&c, &board)["state"]);
-	assert_eq!(f["state"], "refunding", "{}", f);
-	assert_eq!(coin_of(&c, &board)["state"], "forfeited");
-	r.bury().await;
-	let s = c.ok(&["sync"]);
-	let f = s["forfeits"].as_array().unwrap().iter().find(|f| f["leaf_id"] == board.as_str()).cloned().unwrap();
+	let mut f = s["forfeits"].as_array().unwrap().iter().find(|f| f["leaf_id"] == board.as_str()).cloned().unwrap();
+	// At anchor depth 0 the refund's block, certified, is final at once.
+	if depth > 0 {
+		println!("P2 the refund in a block, not yet final: {} (coin {})", f["state"], coin_of(&c, &board)["state"]);
+		assert_eq!(f["state"], "refunding", "{}", f);
+		assert_eq!(coin_of(&c, &board)["state"], "forfeited");
+		r.bury().await;
+		let s = c.ok(&["sync"]);
+		f = s["forfeits"].as_array().unwrap().iter().find(|f| f["leaf_id"] == board.as_str()).cloned().unwrap();
+	}
 	println!("P2 the refund final: {} (coin {})", f["state"], coin_of(&c, &board)["state"]);
 	assert_eq!(f["state"], "refunded", "{}", f);
 	assert_eq!(coin_of(&c, &board)["state"], "exited");
@@ -3051,8 +3376,11 @@ async fn a_second_spend_before_any_witness_is_answered_by_the_receivers_next_syn
 	let (ok, v) = m.run(&["exit", &got_m]);
 	println!("W2 M's exit again: ok={} {}", ok, v);
 	assert!(!(ok && v["state"] == "waiting"), "the second spend's coin does not reach the chain: {}", v);
-	assert!(v["error"]["message"].as_str().unwrap_or("").contains(&format!("co-signed another spend of coin {}", c_a)),
-		"the refusal names the coin paid twice: {}", v);
+	// While P2's leaf on the chain is not yet final, the refusal names the
+	// coin paid twice; at anchor depth 0 it is final at once, and M's coin is
+	// lost already.
+	let why = if r.anchor_depth() > 0 { format!("co-signed another spend of coin {}", c_a) } else { format!("coin {} is lost", got_m) };
+	assert!(v["error"]["message"].as_str().unwrap_or("").contains(&why), "the refusal says {}: {}", why, v);
 	let _ = (&a, &mut r);
 	for w in [&a, &a_old, &b, &m, &d] {
 		let _ = std::fs::remove_dir_all(&w.dir);
@@ -6094,7 +6422,8 @@ async fn d58_a_coin_read_after_its_batch_was_swept_is_refused_once_the_sweep_is_
 		let bal = b.ok(&["balance"]);
 		println!("{}: B's coin of 600000: {:?} | B's balance: arca {}", tag, got.iter().map(|c| format!("{} {}", c["state"], c["note"])).collect::<Vec<_>>(),
 			bal["arca"]);
-		if final_first {
+		// At anchor depth 0 the sweep's block, certified, is final at once.
+		if final_first || r.anchor_depth() == 0 {
 			let refused = s["mailbox"]["refused"].to_string();
 			assert!(s["mailbox"]["accepted"].as_array().is_none_or(|a| a.is_empty()), "the coin is refused: {}", s["mailbox"]);
 			assert!(refused.contains("its path is gone") && refused.contains(&sweep.to_string()), "naming the sweep: {}", refused);
@@ -7690,4 +8019,103 @@ async fn pv1_fix_a_coin_whose_path_a_final_spend_cut_is_refused() {
 	let again = l.p.ok(&["mailbox"]);
 	assert_eq!(again["waiting"], json!([]), "{}", again);
 	cleanup(&l);
+}
+
+/// The operator is put back to a copy of its database and its signer's
+/// record while the answer to A's read of a published tree is on its way: the
+/// witness A takes anew for its forfeits finds the rollback, and no forfeit
+/// leaves. The witness A took as that sync started had succeeded and still
+/// stands by its age when the next sync runs, on the same wallet kept open;
+/// that sync must say the rollback all the same, and take on the chain the
+/// coin a transfer recorded after the copy made. (The case bites while the
+/// restore takes less than the time a witness stands; the time from the
+/// first sync's start to the second's is printed.)
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_found_at_a_hand_over_is_acted_on_by_the_next_sync() {
+	let mut r = Running::start_with(|c, _, _| {
+		c.batches.no_sweep = true;
+		c.batches.delegated_reclaim = true;
+		c.batches.holder_batches = Some(0);
+	}).await;
+	let x = r.x;
+	r.fund_server(x, 100_000_000).await;
+	let url = r.url();
+	let p = Proxy::start(&url);
+	let (a, d) = (Arca::new("hand-over rollback A"), Arca::new("hand-over rollback D"));
+	boarded(&mut r, &a, &p.url, &[(x, 2_000_000)]).await;
+	boarded(&mut r, &d, &url, &[(x, 3_000_000)]).await;
+	let board = a.ok(&["boards"])[0]["leaf_id"].as_str().unwrap().to_string();
+	let backup = Backup::take(&mut r).await;
+	// A transfer after the copy: a head of the record, signed, that the
+	// restore loses, and a coin the rollback takes on the chain.
+	let request = a.ok(&["receive"])["request"].as_str().unwrap().to_string();
+	let paid = d.ok(&["send", &request, "--amount", "300000", "--asset", &x.to_string()]);
+	let d_change = paid["transfer"]["kept"][0]["leaf_id"].as_str().unwrap().to_string();
+	let transfer = a.ok(&["mailbox"])["accepted"][0]["leaf_id"].as_str().unwrap().to_string();
+	for (w, leaf) in [(&a, &board), (&d, &d_change)] {
+		w.ok(&["participate", "--leaf", leaf]);
+	}
+	let (built, failed) = r.server.rounds.run_rounds().await.unwrap();
+	assert_eq!(built.len(), 1);
+	assert!(failed.is_empty());
+	assert!(built[0].broadcast.starts_with("held"), "{}", built[0].broadcast);
+	let before = p.calls().len();
+	// The first answer to a read of the tree waits in the proxy until the
+	// operator is restored.
+	let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+	let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+	let (held, once) = (gate.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+	p.rewrite(Some(Arc::new(move |path, _, _, _| {
+		if path == "/v1/tree" && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+			seen_tx.send(()).unwrap();
+			let (lock, cv) = &*held;
+			let mut open = lock.lock().unwrap();
+			while !*open {
+				open = cv.wait(open).unwrap();
+			}
+		}
+		None
+	})));
+	let dir = a.dir.clone();
+	let q = p.clone();
+	let syncing = std::thread::spawn(move || {
+		let mut w = bark::arca::Wallet::open(&dir).expect("open the wallet");
+		let started = std::time::Instant::now();
+		let first = bark::arca::command::run(&mut w, "sync", &json!({})).expect("the first sync answers")["result"].clone();
+		let (between, gap) = (q.calls().len(), started.elapsed());
+		let second = bark::arca::command::run(&mut w, "sync", &json!({})).expect("the second sync answers")["result"].clone();
+		(first, second, between, gap)
+	});
+	tokio::task::block_in_place(|| seen_rx.recv()).expect("the tree's answer arrived");
+	backup.restore(&mut r).await;
+	{
+		let (lock, cv) = &*gate;
+		*lock.lock().unwrap() = true;
+		cv.notify_all();
+	}
+	let (first, second, between, gap) = tokio::task::block_in_place(|| syncing.join()).expect("the wallet's thread");
+	p.rewrite(None);
+	let paths = |from: usize, to: usize| p.calls()[from..to].iter().map(|(path, _, status, _)| (path.clone(), *status)).collect::<Vec<_>>();
+	let (calls, later) = (paths(before, between), paths(between, p.calls().len()));
+	let coin = coin_of(&a, &transfer);
+	println!("rollback at a hand-over: the first sync's calls {:?}; held {}", calls, first["held"]);
+	println!("rollback at a hand-over: the second sync {} ms after the first began; its calls {:?}; witness {}; the transfer's coin {} is {}: {}",
+		gap.as_millis(), later, second["witness"], transfer, coin["state"], coin["note"]);
+	assert!(!calls.iter().chain(&later).any(|(path, _)| path == "/v1/forfeit_leaves"), "a forfeit left after the rollback: {:?} {:?}",
+		calls, later);
+	// The rollback was found by the forfeits' own witness, after the tree.
+	let tree = calls.iter().position(|(path, _)| path == "/v1/tree").expect("the tree was read");
+	assert!(calls[tree + 1..].iter().any(|(path, _)| path == "/v1/witness"), "a witness was asked anew after the tree: {:?}", calls);
+	assert!(first["held"][0]["refused"].as_str().is_some_and(|e| e.contains("rolled back or replaced past entry")), "{}", first["held"]);
+	assert!(first["witness"]["rolled_back"].is_null(), "the first sync's own witness had succeeded: {}", first["witness"]);
+	// The next sync, on a wallet that still holds that witness.
+	assert_eq!(second["witness"]["rolled_back"]["at"].as_u64(), Some(backup.entries),
+		"the next sync does not say the rollback its wallet found: {}", second["witness"]);
+	let exits = second["witness"]["exits"].as_array().cloned().unwrap_or_default();
+	assert!(exits.iter().any(|e| e["leaf_id"] == transfer.as_str() && e["exit"].is_object()),
+		"the next sync does not take the later transfer's coin on the chain: {}", second["witness"]);
+	assert_eq!(coin["state"], "exiting", "{}", coin);
+	for w in [&a, &d] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
 }

@@ -203,6 +203,79 @@ overestimates the cost of the server's recursive lineage walks by hundreds of
 times and would compile them on every call, which takes several times as long
 as the query itself.
 
+The server's tasks and requests share a pool of connections
+(`[database_pool]`: 32 connections by default). A task holds one connection at
+a time and waits for one at most `wait_seconds` (10 by default); a request
+whose wait runs out is answered `busy` (503, with `Retry-After: 2`), which the
+wallet library sends once more after that wait before it reports the server
+busy in words. Every statement runs within `statement_timeout_seconds` (30 by
+default, 0 for no limit; PostgreSQL's `statement_timeout`): one that runs
+longer is cancelled, its caller gets the error, and its transaction is rolled
+back whole, as every operation that changes more than one row runs in one
+transaction. The server's log names it (`database: a statement was cancelled
+at store/pool.rs:125: ERROR 57014: canceling statement due to statement
+timeout`: the place in the store that ran it), and `database_pool` counts it
+(`statements_cancelled`), so a statement that grows with the operator's
+history is known by name the first time it reaches the limit. Migrations run
+without the limit, and so does the rewrite the server makes when it starts on
+a restored database (every served leaf's cursor, over whole tables), which
+must not be cut off on the day the server has to start. The limit ends a
+statement that runs; it never ends a COMMIT's wait for a synchronous
+standby. The slowest reads the server makes take a few seconds on a store of
+some 50,000 batch leaves (the in-flight reads of a round's cap, the pool's
+flow), well within it.
+
+The wallets' mailbox reads (`mailbox_read`, `mailbox_reads`) draw from
+connections of their own, `mailbox_reads` of them beside the pool (4 by
+default; 0 reads mailboxes from the pool). Wallets poll their mailboxes, and
+most reads find nothing: each is one indexed statement, answered in a
+millisecond or two, plus one more for the keepers' acknowledgements of the
+heads the coins it serves carry, on the same connection. In the pool a read
+waited behind every round, transfer and task holding a connection, and the
+pool hands a connection coming free to whichever task asks first, not to the
+one that waited longest, so under load a read could wait out the whole
+`wait_seconds` and be answered `busy`, to be answered only when the wallet
+asked again: the reads of 10.4 to 12.8 s on the public testnet in arca#690,
+with several wallets and the trade checks at once, match that wait and a
+second ask. The server holds at most `size` plus `mailbox_reads` connections.
+
+A connection can come back to the pool with a statement still running on it:
+when the task that sent it is dropped halfway, as an HTTP handler is when its
+client closes the connection, PostgreSQL goes on running the statement, and
+whatever is sent next on that connection waits behind it. Before the pool
+hands a connection out it asks it an empty statement, and a connection that
+does not answer within a second is set aside, out of the pool, until
+PostgreSQL answers on it (its statement has ended), and closed then; the
+task takes another. So one abandoned statement costs the next task a second,
+never every task that draws that connection until the statement ends.
+
+The server never cancels the statement left running. It may be a COMMIT
+waiting for the synchronous standby that keeps every commit off the machine
+(above), and a cancel sent to a backend in that wait ends the wait, not the
+transaction: PostgreSQL answers that the transaction "has already committed
+locally, but might not have been replicated to the standby", and the server
+would go on from a commit its backup never got. Left alone, a COMMIT is done
+when the standby holds it, and any other statement ends at the statement
+limit. A connection set aside keeps its place of the pool's `size`: the pool
+and what is set aside never hold more connections than that, so a standby
+that stalls while clients give up cannot use up the cluster's connections;
+with every connection set aside, requests are refused `busy` until a
+statement ends.
+`GET chain` reports the pool (`database_pool`): its settings, the connections
+open and idle, and since the start how many tasks asked for a connection
+(`gets`), waited for one (`waited`, `wait_ms_total`), were refused one
+(`timed_out`, each a `busy` answer or a task's pass failed), how many
+connections were taken out of the pool with a statement abandoned on them
+(`closed_stuck`) and how many of them still wait for it to end (`set_aside`),
+how many were found broken (`closed_broken`), and how many statements
+PostgreSQL cancelled (`statements_cancelled`). `timed_out` above zero means
+the pool was full for a whole wait; `waited` climbing toward `gets` says it
+is getting there; `set_aside` standing above zero says statements are stuck
+(a stalled standby, a lock held); `statements_cancelled` rising says a
+statement has reached the limit, and the log says which. Its `mailbox_reads`
+counts the connections kept for mailbox reads the same way (absent when there
+are none): its `timed_out` above zero means mailbox reads were refused `busy`.
+
 ## Finality
 
 The server never counts confirmations. One component, the finality service
@@ -217,19 +290,35 @@ something in the server relies on:
 | settled | in a certified block, its anchor buried fewer Bitcoin blocks than the rule |
 | final | certified, and its anchor buried `anchor_depth` Bitcoin blocks |
 
-`anchor_depth` is the `[finality]` setting, 2 by default; the public testnet's
-operator runs at 0, where a block is final once it is certified while the node
-reports its tip's anchor as `ok`. `info` publishes it (`finality`), and the
-wallet judges finality by the depth its operator publishes, never below 2 on
-the main chain. At any depth a Bitcoin reorganisation of the anchored block
+`anchor_depth` is the `[finality]` setting, 0 by default: a block is final
+once it is certified while the node reports its tip's anchor as `ok`. An
+operator may set a deeper depth for its own protection: it then credits a
+board only once that many Bitcoin blocks bury the board's anchor, so a Bitcoin
+reorganisation cannot take a board away after its coin was spent off the
+chain; the people who use it wait about ten minutes more per Bitcoin block
+before a coin they boarded or received in a round can be spent. `info`
+publishes it (`finality`), and the wallet judges finality by the depth its
+operator publishes, on every chain. At any depth a Bitcoin reorganisation of the anchored block
 takes the block, and every round built on it, out of the chain: the service
 disconnects it as below, and the rounds return or are run again.
 
-A block counts as certified when the node reports the committee's certificate
-for it or for any block above it. The anchor's burial is the anchor height of
-the tip less the anchor height of the block, as SeqLN counts it, so many
-Sequentia blocks on one Bitcoin block bury nothing. Nothing becomes final
-while the node reports its tip's anchor as anything but `ok`.
+For a header with `posfinal`, certification requires that block's own
+final proof, a standing anchor, no unresolved conflict, an operational
+chain, and an integer `anchordepth` of at least 1. The service checks the
+header at each decision, since a conflict can change the answer even at a
+fixed tip. For a legacy header, a committee
+certificate on it or a later legacy block suffices. If neither has one, the
+service checks the first explicit descendant's live verdict. It never stores
+that verdict as a certificate.
+
+Burial is the tip's anchor height less the block's anchor height. A reported
+`anchordepth` caps that count. On explicit headers a missing, malformed,
+zero or negative depth prevents certification and release, including release
+of a legacy block that requires the first explicit descendant's proof.
+A reported depth of 1 means the anchor is at the Bitcoin tip, with zero
+additional blocks above it.
+Nothing becomes final while the node reports its tip's anchor as anything
+but `ok`.
 
 Sequentia reorganises whenever its Bitcoin anchor does, with no depth limit,
 so the service disconnects, tip first, every block the node no longer holds,
@@ -252,7 +341,18 @@ or finality. A pass that fails, or panics, is logged and the next one runs. A
 pass that takes longer than ten seconds, or that starts three or more blocks
 behind the node, is logged at info.
 
-`GET /v1/chain` says where the service stands and what finality waits on: the
+`GET /v1/chain` says where the service stands and what finality waits on,
+answered from memory: what it reads of the database (the rounds waiting and
+the wallet's holdings, at most every 5 s; the pool's flow, at most every
+30 s, `[limits] chain_pool_seconds`) is read again in the background by one task, however many ask; only
+the first call after a start waits, and every call made meanwhile waits for
+that one read. A read that fails leaves the figures last read standing:
+`reads` gives each part's age in seconds (`rounds_waiting_age_seconds`,
+`holdings_age_seconds`, `pool_age_seconds`) and names the parts not read
+again (`failed`), and the failed read is tried again within 2 s. Figures are
+never shown empty for want of a read: until a part has been read once the
+call is refused, `busy` (503) when the database's pool was busy and
+`internal` (500) for any other failure. It says the
 height it has followed to and the node's, how long its last pass took and how
 long ago it ended, passes failing in a row, whether the node reports its tip's
 anchor as ok, the Bitcoin height the tip's anchor commits to and how long it
@@ -761,10 +861,18 @@ preimage the receiver hands over with its claim, a claim on the chain
 reveals, or anyone posts (`lightning_preimage`); failed, and co-signed back
 to its owner, when the receive is failed back. The node is never settled for
 such a payment, and nothing crosses its channels. `lightning_preimage`
-takes a preimage for a payment into the tree whose leaf is its owner's and
-whose time to claim is not over, from anyone who has it: the payment is
-`claimed` with it, its status serves it, and its owner can still claim the
-leaf.
+takes a valid preimage for a held payment into the tree whose time to claim
+is not over, from anyone who has it, whether its participation is `pending`,
+`issued`, or `released` (a `void` or `expired` participation is refused).
+While the participation is `pending` or `issued`, the operator stores the
+preimage privately without claiming or settling the payment and omits
+`preimage` from status responses; if the participation becomes `void` or
+`expired`, the payment is failed back without settling and the stored
+preimage is cleared. Once the participation is `released` within the claim deadline, the payment is
+`claimed` with the preimage, settled (or the internal send decided), its
+status serves `preimage`, and its owner can still claim the leaf; if the leaf
+is released only after its claim deadline, the early-posted preimage is dropped
+and the payment is failed back.
 
 A leaf's timeout is computed at the block interval the operator publishes:
 a chain running twice as fast would let a claim on the chain come after the
@@ -919,7 +1027,15 @@ part of the request's hash, so a request posted again with it or without it
 is the same transfer. Without one, the node the coin rests on comes back only
 at its batch's expiry. Every output is named, so no co-receiver (the payer's
 change, a swap's other side) can release the node alone (see Reclaim, under
-The watcher).
+The watcher). For every currently completable RECLAIM-D lowest node that a
+delegating input rests on, the server checks (under node-scoped locks and in
+the recording transaction) that co-signing the transfer keeps the node's
+consent tree within `RECLAIM_STEPS` (32) steps across all of its slots,
+reserving one extra step for each open or created `htlc-2` lock so its claim
+or refund fits, and refuses with `depth_limit` (422) when it would exceed the
+limit; a pure one-output ending of `htlc-2` lock(s) that creates no lock output
+is exempt from the step check, and a delegation added on an unsigned replay is
+checked against the same limit while already-recorded delegations are no-ops.
 
 The transfer is then recorded, inputs spent, before the operator key signs
 anything, so the server never signs a spend it has not durably recorded and
@@ -958,6 +1074,48 @@ Transfers are free.
 The same record of spends answers the question `release_leaves` asks before
 it takes an owner's release of a leaf's lowest node: whether the leaf has an
 open out-of-round reassignment (`Cosigner::check_release`).
+
+### Locks between two holders
+
+A transfer's output may be an `htlc-2` leaf (its `lock` terms: the payment
+hash, the timeout `T`, the payer's key for the lock and the payer's delay): a
+payer's coin locked to a payee, who holds it at once as any coin received out
+of round, claimed by the payee with the preimage or refunded to the payer from
+`T` (`arca_covenant::lock`, `crate::locks`). It is how a seller of an asset
+locks its side of a purchase paid in BTC on a Bitcoin ark, with no round
+between and nothing fronted by the operator. The operator co-signs a lock
+only when both endings stay within reach:
+
+- payee, payer and operator are three keys, and the payer's key owns no leaf
+  and refunds no other lock (`key_reused`);
+- the leaf carries no other template's terms, and its asset is not supervised;
+- both delays lie within the exit-delay bounds, the payer's at least the
+  payee's and eight units more, so that on the chain the payee's claim opens
+  before the payer's refund however late the leaf is unrolled;
+- `T` lies at least the payee's delay and an hour out (the payee can still
+  take the coin on the chain and claim it first) and at most fourteen days
+  out, and `T`, the payer's delay and an hour fit before the earliest expiry
+  of the batches the lock rests on;
+- the lock is at most `depth_limit − 1` reassignments from a round, so that
+  its claim and its refund can each follow it (`depth_limit`).
+
+It keeps each lock (`swap_lock`) and posts the lock's record to the payee's
+mailbox and to the payer's (the mailbox the lock's `payer_mailbox` names, its
+key for the lock when it names none), so a restore of either holder finds
+it. An input that gives a lock up names its ending
+(`lock`: `{"path": "claim", "preimage"}` or `{"path": "refund"}`), signed by
+that path's holder. The operator co-signs one ending: the claim, into a
+checkpoint of the payee's, only with a preimage that opens the hash and while
+the chain's median time is below `T` less ten minutes; the refund, into a
+checkpoint of the payer's, only from `T`. The lock is marked ended as the
+transfer ending it is recorded (a transfer dropped before it is signed opens
+it again), and the signer co-signs one spend under the lock's salt whatever
+the database says. Every refusal of these rules is `lock`. A lock goes into
+no round, take, plan, distribution or order. `lock_status` serves the locks
+under a hash and the preimage once the operator has it; `lock_preimage` takes
+the preimage from anyone. `info.locks` publishes the bounds
+(`max_seconds`, `claim_margin_seconds`, `unroll_seconds`), and
+`templates.list` names `htlc-2` when the operator co-signs locks.
 
 ## Participations
 
@@ -1084,6 +1242,31 @@ after a held round dropped unbroadcast (see Batches without a sweep) is
 withdrawn once that round can never return: it was never handed to the
 node, and a transaction spending one of its own coins is final. `info` says the operator
 takes withdrawals (`participations.withdraw`).
+
+### Declining a round
+
+A wallet that refuses the reserves of a new leaf its round gives it (they do
+not pay the leaf's way out at the wallet's floor now) cannot be satisfied by
+that round: its reserves stay as built. The owners of its coins take the
+participation out of the round with `decline_participation`: for each coin it
+gives up, in its order, the coin's owner key's BIP340 signature over
+`SHA256(T ‖ T ‖ genesis_hash ‖ S ‖ id ‖ round)`,
+`T = SHA256("Arca/participation-decline")`, `round` the round's txid in its
+internal byte order, so that the signature declines that round and no later
+one the participation runs in; the request carries the wallet's reason, which
+the server logs. A round held for its forfeits and not yet broadcast is
+dropped unbroadcast there and then, as when a participation's forfeits do not
+come within the window (see Batches without a sweep): the declined
+participation is void, its coins given back and, as for a participant whose
+forfeits do not come, run again only in a round of their own for a while, and
+every other participation of the round runs again in the round built next. In a round that went out and is
+final, the declined participation expires as it would at its forfeit deadline,
+its coins given back and its new leaves never credited, so long as no forfeit
+of it is recorded for that round; the round's other participations are not
+touched. A distribution, a plan's step, a participation not in that round now,
+and one with a forfeit recorded for it are not declined (`not_declined`); one
+already void or expired answers its status. `info` says the operator takes
+declines (`participations.decline`).
 
 ### Takes of on-chain orders
 
@@ -1503,7 +1686,7 @@ co-signed fill to the order's terms: the maker's credit at output 0, a `vtxo-1`
 leaf under the order's next credit key paying at least the price, and for a
 part fill the order resting again at output 1 under a new salt, holding the
 rest. An order fills at most four times along its lineage, one credit key a
-fill.
+fill; a refresh (below) starts a new lineage with four new credit keys.
 
 A maker asks a round for the leaf as for any leaf, its wanted leaf naming the
 template `order-3` and the order's terms (`order`: the asset it is paid in,
@@ -1538,7 +1721,13 @@ as in a transfer, for a leaf of what it takes and a leaf of its change
   resting, the taker's first leaf holds exactly what it takes and its second
   the change, a checkpoint and the fill each leave a margin that pays their
   fee as a transfer's does (the fill's in the asset paid), the depth limit
-  holds, and every signature verifies.
+  holds, and every signature verifies;
+- a fill that leaves part of the order resting leaves it at least one
+  reassignment short of the depth limit, so the maker can always cancel what
+  rests, which is one reassignment more: a part fill that would land the rest
+  at the limit is refused (`order`, naming the whole remainder),
+  and the whole remainder is still taken. `order_state` shows how deep the
+  order's coin is (`hops`) and whether only the whole is taken (`whole_only`).
 
 The fill is recorded, the order's coin spent by it and the taker's request
 kept with it, before anything is signed. The signer co-signs the taker's checkpoints and their pair over the
@@ -1555,13 +1744,52 @@ nothing from anyone, and the order's coin is not held until the taker returns.
 One the signer refuses (its record holds another spend of a coin) is dropped,
 its coins live again. While a fill is unsigned the order reads `filling`.
 
+A maker refreshes a resting order and keeps it by a participation that gives
+up the coin the order rests at (with any other coins that pay the round's fee)
+and wants an `order-3` leaf of the same order: the same landed terms (the
+asset it is paid in, the rate, the lot, the landed order's maker script hash,
+REFUND time and refund key) and the same value, under a new leaf key and four
+new credit keys. Once the round is final the maker publishes the new leaf as
+any order (`order_publish`); the server finds the participation that made it,
+and when that participation gave up exactly one coin an order rests at, of the
+same landed terms and value, and that coin is no longer live, the order goes
+on at the new leaf: the same id, the new leaf's record, credit keys, mailbox
+and record formats, its depth that of a round's leaf and four fills ahead of
+it. The participation's attestation by the old coin's key, over every leaf it
+wants, is the maker's consent; a coin a participation holds takes no fill, and
+a participation that never runs gives the coin back, the order resting where
+it was. While such a participation holds the order's coin, or has given it
+up and the new leaf is not yet published, the order reads `refreshing`. The
+server says it keeps an order through a refresh in its `info`
+(`fills.refresh_keeps_order`). A participation that gives up an order's coin
+for anything else (a plain refresh into a `vtxo` leaf) cancels the order. Which
+leaf continues which order is fixed when the participation is taken in,
+never at publication: the order coins it gives up (published orders or not)
+are paired with the `order-3` leaves it wants by position among those of the
+same landed terms and value, the j-th such coin with the j-th such leaf, and
+each pair whose coin a published order rests at is recorded. Publishing a
+leaf continues the order bound to it, or none; a leaf bound to no order is an
+order of its own, and an order whose leaf is never published stays as it is
+(`refreshing`, or `lost` should the round be lost).
+
+A round can leave the chain for good after the maker handed over its forfeit
+(an anchor rollback, and another transaction took the round's input). Its
+participation is then void, never run again, and the operator co-signs
+nothing more of the coin it gave up; a new coin already published is lost
+with the round. The order reads `lost`, and `order_state` names the coin
+whose exit brings its value home whole (`exit_coin`): the coin the refresh
+gave up, which lands as SeqDEX's order for the same terms.
+
 On a batch with RECLAIM-D a fill delegates like a transfer, into all of its
 outputs in order (the credit, the order resting again, the taker's leaves;
 `arca_covenant::Delegation::for_fill`). Each taker coin's delegation comes
 with the fill (`delegation_sig`, as in `cosign_transfer`), and a wrong one is
-refused (`bad_signature`) before anything is recorded. The order's coin
-delegates later, since its maker is away: once its wallet holds a coin the
-fill made, it reads the taker's leaves (`order_fill_delegation_terms`, naming
+refused (`bad_signature`) before anything is recorded. As in `cosign_transfer`,
+the server checks that co-signing the fill keeps every currently completable
+RECLAIM-D lowest node under the order coin and delegating taker coins within
+`RECLAIM_STEPS` (32) steps, refusing with `depth_limit` (422) otherwise. The
+order's coin delegates later, since its maker is away: once its wallet holds a
+coin the fill made, it reads the taker's leaves (`order_fill_delegation_terms`, naming
 the fill by its transfer id or by the order coin it spent), checks them against the fill's outputs in that coin's
 record, and posts the order key's signature (`order_fill_delegation`), which
 the server checks against the outputs it recorded (`bad_signature`;
@@ -1588,15 +1816,18 @@ credits it.
 
 A round carries one asset. Each asset the operator serves has rounds of its
 own and a pool of its own, the operator's wallet's coins of that asset,
-which fund its batches and nothing else. At each round interval (every
-`round_interval_seconds` while participations wait) the runner builds a
-round for each asset whose participations wait, each its own transaction:
+which fund its batches and nothing else. With `round_interval_seconds` above 0,
+the runner builds a round for each asset whose participations wait right after
+a new block becomes final, keeping at least `round_interval_seconds` between
+builds and falling back to a timer when no block becomes final, each asset its
+own transaction:
 one asset's round that cannot be built (its pool short, the node refusing
 it) holds back no other's. For an asset, it gathers that asset's pending
 participations whose earliest round time has come, checks each coin they give
 up again, and builds the asset's tree with `arca-covenant`'s builder: balanced at radix 4, every node gated, RECLAIM on
 the lowest nodes, each leaf behind its participation's hash-locked entry, the
-reserve at four times the node's floor in the batch asset. With
+reserve at four times the node's floor in the batch asset, that floor and
+multiple published with the tree (`reserve.fee_rate`). With
 `[batches] accumulator_exit_rate_ppm` set (the share of a batch's leaves, in
 millionths, the operator expects to leave on the chain on their own), a batch
 whose expected exits cost less from one output than through a tree is built
@@ -1698,9 +1929,20 @@ nothing. A participation whose forfeits have not come
 median time) is voided, its coins its owner's again; the round is dropped
 unbroadcast, killed on the chain by a spend of one of its own coins, and the
 participations that did hand theirs over run again in the next round. The
-signer is asked for its half of a forfeit only once the node holds the
-round, and the preimage goes out once the round is final, as for any
-participation. A participation that gives up no coin (a payment received
+signer is asked for its half of a forfeit only once its round meets its chain
+requirement: for a round whose every input is the operator wallet's own coin,
+once the node holds it in its mempool or a block (woken as the pass over the
+rounds hands the round to the node and as the node takes it at a later
+broadcast after refusing it); for a round with an input someone else can spend
+first (an order of a fill round, an issuer's mint limiter, which its cold
+key's arm signature spends), only once the round is final (woken when the round
+becomes final, and never while it is only in the mempool or an unfinalised
+block), since a participation whose forfeit the signer has co-signed is not
+run again when its round is lost. The minute's run covers any forfeit the
+signer was slow or away for. Completing unsigned forfeits wakes the rounds pass,
+and releases run on a wake without waiting behind building other assets' rounds.
+The preimage goes
+out once the round is final, as for any participation. A participation that gives up no coin (a payment received
 over Lightning, a repayment of a swept coin) has no forfeit to hand over: it
 runs in a round of its own, built first at each round interval, which goes
 out at the next pass over the rounds and never waits on a holder's forfeits,
@@ -2001,8 +2243,10 @@ without its witnesses (`round.tx`, its txid the round's, which nobody but the
 operator can broadcast); the wallet validates its new leaf against it and
 signs a forfeit of each coin it gave up, which `forfeit_leaves` takes before
 the round is broadcast, recording the owner's half only: the signer is asked
-for its half once the node holds the round, in its mempool or a block, so a
-round dropped unbroadcast leaves nothing in the signer's record. A take whose
+for its half only once the fill round is final, never while it is only in the
+mempool or an unfinalised block, so neither a round dropped unbroadcast nor one
+lost to an order race or shallow reorg before finality leaves anything in the
+signer's record. A take whose
 forfeits have not come `[fills] forfeit_window_seconds` (600 unless set) after
 its round was built, by the chain's median time, is voided, its coins given
 back; the round is dropped unbroadcast, its coins freed, and every take that
@@ -2157,8 +2401,9 @@ within a pass the rounds going out, the lost rounds, the rounds followed and
 the releases. At debug (`RUST_LOG=server::rounds=debug`) every such step is
 logged the same way, `rounds: took …`. The in-flight cap reads only the lowest nodes the coins of the
 participations at hand rest on, so a round's building does not grow with the
-operator's batches. Within one build of rounds it reads what is in flight
-once, and again only for an asset a round was built in since. The passes that
+operator's batches. Within one build of rounds it reads the slots in flight
+once, taking each asset's total from them, and once a round is recorded it
+reads again only the assets whose coins that round gave up, each alone. The passes that
 find a final round, board or nursery transaction no longer final read the
 recent blocks and, of the transactions in no block, only those a block's
 disconnection took out of the chain or that were written final while no
@@ -2535,8 +2780,10 @@ anyone, and leaves the server only inside a forfeit the operator publishes.
 An owner therefore never holds a forfeit it could publish itself. Then, in
 one database transaction, the participation is released and its new leaves
 credited; only then does the preimage go back. A forfeit left without the
-operator's half (the server stopped before the signer's answer was stored)
-is given it at start and every minute after; the signer signs again what it
+operator's half (the server stopped before the signer's answer was stored,
+or a held round's, waiting for the node to hold it) is given it at start, as
+a round held for its forfeits that spends only the operator's own coins
+goes to the node or is taken there, and every minute after; the signer signs again what it
 signed, and a forfeit is its owner's consent, so completing it takes
 nothing from anyone. The same request again gets
 the same preimage, whatever the chain has seen of the coins given up
@@ -2645,7 +2892,7 @@ one, nor for a reclaim before an owner under it has released.
 A whole pass reads a batch, for its expiry, its reclaims and its collection,
 only when something about it has changed. Triggers in the database log every
 such change against each batch it concerns, in the transaction that makes it,
-whichever code path writes it (`watch_touch`, schema version 49). A change is:
+whichever code path writes it (`watch_touch`, schema version 53). A change is:
 - a release, a delegation, a forfeit or a reclaimed leaf of one of its coins;
 - a coin on it given up, paid on, spent or recorded;
 - its round, or a participation on it, changing state;
@@ -2992,7 +3239,7 @@ canonical binary form. Every object refuses a field it does not know.
 
 | Call | Does |
 |---|---|
-| `GET info` | Answered from memory: what it reads from the node, the signer and the database (`floors`, `signer_record`, `bond`, `fundable`, `owed`, `in_flight`) is read again in the background once older than its period (2 s for `signer_record`, 5 s for `floors` and `owed`, 10 s for the rest), so a slow node, a busy disk or a long write makes those parts older, never the answer slower; only the first call after a start waits on them. `signer_record` is never below a head the server has handed out: such a head is shown as it went out, without acknowledgements, until the signer is asked again. The operator key, genesis hash, assets served in the configuration's order with their smallest leaf (`min_leaf`, in atoms, and `min_leaf_value` when it is set as a value), for an issuer-operated asset its mint limiter (`issuer`: the template, the token, its operator and cold keys, its allowance, window and recovery delay; see Issuer-operated assets), and their rate (`rate`: its source, the rate, its time and age, how long it is good for, whether it is stale, and why its last read failed), exit-delay bounds, depth limit, the finality rule, for a supervised asset its profile (`supervised`: the landing allowance; see Supervised assets), for an asset with channel leaves its capacity, credit window and total (`channels`; see Channel leaves), what a round can pay of each asset now (`fundable`, in atoms: what the operator's wallet can spend of it, or what an issuer-operated asset's mint limiter allows; read at most every 10 s, absent when it could not be read; a participation whose round would pay more waits until it can, so a wallet can skip a take or a refresh that would wait; less what is owed for swept coins), what is owed in each asset for coins the operator's sweeps took (`owed`: its `total` and `coins`, absent when nothing is; see Swept coins are repaid), each asset's in-flight cap and what is in flight (`in_flight_cap`, `in_flight`, read at most every 10 s, absent when no cap is set; see Rounds), the equivocation bond (`bond`, with the share of it the operator suggests as a counterparty's instant budget, `instant_budget_ppm`, and the instant limit it suggests a wallet keep, `instant_limit_value`; see The equivocation bond), what becomes of a swept coin (`swept`: `policy` `repaid`, `late_fee` `refresh`), the watchtowers a wallet that names none deposits its coins with (`watchtowers`, base URLs; see Coins are taken on the chain before the sweep), the template list and its version (every leaf template a round makes: `vtxo-1`, `vtxo-2`, `board-1`, `htlc-1`, `order-3`, `landing-1` (left out under `landing_2_only`), `landing-2`, and `channel-1` while an asset has channel leaves; an `order-2` leaf resting from before `order-3` is still filled, but no round makes one), whether the operator makes `landing-2` leaves only (`landing_2_only`; see Supervised assets), the fee schedule with its free window and the bounds on a transfer's margins (`margin_multiple`, `max_margin_multiple`) and the node's floor in each asset served (`floors`), a participation's exit deadline and forfeit deadline, whether the operator takes back a pending one (`withdraw`) and whether it reads a participation's `forfeits_before_broadcast` (`forfeits_before_broadcast`) and its `record_formats` (`record_formats`; see Batches without a sweep) and its `arriving` (`arriving`; see Rounds), a board's dates (`boards`: its service lifetime, exit deadline and last refresh time), the signer's record's latest entry, running hash and the signer's signature over them, with the keepers' acknowledgements of it (`signer_record`, absent while the signer does not answer or is stopped), the keepers' keys and how many must hold a head (`keepers`), the request limit, and how takes of on-chain orders are bounded (`fills`: `order_margin_seconds`, `block_seconds`, `forfeit_window_seconds`, and `round_interval_seconds`, the runner's interval, 0 when it builds rounds only when asked, from which a wallet with a take waiting times its wakes, and `round_pass_seconds`, the longest of the operator's latest passes over the rounds or builds of them plus a chain poll, which a release that comes due may wait on), how batches are built (`batches`: `no_sweep`, whether every refresh round builds batches without a sweep and is held for its forfeits, and `collect_after_seconds`, the service horizon of such a batch; see Batches without a sweep), and the most seconds from a participation's release to its offboard outputs' unlock being in a block (`offboards.unlock_within_seconds`, the block included; 0 when the watcher does not act on its own; see The watcher's Offboards) |
+| `GET info` | Answered from memory: what it reads from the node, the signer and the database (`floors`, `signer_record`, `bond`, `fundable`, `owed`, `in_flight`) is read again in the background once older than its period (2 s for `signer_record`, 5 s for `floors` and `owed`, 10 s for the rest), so a slow node, a busy disk or a long write makes those parts older, never the answer slower; only the first call after a start waits on them. `signer_record` is never below a head the server has handed out: such a head is shown as it went out, without acknowledgements, until the signer is asked again. The operator key, genesis hash, assets served in the configuration's order with their smallest leaf (`min_leaf`, in atoms, and `min_leaf_value` when it is set as a value), for an issuer-operated asset its mint limiter (`issuer`: the template, the token, its operator and cold keys, its allowance, window and recovery delay; see Issuer-operated assets), and their rate (`rate`: its source, the rate, its time and age, how long it is good for, whether it is stale, and why its last read failed), exit-delay bounds, depth limit, the finality rule, for a supervised asset its profile (`supervised`: the landing allowance; see Supervised assets), for an asset with channel leaves its capacity, credit window and total (`channels`; see Channel leaves), what a round can pay of each asset now (`fundable`, in atoms: what the operator's wallet can spend of it, or what an issuer-operated asset's mint limiter allows; read at most every 10 s, absent when it could not be read; a participation whose round would pay more waits until it can, so a wallet can skip a take or a refresh that would wait; less what is owed for swept coins), what is owed in each asset for coins the operator's sweeps took (`owed`: its `total` and `coins`, absent when nothing is; see Swept coins are repaid), each asset's in-flight cap and what is in flight (`in_flight_cap`, `in_flight`, read at most every 10 s, absent when no cap is set; see Rounds), the equivocation bond (`bond`, with the share of it the operator suggests as a counterparty's instant budget, `instant_budget_ppm`, and the instant limit it suggests a wallet keep, `instant_limit_value`; see The equivocation bond), what becomes of a swept coin (`swept`: `policy` `repaid`, `late_fee` `refresh`), the watchtowers a wallet that names none deposits its coins with (`watchtowers`, base URLs; see Coins are taken on the chain before the sweep), the template list and its version (every leaf template a round makes: `vtxo-1`, `vtxo-2`, `board-1`, `htlc-1`, `order-3`, `landing-1` (left out under `landing_2_only`), `landing-2`, and `channel-1` while an asset has channel leaves, and `htlc-2`, which a transfer makes rather than a round (see Locks between two holders); an `order-2` leaf resting from before `order-3` is still filled, but no round makes one), whether the operator makes `landing-2` leaves only (`landing_2_only`; see Supervised assets), the fee schedule with its free window and the bounds on a transfer's margins (`margin_multiple`, `max_margin_multiple`) and the node's floor in each asset served (`floors`), a participation's exit deadline and forfeit deadline, whether the operator takes back a pending one (`withdraw`) and takes one out of its round for the owners of its coins (`decline`), and whether it reads a participation's `forfeits_before_broadcast` (`forfeits_before_broadcast`) and its `record_formats` (`record_formats`; see Batches without a sweep) and its `arriving` (`arriving`; see Rounds), a board's dates (`boards`: its service lifetime, exit deadline and last refresh time), the signer's record's latest entry, running hash and the signer's signature over them, with the keepers' acknowledgements of it (`signer_record`, absent while the signer does not answer or is stopped), the keepers' keys and how many must hold a head (`keepers`), the request limit, and how takes of on-chain orders are bounded (`fills`: `order_margin_seconds`, `block_seconds`, `forfeit_window_seconds`, and `round_interval_seconds`, the minimum spacing between block-triggered rounds with a bounded fallback grace when no block becomes final, 0 when it builds rounds only when asked, from which a wallet with a take waiting times its wakes, and `round_pass_seconds`, the longest of the operator's latest passes over the rounds or builds of them plus a chain poll, which a release that comes due may wait on), how batches are built (`batches`: `no_sweep`, whether every refresh round builds batches without a sweep and is held for its forfeits, and `collect_after_seconds`, the service horizon of such a batch; see Batches without a sweep), and the most seconds from a participation's release to its offboard outputs' unlock being in a block (`offboards.unlock_within_seconds`, the block included; 0 when the watcher does not act on its own; see The watcher's Offboards), and the bounds on `htlc-2` locks (`locks`: `max_seconds`, `claim_margin_seconds`, `unroll_seconds`) |
 | `POST operator_nonce` | A fresh operator nonce, for a board, good for an hour by default |
 | `POST challenge` | A challenge to authenticate with, good for a short while, stored nowhere |
 | `POST register_board` | Registers a board record with its transaction |
@@ -3005,13 +3252,17 @@ canonical binary form. Every object refuses a field it does not know.
 | `POST lightning_send_release` | Takes the paid payment's sender's release of each of those nodes, naming that round |
 | `POST lightning_receive` | An invoice paid into the tree under the wallet's own payment hash (see Receiving into the tree), and the payment (`open`) |
 | `POST lightning_receive_status` | A payment into the tree by its payment hash: `open`, `accepted` with its participation and the leaf's timeout, `claimed` and whether the node has settled it, or `cancelled` with the reason |
+| `POST lock_status` | The `htlc-2` locks under a payment hash (`payment_hash`): each lock's leaf, payee, payer, timeout and state (`open`, `claimed`, `refunded`), and the preimage once the operator has it; `unknown_lock` (404) when it keeps none (see Locks between two holders) |
+| `POST lock_preimage` | Takes the preimage of a lock's hash from anyone (`payment_hash`, `preimage`), and answers as `lock_status` |
 | `POST lightning_receive_claim` | Takes the payment's preimage with the transfer of its leaf into a leaf of the owner's: settles the payment and co-signs the transfer, as `cosign_transfer` answers it (`cosigned`), with the payment (`receive`) |
 | `POST submit_participation` | Accepts a participation in a round |
 | `POST channel_update` | Co-signs a channel state its owner signed and, for a payment into another channel, signs the receiver's next note (see Channel leaves) |
 | `POST channel_state` | What the server holds of a channel, for its owner's key: its terms, latest signed state with both signatures, latest note, and whether anything waits for the signer |
 | `POST holding_back` | Of up to 64 coins (`leaf_ids`), each on a batch leaf or made from one by payments out of round, the ones that keep a lowest node's fronted value from coming back: the node can come back, something on it is given up or moved already, and every coin it still waits on (down RECLAIM-D's delegations, each coin nothing has spent) is among the coins asked after or is another holder's at hand (asked after in a read proving its holder's keys, or given up in a participation, within ten minutes; see Rounds). Each with what the nodes it is named for hold beyond those coins (`back`, atoms). Up to 64 keys (`keys`), each proven under one `challenge` (the call `holding_back`, an empty request); only the coins served to one of them (owned by it, bound to it as a mailbox, or posted to it) are asked after, and a request naming no key is refused `unauthenticated` (401) unless `holding_back_unauthenticated` is set, when it is asked after only the coins it names that are batch leaves themselves (the form older libraries ask), never a payment's coins. A wallet refreshes such coins at once and for no fee, a node's named coins in one participation: their refresh opens nothing under the in-flight cap and costs no refresh fee, and once its round is final and the coins are released the watcher reclaims the node (see Rounds). A read, bounded like the others |
 | `POST participation_status` | A participation's state (`pending`, `issued`, `released`, `void`, `expired`), its unlock hash, its forfeits' refund delay and margins, its round and where each of its outputs is in it, while it is pending why the last round did not take it (`waiting`), once void why it never runs (`void_reason`), once void or expired whether each coin it gave up is its owner's again off the chain (`returned`), and for a take the order it takes (`fill`, with its input and outputs once in a round) and, while its round is held for the takes' forfeits, the round's transaction without its witnesses (`round.tx`) |
+| `POST participation_statuses` | How up to 64 participations stand at once (`ids`; `info.batched_reads` publishes the bound), each entry, in the order asked, exactly what `participation_status` answers for that id alone: its status, or its refusal (`{"error": {"code", "message"}}`, `unknown_participation` or `malformed`) in its place, so one id the server does not know fails its own entry alone. An id named twice is read once and answered in each place. No ids are answered with none; more than 64 refuse the whole request (400, `malformed`), and a fault of the server's own for one id (a 5xx) refuses it as it refuses the call alone. The answer (`statuses`) holds the entries from the first id on, serialized until about a megabyte of them is reached (`BATCHED_READ_BYTES`), the first always answered, and no more ids than the reads' tokens it took pay for: it stops before the entry that would pass either bound, and the ids left out, that entry's among them (it may have been read), are asked for again. A wallet's restore asks every status a step needs this way |
 | `POST transfer_status` | How a transfer stands, by its id (`transfer_id`): `recorded` (not yet co-signed), `signed`, or `unknown` (never recorded, or dropped); with `leaf_id`, that output when it is one of the transfer's (`output`: its leaf, owner key, asset and value). Not authenticated: the id names the transfer. A wallet checks a notice that a coin is pending for it by it, when it reads the notice and at every sync while it holds one |
+| `POST decline_participation` | Takes a participation out of the round it is in for the owners of its coins, each signing its decline digest for that round (see Declining a round), with the wallet's `reason`; answered as `participation_status` answers, the participation void (its held round dropped unbroadcast) or expired (its round final); refused `not_declined` when it cannot be |
 | `POST withdraw_participation` | Takes back a pending participation for the owners of its coins, each signing its withdrawal digest (see Withdrawing a participation that waits); answered as `participation_status` answers, the participation void; refused `in_round` once a round has taken it |
 | `POST take_order` | Accepts a take of an on-chain order (see Takes of on-chain orders), answered as `participation_status` answers |
 | `POST issuer_supply` | What the operator minted and burned of an issuer-operated asset (see Issuer-operated assets): every round's mint and every burn of the watcher's the active chain holds, each with its txid, kind, amount and finality, their sums and those of the final ones, the value live under its burn-only sweeps (`in_batches`) with each output it counts (`in_batches_outputs`: its outpoint and value, its batch's round and output, whether it is the `batch` output, a `node` or an `entry`, and a node's level and index or an entry's leaf index in the published tree), the units of coins given up in its batches without a sweep that are not yet collected (`forfeited_uncollected`, with each coin in `forfeited_uncollected_coins`), and the limiter's coin and state, or why it mints nothing now. Not authenticated: everything in it is on the chain |
@@ -3027,18 +3278,19 @@ canonical binary form. Every object refuses a field it does not know.
 | `POST plans` | Every plan whose leaves are bound to the authenticated key (a wallet's mailbox key), the newest first, each as `plan_status` answers it |
 | `POST cancel_plan` | Cancels the steps of a plan that have not started, on the plan's mailbox key's signature over `SHA256(T ‖ T ‖ genesis_hash ‖ S ‖ plan id)`, `T = SHA256("Arca/plan-cancel")`; a plan with a step in a round is cancelled once that round decides it |
 | `POST plan_leaf` | Takes the holder's unroll authorisations for a leaf a step of its plan made, signed by the leaf's key, and keeps the leaf's full record |
-| `POST order_publish` | Publishes a resting order its round made (see Resting orders), answered as `order_state` answers it; a publication sent again gets the order's state |
+| `POST order_publish` | Publishes a resting order its round made, or the coin a refresh of one made, which the order then rests at under its id (see Resting orders), answered as `order_state` answers it; a publication sent again gets the order's state |
 | `POST order_fill` | Co-signs a fill of a resting order (each plain taker coin into a checkpoint with its owner's exit with `checkpoint_exit: true`, where `info.checkpoint_exit` offers it): the transfer's id, the operator's fill signature, its signatures for each taker coin, and each coin the fill makes with its record (the credit, the order resting again, the taker's leaves), with the signed head of the signer's record (`signer_record`). A taker coin resting on a lowest node with RECLAIM-D carries its delegation into the fill's outputs (`delegation_sig`) |
 | `POST order_fill_delegation_terms` | For a signed fill, by its transfer id or the order coin it spent: the order coin it spent, the taker's leaves its maker's delegation names after the maker's own, and whether that delegation is recorded |
 | `POST order_fill_delegation` | Takes the maker's delegation of its order coin into a fill (`kept` false for a coin on no lowest node with RECLAIM-D, and for an order resting again, whose key delegated at an earlier fill) |
-| `POST order_state` | Up to 100 resting orders by their ids, each that is published: `resting`, `exhausted` (it fills no more), `filling` (a fill of its coin is recorded and not yet signed; it is signed or dropped), `filled` (a fill of it whole is signed), `cancelled`, `landed` (its coin is on the chain, to land as SeqDEX's order; it takes no fill in the tree), `pending` or `unknown`, the coin it rests at, its asset and value, the coin's leaf key, salt, exit delay and terms, the fills left, its first expiry, the coin's record while it rests, and each fill, with whether it is signed. Not authenticated: a relay polls it |
+| `POST order_state` | Up to 100 resting orders by their ids, each that is published: `resting`, `exhausted` (it fills no more until its maker refreshes it), `refreshing` (a round gives it a fresh coin of the same order; it takes no fill meanwhile), `lost` (the round of its refresh left the chain for good; `exit_coin` names the coin whose exit brings it home whole), `filling` (a fill of its coin is recorded and not yet signed; it is signed or dropped), `filled` (a fill of it whole is signed), `cancelled`, `landed` (its coin is on the chain, to land as SeqDEX's order; it takes no fill in the tree), `pending` or `unknown`, the coin it rests at, its asset and value, the coin's leaf key, salt, exit delay and terms, the fills left, how many reassignments the coin is from a round (`hops`) and whether only a fill of the whole is taken (`whole_only`), its first expiry, the coin's record while it rests, and each fill, with whether it is signed. Not authenticated: a relay polls it |
 | `POST tree` | The published tree of a batch, by its round's txid and output: its kind (`kind`: `tree`, or `accumulator` for an accumulator batch, which has no nodes and a radix of 0), with the signer's record's latest entry when its round was built, signed, every node as the server built it, each leaf's id and script and, for an `htlc-1` leaf, its terms (`htlc`), each leaf's preimage once its participation's went out, and the round's state |
+| `POST trees` | The published trees of up to 64 batches at once (`batches`, each `txid` and `vout` as `tree` names it; `info.batched_reads` publishes the bound), each entry, in the order asked, exactly what `tree` answers for that batch alone: its tree, or its refusal (`unknown_batch`, `malformed`) in its place, so one round the server does not know fails its own entry alone. A batch named twice is read once and answered in each place. None is answered with none; more than 64 refuse the whole request (400, `malformed`), and a fault of the server's own for one batch (a 5xx) refuses it as it refuses the call alone. The answer (`trees`) holds the entries from the first batch on, serialized until about a megabyte of them is reached (`BATCHED_READ_BYTES`), the first always answered, and no more batches than the reads' tokens it took pay for: it stops before the entry that would pass either bound, and the batches left out, that entry's among them (it may have been read), are asked for again. A wallet's restore asks every tree a step needs this way, checking each as it checks one asked alone; one whose operator answers the call 404 (a server that predates it) asks each tree alone, and a batch again after ten minutes |
 | `POST rounds` | The rounds after a cursor (`after`, a round's number; `limit`, at most 100), oldest first, each with its txid, its state and the outputs of its batches; `next` names the cursor to read on from |
 | `POST forfeit_leaves` | Takes a participation's forfeits and its new leaves' unroll authorisations, and returns its preimage; for a take in a round that fills orders and is not broadcast yet, takes them and returns no preimage (it goes out once the round is final) |
 | `POST release_leaves` | Takes an owner's release of the lowest node of each coin it gave up, each naming the connector asset of the participation's round, and for a coin a reassignment made its holder's release of each lowest node with RECLAIM-D it rests on (`node`) |
 | `POST mailbox_read` | The coin records in a key's mailbox after a cursor, each a transfer made with the signed head of the signer's record that transfer was recorded at; with `notices`, the notices of coins pending (a transfer recorded and not yet signed) and withdrawn (that transfer dropped, with the reason) among them, in the same order (`kind` `pending` or `withdrawn`, `notice`), which a reader that does not ask for them is not served |
 | `POST mailbox_reads` | The mailboxes of up to 200 keys at once (`info.mailbox_reads` publishes the bound), each after a cursor of its own, as `mailbox_read` answers each (`limit` and `notices` shared): one challenge, and for each key (`reads`: `key`, `after`, `signature`) the proof a `mailbox_read` of that key would carry. Every proof is checked before anything is read; one that fails, a key named twice, no key or more than the bound refuse the whole request. The answer (`mailboxes`, each `key` with its `messages`) runs from the first key to where one page of messages (100) ran out, the last key answered with as many of its messages as fitted; a key left out was not read, and is asked for again. A wallet reads its mailbox key and the key of every receive request still waiting this way, so a read costs a few requests however many requests wait |
-| `POST leaf_data` | Every leaf served to a key, after a cursor (`after`, `limit`, at most 100 a page and about a megabyte of records beyond its first leaf; `next` names the cursor to read on from): the leaves it owns, those whose owner key bound them to it, and the transfer outputs posted to it, in any state (`pending`, `live`, `spent`, `lost`, `expired`). Each comes with its record (a round's leaf's empty until its participation's preimage went out), its owner key and nonce, what it rests on (`batch`: its round, batch output, index in the published tree and participation, with the head of the signer's record when the round was built; `board`: its transaction output and state; `made_by`: the transfer that made it, with the head its last signature was recorded at; each head with the keepers' acknowledgements), and every way it was given up (`given`), each with its owner's own signature: a transfer, with the coin's checkpoint value and the owner's signature over its move into its checkpoint; a participation, with every part its id is a hash of, the coin's attestation, whether the coin was given back, and each forfeit of the coin recorded for it with the owner's half. The `htlc-1` leaf of a payment out of the tree that is paid is served `spent`, with the payment (`payment`: its hash and the preimage that proves it, which its owner checks opens the leaf's hash). The first page also serves every payment into the tree asked under a key bound to the key and not yet claimed or failed back (`receives`: its hash, asset, amount, fee, invoice, owner key and nonce, exit delay, `open` or `accepted`, and once held its participation and the leaf's timeout), so a wallet restored from its mnemonic takes up a leaf held, wanted or not yet released |
+| `POST leaf_data` | Every leaf served to a key, after a cursor (`after`, `limit`, at most 100 a page and about a megabyte of records beyond its first leaf; `next` names the cursor to read on from): the leaves it owns, those whose owner key bound them to it, and the transfer outputs posted to it, in any state (`pending`, `live`, `spent`, `lost`, `expired`). Each comes with its record (a round's leaf's empty until its participation's preimage went out), its owner key and nonce, what it rests on (`batch`: its round, batch output, index in the published tree and participation, with the head of the signer's record when the round was built; `board`: its transaction output and state; `made_by`: the transfer that made it, with the head its last signature was recorded at; each head with the keepers' acknowledgements), and every way it was given up (`given`), each with its owner's own signature: a transfer, with the coin's checkpoint value and the owner's signature over its move into its checkpoint; a participation, with every part its id is a hash of, the coin's attestation, whether the coin was given back, and each forfeit of the coin recorded for it with the owner's half. The `htlc-1` leaf of a payment out of the tree that is paid is served `spent`, with the payment (`payment`: its hash and the preimage that proves it, which its owner checks opens the leaf's hash). The first page also serves every payment into the tree asked under a key bound to the key and not yet claimed or failed back (`receives`: its hash, asset, amount, fee, invoice, owner key and nonce, exit delay, `open` or `accepted`, and once held its participation and the leaf's timeout), so a wallet restored from its mnemonic takes up a leaf held, wanted or not yet released. With `since` in place of `after` it reads past a settled cursor (`"0"`, or the `next` such a read answered), which is how a wallet catches up with the other stores of its mnemonic: the leaves in the order they came to be served to the key, by the later of the transaction that made the leaf and the one that bound its owner key to the key (`leaf.made_xid`, `leaf_mailbox.bound_xid`), only those of transactions older than every one still running, so no leaf can still appear behind the cursor however late its transaction commits or its key is bound; with the state of each coin of `held` (at most 400) served to the key (`held`: `leaf_id`, `state`, `given`), the whole entry of each given up for good (a transfer the operator co-signed, a participation it released) and of each leaf of `leaf_ids` (at most 100), in `asked`, at most a page of them; and `receives`. A cursor is `"<epoch>:<xid>.<seq>"`, or `"<epoch>:W<xid>:<seq>"` while a read from the first leaf is under way (at most 64 bytes; a longer one is refused), and one of another epoch than `info.leaf_data.epoch` reads from the first leaf. `info.leaf_data` publishes the bounds (`page`, `held`, `leaf_ids`) and the epoch, zeros for a server without such reads. Each leaf is kept once for each key it is served to (`leaf_served`, kept by triggers on `leaf`, `leaf_mailbox` and `transfer_output`), so a read past a cursor is a range of one index, whatever the key's history. That index is never the only source: a read from the first leaf (`"0"`, or a cursor of another epoch) is served from the base tables, as the `after` read is, page by page in `seq` order, and keeps again in `leaf_served` any leaf it serves that the index lacks (logged as a warning), at that read's transaction, so reads past older cursors serve it too; it ends on the settled cursor of the oldest transaction running when it began, past which every leaf served since lies, so a leaf that came to be served at that transaction or later is served past it again, though the read served it (none, unless a transaction was running from before the leaf was served). A read past a cursor while an older transaction runs serves what is settled and, when nothing is, no leaves and no `next`: the same answer as when nothing lies past the cursor, so a wallet keeps its cursor on such an answer and reads past it again later. A database restored from a dump starts its transaction counter again, and one recovered to an earlier point in time, or a standby promoted, runs its counter on from a point behind what wallets read; either would put the leaves made after it behind the cursors wallets hold. So the server, when it starts, draws a new epoch on a database whose counter is behind a transaction its leaves were served at (and then sets every served transaction to 0), or whose identity (its cluster's system identifier and its timeline, kept beside the epoch) is not the one the epoch was drawn on; every wallet then reads from the first leaf once. The operator does nothing for it beyond starting the server |
 | `POST bind_mailbox` | Binds leaves made before their wallet named its mailbox key when it asked for them: up to 64 bindings, each an owner key, a mailbox key and the owner key's signature over the binding; answers the mailbox each key is bound to (a binding made before stands), or none for a key the server knows no leaf of |
 | `POST witness` | Takes the heads of the signer's record a wallet holds (at most 32, each `{entry, hash, signature}`) and a nonce the wallet draws fresh for the call, hands them to the signer, and answers the running hash the record holds at each entry, each signed, its latest entry, signed (`head`), the record's end signed together with the nonce (`end`), and whether the signer is stopped (`stopped`), with its proof (`proof`: the signed head that stopped it and, when the record holds another there, that head, signed) |
 
@@ -3049,7 +3301,10 @@ with `T = SHA256("Arca/auth")`, where `request` is what the read asks besides
 its proof: for `mailbox_read` its cursor (eight bytes) and page size (four),
 little-endian, and for each key of a `mailbox_reads` the same, under the call
 `mailbox_read`, so a batch authorises exactly the reads it is made of; for `leaf_data` the same of its cursor and page size, or
-nothing when it names neither (it then reads the first page); for `plans`, `owed` and `holding_back` nothing. The tag keeps it apart from
+nothing when it names neither (it then reads the first page), and for one
+past a settled cursor `"Arca/leaf-since"`, the cursor's length (one byte) and
+text (64 bytes at most), the page size (four bytes), and the held coins and the leaves asked by
+id, each list its count (four bytes) and its ids; for `plans`, `owed` and `holding_back` nothing. The tag keeps it apart from
 everything else a leaf key signs, the genesis hash to one chain, the call and
 the request to one read, the challenge to a short while. A challenge is
 stored nowhere: it is the time it was issued, 12 random bytes, and a keyed
@@ -3097,13 +3352,24 @@ a second with bursts of 1,000, and 5 a second with bursts of 60, at the
 defaults): a wallet makes one each command, and a caller that uses up the
 nonces leaves every wallet its witness. The reads that serve a wallet what
 the server holds for it and what it publishes (`leaf_data`, `mailbox_read`,
-`mailbox_reads`, `tree`, `rounds`, `bind_mailbox`) have a budget of their own too
+`mailbox_reads`, `tree`, `trees`, `participation_statuses`, `rounds`,
+`bind_mailbox`) have a budget of their own too
 (`read_per_second` and `read_burst` overall, `read_source_per_second` and
 `read_source_burst` for each source; 500 a second with bursts of 2,000, and
 10 a second with bursts of 200, at the defaults): a wallet restored from its
 mnemonic reads a page of its leaves, a page of its mailbox and a tree for
 each round its leaves rest on; a `mailbox_reads` takes one of the budget's
-tokens for each 25 keys it names, or part of 25. The witness's overall budget is set well
+tokens for each 25 keys it names, or part of 25; a `trees` one for each
+distinct batch it names, as many as asking each alone takes; a
+`participation_statuses` one for each 16 distinct ids, or part of 16
+(`participation_status` alone takes none). A batched read whose source's or
+the overall budget holds fewer tokens than that (a burst set smaller, or a
+budget spent in part) takes what it holds and reads only the batches or ids
+those pay for, the rest left out of its answer and asked again; it is
+refused (429) only when a single-item read would be refused (less than one
+token available, or the source table at capacity). What the items an answer
+leaves out unread would have taken is given back.
+The witness's overall budget is set well
 under what the signer answers: it keeps the signature of every head it made
 or checked and hands that one out again, reads the running hashes a witness
 asks for under its record's lock and signs after releasing it, and answers
@@ -3128,6 +3394,11 @@ is deleted, so what the call holds in the database is bounded by the overall
 rate times the lifetime. A board naming a deleted nonce is refused
 (`nonce_unknown`): a wallet registers its board right after it takes the
 nonce.
+
+A request the server cannot serve because every database connection stayed
+in use for the whole of the pool's wait is refused `busy` (503, with
+`Retry-After`; see Keeping the database). As with any 5xx, the request may
+or may not have been taken, and the wallet sends it again as it was.
 
 ## The signer
 
@@ -3674,6 +3945,14 @@ on-chain orders are bounded (`[fills]`: how long before its refund an order is
 no longer taken, and how long a round that fills orders waits for its takes'
 forfeits). The node must run with `-txindex` and `-validateanchor`.
 
+The depth limit (`depth_limit`, 1 to 5, 5 when absent) is the most
+reassignments from a round or a board a coin may be when the operator
+co-signs a spend of it out of round; `info` publishes it. It changes only
+with a restart, and a lower limit holds every coin to it at once, those made
+under a higher one included: such a coin is then spent only in a round, by
+its owner's refresh. A resting order whose coin is at the new limit is
+refreshed by its maker (`order refresh-resting`), which keeps the order.
+
 The exit-delay bounds (`exit_delay_units`) change only with a restart, and
 they govern the leaves the operator makes from then on: a board, a refresh's
 new leaves and a transfer's outputs outside them are refused (`out_of_bounds`),
@@ -3837,6 +4116,19 @@ late, a stale anchor, a rollback below where the service started) run against
 a chain held in memory. One signer test watches the signer's system calls
 with `strace`, which must be on the `PATH`.
 
+`tests/pool_connections.rs` holds the pool's cases against statements held
+running by a lock: a statement its caller gave up on, which fails no later
+request and is never cancelled; connections set aside counting toward the
+pool's size; a statement past the limit, named and counted; the start-up
+rewrite running past the limit; a pool held full answering `busy`. One of
+its tests shows a COMMIT waiting for a synchronous standby that is not there
+left to wait, its transaction not forced through. For that it sets the
+cluster's `synchronous_standby_names` (and `synchronous_commit` to `local`
+for every other session) while it runs and resets both after, as a
+superuser: one more reason `ARCA_TEST_POSTGRES` names a throwaway server. On
+a cluster that requires standbys of its own the test prints `SKIPPED` and
+changes nothing.
+
     ARCA_TEST_POSTGRES=postgres://user@127.0.0.1:5432/postgres \
     SEQUENTIAD_EXEC=/path/to/sequentiad cargo test -p arca-server
 
@@ -3984,7 +4276,10 @@ request in Y with Y served by no node. A leaf taken on-chain and never
 claimed is refunded by the watcher once its timeout has passed, not before,
 and its payment failed back to the payer, a late claim refused; a leaf
 claimed on the chain by its owner settles its payment from the preimage the
-claim reveals.
+claim reveals. A preimage posted to `lightning_preimage` while a node-held
+receive's participation is `pending` or `issued` leaves the node's hold
+invoice `accepted` until release, when it settles; if voided instead, the
+hold invoice is cancelled and the early preimage cleared.
 
 `tests/lightning_internal.rs` pays a receive's invoice from a leaf of the same
 operator: the payment is held by the send leaf (`held_by: send`), the node's
@@ -3996,10 +4291,15 @@ leaf less than its least lock (`htlc`), and an invoice an outside payer's
 payment already holds at the node (`in_use`). A receiver's leaf never
 claimed fails the receive back and the send with it, the payer's leaf
 co-signed back to it and a late claim refused. A preimage posted to
-`lightning_preimage` is refused with nothing held, before the leaf is its
-owner's, for another hash (`htlc`) and for a hash nobody receives under
-(`unknown_payment`); posted once the leaf is its owner's, it decides the send
-`paid` and the owner still claims.
+`lightning_preimage` is refused with nothing held, for another hash (`htlc`),
+for a `void` or `expired` participation (`htlc`), and for a hash nobody
+receives under (`unknown_payment`); posted while the participation is
+`pending` or `issued`, it is stored privately (`accepted`, without
+`preimage` in status and without settling), and once the leaf is released it
+promotes to `claimed`, serves `preimage`, decides the send `paid`, and the
+owner still claims; if the participation instead becomes `void` or
+`expired`, or if the leaf is released only after its claim deadline, the
+receive and internal send fail back without settling or exposing `preimage`.
 
 `tests/e2e.rs` runs the server as an operator runs it: `arca-signer` in its own
 process holding the operator key, `Server::start` with its tasks and its HTTP
@@ -4061,7 +4361,12 @@ recomputed from the parts served, and a round's leaf is served without its
 record until its preimage went out. A binding signed by another key, or
 naming a mailbox without its proof, is refused; nothing of a key the request
 does not prove is served; pages of one leaf give the same leaves, and a
-page's proof is good for that page alone; `bind_mailbox` binds a leaf made
+page's proof is good for that page alone. Past a settled cursor it reads
+every leaf `leaf_served` keeps past it, waiting while one is not settled, and
+then the end; past the end of a read from the first leaf, only leaves that
+read served; and with a transaction held open across that read, its end lies
+before the transaction, a leaf served meanwhile is not served past it while
+the transaction runs, and is served past it again once it ends. `bind_mailbox` binds a leaf made
 without a binding, keeps the first binding of a key, binds nothing for a key
 the server knows no leaf of, and refuses too many at once. A source past its
 read budget is refused `rate_limited`. The published tree lists every node,
@@ -4711,6 +5016,18 @@ is the salt's. And the case it guards: an attacker pays from its leaf, its
 database forgets the leaf's salt, and it makes a second leaf of its own under
 that salt and pays from it: the signer refuses the second spend under the
 salt, which would have been a signature valid on the first coin too.
+
+`tests/locks.rs` makes `htlc-2` locks between two holders. It refuses a lock
+whose timeout is too soon or too far, whose payer's key is the payee's or the
+operator's, whose payer's delay is not the payee's and the margin more, or
+whose payer's key refunds another lock; posts a lock to both holders'
+mailboxes; refuses a lock given to a round, given up with no ending named,
+claimed with a wrong preimage or under the payer's signature, or refunded
+before its timeout; co-signs the claim and serves its preimage, then refuses
+the refund (one entry under the lock's salt in the signer's record); in a
+second lock, refuses the claim past the timeout less its margin, co-signs the
+refund, then refuses the claim; and refuses a lock from a coin four
+reassignments deep while co-signing a plain transfer from it.
 
 `tests/transfer_values.rs` asks for one transfer twice, the second time with
 another checkpoint value: a coin a transfer makes is named by its inputs' ids,
