@@ -173,6 +173,10 @@ pub struct ChainSource {
 	/// Last observed tip with the time it was fetched, used to short-circuit
 	/// repeat `tip_ref()` / `tip()` calls within `TIP_CACHE_TTL`.
 	tip_cache: RwLock<Option<(BlockRef, Instant)>>,
+	/// A tip that `tip_ref()` returns without asking the backend, for unit
+	/// tests of wallet logic that reads the tip (see [ChainSource::new_with_fixed_tip]).
+	#[cfg(test)]
+	fixed_tip: Option<BlockRef>,
 }
 
 impl ChainSource {
@@ -306,7 +310,34 @@ impl ChainSource {
 			fee_rates,
 			fee_rates_fetched_at: RwLock::new(None),
 			tip_cache: RwLock::new(None),
+			#[cfg(test)]
+			fixed_tip: None,
 		})
+	}
+
+	/// A chain source whose tip stays at `height` and that never reaches a
+	/// backend for it, for unit tests of wallet logic that reads the tip.
+	///
+	/// Anything else that needs the backend fails: the esplora client points
+	/// at an address nothing serves.
+	#[cfg(test)]
+	pub(crate) fn new_with_fixed_tip(network: Network, height: BlockHeight) -> ChainSource {
+		let client = esplora_client::Builder::new("http://127.0.0.1:9")
+			.build_async()
+			.expect("building an esplora client does no I/O");
+		let fee = FeeRate::BROADCAST_MIN;
+		ChainSource {
+			inner: ChainSourceClient::Esplora(client),
+			network,
+			zmq_endpoint: None,
+			fee_rates: RwLock::new(FeeRates { fast: fee, regular: fee, slow: fee }),
+			fee_rates_fetched_at: RwLock::new(None),
+			tip_cache: RwLock::new(None),
+			fixed_tip: Some(BlockRef {
+				height,
+				hash: genesis_block(network).block_hash(),
+			}),
+		}
 	}
 
 	async fn fetch_fee_rates(&self) -> anyhow::Result<FeeRates> {
@@ -380,6 +411,10 @@ impl ChainSource {
 	}
 
 	pub async fn tip_ref(&self) -> anyhow::Result<BlockRef> {
+		#[cfg(test)]
+		if let Some(block_ref) = self.fixed_tip {
+			return Ok(block_ref);
+		}
 		if let Some((block_ref, fetched_at)) = *self.tip_cache.read().await {
 			if fetched_at.elapsed() < TIP_CACHE_TTL {
 				return Ok(block_ref);

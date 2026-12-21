@@ -14,6 +14,7 @@ pub mod offboard;
 
 use std::time::Duration;
 
+use anyhow::Context;
 use log::{debug, trace, warn};
 use server_rpc::StatusExt;
 
@@ -50,6 +51,29 @@ impl WalletActionCheckpoint {
 			WalletActionCheckpoint::ArkoorSend(s) => s.id(),
 			WalletActionCheckpoint::Board(s) => s.id(),
 			WalletActionCheckpoint::Offboard(o) => o.id(),
+		}
+	}
+
+	/// A short name for the kind of action, as shown to an operator.
+	pub fn kind_name(&self) -> &'static str {
+		match self {
+			WalletActionCheckpoint::LightningSend(_) => "lightning-send",
+			WalletActionCheckpoint::LightningReceive(_) => "lightning-receive",
+			WalletActionCheckpoint::ArkoorSend(_) => "arkoor-send",
+			WalletActionCheckpoint::Board(_) => "board",
+			WalletActionCheckpoint::Offboard(_) => "offboard",
+		}
+	}
+
+	/// Why [Wallet::cancel_wallet_action] would refuse to cancel this action
+	/// now, or `None` when it would cancel it.
+	pub fn cancel_refusal(&self) -> Option<&'static str> {
+		match self {
+			WalletActionCheckpoint::Offboard(o) => o.progress.cancel_refusal(),
+			WalletActionCheckpoint::LightningSend(_) |
+			WalletActionCheckpoint::LightningReceive(_) |
+			WalletActionCheckpoint::ArkoorSend(_) |
+			WalletActionCheckpoint::Board(_) => Some("only offboards can be cancelled by hand"),
 		}
 	}
 
@@ -363,6 +387,31 @@ impl Wallet {
 		self.release_action_locks(action_id).await?;
 		self.inner.db.remove_wallet_action_checkpoint(action_id).await?;
 		Ok(())
+	}
+
+	/// Every wallet action still pending, i.e. that still has a checkpoint.
+	pub async fn pending_wallet_actions(&self) -> anyhow::Result<Vec<WalletActionCheckpoint>> {
+		self.inner.db.get_all_wallet_action_checkpoints().await
+	}
+
+	/// Cancel a pending wallet action that will not complete, by its id.
+	///
+	/// Only offboards can be cancelled this way ([Wallet::cancel_offboard],
+	/// which refuses one whose vtxos may already be forfeited). The other
+	/// kinds end by themselves or have a cancel of their own: a lightning
+	/// receive is cancelled with [Wallet::cancel_lightning_receive], a
+	/// lightning send ends once its HTLCs near expiry, and an arkoor send or
+	/// a board may already have moved funds that dropping it would not give
+	/// back.
+	pub async fn cancel_wallet_action(&self, id: &WalletActionId) -> anyhow::Result<()> {
+		let checkpoint = self.inner.db.get_wallet_action_checkpoint(id).await?
+			.with_context(|| format!("no pending wallet action with id {}", id))?;
+		match checkpoint {
+			WalletActionCheckpoint::Offboard(_) => self.cancel_offboard(id).await,
+			other => bail!("{} action {} can't be cancelled: {}",
+				other.kind_name(), id, other.cancel_refusal().unwrap_or("not supported"),
+			),
+		}
 	}
 
 	/// Drive a wallet action to its next park or terminal state.

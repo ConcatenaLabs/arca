@@ -80,6 +80,9 @@
 mod key;
 mod internal_memory;
 pub mod memory;
+/// A lock keyspace of its own per instance, for test wallets that run alongside.
+#[cfg(test)]
+pub(crate) use internal_memory::InternalMemoryLockManager;
 #[cfg(target_arch = "wasm32")]
 pub mod web_locks;
 #[cfg(all(any(unix, windows), not(target_arch = "wasm32")))]

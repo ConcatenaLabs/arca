@@ -7,7 +7,9 @@ use ark::vtxo::VtxoRef;
 
 use crate::Wallet;
 use crate::actions::{DriveMode, WalletActionId};
-use crate::actions::offboard::{Offboard, Progress, StartOffboardSpec, start_offboard};
+use crate::actions::offboard::{
+	Offboard, Progress, StartOffboardSpec, cancel_offboard, start_offboard,
+};
 
 impl Wallet {
 	/// Returns every in-progress offboard checkpoint.
@@ -37,6 +39,24 @@ impl Wallet {
 			}
 		}
 		Ok(())
+	}
+
+	/// Cancel a pending offboard that will not complete, by its action id.
+	///
+	/// Every vtxo the offboard holds becomes spendable again, its movement is
+	/// recorded as canceled, and it is removed so that no sync retries it.
+	///
+	/// Refused, changing nothing, when the offboard may already have handed
+	/// its forfeit signatures to the server, or its tx was signed or
+	/// broadcast: its vtxos may belong to the server by then (see
+	/// [Progress::cancel_refusal]). Also refused while the offboard is being
+	/// driven, e.g. by a sync running alongside.
+	pub async fn cancel_offboard(&self, id: &WalletActionId) -> anyhow::Result<()> {
+		let _guard = self.inner.lock_manager.try_lock(id).await
+			.with_context(|| format!("offboard {} is being worked on right now; try again", id))?;
+		let action = self.offboard_checkpoint(id).await?
+			.with_context(|| format!("no pending offboard with id {}", id))?;
+		cancel_offboard(self, &action).await
 	}
 
 	/// Fetches the current checkpoint for the given action id, if any.
