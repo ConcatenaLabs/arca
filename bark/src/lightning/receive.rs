@@ -206,7 +206,7 @@ impl Wallet {
 	pub async fn cancel_lightning_receive(&self, hash: PaymentHash) -> anyhow::Result<()> {
 		let key = ln_recv_action_id(hash);
 		// Don't fight a live drive of the same action.
-		let _guard = self.inner.lock_manager.try_lock(&key).await
+		let guard = self.try_lock_action(&key).await
 			.context("receive operation already in progress for this payment")?;
 
 		let recv = self.lightning_receive_checkpoint(hash).await?
@@ -223,7 +223,7 @@ impl Wallet {
 						warn!("server did not cancel lightning receive {}: {}", hash, e);
 					}
 				}
-				self.stop_wallet_action(&key).await?;
+				self.stop_wallet_action(&guard).await?;
 				Ok(())
 			},
 			Progress::HtlcsReady(_) => {
@@ -254,7 +254,7 @@ impl Wallet {
 		let hash = payment.into();
 		let key = ln_recv_action_id(hash);
 		// Don't fight a live drive of the same action.
-		let _guard = self.inner.lock_manager.try_lock(&key).await
+		let guard = self.try_lock_action(&key).await
 			.context("receive operation already in progress for this payment")?;
 
 		let recv = self.lightning_receive_checkpoint(hash).await?
@@ -269,7 +269,7 @@ impl Wallet {
 
 		// The receive is now terminal: release any locks and drop the
 		// checkpoint row.
-		self.stop_wallet_action(&key).await?;
+		self.stop_wallet_action(&guard).await?;
 		Ok(())
 	}
 

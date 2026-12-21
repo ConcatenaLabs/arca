@@ -18,12 +18,14 @@ use anyhow::Context;
 use log::{debug, trace, warn};
 use server_rpc::StatusExt;
 
+use ark::VtxoId;
+
 use crate::{Wallet, WalletVtxo};
 use crate::actions::arkoor_send::ArkoorSend;
 use crate::actions::board::Board;
 use crate::actions::lightning::pay::LightningSend;
 use crate::actions::lightning::receive::LightningReceive;
-use crate::actions::offboard::Offboard;
+use crate::actions::offboard::{Ending, Offboard};
 use crate::lock_manager::LockGuard;
 use crate::vtxo::{VtxoState, VtxoStateKind, VtxoValidationError};
 
@@ -203,6 +205,38 @@ impl_try_from_checkpoint!(LightningSend, LightningReceive, ArkoorSend, Board, Of
 /// hash for a lightning send) so that restarting the same action picks
 /// up the same checkpoint row.
 pub type WalletActionId = String;
+
+/// The per-action lock of one wallet action, held until this is dropped.
+///
+/// Only [Wallet::try_lock_action] makes one, so holding one proves that no
+/// drive, cancel or cleanup of that action runs alongside. What changes an
+/// action's checkpoint or its vtxo locks outside its own steps takes one.
+#[derive(Debug)]
+pub(crate) struct ActionLockGuard {
+	id: WalletActionId,
+	_guard: Box<dyn LockGuard>,
+}
+
+impl ActionLockGuard {
+	/// The id of the action whose lock this is.
+	pub(crate) fn id(&self) -> &WalletActionId {
+		&self.id
+	}
+}
+
+/// What [Wallet::cancel_wallet_action] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+	/// The action was still under way and is now canceled: its movement is
+	/// recorded as canceled and every vtxo it held is spendable again.
+	Canceled,
+	/// The action had already ended, as `ending` says, and only its cleanup was
+	/// left, which is now complete: every vtxo it held is spendable again, and
+	/// its movement keeps how it ended.
+	CleanupCompleted {
+		ending: Ending,
+	},
+}
 
 /// Outcome of one `WalletAction::advance` call.
 ///
@@ -386,9 +420,16 @@ impl Wallet {
 	/// returning each one to [`crate::vtxo::VtxoState::Spendable`].
 	///
 	/// Cheap when nothing is held (no-op). Used as the cleanup hook by
-	/// the executor on `Advance::Done` and by manual cancellation via
-	/// [`Self::stop_wallet_action`].
-	pub async fn release_action_locks(&self, action_id: &WalletActionId) -> anyhow::Result<()> {
+	/// the executor on `Advance::Done` and `Advance::Failed`, through
+	/// [`Self::stop_wallet_action`], and by an abandoned offboard's cleanup.
+	///
+	/// Only for an action that no longer needs what it holds, from inside its
+	/// own drive or under its lock ([ActionLockGuard]): released while it runs,
+	/// the vtxos could be spent twice.
+	pub(crate) async fn release_action_locks(
+		&self,
+		action_id: &WalletActionId,
+	) -> anyhow::Result<()> {
 		let vtxos = self.get_vtxos_locked_by_action(action_id).await?;
 		if vtxos.is_empty() {
 			return Ok(());
@@ -399,18 +440,52 @@ impl Wallet {
 		).await
 	}
 
-	/// Finish a wallet action: release its vtxo locks and remove the
-	/// checkpoint row. Intended for manual cleanup of stuck actions;
-	/// the normal terminal path is `Advance::Done` from `advance`.
-	pub async fn stop_wallet_action(&self, action_id: &WalletActionId) -> anyhow::Result<()> {
-		self.release_action_locks(action_id).await?;
-		self.inner.db.remove_wallet_action_checkpoint(action_id).await?;
+	/// Take the per-action lock of action `id`, or `None` when something
+	/// else holds it (a drive, a cancel or a cleanup of that action).
+	pub(crate) async fn try_lock_action(&self, id: &WalletActionId) -> Option<ActionLockGuard> {
+		let guard = self.inner.lock_manager.try_lock(id).await?;
+		Some(ActionLockGuard { id: id.clone(), _guard: guard })
+	}
+
+	/// End the wallet action whose lock `guard` holds: release its vtxo locks
+	/// and remove its checkpoint row.
+	///
+	/// For an action that has ended, as the executor finds on `Advance::Done`
+	/// or `Advance::Failed`, or that its own cancel has proved safe to drop:
+	/// whatever the action still holds becomes spendable. The guard keeps any
+	/// drive of the action from running alongside. An owner cancels an action
+	/// with [Wallet::cancel_wallet_action], never with this.
+	pub(crate) async fn stop_wallet_action(&self, guard: &ActionLockGuard) -> anyhow::Result<()> {
+		self.release_action_locks(guard.id()).await?;
+		self.inner.db.remove_wallet_action_checkpoint(guard.id()).await?;
 		Ok(())
 	}
 
 	/// Every wallet action still pending, i.e. that still has a checkpoint.
 	pub async fn pending_wallet_actions(&self) -> anyhow::Result<Vec<WalletActionCheckpoint>> {
 		self.inner.db.get_all_wallet_action_checkpoints().await
+	}
+
+	/// The vtxos a pending wallet action names, as an operator is shown them.
+	///
+	/// For an offboard, those its current step spends or holds
+	/// ([Offboard::step_vtxo_ids]); once it is abandoned, those it still holds
+	/// locked until its cleanup completes. Empty for the other kinds.
+	pub async fn wallet_action_vtxo_ids(
+		&self,
+		action: &WalletActionCheckpoint,
+	) -> anyhow::Result<Vec<VtxoId>> {
+		match action {
+			WalletActionCheckpoint::Offboard(o) if o.progress.is_abandoned() => {
+				let held = self.get_vtxos_locked_by_action(&o.id).await?;
+				Ok(held.iter().map(|v| v.id()).collect())
+			},
+			WalletActionCheckpoint::Offboard(o) => Ok(o.step_vtxo_ids()),
+			WalletActionCheckpoint::LightningSend(_) |
+			WalletActionCheckpoint::LightningReceive(_) |
+			WalletActionCheckpoint::ArkoorSend(_) |
+			WalletActionCheckpoint::Board(_) => Ok(Vec::new()),
+		}
 	}
 
 	/// Cancel a pending wallet action that will not complete, by its id.
@@ -422,7 +497,10 @@ impl Wallet {
 	/// lightning send ends once its HTLCs near expiry, and an arkoor send or
 	/// a board may already have moved funds that dropping it would not give
 	/// back.
-	pub async fn cancel_wallet_action(&self, id: &WalletActionId) -> anyhow::Result<()> {
+	///
+	/// An offboard that had already ended, and whose cleanup was cut short, is
+	/// not canceled again: its cleanup is completed, and the outcome tells.
+	pub async fn cancel_wallet_action(&self, id: &WalletActionId) -> anyhow::Result<CancelOutcome> {
 		let checkpoint = self.inner.db.get_wallet_action_checkpoint(id).await?
 			.with_context(|| format!("no pending wallet action with id {}", id))?;
 		match checkpoint {
@@ -450,7 +528,7 @@ impl Wallet {
 			+ TryFrom<WalletActionCheckpoint, Error = WalletActionCheckpoint>,
 	{
 		let id = action.id();
-		let guard = match self.inner.lock_manager.try_lock(&id).await {
+		let guard = match self.try_lock_action(&id).await {
 			Some(g) => g,
 			None => {
 				trace!("action {} is already being driven, skipping", id);
@@ -473,9 +551,9 @@ impl Wallet {
 	}
 
 	/// Drive an action assuming the caller already holds its per-id
-	/// lock. `lock_guard` MUST be the guard returned by
-	/// `lock_manager.try_lock(&lock_key::<A>(&action.id()))`; it is
-	/// held for RAII and dropped when this function returns.
+	/// lock. `lock_guard` MUST be the guard [Wallet::try_lock_action]
+	/// returned for `action.id()`; it is held for RAII and dropped when this
+	/// function returns.
 	///
 	/// `action` MUST be what the action's checkpoint holds, read or written
 	/// while the guard was held: an older copy would be driven from a state
@@ -484,14 +562,17 @@ impl Wallet {
 		&self,
 		action: A,
 		mode: DriveMode,
-		_lock_guard: Box<dyn LockGuard>,
+		lock_guard: ActionLockGuard,
 	) -> anyhow::Result<()>
 	where
 		A: WalletAction + Into<WalletActionCheckpoint> + Clone,
 	{
+		ensure!(*lock_guard.id() == action.id(),
+			"action {} driven under the lock of action {}", action.id(), lock_guard.id(),
+		);
 		// Box the driver so its state machine lives on the heap rather
 		// than inline in the caller's future.
-		Box::pin(self.run_action_loop(action, mode)).await
+		Box::pin(self.run_action_loop(action, mode, &lock_guard)).await
 	}
 
 	/// Run one `advance` step.
@@ -529,7 +610,12 @@ impl Wallet {
 		action.advance(self).await
 	}
 
-	async fn run_action_loop<A>(&self, mut action: A, mode: DriveMode) -> anyhow::Result<()>
+	async fn run_action_loop<A>(
+		&self,
+		mut action: A,
+		mode: DriveMode,
+		lock_guard: &ActionLockGuard,
+	) -> anyhow::Result<()>
 	where
 		A: WalletAction + Into<WalletActionCheckpoint> + Clone,
 	{
@@ -597,7 +683,7 @@ impl Wallet {
 					// fails is only logged: a caller told it failed might repeat
 					// a payment that went through. The checkpoint it leaves is
 					// driven again, which `advance` must allow, until it is gone.
-					if let Err(e) = self.stop_wallet_action(&id).await {
+					if let Err(e) = self.stop_wallet_action(lock_guard).await {
 						warn!("action {} done but couldn't clean up: {:#}", id, e);
 					}
 					return Ok(());
@@ -605,7 +691,7 @@ impl Wallet {
 				Advance::Failed(e) => {
 					// The caller must hear that the action may still hold vtxos
 					// or a checkpoint.
-					if let Err(cleanup) = self.stop_wallet_action(&id).await {
+					if let Err(cleanup) = self.stop_wallet_action(lock_guard).await {
 						return Err(anyhow!(
 							"action {} failed, then releasing its vtxos and removing its \
 							checkpoint failed: {:#}; it failed with: {:#}",

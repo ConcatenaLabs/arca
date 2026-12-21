@@ -2,6 +2,7 @@ use clap;
 use log::info;
 
 use bark::Wallet;
+use bark::actions::CancelOutcome;
 use bark_json as json;
 
 use bark_cli::util::output_json;
@@ -21,6 +22,9 @@ pub enum ActionCommand {
 	/// again and its movement is recorded as canceled. An offboard whose split
 	/// or forfeit signatures may be with the server, or whose tx the server may
 	/// have signed, or that was broadcast, is refused.
+	///
+	/// An offboard that had already ended (phase `abandoned`) is not canceled
+	/// again: its cleanup is completed, and its movement keeps how it ended.
 	#[command()]
 	Cancel {
 		/// The id of the action, as `bark action list` and the log show it
@@ -34,14 +38,23 @@ pub async fn execute_action_command(
 ) -> anyhow::Result<()> {
 	match cmd {
 		ActionCommand::List => {
-			let actions = wallet.pending_wallet_actions().await?.iter()
-				.map(json::cli::PendingWalletAction::from)
-				.collect::<Vec<_>>();
+			let mut actions = Vec::new();
+			for action in wallet.pending_wallet_actions().await? {
+				let vtxos = wallet.wallet_action_vtxo_ids(&action).await?;
+				actions.push(json::cli::PendingWalletAction::new(&action, vtxos));
+			}
 			output_json(&actions);
 		},
 		ActionCommand::Cancel { id } => {
-			wallet.cancel_wallet_action(&id).await?;
-			info!("Action {} canceled", id);
+			match wallet.cancel_wallet_action(&id).await? {
+				CancelOutcome::Canceled => {
+					info!("Action {} canceled; the VTXOs it held are spendable again", id);
+				},
+				CancelOutcome::CleanupCompleted { ending } => info!(
+					"Action {} had already ended ({:?}), so it was not canceled; its cleanup \
+					is now complete and the VTXOs it held are spendable again", id, ending,
+				),
+			}
 		},
 	}
 

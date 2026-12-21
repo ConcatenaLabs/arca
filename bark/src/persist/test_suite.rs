@@ -32,7 +32,7 @@ use crate::persist::models::{SerdeRoundState, StoredExit, StoredRoundState, Unlo
 use crate::lock_manager::LockManager;
 use crate::lock_manager::memory::MemoryLockManager;
 use crate::round::{RoundFlowState, RoundParticipation, RoundState};
-use crate::vtxo::{VtxoState, VtxoStateKind, WalletVtxo};
+use crate::vtxo::{VtxoLockHolder, VtxoState, VtxoStateKind, WalletVtxo};
 use crate::WalletProperties;
 
 // ---------------------------------------------------------------------------
@@ -77,6 +77,7 @@ macro_rules! bark_persister_tests {
 			test_remove_vtxo,
 			test_has_spent_vtxo,
 			test_store_vtxos_idempotent,
+			test_store_vtxos_keeps_an_existing_vtxo,
 
 			test_create_and_get_movement,
 			test_update_movement,
@@ -517,6 +518,37 @@ pub async fn test_store_vtxos_idempotent(db: &impl BarkPersister) {
 	assert_eq!(stored.state, VtxoState::Spendable, "the state survives a repeated store");
 	assert_eq!(db.get_all_vtxos().await.expect("get_all_vtxos").len(), 1,
 		"a repeated store must not insert a second row");
+}
+
+/// Storing a vtxo already stored changes nothing about it: not its state,
+/// which may have moved on since, nor its registration. A retried step that
+/// stores the vtxos it made must not wind them back to how it made them.
+pub async fn test_store_vtxos_keeps_an_existing_vtxo(db: &impl BarkPersister) {
+	let vtxo = &VTXO_VECTORS.board_vtxo;
+	let locked = VtxoState::Locked {
+		holder: Some(VtxoLockHolder::Action { id: "an-action".to_owned() }),
+	};
+
+	db.store_vtxos(&[(vtxo, &locked)]).await.expect("initial store_vtxos");
+	db.mark_vtxos_registered(&[vtxo.id()]).await.expect("mark_vtxos_registered");
+	db.update_vtxo_state_checked(vtxo.id(), VtxoState::Spendable, &[VtxoStateKind::Locked])
+		.await.expect("release the lock");
+
+	db.store_vtxos(&[(vtxo, &locked)]).await.expect("repeated store_vtxos");
+
+	let stored = db.get_wallet_vtxo(vtxo.id()).await.expect("get_wallet_vtxo").unwrap();
+	assert_eq!(stored.state, VtxoState::Spendable, "a repeated store must keep the newer state");
+	assert!(stored.registered, "a repeated store must keep the registration");
+	assert!(db.get_unregistered_vtxo_ids().await.expect("get_unregistered_vtxo_ids").is_empty(),
+		"a repeated store must not mark the vtxo unregistered");
+	assert!(db.get_vtxos_by_state(&[VtxoStateKind::Locked]).await.expect("by state").is_empty(),
+		"a repeated store must not list the vtxo as locked again");
+	assert_eq!(
+		db.get_vtxos_by_state(&[VtxoStateKind::Spendable]).await.expect("by state")
+			.iter().map(|v| v.vtxo.id()).collect::<Vec<_>>(),
+		vec![vtxo.id()],
+		"the vtxo stays listed as spendable",
+	);
 }
 
 // ---------------------------------------------------------------------------

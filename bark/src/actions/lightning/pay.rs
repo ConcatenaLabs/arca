@@ -216,16 +216,11 @@ impl WalletAction for LightningSend {
 
 	async fn on_rejection(self, wallet: &Wallet, error: AdvanceError) -> anyhow::Result<Advance<Self>> {
 		match self.progress.clone() {
-			// Nothing committed server-side: drop the locks and the row
-			// ourselves, then bail. We can't rely on the executor's
-			// `Advance::Done` path because we want the original error
-			// surfaced to the caller.
+			// Nothing committed server-side: fail, so that the executor drops
+			// the locks and the row, under the action's lock, and surfaces the
+			// original error to the caller.
 			Progress::Start => {
-				let id = self.id();
-				error!("Could not start lightning send {}: {:?}", id, error);
-				if let Err(cancel_err) = wallet.stop_wallet_action(&id).await {
-					warn!("could not cancel start-phase lightning send {}: {:#}", id, cancel_err);
-				}
+				error!("Could not start lightning send {}: {:?}", self.id(), error);
 				Ok(Advance::Failed(error.into()))
 			},
 			Progress::HtlcReceived(htlcs) |

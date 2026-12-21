@@ -6,7 +6,7 @@ use log::{info, warn};
 use ark::vtxo::VtxoRef;
 
 use crate::Wallet;
-use crate::actions::{DriveMode, WalletActionId};
+use crate::actions::{CancelOutcome, DriveMode, WalletActionId};
 use crate::actions::offboard::{
 	Offboard, Progress, StartOffboardSpec, cancel_offboard, start_offboard,
 };
@@ -52,17 +52,21 @@ impl Wallet {
 	/// that is cut short, the offboard stays canceled and the next sync, or
 	/// cancel, completes it.
 	///
+	/// An offboard that had already ended, failed or canceled, and whose
+	/// cleanup was cut short, is not canceled again: its cleanup is completed,
+	/// and [CancelOutcome::CleanupCompleted] says how it had ended.
+	///
 	/// Refused, changing nothing, while its split may be with the server, or
 	/// when the offboard may already have handed its forfeit signatures to the
 	/// server, or its tx was signed or broadcast: its vtxos may belong to the
 	/// server by then (see [Progress::cancel_refusal]). Also refused while the
 	/// offboard is being driven, e.g. by a sync running alongside.
-	pub async fn cancel_offboard(&self, id: &WalletActionId) -> anyhow::Result<()> {
-		let _guard = self.inner.lock_manager.try_lock(id).await
+	pub async fn cancel_offboard(&self, id: &WalletActionId) -> anyhow::Result<CancelOutcome> {
+		let guard = self.try_lock_action(id).await
 			.with_context(|| format!("offboard {} is being worked on right now; try again", id))?;
 		let action = self.offboard_checkpoint(id).await?
 			.with_context(|| format!("no pending offboard with id {}", id))?;
-		cancel_offboard(self, &action).await
+		cancel_offboard(self, &action, &guard).await
 	}
 
 	/// Fetches the current checkpoint for the given action id, if any.
@@ -121,7 +125,7 @@ impl Wallet {
 
 	async fn run_offboard(&self, action: Offboard) -> anyhow::Result<Txid> {
 		let offboard_id = action.id();
-		let guard = self.inner.lock_manager.try_lock(&offboard_id).await
+		let guard = self.try_lock_action(&offboard_id).await
 			.context("offboard action already in progress")?;
 
 		self.inner.db.upsert_wallet_action_checkpoint(&offboard_id, &action.clone().into()).await

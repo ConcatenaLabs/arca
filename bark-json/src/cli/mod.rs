@@ -478,8 +478,9 @@ pub struct PendingWalletAction {
 	pub kind: String,
 	/// The phase an offboard is in; not given for other kinds
 	pub phase: Option<String>,
-	/// The VTXOs the current step of an offboard spends or holds; empty for
-	/// other kinds
+	/// The VTXOs the current step of an offboard spends or holds, or once it
+	/// is `abandoned`, those it still holds until its cleanup completes; empty
+	/// for other kinds
 	#[cfg_attr(feature = "utoipa", schema(value_type = Vec<String>))]
 	pub vtxos: Vec<VtxoId>,
 	/// Whether the action can be cancelled now
@@ -488,15 +489,17 @@ pub struct PendingWalletAction {
 	pub cancel_refusal: Option<String>,
 }
 
-impl From<&WalletActionCheckpoint> for PendingWalletAction {
-	fn from(action: &WalletActionCheckpoint) -> Self {
-		let offboard = action.as_offboard();
+impl PendingWalletAction {
+	/// `action`, naming `vtxos`, as
+	/// [Wallet::wallet_action_vtxo_ids](bark::Wallet::wallet_action_vtxo_ids)
+	/// lists them for it.
+	pub fn new(action: &WalletActionCheckpoint, vtxos: Vec<VtxoId>) -> Self {
 		let refusal = action.cancel_refusal();
 		PendingWalletAction {
 			id: action.id(),
 			kind: action.kind_name().to_owned(),
-			phase: offboard.map(|o| o.progress.name().to_owned()),
-			vtxos: offboard.map(|o| o.step_vtxo_ids()).unwrap_or_default(),
+			phase: action.as_offboard().map(|o| o.progress.name().to_owned()),
+			vtxos,
 			cancellable: refusal.is_none(),
 			cancel_refusal: refusal.map(str::to_owned),
 		}

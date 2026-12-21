@@ -13,7 +13,8 @@
 //!   returns the action in [`Progress::Start`]; [`lock_vtxos`] then locks
 //!   the inputs under the action id.
 //! - For `SendOnchain` only, the inputs are split by an arkoor into an
-//!   exact-sized offboard vtxo plus change: [`Progress::SplitRequested`] is
+//!   exact-sized offboard vtxo plus change: [`Progress::PrepareSplit`] checks
+//!   the locked inputs can still be split, [`Progress::SplitRequested`] is
 //!   written before the request goes to the server, [`arkoor_split_offboard`]
 //!   has the server cosign it and keeps the signed vtxos in
 //!   [`Progress::SplitCosigned`], [`record_arkoor_split`] stores them in the
@@ -33,9 +34,11 @@
 //! ([`Progress::cancel_refusal`]), except while its split may be with the
 //! server. In that stretch an offboard whose step needs a vtxo that has
 //! expired ends by itself (`Offboard::fail_if_expired`), and its owner can
-//! cancel it ([`Wallet::cancel_offboard`]). Either way it first enters
-//! [`Progress::Abandoned`], from which nothing leads but its cleanup, so a
-//! cleanup cut short is completed later and the offboard never resumes.
+//! cancel it ([`Wallet::cancel_offboard`]). A split that may be with the
+//! server ends only once the server has refused it and one of its inputs has
+//! expired. Either way it first enters [`Progress::Abandoned`], from which
+//! nothing leads but its cleanup, so a cleanup cut short is completed later
+//! and the offboard never resumes.
 
 use std::collections::HashSet;
 use std::iter;
@@ -58,7 +61,10 @@ use bitcoin_ext::{BlockHeight, TxStatus};
 use server_rpc::{protos, TryFromBytes};
 
 use crate::{Wallet, WalletVtxo};
-use crate::actions::{Advance, AdvanceError, WalletAction, WalletActionId, BASE_RETRY_BACKOFF};
+use crate::actions::{
+	ActionLockGuard, Advance, AdvanceError, CancelOutcome, WalletAction, WalletActionId,
+	BASE_RETRY_BACKOFF,
+};
 use crate::arkoor::{split_change_amount, ArkoorCreateError};
 use crate::movement::update::MovementUpdate;
 use crate::movement::{MovementDestination, MovementId, MovementStatus};
@@ -99,12 +105,15 @@ impl Offboard {
 	/// The vtxos the current step spends, registers or forfeits: whether
 	/// they have expired decides whether the step can still succeed.
 	///
-	/// Empty once the offboard is [Progress::Abandoned]: it keeps nothing.
+	/// Empty once the offboard is [Progress::Abandoned]: it has no step left,
+	/// only the cleanup that releases what it still holds
+	/// ([Wallet::wallet_action_vtxo_ids] lists those).
 	pub fn step_vtxo_ids(&self) -> Vec<VtxoId> {
 		match &self.progress {
-			Progress::Start | Progress::SplitWithArkoor | Progress::SplitRequested => {
-				self.kind.vtxo_ids().clone()
-			},
+			Progress::Start |
+			Progress::PrepareSplit |
+			Progress::SplitWithArkoor |
+			Progress::SplitRequested => self.kind.vtxo_ids().clone(),
 			Progress::SplitCosigned { offboard_vtxos, change_vtxos } => {
 				offboard_vtxos.iter().chain(change_vtxos).map(|v| v.id()).collect()
 			},
@@ -127,7 +136,10 @@ impl Offboard {
 			return Vec::new();
 		}
 		match &self.progress {
-			Progress::Start | Progress::SplitWithArkoor | Progress::SplitRequested => Vec::new(),
+			Progress::Start |
+			Progress::PrepareSplit |
+			Progress::SplitWithArkoor |
+			Progress::SplitRequested => Vec::new(),
 			Progress::SplitCosigned { offboard_vtxos, .. } => {
 				offboard_vtxos.iter().map(|v| v.id()).collect()
 			},
@@ -172,15 +184,38 @@ impl Offboard {
 	/// expired, the tip can't be read, the action is already abandoned, or it
 	/// is where its vtxos may be the server's: once its split may have reached
 	/// the server, or its forfeits. Those stay locked whatever their expiry.
+	///
+	/// One exception: a [Progress::SplitWithArkoor] written by an older bark,
+	/// whose inputs are all still locked by it and untouched, with nothing a
+	/// split makes in the wallet (`Offboard::split_left_no_trace`). The testnet
+	/// faucet's offboard that retried for ever is one: it picked an input that
+	/// had already expired, which the server refuses to split.
 	pub(crate) async fn fail_if_expired(
 		&self,
 		wallet: &Wallet,
 	) -> anyhow::Result<Option<Advance<Self>>> {
-		if matches!(self.progress, Progress::Abandoned { .. }) ||
-			self.progress.cancel_refusal().is_some()
-		{
-			return Ok(None);
+		match &self.progress {
+			Progress::Abandoned { .. } => return Ok(None),
+			// Whether its split may be with the server is for the wallet to tell.
+			Progress::SplitWithArkoor => {},
+			progress if progress.cancel_refusal().is_some() => return Ok(None),
+			_ => {},
 		}
+		self.abandon_for_expiry(wallet, None).await
+	}
+
+	/// This offboard abandoned, as failed, if a vtxo its current step needs has
+	/// expired; `None` when none has, or the tip can't be read.
+	///
+	/// The caller decides whether the phase lets it go. A split that may have
+	/// reached the server is kept, whatever has expired, while the wallet shows
+	/// a trace of it (`Offboard::split_left_no_trace`). `refusal` is the
+	/// server's answer to the step, if it gave one, for the reason recorded.
+	async fn abandon_for_expiry(
+		&self,
+		wallet: &Wallet,
+		refusal: Option<&AdvanceError>,
+	) -> anyhow::Result<Option<Advance<Self>>> {
 		let tip = match wallet.inner.chain.tip().await {
 			Ok(tip) => tip,
 			Err(e) => {
@@ -201,12 +236,47 @@ impl Offboard {
 			return Ok(None);
 		}
 
-		let reason = format!(
+		if self.progress.split_may_be_with_server() && !self.split_left_no_trace(wallet).await? {
+			warn!("offboard {} in phase {} has expired input(s) {}, but the wallet shows its \
+				split may have run (an input it no longer holds, or a vtxo it holds that is \
+				no input); its vtxos stay locked",
+				self.id, self.progress.name(), list_vtxo_ids(&expired),
+			);
+			return Ok(None);
+		}
+
+		let mut reason = format!(
 			"offboard {} can never complete in phase {}: its vtxo(s) {} had expired by \
 			block {}; it has ended and what it held is spendable again, for a refresh",
 			self.id, self.progress.name(), list_vtxo_ids(&expired), tip,
 		);
+		if let Some(refusal) = refusal {
+			reason = format!("{}; the server refused its split: {}", reason, refusal);
+		}
 		Ok(Some(Advance::Next(self.abandon(Ending::Failed, reason))))
+	}
+
+	/// Whether the wallet shows nothing of this offboard's `SendOnchain` split
+	/// having run: every input is still locked by the offboard, and it holds
+	/// no other vtxo.
+	///
+	/// A split is only known to the wallet once the server's answer is in: the
+	/// step that gets it stores the vtxos the split made, locked by the
+	/// offboard, and marks the inputs spent. A bark that wrote
+	/// [Progress::SplitWithArkoor] did all of that in the step that sent the
+	/// request, so any of it left behind means the server cosigned the split
+	/// and its inputs are no longer ours to give back.
+	async fn split_left_no_trace(&self, wallet: &Wallet) -> anyhow::Result<bool> {
+		let inputs = self.kind.vtxo_ids();
+		let ours = VtxoState::Locked { holder: Some(VtxoLockHolder::Action { id: self.id.clone() }) };
+		for id in inputs {
+			match wallet.inner.db.get_wallet_vtxo(*id).await? {
+				Some(vtxo) if vtxo.state == ours => {},
+				_ => return Ok(false),
+			}
+		}
+		let held = wallet.get_vtxos_locked_by_action(&self.id).await?;
+		Ok(held.iter().all(|v| inputs.contains(&v.id())))
 	}
 }
 
@@ -293,17 +363,32 @@ impl Ending {
 
 /// The phases of offboarding.
 ///
-/// `SplitWithArkoor`, `SplitRequested`, `SplitCosigned` and
-/// `ArkoorRegistrationRequired` are only reached from the `SendOnchain` kind;
-/// the `OffboardWhole` kind transitions directly from `Start` to
-/// `ReadyForOffboard`. Any phase that [Progress::cancel_refusal] lets go can
-/// end in `Abandoned`.
+/// `PrepareSplit`, `SplitRequested`, `SplitCosigned` and
+/// `ArkoorRegistrationRequired` are only reached from the `SendOnchain` kind,
+/// in that order; the `OffboardWhole` kind transitions directly from `Start`
+/// to `ReadyForOffboard`. `SplitWithArkoor` is only ever read from a
+/// checkpoint an older bark wrote. Any phase that [Progress::cancel_refusal]
+/// lets go can end in `Abandoned`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Progress {
 	/// Inputs need locking, but we have selected VTXOs to offboard.
 	Start,
-	/// `SendOnchain` intermediate: We need to perform an arkoor to split the VTXOs so we can
-	/// offboard the exact amount requested. Nothing has been sent to the server yet.
+	/// `SendOnchain` intermediate: the inputs are locked, and need an arkoor
+	/// split so we can offboard the exact amount requested. Nothing has been
+	/// sent to the server yet, so the offboard can still be cancelled, and ends
+	/// by itself if an input has expired, which the server would refuse to
+	/// split.
+	PrepareSplit,
+	/// `SendOnchain` intermediate, as an older bark wrote it: its split step
+	/// sent the cosign request to the server and stored what came back all
+	/// from this phase, so a checkpoint here may be one that step left
+	/// partway, with the server holding the inputs spent. This bark never
+	/// writes it.
+	///
+	/// So it can't be cancelled. Driven, it moves on to
+	/// [Progress::SplitRequested], which asks the server again. It ends by
+	/// itself only where an input has expired and the wallet shows nothing of
+	/// a split (`Offboard::split_left_no_trace`).
 	SplitWithArkoor,
 	/// `SendOnchain` intermediate: the split's cosign request may have reached
 	/// the server, which holds the inputs spent once it cosigns. Written before
@@ -313,8 +398,11 @@ pub enum Progress {
 	/// A transient error or a crash sends the request again: the server
 	/// cosigns again a split it has already cosigned (as driving every step
 	/// twice, under `BARK_DOUBLE_DRIVE_ACTIONS`, has it do), so the outcome is
-	/// recovered. Only the server's refusal ends the offboard, since then it
-	/// holds no split of the inputs.
+	/// recovered. A refusal doesn't prove that the server holds no split: the
+	/// request refused may repeat one whose answer was lost. So the offboard
+	/// waits here, its inputs locked, and ends only once the server has
+	/// refused it and an input has expired: the server never splits an
+	/// expired vtxo, so it never cosigns this split again.
 	SplitRequested,
 	/// `SendOnchain` intermediate: the server cosigned the split, so the inputs
 	/// are spent and the vtxos it made are ours. They are kept here, written in
@@ -401,6 +489,7 @@ impl Progress {
 	pub fn name(&self) -> &'static str {
 		match self {
 			Progress::Start => "start",
+			Progress::PrepareSplit => "prepare-split",
 			Progress::SplitWithArkoor => "split-with-arkoor",
 			Progress::SplitRequested => "split-requested",
 			Progress::SplitCosigned { .. } => "split-cosigned",
@@ -422,7 +511,8 @@ impl Progress {
 	/// the vtxos the split made. Except while the split itself is under way:
 	/// from [Progress::SplitRequested] the server may hold the inputs spent,
 	/// and until [Progress::SplitCosigned] has stored what it made in the
-	/// wallet, giving them back would lose that. From
+	/// wallet, giving them back would lose that. A [Progress::SplitWithArkoor]
+	/// an older bark wrote is in the same position. From
 	/// [Progress::OffboardTxPrepared] on, a finish request carrying our
 	/// forfeit signatures may have reached the server even if its answer was
 	/// lost, and the server can then commit the signed tx at any time, making
@@ -435,10 +525,15 @@ impl Progress {
 	pub fn cancel_refusal(&self) -> Option<&'static str> {
 		match self {
 			Progress::Start |
-			Progress::SplitWithArkoor |
+			Progress::PrepareSplit |
 			Progress::ArkoorRegistrationRequired { .. } |
 			Progress::ReadyForOffboard { prior_txid: None, .. } |
 			Progress::Abandoned { .. } => None,
+			Progress::SplitWithArkoor => Some(
+				"it was written by an older bark, which sent its split to the server from \
+				this phase, so the server may hold its inputs spent; \
+				it is retried until the server's answer is known",
+			),
 			Progress::SplitRequested => Some(
 				"its split may have reached the server, which then holds its inputs spent; \
 				it is retried until the server's answer is known",
@@ -459,6 +554,17 @@ impl Progress {
 				"the offboard tx has been broadcast",
 			),
 		}
+	}
+
+	/// Whether the offboard has been abandoned, with only its cleanup left.
+	pub fn is_abandoned(&self) -> bool {
+		matches!(self, Progress::Abandoned { .. })
+	}
+
+	/// Whether a `SendOnchain` split's cosign request may have reached the
+	/// server, with its answer not yet in the wallet.
+	fn split_may_be_with_server(&self) -> bool {
+		matches!(self, Progress::SplitWithArkoor | Progress::SplitRequested)
 	}
 }
 
@@ -497,9 +603,10 @@ impl WalletAction for Offboard {
 			Progress::Start => {
 				lock_vtxos(wallet, &self).await?
 			},
-			Progress::SplitWithArkoor => {
+			Progress::PrepareSplit | Progress::SplitWithArkoor => {
 				// The server refuses expired vtxos as arkoor inputs, so don't
-				// ask it to split one: end the action instead.
+				// ask it to split one: end the action instead (an older bark's
+				// split only where it left no trace in the wallet).
 				if let Some(abandoned) = self.fail_if_expired(wallet).await? {
 					return Ok(abandoned);
 				}
@@ -608,6 +715,7 @@ impl WalletAction for Offboard {
 				let delay = attempts.pow(2) * BASE_RETRY_BACKOFF;
 				return Ok(Advance::Park { state: self, wake_after: Some(delay), error: Some(err) });
 			},
+			Progress::PrepareSplit |
 			Progress::SplitWithArkoor |
 			Progress::SplitRequested |
 			Progress::SplitCosigned { .. } |
@@ -639,7 +747,10 @@ impl WalletAction for Offboard {
 		error: AdvanceError,
 	) -> anyhow::Result<Advance<Self>> {
 		match &self.progress {
+			// None of these steps asks the server anything.
 			Progress::Start |
+			Progress::PrepareSplit |
+			Progress::SplitWithArkoor |
 			Progress::SplitCosigned { .. } |
 			Progress::AwaitingConfirmations { .. } |
 			Progress::Abandoned { .. } => {
@@ -651,13 +762,32 @@ impl WalletAction for Offboard {
 					error: Some(error.into())
 				})
 			},
-			Progress::SplitWithArkoor | Progress::SplitRequested => {
-				// The server refused to cosign the split, so it holds no split
-				// of the inputs (it would cosign one it holds again): they are
-				// still ours and it is safe to give them back.
-				let reason = format!("{:#}", anyhow::Error::from(error)
-					.context(format!("server refused the split of offboard {}", self.id)));
-				Ok(Advance::Next(self.abandon(Ending::Failed, reason)))
+			Progress::SplitRequested => {
+				// The server refused to cosign the split. That doesn't prove it
+				// holds no split of the inputs: this request may repeat one it
+				// cosigned, whose answer was lost, and a refusal of the repeat
+				// looks like any other. Nor can the refusal prove the inputs
+				// unspent, as some prepare refusals do
+				// (`rejection_proves_inputs_spendable`): the server has no such
+				// refusal for a cosign request. So the inputs stay locked,
+				// unless one has expired. The server never splits an expired
+				// vtxo, so it never cosigns this split again: the offboard can
+				// never complete, and what a cosign whose answer was lost made
+				// can never reach the wallet, so keeping the inputs locked
+				// saves nothing. Even then the offboard is kept while the
+				// wallet shows a trace of a split.
+				if let Some(abandoned) = self.abandon_for_expiry(wallet, Some(&error)).await? {
+					return Ok(abandoned);
+				}
+				error!("Server refused the split of offboard {}, which it may already hold \
+					cosigned; its inputs stay locked and the split will be requested again: {:#}",
+					self.id, error,
+				);
+				Ok(Advance::Park {
+					state: self.clone(),
+					wake_after: Some(CONFIRMATION_POLL_INTERVAL),
+					error: Some(error),
+				})
 			},
 			Progress::ArkoorRegistrationRequired { offboard_vtxo_ids, .. } => {
 				// The split's vtxos are still ours, nothing was forfeited. Once
@@ -871,7 +1001,7 @@ async fn lock_vtxos(
 			})
 		},
 		OffboardKind::SendOnchain { .. } => {
-			Ok(Progress::SplitWithArkoor)
+			Ok(Progress::PrepareSplit)
 		},
 	}
 }
@@ -1172,6 +1302,9 @@ async fn finish_offboard(
 /// Whether a server rejection of a prepare request proves the input
 /// vtxos were still spendable when the server processed it.
 ///
+/// Only for `prepare_offboard`: a split's cosign request has no refusal that
+/// proves this.
+///
 /// The server validates the request parameters (fee rate freshness,
 /// amounts, the address blocklist) only after its input spendability
 /// check, so these rejections can only be raised for unspent inputs.
@@ -1432,41 +1565,52 @@ async fn end_offboard_movement(
 /// else changes, so a cancel cut short is completed by the next drive, sync
 /// or cancel rather than resuming the offboard; an error here means just
 /// that. Cancelling an offboard already abandoned only completes its cleanup,
-/// keeping how it ended.
+/// keeping how it ended, and says so ([CancelOutcome::CleanupCompleted]).
 ///
 /// Refused, changing nothing, once the offboard is where its vtxos may be the
-/// server's ([Progress::cancel_refusal]). The caller must hold the action's
-/// lock, so that no drive of it runs alongside.
-pub(crate) async fn cancel_offboard(wallet: &Wallet, action: &Offboard) -> anyhow::Result<()> {
+/// server's ([Progress::cancel_refusal]). `guard` is the action's lock, so
+/// that no drive of it runs alongside, and `action` its checkpoint as read
+/// under it.
+pub(crate) async fn cancel_offboard(
+	wallet: &Wallet,
+	action: &Offboard,
+	guard: &ActionLockGuard,
+) -> anyhow::Result<CancelOutcome> {
+	ensure!(*guard.id() == action.id,
+		"offboard {} canceled under the lock of action {}", action.id, guard.id(),
+	);
 	if let Some(reason) = action.progress.cancel_refusal() {
 		bail!("offboard {} cannot be cancelled in phase {}: {}",
 			action.id, action.progress.name(), reason,
 		);
 	}
-	let abandoned = match &action.progress {
-		Progress::Abandoned { .. } => action.clone(),
+	let (abandoned, outcome) = match &action.progress {
+		Progress::Abandoned { ending, .. } => {
+			(action.clone(), CancelOutcome::CleanupCompleted { ending: *ending })
+		},
 		_ => {
 			let abandoned = action.abandon(
 				Ending::Canceled, format!("offboard {} was canceled by its owner", action.id),
 			);
 			wallet.inner.db.upsert_wallet_action_checkpoint(&abandoned.id, &abandoned.clone().into())
 				.await.with_context(|| format!("failed to mark offboard {} canceled", action.id))?;
-			abandoned
+			(abandoned, CancelOutcome::Canceled)
 		},
 	};
 	release_abandoned_offboard(wallet, &abandoned).await?;
-	wallet.inner.db.remove_wallet_action_checkpoint(&abandoned.id).await
+	wallet.stop_wallet_action(guard).await
 		.with_context(|| format!("failed to remove offboard {}", action.id))?;
-	match &action.progress {
-		Progress::Abandoned { ending, .. } => info!(
+	match outcome {
+		CancelOutcome::CleanupCompleted { ending } => info!(
 			"Offboard {} had already ended ({:?}); its cleanup is complete and the vtxos \
 			it held are spendable again", action.id, ending,
 		),
-		_ => info!("Offboard {} canceled in phase {}; the vtxos it held are spendable again",
+		CancelOutcome::Canceled => info!(
+			"Offboard {} canceled in phase {}; the vtxos it held are spendable again",
 			action.id, action.progress.name(),
 		),
 	}
-	Ok(())
+	Ok(outcome)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1481,10 +1625,8 @@ mod test {
 
 	use crate::actions::DriveMode;
 	use crate::movement::Movement;
-	use crate::persist::adaptor::{
-		partition, Query, QueryRange, Record, StorageAdaptor, StorageAdaptorWrapper,
-	};
-	use crate::persist::adaptor::memory::MemoryStorageAdaptor;
+	use crate::persist::adaptor::{partition, StorageAdaptorWrapper};
+	use crate::persist::adaptor::faulty::{fail_writes, Faults, FaultyStore};
 
 	use super::*;
 
@@ -1514,62 +1656,11 @@ mod test {
 		Wallet::new_for_test(Arc::new(StorageAdaptorWrapper::new_memory()), TIP).await
 	}
 
-	/// An in-memory store whose writes to the partitions listed in `failing`
-	/// fail, to cut a step short where a crash or a full disk would.
-	struct FaultyStore {
-		inner: MemoryStorageAdaptor,
-		failing: Arc<std::sync::Mutex<Vec<u8>>>,
-	}
-
-	impl FaultyStore {
-		fn check_write(&self, partition: u8) -> anyhow::Result<()> {
-			if self.failing.lock().unwrap().contains(&partition) {
-				bail!("injected write failure in partition {}", partition);
-			}
-			Ok(())
-		}
-	}
-
-	#[async_trait]
-	impl StorageAdaptor for FaultyStore {
-		async fn put(&mut self, record: Record) -> anyhow::Result<()> {
-			self.check_write(record.partition)?;
-			self.inner.put(record).await
-		}
-
-		async fn get(&self, partition: u8, pk: &[u8]) -> anyhow::Result<Option<Record>> {
-			self.inner.get(partition, pk).await
-		}
-
-		async fn delete(&mut self, partition: u8, pk: &[u8]) -> anyhow::Result<Option<Record>> {
-			self.check_write(partition)?;
-			self.inner.delete(partition, pk).await
-		}
-
-		async fn query_sorted<R: QueryRange>(&self, query: Query<R>)
-			-> anyhow::Result<Vec<Record>>
-		{
-			self.inner.query_sorted(query).await
-		}
-
-		async fn get_all(&self, partition: u8) -> anyhow::Result<Vec<Record>> {
-			self.inner.get_all(partition).await
-		}
-	}
-
-	/// The partitions whose writes fail in a [faulty_wallet].
-	type Faults = Arc<std::sync::Mutex<Vec<u8>>>;
-
 	/// A test wallet over a [FaultyStore], and the switch for its faults.
 	async fn faulty_wallet() -> (Wallet, Faults) {
-		let failing = Faults::default();
-		let store = FaultyStore { inner: MemoryStorageAdaptor::new(), failing: failing.clone() };
+		let (store, faults) = FaultyStore::new();
 		let wallet = Wallet::new_for_test(Arc::new(StorageAdaptorWrapper::new(store)), TIP).await;
-		(wallet, failing)
-	}
-
-	fn fail_writes(faults: &Faults, partitions: &[u8]) {
-		*faults.lock().unwrap() = partitions.to_vec();
+		(wallet, faults)
 	}
 
 	fn held_by(id: &str) -> VtxoState {
@@ -1661,6 +1752,7 @@ mod test {
 		let tx = dummy_tx();
 		vec![
 			Progress::Start,
+			Progress::PrepareSplit,
 			Progress::SplitWithArkoor,
 			Progress::SplitRequested,
 			Progress::SplitCosigned {
@@ -1703,6 +1795,7 @@ mod test {
 	/// The kind of offboard that reaches `progress`.
 	fn kind_for(progress: &Progress, inputs: &[&Vtxo<Full>]) -> OffboardKind {
 		match progress {
+			Progress::PrepareSplit |
 			Progress::SplitWithArkoor |
 			Progress::SplitRequested |
 			Progress::SplitCosigned { .. } |
@@ -1725,7 +1818,9 @@ mod test {
 		assert_eq!(refused, [
 			("start", false),
 			// Nothing has been sent to the server yet.
-			("split-with-arkoor", false),
+			("prepare-split", false),
+			// An older bark sent the split from this phase.
+			("split-with-arkoor", true),
 			// The server may hold the inputs spent.
 			("split-requested", true),
 			// The vtxos the split made are not stored yet.
@@ -1740,6 +1835,17 @@ mod test {
 			// A cancel only completes its cleanup.
 			("abandoned", false),
 		]);
+	}
+
+	/// A checkpoint an older bark wrote in its split phase still reads, as the
+	/// phase this bark treats as possibly with the server, and a new offboard's
+	/// phase before its split is written under a name of its own.
+	#[test]
+	fn an_older_barks_split_phase_still_reads() {
+		let read = serde_json::from_str::<Progress>("\"SplitWithArkoor\"").unwrap();
+		assert_eq!(read, Progress::SplitWithArkoor);
+		assert!(read.cancel_refusal().is_some());
+		assert_eq!(serde_json::to_string(&Progress::PrepareSplit).unwrap(), "\"PrepareSplit\"");
 	}
 
 	#[test]
@@ -1763,16 +1869,24 @@ mod test {
 	/// The testnet faucet's case: a send-onchain whose inputs were picked
 	/// while one of them was expired. The server refuses to split it, so the
 	/// offboard must end on the first pass, give back both inputs, and not
-	/// run again.
+	/// run again: one that this bark started, before it asks the server, and
+	/// the faucet's own, written by an older bark that left no trace of a
+	/// split in the wallet.
 	#[tokio::test]
 	async fn expired_send_onchain_ends_once_and_releases_its_inputs() {
+		for progress in [Progress::PrepareSplit, Progress::SplitWithArkoor] {
+			expired_send_onchain_ends_once_in(progress).await;
+		}
+	}
+
+	async fn expired_send_onchain_ends_once_in(progress: Progress) {
 		let wallet = wallet().await;
 		let (expired, fresh) = faucet_coins();
 		store_locked(&wallet, &[&expired, &fresh], ID).await;
 		// Held by another action, which this one must not touch.
 		let other = vtxo(50_000, TIP + 500);
 		store_locked(&wallet, &[&other], "another-action").await;
-		persist(&wallet, &offboard(send_onchain(&[&expired, &fresh]), Progress::SplitWithArkoor)).await;
+		persist(&wallet, &offboard(send_onchain(&[&expired, &fresh]), progress)).await;
 
 		wallet.sync_pending_offboards().await.unwrap();
 
@@ -1829,6 +1943,10 @@ mod test {
 		for (action, retried) in [
 			// Its split may now have reached the server, so it is retried from
 			// there.
+			(
+				offboard(send_onchain(&inputs), Progress::PrepareSplit),
+				offboard(send_onchain(&inputs), Progress::SplitRequested),
+			),
 			(
 				offboard(send_onchain(&inputs), Progress::SplitWithArkoor),
 				offboard(send_onchain(&inputs), Progress::SplitRequested),
@@ -1943,7 +2061,7 @@ mod test {
 		let fresh = [vtxo(233_339, TIP + 1), vtxo(19_532, TIP + 500)];
 		let inputs = [&fresh[0], &fresh[1]];
 		for action in [
-			offboard(send_onchain(&inputs), Progress::SplitWithArkoor),
+			offboard(send_onchain(&inputs), Progress::PrepareSplit),
 			offboard(offboard_whole(&inputs), ready(&inputs)),
 		] {
 			let wallet = wallet().await;
@@ -1952,7 +2070,8 @@ mod test {
 			store_locked(&wallet, &[&other], "another-action").await;
 			persist(&wallet, &action).await;
 
-			wallet.cancel_wallet_action(&ID.to_owned()).await.unwrap();
+			let outcome = wallet.cancel_wallet_action(&ID.to_owned()).await.unwrap();
+			assert_eq!(outcome, CancelOutcome::Canceled);
 
 			assert!(wallet.pending_wallet_actions().await.unwrap().is_empty());
 			for v in inputs {
@@ -2041,10 +2160,11 @@ mod test {
 		}
 	}
 
-	/// The server's refusal to cosign the split proves it holds no split of
-	/// the inputs, so the offboard ends and gives them back.
+	/// A refusal of the split, with an input expired, ends the offboard and
+	/// gives the inputs back: the server refuses to split an expired input,
+	/// and any split of it it did cosign made vtxos expiring with it.
 	#[tokio::test]
-	async fn a_refused_split_ends_the_offboard() {
+	async fn a_refused_split_of_an_expired_input_ends_the_offboard() {
 		let (expired, fresh) = faucet_coins();
 		let inputs = [&expired, &fresh];
 		let wallet = wallet().await;
@@ -2069,6 +2189,112 @@ mod test {
 		}
 		let history = wallet.history().await.unwrap();
 		assert_eq!(the_only_movement(&history).status, MovementStatus::Failed);
+	}
+
+	/// A refusal of the split while no input has expired proves nothing: the
+	/// request refused may repeat one the server cosigned, whose answer was
+	/// lost. The offboard waits where it is, its inputs locked, to ask again.
+	#[tokio::test]
+	async fn an_ambiguous_split_refusal_keeps_the_inputs_locked() {
+		let fresh = [vtxo(233_339, TIP + 1), vtxo(19_532, TIP + 500)];
+		let inputs = [&fresh[0], &fresh[1]];
+		let wallet = wallet().await;
+		store_locked(&wallet, &inputs, ID).await;
+		let action = offboard(send_onchain(&inputs), Progress::SplitRequested);
+		persist(&wallet, &action).await;
+
+		for refusal in [
+			tonic::Status::invalid_argument("input already spent"),
+			tonic::Status::not_found("unknown input"),
+		] {
+			match action.clone().on_rejection(&wallet, AdvanceError::Server(refusal)).await.unwrap() {
+				Advance::Park { state, wake_after, error } => {
+					assert_eq!(state, action);
+					assert!(wake_after.is_some(), "the split is to be requested again");
+					assert!(error.is_some(), "the refusal is reported");
+				},
+				_ => panic!("an ambiguous refusal must keep the split where it is"),
+			}
+			for v in inputs {
+				assert_eq!(state(&wallet, v).await, held_by(ID));
+			}
+			assert!(wallet.history().await.unwrap().is_empty());
+			let err = wallet.cancel_offboard(&ID.to_owned()).await.unwrap_err();
+			assert!(err.to_string().contains("cannot be cancelled"), "{:#}", err);
+		}
+	}
+
+	/// The kinds of trace a split leaves in the wallet once the server has
+	/// cosigned it, as an older bark's split step left them when cut short:
+	/// an input already marked spent, or a vtxo the split made, held by the
+	/// offboard.
+	#[derive(Debug, Clone, Copy)]
+	enum SplitTrace {
+		InputSpent,
+		SplitVtxoHeld,
+	}
+
+	/// An offboard of the faucet's coins, written by an older bark from the
+	/// phase it split them in, with `trace` of that split in `wallet`.
+	async fn legacy_split_with(wallet: &Wallet, trace: SplitTrace) -> (Offboard, Vec<Vtxo<Full>>) {
+		let (expired, fresh) = faucet_coins();
+		store_locked(wallet, &[&expired, &fresh], ID).await;
+		match trace {
+			SplitTrace::InputSpent => {
+				wallet.mark_vtxos_as_spent(&[fresh.id()]).await.unwrap();
+			},
+			SplitTrace::SplitVtxoHeld => {
+				store_locked(wallet, &[&vtxo(201_000, TIP + 500)], ID).await;
+			},
+		}
+		let action = offboard(send_onchain(&[&expired, &fresh]), Progress::SplitWithArkoor);
+		persist(wallet, &action).await;
+		(action, vec![expired, fresh])
+	}
+
+	/// An older bark's split that left a trace in the wallet was cosigned by
+	/// the server, so its inputs are never given back: not by a cancel, not
+	/// for their expiry, and not on a refusal of the split asked again.
+	#[tokio::test]
+	async fn a_legacy_split_that_left_a_trace_keeps_its_inputs() {
+		for trace in [SplitTrace::InputSpent, SplitTrace::SplitVtxoHeld] {
+			let wallet = wallet().await;
+			let (action, inputs) = legacy_split_with(&wallet, trace).await;
+			let held = wallet.get_vtxos_locked_by_action(&ID.to_owned()).await.unwrap();
+			let before = states(&wallet, &inputs).await;
+
+			let err = wallet.cancel_offboard(&ID.to_owned()).await.unwrap_err();
+			assert!(err.to_string().contains("cannot be cancelled"), "{:?}: {:#}", trace, err);
+			assert!(action.fail_if_expired(&wallet).await.unwrap().is_none(), "{:?}", trace);
+
+			// Driven, it asks the server again, from where nothing gives the
+			// inputs back; without a server that fails, as a lost answer would.
+			wallet.sync_pending_offboards().await.unwrap();
+			let requested = offboard(action.kind.clone(), Progress::SplitRequested);
+			assert_eq!(checkpoint(&wallet).await, Some(requested.clone()), "{:?}", trace);
+
+			// Its refusal doesn't give them back either, expired as one is.
+			let refusal = AdvanceError::Server(tonic::Status::invalid_argument("expired input"));
+			match requested.clone().on_rejection(&wallet, refusal).await.unwrap() {
+				Advance::Park { state, .. } => assert_eq!(state, requested, "{:?}", trace),
+				_ => panic!("{:?}: a split with a trace must keep its inputs", trace),
+			}
+
+			assert_eq!(states(&wallet, &inputs).await, before, "{:?}", trace);
+			assert_eq!(
+				wallet.get_vtxos_locked_by_action(&ID.to_owned()).await.unwrap(), held,
+				"{:?}", trace,
+			);
+			assert!(wallet.history().await.unwrap().is_empty(), "{:?}", trace);
+		}
+	}
+
+	async fn states(wallet: &Wallet, vtxos: &[Vtxo<Full>]) -> Vec<VtxoState> {
+		let mut states = Vec::with_capacity(vtxos.len());
+		for v in vtxos {
+			states.push(state(wallet, v).await);
+		}
+		states
 	}
 
 	/// A split the server cosigned is stored from the checkpoint, without the
@@ -2107,6 +2333,50 @@ mod test {
 		assert_eq!(state(&wallet, &made).await, held_by(ID));
 		assert_eq!(state(&wallet, &change).await, held_by(ID));
 		let history = wallet.history().await.unwrap();
+		assert_eq!(the_only_movement(&history).status, MovementStatus::Pending);
+	}
+
+	/// A cosigned split stored again, as a replayed step does, keeps what has
+	/// become of its vtxos since: the change released after its registration
+	/// stays spendable, and both stay registered.
+	#[tokio::test]
+	async fn a_replayed_cosigned_split_keeps_what_its_vtxos_became() {
+		let fresh = [vtxo(233_339, TIP + 1), vtxo(19_532, TIP + 500)];
+		let inputs = [&fresh[0], &fresh[1]];
+		let made = vtxo(201_000, TIP + 600);
+		let change = vtxo(51_000, TIP + 600);
+		let wallet = wallet().await;
+		store_locked(&wallet, &inputs, ID).await;
+		let cosigned = offboard(send_onchain(&inputs), Progress::SplitCosigned {
+			offboard_vtxos: vec![made.clone()],
+			change_vtxos: vec![change.clone()],
+		});
+
+		let Advance::Next(recorded) = cosigned.clone().advance(&wallet).await.unwrap() else {
+			panic!("a cosigned split is stored without the server");
+		};
+		// As its registration leaves them.
+		wallet.inner.db.mark_vtxos_registered(&[made.id(), change.id()]).await.unwrap();
+		wallet.unlock_vtxos(
+			&[change.id()], Some(VtxoLockHolder::Action { id: ID.to_owned() }),
+		).await.unwrap();
+		let history = wallet.history().await.unwrap();
+
+		let Advance::Next(replayed) = cosigned.advance(&wallet).await.unwrap() else {
+			panic!("a cosigned split is stored again without the server");
+		};
+
+		assert_eq!(replayed, recorded);
+		assert_eq!(state(&wallet, &change).await, VtxoState::Spendable);
+		assert_eq!(state(&wallet, &made).await, held_by(ID));
+		for v in [&made, &change] {
+			let stored = wallet.inner.db.get_wallet_vtxo(v.id()).await.unwrap().unwrap();
+			assert!(stored.registered, "{} lost its registration", v.id());
+		}
+		for v in inputs {
+			assert_eq!(state(&wallet, v).await, VtxoState::Spent);
+		}
+		assert_eq!(wallet.history().await.unwrap(), history);
 		assert_eq!(the_only_movement(&history).status, MovementStatus::Pending);
 	}
 
@@ -2190,6 +2460,14 @@ mod test {
 			}
 			let history = wallet.history().await.unwrap();
 			assert_eq!(the_only_movement(&history).status, MovementStatus::Canceled);
+			// It is listed with what it still holds, though its step is gone.
+			let [pending] = wallet.pending_wallet_actions().await.unwrap().try_into().unwrap();
+			assert!(pending.as_offboard().unwrap().step_vtxo_ids().is_empty());
+			let mut listed = wallet.wallet_action_vtxo_ids(&pending).await.unwrap();
+			listed.sort();
+			let mut held = ids(&inputs);
+			held.sort();
+			assert_eq!(listed, held);
 
 			// Cut short again before the checkpoint is removed: the drive
 			// reports it.
@@ -2202,10 +2480,14 @@ mod test {
 				assert_eq!(state(&wallet, v).await, VtxoState::Spendable);
 			}
 			assert_eq!(wallet.history().await.unwrap(), history);
+			// Nothing held is left to list.
+			let [pending] = wallet.pending_wallet_actions().await.unwrap().try_into().unwrap();
+			assert!(wallet.wallet_action_vtxo_ids(&pending).await.unwrap().is_empty());
 
 			fail_writes(&faults, &[]);
 			if complete_by_cancel {
-				wallet.cancel_offboard(&ID.to_owned()).await.unwrap();
+				let outcome = wallet.cancel_offboard(&ID.to_owned()).await.unwrap();
+				assert_eq!(outcome, CancelOutcome::CleanupCompleted { ending: Ending::Canceled });
 			} else {
 				wallet.sync_pending_offboards().await.unwrap();
 			}
@@ -2241,12 +2523,47 @@ mod test {
 		assert_eq!(the_only_movement(&history).status, MovementStatus::Failed);
 
 		fail_writes(&faults, &[]);
-		wallet.cancel_offboard(&ID.to_owned()).await.unwrap();
+		let outcome = wallet.cancel_wallet_action(&ID.to_owned()).await.unwrap();
+		assert_eq!(outcome, CancelOutcome::CleanupCompleted { ending: Ending::Failed });
 		assert!(checkpoint(&wallet).await.is_none());
 		for v in inputs {
 			assert_eq!(state(&wallet, v).await, VtxoState::Spendable);
 		}
 		assert_eq!(wallet.history().await.unwrap(), history);
+	}
+
+	/// Ending an action takes its lock, which names it: the guard keeps any
+	/// other holder out, and a drive or cancel can't run under another
+	/// action's guard.
+	#[tokio::test]
+	async fn an_action_ends_only_under_its_own_lock() {
+		let wallet = wallet().await;
+		let (_, fresh) = faucet_coins();
+		store_locked(&wallet, &[&fresh], ID).await;
+		let action = offboard(offboard_whole(&[&fresh]), ready(&[&fresh]));
+		persist(&wallet, &action).await;
+
+		let other = wallet.try_lock_action(&"another-action".to_owned()).await.unwrap();
+		let err = wallet.drive_action_with_guard(action.clone(), DriveMode::UntilParkOrDone, other)
+			.await.unwrap_err();
+		assert!(err.to_string().contains("under the lock of action"), "{:#}", err);
+		let other = wallet.try_lock_action(&"another-action".to_owned()).await.unwrap();
+		let err = super::cancel_offboard(&wallet, &action, &other).await.unwrap_err();
+		assert!(err.to_string().contains("under the lock of action"), "{:#}", err);
+		drop(other);
+		assert_eq!(checkpoint(&wallet).await, Some(action));
+		assert_eq!(state(&wallet, &fresh).await, held_by(ID));
+
+		let guard = wallet.try_lock_action(&ID.to_owned()).await.unwrap();
+		assert_eq!(guard.id(), ID);
+		assert!(wallet.try_lock_action(&ID.to_owned()).await.is_none());
+		let err = wallet.cancel_offboard(&ID.to_owned()).await.unwrap_err();
+		assert!(err.to_string().contains("being worked on"), "{:#}", err);
+		wallet.stop_wallet_action(&guard).await.unwrap();
+		assert!(checkpoint(&wallet).await.is_none());
+		assert_eq!(state(&wallet, &fresh).await, VtxoState::Spendable);
+		drop(guard);
+		assert!(wallet.try_lock_action(&ID.to_owned()).await.is_some());
 	}
 
 	/// An offboard that can't lock its inputs never started: it ends without
