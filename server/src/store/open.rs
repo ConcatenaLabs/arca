@@ -219,9 +219,16 @@ impl Store {
 	/// Runs the whole statement of `pass` and its logged read in one
 	/// snapshot, and logs every row of the whole statement not logged.
 	/// Returns how many rows the whole statement has, and how many it logged.
+	/// Runs without the pool's statement limit
+	/// ([`super::PoolSettings::statement_timeout`]).
 	pub async fn recount_open(&self, pass: Pass) -> Result<(u64, u64), StoreError> {
 		let mut conn = self.conn().await?;
 		let tx = conn.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead).start().await?;
+		// The whole statement reads the whole history by design. Cut off at
+		// the limit, a long history's first fill would fail every read of
+		// the log, at every try, and its recounts would never end: like a
+		// migration, it runs without the limit the pool sets.
+		tx.execute("SET LOCAL statement_timeout = 0", &[]).await?;
 		// The whole statement hashes every coin given up: in memory, not in
 		// batches on the disk.
 		tx.execute("SET LOCAL work_mem = '256MB'", &[]).await?;

@@ -219,7 +219,11 @@ timeout`: the place in the store that ran it), and `database_pool` counts it
 history is known by name the first time it reaches the limit. Migrations run
 without the limit, and so does the rewrite the server makes when it starts on
 a restored database (every served leaf's cursor, over whole tables), which
-must not be cut off on the day the server has to start. The limit ends a
+must not be cut off on the day the server has to start. So does the check of
+a pass's log of open items against the whole history, at the log's first fill
+and at each recount after it: it reads the whole history by design, and cut
+off at the limit the first fill would fail every pass that reads the log, at
+every try. The limit ends a
 statement that runs; it never ends a COMMIT's wait for a synchronous
 standby. The slowest reads the server makes take a few seconds on a store of
 some 50,000 batch leaves (the in-flight reads of a round's cap, the pool's
