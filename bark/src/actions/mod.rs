@@ -423,13 +423,13 @@ impl Wallet {
 	/// the executor on `Advance::Done` and `Advance::Failed`, through
 	/// [`Self::stop_wallet_action`], and by an abandoned offboard's cleanup.
 	///
-	/// Only for an action that no longer needs what it holds, from inside its
-	/// own drive or under its lock ([ActionLockGuard]): released while it runs,
-	/// the vtxos could be spent twice.
+	/// Only for an action that no longer needs what it holds, under its lock
+	/// ([ActionLockGuard]): released while it runs, the vtxos could be spent twice.
 	pub(crate) async fn release_action_locks(
 		&self,
-		action_id: &WalletActionId,
+		guard: &ActionLockGuard,
 	) -> anyhow::Result<()> {
+		let action_id = guard.id();
 		let vtxos = self.get_vtxos_locked_by_action(action_id).await?;
 		if vtxos.is_empty() {
 			return Ok(());
@@ -456,7 +456,7 @@ impl Wallet {
 	/// drive of the action from running alongside. An owner cancels an action
 	/// with [Wallet::cancel_wallet_action], never with this.
 	pub(crate) async fn stop_wallet_action(&self, guard: &ActionLockGuard) -> anyhow::Result<()> {
-		self.release_action_locks(guard.id()).await?;
+		self.release_action_locks(guard).await?;
 		self.inner.db.remove_wallet_action_checkpoint(guard.id()).await?;
 		Ok(())
 	}

@@ -1505,13 +1505,12 @@ async fn get_or_create_movement(
 	}
 }
 
-/// Complete the cleanup of an [Progress::Abandoned] offboard, short of removing its
-/// checkpoint: end its movement as its [Ending] says and release every vtxo it holds, which
-/// become spendable again.
+/// Finish the movement of an [Progress::Abandoned] offboard as its [Ending] says;
+/// callers follow up with [Wallet::stop_wallet_action] under the action's lock guard
+/// to release its held vtxos and remove its checkpoint.
 ///
 /// Can run any number of times, and an interrupted run is completed by the next: a movement
-/// that has already ended is left as it is, and only vtxos still locked by the action are
-/// released.
+/// that has already ended is left as it is.
 async fn release_abandoned_offboard(wallet: &Wallet, action: &Offboard) -> anyhow::Result<()> {
 	let Progress::Abandoned { ending, split_offboard_vtxo_ids, .. } = &action.progress else {
 		bail!("offboard {} is not abandoned but in phase {}", action.id, action.progress.name());
@@ -1519,8 +1518,7 @@ async fn release_abandoned_offboard(wallet: &Wallet, action: &Offboard) -> anyho
 	if let Some(status) = ending.movement_status() {
 		end_offboard_movement(wallet, action, status, split_offboard_vtxo_ids).await?;
 	}
-	wallet.release_action_locks(&action.id).await
-		.with_context(|| format!("failed to release the vtxos offboard {} holds", action.id))
+	Ok(())
 }
 
 /// End the action's movement with `status` (failed, or canceled by its owner), unless it has
