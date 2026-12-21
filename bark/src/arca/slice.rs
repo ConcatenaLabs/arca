@@ -11,7 +11,8 @@
 //!
 //! **Safe points.** A slice stops only between two steps of `sync`, or
 //! between two items of a long step ([`ITEMS`]): a participation, a coin's
-//! refresh, a call asking the operator which coins hold its capital back
+//! refresh (the coins of an asset the operator names, refreshed together,
+//! one item), a call asking the operator which coins hold its capital back
 //! (`holding_back`, 64 coins a call), a coin's deposit, a coin taken home,
 //! an exit moved on, a payment over Lightning, a plan, an order. An item
 //! that has started runs to its end, so nothing is ever cut between a
@@ -58,10 +59,12 @@
 //! What a step asks the operator before its items is kept with the resume
 //! point only where a stale answer can cost the wallet nothing. Which coins
 //! hold the operator's capital back (`holding_back`) is asked once a pass
-//! and kept for it whatever the tip: it is the operator's word about its own
-//! capital, all it decides is a refresh at no fee, which the operator takes
-//! for nothing or refuses, and a tip that moves every few seconds would
-//! otherwise have the step ask it again before it ever reached its coins.
+//! and kept for it whatever the tip, however the asking ended (a call that
+//! failed, an operator that answers only its own form): it is the
+//! operator's word about its own capital, all it decides is a refresh at no
+//! fee, which the operator takes for nothing or refuses, and a tip that
+//! moves every few seconds would otherwise have the step ask it again before
+//! it ever reached its coins.
 //! What the bond leaves uncovered decides a refresh the wallet may pay for:
 //! it is never kept, and computed again in each slice that reaches the
 //! step's coins ([`Wallet::uncovered`]). Everything else a slice decides on
@@ -455,6 +458,30 @@ impl Wallet {
 	}
 }
 
+/// Runs `run`, a step cut between its items, as a pass of `sync` in slices
+/// at a budget of 0 runs it: one item a slice, each slice going on with the
+/// items done and the memo the slice before left, read back from the resume
+/// point as the store keeps it, to the slice that is not cut. What each
+/// slice's `run` answered, in order.
+#[cfg(test)]
+pub(crate) fn step_in_slices_for_tests<T>(w: &mut Wallet, mut run: impl FnMut(&mut Wallet) -> T) -> Vec<T> {
+	let mut r = Resume::new(json!("a step in slices"), 0);
+	let mut out = vec![];
+	loop {
+		*w.slice.borrow_mut() = Some(Slice { deadline: Some(web_time::Instant::now()), budget: std::time::Duration::ZERO, again: false,
+			done: std::mem::take(&mut r.done), ran: 0, cut: false, memo: std::mem::take(&mut r.memo) });
+		out.push(run(w));
+		let s = w.slice.borrow_mut().take().expect("set above");
+		if !s.cut {
+			return out;
+		}
+		assert!(s.ran > 0, "a slice that stops ran an item");
+		assert!(out.len() < 10_000, "the step ends");
+		(r.done, r.memo) = (s.done, s.memo);
+		r = Resume::from_json(&r.to_json()).expect("the resume point reads back");
+	}
+}
+
 #[cfg(test)]
 mod test {
 	use std::sync::atomic::{AtomicBool, Ordering};
@@ -532,20 +559,19 @@ mod test {
 		(super::super::client::refusal_status(code) as u16, json!({"error": {"code": code, "message": format!("refused ({})", code)}}))
 	}
 
-	/// A wallet ([`super::super::wallet::wallet_at_for_tests`]) whose node
-	/// holds a fixed tip and whose operator answers its `info` as `info`
-	/// holds it (a status and an answer), its witness signed by the
-	/// operator's key over the wallet's chain, refused while
-	/// `refuse_witness`, and anything else with `{}`. The witness's
-	/// patience is none: a failure for want of an answer has waited it out.
-	fn wallet(info: Arc<Mutex<(u16, Value)>>, refuse_witness: Arc<AtomicBool>) -> Wallet {
+	/// Every request an [`operator`] was asked: its path, and its body.
+	type Asked = Arc<Mutex<Vec<(String, Value)>>>;
+
+	/// An operator that answers each request as `answer` answers its path
+	/// and body (a status and an answer): its address, and the requests it
+	/// was asked, in the order they came. Its thread ends with the test
+	/// process.
+	fn operator(answer: impl Fn(&str, &Value) -> (u16, Value) + Send + 'static) -> (String, Asked) {
 		use std::io::{BufRead, BufReader, Read, Write};
-		use elements::hashes::Hash as _;
-		use super::super::chain::{hex, unhex32};
-		let op = elements::secp256k1_zkp::Keypair::from_seckey_slice(&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
-		let chain = arca_covenant::Chain::new(elements::BlockHash::all_zeros());
 		let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let server = format!("http://{}", l.local_addr().unwrap());
+		let asked: Asked = Default::default();
+		let noted = asked.clone();
 		std::thread::spawn(move || {
 			for c in l.incoming() {
 				let Ok(mut c) = c else { continue };
@@ -566,23 +592,40 @@ mod test {
 					continue;
 				}
 				let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-				let (status, answer) = match first.split_whitespace().nth(1).unwrap_or("") {
-					"/v1/info" => info.lock().unwrap().clone(),
-					"/v1/witness" if refuse_witness.load(Ordering::SeqCst) => refusal("malformed"),
-					"/v1/witness" => {
-						let nonce = unhex32(body["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
-						let end = [0u8; 32];
-						let digest = super::super::client::record_end_digest(&chain, 0, &end, &nonce);
-						let sig = arca_covenant::sign::sign_digest(&op, &digest, &[1; 32]);
-						(200, json!({"end": {"entry": 0, "hash": hex(&end), "signature": hex(sig.as_ref())}, "head": null, "hashes": [],
-							"stopped": null}))
-					},
-					_ => (200, json!({})),
-				};
+				let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+				let (status, answer) = answer(&path, &body);
+				noted.lock().unwrap_or_else(|e| e.into_inner()).push((path, body));
 				let answer = answer.to_string();
 				let _ = write!(c, "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
 					status, if status == 200 { "OK" } else { "Refused" }, answer.len(), answer);
 			}
+		});
+		(server, asked)
+	}
+
+	/// A wallet ([`super::super::wallet::wallet_at_for_tests`]) whose node
+	/// holds a fixed tip and whose operator answers its `info` as `info`
+	/// holds it (a status and an answer), its witness signed by the
+	/// operator's key over the wallet's chain, refused while
+	/// `refuse_witness`, and anything else with `{}`. The witness's
+	/// patience is none: a failure for want of an answer has waited it out.
+	fn wallet(info: Arc<Mutex<(u16, Value)>>, refuse_witness: Arc<AtomicBool>) -> Wallet {
+		use elements::hashes::Hash as _;
+		use super::super::chain::{hex, unhex32};
+		let op = elements::secp256k1_zkp::Keypair::from_seckey_slice(&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let chain = arca_covenant::Chain::new(elements::BlockHash::all_zeros());
+		let (server, _) = operator(move |path, body| match path {
+			"/v1/info" => info.lock().unwrap().clone(),
+			"/v1/witness" if refuse_witness.load(Ordering::SeqCst) => refusal("malformed"),
+			"/v1/witness" => {
+				let nonce = unhex32(body["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+				let end = [0u8; 32];
+				let digest = super::super::client::record_end_digest(&chain, 0, &end, &nonce);
+				let sig = arca_covenant::sign::sign_digest(&op, &digest, &[1; 32]);
+				(200, json!({"end": {"entry": 0, "hash": hex(&end), "signature": hex(sig.as_ref())}, "head": null, "hashes": [],
+					"stopped": null}))
+			},
+			_ => (200, json!({})),
 		});
 		let (node, _) = super::super::pay::tests::mock_pay_node(vec![], None);
 		let mut w = super::super::wallet::wallet_at_for_tests(&server, &node);
@@ -704,5 +747,189 @@ mod test {
 		named.sort();
 		assert_eq!(named, [ids[0].as_str(), ids[1].as_str()], "{}", last["exits"]);
 		assert!(!w.sync_in_slices().unwrap());
+	}
+
+	/// The median time the node of [`super::super::pay::tests::mock_pay_node`]
+	/// holds at its tip: the wallet's now.
+	const NOW: u32 = 1_800_000_000;
+	/// An expiry whose coin is long before its refresh window at [`NOW`].
+	const FAR: u32 = 2_000_000_000;
+
+	/// An expiry whose coin is in its refresh window at [`NOW`], not yet due
+	/// home.
+	fn due() -> u32 {
+		use super::super::wallet::{CoinDates, HOME_FROM, REFRESH_FROM};
+		let expiry = NOW + arca_covenant::WalletPolicy::EXIT_DEADLINE + HOME_FROM + (REFRESH_FROM - HOME_FROM) / 2;
+		let d = CoinDates::of(expiry).unwrap();
+		assert!(d.refresh_from <= NOW && NOW < d.home_from);
+		expiry
+	}
+
+	/// An asset, by its byte.
+	fn asset(b: u8) -> String {
+		format!("{:02x}", b).repeat(32)
+	}
+
+	/// Keeps the wallet's `n`th coin: live, of a batch, of asset `asset`,
+	/// expiring at `expiry`. Its id.
+	fn live(w: &Wallet, n: u16, asset: &str, expiry: u32) -> String {
+		let id = format!("{:064x}", 0xc000 + n as u32);
+		let (mut nonce, mut owner) = ([0xd1; 32], [0xd2; 32]);
+		nonce[..2].copy_from_slice(&n.to_be_bytes());
+		owner[..2].copy_from_slice(&n.to_be_bytes());
+		w.store.put_nonce(&nonce, &owner, "board").unwrap();
+		w.store.use_nonce(&nonce, &id).unwrap();
+		w.store.put_coin(&super::super::store::CoinRow { leaf_id: id.clone(), owner_nonce: nonce, kind: "batch".into(), asset: asset.into(),
+			value: 1_000, record: vec![], salt: nonce, state: "live".into(), note: String::new(), expiry, bases: vec![], spent_by: None })
+			.unwrap();
+		id
+	}
+
+	/// An operator that answers `holding_back` (in its form with the proof
+	/// when `proof`, in its own when not) with the coins `named` holds,
+	/// refuses the other form at once, and refuses anything else (the
+	/// witness and `info` among it: every refresh quote fails, and is said
+	/// in the step's answer). A wallet of the node of
+	/// [`super::super::pay::tests::mock_pay_node`] with it, and what it was
+	/// asked.
+	fn naming(named: Arc<Mutex<Vec<String>>>, proof: bool) -> (Wallet, Asked) {
+		let (server, asked) = operator(move |path, body| match path {
+			"/v1/challenge" => (200, json!({"challenge": "11".repeat(32)})),
+			"/v1/holding_back" if body.get("challenge").is_some() != proof => refusal("malformed"),
+			"/v1/holding_back" => (200, json!({"leaves": named.lock().unwrap().iter().map(|l| json!({"leaf_id": l})).collect::<Vec<_>>()})),
+			_ => refusal("malformed"),
+		});
+		let (node, _) = super::super::pay::tests::mock_pay_node(vec![], None);
+		(super::super::wallet::wallet_at_for_tests(&server, &node), asked)
+	}
+
+	/// The slice each coin's refresh was asked in, by coin, from what each
+	/// slice of the step answered.
+	fn asked_in(slices: &[Vec<Value>]) -> std::collections::BTreeMap<String, Vec<usize>> {
+		let mut at: std::collections::BTreeMap<String, Vec<usize>> = Default::default();
+		for (k, s) in slices.iter().enumerate() {
+			for e in s {
+				at.entry(e["leaf_id"].as_str().expect("a coin's entry").to_string()).or_default().push(k);
+			}
+		}
+		at
+	}
+
+	/// The `holding_back` calls an operator was asked.
+	fn holding_back_calls(asked: &Asked) -> Vec<Value> {
+		asked.lock().unwrap().iter().filter(|(p, _)| p == "/v1/holding_back").map(|(_, b)| b.clone()).collect()
+	}
+
+	/// The coins the operator names (`holding_back`) are refreshed together,
+	/// an asset's group an item, never a coin of a group alone: a slice that
+	/// gathered a group and stopped before asking for its refresh leaves it
+	/// whole to the next. In a pass in slices at a budget of 0 every named
+	/// coin is asked for once, in its group's slice; so is a coin in its
+	/// window, alone.
+	#[test]
+	fn a_named_group_a_slice_stopped_before_is_refreshed_in_a_later_slice() {
+		let named = Arc::new(Mutex::new(vec![]));
+		let (mut w, asked) = naming(named.clone(), true);
+		let (x, y) = (asset(0x09), asset(0x0a));
+		let (n1, n2, n3) = (live(&w, 1, &x, FAR), live(&w, 2, &x, FAR), live(&w, 3, &y, FAR));
+		let (window, idle) = (live(&w, 4, &x, due()), live(&w, 5, &x, FAR));
+		*named.lock().unwrap() = vec![n1.clone(), n2.clone(), n3.clone()];
+		let slices = step_in_slices_for_tests(&mut w, |w| w.refresh_due().unwrap());
+		assert!(slices[0].is_empty(), "the first slice asks the operator, and stops at the first coin: {:?}", slices[0]);
+		let at = asked_in(&slices);
+		assert_eq!(at.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from([n1.clone(), n2.clone(), n3.clone(), window.clone()]),
+			"every named coin, and the coin in its window: {:?}", slices);
+		assert!(at.values().all(|k| k.len() == 1), "each once: {:?}", at);
+		assert_eq!(at[&n1], at[&n2], "an asset's named coins together, in one slice");
+		assert_ne!(at[&n1], at[&n3], "each asset's group an item");
+		assert!(!at.contains_key(&idle));
+		assert!(slices.iter().flatten().all(|e| e["error"].as_str().is_some_and(|e| e.contains("refused (malformed)"))), "{:?}", slices);
+		assert_eq!(holding_back_calls(&asked).len(), 1, "the operator asked once for the pass");
+	}
+
+	/// An operator that refuses the proof at once (an older one) and answers
+	/// `holding_back` in its own form: its answer is the pass's, kept with
+	/// the resume point. Every later slice takes it as it was given, asking
+	/// the operator nothing again, and refreshes the coins it names; a slice
+	/// that started from the calls again would find them done, and name no
+	/// coin.
+	#[test]
+	fn the_answer_in_the_operators_own_form_is_kept_for_the_pass() {
+		let named = Arc::new(Mutex::new(vec![]));
+		let (mut w, asked) = naming(named.clone(), false);
+		let (x, y) = (asset(0x09), asset(0x0a));
+		let (n1, n2, n3) = (live(&w, 1, &x, FAR), live(&w, 2, &x, FAR), live(&w, 3, &y, FAR));
+		let idle = live(&w, 4, &x, FAR);
+		*named.lock().unwrap() = vec![n1.clone(), n2.clone(), n3.clone()];
+		let slices = step_in_slices_for_tests(&mut w, |w| {
+			let out = w.refresh_due().unwrap();
+			(out, w.slice_memo("holding back"), w.slice_memo("holding back answered"))
+		});
+		assert!(slices.len() > 2, "{:?}", slices);
+		assert!(slices[0].0.is_empty(), "the first slice stops before any refresh: {:?}", slices[0]);
+		assert_eq!(slices[0].1, Some(json!([n1, n2, n3])), "the answer, kept");
+		assert_eq!(slices[0].2, Some(json!(true)), "and kept as the pass's whole answer");
+		let calls = holding_back_calls(&asked);
+		assert_eq!(calls.len(), 2, "asked once with the proof, refused, and once in the operator's own form: {:?}", calls);
+		assert!(calls[0].get("challenge").is_some() && calls[1].get("challenge").is_none(), "{:?}", calls);
+		let at = asked_in(&slices.into_iter().map(|s| s.0).collect::<Vec<_>>());
+		assert_eq!(at.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from([n1.clone(), n2.clone(), n3.clone()]), "{:?}", at);
+		assert!(at.values().all(|k| k.len() == 1) && at[&n1] == at[&n2] && !at.contains_key(&idle), "{:?}", at);
+	}
+
+	/// `holding_back` asks 64 coins a call. One refused after a call answered
+	/// ends the asking for the pass, as it does in one call: what was named
+	/// so far is kept as the whole answer, and no later slice asks a call
+	/// after the refused one. The next pass asks again, and refreshes the
+	/// coins the operator names once it answers.
+	#[test]
+	fn an_answer_a_refused_call_cut_short_is_the_whole_answer_for_the_pass() {
+		let refuse = Arc::new(AtomicBool::new(true));
+		let named = Arc::new(Mutex::new(Vec::<String>::new()));
+		let calls = Arc::new(Mutex::new(0usize));
+		let (r, n, k) = (refuse.clone(), named.clone(), calls.clone());
+		// The second call of a pass refused, while `refuse`.
+		let (server, asked) = operator(move |path, _| match path {
+			"/v1/challenge" => (200, json!({"challenge": "11".repeat(32)})),
+			"/v1/holding_back" => {
+				let mut k = k.lock().unwrap();
+				*k += 1;
+				if *k == 2 && r.load(Ordering::SeqCst) {
+					refusal("malformed")
+				} else {
+					(200, json!({"leaves": n.lock().unwrap().iter().map(|l| json!({"leaf_id": l})).collect::<Vec<_>>()}))
+				}
+			},
+			_ => refusal("malformed"),
+		});
+		let (node, _) = super::super::pay::tests::mock_pay_node(vec![], None);
+		let mut w = super::super::wallet::wallet_at_for_tests(&server, &node);
+		// Three calls: 64 coins, 64, and 1, in the order the store gives
+		// them, which `holding_back` asks them in; one coin of each named.
+		let x = asset(0x09);
+		for i in 0..129 {
+			live(&w, i, &x, FAR);
+		}
+		let order: Vec<String> = w.store.coins_in("live").unwrap().into_iter().map(|c| c.leaf_id).collect();
+		let (first, second, third) = (order[0].clone(), order[64].clone(), order[128].clone());
+		*named.lock().unwrap() = vec![first.clone(), second.clone(), third.clone()];
+
+		let slices = step_in_slices_for_tests(&mut w, |w| w.refresh_due().unwrap());
+		let hb = holding_back_calls(&asked);
+		assert_eq!(hb.len(), 2, "the call after the refused one is never asked: {:?}", hb.iter().map(|b| b["leaf_ids"][0].clone()).collect::<Vec<_>>());
+		assert!(hb.iter().all(|b| !b["leaf_ids"].as_array().unwrap().contains(&json!(third))));
+		let at = asked_in(&slices);
+		assert_eq!(at.keys().cloned().collect::<Vec<_>>(), vec![first.clone()], "what the first call named, alone: {:?}", at);
+
+		// The next pass: the operator answers every call.
+		refuse.store(false, Ordering::SeqCst);
+		asked.lock().unwrap().clear();
+		*calls.lock().unwrap() = 0;
+		let slices = step_in_slices_for_tests(&mut w, |w| w.refresh_due().unwrap());
+		assert_eq!(holding_back_calls(&asked).len(), 3);
+		let at = asked_in(&slices);
+		assert_eq!(at.keys().cloned().collect::<BTreeSet<_>>(), BTreeSet::from([first, second, third]), "{:?}", at);
+		assert_eq!(at.values().cloned().collect::<BTreeSet<_>>().len(), 1, "one group, in one slice: {:?}", at);
+		assert!(at.values().all(|k| k.len() == 1), "each once: {:?}", at);
 	}
 }

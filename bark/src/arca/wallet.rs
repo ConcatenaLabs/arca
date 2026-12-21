@@ -2243,10 +2243,30 @@ impl Wallet {
 	/// know the call: the next sync asks again. A resting order's coin is not
 	/// asked after: refreshing it would cancel the order.
 	pub(crate) fn holding_back(&self) -> Result<Vec<String>, Error> {
+		// What the calls so far named, kept for a pass of `sync` in slices,
+		// and whether they are its whole answer.
+		const NAMED: &str = "holding back";
+		const ANSWERED: &str = "holding back answered";
+		// In a pass in slices the answer is asked once: every slice after the
+		// one that ended the asking takes the answer it kept, whichever way
+		// the asking ended (every call answered, a call that failed, an
+		// operator that takes only its own form), and asks nothing again.
+		// Asked on, a slice would read only the calls a failure left unasked,
+		// or none and so no coin named, when the answer came in the
+		// operator's own form.
+		let kept = || -> Vec<String> { self.slice_memo(NAMED).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default() };
+		if self.slice_memo(ANSWERED) == Some(json!(true)) {
+			return Ok(kept());
+		}
+		let answered = |out: Vec<String>| -> Vec<String> {
+			self.slice_memo_keep(NAMED, json!(out));
+			self.slice_memo_keep(ANSWERED, json!(true));
+			out
+		};
 		let live: Vec<_> = self.store.coins_in("live")?.into_iter()
 			.filter(|c| c.kind != "board" && !super::resting::is_order_coin(c)).collect();
 		if live.is_empty() {
-			return Ok(vec![]);
+			return Ok(answered(vec![]));
 		}
 		let mailbox = self.keys.mailbox()?;
 		let x = mailbox.x_only_public_key().0;
@@ -2255,14 +2275,15 @@ impl Wallet {
 		// In a pass of `sync` in slices each call is an item of its step: what
 		// the calls before named is kept for the pass, and a slice may stop
 		// between two calls (each costs the operator about a second).
-		let mut out: Vec<String> = self.slice_memo("holding back").and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+		let mut out = kept();
 		let mut proof = None;
 		// The operator's bound on one call (`holding_back`).
 		for (k, chunk) in coins.chunks(64).enumerate() {
 			match self.slice_item(&format!("holding back {}", chunk[0])) {
 				super::slice::Item::Go => {},
 				super::slice::Item::Skip => continue,
-				super::slice::Item::Stop => break,
+				// The next slice goes on with the calls left.
+				super::slice::Item::Stop => return Ok(out),
 			}
 			// The proof, once a call of this command reads.
 			if proof.is_none() {
@@ -2277,25 +2298,25 @@ impl Wallet {
 				None if k == 0 => {
 					// An operator that does not take the proof: its own form.
 					for chunk in batch.chunks(64) {
-						let Ok(a) = self.server.post("holding_back", &json!({"leaf_ids": chunk})) else { return Ok(out) };
+						let Ok(a) = self.server.post("holding_back", &json!({"leaf_ids": chunk})) else { return Ok(answered(out)) };
 						for l in a["leaves"].as_array().into_iter().flatten() {
 							if let Some(id) = l["leaf_id"].as_str().filter(|id| chunk.iter().any(|c| c == id)) {
 								out.push(id.to_string());
 							}
 						}
 					}
-					return Ok(out);
+					return Ok(answered(out));
 				},
-				None => return Ok(out),
+				None => return Ok(answered(out)),
 			};
 			for l in a["leaves"].as_array().into_iter().flatten() {
 				if let Some(id) = l["leaf_id"].as_str().filter(|id| chunk.iter().any(|c| c == id)) {
 					out.push(id.to_string());
 				}
 			}
-			self.slice_memo_keep("holding back", json!(out));
+			self.slice_memo_keep(NAMED, json!(out));
 		}
-		Ok(out)
+		Ok(answered(out))
 	}
 
 	/// D57: asks for the refresh of every live coin in its refresh window,
@@ -2366,10 +2387,18 @@ impl Wallet {
 			if planned.contains(&c.leaf_id) {
 				continue;
 			}
-			match self.slice_item(&c.leaf_id) {
-				super::slice::Item::Go => {},
-				super::slice::Item::Skip => continue,
-				super::slice::Item::Stop => break,
+			// A named coin is no item of its own: its asset's group is one
+			// (below), gathered whole in every slice that reaches it. Done
+			// alone, a coin gathered into a group that its slice then stopped
+			// before would be passed over by every later slice of the pass,
+			// and its refresh never asked.
+			let alone = !named.contains(&c.leaf_id);
+			if alone {
+				match self.slice_item(&c.leaf_id) {
+					super::slice::Item::Go => {},
+					super::slice::Item::Skip => continue,
+					super::slice::Item::Stop => break,
+				}
 			}
 			let Some(d) = CoinDates::of(c.expiry) else { continue };
 			if (now < d.refresh_from && !uncovered.contains(&c.leaf_id)) || now >= d.home_from {
@@ -2381,7 +2410,7 @@ impl Wallet {
 				(Some(_), Some(t)) => now < t.saturating_add(REFUSED_AGAIN),
 				_ => false,
 			};
-			if named.contains(&c.leaf_id) {
+			if !alone {
 				together.entry(c.asset.clone()).or_default().push((c.leaf_id.clone(), waits));
 				continue;
 			}
@@ -2393,8 +2422,15 @@ impl Wallet {
 			let asked = self.refresh_quote(std::slice::from_ref(&c.leaf_id), None).and_then(|q| self.participate(q, None));
 			out.push(refresh_entry(&c.leaf_id, asked.map(|v| v["participations"][0].clone()).map_err(|e| e.to_string())));
 		}
-		for coins in together.into_values() {
-			match self.slice_item(&format!("together {}", coins.first().map(|c| c.0.as_str()).unwrap_or(""))) {
+		// A slice that stopped among the coins goes on with them, and with
+		// every group, in the next.
+		if self.slice_cut() {
+			return Ok(out);
+		}
+		// Each asset's group an item, by its asset: the same item in every
+		// slice of the pass, whichever of its coins are live then.
+		for (asset, coins) in together {
+			match self.slice_item(&format!("together {}", asset)) {
 				super::slice::Item::Go => {},
 				super::slice::Item::Skip => continue,
 				super::slice::Item::Stop => break,

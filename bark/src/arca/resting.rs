@@ -463,7 +463,9 @@ impl Wallet {
 	/// Moves each resting order on as far as `sync` takes it: once its
 	/// participation is released and the wallet holds its coin, publishes it;
 	/// a participation that ended without its round is the end of the order.
-	/// Then sends again each fill the wallet sent and has no answer to.
+	/// Then, once every order is done, sends again each fill the wallet sent
+	/// and has no answer to, and delegates each fill's order coin: in a pass
+	/// of `sync` in slices, in the slice that ends the step, so once a pass.
 	pub(crate) fn progress_resting(&mut self) -> Result<Vec<Value>, Error> {
 		let mut out = vec![];
 		for r in self.store.restings()? {
@@ -501,6 +503,12 @@ impl Wallet {
 				},
 				Err(e) => out.push(json!({"order": leaf, "state": "unpublished", "error": e.to_string()})),
 			}
+		}
+		// A slice that stopped among the orders leaves the fills to the slice
+		// that ends the step: run in each, a fill still unanswered would be
+		// sent again, and named again in the step's answer, every slice.
+		if self.slice_cut() {
+			return Ok(out);
 		}
 		out.extend(self.retry_fills()?);
 		out.extend(self.delegate_fills()?);
@@ -1502,6 +1510,35 @@ mod test {
 				assert!(refusal.is_none(), "insufficient funds must not blame the maker: {value}");
 			}
 		}
+	}
+
+	/// A pass of `sync` in slices that stops among its resting orders leaves
+	/// the fills to the slice that ends the step: a fill still unanswered is
+	/// sent again, and named in the step's answer, once a pass, and the
+	/// fills' order coins are delegated once. At a budget of 0, an order a
+	/// slice.
+	#[test]
+	fn a_resting_step_stopped_among_its_orders_sends_its_fills_again_once() {
+		let mut w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
+		for n in 1..=2u8 {
+			w.store.put_resting(&RestingRow { id: format!("{:02x}", n).repeat(32), nonce: [n; 32], terms: "{}".into(), amount: 1_000,
+				credit_nonces: vec![], order_leaf: Some(format!("{:02x}", 0x10 + n).repeat(32)), state: "published".into() }).unwrap();
+		}
+		// A fill the wallet sent and has no answer to: sent again only on a
+		// witness, which an operator not reached never gives.
+		let order = "aa".repeat(32);
+		w.store.set_meta(PENDING_FILLS, &json!([{"body": {"order": order}, "given": []}]).to_string()).unwrap();
+		let slices = super::super::slice::step_in_slices_for_tests(&mut w, |w| {
+			let out = w.progress_resting().unwrap();
+			(out, w.slice_cut(), w.store.meta(FILLS_DELEGATED).unwrap().is_some())
+		});
+		assert_eq!(slices.len(), 2, "an order a slice: {:?}", slices);
+		assert_eq!(slices[0], (vec![], true, false), "the slice stopped among the orders sends no fill again and delegates nothing");
+		let (last, cut, delegated) = &slices[1];
+		assert!(!cut && *delegated, "the slice that ends the step does both");
+		assert_eq!(last.len(), 1, "the fill, once: {:?}", last);
+		assert_eq!(last[0]["fill_of"], json!(order));
+		assert!(last[0]["answer"]["error"].is_string(), "{}", last[0]);
 	}
 
 	#[test]
