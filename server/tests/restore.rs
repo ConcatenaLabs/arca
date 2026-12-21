@@ -42,10 +42,23 @@ fn db_name(r: &Running) -> String {
 	r.config.database.rsplit_once('/').unwrap().1.to_string()
 }
 
-/// Ends every session on `db`, so it can be copied or dropped.
+/// Forbids new sessions on `db` and waits for every existing one to end, so it
+/// can be copied as a template without racing a reconnecting pool.
 async fn disconnect(a: &tokio_postgres::Client, db: &str) {
-	a.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", &[&db])
-		.await.unwrap();
+	a.batch_execute(&format!("ALTER DATABASE {} WITH ALLOW_CONNECTIONS false", db)).await.unwrap();
+	for _ in 0..250 {
+		a.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()", &[&db])
+			.await.unwrap();
+		let left: i64 = a.query_one(
+			"SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND pid <> pg_backend_pid()",
+			&[&db],
+		).await.unwrap().get(0);
+		if left == 0 {
+			return;
+		}
+		tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+	}
+	panic!("sessions on {} did not end", db);
 }
 
 /// The operator's backup, the server stopped: a copy of the database.
@@ -56,7 +69,8 @@ async fn backup(r: &mut Running) -> String {
 	static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 	let copy = format!("{}_backup{}", db, N.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
 	disconnect(&a, &db).await;
-	a.batch_execute(&format!("CREATE DATABASE {} TEMPLATE {}", copy, db)).await.unwrap();
+	a.batch_execute(&format!("CREATE DATABASE {} WITH TEMPLATE {} ALLOW_CONNECTIONS true", copy, db)).await.unwrap();
+	a.batch_execute(&format!("ALTER DATABASE {} WITH ALLOW_CONNECTIONS true", db)).await.unwrap();
 	println!("backup: {} copied to {}", db, copy);
 	r.server = Server::start(&r.config).await.unwrap();
 	r.http = common::client::Http { base: format!("http://{}", r.server.addr) };
@@ -69,11 +83,10 @@ async fn restore(r: &mut Running, copy: &str) {
 	r.server.stop();
 	let a = admin().await;
 	let db = db_name(r);
-	disconnect(&a, &db).await;
-	a.batch_execute(&format!("DROP DATABASE {}", db)).await.unwrap();
 	disconnect(&a, copy).await;
-	a.batch_execute(&format!("CREATE DATABASE {} TEMPLATE {}", db, copy)).await.unwrap();
-	a.batch_execute(&format!("DROP DATABASE {}", copy)).await.unwrap();
+	a.batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", db)).await.unwrap();
+	a.batch_execute(&format!("CREATE DATABASE {} WITH TEMPLATE {} ALLOW_CONNECTIONS true", db, copy)).await.unwrap();
+	a.batch_execute(&format!("DROP DATABASE {} WITH (FORCE)", copy)).await.unwrap();
 	println!("restore: {} dropped and made again from {}", db, copy);
 }
 
