@@ -1808,6 +1808,7 @@ impl Wallet {
 				if let Error::Server { code, message, .. } = &e
 					&& matches!(code.as_str(), "double_spend" | "not_live" | "in_use")
 					&& let Some(l) = super::pay::leaf_named(message).filter(|l| given.contains(l))
+					&& (code != "in_use" || !self.given_in_open_participation(&l)?)
 				{
 					self.caught_up_after_spent(&l)?;
 				}
@@ -1815,6 +1816,21 @@ impl Wallet {
 			},
 			Err(e) => Err(e),
 		}
+	}
+
+	/// Whether coin `leaf` is given up in a participation of this store's
+	/// own that is still unfinished (including a submission whose reply was
+	/// lost, or a withdrawal waiting on its exit): the operator's `in_use`
+	/// for it then names this store's own participation, not another device's.
+	fn given_in_open_participation(&self, leaf: &str) -> Result<bool, Error> {
+		// The same terminal states as `progress_participations`.
+		for (_, _, given, ..) in self.store.participations_not_in(&["released", "void", "expired", "refused", "lost"])? {
+			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
+			if given.iter().any(|g| g == leaf) {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	/// Hands over the forfeits of each of the wallet's participations whose
@@ -3731,6 +3747,27 @@ pub const HANDED: &str = "handed";
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_open_participation_belongs_to_this_store_until_it_ends() {
+		let _serial = super::super::chain::gap_serial();
+		let (w, _, _, _, _, dir) = super::super::pay::tests::margin_bound_fixture_with(
+			"in-use-own-participation", &[], 150, Some(5), None, 25, json!({}),
+		);
+		w.store.put_participation("own", "{}", "[\"coin\"]", "[]").unwrap();
+		for state in ["submitting", "pending", "issued", "forfeiting", "withdrawn"] {
+			w.store.set_participation("own", state, None, None).unwrap();
+			assert!(w.given_in_open_participation("coin").unwrap(), "{}", state);
+			assert!(!w.given_in_open_participation("other").unwrap(), "{}", state);
+		}
+		for state in ["released", "void", "expired", "refused", "lost"] {
+			w.store.set_participation("own", state, None, None).unwrap();
+			assert!(!w.given_in_open_participation("coin").unwrap(), "{}", state);
+		}
+		w.store.put_participation("broken", "{}", "invalid", "[]").unwrap();
+		assert!(matches!(w.given_in_open_participation("coin"), Err(Error::Store(_))));
+		let _ = std::fs::remove_dir_all(dir);
+	}
 
 	/// A tree the testnet's operator published, rebuilt by the wallet as it
 	/// rebuilds one before its forfeits, with its one leaf's record and a
