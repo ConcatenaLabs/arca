@@ -1335,8 +1335,7 @@ impl Wallet {
 					// The wallet's own claim: the coin is exited once it is final.
 					let f = self.chain.finality(&sp.txid())?;
 					if f.is_final() {
-						self.store.set_coin_state(leaf_id, "exited", &format!("claimed by {}, final", txid))?;
-						return Ok(Some(json!({"leaf_id": leaf_id, "state": "exited", "claim": txid})));
+						return self.exited_by_claim(leaf_id, coin.leaf.lock_policy().as_ref(), &sp, at).map(Some);
 					}
 					if f.in_chain() {
 						// Mined: the schedule follows it at its finality's pace.
@@ -1365,6 +1364,34 @@ impl Wallet {
 				leaf_id, txid)));
 		}
 		Ok(None)
+	}
+
+	/// Coin `leaf_id` is exited: `claim`, the wallet's own spend of its leaf
+	/// at `at`, is final. A lock's leaf (`lock`) ends its lock in the same
+	/// write, as the claim's witness says ([`super::lock::lock_ending`]):
+	/// CLAIM marks the payee's lock claimed, REFUND the payer's refunded, and
+	/// a refund never reads as claimed ([`Wallet::lock_ended`]). Otherwise
+	/// the lock's record would keep saying what it said before the chain
+	/// took it, `held` or `locked`, and nothing would end it later.
+	pub(crate) fn exited_by_claim(&mut self, leaf_id: &str, lock: Option<&arca_covenant::LockPolicy>, claim: &Transaction, at: OutPoint)
+		-> Result<Value, Error>
+	{
+		let txid = claim.txid().to_string();
+		let ended = match lock.and_then(|p| super::lock::lock_ending(p, claim, at).map(|e| (p, e))) {
+			Some((p, e)) => Some(self.lock_ended(p, e, &txid)?),
+			None => None,
+		};
+		self.store.atomically(|s| {
+			if let Some((role, hash, rec)) = &ended {
+				super::lock::put_lock(s, role, hash, rec.clone())?;
+			}
+			s.set_coin_state(leaf_id, "exited", &format!("claimed by {}, final", txid))
+		})?;
+		let mut v = json!({"leaf_id": leaf_id, "state": "exited", "claim": txid});
+		if let Some((role, hash, rec)) = &ended {
+			v["lock"] = json!({"payment_hash": hash, "role": role, "state": rec["state"]});
+		}
+		Ok(v)
 	}
 
 	/// Whether the output `out` is on the chain and spent by a transaction

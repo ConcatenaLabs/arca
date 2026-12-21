@@ -175,7 +175,9 @@ fn tx(r: &Running, txid: &str) -> elements::Transaction {
 /// of the first, holding its preimage, takes it home on the chain by CLAIM
 /// (the preimage in its witness, the payee's key alone); the payer of the
 /// second takes it home by REFUND from its timeout. Each claim is in a block
-/// and pays its holder what the lock held, less its fees.
+/// and pays its holder what the lock held, less its fees. Once each is
+/// final, `lock list` says how the lock ended (arca #924): the first
+/// claimed, the second refunded and never claimed.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_side_takes_its_lock_home_on_the_chain_when_the_operator_signs_nothing() {
 	let mut r = Running::start().await;
@@ -218,6 +220,9 @@ async fn each_side_takes_its_lock_home_on_the_chain_when_the_operator_signs_noth
 	r.produce().await;
 	r.bury().await;
 	let _ = exit_until(&r, &q, &leaf1, "exited", false).await;
+	let l1 = lock(&q, &h1);
+	assert_eq!(l1["state"], "claimed", "the lock claimed on the chain reads claimed: {}", l1);
+	assert_eq!(l1["claimed_on_chain"], claim.txid().to_string(), "{}", l1);
 
 	// --- P: REFUND on the chain, from T ---
 	let e = exit_until(&r, &p, &leaf2, "claimed", false).await;
@@ -232,6 +237,10 @@ async fn each_side_takes_its_lock_home_on_the_chain_when_the_operator_signs_noth
 	r.produce().await;
 	r.bury().await;
 	let _ = exit_until(&r, &p, &leaf2, "exited", false).await;
+	let l2 = lock(&p, &h2);
+	assert_eq!(l2["state"], "refunded", "the lock refunded on the chain reads refunded: {}", l2);
+	assert_eq!(l2["refunded_on_chain"], refund.txid().to_string(), "{}", l2);
+	assert_ne!(lock(&q, &h2)["state"], "claimed", "a refund claims nothing for the payee: {}", lock(&q, &h2));
 	println!("on the chain: Q claimed {} of 200000, P refunded {} of 150000", paid, back);
 }
 
