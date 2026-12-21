@@ -1379,6 +1379,94 @@ mod tests {
 		}
 	}
 
+	/// The wallet's own change of `value` of `asset`, given up in
+	/// participation `p`: paid out of round out of a board of its own, as a
+	/// payment of its own pays it back (of its own lineage). Kept in the
+	/// wallet's store.
+	fn own_change_given(w: &Wallet, n: u8, asset: AssetId, value: u64) -> CoinRow {
+		let sig = Signature::from_slice(&[1u8; 64]).unwrap();
+		let from = [n ^ 0x80; 32];
+		let board = BoardRecord {
+			template: Template::Board1, owner: w.keys.leaf_xonly(&from).unwrap(), owner_nonce: from, operator_nonce: [3; 32],
+			exit_delay: RelativeTime::from_units(1).unwrap(), asset, value: value + 200,
+			chain: Chain::new(elements::BlockHash::all_zeros()), operator: xonly(7), landing: None,
+		};
+		let leaf = NewLeaf {
+			lock: None, owner: w.keys.leaf_xonly(&[n; 32]).unwrap(), owner_nonce: [n; 32], creator_nonce: [n; 32],
+			exit_delay: RelativeTime::from_units(1).unwrap(), htlc: None, landing: None, v2: false,
+		};
+		let record = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: CoinRecord::Board(board), checkpoint_value: value + 100,
+				checkpoint: Pair { operator: sig, owner: sig }, reassignment: Pair { operator: sig, owner: sig },
+				exit: false, lock: None,
+			}],
+			outputs: vec![ExplicitOutput::new(asset, value, elements::Script::new())],
+			index: 0, leaf,
+		}));
+		let c = CoinRow {
+			leaf_id: format!("{:02x}", n).repeat(32), owner_nonce: [n; 32], kind: "transfer".into(), asset: asset.to_string(), value,
+			record: record.to_bytes().unwrap(), salt: [n ^ 0xff; 32], state: "given".into(), note: "participation p".into(),
+			expiry: expiry_for(NOW + 20 * 86_400), bases: vec![], spent_by: None,
+		};
+		w.store.put_nonce(&c.owner_nonce, &w.keys.leaf_xonly(&c.owner_nonce).unwrap().serialize(), "receive").unwrap();
+		w.store.use_nonce(&c.owner_nonce, &c.leaf_id).unwrap();
+		w.store.put_coin(&c).unwrap();
+		c
+	}
+
+	/// #897: the wallet's own change of 900,000, given up in a participation,
+	/// weighs nothing on a bond of 1,000,000 while that participation is in
+	/// its round: being submitted, pending, issued, its forfeits being signed,
+	/// or void or expired with the coin kept given up by the operator. Beside
+	/// a payment of 50,000 received out of round, a payment of 100,000 then
+	/// fits. Given up in a participation released, withdrawn, refused or lost
+	/// alone, the coin is in no round and counts whole, as a coin on its way
+	/// into a trade without its owner's exit does, and the payment is
+	/// refused. While an open participation names the coin, the void and
+	/// expired participations kept (two hundred here, whose coins lists do
+	/// not read) are not read.
+	#[test]
+	fn a_coin_given_up_to_a_round_weighs_on_the_bond_as_its_participation_stands() {
+		let _serial = super::super::chain::gap_serial();
+		let x = asset(0x11);
+		let (b, bond_tx) = bond(x, 1_000_000);
+		let paid = received(0x31, x, 50_000, expiry_for(NOW + 20 * 86_400));
+		for (state, in_round) in [("submitting", true), ("pending", true), ("issued", true), ("forfeiting", true), ("void", true),
+			("expired", true), ("released", false), ("withdrawn", false), ("refused", false), ("lost", false)]
+		{
+			let node_state = Arc::new(Mutex::new(Node { rates: rates(&[(x, 100_000_000)]), txs: vec![bond_tx.clone()], ..Default::default() }));
+			let w = wallet(info(b.clone()), &node_state, std::slice::from_ref(&paid));
+			let own = own_change_given(&w, 0x41, x, 900_000);
+			w.store.put_participation("corrupt-refused", "{}", "not json", "[]").unwrap();
+			w.store.set_participation("corrupt-refused", "refused", None, None).unwrap();
+			let open = in_round && !matches!(state, "void" | "expired");
+			if open {
+				for k in 0..200 {
+					w.store.put_participation(&format!("old-{}", k), "{}", "not a list", "[]").unwrap();
+					w.store.set_participation(&format!("old-{}", k), if k % 2 == 0 { "void" } else { "expired" }, None, None).unwrap();
+				}
+			}
+			w.store.put_participation("p", "{}", &json!([own.leaf_id]).to_string(), "[]").unwrap();
+			if state != "submitting" {
+				w.store.set_participation("p", state, None, None).unwrap();
+			}
+			anew(&w);
+			let e = w.exposure().unwrap().expect("the bond stands");
+			assert_eq!((e.held, e.limit), (if in_round { 50_000 } else { 950_000 }, 1_000_000), "{}", state);
+			anew(&w);
+			let gate = w.bond_gate(Some((x, 100_000)));
+			if in_round {
+				assert!(matches!(gate, Ok(None)), "{}: {:?}", state, gate);
+			} else {
+				assert!(matches!(&gate, Err(super::super::Error::Refused(why)) if why.contains("1050000 atoms")), "{}: {:?}", state, gate);
+			}
+			if open {
+				assert!(w.refused_cache.borrow().is_none(), "{}: no void or expired participation was read", state);
+			}
+		}
+	}
+
 	/// #736: a coin received out of round, past its exit date, in an asset
 	/// the node does not take for fees, while the wallet holds no on-chain
 	/// coin in an asset it takes: no rule asks for its refresh (the operator

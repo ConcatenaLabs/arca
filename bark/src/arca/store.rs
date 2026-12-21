@@ -48,6 +48,13 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use super::Error;
 
+// Eligibility is indexed too: even many historical participations naming the
+// same leaf cannot turn a membership check into a scan of those participations.
+const GIVEN_IN_ROUND: &str = "SELECT participation_given.leaf_id FROM participation_given
+    CROSS JOIN participation ON participation.id = participation_given.pid
+    WHERE participation_given.leaf_id = ?1 AND participation_given.in_round = 1
+      AND participation.state NOT IN ('released', 'withdrawn', 'refused', 'lost') LIMIT 1";
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS nonce (
@@ -376,7 +383,59 @@ impl Store {
 		store.add_column("coin", "bound", "INTEGER")?;
 		store.add_column("forfeit", "searched", "TEXT")?;
 		store.follow_lost_participations()?;
+		store.index_participation_givens()?;
 		Ok(store)
+	}
+
+	/// One-time, transactional backfill. Preserve the store's acceptance of
+	/// opaque/malformed JSON; only string arrays contribute indexed leaf IDs.
+	/// The older lost-participation migration runs first and still validates
+	/// data it needs to revive a participation.
+	fn index_participation_givens(&mut self) -> Result<(), Error> {
+		self.atomically(|s| {
+			let exists: i64 = s.conn.query_row("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'participation_given'",
+				[], |r| r.get(0)).map_err(db)?;
+			if exists != 0 { return Ok(()); }
+			s.conn.execute_batch("CREATE TABLE participation_given (
+				leaf_id TEXT NOT NULL, pid TEXT NOT NULL, in_round INTEGER NOT NULL,
+				PRIMARY KEY (leaf_id, pid)) WITHOUT ROWID;
+				CREATE INDEX participation_given_pid ON participation_given(pid);
+				CREATE INDEX participation_given_round ON participation_given(leaf_id, in_round, pid);
+				CREATE TRIGGER participation_given_state AFTER UPDATE OF state ON participation
+				WHEN (OLD.state NOT IN ('released', 'withdrawn', 'refused', 'lost')) !=
+				     (NEW.state NOT IN ('released', 'withdrawn', 'refused', 'lost')) BEGIN
+				  UPDATE participation_given SET in_round = NEW.state NOT IN ('released', 'withdrawn', 'refused', 'lost') WHERE pid = NEW.id;
+				END;
+				CREATE TRIGGER participation_given_delete AFTER DELETE ON participation BEGIN
+				  DELETE FROM participation_given WHERE pid = OLD.id;
+				END;").map_err(db)?;
+			let mut st = s.conn.prepare("SELECT id, given, state NOT IN ('released', 'withdrawn', 'refused', 'lost') FROM participation").map_err(db)?;
+			let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))).map_err(db)?;
+			for row in rows {
+				let (pid, given, in_round) = row.map_err(db)?;
+				s.index_given(&pid, &given, in_round)?;
+			}
+			Ok(())
+		})
+	}
+
+	fn index_given(&self, pid: &str, given: &str, in_round: bool) -> Result<(), Error> {
+		if let Ok(leaves) = serde_json::from_str::<Vec<String>>(given) {
+			let mut st = self.conn.prepare("INSERT OR IGNORE INTO participation_given (leaf_id, pid, in_round) VALUES (?1, ?2, ?3)").map_err(db)?;
+			for leaf in leaves { st.execute(params![leaf, pid, in_round]).map_err(db)?; }
+		}
+		Ok(())
+	}
+
+	/// One bounded index seek per requested coin, with no bind-count limit
+	/// and no dependence on the number of participations naming that coin.
+	pub fn given_coins_in_rounds(&self, leaf_ids: &[&str]) -> Result<BTreeSet<String>, Error> {
+		let mut st = self.conn.prepare(GIVEN_IN_ROUND).map_err(db)?;
+		let mut out = BTreeSet::new();
+		for leaf in leaf_ids {
+			if let Some(found) = st.query_row(params![leaf], |r| r.get::<_, String>(0)).optional().map_err(db)? { out.insert(found); }
+		}
+		Ok(out)
 	}
 
 	/// A participation a wallet held as `lost` (its round could never
@@ -1091,9 +1150,18 @@ impl Store {
 	// --- participations ---
 
 	pub fn put_participation(&self, id: &str, body: &str, given: &str, wanted: &str) -> Result<(), Error> {
-		self.conn.execute("INSERT INTO participation (id, body, given, wanted, state, created_at) VALUES (?1, ?2, ?3, ?4, 'submitting', ?5)",
-			params![id, body, given, wanted, now()]).map_err(db)?;
-		Ok(())
+		// A savepoint also works inside the caller's atomically transaction.
+		self.conn.execute_batch("SAVEPOINT put_participation").map_err(db)?;
+		let result = (|| {
+			self.conn.execute("INSERT INTO participation (id, body, given, wanted, state, created_at) VALUES (?1, ?2, ?3, ?4, 'submitting', ?5)",
+				params![id, body, given, wanted, now()]).map_err(db)?;
+			self.index_given(id, given, true)?;
+			self.conn.execute_batch("RELEASE put_participation").map_err(db)
+		})();
+		if result.is_err() {
+			let _ = self.conn.execute_batch("ROLLBACK TO put_participation; RELEASE put_participation");
+		}
+		result
 	}
 
 	/// When the wallet recorded participation `id` (its wall-clock seconds).
@@ -1621,6 +1689,77 @@ fn superseded_coin_key(leaf_id: &str) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn given_membership_backfills_once_and_preserves_insert_semantics() {
+		let conn = Connection::open_in_memory().unwrap();
+		conn.execute_batch(SCHEMA).unwrap();
+		// An older database whose lost-participation migration already ran.
+		conn.execute("INSERT INTO meta VALUES ('lost_participations_followed', '1')", []).unwrap();
+		let states = ["submitting", "pending", "issued", "forfeiting", "void", "expired", "queued",
+			"released", "withdrawn", "refused", "lost"];
+		for state in states {
+			conn.execute("INSERT INTO participation (id, body, given, wanted, state, created_at) VALUES (?1, '{}', ?2, '[]', ?1, 0)",
+				params![state, serde_json::json!([state, state]).to_string()]).unwrap();
+			conn.execute("INSERT INTO participation (id, body, given, wanted, state, created_at) VALUES (?1, '{}', 'invalid', '[]', ?2, 0)",
+				params![format!("bad-{}", state), state]).unwrap();
+		}
+		let mut s = Store::open_connection(conn).unwrap();
+		let expected: BTreeSet<String> = states[..7].iter().map(|s| s.to_string()).collect();
+		assert_eq!(s.given_coins_in_rounds(&states).unwrap(), expected);
+		assert_eq!(s.conn.query_row("SELECT count(*) FROM participation_given", [], |r| r.get::<_, i64>(0)).unwrap(), 11);
+		// put is INSERT, not replacement: duplicate IDs must fail atomically.
+		assert!(s.put_participation("void", "{}", "[\"replacement\"]", "[]").is_err());
+		assert!(s.given_coins_in_rounds(&["replacement"]).unwrap().is_empty());
+		assert_eq!(s.given_coins_in_rounds(&states).unwrap(), expected);
+		s.atomically(|s| {
+			s.put_participation("nested", "{}", "[\"nested\"]", "[]")?;
+			Err::<(), _>(Error::Store("rollback".into()))
+		}).unwrap_err();
+		assert!(s.participation("nested").unwrap().is_none());
+		assert!(s.given_coins_in_rounds(&["nested"]).unwrap().is_empty());
+		// Prove reopening does not repeat the backfill.
+		s.conn.execute("DELETE FROM participation_given WHERE pid = 'void'", []).unwrap();
+		let s = Store::open_connection(s.conn).unwrap();
+		assert!(s.given_coins_in_rounds(&["void"]).unwrap().is_empty());
+	}
+
+	#[test]
+	fn given_membership_seeks_through_history_and_state_changes() {
+		let mut s = Store::open_connection(Connection::open_in_memory().unwrap()).unwrap();
+		let measure = |s: &Store| {
+			let mut st = s.conn.prepare(GIVEN_IN_ROUND).unwrap();
+			assert_eq!(st.query_row(["shared"], |r| r.get::<_, String>(0)).unwrap(), "shared");
+			assert_eq!(st.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+			st.get_status(rusqlite::StatementStatus::VmStep)
+		};
+		s.put_participation("first", "{}", "[\"shared\"]", "[]").unwrap();
+		let before = measure(&s);
+		s.atomically(|s| {
+			for n in 0..12_000 {
+				let id = format!("old-{}", n);
+				s.put_participation(&id, "{}", &serde_json::json!(["shared", id]).to_string(), "[]")?;
+				s.set_participation(&id, if n % 2 == 0 { "void" } else { "expired" }, None, None)?;
+			}
+			Ok(())
+		}).unwrap();
+		assert_eq!(measure(&s), before);
+		let mut plan = s.conn.prepare(&format!("EXPLAIN QUERY PLAN {}", GIVEN_IN_ROUND)).unwrap();
+		let plan = plan.query_map(["shared"], |r| r.get::<_, String>(3)).unwrap().collect::<Result<Vec<_>, _>>().unwrap().join("\n");
+		assert!(plan.contains("SEARCH participation_given") && plan.contains("SEARCH participation USING"), "{}", plan);
+		assert!(!plan.contains("SCAN"), "{}", plan);
+		// State updates use the pid index, even when every row names one leaf.
+		let mut update = s.conn.prepare("UPDATE participation SET state = 'released' WHERE id = ?1").unwrap();
+		update.execute(["first"]).unwrap();
+		assert_eq!(update.get_status(rusqlite::StatementStatus::FullscanStep), 0);
+		assert_eq!(measure(&s), before);
+		for state in ["released", "withdrawn", "refused", "lost", "pending", "void", "expired", "unknown"] {
+			s.set_participation("old-0", state, None, None).unwrap();
+			assert_eq!(!s.given_coins_in_rounds(&["old-0"]).unwrap().is_empty(), !matches!(state, "released" | "withdrawn" | "refused" | "lost"));
+		}
+		s.conn.execute("DELETE FROM participation WHERE id = 'old-0'", []).unwrap();
+		assert!(s.given_coins_in_rounds(&["old-0"]).unwrap().is_empty());
+	}
 
 	/// The coins in some states, read by the state's index: in the order
 	/// `coins` gives, none in another state, and the query planner uses the

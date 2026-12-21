@@ -307,7 +307,8 @@ impl Wallet {
 	/// (`at_risk`).
 	pub(crate) fn at_risk_coins(&self) -> Result<Vec<super::store::CoinRow>, Error> {
 		let coins = self.store.coins_in_states(&HELD)?;
-		let in_round = if coins.iter().any(|c| c.state == "given") { self.given_to_rounds()? } else { BTreeSet::new() };
+		let given: BTreeSet<&str> = coins.iter().filter(|c| c.state == "given").map(|c| c.leaf_id.as_str()).collect();
+		let in_round = if given.is_empty() { BTreeSet::new() } else { self.given_to_rounds(&given)? };
 		let mut out = vec![];
 		for c in coins {
 			if HELD.contains(&c.state.as_str()) && self.at_risk(&c, &in_round)? {
@@ -317,21 +318,21 @@ impl Wallet {
 		Ok(out)
 	}
 
-	/// The coins a participation the wallet keeps open gives up, by leaf id:
-	/// one not yet released, withdrawn, refused or lost.
-	fn given_to_rounds(&self) -> Result<BTreeSet<String>, Error> {
-		let mut out = BTreeSet::new();
-		for (_, _, given, ..) in self.store.participations_not_in(&["released", "withdrawn", "refused", "lost"])? {
-			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
-			out.extend(given);
-		}
-		Ok(out)
+	/// Of the coins `given` (each in state `given`), by leaf id, those a
+	/// participation the wallet keeps gives up: one not released, withdrawn,
+	/// refused or lost. A void or expired one is kept, as the operator may
+	/// keep a coin given up there (a withdrawal it answered with the coin not
+	/// `returned`, a submission it answered void or expired), which stays
+	/// `given`. Indexed membership seeks depend only on the requested coins.
+	fn given_to_rounds(&self, given: &BTreeSet<&str>) -> Result<BTreeSet<String>, Error> {
+		self.store.given_coins_in_rounds(&given.iter().copied().collect::<Vec<_>>())
 	}
 
 	/// Whether the coin `c` is at risk out of round: whether the operator,
 	/// with someone other than the wallet, could take it from the wallet by
-	/// signing a second spend. `in_round` holds the coins open
-	/// participations give up ([`Self::given_to_rounds`]).
+	/// signing a second spend. `in_round` holds the coins in state `given`
+	/// that a participation the wallet keeps gives up
+	/// ([`Self::given_to_rounds`]).
 	///
 	/// - A coin of `received` lineage ([`super::places::Lineage`]): a
 	///   payment received, or what a trade paid the wallet (change included)
@@ -355,12 +356,12 @@ impl Wallet {
 	///   `given` with its forfeit signed).
 	///   Nothing in a round gives another party a key to the coin's lineage.
 	/// - A coin on its way into a swap or a fill (`offered`, `sending`, or a
-	///   `given` coin no open participation names) whose checkpoint has its
-	///   owner's exit is judged by its own lineage: if the trade never
-	///   completes, the coin comes home by that exit. One whose checkpoint has
-	///   none counts as a coin received out of round does, as it always has:
-	///   should the trade die, it would stand in a checkpoint only the wallet
-	///   and the operator can spend.
+	///   `given` coin no participation the wallet keeps names) whose
+	///   checkpoint has its owner's exit is judged by its own lineage: if the
+	///   trade never completes, the coin comes home by that exit. One whose
+	///   checkpoint has none counts as a coin received out of round does, as
+	///   it always has: should the trade die, it would stand in a checkpoint
+	///   only the wallet and the operator can spend.
 	fn at_risk(&self, c: &super::store::CoinRow, in_round: &BTreeSet<String>) -> Result<bool, Error> {
 		let paid_out = c.kind == "transfer" || c.kind == "fill";
 		let to_round = c.state == "given" && in_round.contains(&c.leaf_id);
@@ -1036,5 +1037,208 @@ mod test {
 		assert_eq!(watched_push(&kp, &ks), Some(&salt));
 		assert_eq!(watched_push(&kp[..40], &ks), None, "another length");
 		assert_eq!(watched_push(&[5u8; 32], &ks), None, "another K");
+	}
+
+	/// The asset of the coins [`given_coin`] makes.
+	fn x() -> AssetId {
+		AssetId::from_slice(&[0x11; 32]).unwrap()
+	}
+
+	/// The wallet's coin `n`, in state `given`, of 1,000 of [`x`], paid out of
+	/// round: out of a board of the wallet's own (`mine`: its own change, of
+	/// its own lineage), or of another's (a payment received). Its leaf id.
+	fn given_coin(w: &Wallet, n: u8, mine: bool) -> String {
+		use arca_covenant::{BoardRecord, CoinRecord, NewLeaf, Pair, RelativeTime, Template, Transfer, TransferInput};
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let from = [n ^ 0x80; 32];
+		let owner = if mine {
+			w.keys.leaf_xonly(&from).unwrap()
+		} else {
+			Keypair::from_seckey_slice(&Secp256k1::new(), &[2; 32]).unwrap().x_only_public_key().0
+		};
+		let delay = RelativeTime::from_units(254).unwrap();
+		let board = BoardRecord { template: Template::Board1, owner, owner_nonce: from, operator_nonce: from, exit_delay: delay,
+			asset: x(), value: 1_200, chain: w.genesis, operator: w.operator, landing: None };
+		let sig = Signature::from_slice(&[1; 64]).unwrap();
+		let leaf = NewLeaf { owner: w.keys.leaf_xonly(&[n; 32]).unwrap(), owner_nonce: [n; 32], creator_nonce: [n; 32], exit_delay: delay,
+			htlc: None, landing: None, v2: false, lock: None };
+		let record = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput { coin: CoinRecord::Board(board), checkpoint_value: 1_100, checkpoint: Pair { operator: sig, owner: sig },
+				reassignment: Pair { operator: sig, owner: sig }, exit: false, lock: None }],
+			outputs: vec![arca_covenant::ExplicitOutput::new(x(), 1_000, elements::Script::new())], index: 0, leaf,
+		}));
+		let id = format!("{:02x}", n).repeat(32);
+		w.store.put_nonce(&[n; 32], &w.keys.leaf_xonly(&[n; 32]).unwrap().serialize(), "receive").unwrap();
+		w.store.use_nonce(&[n; 32], &id).unwrap();
+		w.store.put_coin(&super::super::store::CoinRow { leaf_id: id.clone(), owner_nonce: [n; 32], kind: "transfer".into(),
+			asset: x().to_string(), value: 1_000, record: record.to_bytes().unwrap(), salt: [n; 32], state: "given".into(),
+			note: "participation".into(), expiry: 2_000_000_000, bases: vec![], spent_by: None }).unwrap();
+		let lineage = w.lineage(&record);
+		assert_eq!(lineage == super::super::places::Lineage::Own, mine, "coin {}: {:?}", n, lineage);
+		id
+	}
+
+	/// Records the wallet's participation `pid`, giving up `given` (as the
+	/// store keeps it), in `state`.
+	fn participation(w: &Wallet, pid: &str, given: &str, state: &str) {
+		w.store.put_participation(pid, "{}", given, "[]").unwrap();
+		if state != "submitting" {
+			w.store.set_participation(pid, state, None, None).unwrap();
+		}
+	}
+
+	/// The leaf ids of the coins the wallet holds at risk out of round.
+	fn at_risk(w: &Wallet) -> BTreeSet<String> {
+		w.at_risk_coins().unwrap().into_iter().map(|c| c.leaf_id).collect()
+	}
+
+	/// The leaf ids `ids`.
+	fn ids(ids: &[&String]) -> BTreeSet<String> {
+		ids.iter().map(|l| l.to_string()).collect()
+	}
+
+	/// #897: a coin given up in a participation still open, being submitted,
+	/// pending, issued, its forfeits being signed, or in a state the operator
+	/// answered that the wallet does not know, is in that participation's
+	/// round: the wallet's own change there is judged by its own lineage and
+	/// counts nothing out of round, a payment received counts whole. The void
+	/// and expired participations the wallet ever kept (a thousand here, half
+	/// of whose coins lists do not read, the rest naming these very coins)
+	/// are not read at all: every coin given up is named by an open one.
+	#[test]
+	fn a_coin_given_up_in_an_open_participation_is_in_its_round_and_no_void_or_expired_one_is_read() {
+		for state in ["submitting", "pending", "issued", "forfeiting", "queued"] {
+			let w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+			let (own, received) = (given_coin(&w, 1, true), given_coin(&w, 2, false));
+			for k in 0..1_000 {
+				let given = match k % 4 {
+					0 | 1 => "not a list".to_string(),
+					2 => json!([own]).to_string(),
+					_ => json!([own, received]).to_string(),
+				};
+				participation(&w, &format!("old-{}", k), &given, if k % 2 == 0 { "void" } else { "expired" });
+			}
+			participation(&w, "open", &json!([own, received]).to_string(), state);
+			let given: BTreeSet<&str> = [own.as_str(), received.as_str()].into();
+			assert_eq!(w.given_to_rounds(&given).unwrap(), ids(&[&own, &received]), "{}", state);
+			assert_eq!(at_risk(&w), ids(&[&received]), "{}: the payment received alone", state);
+			assert_eq!(w.out_of_round().unwrap(), [(x(), 1_000)].into(), "{}", state);
+			assert!(w.refused_cache.borrow().is_none(), "{}: no void or expired participation was read", state);
+		}
+	}
+
+	/// #897: a coin the operator kept given up in a participation it voided
+	/// or let expire stays `given`, in that participation's round, as it
+	/// always counted: it is found among the void and expired participations
+	/// the store indexes, among many naming
+	/// other coins, once no open participation names it. A coin named by a
+	/// participation released, withdrawn, refused or lost alone, or by none,
+	/// is in no round: the wallet's own change counts there whole, as a coin
+	/// on its way into a trade without its owner's exit does.
+	#[test]
+	fn a_coin_kept_given_up_by_a_void_or_expired_participation_stays_in_its_round_and_one_done_is_in_none() {
+		for kept in ["void", "expired"] {
+			let w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+			let (own, alone) = (given_coin(&w, 1, true), given_coin(&w, 2, true));
+			for k in 0..500 {
+				participation(&w, &format!("old-{}", k), &json!([format!("{:02x}", 0xa0 + k % 16).repeat(32)]).to_string(),
+					if k % 2 == 0 { "void" } else { "expired" });
+			}
+			participation(&w, "kept", &json!([own]).to_string(), kept);
+			let given: BTreeSet<&str> = [own.as_str(), alone.as_str()].into();
+			assert_eq!(w.given_to_rounds(&given).unwrap(), ids(&[&own]), "{}", kept);
+			assert_eq!(at_risk(&w), ids(&[&alone]), "{}: the coin no participation names alone", kept);
+			assert_eq!(w.out_of_round().unwrap(), [(x(), 1_000)].into(), "{}", kept);
+			assert!(w.refused_cache.borrow().is_none(), "{}", kept);
+		}
+		for done in ["released", "withdrawn", "refused", "lost"] {
+			let w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+			let (own, received) = (given_coin(&w, 1, true), given_coin(&w, 2, false));
+			participation(&w, "done", &json!([own, received]).to_string(), done);
+			let given: BTreeSet<&str> = [own.as_str(), received.as_str()].into();
+			assert!(w.given_to_rounds(&given).unwrap().is_empty(), "{}", done);
+			assert_eq!(at_risk(&w), ids(&[&own, &received]), "{}: both out of round", done);
+			assert_eq!(w.out_of_round().unwrap(), [(x(), 2_000)].into(), "{}", done);
+		}
+	}
+
+	#[test]
+	fn corrupt_refused_given_is_isolated_from_bond_membership() {
+		let w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+		let own = given_coin(&w, 1, true);
+		participation(&w, "corrupt", "not json", "refused");
+		participation(&w, "kept", &json!([own]).to_string(), "expired");
+		assert_eq!(w.given_to_rounds(&[own.as_str()].into()).unwrap(), ids(&[&own]));
+		assert!(at_risk(&w).is_empty());
+		assert!(w.out_of_round().unwrap().is_empty());
+		assert!(w.refused_cache.borrow().is_none());
+	}
+
+	/// What `given_to_rounds` answered before #897, of the coins `given`:
+	/// every participation not released, withdrawn, refused or lost read,
+	/// the void and expired ones ever kept among them.
+	fn read_every_one(w: &Wallet, given: &BTreeSet<&str>) -> BTreeSet<String> {
+		let mut out = BTreeSet::new();
+		for (_, _, named, ..) in w.store.participations().unwrap().into_iter().filter(|p| !matches!(p.4.as_str(), "released" | "withdrawn" | "refused" | "lost")) {
+			out.extend(serde_json::from_str::<Vec<String>>(&named).unwrap().into_iter().filter(|l| given.contains(l.as_str())));
+		}
+		out
+	}
+
+	/// #897: `given_to_rounds` answers what reading every participation kept
+	/// answered, whatever changes: participations entering every state and
+	/// leaving the void and expired ones (a void one released after all, an
+	/// expired one run again), a state the operator answered that the wallet
+	/// does not know, coins given up and coming back, and void participations
+	/// added by the hundred. The coins at risk follow it: each of the
+	/// wallet's own change given up is at risk exactly when it is in no round.
+	#[test]
+	fn given_to_rounds_answers_as_reading_every_participation_kept_did() {
+		let w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+		let coins: Vec<String> = (1..=5).map(|n| given_coin(&w, n, true)).collect();
+		let (a, b, c, d, e) = (&coins[0], &coins[1], &coins[2], &coins[3], &coins[4]);
+		let check = |why: &str| {
+			let held: Vec<super::super::store::CoinRow> = w.store.coins_in("given").unwrap();
+			let given: BTreeSet<&str> = held.iter().map(|c| c.leaf_id.as_str()).collect();
+			let in_round = w.given_to_rounds(&given).unwrap();
+			assert_eq!(in_round, read_every_one(&w, &given), "{}", why);
+			let out: BTreeSet<String> = given.iter().filter(|l| !in_round.contains(**l)).map(|l| l.to_string()).collect();
+			assert_eq!(at_risk(&w), out, "{}", why);
+			in_round
+		};
+		assert!(check("no participation").is_empty());
+		participation(&w, "p1", &json!([a, b]).to_string(), "submitting");
+		check("p1 submitting");
+		for s in ["pending", "issued", "forfeiting"] {
+			w.store.set_participation("p1", s, None, None).unwrap();
+			assert_eq!(check(&format!("p1 {}", s)), ids(&[a, b]));
+		}
+		participation(&w, "p2", &json!([c]).to_string(), "void");
+		participation(&w, "p3", &json!([d]).to_string(), "expired");
+		assert_eq!(check("c kept by p2 void, d by p3 expired"), ids(&[a, b, c, d]));
+		w.store.set_participation("p1", "released", None, Some("r")).unwrap();
+		assert_eq!(check("p1 released"), ids(&[c, d]));
+		participation(&w, "p4", &json!([a]).to_string(), "withdrawn");
+		participation(&w, "p5", &json!([b]).to_string(), "refused");
+		participation(&w, "p6", &json!([b, e]).to_string(), "lost");
+		assert_eq!(check("withdrawn, refused, lost"), ids(&[c, d]));
+		w.store.set_participation("p2", "released", None, Some("r")).unwrap();
+		assert_eq!(check("p2 void released after all"), ids(&[d]));
+		participation(&w, "p7", &json!([c, e]).to_string(), "queued");
+		assert_eq!(check("p7 in a state the operator answered"), ids(&[c, d, e]));
+		w.store.set_participation("p3", "pending", None, None).unwrap();
+		assert_eq!(check("p3 run again"), ids(&[c, d, e]));
+		w.store.set_participation("p3", "expired", None, None).unwrap();
+		w.store.set_participation("p7", "refused", None, None).unwrap();
+		assert_eq!(check("p3 expired again, p7 refused"), ids(&[d]));
+		w.store.set_coin_state(d, "live", "").unwrap();
+		assert!(check("d live again").is_empty());
+		for k in 0..300 {
+			participation(&w, &format!("old-{}", k), &json!([if k == 150 { a.to_string() } else { format!("{:02x}", 0xa0 + k % 16).repeat(32) }])
+				.to_string(), "void");
+		}
+		assert_eq!(check("a kept by one void participation of three hundred"), ids(&[a]));
+		w.store.set_coin_state(d, "given", "participation p3").unwrap();
+		assert_eq!(check("d given again under p3 expired"), ids(&[a, d]));
 	}
 }
