@@ -961,27 +961,46 @@ async fn a_resumed_slice_rechecks_a_tip_that_moved() {
 	println!("SL9 a block more: slice {} recheck tip {} read_again {}", third["slice"], third["recheck"]["tip"], third["recheck"]["read_again"]);
 	assert_eq!(third["slice"], 3, "{}", third);
 	assert_eq!(third["recheck"]["tip"]["height"], json!(height(&r)), "{}", third["recheck"]);
-	// The round's block taken out of the chain: the next slice, the pass
-	// resumed or (the median time having gone back with the tip) started
-	// again, sees it before it does anything else.
-	let block = r.rt.client().call::<Value>("getrawtransaction", &[json!(built.tx.txid().to_string()), json!(true)]).unwrap()["blockhash"]
+	// Keep the pass resumable while the round is out of the chain. Use
+	// the current tip's time, not wall time, to advance MTP within its TTL.
+	let c = r.rt.client();
+	let tip = c.best_block_hash().unwrap();
+	let header: Value = c.call("getblockheader", &[json!(tip), json!(true)]).unwrap();
+	let before = common::node::median_time(&r.rt);
+	let block = c.call::<Value>("getrawtransaction", &[json!(built.tx.txid().to_string()), json!(true)]).unwrap()["blockhash"]
 		.as_str().unwrap().to_string();
-	let _: Value = r.rt.client().call("invalidateblock", &[json!(block)]).unwrap();
+	let round_header: Value = c.call("getblockheader", &[json!(block), json!(true)]).unwrap();
+	let _: Value = c.call("prioritisetransaction", &[json!(built.tx.txid().to_string()), json!(0), json!(-1_000_000_000i64)]).unwrap();
+	let _: Value = c.call("invalidateblock", &[json!(block)]).unwrap();
+	let _: Value = c.call("setmocktime", &[json!(header["time"].as_u64().unwrap() + 60)]).unwrap();
+	for _ in 0..12 {
+		r.produce().await;
+	}
+	let alternate: String = c.call("getblockhash", &[round_header["height"].clone()]).unwrap();
+	let after = common::node::median_time(&r.rt);
+	assert!(
+		after > before && after - before <= bark::arca::slice::RESUME_FOR,
+		"MTP did not advance within resume window: before={} after={} tip_time={}",
+		before, after, header["time"],
+	);
+	let orphan: Value = c.call("getblockheader", &[json!(block), json!(true)]).unwrap();
+	assert_eq!(orphan["confirmations"], -1);
+	let tx: Value = c.call("getrawtransaction", &[json!(built.tx.txid().to_string()), json!(true)]).unwrap();
+	assert_eq!(tx["confirmations"].as_u64().unwrap_or(0), 0, "the round remains unmined");
 	let fourth = slice(&mut w);
 	println!("SL9 after the round's block left the chain: slice {} recheck {}", fourth["slice"], fourth["recheck"]);
-	let recheck = if fourth["slice"] == 4 { fourth["recheck"].clone() } else {
-		// A pass started again answers its re-check in its last slice.
-		let mut last = fourth.clone();
-		while last["more"] == json!(true) {
-			last = slice(&mut w);
-		}
-		last["recheck"].clone()
-	};
-	assert_eq!(recheck["reorganised"], true, "{}", recheck);
+	assert_eq!(fourth["slice"], 4, "{}", fourth);
+	assert_eq!(fourth["recheck"]["reorganised"], true, "{}", fourth);
+	let recheck = &fourth["recheck"];
 	assert!(recheck["changes"].as_array().unwrap().iter().any(|c| c["leaf_id"] == json!(leaf) && c["to"] == "pending"), "{}", recheck);
 	assert_eq!(state_in_store(&leaf), "pending", "the coin waits on its round again");
-	// The round back, final: the pass goes on to its end.
-	let _: Value = r.rt.client().call("reconsiderblock", &[json!(block)]).unwrap();
+	// Remove the replacement branch explicitly: reconsidering alone cannot
+	// select the shorter original branch. Reconnecting the original branch
+	// clears the round tx's mempool priority delta; MTP steps back below
+	// slice 4's time, so the final loop runs a fresh pass to completion.
+	let _: Value = c.call("reconsiderblock", &[json!(block)]).unwrap();
+	let _: Value = c.call("invalidateblock", &[json!(alternate)]).unwrap();
+	assert_eq!(c.best_block_hash().unwrap(), tip);
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
