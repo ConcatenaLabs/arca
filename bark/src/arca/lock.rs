@@ -42,13 +42,13 @@ use elements::secp256k1_zkp::XOnlyPublicKey;
 use elements::AssetId;
 use serde_json::{json, Value};
 
-use arca_covenant::lock::{LockSpend, LockTerms, REFUND_DELAY_MARGIN_UNITS};
+use arca_covenant::lock::{LockPolicy, LockSpend, LockTerms, REFUND_DELAY_MARGIN_UNITS};
 use arca_covenant::{CoinRecord, ExplicitOutput, MedianTime, NewLeaf, RelativeTime};
 
 use super::chain::{hex, unhex32};
 use super::pay::{In, Out};
 use super::places::{Place, Spend};
-use super::store::CoinRow;
+use super::store::{CoinRow, Store};
 use super::wallet::{amount, sign, Wallet};
 use super::{random32, Error};
 
@@ -338,16 +338,86 @@ fn wall_now() -> u64 {
 	web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
+/// The wallet's lock records as `store` keeps them ([`LOCKS`]).
+fn locks_in(store: &Store) -> Result<BTreeMap<String, Value>, Error> {
+	Ok(store.meta(LOCKS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default())
+}
+
+/// Keeps `v` as the wallet's lock as `role` under `hash` in `store`: within
+/// a write of the store's own ([`Store::atomically`]) as well.
+pub(crate) fn put_lock(store: &Store, role: &str, hash: &str, mut v: Value) -> Result<(), Error> {
+	v["updated_at"] = json!(wall_now());
+	let mut m = locks_in(store)?;
+	m.insert(key(role, hash), v);
+	store.set_meta(LOCKS, &serde_json::to_string(&m).expect("a map"))
+}
+
+/// How a lock's leaf was taken alone on the chain ([`lock_ending`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LockEnding {
+	/// CLAIM, by its payee, with the preimage that opens the lock's hash.
+	Claim([u8; 32]),
+	/// REFUND, by its payer, from the lock's timeout: nobody claimed it.
+	Refund,
+}
+
+/// How `spend` takes the lock leaf of `policy` at `at` alone on the chain,
+/// read from the input's witness and not from who broadcast it: CLAIM when
+/// it runs the claim script with a preimage that opens the hash, REFUND
+/// when it runs the refund script. `None` for any other spend (a path the
+/// operator co-signs), and for a transaction that does not spend `at`.
+pub(crate) fn lock_ending(policy: &LockPolicy, spend: &elements::Transaction, at: elements::OutPoint) -> Option<LockEnding> {
+	let w = &spend.input.iter().find(|i| i.previous_output == at)?.witness.script_witness;
+	// A script path's witness: the stack, the script it runs and its
+	// control block, then an annex (`0x50...`) when it has one.
+	let items = match w.last() {
+		Some(a) if w.len() >= 2 && a.first() == Some(&0x50) => &w[..w.len() - 1],
+		_ => &w[..],
+	};
+	let (stack, script) = (items.get(..items.len().checked_sub(2)?)?, &items[items.len() - 2]);
+	if script[..] == policy.claim_script().as_bytes()[..] {
+		return stack.iter().filter_map(|i| <[u8; 32]>::try_from(i.as_slice()).ok())
+			.find(|p| sha256::Hash::hash(p).to_byte_array() == policy.terms.payment_hash).map(LockEnding::Claim);
+	}
+	(script[..] == policy.refund_script().as_bytes()[..]).then_some(LockEnding::Refund)
+}
+
 impl Wallet {
 	pub(crate) fn locks_map(&self) -> Result<BTreeMap<String, Value>, Error> {
-		Ok(self.store.meta(LOCKS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default())
+		locks_in(&self.store)
 	}
 
-	pub(crate) fn set_lock(&self, role: &str, hash: &str, mut v: Value) -> Result<(), Error> {
-		v["updated_at"] = json!(wall_now());
-		let mut m = self.locks_map()?;
-		m.insert(key(role, hash), v);
-		self.store.set_meta(LOCKS, &serde_json::to_string(&m).expect("a map"))
+	pub(crate) fn set_lock(&self, role: &str, hash: &str, v: Value) -> Result<(), Error> {
+		put_lock(&self.store, role, hash, v)
+	}
+
+	/// The record the lock of `policy` ends with once `ending`, the
+	/// wallet's own spend `txid` of its leaf, is final on the chain:
+	/// `(role, hash, record)`. CLAIM is the payee's: its lock is claimed,
+	/// as by [`Self::lock_claim`] out of round, the preimage it carried
+	/// kept. REFUND is the payer's: its lock is refunded from its timeout,
+	/// as by [`Self::lock_refund`], and is never read as claimed. A lock
+	/// without a record gets one. The caller keeps it with the coin's
+	/// `exited` ([`put_lock`]).
+	pub(crate) fn lock_ended(&self, policy: &LockPolicy, ending: LockEnding, txid: &str) -> Result<(&'static str, String, Value), Error> {
+		let hash = hex(&policy.terms.payment_hash);
+		let role = match ending {
+			LockEnding::Claim(_) => "payee",
+			LockEnding::Refund => "payer",
+		};
+		let mut rec = self.lock_rec(role, &hash)?.unwrap_or_else(|| json!({"role": role, "hash": hash}));
+		match ending {
+			LockEnding::Claim(preimage) => {
+				rec["state"] = json!("claimed");
+				rec["preimage"] = json!(hex(&preimage));
+				rec["claimed_on_chain"] = json!(txid);
+			},
+			LockEnding::Refund => {
+				rec["state"] = json!("refunded");
+				rec["refunded_on_chain"] = json!(txid);
+			},
+		}
+		Ok((role, hash, rec))
 	}
 
 	/// The chain's median time, which a lock's timeout is in.
@@ -1837,5 +1907,115 @@ mod test {
 		assert_eq!(lock_home_date(timeout, 86_400, 3, 60, u64::MAX), 0);
 		assert_eq!(lock_home_date(timeout, u64::MAX, 3, 60, UNROLL_SECONDS), 0);
 		assert_eq!(lock_home_date(timeout, 86_400, u64::MAX, 60, UNROLL_SECONDS), 0);
+	}
+
+	/// The lock of [`payer_lock_coin_row`]'s record (payee 5, payer 4,
+	/// operator 7, timeout `timeout`), salted `salt`, under `hash`.
+	fn lock_policy(timeout: u32, salt: u8, hash: [u8; 32]) -> LockPolicy {
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let secp = Secp256k1::new();
+		let xonly = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		LockPolicy {
+			owner: xonly(5), operator: xonly(7), salt: [salt; 32], chain: arca_covenant::Chain::new(elements::BlockHash::all_zeros()),
+			exit_delay: RelativeTime::from_units(1).unwrap(),
+			terms: LockTerms { payment_hash: hash, timeout: MedianTime::from_consensus(timeout).unwrap(), refunder: xonly(4),
+				refund_delay: RelativeTime::from_units(9).unwrap() },
+		}
+	}
+
+	/// arca #924: a lock's leaf the wallet takes on the chain by its own
+	/// spend ends the lock's record when that spend is final, in the same
+	/// write as the coin's `exited`, and as the spend's witness says. CLAIM
+	/// marks the payee's lock claimed, with the preimage it carried, so
+	/// `locks` and a swap built on it read claimed rather than held. REFUND
+	/// from the timeout marks the payer's lock refunded and leaves the
+	/// payee's held: a refund never reads as claimed. A spend that is none
+	/// of the lock's own paths (another lock's scripts, another outpoint, a
+	/// preimage that does not open the hash) ends no lock.
+	#[test]
+	fn a_lock_taken_on_the_chain_reads_claimed_only_once_its_claim_is_final() {
+		use arca_covenant::FeeSource;
+		use elements::secp256k1_zkp::schnorr::Signature;
+		let timeout = 1_800_000_000u32;
+		let hash = sha256::Hash::hash(&PRE).to_byte_array();
+		let policy = lock_policy(timeout, 6, hash);
+		let asset = AssetId::from_slice(&[1; 32]).unwrap();
+		let leaf_at = elements::OutPoint::new(elements::Txid::from_byte_array([3; 32]), 1);
+		let out = [ExplicitOutput::new(asset, 9_000, elements::Script::new())];
+		let sig = Signature::from_slice(&[1u8; 64]).unwrap();
+		let claim = policy.claim_tx(leaf_at, asset, 9_800, &out, &FeeSource::Reserve, &sig, &PRE).unwrap().tx;
+		let refund = policy.refund_tx(leaf_at, asset, 9_800, &out, &FeeSource::Reserve, &sig).unwrap().tx;
+
+		// What the witness says.
+		assert_eq!(lock_ending(&policy, &claim, leaf_at), Some(LockEnding::Claim(PRE)));
+		assert_eq!(lock_ending(&policy, &refund, leaf_at), Some(LockEnding::Refund));
+		assert_eq!(lock_ending(&policy, &claim, elements::OutPoint::new(leaf_at.txid, 0)), None, "not the leaf's spend");
+		let other = lock_policy(timeout, 8, [9; 32]);
+		assert_eq!(lock_ending(&other, &claim, leaf_at), None, "another lock's CLAIM");
+		assert_eq!(lock_ending(&other, &refund, leaf_at), None, "another lock's REFUND");
+		let mut wrong = claim.clone();
+		let w = &mut wrong.input[0].witness.script_witness;
+		let at = w.iter().position(|i| i[..] == PRE[..]).expect("CLAIM carries the preimage");
+		w[at] = vec![0x43; 32];
+		assert_eq!(lock_ending(&policy, &wrong, leaf_at), None, "a preimage that does not open the hash");
+
+		// The lock's coin on its way home in `w`: its id.
+		let exiting = |w: &Wallet| {
+			let mut row = payer_lock_coin_row(timeout, 9, timeout + 86_400);
+			row.state = "exiting".into();
+			w.store.put_nonce(&row.owner_nonce, &[4; 32], "lock").unwrap();
+			w.store.put_coin(&row).unwrap();
+			row.leaf_id
+		};
+		// A wallet holding it, with both sides' records, so each ending shows
+		// which one it ends.
+		let holding = || {
+			let w = wallet_for_tests("http://127.0.0.1:1");
+			let id = exiting(&w);
+			w.set_lock("payee", &h(), json!({"role": "payee", "hash": h(), "state": "held", "paid": true})).unwrap();
+			w.set_lock("payer", &h(), json!({"role": "payer", "hash": h(), "state": "locked", "timeout": timeout})).unwrap();
+			(w, id)
+		};
+		let state = |w: &Wallet, role: &str| w.lock_rec(role, &h()).unwrap().unwrap()["state"].clone();
+		let coin = |w: &Wallet, id: &str| w.store.coin(id).unwrap().unwrap().state;
+
+		// CLAIM, final: the payee's lock is claimed, its preimage kept.
+		let (mut w, id) = holding();
+		let v = w.exited_by_claim(&id, Some(&policy), &claim, leaf_at).unwrap();
+		assert_eq!(v["lock"], json!({"payment_hash": h(), "role": "payee", "state": "claimed"}), "{}", v);
+		assert_eq!(coin(&w, &id), "exited");
+		let payee = w.lock_rec("payee", &h()).unwrap().unwrap();
+		assert_eq!(payee["state"], "claimed", "{}", payee);
+		assert_eq!(payee["preimage"], hex(&PRE));
+		assert_eq!(payee["claimed_on_chain"], claim.txid().to_string());
+		assert_eq!(payee["paid"], true, "the rest of the record stays");
+		assert_eq!(state(&w, "payer"), "locked", "CLAIM ends the payee's record alone");
+		let listed = w.locks().unwrap();
+		assert!(listed.as_array().unwrap().iter().any(|l| l["role"] == "payee" && l["state"] == "claimed"), "{}", listed);
+
+		// REFUND, final: the payer's lock is refunded, the payee's is not claimed.
+		let (mut w, id) = holding();
+		let v = w.exited_by_claim(&id, Some(&policy), &refund, leaf_at).unwrap();
+		assert_eq!(v["lock"], json!({"payment_hash": h(), "role": "payer", "state": "refunded"}), "{}", v);
+		assert_eq!(coin(&w, &id), "exited");
+		let payer = w.lock_rec("payer", &h()).unwrap().unwrap();
+		assert_eq!(payer["state"], "refunded", "{}", payer);
+		assert_eq!(payer["refunded_on_chain"], refund.txid().to_string());
+		assert_eq!(state(&w, "payee"), "held", "a refund from the timeout claims nothing");
+
+		// A spend that is none of the lock's paths: the coin is exited, and
+		// no record changes.
+		let (mut w, id) = holding();
+		let v = w.exited_by_claim(&id, Some(&other), &claim, leaf_at).unwrap();
+		assert!(v["lock"].is_null(), "{}", v);
+		assert_eq!(coin(&w, &id), "exited");
+		assert_eq!((state(&w, "payee"), state(&w, "payer")), (json!("held"), json!("locked")));
+
+		// A lock the wallet kept no record of gets one.
+		let mut w = wallet_for_tests("http://127.0.0.1:1");
+		let id = exiting(&w);
+		w.exited_by_claim(&id, Some(&policy), &claim, leaf_at).unwrap();
+		assert_eq!(state(&w, "payee"), "claimed");
+		assert!(w.lock_rec("payer", &h()).unwrap().is_none());
 	}
 }

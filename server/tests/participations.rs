@@ -207,8 +207,10 @@ async fn participation_accepted_and_refused() {
 /// X naming Y's receive key, as a payment request publishes it, is refused
 /// with no proof and with a proof by another key, and a payer then pays Y's
 /// key. A key a participation wanted is free again once the participation
-/// never runs: Z's own participation, whose forfeit never comes, expires and
-/// Z's key is paid; V's, voided by the round because its coin passed its
+/// never runs: Z's own participation, whose forfeit never comes, ends (it
+/// expires past its forfeit deadline with a sweep; without one its round is
+/// held for the forfeit, dropped unbroadcast and the participation void)
+/// and Z's key is paid; V's, voided by the round because its coin passed its
 /// last round time, likewise.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_participation_wants_only_keys_it_holds_and_frees_them_when_it_never_runs() {
@@ -216,6 +218,7 @@ async fn a_participation_wants_only_keys_it_holds_and_frees_them_when_it_never_r
 	use arca_covenant::NewLeaf;
 	use common::client::{exit_delay, transfer_body};
 	use common::rounds::{advance_mtp, round_final};
+	use elements::hashes::Hash as _;
 	let mut r = start().await;
 	let (s, chain, x) = (xonly(&r.s), r.chain, r.x);
 	// The operator's wallet funds the rounds.
@@ -254,28 +257,51 @@ async fn a_participation_wants_only_keys_it_holds_and_frees_them_when_it_never_r
 	assert_eq!(t.status, 200, "{}", t.json);
 
 	// Z's own participation: its key proved, its round run, its forfeit never
-	// handed over; past its forfeit deadline (its coin's exit deadline, later
-	// than a day after the round is final) it expires, and Z's key is free
-	// again.
+	// handed over, under either kind of batch. With a sweep the round goes out
+	// without it, and past its forfeit deadline (its coin's exit deadline,
+	// later than a day after the round is final) the participation expires.
+	// Without one (`ARCA_TEST_NO_SWEEP=1`, as the testnet runs) the round is
+	// held unbroadcast for the forfeit, which `round_final` would hand over,
+	// so it is not called: the forfeit window passes, the round is dropped
+	// and the participation void. Either way Z's key is wanted while the
+	// participation stands, and free again once it ends.
 	let (zb, _) = credited_board(&mut r, &keypair("Z")).await;
+	// The payer's coin, made before Z's round: none of its blocks counts
+	// against a held round's forfeit window.
+	let (p2b, p2tx) = credited_board(&mut r, &keypair("payer 2")).await;
 	let z = keypair("Z, new leaf");
 	let (want_z, _) = want_leaf(&z, x, VALUE - fee);
 	let (body, zid) = participation_body(&[&zb], &[want_z], &[(x, fee)], None, s, chain);
 	assert_eq!(r.http.post("submit_participation", &body).ok()["state"], "pending");
 	let built = r.server.rounds.run_round().await.unwrap().unwrap();
-	r.produce().await;
-	r.bury().await;
-	round_final(&r, &built.tx.txid()).await;
-	let (p2b, p2tx) = credited_board(&mut r, &keypair("payer 2")).await;
+	let held = r.config.batches.no_sweep;
+	if !held {
+		r.produce().await;
+		r.bury().await;
+		round_final(&r, &built.tx.txid()).await;
+	}
+	let zst = || r.http.post("participation_status", &json!({"participation_id": hex(&zid)})).ok();
+	assert_eq!(zst()["state"], "issued", "Z's participation stands, its forfeit not handed over: {}", zst());
 	refused(pay(&r, &p2b, &p2tx, &z), 409, "key_reused");
-	common::rounds::past_forfeit_deadline(&r, &zid).await;
-	let st = r.http.post("participation_status", &json!({"participation_id": hex(&zid)})).ok();
-	assert_eq!(st["state"], "expired", "{}", st);
+	let ended = if held {
+		advance_mtp(&r, r.config.fills.forfeit_window_seconds + 100).await;
+		r.synced().await;
+		r.server.rounds.pass().await.unwrap();
+		let round = r.server.store.round_by_txid(&built.tx.txid().to_byte_array()).await.unwrap().unwrap();
+		assert_eq!(round.state, server::store::RoundState::Lost, "the held round is dropped unbroadcast");
+		assert!(zst()["void_reason"].as_str().unwrap_or("").contains("its forfeits did not come"), "{}", zst());
+		"void"
+	} else {
+		common::rounds::past_forfeit_deadline(&r, &zid).await;
+		"expired"
+	};
+	let st = zst();
+	assert_eq!(st["state"], ended, "{}", st);
 	// A payer's coin made now: the first payer's board is past its own
 	// exit deadline by then.
 	let (pzb, pztx) = credited_board(&mut r, &keypair("payer 2, again")).await;
 	let t = pay(&r, &pzb, &pztx, &z);
-	println!("Z's participation expired, its leaf never credited; a payer pays Z's key: {} {}", t.status,
+	println!("Z's participation {}, its leaf never credited; a payer pays Z's key: {} {}", ended, t.status,
 		t.json.get("error").cloned().unwrap_or(json!("co-signed")));
 	assert_eq!(t.status, 200, "{}", t.json);
 

@@ -28,7 +28,7 @@ use arca_covenant::{CoinRecord, Release, ValidOrigin};
 use common::client::{auths_json, forfeit_sig, hex, new_leaf, participation_body, random32, rebuild, transfer_body, want_leaf, Held};
 use common::flow::{forfeit_for, held_by, Coin};
 use common::keys::{keypair, xonly};
-use common::rounds::{created, round_final, status, validate_new_leaf, VALUE};
+use common::rounds::{created, round_final, send_held, status, validate_new_leaf, VALUE};
 use common::running::Running;
 use server::participations::OutputRequest;
 
@@ -161,13 +161,23 @@ async fn one_round_never_takes_the_whole_pool() {
 	r.produce().await;
 	r.bury().await;
 	round_final(&r, &b1.tx.txid()).await;
-	assert_eq!(status(&r, &id1)["state"], "issued");
+	// P0's participation ran in round 1: issued. In batches without a sweep
+	// (`ARCA_TEST_NO_SWEEP=1`, as the testnet runs) the round was held for its
+	// forfeits, which `round_final` handed over before it went out, so the
+	// participation is released already.
+	if r.config.batches.no_sweep {
+		r.wait("round 1 participation released", || status(&r, &id1)["state"] == "released").await;
+	} else {
+		assert_eq!(status(&r, &id1)["state"], "issued");
+	}
 
 	// Rounds 2 and 3, back to back, round 2 in a block and not final: each
-	// takes one share and leaves the rest spendable.
+	// takes one share and leaves the rest spendable. Without a sweep round 2
+	// is held for its forfeits: they are handed over, and it goes out.
 	let (_, _) = submit(&r, &[&coins[1]], &[keypair("P1 new")], None);
 	let b2 = r.server.rounds.run_round().await.unwrap().expect("round 2");
 	let inputs2 = b2.tx.input.len();
+	send_held(&r, &b2.tx.txid()).await;
 	r.produce().await;
 	r.synced().await;
 	let (id3, _) = submit(&r, &[&coins[2]], &[keypair("P2 new")], None);
