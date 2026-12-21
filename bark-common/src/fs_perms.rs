@@ -134,7 +134,11 @@ pub fn write_atomic_owner_only(path: &Path, contents: &[u8]) -> anyhow::Result<(
 				.with_context(|| format!("failed to flush {}", tmp.display()))?;
 			std::fs::rename(&tmp, path).with_context(|| format!(
 				"failed to replace {} with {}", path.display(), tmp.display(),
-			))
+			))?;
+			// The rename lives in the directory, so it is only durable once
+			// the directory is flushed too: a crash before that could bring
+			// back the old file.
+			sync_dir(parent.unwrap_or(Path::new(".")))
 		})();
 		if res.is_err() {
 			let _ = std::fs::remove_file(&tmp);
@@ -143,6 +147,15 @@ pub fn write_atomic_owner_only(path: &Path, contents: &[u8]) -> anyhow::Result<(
 	}
 	anyhow::bail!("failed to create a unique temp file for {}", path.display())
 }
+/// Flush directory `dir`, making the entries created, renamed or removed in it
+/// durable.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> anyhow::Result<()> {
+	std::fs::File::open(dir)
+		.and_then(|d| d.sync_all())
+		.with_context(|| format!("failed to flush directory {}", dir.display()))
+}
+
 #[cfg(not(unix))]
 pub fn write_atomic_owner_only(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
 	std::fs::write(path, contents)
@@ -210,6 +223,16 @@ mod tests {
 
 		// the temp sibling must be cleaned up by the rename
 		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+	}
+
+	#[test]
+	fn sync_dir_flushes_a_directory_and_reports_a_failure() {
+		let dir = tempfile::tempdir().unwrap();
+		sync_dir(dir.path()).unwrap();
+
+		let gone = dir.path().join("gone");
+		let err = sync_dir(&gone).unwrap_err();
+		assert!(format!("{:#}", err).contains("failed to flush directory"), "{:#}", err);
 	}
 
 	#[test]
