@@ -2130,8 +2130,10 @@ impl Wallet {
 	/// second past it, so a server restarting for that long is reached; a
 	/// refusal, or a rollback proven, is not. One failed witness decides
 	/// nothing. Returns the witness (or its last failure), why `info` fails if
-	/// it does, and how many times it asked.
-	fn reach_operator(&mut self) -> (Result<Value, Error>, Option<Error>, u32) {
+	/// it does, how many times it asked, and whether it waited the patience
+	/// out: it gave up for want of an answer, not at an answer (a refusal, a
+	/// rollback, a success), which ends it at once.
+	fn reach_operator(&mut self) -> (Result<Value, Error>, Option<Error>, u32, bool) {
 		let start = web_time::Instant::now();
 		let mut wait = std::time::Duration::from_secs(1);
 		let mut tries = 0;
@@ -2139,18 +2141,18 @@ impl Wallet {
 			tries += 1;
 			let w = self.witness();
 			let info = match &w {
-				Ok(v) if !v["rolled_back"].is_null() => return (w, None, tries),
+				Ok(v) if !v["rolled_back"].is_null() => return (w, None, tries, false),
 				Ok(_) => match self.server_info() {
-					Ok(_) => return (w, None, tries),
+					Ok(_) => return (w, None, tries, false),
 					Err(e @ Error::Unreachable(_)) => Some(e),
-					Err(e) => return (w, Some(e), tries),
+					Err(e) => return (w, Some(e), tries, false),
 				},
 				Err(Error::Unreachable(_)) => None,
-				Err(_) => return (w, None, tries),
+				Err(_) => return (w, None, tries, false),
 			};
 			let spent = start.elapsed();
 			if spent >= self.witness_patience {
-				return (w, info, tries);
+				return (w, info, tries, true);
 			}
 			// The last wait ends a second past the patience, never before it.
 			sequentia_ext::platform::sleep(wait.min(self.witness_patience - spent + std::time::Duration::from_secs(1)));
@@ -2444,9 +2446,12 @@ impl Wallet {
 			return Err(());
 		}
 		// Only a step cut between its items runs in the slice; another runs
-		// whole, a nested loop over items included.
-		if let Some(d) = deadline.filter(|_| super::slice::ITEMS.contains(&name)) {
-			*self.slice.borrow_mut() = Some(super::slice::Slice { deadline: d, budget: budget.unwrap_or_default(), again: false,
+		// whole, a nested loop over items included. In a pass in slices it
+		// does so with no deadline too, when the slice runs the rest of the
+		// pass: the items an earlier slice of the pass finished are passed
+		// over, never run again and answered twice (arca #917).
+		if let Some(b) = budget.filter(|_| super::slice::ITEMS.contains(&name)) {
+			*self.slice.borrow_mut() = Some(super::slice::Slice { deadline, budget: b, again: false,
 				done: std::mem::take(&mut r.done), ran: 0, cut: false,
 				memo: std::mem::take(&mut r.memo) });
 		}
@@ -2548,8 +2553,8 @@ impl Wallet {
 		// them as the pass found them (`kept`); any other slice takes them
 		// afresh. The witness's own time is not counted in the slice's
 		// budget.
-		let (witness, info_failed, tries) = if kept {
-			(Ok(r.out.get("witness").cloned().unwrap_or(Value::Null)), None, 1)
+		let (witness, info_failed, tries, waited) = if kept {
+			(Ok(r.out.get("witness").cloned().unwrap_or(Value::Null)), None, 1, false)
 		} else {
 			let t = web_time::Instant::now();
 			let reached = self.reach_operator();
@@ -2557,9 +2562,10 @@ impl Wallet {
 			if let Some(d) = deadline.as_mut() {
 				*d += t.elapsed();
 			}
-			if reached.0.is_ok() && reached.1.is_none() {
-				r.witnessed = self.tip_rechecked()?;
-			}
+			// The tip they succeeded at; none once either fails, so the
+			// next slice asks them again rather than take them as an
+			// earlier slice found them.
+			r.witnessed = if reached.0.is_ok() && reached.1.is_none() { self.tip_rechecked()? } else { None };
 			reached
 		};
 		if self.exits_meanwhile() {
@@ -2567,13 +2573,18 @@ impl Wallet {
 		}
 		let witnessed = witness.is_ok();
 		let failed = witness.as_ref().err().map(|e| e.to_string());
-		// A slice whose witness or `info` failed has waited out the patience:
-		// it runs the rest of the pass, as one call does, rather than leave
-		// it to slices that would each wait the patience again. Without the
-		// operator every step after is the wallet's own and short, and the
-		// steps that take coins home when the operator cannot be reached
-		// (`home`, D57) come in every pass.
-		if failed.is_some() || info_failed.is_some() {
+		// A slice whose witness failed works no more with the operator, and
+		// one that waited out the witness's patience for an answer (to the
+		// witness or to `info`) would leave the rest of the pass to slices
+		// that each wait it again: either runs the rest of the pass, as one
+		// call does. Without the operator every step after is the wallet's
+		// own and short, and the steps that take coins home when the
+		// operator cannot be reached (`home`, D57) come in every pass. A
+		// slice whose `info` alone was refused at once, its witness
+		// succeeded, waited for nothing and still works with the operator:
+		// it keeps its deadline, so a program's firm offer does not wait
+		// behind a whole pass (arca #916).
+		if failed.is_some() || waited {
 			deadline = None;
 		}
 		let mut witness = witness.unwrap_or_else(|e| json!({"error": e.to_string()}));

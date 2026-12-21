@@ -5631,7 +5631,7 @@ mod tests {
 		let dir = bare_wallet("budget-again");
 		let w = Wallet::open(&dir).unwrap();
 		let budget = std::time::Duration::from_millis(200);
-		*w.slice.borrow_mut() = Some(crate::arca::slice::Slice { deadline: web_time::Instant::now() - budget, budget, again: false,
+		*w.slice.borrow_mut() = Some(crate::arca::slice::Slice { deadline: Some(web_time::Instant::now() - budget), budget, again: false,
 			done: Default::default(), ran: 0, cut: false, memo: Default::default() });
 		assert!(matches!(w.slice_item("one"), crate::arca::slice::Item::Go));
 		assert!(matches!(w.slice_item("two"), crate::arca::slice::Item::Go), "the items have the budget again");
@@ -5639,7 +5639,7 @@ mod tests {
 		std::thread::sleep(budget + std::time::Duration::from_millis(20));
 		assert!(matches!(w.slice_item("three"), crate::arca::slice::Item::Stop), "and stop past it");
 		// A slice with its budget left runs as before: no budget again.
-		*w.slice.borrow_mut() = Some(crate::arca::slice::Slice { deadline: web_time::Instant::now() + budget, budget, again: false,
+		*w.slice.borrow_mut() = Some(crate::arca::slice::Slice { deadline: Some(web_time::Instant::now() + budget), budget, again: false,
 			done: Default::default(), ran: 0, cut: false, memo: Default::default() });
 		assert!(matches!(w.slice_item("one"), crate::arca::slice::Item::Go));
 		assert!(!w.slice.borrow().as_ref().unwrap().again);

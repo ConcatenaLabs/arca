@@ -76,10 +76,14 @@
 //! items, or the steps before it, took the budget) gives its items the
 //! budget again and says so (`budget_again`, the steps it did it in): the
 //! pass then moves on by a budget's worth of items in every slice, never by
-//! one item for a whole preparation. A slice whose witness fails
-//! has waited out the witness's patience: it runs the rest of the pass, as
-//! one call does, so the patience is paid once a pass and the steps that
-//! take coins home when the operator cannot be reached come in every pass.
+//! one item for a whole preparation. A slice whose witness fails, or that
+//! waited out the witness's patience for an answer (to the witness or to
+//! `info`), runs the rest of the pass, as one call does, so the patience is
+//! paid once a pass and the steps that take coins home when the operator
+//! cannot be reached come in every pass; a step an earlier slice cut still
+//! passes over the items it finished. A slice whose `info` alone is refused
+//! at once, its witness succeeded, waited for nothing and still works with
+//! the operator: it goes on in slices.
 //!
 //! A resume point is kept for each set of arguments, so a caller that syncs
 //! in slices with other arguments than another (`catch_up`, `deposits`)
@@ -177,7 +181,10 @@ const _: () = {
 /// A slice under way: when it ends, and the items of the current step done.
 #[derive(Debug)]
 pub(crate) struct Slice {
-	pub deadline: web_time::Instant,
+	/// When it ends; none for a slice that runs the rest of its pass in one
+	/// call (its witness failed, or waited out the patience), which still
+	/// passes over the items done earlier in the pass.
+	pub deadline: Option<web_time::Instant>,
 	/// The slice's budget: what its items get again when the slice reaches
 	/// its first item past its deadline ([`Wallet::slice_item`]).
 	pub budget: std::time::Duration,
@@ -377,11 +384,12 @@ impl Wallet {
 		// steps run whole): its items get the budget again, so that every
 		// slice moves the pass on by a budget's worth of items and a step
 		// whose preparation outlasts the budget still ends.
-		if s.ran == 0 && !s.cut && web_time::Instant::now() >= s.deadline {
-			s.deadline = web_time::Instant::now() + s.budget;
+		let past = |s: &Slice| s.deadline.is_some_and(|d| web_time::Instant::now() >= d);
+		if s.ran == 0 && !s.cut && past(s) {
+			s.deadline = Some(web_time::Instant::now() + s.budget);
 			s.again = true;
 		}
-		if s.cut || (s.ran > 0 && !stopped && web_time::Instant::now() >= s.deadline) {
+		if s.cut || (s.ran > 0 && !stopped && past(s)) {
 			s.cut = true;
 			return Item::Stop;
 		}
@@ -432,7 +440,7 @@ impl Wallet {
 		let (started, done) = if fresh {
 			(kept["started"].as_u64().unwrap_or(now as u64), serde_json::from_value(kept["done"].clone()).unwrap_or_default())
 		} else { (now as u64, BTreeSet::new()) };
-		*self.slice.borrow_mut() = Some(Slice { deadline: web_time::Instant::now() + std::time::Duration::from_millis(b),
+		*self.slice.borrow_mut() = Some(Slice { deadline: Some(web_time::Instant::now() + std::time::Duration::from_millis(b)),
 			budget: std::time::Duration::from_millis(b), again: false, done, ran: 0,
 			cut: false, memo: serde_json::Map::new() });
 		let out = self.progress_deposits();
@@ -449,6 +457,9 @@ impl Wallet {
 
 #[cfg(test)]
 mod test {
+	use std::sync::atomic::{AtomicBool, Ordering};
+	use std::sync::{Arc, Mutex};
+
 	use super::*;
 
 	/// arca #927: the steps `sync` runs, read from its code, are every step
@@ -495,5 +506,203 @@ mod test {
 		assert!(w.sync_in_slices().unwrap(), "kept");
 		assert!(w.sync_resume(now, &args).unwrap().is_none(), "a resume point at no step is not resumed");
 		assert!(!w.sync_in_slices().unwrap(), "and is dropped");
+	}
+
+	/// A slice with no deadline (one that runs the rest of its pass in one
+	/// call) passes over the items done earlier in the pass, runs every
+	/// other, and stops at none (arca #917).
+	#[test]
+	fn a_slice_without_a_deadline_passes_over_the_items_done_and_stops_at_none() {
+		let w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
+		*w.slice.borrow_mut() = Some(Slice { deadline: None, budget: std::time::Duration::ZERO, again: false,
+			done: ["one".to_string()].into(), ran: 0, cut: false, memo: Default::default() });
+		assert!(matches!(w.slice_item("one"), Item::Skip), "done earlier in the pass");
+		for k in ["two", "three", "four"] {
+			assert!(matches!(w.slice_item(k), Item::Go), "{}", k);
+		}
+		assert!(!w.slice_cut());
+		let s = w.slice.borrow_mut().take().unwrap();
+		assert!(!s.again && !s.cut && s.ran == 3, "{:?}", s);
+		assert_eq!(s.done, BTreeSet::from(["four", "one", "three", "two"].map(String::from)));
+	}
+
+	/// The answer of a server that refuses with `code`, at the status it
+	/// answers it with.
+	fn refusal(code: &str) -> (u16, Value) {
+		(super::super::client::refusal_status(code) as u16, json!({"error": {"code": code, "message": format!("refused ({})", code)}}))
+	}
+
+	/// A wallet ([`super::super::wallet::wallet_at_for_tests`]) whose node
+	/// holds a fixed tip and whose operator answers its `info` as `info`
+	/// holds it (a status and an answer), its witness signed by the
+	/// operator's key over the wallet's chain, refused while
+	/// `refuse_witness`, and anything else with `{}`. The witness's
+	/// patience is none: a failure for want of an answer has waited it out.
+	fn wallet(info: Arc<Mutex<(u16, Value)>>, refuse_witness: Arc<AtomicBool>) -> Wallet {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use elements::hashes::Hash as _;
+		use super::super::chain::{hex, unhex32};
+		let op = elements::secp256k1_zkp::Keypair::from_seckey_slice(&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let chain = arca_covenant::Chain::new(elements::BlockHash::all_zeros());
+		let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", l.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for c in l.incoming() {
+				let Ok(mut c) = c else { continue };
+				let mut reader = BufReader::new(c.try_clone().unwrap());
+				let (mut first, mut length) = (String::new(), 0usize);
+				let _ = reader.read_line(&mut first);
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let (status, answer) = match first.split_whitespace().nth(1).unwrap_or("") {
+					"/v1/info" => info.lock().unwrap().clone(),
+					"/v1/witness" if refuse_witness.load(Ordering::SeqCst) => refusal("malformed"),
+					"/v1/witness" => {
+						let nonce = unhex32(body["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+						let end = [0u8; 32];
+						let digest = super::super::client::record_end_digest(&chain, 0, &end, &nonce);
+						let sig = arca_covenant::sign::sign_digest(&op, &digest, &[1; 32]);
+						(200, json!({"end": {"entry": 0, "hash": hex(&end), "signature": hex(sig.as_ref())}, "head": null, "hashes": [],
+							"stopped": null}))
+					},
+					_ => (200, json!({})),
+				};
+				let answer = answer.to_string();
+				let _ = write!(c, "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, if status == 200 { "OK" } else { "Refused" }, answer.len(), answer);
+			}
+		});
+		let (node, _) = super::super::pay::tests::mock_pay_node(vec![], None);
+		let mut w = super::super::wallet::wallet_at_for_tests(&server, &node);
+		w.witness_patience = std::time::Duration::ZERO;
+		w
+	}
+
+	/// The slices of a pass of `sync` at a budget of 0, from the next call
+	/// to the one that ends it: at most one a step and the schedule's.
+	fn slices_to_the_end(w: &mut Wallet) -> Vec<Value> {
+		let mut slices = vec![];
+		loop {
+			let v = w.sync_sliced(false, false, Some(0)).unwrap();
+			let more = v["more"] == json!(true);
+			slices.push(v);
+			if !more {
+				return slices;
+			}
+			assert!(slices.len() <= STEPS.len(), "the pass ends: {}", slices[slices.len() - 1]);
+		}
+	}
+
+	/// arca #916: a slice whose `info` the operator refuses at once (a 4xx
+	/// refusal), its witness succeeded, waited out no patience and still
+	/// works with the operator: it keeps its deadline, and the pass goes on
+	/// in slices, at a budget of 0 one step a slice, rather than run whole
+	/// in its first call. A slice that waited the patience out for an `info`
+	/// never answered, or whose witness fails, still runs the rest of its
+	/// pass in that call.
+	#[test]
+	fn a_slice_whose_info_is_refused_at_once_goes_on_in_slices() {
+		let info = Arc::new(Mutex::new(refusal("malformed")));
+		let refuse_witness = Arc::new(AtomicBool::new(false));
+		let mut w = wallet(info.clone(), refuse_witness.clone());
+		let slices = slices_to_the_end(&mut w);
+		assert_eq!(slices[0]["more"], json!(true), "the first slice stops after its first step: {}", slices[0]);
+		assert_eq!(slices[0]["next"], json!(STEPS[1]), "{}", slices[0]);
+		assert_eq!(slices.len(), STEPS.len() + 1, "a step a slice, then the schedule: {:?}",
+			slices.iter().map(|v| v["next"].clone()).collect::<Vec<_>>());
+		let last = &slices[slices.len() - 1];
+		assert_eq!(last["slices"], json!(STEPS.len() + 1), "{}", last);
+		assert!(last["witness"]["error"].is_null(), "the witness succeeded in every slice: {}", last["witness"]);
+		assert!(last["unreachable"]["why"].as_str().is_some_and(|e| e.contains("refused (malformed)")), "the refusal is said: {}", last);
+		assert!(!w.sync_in_slices().unwrap(), "the pass ended");
+
+		// An `info` unanswered (a 5xx) until the patience ran out: the rest
+		// of the pass in the first call.
+		*info.lock().unwrap() = refusal("signer_unavailable");
+		let v = w.sync_sliced(false, false, Some(0)).unwrap();
+		assert!(v["more"].is_null() && v["slices"] == json!(1), "{}", v);
+		assert!(v["witness"]["error"].is_null(), "{}", v["witness"]);
+		assert!(v["unreachable"]["why"].as_str().is_some_and(|e| e.contains("refused (signer_unavailable)")), "{}", v);
+
+		// A witness refused at once: the slice works no more with the
+		// operator, and runs the rest of the pass in that call.
+		*info.lock().unwrap() = refusal("malformed");
+		refuse_witness.store(true, Ordering::SeqCst);
+		*w.witnessed.borrow_mut() = None;
+		let v = w.sync_sliced(false, false, Some(0)).unwrap();
+		assert!(v["more"].is_null() && v["slices"] == json!(1), "{}", v);
+		assert!(v["witness"]["error"].as_str().is_some_and(|e| e.contains("refused (malformed)")), "{}", v["witness"]);
+		assert!(!w.sync_in_slices().unwrap());
+	}
+
+	/// arca #917: a step cut between its items, whose pass then runs on to
+	/// its end in one call (the next slice's witness fails), passes over the
+	/// items it finished in the earlier slice: none runs again, and the
+	/// pass's answer names each once.
+	#[test]
+	fn a_step_cut_before_a_failed_witness_runs_no_item_again() {
+		let op = elements::secp256k1_zkp::Keypair::from_seckey_slice(&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let info = Arc::new(Mutex::new((200, json!({"genesis_hash": "00".repeat(32), "operator": op.x_only_public_key().0.to_string()}))));
+		let refuse_witness = Arc::new(AtomicBool::new(false));
+		let mut w = wallet(info, refuse_witness.clone());
+		// The pass's first slice: its exit steps before the operator find no
+		// exit under way.
+		let first = w.sync_sliced(false, false, Some(0)).unwrap();
+		assert_eq!(first["more"], json!(true), "{}", first);
+		// Two exits under way from then: the pass's `exits` step is the first
+		// to move them on, each an item of it (here each fails at once, its
+		// record unreadable, and says so).
+		let ids = ["a1".repeat(32), "a2".repeat(32)];
+		for (n, id) in ids.iter().enumerate() {
+			w.store.put_nonce(&[0xa1 + n as u8; 32], &[0xc1 + n as u8; 32], "board").unwrap();
+			w.store.use_nonce(&[0xa1 + n as u8; 32], id).unwrap();
+			w.store.put_coin(&super::super::store::CoinRow { leaf_id: id.clone(), owner_nonce: [0xa1 + n as u8; 32], kind: "board".into(),
+				asset: "09".repeat(32), value: 1_000, record: vec![], salt: [0xb1 + n as u8; 32], state: "exiting".into(),
+				note: String::new(), expiry: u32::MAX, bases: vec![], spent_by: None }).unwrap();
+		}
+		// A step a slice, to the slice that stops inside `exits` after its
+		// first exit.
+		let mut calls = 0;
+		let cut = loop {
+			let v = w.sync_sliced(false, false, Some(0)).unwrap();
+			assert_eq!(v["more"], json!(true), "{}", v);
+			if v["cost_by_step"]["exits"].is_object() {
+				break v;
+			}
+			calls += 1;
+			assert!(calls < STEPS.len(), "the pass comes to `exits`");
+		};
+		assert_eq!(cut["next"], json!("exits"), "{}", cut);
+		let args = json!([false, false, true]);
+		let r = w.sync_resume(w.now().unwrap().to_consensus_u32(), &args).unwrap().expect("the pass goes on");
+		assert_eq!(r.done.len(), 1, "one exit done: {:?}", r.done);
+		let done = r.done.iter().next().unwrap().clone();
+		assert!(ids.contains(&done), "{}", done);
+		assert_eq!(r.out["exits"].as_array().map(|a| a.iter().map(|e| e["leaf_id"].clone()).collect::<Vec<_>>()), Some(vec![json!(done)]));
+
+		// The next slice's witness fails: it runs the rest of the pass in
+		// this call, and passes over the exit done.
+		refuse_witness.store(true, Ordering::SeqCst);
+		*w.witnessed.borrow_mut() = None;
+		let last = w.sync_sliced(false, false, Some(0)).unwrap();
+		assert!(last["more"].is_null(), "the pass ends in this call: {}", last);
+		assert!(last["witness"]["error"].as_str().is_some_and(|e| e.contains("refused (malformed)")), "{}", last["witness"]);
+		let mut named: Vec<&str> = last["exits"].as_array().expect("the exits moved on").iter().map(|e| e["leaf_id"].as_str().unwrap()).collect();
+		assert_eq!(named.len(), 2, "each exit once: {}", last["exits"]);
+		named.sort();
+		assert_eq!(named, [ids[0].as_str(), ids[1].as_str()], "{}", last["exits"]);
+		assert!(!w.sync_in_slices().unwrap());
 	}
 }
