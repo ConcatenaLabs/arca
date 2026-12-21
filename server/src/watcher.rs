@@ -450,12 +450,29 @@ pub struct Watcher {
 }
 
 /// Where the whole pass's reads of the batches stand: the log of what touched
-/// them read from `from_xid` on, and the batches a step acted on, or failed
-/// on, in the last pass, read again in this one.
+/// them read from `from_xid` on, and the batches a step acted on, failed on,
+/// or left to try again ([`Step::Retry`]) in the last pass, read again in
+/// this one.
 #[derive(Default)]
 struct PassReads {
 	from_xid: u64,
 	active: BTreeSet<(i64, u32)>,
+}
+
+/// What a batch's step (its reclaim, its collection) leaves for the passes
+/// after it, beside what it published or failed on ([`Watcher::acted`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[must_use]
+enum Step {
+	/// Nothing, or only what a change that touches the batch brings back.
+	Done,
+	/// Work the step could not finish and nothing will touch the batch for:
+	/// an item of it that failed and was carried past (a fee, the signer or
+	/// the chain failing before anything was published), an item waiting
+	/// on a date, or one waiting on an atom of a connector asset whose
+	/// issuance is not in the chain yet, which touches no batch when it
+	/// confirms. The batch is read again on the next pass.
+	Retry,
 }
 
 /// How many batches each whole pass reads beside those touched, in order,
@@ -2528,11 +2545,12 @@ impl Watcher {
 
 	/// The batches this pass reads, and the transaction id to read the log of
 	/// touches from next: every batch something touched since the last pass
-	/// ([`Store::touched_batches`]), every batch a step acted on or failed on
-	/// in the last pass, every batch a date of which came due since (its
-	/// service horizon, or `collect_owed_after` after its round), and the
-	/// next [`SLICE`] batches in order. A batch nothing touched and no date
-	/// calls for is not read again: its steps would do as they did.
+	/// ([`Store::touched_batches`]), every batch a step acted on, failed on
+	/// or left work to try again for ([`Step::Retry`]) in the last pass,
+	/// every batch a date of which came due since (its service horizon, or
+	/// `collect_owed_after` after its round), and the next [`SLICE`] batches
+	/// in order. A batch nothing touched and no date calls for is not read
+	/// again: its steps would do as they did.
 	async fn batches_to_read(&self, reads: &PassReads, now: MedianTime) -> Result<(BTreeSet<(i64, u32)>, u64), WatcherError> {
 		let (touched, next) = self.store.touched_batches(reads.from_xid).await?;
 		let mut set: BTreeSet<(i64, u32)> = touched.into_iter().collect();
@@ -2567,17 +2585,18 @@ impl Watcher {
 		Ok(out)
 	}
 
-	/// Runs `step` for one batch: whether it tried to publish anything, or
-	/// failed, so the next pass reads the batch again.
+	/// Runs `step` for one batch: whether it tried to publish anything,
+	/// failed, or left work to try again ([`Step::Retry`]), so the next pass
+	/// reads the batch again.
 	async fn acted<F>(&self, what: String, step: F) -> Result<bool, WatcherError>
 	where
-		F: std::future::Future<Output = Result<(), WatcherError>>,
+		F: std::future::Future<Output = Result<Step, WatcherError>>,
 	{
 		let before = self.acted.load(std::sync::atomic::Ordering::SeqCst);
 		let r = step.await;
-		let failed = r.is_err();
+		let again = !matches!(r, Ok(Step::Done));
 		Self::item(&what, r)?;
-		Ok(failed || self.acted.load(std::sync::atomic::Ordering::SeqCst) != before)
+		Ok(again || self.acted.load(std::sync::atomic::Ordering::SeqCst) != before)
 	}
 
 	// -----------------------------------------------------------------------
@@ -2597,7 +2616,7 @@ impl Watcher {
 		todo.extend(self.batch_rows(&swept).await?);
 		for (round, b) in todo.iter().filter(|(r, _)| matches!(r.state, RoundState::Final | RoundState::Broadcast)) {
 			let what = format!("the expiry of the batch at output {} of round {}", b.vout, round.round_id);
-			if self.acted(what, self.expire(round, b, now)).await? {
+			if self.acted(what, async { self.expire(round, b, now).await.map(|()| Step::Done) }).await? {
 				active.insert((round.round_id, b.vout));
 			}
 		}
@@ -2873,7 +2892,12 @@ impl Watcher {
 
 	/// Reclaims every lowest node on the chain whose owners have all
 	/// released it, and with `reclaim_early` unrolls toward them through
-	/// nodes all of whose owners have.
+	/// nodes all of whose owners have. A reclaim (a tree's, or an
+	/// accumulator batch's release of slots) that waits on an atom of a
+	/// connector asset leaves [`Step::Retry`]: the atom's issuance, and its
+	/// return to the wallet in a reclaim, confirm touching no batch waiting
+	/// on it, so the batch is read again on every pass until the reclaim
+	/// goes out.
 	async fn reclaims(&self, now: MedianTime, batches: &[(RoundRow, crate::store::BatchRow)]) -> Result<BTreeSet<(i64, u32)>, WatcherError> {
 		let mut active = BTreeSet::new();
 		for (round, b) in batches.iter().filter(|(r, _)| r.state == RoundState::Final) {
@@ -2885,7 +2909,7 @@ impl Watcher {
 		Ok(active)
 	}
 
-	async fn reclaim_batch(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime) -> Result<(), WatcherError> {
+	async fn reclaim_batch(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime) -> Result<Step, WatcherError> {
 		if b.kind == arca_covenant::BatchKind::Accumulator {
 			return self.release_slots(round, b).await;
 		}
@@ -2901,11 +2925,11 @@ impl Watcher {
 		let tree = self.tree(round, b.vout).await?;
 		let leaves = match self.store.batch(&round.txid, b.vout).await? {
 			Some((_, l)) => l,
-			None => return Ok(()),
+			None => return Ok(Step::Done),
 		};
 		let (released, consents) = self.slots(b, &tree, &leaves).await?;
 		if released.is_empty() && consents.is_empty() {
-			return Ok(());
+			return Ok(Step::Done);
 		}
 		let leaf_ids: Vec<[u8; 32]> = leaves.iter().map(|l| l.leaf_id).collect();
 		let seen = self.store.tree_sightings(round.round_id, b.vout).await?;
@@ -2915,6 +2939,7 @@ impl Watcher {
 		// watcher reclaims, and toward which it unrolls.
 		let done = |n: &arca_covenant::tree::TreeNode| n.leaves.clone().all(|i| released.contains_key(&i) || consents.contains_key(&i));
 		let complete: Vec<std::ops::Range<usize>> = tree.levels()[0].iter().filter(|n| done(n)).map(|n| n.leaves.clone()).collect();
+		let mut step = Step::Done;
 		for level in (0..depth).rev() {
 			for (k, node) in tree.levels()[level].iter().enumerate() {
 				// A lowest node is reclaimed only once all of its slots
@@ -2939,12 +2964,12 @@ impl Watcher {
 					}
 					if level == 0 {
 						let ids = &leaf_ids[node.leaves.clone()];
-						if node.leaves.clone().all(|i| released.contains_key(&i)) {
-							self.reclaim_node(node, op, &released, ids).await?;
+						step = step.max(if node.leaves.clone().all(|i| released.contains_key(&i)) {
+							self.reclaim_node(node, op, &released, ids).await?
 						} else {
 							let cs: Vec<&crate::delegations::Consent> = node.leaves.clone().map(|i| &consents[&i]).collect();
-							self.reclaim_node_delegated(node, op, &cs, ids).await?;
-						}
+							self.reclaim_node_delegated(node, op, &cs, ids).await?
+						});
 					} else if let Some(by) = toward.filter(|_| self.config.reclaim_early && !expired) {
 						self.unroll_released(node, level, depth, op, &leaves, by).await?;
 					}
@@ -2952,7 +2977,7 @@ impl Watcher {
 				}
 			}
 		}
-		Ok(())
+		Ok(step)
 	}
 
 	/// Releases the slots of the accumulator batch `b` without a sweep whose
@@ -2963,18 +2988,18 @@ impl Watcher {
 	/// to the wallet less the fee ([`Self::payout`]); a slot whose release
 	/// names a round that is lost is not taken. More slots wait for the next
 	/// pass, after this release.
-	async fn release_slots(&self, round: &RoundRow, b: &crate::store::BatchRow) -> Result<(), WatcherError> {
+	async fn release_slots(&self, round: &RoundRow, b: &crate::store::BatchRow) -> Result<Step, WatcherError> {
 		let rows = self.store.slot_releases(round.round_id, b.vout).await?;
 		if rows.is_empty() {
-			return Ok(());
+			return Ok(Step::Done);
 		}
 		let acc = self.accumulator(round, b.vout).await?;
 		if !acc.policy().no_sweep() {
-			return Ok(());
+			return Ok(Step::Done);
 		}
-		let Some((at, state, held)) = self.accumulator_now(round, b.vout, &acc).await? else { return Ok(()) };
+		let Some((at, state, held)) = self.accumulator_now(round, b.vout, &acc).await? else { return Ok(Step::Done) };
 		if self.spending(&at).await? || self.unspent(at).await?.is_none() {
-			return Ok(());
+			return Ok(Step::Done);
 		}
 		// One release a slot, its latest round's first; only slots still in
 		// the batch.
@@ -2990,7 +3015,7 @@ impl Watcher {
 			picked.push((slot, r));
 		}
 		if picked.is_empty() {
-			return Ok(());
+			return Ok(Step::Done);
 		}
 		let mut named: Vec<i64> = picked.iter().map(|(_, r)| r.round_id).collect();
 		named.sort();
@@ -2999,7 +3024,9 @@ impl Watcher {
 		for r in named {
 			match self.connector_atom(r).await? {
 				Some(a) => atoms.push(a),
-				None => return Ok(()),
+				// Its issuance out, or the atom on its way back to the
+				// wallet: neither touches this batch when it confirms.
+				None => return Ok(Step::Retry),
 			}
 		}
 		let conns: Vec<(OutPoint, elements::TxOut)> = atoms.iter().map(|a| (
@@ -3046,7 +3073,7 @@ impl Watcher {
 		self.store.insert_reclaimed_leaves(&txid.to_byte_array(), &leaf_ids).await?;
 		self.publish(Ready { tx, wallet, fee: Some(pay.fee) }, "reclaim", state.root.to_vec(),
 			format!("slots {:?} of an accumulator batch, released by their owners, {} of {} back", slots, weight, asset)).await?;
-		Ok(())
+		Ok(Step::Done)
 	}
 
 	/// Each leaf's release of its lowest node, by leaf index, and, on a node
@@ -3150,10 +3177,15 @@ impl Watcher {
 	/// where it was, its holder's to refresh or pay on at the same fees.
 	/// What is left comes back by RECLAIM, at the batch's expiry, or at its
 	/// service horizon, as before.
+	///
+	/// [`Step::Retry`] while the step of a coin failed before anything of
+	/// it was published (a fee, the signer, the chain), or a coin's outcome
+	/// waits on what touches no batch ([`Self::htlc_waits`]): the batch is
+	/// read again on the next pass, whatever touches it.
 	async fn collect_batch(&self, round: &RoundRow, b: &crate::store::BatchRow, owed_only: bool, now: MedianTime)
-		-> Result<(), WatcherError>
+		-> Result<Step, WatcherError>
 	{
-		let Some((_, leaves)) = self.store.batch(&round.txid, b.vout).await? else { return Ok(()) };
+		let Some((_, leaves)) = self.store.batch(&round.txid, b.vout).await? else { return Ok(Step::Done) };
 		let early = owed_only;
 		// What is left to its reclaim: a tree's lowest nodes every slot of
 		// which consents, an accumulator batch's slots whose owners released
@@ -3175,7 +3207,7 @@ impl Watcher {
 			},
 			arca_covenant::BatchKind::Accumulator => {
 				if !self.accumulator(round, b.vout).await?.policy().no_sweep() {
-					return Ok(());
+					return Ok(Step::Done);
 				}
 				self.store.slot_releases(round.round_id, b.vout).await?.into_iter().map(|(i, _)| i as usize).collect()
 			},
@@ -3201,6 +3233,16 @@ impl Watcher {
 		let paid: HashSet<[u8; 32]> = self.store.sends_paid().await?.into_iter().map(|s| s.htlc_leaf_id).collect();
 		let mut visited = HashSet::new();
 		let (mut live, mut given) = (0usize, 0usize);
+		// A coin whose step failed before anything was published, or whose
+		// outcome waits on what touches no batch, is tried again on the next
+		// pass: the batch is read again for it.
+		let mut step = Step::Done;
+		/// One coin's step: brought a step nearer the chain, or left, an
+		/// `htlc-1` coin whose outcome is not the operator's yet.
+		enum Collected {
+			Brought,
+			Left(Step),
+		}
 		while let Some(leaf) = stack.pop() {
 			if !visited.insert(leaf) {
 				continue;
@@ -3238,20 +3280,24 @@ impl Watcher {
 				let coin = self.coin(&leaf).await?;
 				if let Some(terms) = &coin.leaf.htlc {
 					if !self.htlc_decided(&leaf, terms, &paid, now).await? {
-						return Ok(false);
+						return Ok(Collected::Left(if self.htlc_waits(terms).await? { Step::Retry } else { Step::Done }));
 					}
 				}
 				// A slot of an accumulator batch goes out by the operator's own
 				// exit authorisation, whatever the held one says.
 				if let ValidOrigin::Accumulator { valid, preimage, .. } = &coin.origin {
-					return self.bring_accumulator_leaf(&coin, valid, preimage, None, now).await.map(|_| true);
+					return self.bring_accumulator_leaf(&coin, valid, preimage, None, now).await.map(|()| Collected::Brought);
 				}
-				self.bring_on_chain(&coin, now).await.map(|_| true)
+				self.bring_on_chain(&coin, now).await.map(|()| Collected::Brought)
 			}.await;
-			if Self::item(&format!("the collection of coin {} of the batch at output {} of round {}", hex(&leaf), b.vout, round.round_id),
-				r)? == Some(true)
+			match Self::item(&format!("the collection of coin {} of the batch at output {} of round {}", hex(&leaf), b.vout, round.round_id),
+				r)?
 			{
-				if forfeited { given += 1 } else { live += 1 }
+				Some(Collected::Brought) => if forfeited { given += 1 } else { live += 1 },
+				Some(Collected::Left(s)) => step = step.max(s),
+				// Failed (a fee, the signer, the chain), and carried past
+				// before anything of it was published.
+				None => step = Step::Retry,
 			}
 		}
 		if live + given > 0 {
@@ -3259,7 +3305,7 @@ impl Watcher {
 				nearer the chain under their holders' keys, {} given-up coin(s) a step nearer their forfeits", b.vout, round.round_id,
 				if early { "for the coins the operator is owed" } else { "past its service horizon" }, live, given);
 		}
-		Ok(())
+		Ok(step)
 	}
 
 	/// Whether every coin of `ids` was given up in a round that is final,
@@ -3302,6 +3348,20 @@ impl Watcher {
 		})
 	}
 
+	/// Whether the outcome of an `htlc-1` coin under `terms` that is not the
+	/// operator's yet ([`Self::htlc_decided`]) may become so with nothing
+	/// touching its batch: a received payment not claimed, whose refund
+	/// waits on its timeout passing and its receive being accepted or
+	/// cancelled, neither of which touches a batch. A sent payment's comes
+	/// with its send being paid, which touches the coin's batch.
+	async fn htlc_waits(&self, terms: &arca_covenant::HtlcTerms) -> Result<bool, WatcherError> {
+		Ok(match terms.direction {
+			arca_covenant::HtlcDirection::Send => false,
+			arca_covenant::HtlcDirection::Receive => self.store.receive(&terms.payment_hash).await?
+				.is_some_and(|r| r.state != crate::store::ReceiveState::Claimed),
+		})
+	}
+
 	/// Unrolls `node`, on the chain at `op`, toward a lowest node under it
 	/// every slot of which consents, by the authorisation of that lowest
 	/// node's first leaf (`by`), an owner who released it or a slot whose
@@ -3338,7 +3398,7 @@ impl Watcher {
 	/// Reclaims the lowest node `node`, on the chain at `op`, with every
 	/// owner's release and an atom of each connector asset they name.
 	async fn reclaim_node(&self, node: &arca_covenant::tree::TreeNode, op: OutPoint,
-		released: &HashMap<usize, crate::store::ReleaseRow>, leaf_ids: &[[u8; 32]]) -> Result<(), WatcherError>
+		released: &HashMap<usize, crate::store::ReleaseRow>, leaf_ids: &[[u8; 32]]) -> Result<Step, WatcherError>
 	{
 		// The releases in owner order: the node's owners are its leaves'.
 		let rows: Vec<&crate::store::ReleaseRow> = node.leaves.clone().map(|i| &released[&i]).collect();
@@ -3352,7 +3412,9 @@ impl Watcher {
 			}
 			match self.connector_atom(r).await? {
 				Some(a) => atoms.push(a),
-				None => return Ok(()),
+				// Its issuance out, or the atom on its way back to the
+				// wallet: neither touches this batch when it confirms.
+				None => return Ok(Step::Retry),
 			}
 		}
 		let conns: Vec<(OutPoint, elements::TxOut)> = atoms.iter().map(|a| (
@@ -3389,14 +3451,14 @@ impl Watcher {
 		self.store.insert_reclaimed_leaves(&txid.to_byte_array(), leaf_ids).await?;
 		self.publish(Ready { tx: u.tx, wallet, fee: Some(pay.fee) }, "reclaim", node.policy.children_hash().to_vec(),
 			format!("a lowest node of {} owner(s), every one of whom released it", owners)).await?;
-		Ok(())
+		Ok(Step::Done)
 	}
 
 	/// Reclaims the lowest node `node`, on the chain at `op`, by RECLAIM-D:
 	/// `consents` holds each owner's, in owner order, and the reclaim takes an
 	/// atom of each connector asset their releases name.
 	async fn reclaim_node_delegated(&self, node: &arca_covenant::tree::TreeNode, op: OutPoint,
-		consents: &[&crate::delegations::Consent], leaf_ids: &[[u8; 32]]) -> Result<(), WatcherError>
+		consents: &[&crate::delegations::Consent], leaf_ids: &[[u8; 32]]) -> Result<Step, WatcherError>
 	{
 		let mut rounds = vec![];
 		for c in consents {
@@ -3406,7 +3468,9 @@ impl Watcher {
 		for r in rounds {
 			match self.connector_atom(r).await? {
 				Some(a) => atoms.push(a),
-				None => return Ok(()),
+				// Its issuance out, or the atom on its way back to the
+				// wallet: neither touches this batch when it confirms.
+				None => return Ok(Step::Retry),
 			}
 		}
 		let conns: Vec<(OutPoint, elements::TxOut)> = atoms.iter().map(|a| (
@@ -3442,7 +3506,7 @@ impl Watcher {
 		self.publish(Ready { tx: u.tx, wallet, fee: Some(pay.fee) }, "reclaim", node.policy.children_hash().to_vec(),
 			format!("a lowest node of {} owner(s) by RECLAIM-D, released by the current holders of its coins in {} step(s)", owners, steps))
 			.await?;
-		Ok(())
+		Ok(Step::Done)
 	}
 }
 

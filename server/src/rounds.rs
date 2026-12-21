@@ -1562,6 +1562,14 @@ pub struct Rounds {
 /// How many of the latest passes and builds [`Rounds::pass_seconds`] keeps.
 const PASSES_KEPT: usize = 64;
 
+/// [`Rounds::pass_seconds`] for the longest pass `longest` and the chain poll
+/// `poll`, in whole seconds, between 1 and `u32::MAX`: their sum saturates,
+/// so no duration set however far out (a poll interval of `Duration::MAX`,
+/// say) panics.
+fn pass_seconds(longest: Duration, poll: Duration) -> u32 {
+	longest.saturating_add(poll).as_secs_f64().ceil().clamp(1.0, u32::MAX as f64) as u32
+}
+
 /// A batch a round builds: its asset, its leaves (each a participation's
 /// index among the round's and an output's index in it), whether it is a
 /// holder's own, and whether it is built as a tree whatever the batch kind
@@ -2209,7 +2217,7 @@ impl Rounds {
 	/// starts the next (`info.fills.round_pass_seconds`). At least 1.
 	pub fn pass_seconds(&self) -> u32 {
 		let longest = self.pass_times.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().max().unwrap_or_default();
-		(longest + self.finality.config().poll_interval).as_secs_f64().ceil().clamp(1.0, u32::MAX as f64) as u32
+		pass_seconds(longest, self.finality.config().poll_interval)
 	}
 
 	/// [`Self::run_rounds`], untimed. Its rounds share one read of what is in
@@ -5407,6 +5415,18 @@ async fn run_loop<R: RoundRunner, C: Clock>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The seconds a pass and a poll take: rounded up, at least 1, and at
+	/// most `u32::MAX` however long either is, with no overflow.
+	#[test]
+	fn pass_seconds_round_up_and_saturate() {
+		assert_eq!(pass_seconds(Duration::ZERO, Duration::ZERO), 1);
+		assert_eq!(pass_seconds(Duration::from_millis(1_200), Duration::from_millis(200)), 2);
+		assert_eq!(pass_seconds(Duration::from_secs(3), Duration::from_secs(2)), 5);
+		assert_eq!(pass_seconds(Duration::MAX, Duration::from_millis(200)), u32::MAX);
+		assert_eq!(pass_seconds(Duration::from_secs(1), Duration::MAX), u32::MAX);
+		assert_eq!(pass_seconds(Duration::MAX, Duration::MAX), u32::MAX);
+	}
 
 	/// The cap's judgement on its own: one asset X, coins of 10, a cap of 15.
 	mod cap {

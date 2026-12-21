@@ -4,7 +4,8 @@
 -- The watcher acts on a batch (its reclaims, its collection, its expiry) only
 -- when something about the batch has changed: a release or a consent of one of
 -- its coins, a coin on it given up, paid on or spent, a round or a
--- participation moving, an output of it seen on the chain, a transaction of
+-- participation moving, its service horizon (`collect_mtp`) set, moved or
+-- taken off, an output of it seen on the chain, a transaction of
 -- the watcher's spending one of its outputs confirming, going final, going
 -- back to the mempool or lost. Each such change is logged here against every
 -- batch it concerns (a coin's own batch, and for a coin paid on out of round
@@ -117,7 +118,16 @@ BEGIN
 			JOIN participation p ON p.round_id = n.round_id JOIN participation_input i ON i.participation_id = p.participation_id
 			WHERE n.state IS DISTINCT FROM o.state));
 	WHEN 'batch' THEN
-		INSERT INTO watch_touch (round_id, vout) SELECT round_id, vout FROM touched;
+		IF TG_OP = 'UPDATE' THEN
+			-- A horizon set or moved behind the date the passes have taken
+			-- the batches due up to (`batches_due`) is never due again: the
+			-- touch is what brings the batch to its collection.
+			INSERT INTO watch_touch (round_id, vout)
+			SELECT n.round_id, n.vout FROM touched n JOIN untouched o USING (round_id, vout)
+			WHERE n.collect_mtp IS DISTINCT FROM o.collect_mtp;
+		ELSE
+			INSERT INTO watch_touch (round_id, vout) SELECT round_id, vout FROM touched;
+		END IF;
 	WHEN 'tree_sighting' THEN
 		INSERT INTO watch_touch (round_id, vout)
 		SELECT DISTINCT ts.round_id, ts.batch_vout FROM touched n JOIN tree_script ts ON ts.script_pubkey = n.script_pubkey;
@@ -188,8 +198,9 @@ BEGIN
 	DROP TRIGGER IF EXISTS watch_touch_upd ON order_fill;
 	CREATE TRIGGER watch_touch_upd AFTER UPDATE ON order_fill REFERENCING NEW TABLE AS touched
 		FOR EACH STATEMENT EXECUTE FUNCTION watch_touch_rows();
-	-- Rows whose change of state matters: the old row beside the new.
-	FOREACH t IN ARRAY ARRAY['leaf', 'participation', 'round', 'nursery_tx', 'transfer', 'lightning_send']
+	-- Rows whose change of state matters: the old row beside the new (a
+	-- batch's, of its service horizon).
+	FOREACH t IN ARRAY ARRAY['leaf', 'participation', 'round', 'nursery_tx', 'transfer', 'lightning_send', 'batch']
 	LOOP
 		EXECUTE format('DROP TRIGGER IF EXISTS watch_touch_upd ON %I', t);
 		EXECUTE format('CREATE TRIGGER watch_touch_upd AFTER UPDATE ON %I REFERENCING OLD TABLE AS untouched NEW TABLE AS touched
