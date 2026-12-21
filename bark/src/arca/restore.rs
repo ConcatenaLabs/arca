@@ -5531,7 +5531,7 @@ impl Wallet {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use elements::secp256k1_zkp::{Keypair, Secp256k1};
 
@@ -11289,7 +11289,11 @@ mod tests {
 	}
 
 	/// Encode a minimal valid SeqLN BOLT11 invoice readable by `parse_invoice`.
-	fn test_bolt11(asset: AssetId, amount_atoms: u64, payment_hash: &[u8; 32]) -> String {
+	pub(crate) fn test_bolt11(asset: AssetId, amount_atoms: u64, payment_hash: &[u8; 32]) -> String {
+		test_bolt11_at(asset, amount_atoms, payment_hash, 1_800_000_000)
+	}
+
+	pub(crate) fn test_bolt11_at(asset: AssetId, amount_atoms: u64, payment_hash: &[u8; 32], ts: u64) -> String {
 		const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 		fn polymod(values: &[u8]) -> u32 {
 			const GEN: [u32; 5] = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
@@ -11324,7 +11328,6 @@ mod tests {
 		assert_eq!(amount_atoms % 100, 0, "amount must be a multiple of 100 atoms for u-multiplier");
 		let hrp = format!("lnsqrt{}u", amount_atoms / 100);
 		let mut data: Vec<u8> = vec![];
-		let ts: u64 = 1_800_000_000;
 		for shift in (0..7).rev() {
 			data.push(((ts >> (shift * 5)) & 31) as u8);
 		}

@@ -340,6 +340,18 @@ impl Wallet {
 			"gives": inputs.iter().map(|i| i.row.leaf_id.clone()).collect::<Vec<_>>(), "change": change.to_string()})
 	}
 
+	fn pay_as_shown(quote: &Value, shown: Option<&Value>) -> Result<(), Error> {
+		if let Some(s) = shown {
+			for k in ["payment_hash", "asset", "amount", "fee", "spends"] {
+				if s[k] != quote[k] {
+					return Err(Error::Refused(format!("the payment's {} changed since it was shown: it is now {}; nothing is signed", k,
+						quote[k])));
+				}
+			}
+		}
+		Ok(())
+	}
+
 	/// [`Self::lightning_pay_until`], going ahead, with `shown`, only on the
 	/// fee and on what leaves the wallet in all that a
 	/// [`Self::lightning_pay_quote`] showed.
@@ -379,6 +391,14 @@ impl Wallet {
 		// Every coin taken outlives the lock: its timeout, the leaf's exit
 		// delay and the unroll, the figure the quote counted.
 		let outlive = super::pay::lock_outlives(at, exit_delay);
+		// Count pending refresh coins without taking them back before accepting
+		// what was shown. Check again on the actual plan below.
+		if shown.is_some() {
+			let _quote = self.quoting();
+			let (inputs, margin, change) = self.choose_coins_alone_first(info, asset, value + fee, &htlc_out, min, spend, outlive)
+				.map_err(|e| invoice_short(info, asset, max_fee_ppm.unwrap_or(super::DEFAULT_MAX_FEE_PPM), e))?;
+			Self::pay_as_shown(&Self::pay_quote_of(&p, &inputs, margin, change), shown)?;
+		}
 		// Proceeds a cross-chain leg may not spend are named by the
 		// selection ([`Error::SettleFirst`]); the leg's swap goes on asking
 		// until it lapses, so those named go into the next round now, and it
@@ -404,15 +424,7 @@ impl Wallet {
 			Err(e) => return Err(invoice_short(info, asset, max_fee_ppm.unwrap_or(super::DEFAULT_MAX_FEE_PPM), e)),
 			r => r?,
 		};
-		if let Some(s) = shown {
-			let quote = Self::pay_quote_of(&p, &inputs, margin, change);
-			for k in ["payment_hash", "asset", "amount", "fee", "spends"] {
-				if s[k] != quote[k] {
-					return Err(Error::Refused(format!("the payment's {} changed since it was shown: it is now {}; nothing is signed", k,
-						quote[k])));
-				}
-			}
-		}
+		Self::pay_as_shown(&Self::pay_quote_of(&p, &inputs, margin, change), shown)?;
 		self.store.put_nonce(&nonce, &owner.serialize(), "lightning")?;
 		let hash = hash.clone();
 		let mut outs = vec![htlc];
@@ -1571,6 +1583,45 @@ impl ExplicitOutputOf {
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	#[test]
+	fn shown_refusal_preserves_pending_refresh() {
+		use super::super::pay::tests::{send_fixture_of, give_up_in_refresh, store_rows};
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs();
+		let coin_expiry = u32::try_from(now.saturating_add(86_400 * 30)).unwrap();
+		let (mut w, _, _, asked, ids, dir) = send_fixture_of("lightning-refresh-shown",
+			&[(200_000, coin_expiry)], json!({
+				"participations": {"withdraw": true},
+				"assets": [{"asset": asset.to_string(), "min_leaf": "1000", "fees": {"lightning_ppm": 0},
+					"lightning": {"state": "up"}}],
+				"lightning": {"send": {"operator_delay_units": 1, "owner_delay_units": 2, "timeout_seconds": 3600}}
+			}), Default::default());
+		let pid = hex(&[0x33; 32]);
+		give_up_in_refresh(&w, &pid, &ids, asset);
+		let invoice = super::super::restore::tests::test_bolt11_at(asset, 50_000, &[42; 32], now);
+		let q = w.lightning_pay_quote(&invoice, Some(asset), None).unwrap();
+		assert_eq!(q["takes_back"], json!([{"participation": pid, "coins": ids}]));
+		assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("pending"));
+		assert_eq!(w.store.coin(&ids[0]).unwrap().unwrap().state, "given");
+		assert!(asked.lock().unwrap().iter().all(|p| !p.starts_with("/v1/withdraw_participation")
+			&& !p.starts_with("/v1/lightning_send") && !p.starts_with("/v1/cosign_transfer")));
+		let before = store_rows(&w);
+		for key in ["payment_hash", "asset", "amount", "fee", "spends"] {
+			let mut shown = q.clone();
+			shown[key] = json!("changed");
+			let e = w.lightning_pay_shown(&invoice, Some(asset), None, None, Some(&shown)).unwrap_err();
+			assert!(matches!(e, Error::Refused(ref m) if m.contains(&format!("{} changed", key))), "{}", e);
+			assert_eq!(store_rows(&w), before);
+			assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("pending"));
+			assert_eq!(w.store.coin(&ids[0]).unwrap().unwrap().state, "given");
+		}
+		assert!(asked.lock().unwrap().iter().all(|p| !p.starts_with("/v1/withdraw_participation")
+			&& !p.starts_with("/v1/lightning_send") && !p.starts_with("/v1/cosign_transfer")));
+		drop(w);
+		let _ = std::fs::remove_dir_all(dir);
+	}
 
 	/// A refusal's figures, counted with the operator's fee, become the
 	/// invoice amounts whose payment and fee fit them: the most is the
