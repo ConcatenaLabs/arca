@@ -202,24 +202,29 @@ fn check_refund_delay(refund: RelativeTime) -> Result<(), Error> {
 	Ok(())
 }
 
+/// The wallet leaves no more than a coin's value over this uncommitted in its
+/// forfeit, whatever the fee: a quarter. A forfeit's fee does not shrink with
+/// its coin, so a small coin's takes more of it than the hundredth a
+/// transfer's margins are held to.
+const FORFEIT_MARGIN_SHARE: u64 = 4;
+
 /// The most atoms the wallet leaves uncommitted in the forfeit of a coin:
 /// what `leaf`, holding `held`, needs for a forfeit of the size it is, at
 /// `floor`, the relay floor of the wallet's own node in the coin's asset now
 /// ([`super::chain::Chain::floor_per_kvb`]), times the multiple every
 /// pre-signed spend leaves, and a third over for a rate the operator's node
 /// and the wallet's do not hold alike; one atom where the wallet's node does
-/// not take the asset for fees. Whatever the fee, no more than
-/// [`DEFAULT_MAX_FEE_PPM`] of the coin, as a transfer's margins, or one
-/// atom. Nothing the operator says enters it: the margin goes to whoever
-/// broadcasts the forfeit, and the operator holds it whole.
+/// not take the asset for fees. Whatever that fee, no more than one part in
+/// [`FORFEIT_MARGIN_SHARE`] of the coin. Nothing the operator says enters it:
+/// the margin goes to whoever broadcasts the forfeit, and the operator holds
+/// it whole.
 fn forfeit_margin_most(leaf: LeafPolicy, held: (AssetId, u64), id: LeafId, refund: RelativeTime, floor: Option<u64>) -> Result<u64, SpendError> {
 	let Some(floor) = floor else { return Ok(1) };
 	let sig = super::pay::dummy_sig();
 	let sized = Forfeit::new(leaf, held, id, [0; 32], connector_asset(Txid::all_zeros(), 0), refund, 1)?
 		.tx(OutPoint::default(), &Pair { operator: sig, owner: sig }, &FeeSource::Reserve)?;
 	let needed = margin_for(sized.tx.vsize(), floor, MARGIN_MULTIPLE);
-	let share = (held.1 as u128 * DEFAULT_MAX_FEE_PPM as u128 / 1_000_000) as u64;
-	Ok(needed.saturating_add(needed.div_ceil(3)).min(share).max(1))
+	Ok(needed.saturating_add(needed.div_ceil(3)).max(1).min(held.1 / FORFEIT_MARGIN_SHARE))
 }
 
 fn ppm_of(fee: u64, value: u64) -> u64 {
@@ -2541,7 +2546,10 @@ impl Wallet {
 				}
 				slack = slack.min(p.reclaim_delay.seconds() - need);
 			}
-			if finality.is_some() && !forfeited {
+			// Read from the wallet's own node, whether or not the status
+			// serves the round as one not broadcast yet: a round in a block
+			// runs its reclaim's delay whatever the operator says of it.
+			if !forfeited {
 				if let Some(t) = self.chain.coin_time(&round_txid)? {
 					if now.to_consensus_u32() as u64 > t as u64 + slack {
 						return Err(Error::Refused(format!("the operator's reclaim of the offboard opens too soon now: {} s of its delay have \
@@ -3663,7 +3671,7 @@ impl Wallet {
 	/// and an input of it spent by another transaction that is final. Its
 	/// connector asset is then not issued, so no claim of the forfeit can be
 	/// made while that stands.
-	fn round_gone(&self, f: &ForfeitRow) -> Result<bool, Error> {
+	pub(crate) fn round_gone(&self, f: &ForfeitRow) -> Result<bool, Error> {
 		let Some(raw) = self.store.tx(&f.round)? else { return Ok(false) };
 		let round: Transaction = elements::encode::deserialize(&raw).map_err(|e| Error::Store(e.to_string()))?;
 		self.chain.gone(&round)
@@ -4042,14 +4050,23 @@ mod tests {
 			.tx(OutPoint::default(), &Pair { operator: sig, owner: sig }, &FeeSource::Reserve).unwrap().tx.vsize();
 		let asked = margin_for(vsize, 1_000, MARGIN_MULTIPLE);
 		assert_eq!(most(1_000_000, Some(1_000)), asked + asked.div_ceil(3));
-		// Never past a hundredth of the coin, whatever the floor.
-		assert_eq!(most(1_000_000, Some(250_000)), 10_000);
-		assert_eq!(most(1_000_000, Some(u64::MAX)), 10_000);
-		assert!(fee_within(most(12_345, Some(250_000)), 12_345, DEFAULT_MAX_FEE_PPM));
-		// One atom where the node takes no fee in the asset, or of a coin too
-		// small for more.
+		// The fee does not shrink with the coin: a small one's forfeit passes
+		// at the same price, above a hundredth of it.
+		assert_eq!(most(41_000, Some(1_000)), most(1_000_000, Some(1_000)));
+		assert!(!fee_within(asked, 41_000, DEFAULT_MAX_FEE_PPM) && asked <= most(41_000, Some(1_000)));
+		// Never past a quarter of the coin, whatever the floor.
+		assert_eq!(most(1_000_000, Some(250_000)), 250_000);
+		assert_eq!(most(1_000_000, Some(u64::MAX)), 250_000);
+		assert_eq!(most(41_000, Some(u64::MAX)), 10_250);
+		// So never the coin but an atom, however small it is.
+		for value in (2..100).chain([1_000, 41_000, u64::MAX]) {
+			for floor in [0, 1, 1_000, u64::MAX] {
+				assert!(most(value, Some(floor)) < value - 1, "{} at {}", value, floor);
+			}
+		}
+		// One atom where the node takes no fee in the asset.
 		assert_eq!(most(1_000_000, None), 1);
-		assert_eq!(most(50, Some(1_000)), 1);
+		assert_eq!(most(50, None), 1);
 	}
 
 	#[test]

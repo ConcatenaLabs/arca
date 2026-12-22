@@ -41,7 +41,7 @@
 //! pays twice; another id is another payment, paid from coins no other
 //! offboard gives up.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use elements::hashes::{sha256, Hash};
@@ -1233,10 +1233,25 @@ impl Wallet {
 	/// the wallet handed over and whose preimage it does not hold, with when
 	/// its coins must go home. Counted from the median time a relative lock on
 	/// the round's outputs counts from, as the operator's reclaim is.
+	///
+	/// Found from the coins still given up under a forfeit the wallet signed,
+	/// not from what the operator says of the participation: one it calls void
+	/// or expired leaves its coins under forfeits for a round that can still
+	/// confirm ([`Self::give_back`]). An offboard is over only once its
+	/// participation is released, its preimage in hand; once none of its coins
+	/// is given up any more, each exited or the wallet's again; or once its
+	/// round can never return to the chain.
 	pub(crate) fn offboard_waits(&self) -> Result<Vec<OffboardWait>, Error> {
 		let mut out = vec![];
-		for (pid, _, given, _, state, _, _) in self.store.participations_in(&["forfeiting"])? {
-			if state != "forfeiting" {
+		let mut pids = BTreeSet::new();
+		for state in ["given", "forfeited", "exiting"] {
+			for l in self.store.coin_ids_in(state)? {
+				pids.extend(self.store.forfeits_of(&l)?.into_iter().map(|f| f.participation));
+			}
+		}
+		for pid in pids {
+			let Some((_, _, given, _, state, _, _)) = self.store.participation(&pid)? else { continue };
+			if state == "released" {
 				continue;
 			}
 			let Some(news) = self.store.participation_news(&pid)?.filter(|n| n.contains("\"offboards\"")) else { continue };
@@ -1245,21 +1260,29 @@ impl Wallet {
 			let Some(reclaim) = offboards.iter().filter_map(|o| o["reclaim_units"].as_u64()).min() else { continue };
 			let round = Txid::from_str(news["round"].as_str().unwrap_or("")).map_err(|e| Error::Store(e.to_string()))?;
 			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
-			let mut unlock_hash = None;
+			let mut signed = None;
 			let mut refund = 0u64;
-			let (mut coins, mut answered) = (vec![], false);
+			let (mut coins, mut answered, mut open) = (vec![], false, false);
 			for l in &given {
-				for f in self.store.forfeits_of(l)?.iter().filter(|f| f.participation == pid && f.round == round.to_string()) {
-					unlock_hash = Some(unhex32(&f.unlock_hash)?);
+				let mut under = false;
+				for f in self.store.forfeits_of(l)?.into_iter().filter(|f| f.participation == pid && f.round == round.to_string()) {
 					refund = refund.max(f.refund_units as u64 * 512);
+					signed = Some(f);
+					under = true;
 				}
-				if self.store.coin(l)?.is_some_and(|c| c.state == "forfeited") {
+				match self.store.coin(l)?.map(|c| c.state).as_deref() {
 					// One whose exit the operator answered with its forfeit
 					// is not exited again: its forfeit is followed.
-					if self.store.exit(l)?.is_some() { answered = true } else { coins.push(l.clone()) }
+					Some("given" | "forfeited") if under => {
+						open = true;
+						if self.store.exit(l)?.is_some() { answered = true } else { coins.push(l.clone()) }
+					},
+					Some("exiting") if under => open = true,
+					_ => {},
 				}
 			}
-			let Some(unlock_hash) = unlock_hash else { continue };
+			let Some(signed) = signed.filter(|_| open) else { continue };
+			let unlock_hash = unhex32(&signed.unlock_hash)?;
 			// A participation an earlier version of the wallet, or a restore,
 			// left without them: what its reclaim leaves by the longest exit
 			// delay the wallet takes, waited for from its round.
@@ -1268,6 +1291,10 @@ impl Wallet {
 			let slack = slack.min(u32::MAX as u64) as u32;
 			let handed_at = news["offboard_handed_at"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
 			let started = self.chain.coin_time(&round)?;
+			// A node that cannot say so leaves the offboard standing.
+			if started.is_none() && self.round_gone(&signed).unwrap_or(false) {
+				continue;
+			}
 			let is_final = started.is_some() && self.chain.finality(&round)?.is_final();
 			let (due, by) = match started {
 				Some(t) => {
@@ -1608,7 +1635,7 @@ mod test {
 						}),
 						"gettxout" => {
 							let op = OutPoint::new(call["params"][0].as_str().unwrap().parse().unwrap(), call["params"][1].as_u64().unwrap() as u32);
-							Some(if spent(&op, &sent) { Value::Null } else { json!({"value": 1}) })
+							Some(if spent(&op, &sent) || spent(&op, &final_txs) { Value::Null } else { json!({"value": 1}) })
 						},
 						"scantxoutset" => {
 							let asked = call["params"][1].as_array().cloned().unwrap_or_default();
@@ -3642,7 +3669,7 @@ mod test {
 	const VALUE: u64 = 1_000_000;
 
 	/// A wallet whose one coin, a plain leaf, is given up for an offboard of
-	/// 900,000 atoms in a round final at its node, whose forfeit the operator
+	/// nine tenths of it in a round final at its node, whose forfeit the operator
 	/// waits for.
 	struct Withheld {
 		dir: std::path::PathBuf,
@@ -3656,39 +3683,52 @@ mod test {
 		leaf: String,
 		round: Transaction,
 		policy: OffboardPolicy,
+		/// An output a final transaction made and another final one spent.
+		taken: OutPoint,
 	}
 
 	impl Withheld {
 		fn new(tag: &str, key: u8, reclaim: u16) -> Withheld {
+			Self::of(tag, key, reclaim, VALUE)
+		}
+
+		/// [`Self::new`] with a coin of `value`.
+		fn of(tag: &str, key: u8, reclaim: u16, value: u64) -> Withheld {
+			let paid = value / 10 * 9;
 			let secp = Secp256k1::new();
 			let op_key = Keypair::from_seckey_slice(&secp, &[key; 32]).unwrap();
 			let op = op_key.x_only_public_key().0;
 			let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
 			let genesis = genesis_block().header.block_hash();
 			let asset = AssetId::from_slice(&[key; 32]).unwrap();
-			let (mut row, batch) = make_plain_leaf(&keys, op, genesis, asset, key, VALUE, TEST_NOW + 25 * 86_400);
+			let (mut row, batch) = make_plain_leaf(&keys, op, genesis, asset, key, value, TEST_NOW + 25 * 86_400);
 			row.state = "given".into();
 			let policy = OffboardPolicy {
 				unlock_hash: sha256::Hash::hash(&SECRET).to_byte_array(),
-				destination: ExplicitOutput::new(asset, 900_000, offboard_test_script()), operator: op,
+				destination: ExplicitOutput::new(asset, paid, offboard_test_script()), operator: op,
 				reclaim_delay: RelativeTime::from_units(reclaim).unwrap(),
 			};
 			let round = Transaction { version: 2, lock_time: LockTime::ZERO,
 				input: vec![TxIn { previous_output: OutPoint::new(Txid::from_byte_array([key; 32]), 0), ..Default::default() }],
 				output: vec![policy.output(1_000).txout(), ExplicitOutput::new(asset, 1_000, ConnectorPolicy { operator: op }.script_pubkey()).txout()] };
 			let moving = Arc::new(Moving { now: TEST_NOW.into(), sent: Mutex::new(vec![]) });
-			let (node, _) = mock_moving_node(vec![batch, round.clone()], vec![], asset, Some(moving.clone()));
+			let made = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![],
+				output: vec![ExplicitOutput::new(asset, 1_000, offboard_test_script()).txout()] };
+			let taken = OutPoint::new(made.txid(), 0);
+			let taker = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![TxIn { previous_output: taken, ..Default::default() }],
+				output: made.output.clone() };
+			let (node, _) = mock_moving_node(vec![batch, round.clone(), made, taker], vec![], asset, Some(moving.clone()));
 			let server = Arc::new(MockServerState::default());
 			// The operator publishes a floor of a quarter of the coin.
 			let mut info = mock_info(genesis, asset, op);
-			info["fees"]["floors"] = json!([{"asset": asset.to_string(), "floor_per_kvb": (VALUE / 4).to_string()}]);
+			info["fees"]["floors"] = json!([{"asset": asset.to_string(), "floor_per_kvb": (value / 4).to_string()}]);
 			info["watchtowers"] = json!(["http://127.0.0.1:1"]);
 			let url = mock_offboard_server(info, genesis, op_key, server.clone());
 			let (dir, w) = open_test_wallet(tag, &url, &node, genesis, op, Some(100_000), std::slice::from_ref(&row));
 			let pid = hex(&[key; 32]);
-			let wanted = json!([{"offboard": {"asset": asset.to_string(), "value": "900000", "script": hex(offboard_test_script().as_bytes())}}]);
+			let wanted = json!([{"offboard": {"asset": asset.to_string(), "value": paid.to_string(), "script": hex(offboard_test_script().as_bytes())}}]);
 			w.store.put_participation(&pid, "{}", &json!([row.leaf_id]).to_string(), &wanted.to_string()).unwrap();
-			let v = Withheld { dir, w, node, op, genesis, moving, server, pid, leaf: row.leaf_id, round, policy };
+			let v = Withheld { dir, w, node, op, genesis, moving, server, pid, leaf: row.leaf_id, round, policy, taken };
 			v.w.store.set_participation(&v.pid, "pending", None, None).unwrap();
 			v.asks(700, REFUND_UNITS as u64);
 			v
@@ -3785,12 +3825,28 @@ mod test {
 	#[test]
 	fn a_forfeit_that_leaves_the_coin_to_its_fee_is_refused_whatever_floor_the_operator_publishes() {
 		let mut t = Withheld::new("margin-inflated", 0x61, RECLAIM_UNITS);
-		for margin in [VALUE - 1, VALUE / 2, VALUE / 100 + 1, 2_000] {
+		for margin in [VALUE - 1, VALUE / 2, VALUE / 4 + 1, VALUE / 100 + 1, 2_000] {
 			t.asks(margin, REFUND_UNITS as u64);
 			let e = t.refused();
 			assert!(e.contains(&format!("would leave {} atoms uncommitted", margin)), "{}", e);
 		}
 		// What a forfeit needs at the wallet's own floor is signed.
+		t.asks(700, REFUND_UNITS as u64);
+		t.hand_over();
+	}
+
+	/// A forfeit's fee is what it is however small its coin: at the wallet's
+	/// own floor it is above a hundredth of 41,000 atoms, and signed. What the
+	/// operator could keep of so small a coin is refused all the same.
+	#[test]
+	fn a_small_coins_forfeit_is_signed_at_the_wallets_own_floor() {
+		let value = 41_000;
+		let mut t = Withheld::of("margin-small", 0x6d, RECLAIM_UNITS, value);
+		for margin in [value - 1, value / 2, value / 4 + 1, 2_000] {
+			t.asks(margin, REFUND_UNITS as u64);
+			let e = t.refused();
+			assert!(e.contains(&format!("would leave {} atoms uncommitted", margin)), "{}", e);
+		}
 		t.asks(700, REFUND_UNITS as u64);
 		t.hand_over();
 	}
@@ -3814,6 +3870,24 @@ mod test {
 		t.at(ROUND_TIME + t.slack() + 1);
 		let e = t.refused();
 		assert!(e.contains("reclaim of the offboard opens too soon"), "{}", e);
+	}
+
+	#[test]
+	fn a_round_served_as_not_broadcast_yet_moves_no_deadline_of_its_offboard() {
+		let mut t = Withheld::new("late-forfeit-served", 0x69, RECLAIM_UNITS);
+		// In a block at the wallet's node, and served as one held for its
+		// forfeits.
+		t.server.status.lock().unwrap().as_mut().unwrap().1["round"]["tx"] = json!(hex(&elements::encode::serialize(&t.round)));
+		t.at(ROUND_TIME + t.slack() + 1);
+		let e = t.refused();
+		assert!(e.contains("reclaim of the offboard opens too soon"), "{}", e);
+		// Nor by the pass that hands over the forfeits of held rounds alone.
+		let out = t.w.progress_held().unwrap();
+		assert!(out[0]["refused"].as_str().unwrap_or("").contains("reclaim of the offboard opens too soon"), "{:?}", out);
+		t.refused();
+		// Served so in time, it is signed.
+		t.at(ROUND_TIME + t.slack());
+		t.hand_over();
 	}
 
 	#[test]
@@ -3860,6 +3934,99 @@ mod test {
 		let out = t.w.sync_exits().unwrap();
 		assert_eq!(t.state(), "exiting", "{}", out);
 		assert_eq!(t.server.asked.lock().unwrap()[asked..].iter().filter(|p| p.contains("participation") || p.contains("forfeit")).count(), 0);
+	}
+
+	/// The operator calls the participation void or expired once it holds the
+	/// forfeit, saying it gave the coin back or not: the round stands, so the
+	/// coin stays forfeited, and its dates, its deposit and its way home stay
+	/// with it.
+	#[test]
+	fn an_offboard_called_void_or_expired_keeps_its_dates_while_its_coin_is_forfeited() {
+		for (key, why, returned) in [(0x6a, "void", true), (0x6b, "expired", false)] {
+			let mut t = Withheld::new(&format!("called-{}", why), key, RECLAIM_UNITS);
+			t.hand_over();
+			t.w.progress_deposits().unwrap();
+			let deposit_key = format!("offboard:{}", t.leaf);
+			let deposit = t.w.store.deposit(&deposit_key).unwrap().expect("a deposit for the offboard's coin");
+			let before = t.w.sync_schedule().unwrap();
+
+			*t.server.status.lock().unwrap() = Some((200, json!({"participation_id": t.pid, "state": why,
+				"inputs": [{"leaf_id": t.leaf, "returned": returned}]})));
+			let out = t.w.progress_participations().unwrap();
+			assert_eq!(t.w.store.participation_state(&t.pid).unwrap().as_deref(), Some(why), "{:?}", out);
+			assert_eq!(t.state(), "forfeited", "{:?}", out);
+
+			let (due, by) = (TEST_NOW + PREIMAGE_GRACE_SECONDS, ROUND_TIME + t.slack());
+			let s = t.w.sync_schedule().unwrap();
+			assert_eq!(s["offboards"], before["offboards"], "{}", s);
+			assert_eq!((&s["offboards"][0]["home_from"], &s["offboards"][0]["home_by"]), (&json!(due), &json!(by)), "{}", s);
+			assert_eq!(s["next_exit_at"], json!(by), "{}", s);
+			assert!(s["next_sync_at"].as_u64().unwrap() <= TEST_NOW as u64 + 3_600, "{}", s);
+			t.w.progress_deposits().unwrap();
+			assert_eq!(t.w.store.deposit(&deposit_key).unwrap(), Some(deposit), "{}: the deposit stands", why);
+
+			// Home from its date by `sync`, or at the last one by the exit
+			// steps alone.
+			let (at, out) = if returned {
+				t.at(due - 1);
+				t.w.sync().unwrap();
+				assert_eq!(t.state(), "forfeited");
+				t.at(due);
+				(due, t.w.sync().unwrap())
+			} else {
+				t.at(by - 1);
+				t.w.sync_exits().unwrap();
+				assert_eq!(t.state(), "forfeited");
+				t.at(by);
+				(by, t.w.sync_exits().unwrap())
+			};
+			assert_eq!(t.state(), "exiting", "{} at {}: {}", why, at, out);
+			assert!(!t.moving.sent.lock().unwrap().is_empty(), "the coin's path is broadcast: {}", out);
+			t.w.progress_deposits().unwrap();
+			assert!(t.w.store.deposit(&deposit_key).unwrap().is_some(), "{}: its way home is not over", why);
+
+			// Exited, nothing of the offboard is outstanding.
+			t.w.store.set_coin_state(&t.leaf, "exited", "").unwrap();
+			assert!(t.w.offboard_waits().unwrap().is_empty());
+			t.w.progress_deposits().unwrap();
+			assert!(t.w.store.deposit(&deposit_key).unwrap().is_none(), "{}", why);
+		}
+	}
+
+	/// The round of a void participation that can never return: an input of it
+	/// is spent by a final transaction of another.
+	#[test]
+	fn an_offboard_is_over_once_its_round_can_never_confirm() {
+		let mut t = Withheld::new("round-gone", 0x6c, RECLAIM_UNITS);
+		t.hand_over();
+		t.w.store.set_participation(&t.pid, "void", None, None).unwrap();
+		// The same forfeit and offboard, for a round in no block.
+		let bound = |t: &Withheld, input: OutPoint| {
+			let mut round = t.round.clone();
+			round.input[0].previous_output = input;
+			let txid = round.txid().to_string();
+			let mut f = t.w.store.forfeits_of(&t.leaf).unwrap().remove(0);
+			f.round = txid.clone();
+			let mut news: Value = serde_json::from_str(&t.w.store.participation_news(&t.pid).unwrap().unwrap()).unwrap();
+			news["round"] = json!(txid);
+			t.w.store.put_tx(&txid, &elements::encode::serialize(&round), "round").unwrap();
+			t.w.store.put_forfeit(&f).unwrap();
+			t.w.store.set_participation_news(&t.pid, &news.to_string()).unwrap();
+			t.w.chain.drop_view();
+		};
+		// Its input unspent, it can still confirm: the offboard stands, no
+		// date running yet.
+		bound(&t, OutPoint::new(Txid::from_byte_array([0xee; 32]), 0));
+		let w = t.w.offboard_waits().unwrap();
+		assert_eq!((w.len(), w[0].coins.as_slice(), w[0].by), (1, std::slice::from_ref(&t.leaf), None));
+		t.w.progress_deposits().unwrap();
+		assert!(t.w.store.deposit(&format!("offboard:{}", t.leaf)).unwrap().is_some());
+		// Its input taken for good, it cannot.
+		let taken = t.taken;
+		bound(&t, taken);
+		assert!(t.w.offboard_waits().unwrap().is_empty());
+		t.w.progress_deposits().unwrap();
+		assert!(t.w.store.deposit(&format!("offboard:{}", t.leaf)).unwrap().is_none());
 	}
 
 	#[test]

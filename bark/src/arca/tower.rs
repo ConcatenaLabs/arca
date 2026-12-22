@@ -89,7 +89,9 @@
 //! watchtower brings the coin on the chain, where the operator must answer it
 //! with its forfeit. It cannot do more: the forfeit's refund is its holder's
 //! to sign. A board's coin needs its holder's key to leave the board, and is
-//! not deposited. The deposit is withdrawn once the participation is over.
+//! not deposited. The deposit is withdrawn once the offboard is over: its
+//! preimage in hand, its coins exited or their holder's again, or its round
+//! unable to return.
 //!
 //! A deposit cannot move a coin anywhere else: its signatures authorise the
 //! unroll of the coin's own nodes into their pinned children, its preimage
@@ -758,7 +760,8 @@ impl Wallet {
 	/// Each coin given up for an offboard whose preimage the wallet waits for
 	/// ([`Self::offboard_waits`]) deposited, in the clear, with each of the
 	/// watchtowers `named` that takes such deposits, once; the deposit of one
-	/// whose participation is over withdrawn. The record goes with the
+	/// whose offboard is over withdrawn, which the operator's calling its
+	/// participation void or expired does not make it. The record goes with the
 	/// authorisations the wallet keeps with it, good at once.
 	fn progress_offboard_deposits(&mut self, named: &[String]) -> Result<Vec<Value>, Error> {
 		let mut out = vec![];

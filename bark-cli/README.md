@@ -427,7 +427,7 @@ and is not found this way.
   it by its own measures and not by what the operator publishes: four times the
   fee a forfeit of its size takes at the relay floor of the wallet's own node,
   and a third over; one atom where that node does not take the asset for fees;
-  and never more than 1% of the coin (one atom for the smallest).
+  and never more than a quarter of the coin, whatever that fee.
   That bound on the reserves is for what the wallet signs. A leaf whose
   reserves fall short of it is checked again with one-atom reserves and every
   other check, so the refusal is taken as one of the reserves only once the
@@ -1101,7 +1101,7 @@ floor the operator publishes. A forfeit signed in a refresh or an offboard
 leaves the margin the operator prices; the wallet takes one only up to its
 own bound, which its own node prices (see what `sync` checks before it signs
 a forfeit): four times the fee at that node's floor and a third over, one atom
-where that node does not accept the asset, and 1% of the coin at most.
+where that node does not accept the asset, and a quarter of the coin at most.
 
 The operator charges each asset by that asset's own schedule (`info`'s
 `assets[].fees`: parts per million of a coin and a fixed part a coin, in the
@@ -1635,7 +1635,9 @@ chain. The operator must then claim their forfeits, which publishes the
 preimage, or the wallet has its refund. The schedule names the dates
 (`offboards`: `home_from`, and `home_by`, the last one, which `sync --exits-only` meets
 too without asking the operator), and runs `sync` every hour until the preimage
-is in. A forfeit asked for later than `home_by` is not signed. `arca offboards`
+is in. That holds for a participation the operator calls void or expired too,
+while a coin of it stays under a forfeit whose round can still confirm. A forfeit
+asked for later than `home_by` is not signed. `arca offboards`
 reads where each stands from the chain: `waiting` for its round, `in_round`, `unlocking`, `paid` (the unlock's
 `txid`, and whether it is `final`), `reclaimed` (the operator took the output
 back after its delay) or `not_made` (the participation ended without a round,

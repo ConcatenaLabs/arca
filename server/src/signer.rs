@@ -317,10 +317,10 @@ pub const FORFEIT_MARGIN_ATOMS: u64 = 10_000;
 
 /// Refuses a forfeit whose output holds much less than the coin it gives up.
 /// What it leaves uncommitted goes to whoever broadcasts it, so past the fee
-/// it needs it is the coin's value given away. A wallet signs at most a
-/// hundredth of the coin; the signer, which reads no fee rate, takes no more
-/// than that or [`FORFEIT_MARGIN_ATOMS`], the larger, whatever the server
-/// asks.
+/// it needs it is the coin's value given away. A wallet bounds it by the fee
+/// at its own node's floor; the signer, which reads no fee rate, takes no
+/// more than a hundredth of the coin or [`FORFEIT_MARGIN_ATOMS`], the larger,
+/// whatever the server asks.
 pub fn check_forfeit_output(value_in: u64, value_out: u64) -> Result<(), String> {
 	let most = FORFEIT_MARGIN_ATOMS.max(value_in / 100);
 	match value_in.checked_sub(value_out) {
