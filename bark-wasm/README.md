@@ -148,15 +148,15 @@ Amounts are whole sats (strings or numbers), hashes and preimages hex.
 
 | Command | Takes | Answers |
 | --- | --- | --- |
-| `info` | | network, server key, least board, largest coin, board confirmations, coin lifetime, exit delta, `max_route_delay` (the longest lock a Lightning payment out may take) |
+| `info` | | network, server key, least board, largest coin, board confirmations, coin lifetime, exit delta, `htlc_send_expiry_delta` (how long the wallet's own Ark HTLC coins stay locked), `htlc_expiry_delta` (the server's margin under that lock), `max_route_delay` (the longest a Lightning route may take: the send delta less that margin) |
 | `balance` | | `spendable`, `pending_lightning_send`, `claimable_lightning_receive`, `pending_in_round`, `pending_board`, `pending_exit`, `total` |
 | `address` | | a new Ark address |
 | `board_address` | `sats`? | `address`, `key_index`, `expiry_height`, `min_sat`, `max_sat`, `fee` |
 | `board_psbt` | `psbt` (hex), `key_index`, `expiry_height` | `funding_txid`, `amount`, `vtxos` |
 | `send`, `send_fee` | `address` (Ark), `sats` | `sent`, `fee` |
-| `pay` | `invoice`, `max_fee_sats`?, `max_delay`?, `wait`? | `state` (`complete` with `preimage`, `pending`, `failed` with `reason`) |
+| `pay` | `invoice`, `max_fee_sats`?, `max_delay`?, `max_send_expiry`?, `wait`? | `state` (`complete` with `preimage`, `pending`, `failed` with `reason`) |
 | `pay_status` | `hash`, `drive`? | `state` (`complete`, `pending`, `none`) |
-| `pay_fee` | `sats` | `fee`, `gross`, `max_route_delay` |
+| `pay_fee` | `sats` | `fee`, `gross`, `htlc_send_expiry_delta`, `htlc_expiry_delta`, `max_route_delay` |
 | `invoice` | `sats`, `description`? or `description_hash`? (64 hex characters: the invoice commits to that SHA-256 in its `h` field, so a payment name's invoice commits to its LNURL-pay metadata for payers that check it; one that does not is refused, and the error says whether the server kept it) | `invoice`, `payment_hash`, `expires_at` |
 | `receive_status` | `hash`, `claim`?, `wait`? | `state` (`paid` with `preimage`, `waiting`, `unknown`) |
 | `receive_fee` | `sats` | `fee`, `net` |
@@ -178,8 +178,12 @@ Amounts are whole sats (strings or numbers), hashes and preimages hex.
 An exit's states are `starting`, `on_its_way`, `waiting_out_its_delay`,
 `claimable`, `claiming`, `claimed`, `spent_elsewhere` and `canceled`.
 
-`pay` refuses before anything moves when the fee would pass `max_fee_sats` or
-the server's longest lock would pass `max_delay`.
+`pay` refuses before anything moves when the fee would pass `max_fee_sats`,
+the route's lock would pass `max_delay`, or the lock on the wallet's own Ark
+HTLC coins (`htlc_send_expiry_delta`) would pass `max_send_expiry`.
+`max_send_expiry`, when given, is a positive whole number of blocks: zero or
+a value that is not one is refused. `max_route_delay` is how long a route may
+take (the send delta less the server's margin).
 
 A program that links the wallet natively runs the same commands: build with
 the `native` feature, open the wallet with `arca_bark_wasm::open` and call
