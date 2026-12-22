@@ -128,6 +128,15 @@ fn serve(mut s: TcpStream, target: &str, p: &Proxy) -> std::io::Result<()> {
 				v = one;
 			}
 		}
+		if status == 200 {
+			if let (Some(reqs), Some(resps)) = (req.as_array(), v.as_array_mut()) {
+				for resp in resps.iter_mut() {
+					if let Some(item) = reqs.iter().find(|r| r["id"] == resp["id"]) {
+						let _ = f(&path, item, status, resp);
+					}
+				}
+			}
+		}
 		if let Some(st) = f(&path, &req, status, &mut v) {
 			status = st;
 		}
