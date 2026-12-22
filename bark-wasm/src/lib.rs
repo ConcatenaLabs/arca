@@ -8,6 +8,7 @@
 
 pub mod command;
 pub mod exit;
+pub mod fee_limit;
 pub mod tower;
 
 use std::sync::Arc;
@@ -20,7 +21,9 @@ pub use command::run;
 ///
 /// The wallet's daemon runs from here on: it claims Lightning payments the
 /// server holds for it, takes in payments sent to it in the ark, follows its
-/// boards and refreshes its coins in the server's rounds.
+/// boards, carries the rounds the wallet joined forward and moves exits on.
+/// It refreshes no coin by itself ([command::config]): the `refresh` and
+/// `schedule_refreshes` commands do, when the program asks.
 pub async fn open(
 	network: &str,
 	mnemonic: &str,
@@ -31,18 +34,37 @@ pub async fn open(
 	let net = command::network(network)?;
 	let seed = command::seed(net, mnemonic)?;
 	let config = command::config(net, server, esplora);
-	let mut args = bark::OpenWalletArgs::default();
-	args.persister = persister;
+	let mut args = open_args(persister);
 	exit::attach_funding(&mut args, net, mnemonic).await?;
 	bark::Wallet::open(net, seed, config, args).await
+}
+
+/// What [open] opens the wallet with, before its funding is attached: Bark's
+/// defaults, so the daemon runs, over `persister` when one is given.
+fn open_args(persister: Option<Arc<dyn bark::persist::BarkPersister>>) -> bark::OpenWalletArgs {
+	let mut args = bark::OpenWalletArgs::default();
+	args.persister = persister;
+	args
 }
 
 #[cfg(target_arch = "wasm32")]
 mod web {
 	use wasm_bindgen::prelude::*;
 
+	/// What a failed call rejects with: the error's words, as text. A refusal
+	/// that has figures ([crate::fee_limit::FeeRefusal]) rejects with an `Error`
+	/// instead, its `message` those words and its `refusal` the figures, so a
+	/// program acts on the figures and does not read them out of the words.
 	fn err(e: anyhow::Error) -> JsValue {
-		JsValue::from_str(&format!("{:#}", e))
+		let words = format!("{:#}", e);
+		let Some(refusal) = crate::fee_limit::refusal_of(&e) else {
+			return JsValue::from_str(&words);
+		};
+		let error = js_sys::Error::new(&words);
+		if let Ok(figures) = js_sys::JSON::parse(&refusal.to_string()) {
+			let _ = js_sys::Reflect::set(&error, &JsValue::from_str("refusal"), &figures);
+		}
+		error.into()
 	}
 
 	/// Logs to the console at `level` (error, warn, info, debug, trace).
@@ -94,5 +116,27 @@ mod web {
 		pub fn close(&self) {
 			self.wallet.stop_daemon();
 		}
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	/// The wallet is opened with its daemon running, and that daemon refreshes
+	/// nothing by itself while everything else it does stays on.
+	#[test]
+	fn the_daemon_runs_and_leaves_every_refresh_to_the_commands() {
+		for name in ["bitcoin", "testnet4", "signet", "regtest"] {
+			let net = command::network(name).unwrap();
+			let config = command::config(net, "https://ark.example", "https://esplora.example");
+			assert!(!config.daemon_maintenance_refresh, "{name}: the daemon joins no round to refresh");
+			assert!(!config.daemon_manual_sync, "{name}: the daemon still syncs and claims");
+			// Bark's own default leaves the refreshes to the daemon: the wallet here turns that off.
+			assert!(bark::Config::network_default(net).daemon_maintenance_refresh, "{name}");
+			assert_eq!(config.server_address, "https://ark.example");
+			assert_eq!(config.esplora_address.as_deref(), Some("https://esplora.example"));
+		}
+		assert!(open_args(None).run_daemon, "the daemon claims Lightning payments and syncs");
 	}
 }

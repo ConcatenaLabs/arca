@@ -20,6 +20,8 @@ use bark::actions::lightning::receive::LightningReceiveState;
 use bark::actions::lightning::pay::LightningSendState;
 use bark::{Config, Wallet, WalletSeed};
 
+use crate::fee_limit::{within, FeeLimit, FeeRefusal};
+
 /// The names [run] answers to.
 pub const COMMANDS: &[&str] = &[
 	"info", "balance", "address", "board_address", "board_psbt", "send", "send_fee",
@@ -49,10 +51,20 @@ pub fn seed(network: Network, mnemonic: &str) -> anyhow::Result<WalletSeed> {
 }
 
 /// The wallet's configuration: its ark server and an Esplora chain source.
+///
+/// The wallet's daemon refreshes no coin by itself
+/// ([Config::daemon_maintenance_refresh]): it would join the server's rounds for
+/// whatever fee the server asks, with the coins a watchtower covers among them.
+/// A coin is refreshed only by `refresh` and `schedule_refreshes`, when the
+/// program asks, within the `fee_limit` it gives and leaving out the coins it
+/// names. Everything else the daemon does stays on: it claims Lightning
+/// payments, takes in the mailbox, syncs, carries the rounds those commands
+/// joined forward and moves exits on.
 pub fn config(network: Network, server: &str, esplora: &str) -> Config {
 	let mut c = Config::network_default(network);
 	c.server_address = server.to_owned();
 	c.esplora_address = Some(esplora.to_owned());
+	c.daemon_maintenance_refresh = false;
 	c
 }
 
@@ -128,9 +140,9 @@ fn with_lightning_locks(body: Value, htlc_send_expiry_delta: u16, htlc_expiry_de
 	Value::Object(map)
 }
 
-/// A positive whole number of blocks, from a JSON number or a digit string.
-/// Zero, a fraction, a negative and anything else are not one.
-fn positive_block_count(v: &Value) -> Option<u64> {
+/// A positive whole number, from a JSON number or a digit string. Zero, a
+/// fraction, a negative and anything else are not one.
+pub(crate) fn positive_whole(v: &Value) -> Option<u64> {
 	match v {
 		Value::Number(n) => n.as_u64().filter(|n| *n > 0),
 		Value::String(s) => {
@@ -150,7 +162,7 @@ fn positive_block_count(v: &Value) -> Option<u64> {
 fn max_send_expiry_arg(args: &Value) -> anyhow::Result<Option<u64>> {
 	match args.get("max_send_expiry") {
 		None => Ok(None),
-		Some(v) => positive_block_count(v)
+		Some(v) => positive_whole(v)
 			.map(Some)
 			.ok_or_else(|| anyhow!("'max_send_expiry' is not a positive whole number of blocks")),
 	}
@@ -194,6 +206,24 @@ fn receive_state(st: LightningReceiveState) -> Value {
 		LightningReceiveState::InProgress(r) => json!({
 			"state": "waiting", "invoice": r.invoice.to_string(),
 		}),
+	}
+}
+
+/// Whether a renewal's outcome says the server refused the wallet, or `None`
+/// when it says nothing of the server: the caller's own [FeeLimit] refused,
+/// before the server was asked for anything.
+fn server_refused<T>(outcome: &anyhow::Result<T>) -> Option<bool> {
+	match outcome {
+		Err(e) if e.downcast_ref::<FeeRefusal>().is_some() => None,
+		outcome => Some(outcome.is_err()),
+	}
+}
+
+/// Notes what a renewal's outcome says of the server ([crate::exit::note_server]),
+/// leaving what it last did to stand when the outcome says nothing of it.
+fn note_renewal<T>(wallet: &Wallet, outcome: &anyhow::Result<T>) {
+	if let Some(refused) = server_refused(outcome) {
+		crate::exit::note_server(wallet, refused);
 	}
 }
 
@@ -408,37 +438,68 @@ pub async fn run(wallet: &Wallet, cmd: &str, args: &Value) -> anyhow::Result<Val
 		// next call ([bark::Wallet::get_vtxos_to_refresh]). A coin due that is alone above
 		// the largest (made before the server lowered it) cannot be refreshed: it leaves the
 		// ark to the holder's own address first (`offboarded`, [crate::exit::offboard_oversized]).
+		//
+		// With `fee_limit` the refresh is priced first and refused, before anything is signed
+		// or sent for it, when the server's fee is more than the limit allows on the coins'
+		// amount ([FeeRefusal], with what the call offboarded before it). Each offboard is
+		// held to the same limit on its own coin.
 		"refresh" => {
-			let offboarded = crate::exit::offboard_oversized(wallet).await?;
+			let limit = FeeLimit::from_args(args)?;
+			let offboarded = crate::exit::offboard_oversized(wallet, limit.as_ref()).await?;
 			let due = wallet.get_vtxos_to_refresh().await?;
 			if due.is_empty() {
 				return Ok(json!({ "refreshed": 0, "offboarded": offboarded }));
 			}
 			let n = due.len();
-			let r = wallet.refresh_vtxos(due).await;
-			crate::exit::note_server(wallet, r.is_err());
-			r?;
-			Ok(json!({ "refreshed": n, "offboarded": offboarded }))
+			let r = async {
+				let Some(priced) = wallet.price_refresh(due).await? else { return Ok(None) };
+				let cost = priced.cost().clone();
+				within(limit.as_ref(), priced, |priced| wallet.refresh_priced(priced)).await?;
+				anyhow::Ok(Some(cost))
+			}.await;
+			note_renewal(wallet, &r);
+			let cost = r.map_err(|e| match e.downcast::<FeeRefusal>() {
+				Ok(refusal) => refusal.after_offboarding(offboarded.clone()).into(),
+				Err(e) => e,
+			})?;
+			Ok(json!({
+				"refreshed": n,
+				"amount": cost.as_ref().map(|c| sat(c.amount)),
+				"fee": cost.as_ref().and_then(|c| c.fee).map(sat),
+				"offboarded": offboarded,
+			}))
 		},
 		// Schedules with the server the refresh of every coin that has none yet, so the
 		// server renews it with the wallet closed; the wallet takes the new coin in at its
 		// next sync. `except` (coin ids): the coins a Bitcoin ark watchtower covers
 		// (`tower_plan`'s `no_refresh`), which get no refresh.
+		//
+		// A scheduled refresh cannot be taken back. With `fee_limit` every refresh is priced
+		// before the first is handed to the server, and one whose fee is more than the limit
+		// allows on its coins' amount refuses the call ([FeeRefusal]): none is scheduled.
 		"schedule_refreshes" => {
+			let limit = FeeLimit::from_args(args)?;
 			let mut except = std::collections::HashSet::new();
 			for v in args.get("except").and_then(|v| v.as_array()).cloned().unwrap_or_default() {
 				let id: bark::ark::VtxoId = v.as_str().unwrap_or("").parse()
 					.map_err(|_| anyhow!("except: {} is not a coin id", v))?;
 				except.insert(id);
 			}
-			let s = wallet.schedule_refreshes_except(&except).await;
-			crate::exit::note_server(wallet, s.is_err());
-			let s = s?;
+			let s = async {
+				let priced = wallet.price_refreshes_to_schedule(&except).await?;
+				let costs = priced.iter().map(|p| p.cost().clone()).collect::<Vec<_>>();
+				let s = within(limit.as_ref(), priced, |priced| wallet.schedule_priced_refreshes(priced)).await?;
+				anyhow::Ok((s, costs))
+			}.await;
+			note_renewal(wallet, &s);
+			let (s, costs) = s?;
 			Ok(json!({
 				"scheduled": s.iter().map(|r| json!({
 					"height": r.height,
 					"vtxos": r.vtxos.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
 					"amount": sat(r.amount),
+					"fee": costs.iter().find(|c| c.height == Some(r.height) && c.vtxos == r.vtxos)
+						.and_then(|c| c.fee).map(sat),
 				})).collect::<Vec<_>>(),
 			}))
 		},
@@ -668,6 +729,63 @@ mod test {
 		assert_eq!(max_send_expiry_arg(&json!({ "max_send_expiry": 40 })).unwrap(), Some(40));
 		assert_eq!(max_send_expiry_arg(&json!({ "max_send_expiry": "40" })).unwrap(), Some(40));
 		assert_eq!(max_send_expiry_arg(&json!({})).unwrap(), None);
+	}
+
+	#[test]
+	fn the_wallets_daemon_refreshes_no_coin_by_itself() {
+		for net in [Network::Bitcoin, Network::Testnet4, Network::Signet, Network::Regtest] {
+			let c = config(net, "https://ark.example", "https://esplora.example");
+			// No round is joined behind the commands: they alone refresh, within their fee limit.
+			assert!(!c.daemon_maintenance_refresh, "{net}");
+			// Nothing else of the daemon is off: it syncs, takes in the mailbox, claims
+			// Lightning payments and moves exits on.
+			assert!(!c.daemon_manual_sync, "{net}");
+			let default = Config::network_default(net);
+			assert!(default.daemon_maintenance_refresh, "{net}: Bark's own default is on");
+			assert_eq!(c.daemon_sync_interval_secs, default.daemon_sync_interval_secs);
+			assert_eq!(c.vtxo_refresh_expiry_threshold, default.vtxo_refresh_expiry_threshold);
+			assert_eq!(c.lightning_receive_claim_retries, default.lightning_receive_claim_retries);
+			assert_eq!(c.htlc_recv_claim_delta, default.htlc_recv_claim_delta);
+		}
+	}
+
+	#[test]
+	fn refresh_and_schedule_refreshes_take_the_same_fee_limit() {
+		// Both commands read it the same way, beside their other arguments; absent is no limit.
+		assert_eq!(FeeLimit::from_args(&json!({})).unwrap(), None);
+		assert_eq!(FeeLimit::from_args(&json!({ "except": ["x"] })).unwrap(), None);
+		let limit = FeeLimit::from_args(&json!({
+			"except": [],
+			"fee_limit": { "bps": 100, "floor_sats": "1000", "cap_sats": 100_000 },
+		})).unwrap().expect("a limit");
+		assert_eq!(limit.ceiling(Amount::from_sat(1_000_000)), Amount::from_sat(10_000));
+
+		// One that is not a limit is an error, never no limit.
+		for bad in [json!(null), json!(0), json!({}), json!({ "bps": 0, "floor_sats": 1, "cap_sats": 1 })] {
+			let err = FeeLimit::from_args(&json!({ "fee_limit": bad })).unwrap_err();
+			assert!(format!("{err:#}").contains("fee_limit"), "{bad}: {err:#}");
+		}
+	}
+
+	#[test]
+	fn the_limits_own_refusal_says_nothing_of_the_server() {
+		use crate::fee_limit::{Charge, Cost};
+		let limit = FeeLimit::new(100, Amount::from_sat(1_000), Amount::from_sat(100_000)).unwrap();
+		let refusal = limit.allow(&Cost {
+			what: Charge::Refresh,
+			vtxos: vec![],
+			amount: Amount::from_sat(1_000_000),
+			fee: Some(Amount::from_sat(990_000)),
+			height: None,
+		}).unwrap_err();
+
+		// The server was not asked: what it last did stands.
+		assert_eq!(server_refused::<()>(&Err(refusal.clone().into())), None);
+		assert_eq!(server_refused::<()>(&Err(anyhow::Error::from(refusal).context("renewing"))), None);
+		// The server's own word is noted, as before.
+		assert_eq!(server_refused(&Ok(())), Some(false));
+		assert_eq!(server_refused::<()>(&Err(anyhow!("round failed: the server refused"))), Some(true));
+		assert_eq!(server_refused::<()>(&Err(anyhow!("refused: something else"))), Some(true));
 	}
 
 	#[test]

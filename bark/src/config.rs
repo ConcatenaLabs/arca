@@ -238,6 +238,23 @@ pub struct Config {
 	/// Default value: false
 	pub daemon_manual_sync: bool,
 
+	/// Whether the daemon joins the server's rounds by itself to refresh the
+	/// VTXOs that are due ([Wallet::get_vtxos_to_refresh](crate::Wallet::get_vtxos_to_refresh)).
+	///
+	/// When false, the daemon refreshes nothing by itself and does everything
+	/// else as before: it carries the rounds the wallet joined forward, claims
+	/// Lightning receives, takes in the mailbox, syncs and progresses exits.
+	/// A refresh then happens only when the caller asks for one
+	/// ([Wallet::refresh_vtxos](crate::Wallet::refresh_vtxos),
+	/// [Wallet::maintenance_refresh](crate::Wallet::maintenance_refresh),
+	/// [Wallet::schedule_refreshes](crate::Wallet::schedule_refreshes)), so a
+	/// caller that puts conditions on a refresh, such as a ceiling on its fee
+	/// ([Wallet::price_refresh](crate::Wallet::price_refresh)), is the only
+	/// one to start it.
+	///
+	/// Default value: true
+	pub daemon_maintenance_refresh: bool,
+
 	/// How many consecutive unused seed-derived VTXO key indices a scan crosses
 	/// before concluding a VTXO isn't ours.
 	///
@@ -279,6 +296,7 @@ impl Config {
 			offboard_lost_tx_grace_period_secs: 3600,
 			daemon_sync_interval_secs: 60,
 			daemon_manual_sync: false,
+			daemon_maintenance_refresh: true,
 			change_vtxo_split_factor: 2,
 			vtxo_key_gap_limit: DEFAULT_VTXO_KEY_GAP_LIMIT,
 		};
@@ -368,6 +386,33 @@ mod test {
 		let config = Config::load(Network::Regtest, &path).expect("an old config should load");
 		assert_eq!(config.vtxo_key_gap_limit, DEFAULT_VTXO_KEY_GAP_LIMIT,
 			"a missing gap limit should fall back to the default");
+		assert!(config.daemon_maintenance_refresh,
+			"a config that says nothing of it leaves the refreshes to the daemon, as before");
+
+		std::fs::remove_dir_all(&dir).ok();
+	}
+
+	/// The daemon refreshes by itself unless the config says otherwise, and a
+	/// config file can say so.
+	#[test]
+	fn the_daemons_maintenance_refresh_is_on_unless_turned_off() {
+		for network in [Network::Bitcoin, Network::Testnet4, Network::Signet, Network::Regtest] {
+			assert!(Config::network_default(network).daemon_maintenance_refresh, "{network}");
+		}
+
+		let dir = std::env::temp_dir().join(format!("bark-cfg-maint-{}", std::process::id()));
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("config.toml");
+		std::fs::write(&path, "\
+			server_address = \"http://127.0.0.1:3535\"\n\
+			esplora_address = \"http://127.0.0.1:3002\"\n\
+			daemon_maintenance_refresh = false\n\
+		").unwrap();
+
+		let config = Config::load(Network::Regtest, &path).expect("the config should load");
+		assert!(!config.daemon_maintenance_refresh);
+		// Turning the refreshes off turns nothing else off.
+		assert!(!config.daemon_manual_sync);
 
 		std::fs::remove_dir_all(&dir).ok();
 	}

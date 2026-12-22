@@ -40,7 +40,11 @@ transaction.
   wallet at once.
 - **The daemon** runs in the worker while the page is open: it claims Lightning
   payments the server holds for the wallet, takes in what is sent to it in the
-  ark, follows boards to the chain and refreshes coins in the server's rounds.
+  ark, follows boards to the chain, carries the rounds the wallet joined
+  forward and moves exits on. It refreshes no coin by itself
+  (`daemon_maintenance_refresh` is off): it would join a round for whatever
+  fee the server asks, the coins a watchtower covers among them. A coin is
+  renewed only when the program runs `refresh` or `schedule_refreshes`.
 
 ## Renewal with the page closed
 
@@ -54,7 +58,7 @@ refresh makes one coin, and the server refuses a coin above its largest
 (`max_vtxo_amount`, which `info` shows as `max_vtxo_sat`), so coins that hold
 more in all are split into refreshes that each fit. A coin spent before its refresh runs drops it on the
 server, and the next call schedules one for what replaced it. While a refresh
-is scheduled, `refresh` and the daemon leave that coin to the server, until six
+is scheduled, `refresh` leaves that coin to the server, until six
 blocks past its height. A page calls it when it opens and after each sync,
 after `tower_plan`, with `except` set to that plan's `no_refresh`: a coin a
 Bitcoin ark watchtower covers gets no delegated refresh (see below).
@@ -67,6 +71,72 @@ holder's own Bitcoin address (`m/84'/coin'/0'/0/0`), its offboard fee taken from
 the coin, and lists it under `offboarded`. The BTC is at that address after a
 Bitcoin block, and a wallet that boards by itself boards it again in coins the
 server takes.
+
+## A limit on what a renewal pays
+
+A refresh pays the server's refresh fee and an offboard its offboard fee: the
+wallet takes both from the server's own schedule. `refresh` and
+`schedule_refreshes` run with nobody reading a figure first, and a scheduled
+refresh cannot be taken back, so both take a `fee_limit`, the most the program
+lets the server take:
+
+    "fee_limit": { "bps": 100, "floor_sats": 1000, "cap_sats": 100000 }
+
+A fee of `fee` on coins holding `amount` is within it when
+
+    fee <= min(cap_sats, max(floor_sats, ceil(amount * bps / 10000)))
+
+That is a share of the amount (`bps`, basis points, rounded up to a whole sat
+as the server rounds its own share), never less than `floor_sats` (so a base
+fee on a small coin passes) and never more than `cap_sats`. A fee equal to
+that is paid. All three fields are given, each a positive whole number (a
+number or a digit string), `bps` at most 10000 and `floor_sats` at most
+`cap_sats`. A `fee_limit` that is anything else (null, a field missing,
+misspelt or unknown, zero, a negative, a fraction) is an error before the
+command does anything: it never runs as if no limit had been given. Without
+`fee_limit` there is no limit.
+
+The wallet prices before it commits. A price is the server's schedule on the
+coins as a refresh itself computes it (`RefreshFees::calculate`, each coin as
+far from its expiry as it is at the tip, or at the height a scheduled refresh
+is scheduled for). Pricing derives no key, signs nothing and hands the server
+nothing to act on. What was priced is then made for that fee and not priced
+again, so the fee the limit saw is the fee paid.
+
+- `refresh` prices the refresh of the coins due and refuses it when its fee is
+  over the limit on their total amount.
+- `schedule_refreshes` prices every refresh it would schedule, each on its own
+  coins' amount, before it hands the server any. One over the limit refuses
+  the call and none is scheduled, those within the limit included.
+- A fee the schedule gives no figure for (its sum overflows) is refused the
+  same way.
+- The offboard of an oversized coin, which `refresh` makes first, is held to
+  the same limit on that coin's amount: the server names both its largest coin
+  and its offboard fee. One over the limit is not made, its entry in
+  `offboarded` says so (`error`, and the figures in `refused`), and the call
+  goes on to the coins it can renew.
+
+A refusal is an error a program can act on. In a browser `run` rejects with an
+`Error` whose `message` is the refusal in words and whose `refusal` holds the
+figures (every other failure still rejects with text):
+
+    { "code": "fee_over_limit", "what": "refresh",
+      "fee": "990000", "amount": "1000000", "ceiling": "10000",
+      "limit": { "bps": 100, "floor_sats": "1000", "cap_sats": "100000" },
+      "vtxos": ["…"], "height": null, "offboarded": [] }
+
+`code` is `fee_over_limit`, or `fee_not_priced` with a null `fee`. `what` is
+`refresh`, `scheduled_refresh` (with the `height` it was for) or `offboard`.
+`fee`, `amount` and `ceiling` are sats: what the server asked, on how much, and
+the most the limit allows on that much. `vtxos` are the coins the fee was for.
+`refresh` adds `offboarded`: what that call had offboarded, each within the
+limit, before it came to the refresh. A native program finds the same in the
+error (`fee_limit::FeeRefusal`, by downcast).
+
+The limit's refusal is the program's own and not the server's, so `exit_auto`
+does not count it as the server refusing the wallet. A program that holds its
+renewals after one passes `ark_refused` to `exit_auto` when coins near their
+expiry should leave.
 
 ## Leaving the ark alone
 
@@ -161,8 +231,8 @@ Amounts are whole sats (strings or numbers), hashes and preimages hex.
 | `receive_status` | `hash`, `claim`?, `wait`? | `state` (`paid` with `preimage`, `waiting`, `unknown`) |
 | `receive_fee` | `sats` | `fee`, `net` |
 | `offboard`, `offboard_fee` | `address` (Bitcoin), `sats` or `all` | `txid` / `fee` |
-| `refresh` | | `refreshed` (coins whose refresh is scheduled are left to the server) |
-| `schedule_refreshes` | `except`? (coin ids: `tower_plan`'s `no_refresh`) | `scheduled`: each refresh scheduled now, its `height`, `vtxos` (ids) and `amount` |
+| `refresh` | `fee_limit`? (`bps`, `floor_sats`, `cap_sats`) | `refreshed` (coins whose refresh is scheduled are left to the server), the `amount` and `fee` of what was refreshed, `offboarded`: each oversized coin's `vtxo`, `amount` and its `fee` and `txid`, or its `error` and, when the limit refused it, `refused` |
+| `schedule_refreshes` | `except`? (coin ids: `tower_plan`'s `no_refresh`), `fee_limit`? (`bps`, `floor_sats`, `cap_sats`) | `scheduled`: each refresh scheduled now, its `height`, `vtxos` (ids), `amount` and `fee` |
 | `sync` | | |
 | `catch_up` | | `recovered` (ids), `recovered_sat`, `spent_elsewhere` (ids), `failed` (ids), `complete`, `boards`: each board found on the chain, its `funding` (outpoint), `amount`, `vtxo` and `outcome` (`adopted`, `recovered`, `spent`, `expired`, or why not), or an `error` |
 | `history` | | the wallet's movements |
@@ -189,7 +259,10 @@ A program that links the wallet natively runs the same commands: build with
 the `native` feature, open the wallet with `arca_bark_wasm::open` and call
 `arca_bark_wasm::run`. A program that opens `bark::Wallet` itself calls
 `arca_bark_wasm::exit::attach_funding` on its `OpenWalletArgs` first, so its
-exits can pay their fees. `examples/regtest_drive.rs` does so against the regtest
+exits can pay their fees, and, if it runs the daemon, turns
+`daemon_maintenance_refresh` off in its `Config` as `arca_bark_wasm::open`
+does, so the commands are the only ones to renew a coin.
+`examples/regtest_drive.rs` opens the wallet itself, with no daemon, against the regtest
 ark of `contrib/bitcoin-ark-regtest`, one command a run, the wallet closed
 between runs (`funding_address` answers the phrase's first BIP84 address, to
 fund an exit's fees from, and `board_funding` `{"sats"}` boards from those
