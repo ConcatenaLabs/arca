@@ -271,6 +271,13 @@ async fn the_signers_record() {
 	let e = give([3; 32], f3, out(9_000, 1)).await.unwrap_err();
 	assert!(matches!(e, SignerError::Declined(_)), "{}", e);
 	println!("salt 3: forfeit parts that do not make the output: {}", e);
+	// A forfeit that leaves nearly the whole coin to its fee: refused, not
+	// recorded.
+	let spent = ExplicitOutput::new(asset, 1, f3.script_pubkey());
+	let sig = owner_sig(&a, genesis, &[3; 32], asset, 1_000_000, &[spent.clone()]);
+	let e = client.rebind_forfeit(&xonly(&a), &sig, &[3; 32], server::signer::After::NONE, asset, 1_000_000, &f3, &spent, None).await.unwrap_err();
+	assert!(matches!(e, SignerError::Declined(_)) && e.to_string().contains("uncommitted"), "{}", e);
+	println!("salt 3: a forfeit of 1 atom of 1,000,000: {}", e);
 
 	// Asked only whether it would sign: every check made, nothing recorded.
 	// A message it would sign answers without an error and leaves the salt

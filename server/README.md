@@ -785,7 +785,8 @@ unless the payer sets a lower `maxdelay`; a payer that sets one needs it at
 least the invoice's final lock time and the route's. A payment from
 a leaf of another operator over Lightning is held to half the time to its
 own leaf's timeout, so it pays such an invoice only with a
-`send_timeout_seconds` of about a week or more. A payment from a leaf of this
+`send_timeout_seconds` of about a week or more (a wallet takes ten days at
+most). A payment from a leaf of this
 operator is settled inside it, with no lock time on any channel (below).
 
 The hold plugin holds the payment when it arrives instead of settling it.

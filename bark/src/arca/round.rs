@@ -36,7 +36,7 @@ use arca_covenant::spend::{margin_for, FeeSource};
 use arca_covenant::tree::{LeafSpec, ReserveRule, TreeParams};
 use arca_covenant::accumulator::{AccumulatorRelease, ACCUMULATOR_RECORD_VERSION, ACCUMULATOR_RECORD_VERSION_NO_SWEEP};
 use arca_covenant::{connector_asset, AccumulatorRecord, Batch, BatchKind, Chain, ClockSchedule, CoinRecord, ExplicitOutput, Forfeit,
-	HtlcTerms, Landing, LeafId, LeafPolicy, LeafRecord, MedianTime, OffboardPolicy, OrderLeafTerms, Release, RelativeTime, SpendError,
+	HtlcTerms, Landing, LeafId, LeafPolicy, LeafRecord, MedianTime, OffboardPolicy, OrderLeafTerms, Release, Pair, RelativeTime, SpendError,
 	Template, ValidAccumulatorLeaf, ValidLeaf, WalletPolicy};
 
 use super::chain::{hex, unhex, unhex32};
@@ -175,6 +175,56 @@ pub fn in_free_window(expiry: u32, now: u32) -> bool {
 /// Whether `fee` is at most `ppm` millionths of `value`.
 pub fn fee_within(fee: u64, value: u64, ppm: u64) -> bool {
 	(fee as u128) * 1_000_000 <= (value as u128) * (ppm as u128)
+}
+
+/// The longest refund delay the wallet signs a forfeit under, in seconds:
+/// three days. The delay is the operator's to name, and it is how long the
+/// owner of a coin brought on the chain waits for the refund when the
+/// operator takes the forfeit and never claims it. An operator asks for its
+/// longest exit delay, 48 hours by default.
+pub const MAX_REFUND_SECONDS: u64 = 3 * 86_400;
+
+/// The refund delay the operator's status `st` names for the forfeits.
+fn refund_delay_of(st: &Value) -> Result<RelativeTime, Error> {
+	let units = st["refund_delay_units"].as_u64().unwrap_or(0);
+	let units = u16::try_from(units).map_err(|_| Error::Refused(format!("the operator names a refund delay of {} units for the forfeits, \
+		which no relative lock can hold; nothing is signed", units)))?;
+	RelativeTime::from_units(units).map_err(|e| Error::Parse(e.to_string()))
+}
+
+/// Refuses a refund delay past the wallet's own bound
+/// ([`MAX_REFUND_SECONDS`]).
+fn check_refund_delay(refund: RelativeTime) -> Result<(), Error> {
+	if refund.seconds() > MAX_REFUND_SECONDS {
+		return Err(Error::Refused(format!("the operator names a refund delay of {} s for the forfeits; the wallet signs none under more \
+			than {} s", refund.seconds(), MAX_REFUND_SECONDS)));
+	}
+	Ok(())
+}
+
+/// The wallet leaves no more than a coin's value over this uncommitted in its
+/// forfeit, whatever the fee: a quarter. A forfeit's fee does not shrink with
+/// its coin, so a small coin's takes more of it than the hundredth a
+/// transfer's margins are held to.
+const FORFEIT_MARGIN_SHARE: u64 = 4;
+
+/// The most atoms the wallet leaves uncommitted in the forfeit of a coin:
+/// what `leaf`, holding `held`, needs for a forfeit of the size it is, at
+/// `floor`, the relay floor of the wallet's own node in the coin's asset now
+/// ([`super::chain::Chain::floor_per_kvb`]), times the multiple every
+/// pre-signed spend leaves, and a third over for a rate the operator's node
+/// and the wallet's do not hold alike; one atom where the wallet's node does
+/// not take the asset for fees. Whatever that fee, no more than one part in
+/// [`FORFEIT_MARGIN_SHARE`] of the coin. Nothing the operator says enters it:
+/// the margin goes to whoever broadcasts the forfeit, and the operator holds
+/// it whole.
+fn forfeit_margin_most(leaf: LeafPolicy, held: (AssetId, u64), id: LeafId, refund: RelativeTime, floor: Option<u64>) -> Result<u64, SpendError> {
+	let Some(floor) = floor else { return Ok(1) };
+	let sig = super::pay::dummy_sig();
+	let sized = Forfeit::new(leaf, held, id, [0; 32], connector_asset(Txid::all_zeros(), 0), refund, 1)?
+		.tx(OutPoint::default(), &Pair { operator: sig, owner: sig }, &FeeSource::Reserve)?;
+	let needed = margin_for(sized.tx.vsize(), floor, MARGIN_MULTIPLE);
+	Ok(needed.saturating_add(needed.div_ceil(3)).max(1).min(held.1 / FORFEIT_MARGIN_SHARE))
 }
 
 fn ppm_of(fee: u64, value: u64) -> u64 {
@@ -2462,7 +2512,10 @@ impl Wallet {
 		}
 		// Every forfeit's refund must run out before the new leaves' exit
 		// deadline, or withholding the preimage strands the owner.
-		let refund = RelativeTime::from_units(st["refund_delay_units"].as_u64().unwrap_or(0) as u16).map_err(|e| Error::Parse(e.to_string()))?;
+		let refund = refund_delay_of(st)?;
+		if !forfeited {
+			check_refund_delay(refund)?;
+		}
 		if !news.is_empty() {
 			let deadline = news.iter().map(|(_, r, _)| r.first_expiry()).min().unwrap_or(0)
 				.saturating_sub(WalletPolicy::EXIT_DEADLINE);
@@ -2475,6 +2528,11 @@ impl Wallet {
 		// on the chain, that coin's exit delay, and the forfeit's refund delay.
 		// Otherwise the operator could reclaim the output and claim the
 		// forfeit too.
+		// What the reclaim leaves past that is how long after its round's
+		// block the wallet can wait for the preimage before it must take the
+		// coins on the chain ([`Self::offboard_waits`]); signed later than
+		// that, a forfeit would leave no time for it.
+		let mut slack = u64::MAX;
 		if !offboards.is_empty() {
 			let mut longest = 0u64;
 			for l in given {
@@ -2485,6 +2543,19 @@ impl Wallet {
 				let need = longest + refund.seconds() + OFFBOARD_UNROLL_SECONDS;
 				if p.reclaim_delay.seconds() < need {
 					return Err(Error::Refused(format!("the operator may reclaim the offboard {} s after its round, and the wallet needs at 						least {} s (a day to bring the coin it gives up on the chain, its exit delay of {} s and the forfeit's refund delay of 						{} s) before a reclaim cannot take the output from under it", p.reclaim_delay.seconds(), need, longest, refund.seconds())));
+				}
+				slack = slack.min(p.reclaim_delay.seconds() - need);
+			}
+			// Read from the wallet's own node, whether or not the status
+			// serves the round as one not broadcast yet: a round in a block
+			// runs its reclaim's delay whatever the operator says of it.
+			if !forfeited {
+				if let Some(t) = self.chain.coin_time(&round_txid)? {
+					if now.to_consensus_u32() as u64 > t as u64 + slack {
+						return Err(Error::Refused(format!("the operator's reclaim of the offboard opens too soon now: {} s of its delay have \
+							run since round {}, and the wallet signs no forfeit for it past {} s, which leaves no time to bring the coin \
+							back on the chain should the preimage not come", now.to_consensus_u32().saturating_sub(t), round_txid, slack)));
+					}
 				}
 			}
 		}
@@ -2506,18 +2577,18 @@ impl Wallet {
 			if new.is_none() && offboard.is_none() {
 				return Err(Error::Refused(format!("the participation has no new leaf and no offboard in the asset of coin {}", l)));
 			}
-			// The margin is the fee of a forfeit someone broadcasts: a few
-			// times the floor, or one atom where the operator's node does not
-			// take the asset for fees, priced from the floor the operator
-			// publishes, as a transfer's margins are, whatever the wallet's
-			// own node makes of the asset. More is value handed to the
-			// broadcaster.
-			let ceiling = match self.margins(&info, old.asset)?.floor {
-				Some(f) => margin_for(1000, f, MARGIN_MULTIPLE),
-				None => 1,
-			};
-			if margin > ceiling {
-				return Err(Error::Refused(format!("the forfeit of {} would leave {} atoms uncommitted; the wallet leaves at most {}", l, margin, ceiling)));
+			// The margin is the fee of a forfeit someone broadcasts, and more
+			// is value handed to the broadcaster: the operator names it, and
+			// the wallet bounds it by its own node's floor and by the coin's
+			// value, never by the floor the operator publishes. A forfeit
+			// signed before is the one signed again below, margin and all.
+			if !forfeited {
+				let ceiling = forfeit_margin_most(old.leaf, (old.asset, old.value), old.id, refund, self.chain.floor_per_kvb(old.asset)?)
+					.map_err(|e| Error::Refused(format!("the forfeit of {}: {}", l, e)))?;
+				if margin > ceiling {
+					return Err(Error::Refused(format!("the forfeit of {} would leave {} atoms uncommitted; the wallet leaves at most {}", l,
+						margin, ceiling)));
+				}
 			}
 			// Against the new leaf of the coin's asset, or its offboard: one
 			// unlock hash opens both.
@@ -2622,6 +2693,13 @@ impl Wallet {
 				"vout": vout, "asset": p.destination.asset.to_string(), "value": p.destination.value.to_string(),
 				"script": hex(p.destination.script_pubkey.as_bytes()), "reclaim_units": p.reclaim_delay.units(),
 			})).collect::<Vec<_>>());
+			// When the wallet must have the preimage or take the coins home
+			// ([`Self::offboard_waits`]), from when its forfeits first left
+			// for this round: handed over again, they move no date.
+			let first = self.store.participation_news(pid)?.and_then(|n| serde_json::from_str::<Value>(&n).ok())
+				.filter(|n| n["round"] == news_json["round"]).and_then(|n| n["offboard_handed_at"].as_u64());
+			news_json["offboard_handed_at"] = json!(first.unwrap_or(now.to_consensus_u32() as u64));
+			news_json["offboard_slack"] = json!(slack);
 		}
 		let from_height = match &finality {
 			Some(f) => f.height().unwrap_or(0).saturating_sub(100),
@@ -3593,7 +3671,7 @@ impl Wallet {
 	/// and an input of it spent by another transaction that is final. Its
 	/// connector asset is then not issued, so no claim of the forfeit can be
 	/// made while that stands.
-	fn round_gone(&self, f: &ForfeitRow) -> Result<bool, Error> {
+	pub(crate) fn round_gone(&self, f: &ForfeitRow) -> Result<bool, Error> {
 		let Some(raw) = self.store.tx(&f.round)? else { return Ok(false) };
 		let round: Transaction = elements::encode::deserialize(&raw).map_err(|e| Error::Store(e.to_string()))?;
 		self.chain.gone(&round)
@@ -3954,6 +4032,41 @@ mod tests {
 		assert_eq!(parts.iter().filter(|p| p.0 == a).map(|p| p.1).sum::<u64>(), per[&a].0, "every coin given up once");
 		// A channel leaf is one participation, whatever it gives up.
 		assert_eq!(participation_parts(&per, &assets, &coins, true).len(), 2);
+	}
+
+	#[test]
+	fn a_forfeits_margin_is_bounded_by_the_wallets_own_floor_and_the_coins_value() {
+		let key = |b: u8| elements::secp256k1_zkp::Keypair::from_seckey_slice(&elements::secp256k1_zkp::Secp256k1::new(), &[b; 32])
+			.unwrap().x_only_public_key().0;
+		let units = |u: u16| RelativeTime::from_units(u).unwrap();
+		let asset = AssetId::from_slice(&[1; 32]).unwrap();
+		let leaf = arca_covenant::BoardRecord { template: Template::Board1, owner: key(3), owner_nonce: [4; 32], operator_nonce: [5; 32],
+			exit_delay: units(254), asset, value: 1_000_000, chain: Chain::new(elements::BlockHash::all_zeros()), operator: key(6), landing: None }.leaf();
+		let most = |value: u64, floor| forfeit_margin_most(leaf, (asset, value), LeafId([7; 32]), units(270), floor).unwrap();
+		// The operator's price of the same forfeit at the same floor passes,
+		// with a third over it and no more.
+		let sig = super::super::pay::dummy_sig();
+		let vsize = Forfeit::new(leaf, (asset, 1_000_000), LeafId([7; 32]), [0; 32], connector_asset(Txid::all_zeros(), 0), units(270), 1).unwrap()
+			.tx(OutPoint::default(), &Pair { operator: sig, owner: sig }, &FeeSource::Reserve).unwrap().tx.vsize();
+		let asked = margin_for(vsize, 1_000, MARGIN_MULTIPLE);
+		assert_eq!(most(1_000_000, Some(1_000)), asked + asked.div_ceil(3));
+		// The fee does not shrink with the coin: a small one's forfeit passes
+		// at the same price, above a hundredth of it.
+		assert_eq!(most(41_000, Some(1_000)), most(1_000_000, Some(1_000)));
+		assert!(!fee_within(asked, 41_000, DEFAULT_MAX_FEE_PPM) && asked <= most(41_000, Some(1_000)));
+		// Never past a quarter of the coin, whatever the floor.
+		assert_eq!(most(1_000_000, Some(250_000)), 250_000);
+		assert_eq!(most(1_000_000, Some(u64::MAX)), 250_000);
+		assert_eq!(most(41_000, Some(u64::MAX)), 10_250);
+		// So never the coin but an atom, however small it is.
+		for value in (2..100).chain([1_000, 41_000, u64::MAX]) {
+			for floor in [0, 1, 1_000, u64::MAX] {
+				assert!(most(value, Some(floor)) < value - 1, "{} at {}", value, floor);
+			}
+		}
+		// One atom where the node takes no fee in the asset.
+		assert_eq!(most(1_000_000, None), 1);
+		assert_eq!(most(50, None), 1);
 	}
 
 	#[test]

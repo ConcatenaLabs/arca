@@ -2164,6 +2164,8 @@ impl Wallet {
 	/// The exit steps whose date has come, asking nothing of the operator
 	/// (D67): every leaf received over Lightning whose claim has had no
 	/// co-signed answer by its home date taken home by its claim
+	/// and every coin given up for an offboard whose preimage has not come by
+	/// the last date that leaves its way back whole
 	/// ([`Self::home_received`]), then every exit under way moved on
 	/// ([`Self::progress_exits`]): an unroll broadcast again, a claim made
 	/// once its delay has run, a claim broadcast again until it is mined,
@@ -2174,7 +2176,7 @@ impl Wallet {
 	/// asked, so a refresh or payment it completes in the same `sync` keeps
 	/// it. Returns the coins taken home and the exits moved on.
 	fn exit_steps(&mut self) -> (Vec<Value>, Vec<Value>) {
-		let home = self.home_received().map(|h| h.into_iter().filter(|v| !v["exit"].is_null()).collect())
+		let home = self.home_received().map(|h| h.into_iter().filter(|v| !v["exit"].is_null() || v["participation"].is_string()).collect())
 			.unwrap_or_else(|e| vec![json!({"error": e.to_string()})]);
 		let exits = self.progress_exits().unwrap_or_else(|e| vec![json!({"error": e.to_string()})]);
 		if let Ok(now) = self.now() {
@@ -2184,7 +2186,8 @@ impl Wallet {
 	}
 
 	/// Whether an exit step's date came after median time `since` and by
-	/// `now`: a received leaf's home date, an exit's claim once its delay has
+	/// `now`: a received leaf's home date, the last date for a coin given up
+	/// for an offboard whose preimage has not come, an exit's claim once its delay has
 	/// run, or, two blocks after `since`, an unroll not yet in a block or a
 	/// claim not yet mined. Asks nothing of the operator.
 	fn exit_date_between(&self, since: u32, now: u32) -> Result<bool, Error> {
@@ -2193,6 +2196,9 @@ impl Wallet {
 			if came(at) {
 				return Ok(true);
 			}
+		}
+		if self.offboard_waits().unwrap_or_default().iter().any(|w| !w.coins.is_empty() && w.by.is_some_and(came)) {
+			return Ok(true);
 		}
 		for c in self.store.coins_in("exiting")? {
 			let Some((state, j, _)) = self.store.exit(&c.leaf_id)? else { continue };

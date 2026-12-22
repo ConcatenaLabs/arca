@@ -126,7 +126,8 @@
 //! reassignment, a fill of a resting order), or a **forfeit** (a leaf given
 //! up in a round). A forfeit is a rebind request that names the forfeit's
 //! parts (`forfeit`), from which the signer rebuilds the forfeit output and
-//! checks it is the one output committed to, and its entry names the round's
+//! checks it is the one output committed to, holding all of the coin but a
+//! fee ([`check_forfeit_output`]), and its entry names the round's
 //! connector asset `M`. A message is refused (`already_signed`) when any
 //! entry under the salt, whatever its owner and kind, carries another
 //! message, whatever the database says: a second forfeit for a later round as
@@ -307,6 +308,26 @@ impl WireState {
 	pub fn to_state(&self) -> Result<arca_covenant::State, String> {
 		Ok(arca_covenant::State { number: parse_amount(&self.number)?, owner: parse_amount(&self.owner)?,
 			operator: parse_amount(&self.operator)?, folded: parse_amount(&self.folded)? })
+	}
+}
+
+/// The atoms a forfeit may leave uncommitted whatever its coin holds
+/// ([`check_forfeit_output`]).
+pub const FORFEIT_MARGIN_ATOMS: u64 = 10_000;
+
+/// Refuses a forfeit whose output holds much less than the coin it gives up.
+/// What it leaves uncommitted goes to whoever broadcasts it, so past the fee
+/// it needs it is the coin's value given away. A wallet bounds it by the fee
+/// at its own node's floor; the signer, which reads no fee rate, takes no
+/// more than a hundredth of the coin or [`FORFEIT_MARGIN_ATOMS`], the larger,
+/// whatever the server asks.
+pub fn check_forfeit_output(value_in: u64, value_out: u64) -> Result<(), String> {
+	let most = FORFEIT_MARGIN_ATOMS.max(value_in / 100);
+	match value_in.checked_sub(value_out) {
+		Some(margin) if margin > 0 && margin <= most => Ok(()),
+		Some(0) | None => Err(format!("a forfeit's output holds {} of a coin of {}: it must hold less than the coin", value_out, value_in)),
+		Some(margin) => Err(format!("the forfeit leaves {} of a coin of {} uncommitted; the signer signs one that leaves at most {}",
+			margin, value_in, most)),
 	}
 }
 
@@ -2543,5 +2564,22 @@ impl SignerClient {
 		let r = self.ask(&Request::AccumulatorExit { root: hex(root), record: hex(record), time: t.to_consensus_u32() }).await?;
 		let s = r.signature.ok_or_else(|| SignerError::Answer("no signature".into()))?;
 		Signature::from_slice(&unhex(&s).map_err(SignerError::Answer)?).map_err(|e| SignerError::Answer(e.to_string()))
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_forfeit_that_gives_the_coin_away_to_its_fee_is_not_signed() {
+		// The margins a server prices: an atom, a few hundred, a thousand of a small coin.
+		for (value, out) in [(1_000_000, 999_999), (1_000_000, 999_300), (10_000, 9_000), (5_000, 1), (50_000_000, 49_500_000)] {
+			check_forfeit_output(value, out).unwrap();
+		}
+		for (value, out) in [(1_000_000, 1), (1_000_000, 989_999), (50_000_000, 49_499_999), (1_000_000, 1_000_000), (10, 11), (u64::MAX, 0)] {
+			let e = check_forfeit_output(value, out).unwrap_err();
+			assert!(e.contains("a coin of"), "{}", e);
+		}
 	}
 }

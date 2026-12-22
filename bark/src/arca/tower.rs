@@ -78,6 +78,21 @@
 //! the operator's); the payer's an hour past the timeout while the lock is
 //! open. It brings the leaf as for any coin and broadcasts the ending.
 //!
+//! **Offboards** ([`super::offboard`]). A coin given up for an offboard whose
+//! preimage has not come must start home before the operator's reclaim of the
+//! offboard's output is closer than its way back. No event on the chain calls
+//! for it, so its holder deposits it in the clear, with the round's outputs
+//! that pay the offboard and how long after the round's block to wait
+//! (`{"genesis_hash", "record", "bases", "offboard": {"round", "vouts",
+//! "unlock_hash", "slack_seconds"}}`), with each watchtower whose `info` says
+//! `offboards`. From that date, unless one of the outputs was unlocked, the
+//! watchtower brings the coin on the chain, where the operator must answer it
+//! with its forfeit. It cannot do more: the forfeit's refund is its holder's
+//! to sign. A board's coin needs its holder's key to leave the board, and is
+//! not deposited. The deposit is withdrawn once the offboard is over: its
+//! preimage in hand, its coins exited or their holder's again, or its round
+//! unable to return.
+//!
 //! A deposit cannot move a coin anywhere else: its signatures authorise the
 //! unroll of the coin's own nodes into their pinned children, its preimage
 //! opens the entry into the coin's own leaf, and the pairs a coin paid out of
@@ -94,7 +109,7 @@ use std::str::FromStr;
 use elements::hashes::{sha256, Hash, HashEngine};
 use elements::secp256k1_zkp::schnorr::Signature;
 use elements::secp256k1_zkp::XOnlyPublicKey;
-use elements::{AssetId, OutPoint, Script, Transaction};
+use elements::{AssetId, OutPoint, Script, Transaction, Txid};
 use serde_json::{json, Value};
 
 use arca_covenant::sign::verify_digest;
@@ -150,6 +165,19 @@ const DONE: &[&str] = &["spent", "exited", "lost"];
 /// A deposit's id: the SHA256 of its coin record's binary form.
 pub fn deposit_id(record: &[u8]) -> [u8; 32] {
 	sha256::Hash::hash(record).to_byte_array()
+}
+
+/// The store's prefix, before the coin's leaf id, of the deposits of coins
+/// given up for an offboard: a coin's other deposit is apart.
+const OFFBOARD_KEY: &str = "offboard:";
+
+/// The most outputs of a round an offboard's deposit names.
+const MAX_OFFBOARD_VOUTS: usize = 64;
+
+/// The id of the deposit of coin record `record` (binary form) given up for
+/// an offboard.
+fn offboard_deposit_id(record: &[u8]) -> [u8; 32] {
+	deposit_id(&[record, b"/offboard/"].concat())
 }
 
 /// What a coin's owner key signs to withdraw its deposit `deposit` from a
@@ -477,8 +505,9 @@ impl Wallet {
 	/// `info`: it watches this chain, for this wallet's operator (a sealed
 	/// deposit cannot be checked when it is taken, so one sent to a
 	/// watchtower of another operator would be refused only once it must
-	/// act), and takes sealed deposits. `Err` says why not.
-	fn tower_usable(&self, url: &str) -> Result<(), String> {
+	/// act), and takes sealed deposits. Answers that `info`; `Err` says why
+	/// not.
+	fn tower_usable(&self, url: &str) -> Result<Value, String> {
 		let info = ServerClient::new(url).and_then(|c| c.get("info")).map_err(|e| format!("its info does not answer: {}", e))?;
 		if info["watchtower"] != json!(true) {
 			return Err("it is not a watchtower".into());
@@ -492,7 +521,7 @@ impl Wallet {
 		if info["sealed"].as_u64().unwrap_or(0) < 1 {
 			return Err("it takes no sealed deposit".into());
 		}
-		Ok(())
+		Ok(info)
 	}
 
 	/// The deposit of the coin `row`: its record, with the authorisations of
@@ -578,6 +607,7 @@ impl Wallet {
 		// Each lock held open has its deposit built or refreshed first: its
 		// endings are signed over where its leaf comes on the chain now.
 		let mut out = if named.is_empty() { vec![] } else { self.refresh_lock_deposits()? };
+		out.extend(self.progress_offboard_deposits(&named).unwrap_or_else(|e| vec![json!({"error": e.to_string()})]));
 		// Each watchtower's info is read once a sync, and only when a coin
 		// has a deposit still to send it; one that cannot hold the wallet's
 		// deposits is passed over, saying why.
@@ -590,7 +620,7 @@ impl Wallet {
 			}
 			for t in named.iter().filter(|t| wanted.contains(*t)) {
 				match self.tower_usable(t) {
-					Ok(()) => towers.push(t.clone()),
+					Ok(_) => towers.push(t.clone()),
 					Err(why) => out.push(json!({"watchtower": t, "passed_over": why})),
 				}
 			}
@@ -663,6 +693,9 @@ impl Wallet {
 		let mut withdrawals: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
 		let mut leaves: Vec<String> = vec![];
 		for (leaf, id) in self.store.deposits()? {
+			if leaf.starts_with(OFFBOARD_KEY) {
+				continue;
+			}
 			let row = self.store.coin(&leaf)?;
 			if row.as_ref().is_some_and(|r| !DONE.contains(&r.state.as_str())) {
 				continue;
@@ -720,6 +753,81 @@ impl Wallet {
 		// with every coin ([`DEPOSITS_OWED`]).
 		if out.iter().all(|v| v["error"].is_null() && v["passed_over"].is_null()) {
 			self.store.delete_meta(DEPOSITS_OWED)?;
+		}
+		Ok(out)
+	}
+
+	/// Each coin given up for an offboard whose preimage the wallet waits for
+	/// ([`Self::offboard_waits`]) deposited, in the clear, with each of the
+	/// watchtowers `named` that takes such deposits, once; the deposit of one
+	/// whose offboard is over withdrawn, which the operator's calling its
+	/// participation void or expired does not make it. The record goes with the
+	/// authorisations the wallet keeps with it, good at once.
+	fn progress_offboard_deposits(&mut self, named: &[String]) -> Result<Vec<Value>, Error> {
+		let mut out = vec![];
+		let mut open = BTreeSet::new();
+		let mut infos: BTreeMap<String, bool> = BTreeMap::new();
+		for w in self.offboard_waits()? {
+			open.extend(w.given.iter().map(|l| format!("{}{}", OFFBOARD_KEY, l)));
+			for leaf in &w.coins {
+				let Some(row) = self.store.coin(leaf)? else { continue };
+				let record = Self::record_of(&row)?;
+				if matches!(record, CoinRecord::Board(_)) {
+					continue;
+				}
+				let key = format!("{}{}", OFFBOARD_KEY, leaf);
+				let bases = self.accepted_bases(&record)?;
+				let body = json!({"genesis_hash": self.genesis.genesis_hash().to_string(), "record": hex(&row.record),
+					"bases": bases.iter().map(|t| hex(&elements::encode::serialize(t))).collect::<Vec<_>>(),
+					"offboard": {"round": w.round.to_string(), "vouts": w.vouts, "unlock_hash": hex(&w.unlock_hash), "slack_seconds": w.slack}});
+				// Another round of the participation: the deposit says so.
+				if self.store.deposit(&key)?.is_none_or(|(_, b)| b != body.to_string()) {
+					self.store.put_deposit(&key, &hex(&offboard_deposit_id(&row.record)), &body.to_string())?;
+					self.store.delete_deposit_sent_all(&key)?;
+				}
+				let sent = self.store.deposit_sent_to(&key)?;
+				for t in named.iter().filter(|t| !sent.contains(t)) {
+					let takes = *infos.entry(t.clone())
+						.or_insert_with(|| self.tower_usable(t).is_ok_and(|i| i["offboards"].as_u64().unwrap_or(0) >= 1));
+					if !takes {
+						continue;
+					}
+					match self.tower_calls(t, "deposit", std::slice::from_ref(&body)).remove(0) {
+						Ok(a) => {
+							self.store.put_deposit_sent(&key, t)?;
+							out.push(json!({"leaf_id": leaf, "watchtower": t, "deposited": a["deposit"], "offboard": w.participation}));
+						},
+						Err(e) => out.push(json!({"leaf_id": leaf, "watchtower": t, "error": e.to_string()})),
+					}
+				}
+			}
+		}
+		for (key, id) in self.store.deposits()? {
+			let Some(leaf) = key.strip_prefix(OFFBOARD_KEY).filter(|_| !open.contains(&key)) else { continue };
+			let mut left = false;
+			if let Some(row) = self.store.coin(leaf)? {
+				let owner_key = self.coin_key(&row.owner_nonce)?;
+				let owner = owner_key.x_only_public_key().0;
+				let sig = sign(&owner_key, &withdraw_digest(&self.genesis, &owner, &unhex32(&id)?));
+				let body = json!({"deposit": id, "owner": owner.to_string(), "signature": hex(sig.as_ref())});
+				for t in self.store.deposit_sent_to(&key)? {
+					match self.tower_calls(&t, "withdraw", std::slice::from_ref(&body)).remove(0) {
+						Ok(_) | Err(Error::Server { .. }) => {
+							self.store.delete_deposit_sent(&key, &t)?;
+							out.push(json!({"leaf_id": leaf, "watchtower": t, "withdrawn": id}));
+						},
+						Err(e) => {
+							left = true;
+							out.push(json!({"leaf_id": leaf, "watchtower": t, "error": e.to_string()}));
+						},
+					}
+				}
+			} else {
+				self.store.delete_deposit_sent_all(&key)?;
+			}
+			if !left {
+				self.store.delete_deposit(&key)?;
+			}
 		}
 		Ok(out)
 	}
@@ -854,6 +962,9 @@ impl Wallet {
 		if !body["lock"].is_null() {
 			return self.tower_deposit_lock(body);
 		}
+		if !body["offboard"].is_null() {
+			return self.tower_deposit_offboard(body);
+		}
 		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
 		let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(format!("invalid_record: {}", e)))?;
 		let mut sch = vec![];
@@ -872,6 +983,36 @@ impl Wallet {
 		let bases_text = json!(body["bases"]).to_string();
 		self.store.tower_put(&id, &owner.to_string(), &coin.id.to_string(), &bytes, &bases_text)?;
 		Ok(json!({"deposit": id, "leaf_id": coin.id.to_string(), "state": "held"}))
+	}
+
+	/// Takes the deposit of a coin given up for an offboard
+	/// (`{"genesis_hash", "record", "bases", "offboard": {"round", "vouts",
+	/// "unlock_hash", "slack_seconds"}}`): the coin checked as a plain
+	/// deposit's, and when to bring it on the chain ([`Self::tower_offboard_one`]).
+	fn tower_deposit_offboard(&mut self, body: &Value) -> Result<Value, Error> {
+		let bad = |w: &str| Error::Refused(format!("invalid_record: {}", w));
+		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
+		let record = CoinRecord::from_bytes(&bytes).map_err(|e| bad(&e.to_string()))?;
+		if matches!(record, CoinRecord::Board(_)) {
+			return Err(bad("a board's coin leaves its board only by its owner's signature"));
+		}
+		let (owner, _) = record.owner().ok_or_else(|| bad("the record names no owner"))?;
+		let bases = txs_of(&body["bases"])?;
+		let coin = self.tower_coin(&record, &bases).map_err(|e| bad(&e.to_string()))?;
+		let off = &body["offboard"];
+		let round = Txid::from_str(off["round"].as_str().unwrap_or("")).map_err(|_| bad("the offboard's round"))?;
+		let vouts = off["vouts"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|v| u32::try_from(v).ok())).collect::<Vec<_>>())
+			.filter(|v| !v.is_empty() && v.len() <= MAX_OFFBOARD_VOUTS && Some(v.len()) == off["vouts"].as_array().map(Vec::len))
+			.ok_or_else(|| bad(&format!("1 to {} outputs of the offboard's round", MAX_OFFBOARD_VOUTS)))?;
+		let unlock_hash = unhex32(off["unlock_hash"].as_str().unwrap_or("")).map_err(|_| bad("the offboard's unlock hash"))?;
+		let slack = off["slack_seconds"].as_u64().and_then(|s| u32::try_from(s).ok()).ok_or_else(|| bad("the offboard's slack"))?;
+		if self.store.tower_count()? >= MAX_DEPOSITS {
+			return Err(Error::Refused("request_too_large: the watchtower holds as many deposits as it takes".into()));
+		}
+		let id = hex(&offboard_deposit_id(&bytes));
+		let kept = json!({"offboard": {"round": round.to_string(), "vouts": vouts, "unlock_hash": hex(&unlock_hash), "slack_seconds": slack}});
+		self.store.tower_put_lock(&id, &owner.to_string(), &coin.id.to_string(), &bytes, &json!(body["bases"]).to_string(), "", &kept.to_string())?;
+		Ok(json!({"deposit": id, "leaf_id": coin.id.to_string(), "state": "held", "offboard": round.to_string()}))
 	}
 
 	/// Takes a sealed deposit (`{"genesis_hash", "sealed": {"v", "salt",
@@ -1127,6 +1268,11 @@ impl Wallet {
 			let mut v = json!({"deposit": r.id, "leaf_id": r.leaf_id, "owner": r.owner, "state": r.state,
 				"note": r.note, "broadcast": serde_json::from_str::<Value>(&r.txs).unwrap_or(Value::Null)});
 			if let Some(l) = self.store.tower_lock(&r.id)?.and_then(|l| serde_json::from_str::<Value>(&l).ok()) {
+				if !l["offboard"].is_null() {
+					v["offboard"] = l["offboard"].clone();
+					out.push(v);
+					continue;
+				}
 				v["lock"] = json!({"role": l["role"], "payment_hash": l["payment_hash"], "act_from": l["act_from"],
 					"endings": l["endings"].as_array().map_or(0, |e| e.len()), "preimage_known": l["preimage"].is_string(), "ending": l["ending"]});
 			}
@@ -1161,7 +1307,8 @@ impl Wallet {
 	}
 
 	/// One pass over the deposits: each coin a batch it rests on has
-	/// released brought on the chain, as far as the chain allows now. What it
+	/// released, or an offboard's preimage was not given for in time,
+	/// brought on the chain, as far as the chain allows now. What it
 	/// did, a line a deposit it acted on or found changed.
 	pub fn tower_pass(&mut self) -> Result<Value, Error> {
 		let mut memo = BTreeMap::new();
@@ -1177,7 +1324,8 @@ impl Wallet {
 			}
 			let r = match lock {
 				Some(l) => serde_json::from_str::<Value>(&l).map_err(|e| Error::Store(e.to_string()))
-					.and_then(|mut l| self.tower_lock_one(&row, &mut l)),
+					.and_then(|mut l| if l["offboard"].is_null() { self.tower_lock_one(&row, &mut l) }
+						else { self.tower_offboard_one(&row, &l["offboard"]) }),
 				None => self.tower_one(&row, &mut memo),
 			};
 			match r {
@@ -1211,8 +1359,8 @@ impl Wallet {
 		let coin = self.tower_coin(&record, &bases)?;
 		let mut path = vec![];
 		Self::path_outputs(&coin, &mut path);
-		let here = Here { outputs: path.clone(), at: self.chain.locate(&path)? };
-		let leaf = coin.output().txout();
+		let at = self.chain.locate(&path)?;
+		let here = Here { outputs: path, at };
 		let seen = if released { vec![] } else {
 			let seen = self.lineage_seen(&coin, &here)?;
 			if seen.is_empty() && here.at(&coin.output()).is_none() {
@@ -1220,7 +1368,21 @@ impl Wallet {
 			}
 			seen
 		};
-		if let Some(at) = path.iter().zip(&here.at).find(|(o, _)| **o == leaf).and_then(|(_, a)| *a) {
+		let why = if seen.is_empty() {
+			"its batch is released".to_string()
+		} else {
+			format!("a sender up its lineage took an earlier coin on the chain ({})", seen.join("; "))
+		};
+		self.tower_bring(row, &coin, &here, &why)
+	}
+
+	/// Brings `row`'s coin on the chain because of `why`, from the lowest
+	/// output of its path the chain holds unspent (`here`): its missing steps
+	/// broadcast, or its state said once its leaf is in a block or nothing of
+	/// its path is left.
+	fn tower_bring(&mut self, row: &super::store::TowerRow, coin: &arca_covenant::ValidCoin, here: &Here, why: &str) -> Result<Option<Value>, Error> {
+		let leaf = coin.output().txout();
+		if let Some(at) = here.outputs.iter().zip(&here.at).find(|(o, _)| **o == leaf).and_then(|(_, a)| *a) {
 			if self.chain.finality(&at.txid)?.in_chain() {
 				let note = format!("its leaf is on the chain at {}, its owner's", at);
 				self.store.tower_set(&row.id, "on_chain", &note, None)?;
@@ -1239,7 +1401,7 @@ impl Wallet {
 		let mut payer = Payer::new(None);
 		payer.moved = Some(coin.asset);
 		let mut built = vec![];
-		let at = self.bring(&coin, &mut payer, &mut built, &here)?;
+		let at = self.bring(coin, &mut payer, &mut built, here)?;
 		let mut steps = vec![];
 		for u in &built {
 			let txid = self.chain.broadcast(&u.tx)?;
@@ -1251,13 +1413,42 @@ impl Wallet {
 		}
 		let mut all: Vec<Value> = serde_json::from_str::<Value>(&row.txs).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
 		all.extend(steps.iter().cloned());
-		let note = if seen.is_empty() {
-			format!("its batch is released: its path broadcast, its leaf at {}", at)
-		} else {
-			format!("a sender up its lineage took an earlier coin on the chain ({}): its path broadcast, its leaf at {}", seen.join("; "), at)
-		};
+		let note = format!("{}: its path broadcast, its leaf at {}", why, at);
 		self.store.tower_set(&row.id, "brought", &note, Some(&Value::Array(all).to_string()))?;
 		Ok(Some(json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": "brought", "leaf": at.to_string(), "broadcast": steps, "note": note})))
+	}
+
+	/// One pass over the deposit `row` of a coin given up for the offboard
+	/// `off` (its terms, [`Self::tower_deposit_offboard`]): nothing until its
+	/// round has been in a block for the slack its holder counted, by the
+	/// median time the operator's reclaim counts from. From then on the coin
+	/// is brought on the chain, unless an output of the offboard was unlocked:
+	/// the preimage is out then, and the coin rightly the operator's.
+	fn tower_offboard_one(&mut self, row: &super::store::TowerRow, off: &Value) -> Result<Option<Value>, Error> {
+		if !matches!(row.state.as_str(), "held" | "brought" | "gone") {
+			return Ok(None);
+		}
+		if row.state == "held" {
+			let round = Txid::from_str(off["round"].as_str().unwrap_or("")).map_err(|e| Error::Store(e.to_string()))?;
+			let Some(from) = self.chain.coin_time(&round)? else { return Ok(None) };
+			if (self.now()?.to_consensus_u32() as u64) < from as u64 + off["slack_seconds"].as_u64().unwrap_or(0) {
+				return Ok(None);
+			}
+			let vouts: Vec<u32> = off["vouts"].as_array().into_iter().flatten().filter_map(|v| v.as_u64()).map(|v| v as u32).collect();
+			let unlock_hash = unhex32(off["unlock_hash"].as_str().unwrap_or(""))?;
+			if self.unlocked_with(&round, &vouts, &unlock_hash)?.is_some() {
+				let note = "its offboard is unlocked on the chain: nothing to do";
+				self.store.tower_set(&row.id, "ended", note, None)?;
+				return Ok(Some(json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": "ended", "note": note})));
+			}
+		}
+		let record = CoinRecord::from_bytes(&row.record).map_err(|e| Error::Store(e.to_string()))?;
+		let bases = txs_of(&serde_json::from_str::<Value>(&row.bases).map_err(|e| Error::Store(e.to_string()))?)?;
+		let coin = self.tower_coin(&record, &bases)?;
+		let mut path = vec![];
+		Self::path_outputs(&coin, &mut path);
+		let at = self.chain.locate(&path)?;
+		self.tower_bring(row, &coin, &Here { outputs: path, at }, "the preimage of the offboard it was given up for has not come")
 	}
 
 	/// Whether an output `record` descends from (a batch output or a board,
@@ -1306,7 +1497,7 @@ impl Wallet {
 	/// watches for, and how many deposits it holds.
 	pub fn tower_info(&self) -> Result<Value, Error> {
 		Ok(json!({"watchtower": true, "genesis_hash": self.genesis.genesis_hash().to_string(), "operator": self.operator.to_string(),
-			"deposits": self.store.tower_count()?, "sealed": 1}))
+			"deposits": self.store.tower_count()?, "sealed": 1, "offboards": 1}))
 	}
 
 	/// A watchtower's answer to `call` (`info`, `deposit`, `withdraw`) with

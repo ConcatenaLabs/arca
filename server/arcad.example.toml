@@ -453,6 +453,7 @@ poll_seconds = 10
 # end: with 36-hour exit delays and a Bitcoin ark whose HTLC-send expiry
 # delta is 258 blocks, about six and a half days out, which a
 # send_timeout_seconds of four days (a window of four to eight) serves.
+# A wallet pays under none above ten days (864000).
 operator_delay_units = 36
 owner_delay_units = 72
 send_timeout_seconds = 86400

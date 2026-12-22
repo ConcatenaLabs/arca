@@ -423,7 +423,7 @@ pub(crate) fn leaf_named(message: &str) -> Option<String> {
 		.map(|w| w[1].to_ascii_lowercase())
 }
 
-fn dummy_sig() -> Signature {
+pub(crate) fn dummy_sig() -> Signature {
 	Signature::from_slice(&[1u8; 64]).expect("64 bytes")
 }
 
