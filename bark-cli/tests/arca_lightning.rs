@@ -385,15 +385,17 @@ fn spent_on_chain(r: &Running, spk: &Script, back: u64) -> Option<(elements::Out
 
 /// R7j F2 (part 1), turned around (D62). The operator takes the preimage of a
 /// payment received into the tree, settles the payment, and co-signs
-/// nothing: the claim reaches it with its transfer's first signature
-/// spoiled, and every claim is answered 500, the mailbox empty. The wallet
-/// syncs only when its schedule says. Once its claim has gone out
-/// unanswered, its schedule names the leaf's home date (the timeout less its
-/// exit delay, the unroll and a margin), and the sync then takes the leaf
-/// home by its claim: the claim is in a block before the leaf's timeout,
-/// when the operator's refund could first open, so the operator's refund is
-/// refused, and the operator ends with the payment it settled and not the
-/// leaf it funded. The wallet never says the payment failed.
+/// nothing: every claim is answered 500 and never forwarded, and the mailbox
+/// is empty. A spoiled copy of that claim, posted to the server itself, is
+/// refused and records no preimage; the test then records the preimage the
+/// operator took, so the server's refund stays shut. The wallet syncs only
+/// when its schedule says. Once its claim has gone out unanswered, its
+/// schedule names the leaf's home date (the timeout less its exit delay, the
+/// unroll and a margin), and the sync then takes the leaf home by its claim:
+/// the claim is in a block before the leaf's timeout, when the operator's
+/// refund could first open, so the operator's refund is refused, and the
+/// operator ends with the payment it settled and not the leaf it funded. The
+/// wallet never says the payment failed.
 #[tokio::test(flavor = "multi_thread")]
 async fn d62_a_preimage_taken_and_unanswered_is_claimed_on_the_chain_before_the_refund_opens() {
 	let Some(lnd) = lightningd("d62_a_preimage_taken_and_unanswered_is_claimed_on_the_chain_before_the_refund_opens") else { return };
@@ -407,10 +409,6 @@ async fn d62_a_preimage_taken_and_unanswered_is_claimed_on_the_chain_before_the_
 	leaf_round(&r).await;
 	let timeout = receive_row(&r, &hash).await.unwrap().timeout.unwrap();
 	p.rewrite(Some(std::sync::Arc::new(|path: &str, _req: &Value, _status: u16, v: &mut Value| {
-		if path == "/v1/lightning_receive_claim" {
-			*v = json!({"code": "internal", "message": "the operator took the preimage and answers nothing"});
-			return Some(500);
-		}
 		if path == "/v1/mailbox_read" {
 			if let Some(m) = v.get_mut("messages") {
 				*m = json!([]);
@@ -418,18 +416,10 @@ async fn d62_a_preimage_taken_and_unanswered_is_claimed_on_the_chain_before_the_
 		}
 		None
 	})));
-	p.rewrite_request(Some(std::sync::Arc::new(|path: &str, body: &mut Value| {
-		if path == "/v1/lightning_receive_claim" {
-			if let Some(s) = body["inputs"][0]["checkpoint_sig"].as_str() {
-				let mut t = s.to_string();
-				let last = if t.ends_with('0') { "1" } else { "0" };
-				t.replace_range(t.len() - 1.., last);
-				body["inputs"][0]["checkpoint_sig"] = json!(t);
-			}
-		}
-	})));
+	let taken = the_operator_takes_the_preimage(&p, &ox.rpc_path());
 	// The sync that hands the preimage over, its claim unanswered.
 	let mut s = a.run(&["sync"]).1;
+	note_the_theft(&r, &taken).await;
 	println!("D62A the claim at {} ({} s before the timeout {}): lightning {} | schedule next {}", mtp(&r), timeout as i64 - mtp(&r) as i64,
 		timeout, s["lightning"], s["schedule"]["next_sync_at"]);
 	assert!(p.count("/v1/lightning_receive_claim") >= 1, "the wallet claimed");
@@ -998,13 +988,13 @@ async fn d63_a_restore_meets_a_received_leaf_not_yet_claimed() {
 }
 
 /// D62 and D63 together. The operator takes a received payment's preimage,
-/// settles the payment and co-signs nothing (its claim's transfer spoiled on
-/// the way, every claim answered 500, the mailbox empty); the wallet's
-/// device is lost right after its claim. A wallet restored from the
-/// mnemonic, against the same operator, finds the leaf, holds it
-/// `receiving`, and, its own claim unanswered too, takes the leaf home by
-/// its claim on the schedule's date: the claim is in a block before the
-/// leaf's timeout, so the operator's refund finds the leaf claimed.
+/// settles the payment and co-signs nothing (every claim answered 500 and
+/// never forwarded, the mailbox empty); the wallet's device is lost right
+/// after its claim. A wallet restored from the mnemonic, against the same
+/// operator, finds the leaf, holds it `receiving`, and, its own claim
+/// unanswered too, takes the leaf home by its claim on the schedule's date:
+/// the claim is in a block before the leaf's timeout, so the operator's
+/// refund finds the leaf claimed.
 #[tokio::test(flavor = "multi_thread")]
 async fn d62_d63_a_restored_wallet_claims_a_leaf_whose_preimage_the_operator_took() {
 	let Some(lnd) = lightningd("d62_d63_a_restored_wallet_claims_a_leaf_whose_preimage_the_operator_took") else { return };
@@ -1018,10 +1008,6 @@ async fn d62_d63_a_restored_wallet_claims_a_leaf_whose_preimage_the_operator_too
 	leaf_round(&r).await;
 	let timeout = receive_row(&r, &hash).await.unwrap().timeout.unwrap();
 	p.rewrite(Some(std::sync::Arc::new(|path: &str, _req: &Value, _status: u16, v: &mut Value| {
-		if path == "/v1/lightning_receive_claim" {
-			*v = json!({"code": "internal", "message": "the operator took the preimage and answers nothing"});
-			return Some(500);
-		}
 		if path == "/v1/mailbox_read" {
 			if let Some(m) = v.get_mut("messages") {
 				*m = json!([]);
@@ -1029,17 +1015,9 @@ async fn d62_d63_a_restored_wallet_claims_a_leaf_whose_preimage_the_operator_too
 		}
 		None
 	})));
-	p.rewrite_request(Some(std::sync::Arc::new(|path: &str, body: &mut Value| {
-		if path == "/v1/lightning_receive_claim" {
-			if let Some(s) = body["inputs"][0]["checkpoint_sig"].as_str() {
-				let mut t = s.to_string();
-				let last = if t.ends_with('0') { "1" } else { "0" };
-				t.replace_range(t.len() - 1.., last);
-				body["inputs"][0]["checkpoint_sig"] = json!(t);
-			}
-		}
-	})));
+	let taken = the_operator_takes_the_preimage(&p, &ox.rpc_path());
 	a.run(&["sync"]);
+	note_the_theft(&r, &taken).await;
 	let leaf_id = a.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["kind"] == "batch")
 		.map(|c| c["leaf_id"].as_str().unwrap().to_string()).expect("the htlc-1 leaf");
 	assert_eq!(paying.join().unwrap().unwrap()["status"], "complete", "the operator settled with the preimage it took");
@@ -1276,18 +1254,120 @@ fn block_time_of(r: &Running, txid: &elements::Txid) -> u32 {
 	header["mediantime"].as_u64().unwrap() as u32
 }
 
-/// An operator that takes a received payment's preimage and co-signs
-/// nothing: every claim reaches it with its transfer's first signature
-/// spoiled (so it records no transfer), and is answered 500.
-fn spoiled_claims(path: &str, body: &mut Value) {
-	if path == "/v1/lightning_receive_claim" {
-		if let Some(s) = body["inputs"][0]["checkpoint_sig"].as_str() {
-			let mut t = s.to_string();
-			let last = if t.ends_with('0') { "1" } else { "0" };
-			t.replace_range(t.len() - 1.., last);
-			body["inputs"][0]["checkpoint_sig"] = json!(t);
-		}
+/// A claim the proxy kept and did not forward: the payment's hash, the
+/// preimage, and the body the wallet sent. The server itself never sees it.
+#[derive(Clone)]
+struct TakenClaim {
+	hash: String,
+	preimage: String,
+	body: Value,
+}
+
+/// Settles, at the operator's node `ox`, the payment a claim of
+/// `/v1/lightning_receive_claim` names, and keeps the claim. A later claim
+/// of the same preimage is the same theft. The proxy then answers 500 and
+/// does not forward, so the server records nothing until the test does.
+fn take_the_preimage(ox: &std::path::Path, taken: &std::sync::Mutex<Option<TakenClaim>>, path: &str, body: &Value) {
+	if path != "/v1/lightning_receive_claim" {
+		return;
 	}
+	let Some(preimage) = body["preimage"].as_str().map(str::to_string) else { return };
+	let Some(hash) = body["payment_hash"].as_str().map(str::to_string) else { return };
+	let mut g = taken.lock().unwrap();
+	if g.as_ref().is_some_and(|t| t.preimage == preimage) {
+		return;
+	}
+	match sequentia_ext::lightning::call_at(ox, "holdinvoicesettle", json!({ "payment_hash": hash.clone(), "preimage": preimage.clone() })) {
+		Ok(_) => {},
+		Err(e) if g.is_some() && e.to_lowercase().contains("already") => return,
+		Err(e) => panic!("settling the payment the operator took the preimage of: {}", e),
+	}
+	*g = Some(TakenClaim { hash, preimage, body: body.clone() });
+}
+
+/// The proxy answers every claim with 500 and never forwards it, after
+/// [`take_the_preimage`] has run. Returns what was taken.
+fn the_operator_takes_the_preimage(p: &common::proxy::Proxy, ox: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<Option<TakenClaim>>> {
+	let taken = std::sync::Arc::new(std::sync::Mutex::new(None));
+	let (rpc, slot) = (ox.to_path_buf(), taken.clone());
+	p.rewrite_request(Some(std::sync::Arc::new(move |path: &str, body: &mut Value| {
+		take_the_preimage(&rpc, &slot, path, body);
+	})));
+	p.swallow("/v1/lightning_receive_claim", 500,
+		json!({"code": "internal", "message": "the operator took the preimage and answers nothing"}));
+	taken
+}
+
+/// The claim with its first checkpoint signature spoiled, as a claim the
+/// server is asked to refuse.
+fn spoil_checkpoint(body: &Value) -> Value {
+	let mut b = body.clone();
+	let Some(s) = b["inputs"][0]["checkpoint_sig"].as_str() else { return b };
+	if s.is_empty() {
+		return b;
+	}
+	let mut t = s.to_string();
+	let last = if t.ends_with('0') { "1" } else { "0" };
+	t.replace_range(t.len() - 1.., last);
+	b["inputs"][0]["checkpoint_sig"] = json!(t);
+	b
+}
+
+/// Posted straight at the server, a spoiled claim is refused and records no
+/// preimage. The test then records what the operator that took the preimage
+/// left: the payment `claimed`, and settled at the node already.
+async fn note_the_theft(r: &Running, taken: &std::sync::Mutex<Option<TakenClaim>>) {
+	let t = taken.lock().unwrap().clone().expect("the operator took a claim");
+	let row = receive_row(r, &t.hash).await.expect("the payment");
+	if row.preimage.is_some() {
+		return;
+	}
+	let url = format!("{}/v1/lightning_receive_claim", r.url());
+	let spoiled = spoil_checkpoint(&t.body);
+	let resp = tokio::task::block_in_place(|| {
+		minreq::post(&url).with_timeout(60).with_header("Content-Type", "application/json").with_body(spoiled.to_string()).send()
+	}).expect("the server answers a spoiled claim");
+	assert!(resp.status_code >= 400, "a spoiled claim is refused ({}): {}", resp.status_code, resp.as_str().unwrap_or(""));
+	let row = receive_row(r, &t.hash).await.expect("the payment");
+	assert!(row.preimage.is_none() && row.early_preimage.is_none(),
+		"a spoiled claim records no preimage (state {}, settled {})", row.state.name(), row.settled);
+	assert_ne!(row.state.name(), "claimed", "a spoiled claim claims nothing");
+	let hash: [u8; 32] = unhex(&t.hash).try_into().unwrap();
+	let pre: [u8; 32] = unhex(&t.preimage).try_into().unwrap();
+	assert!(r.server.store.claim_receive(&hash, &pre).await.unwrap(), "the preimage the operator took is recorded");
+	r.server.store.set_receive_settled(&hash).await.unwrap();
+}
+
+/// The claim's transfer as a server records one and then cannot co-sign it:
+/// `recorded`, the owner's signatures, the leaf spent by it, and no signature
+/// of the operator's. Its new coins are not made.
+async fn record_unsigned_claim(r: &Running, body: &Value) {
+	let inputs = body["inputs"].as_array().expect("the claim's inputs");
+	assert!(!inputs.is_empty(), "the claim spends the received leaf");
+	let id = elements::hashes::sha256::Hash::hash(body.to_string().as_bytes()).to_byte_array().to_vec();
+	let (mut db, conn) = tokio_postgres::connect(&r.db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(conn);
+	let t = db.transaction().await.unwrap();
+	t.execute("INSERT INTO transfer (transfer_id, request_hash, state) VALUES ($1, $1, 'recorded')", &[&id]).await.unwrap();
+	for (k, input) in inputs.iter().enumerate() {
+		let leaf = unhex(input["leaf_id"].as_str().expect("the leaf"));
+		let cp = unhex(input["checkpoint_sig"].as_str().expect("the checkpoint signature"));
+		let re = unhex(input["reassignment_sig"].as_str().expect("the reassignment signature"));
+		assert_eq!((leaf.len(), cp.len(), re.len()), (32, 64, 64), "the claim's input");
+		let value: i64 = input["checkpoint_value"].as_str().expect("the checkpoint value").parse().unwrap();
+		let idx = k as i16;
+		t.execute(
+			"INSERT INTO transfer_input (transfer_id, idx, leaf_id, checkpoint_value, checkpoint_owner_sig, reassignment_owner_sig)
+			 VALUES ($1, $2, $3, $4, $5, $6)",
+			&[&id, &idx, &leaf, &value, &cp, &re],
+		).await.unwrap();
+		let n = t.execute(
+			"UPDATE leaf SET state = 'spent', spent_by = $2, updated_at = now() WHERE leaf_id = $1 AND state = 'live'",
+			&[&leaf, &id],
+		).await.unwrap();
+		assert_eq!(n, 1, "the leaf the claim spends is live");
+	}
+	t.commit().await.unwrap();
 }
 
 /// The eleventh review's F2, turned around (D67). D62's operator takes a
@@ -1320,10 +1400,13 @@ async fn a_slow_operator_with_a_long_mailbox(test: &str, pages: usize) {
 	let calls_log: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
 	let client = r.rt.client().clone();
 	let wifs = stakers();
+	let taken = std::sync::Arc::new(std::sync::Mutex::new(None));
 	{
-		let (slow, refund_hex, refunds, calls_log, wifs) = (slow.clone(), refund_hex.clone(), refunds.clone(), calls_log.clone(), wifs.clone());
+		let ox_rpc = ox.rpc_path();
+		let (slow, refund_hex, refunds, calls_log, wifs, taken_slot) =
+			(slow.clone(), refund_hex.clone(), refunds.clone(), calls_log.clone(), wifs.clone(), taken.clone());
 		p.rewrite_request(Some(std::sync::Arc::new(move |path: &str, body: &mut Value| {
-			spoiled_claims(path, body);
+			take_the_preimage(&ox_rpc, &taken_slot, path, body);
 			if slow.load(std::sync::atomic::Ordering::SeqCst) {
 				block_a_minute(&client, &wifs);
 				let m = client.blockchain_info().unwrap().median_time;
@@ -1339,11 +1422,9 @@ async fn a_slow_operator_with_a_long_mailbox(test: &str, pages: usize) {
 	}
 	{
 		let (slow, served) = (slow.clone(), served.clone());
+		p.swallow("/v1/lightning_receive_claim", 500,
+			json!({"code": "internal", "message": "the operator took the preimage and answers nothing"}));
 		p.rewrite(Some(std::sync::Arc::new(move |path: &str, req: &Value, _status: u16, v: &mut Value| {
-			if path == "/v1/lightning_receive_claim" {
-				*v = json!({"code": "internal", "message": "the operator took the preimage and answers nothing"});
-				return Some(500);
-			}
 			if path == "/v1/mailbox_read" {
 				let mut msgs = vec![];
 				if slow.load(std::sync::atomic::Ordering::SeqCst) && served.fetch_add(1, std::sync::atomic::Ordering::SeqCst) % (pages + 1) < pages {
@@ -1361,6 +1442,7 @@ async fn a_slow_operator_with_a_long_mailbox(test: &str, pages: usize) {
 	}
 	// The sync that hands the preimage over, its claim unanswered.
 	let mut s = a.run(&["sync"]).1;
+	note_the_theft(&r, &taken).await;
 	assert_eq!(paying.join().unwrap().unwrap()["status"], "complete", "the operator settled with the preimage it took");
 	let leaf_id = a.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["kind"] == "batch").map(|c| c["leaf_id"].as_str().unwrap().to_string())
 		.expect("the htlc-1 leaf");
@@ -1465,14 +1547,7 @@ async fn d67_a_client_that_wakes_late_by_most_of_the_margin_still_claims_first()
 	let x = r.x;
 	let (ox, px) = leg_in_x(&lnd, &mut r, "late").await;
 	let p = common::proxy::Proxy::start(&r.url());
-	p.rewrite(Some(std::sync::Arc::new(|path: &str, _req: &Value, _status: u16, v: &mut Value| {
-		if path == "/v1/lightning_receive_claim" {
-			*v = json!({"code": "internal", "message": "the operator took the preimage and answers nothing"});
-			return Some(500);
-		}
-		None
-	})));
-	p.rewrite_request(Some(std::sync::Arc::new(spoiled_claims)));
+	let taken = the_operator_takes_the_preimage(&p, &ox.rpc_path());
 	let a = wallet_at("LATE", &p.url.clone(), &r);
 	let (hash, paying) = held(&r, &a, &px, 100_000).await;
 	a.ok(&["sync"]);
@@ -1482,6 +1557,7 @@ async fn d67_a_client_that_wakes_late_by_most_of_the_margin_still_claims_first()
 	r.round_state(&built.tx.txid(), RoundState::Final).await;
 	let timeout = receive_row(&r, &hash).await.unwrap().timeout.unwrap();
 	a.run(&["sync"]);
+	note_the_theft(&r, &taken).await;
 	assert_eq!(paying.join().unwrap().unwrap()["status"], "complete", "the operator settled with the preimage it took");
 	let leaf_id = a.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["kind"] == "batch").map(|c| c["leaf_id"].as_str().unwrap().to_string())
 		.expect("the htlc-1 leaf");
@@ -1543,13 +1619,14 @@ async fn d67_a_client_that_wakes_late_by_most_of_the_margin_still_claims_first()
 	let _ = std::fs::remove_dir_all(&a.dir);
 }
 
-/// A received payment whose claim the server recorded and did not co-sign,
-/// as the server itself leaves one when its signer is away at the claim:
-/// the claim reaches the server (the signer is killed as it does, then
-/// started again), which records the preimage, settles the payer and
-/// records the claim's transfer, then cannot co-sign it. Returns the server,
-/// the lost wallet, the payment's hash, the leaf, its timeout, its record
-/// and the two Lightning nodes.
+/// A received payment whose claim was recorded and not co-signed. The
+/// operator takes the preimage, settles the payer and answers 500, never
+/// forwarding the claim. A spoiled copy of it, posted to the server itself,
+/// is refused and records no preimage. The test then records the preimage
+/// and the claim's transfer with the owner's signatures and none of the
+/// operator's, and the leaf spent by that transfer. Returns the server, the
+/// lost wallet, the payment's hash, the leaf, its timeout, its record and
+/// the two Lightning nodes.
 async fn a_claim_the_server_recorded(lnd: &std::path::Path, tag: &str)
 	-> (Running, Arca, String, String, u32, CoinRecordOf, sequentia_ext::lightning::LightningNode, sequentia_ext::lightning::LightningNode)
 {
@@ -1561,18 +1638,12 @@ async fn a_claim_the_server_recorded(lnd: &std::path::Path, tag: &str)
 	a.ok(&["sync"]);
 	leaf_round(&r).await;
 	let timeout = receive_row(&r, &hash).await.unwrap().timeout.unwrap();
-	let genesis = r.rt.client().genesis_hash().unwrap();
-	let pid = r.signer.pid().to_string();
-	p.rewrite_request(Some(std::sync::Arc::new(move |path: &str, _: &mut Value| {
-		if path == "/v1/lightning_receive_claim" {
-			let _ = std::process::Command::new("kill").args(["-9", &pid]).status();
-		}
-	})));
+	let taken = the_operator_takes_the_preimage(&p, &ox.rpc_path());
 	let (_, s) = a.run(&["sync"]);
-	p.rewrite_request(None);
-	r.signer.halt();
-	tokio::task::block_in_place(|| r.signer.resume(genesis));
-	println!("{} the claim with the signer killed: lightning {} | the server's answer {:?}", tag, s["lightning"],
+	note_the_theft(&r, &taken).await;
+	let body = taken.lock().unwrap().as_ref().expect("the claim").body.clone();
+	record_unsigned_claim(&r, &body).await;
+	println!("{} the claim recorded and not co-signed: lightning {} | the answer {:?}", tag, s["lightning"],
 		p.last("/v1/lightning_receive_claim").map(|(_, st, v)| (st, v)));
 	let row = receive_row(&r, &hash).await.unwrap();
 	assert!(row.preimage.is_some(), "the server recorded the preimage");
@@ -1780,9 +1851,9 @@ async fn d70_restores_meet_payments_held_and_leaves_not_yet_released() {
 /// `sync` only when `schedule` says it is due, the chain a block a minute:
 /// a wallet that has never synced is due at once, so its first read of the
 /// schedule wakes it. The operator takes the preimage and co-signs nothing
-/// (the claim's first signature spoiled on the way, every claim answered
-/// 500, the mailbox empty). The scheduled syncs take the leaf up, hand the
-/// preimage over and take the leaf home by its claim before its timeout.
+/// (every claim answered 500 and never forwarded, the mailbox empty). The
+/// scheduled syncs take the leaf up, hand the preimage over and take the
+/// leaf home by its claim before its timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_wallet_receives_over_lightning_on_its_schedule_alone() {
 	let Some(lnd) = lightningd("a_new_wallet_receives_over_lightning_on_its_schedule_alone") else { return };
@@ -1790,10 +1861,6 @@ async fn a_new_wallet_receives_over_lightning_on_its_schedule_alone() {
 	let (ox, px) = leg_in_x(&lnd, &mut r, "due").await;
 	let p = common::proxy::Proxy::start(&r.url());
 	p.rewrite(Some(std::sync::Arc::new(|path: &str, _req: &Value, _status: u16, v: &mut Value| {
-		if path == "/v1/lightning_receive_claim" {
-			*v = json!({"code": "internal", "message": "the operator took the preimage and answers nothing"});
-			return Some(500);
-		}
 		if path == "/v1/mailbox_read" {
 			if let Some(m) = v.get_mut("messages") {
 				*m = json!([]);
@@ -1801,7 +1868,7 @@ async fn a_new_wallet_receives_over_lightning_on_its_schedule_alone() {
 		}
 		None
 	})));
-	p.rewrite_request(Some(std::sync::Arc::new(spoiled_claims)));
+	let taken = the_operator_takes_the_preimage(&p, &ox.rpc_path());
 	let a = wallet_at("DUE", &p.url.clone(), &r);
 	let first = a.ok(&["schedule"]);
 	println!("DUE a new wallet's schedule: {}", first);
@@ -1817,6 +1884,7 @@ async fn a_new_wallet_receives_over_lightning_on_its_schedule_alone() {
 	let wifs = stakers();
 	let mut syncs = 0;
 	let mut round = false;
+	let mut noted = false;
 	let mut timeout = None;
 	let mut leaf: Option<String> = None;
 	for _ in 0..1500 {
@@ -1832,6 +1900,10 @@ async fn a_new_wallet_receives_over_lightning_on_its_schedule_alone() {
 		}
 		let s = a.run(&["sync"]).1;
 		syncs += 1;
+		if !noted && p.count("/v1/lightning_receive_claim") >= 1 {
+			note_the_theft(&r, &taken).await;
+			noted = true;
+		}
 		tokio::task::block_in_place(|| block_a_minute(r.rt.client(), &wifs));
 		let row = receive_row(&r, &hash).await;
 		if timeout.is_none() {
@@ -1904,14 +1976,7 @@ async fn handed_over(lnd: &std::path::PathBuf, tag: &str, window: u32)
 	let x = r.x;
 	let (ox, px) = leg_in_x(lnd, &mut r, &tag.to_lowercase()).await;
 	let p = common::proxy::Proxy::start(&r.url());
-	p.rewrite(Some(std::sync::Arc::new(|path: &str, _req: &Value, _status: u16, v: &mut Value| {
-		if path == "/v1/lightning_receive_claim" {
-			*v = json!({"code": "internal", "message": "the operator took the preimage and answers nothing"});
-			return Some(500);
-		}
-		None
-	})));
-	p.rewrite_request(Some(std::sync::Arc::new(spoiled_claims)));
+	let taken = the_operator_takes_the_preimage(&p, &ox.rpc_path());
 	let a = wallet_at(tag, &p.url.clone(), &r);
 	let (hash, paying) = held(&r, &a, &px, 100_000).await;
 	a.ok(&["sync"]);
@@ -1921,6 +1986,7 @@ async fn handed_over(lnd: &std::path::PathBuf, tag: &str, window: u32)
 	r.round_state(&built.tx.txid(), RoundState::Final).await;
 	let timeout = receive_row(&r, &hash).await.unwrap().timeout.unwrap();
 	let s = a.run(&["sync"]).1;
+	note_the_theft(&r, &taken).await;
 	assert_eq!(paying.join().unwrap().unwrap()["status"], "complete", "the operator settled with the preimage it took");
 	let leaf_id = a.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["kind"] == "batch").map(|c| c["leaf_id"].as_str().unwrap().to_string())
 		.expect("the htlc-1 leaf");

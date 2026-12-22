@@ -39,9 +39,20 @@
 //!   own chain's genesis hash) the signer computes itself from the
 //!   transaction and the outputs every input spends. It signs only for a leaf
 //!   that names `S` with `OP_CHECKSIG` or `OP_CHECKSIGVERIFY` (one of the
-//!   operator's own paths: a clock's release or roll, `R`, a sweep, a reclaim,
-//!   a forfeit's claim, the connector's issuance, an offboard's reclaim), and
-//!   only for an input that spends a taproot output;
+//!   operator's own paths: a clock's release or roll, `R`, a sweep, a
+//!   forfeit's claim, the connector's issuance, an offboard's reclaim), and
+//!   only for an input that spends a taproot output. A lowest node's RECLAIM
+//!   or RECLAIM-D is refused here ([`is_reclaim`]): it takes holders' coins
+//!   back, and is asked as a `reclaim`;
+//! - `{"op":"reclaim","tx":…,"prevouts":[…],"input":…,"leaf":…,"slots":[{"record":…,"consent":{…}},…],"bases":[…],"known":…}`:
+//!   `S`'s signature over the reclaim of a lowest node by its RECLAIM or
+//!   RECLAIM-D leaf `leaf`, as a `spend`'s, once the signer has rebuilt the
+//!   node from the record of every one of its slots, followed each slot's
+//!   consent (its owner's release, or its owner's delegation down to the
+//!   releases of the coins it became) to the coins the reclaim takes back
+//!   ([`check_reclaim`]), and recorded a release under each one's salt. It
+//!   is refused (`already_signed`) when the record holds a spend under any
+//!   of those salts, or a forfeit or a release for another round;
 //! - `{"op":"order_fill","owner":…,"salt":…,"asset_in":…,"exit_delay_units":…,"order":{…},"value_in":…,"partial":…,"outputs":[…],"known":…}`:
 //!   `S`'s signature over a fill of a resting order's coin
 //!   ([`arca_covenant::order`]), which the signer builds from the order's
@@ -66,16 +77,19 @@
 //!   signature over `arca_covenant::accumulator::exit_digest`, which the
 //!   signer builds itself from the root, the slot's record and the time. Like
 //!   an unroll, an exit moves no coin but into the slot's own entry.
-//! - `{"op":"accumulator_release","tx":…,"prevouts":[…],"input":…,"root":…,"bitmap":…}`:
+//! - `{"op":"accumulator_release","tx":…,"prevouts":[…],"input":…,"root":…,"bitmap":…,"slots":[{"record":…,"connector":…,"signature":…},…],"known":…}`:
 //!   `S`'s signature over the outputs of a release of slots of an
 //!   accumulator batch without a sweep (`arca/accumulator-2`),
 //!   `arca_covenant::accumulator::payout_digest` of the state `root` and
 //!   `bitmap` under `S` at input `input`, which the signer builds itself from
 //!   the transaction, once it has checked that the input spends that state's
-//!   output. The program takes a slot only with its owner's release, and
-//!   pins the rest under the next state; what this signature fixes is where
-//!   the released value goes, the operator's own. A spend that pays a unit
-//!   of an asset the signer mints anywhere but a burn is refused.
+//!   output and that the transaction frees exactly `slots`, each by its
+//!   owner's release ([`check_accumulator_release`]), and recorded a release
+//!   under each slot's salt, as a `reclaim` does. The program takes a slot
+//!   only with its owner's release, and pins the rest under the next state;
+//!   what this signature fixes is where the released value goes, the
+//!   operator's own. A spend that pays a unit of an asset the signer mints
+//!   anywhere but a burn is refused.
 //!
 //! - `{"op":"channel_state","channel":{…},"state":{…},"owner_sig":…}`: `S`'s
 //!   signature over a state of a `channel-1` coin ([`arca_covenant::channel`]),
@@ -97,8 +111,8 @@
 //!   Neither is recorded: a newer state replaces an older one by consensus,
 //!   a note is cumulative, and neither is under the forms the equivocation
 //!   bond reads. Both are refused once the record holds any entry under the
-//!   coin's salt (its forfeit or a spend: the coin was given up or paid on),
-//!   and while the signer is stopped;
+//!   coin's salt (its forfeit, a spend or a release: the coin was given up,
+//!   paid on or taken back), and while the signer is stopped;
 //! - `{"op":"reissue","reissue":{…}}`: for an issuer-operated asset whose
 //!   mint limiter the signer was started with, the witness of the limiter's
 //!   coin at input 0 of a round, once the signer has checked the round's
@@ -140,6 +154,21 @@
 //! coin whose forfeit `S` signed for a round that could never return is not
 //! given up again in a later one, and its owner's way home is its exit
 //! ([`crate::rounds`]).
+//!
+//! The record also holds what is no message of `S`'s: a **release**, written
+//! under a coin's salt before the signer signs the reclaim of the lowest node
+//! the coin rests on, or the release of its slot of an accumulator batch,
+//! with the release its holder signed and the connector asset `M` of the
+//! round that release names ([`SpendRecord::admit_releases`]). The chain
+//! takes a reclaim with the release of whoever owned a slot first, paid on
+//! since or not, so the record is what tells the two apart: a release is
+//! refused under a salt that holds a spend, or a forfeit or a release for
+//! another round, and from then on no spend, and no forfeit for another
+//! round, is signed under a salt that holds a release. A release stands
+//! beside the forfeit for its own round, which gives the same coin up, and
+//! beside another release for that round, of another node the coin rests
+//! on. Every coin of a reclaim is checked before any is recorded, so a
+//! reclaim refused for one coin records nothing of the others.
 //!
 //! Every rebind request names the leaf's owner key and carries the owner's
 //! own signature over the very message `S` is to sign (the checkpoint, the
@@ -457,11 +486,31 @@ pub enum Request {
 	/// it did not keep ([`WireRecord`]).
 	Record {},
 	/// The entries under `salt` (32 bytes, hex), whatever their owner: what
-	/// the record holds of a leaf of that salt, a spend or forfeits.
+	/// the record holds of a leaf of that salt, a spend, forfeits or releases.
 	Under { salt: String },
 	/// The transaction and each output its inputs spend, in Sequentia's
-	/// encoding as hex; the input signed; the leaf it spends by, as hex.
+	/// encoding as hex; the input signed; the leaf it spends by, as hex. A
+	/// lowest node's RECLAIM or RECLAIM-D is no spend of this kind: it is
+	/// asked as a `reclaim`, with the coins it takes back.
 	Spend { tx: String, prevouts: Vec<String>, input: u32, leaf: String },
+	/// A reclaim of a lowest node by its RECLAIM or RECLAIM-D leaf `leaf`, at
+	/// input `input` of `tx`: as `spend`, with every slot of the node in
+	/// owner order (`slots`: its leaf's record and its consent), and the
+	/// transactions the coins of holders other than the slots' owners rest
+	/// on (`bases`: rounds and boards, hex). The signer rebuilds the node
+	/// from the records, follows each consent down to the coins it releases
+	/// ([`check_reclaim`]), and records a release under each one's salt
+	/// before it signs.
+	Reclaim {
+		tx: String, prevouts: Vec<String>, input: u32, leaf: String, slots: Vec<WireReclaimSlot>,
+		#[serde(default, skip_serializing_if = "Vec::is_empty")]
+		bases: Vec<String>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		known: Option<WireEntryRef>,
+		/// As `rebind`'s: only whether the signer would sign it.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		check: bool,
+	},
 	/// The operator's unroll authorisation for the node whose children hash
 	/// is `children_hash` (32 bytes, hex), from the median time `time` on.
 	Unroll { children_hash: String, time: u32 },
@@ -475,8 +524,19 @@ pub enum Request {
 	/// (32 and 128 bytes, hex) under `S`, spent at input `input` of `tx`
 	/// (`prevouts` the outputs every input spends): its signature over
 	/// [`arca_covenant::accumulator::payout_digest`], which the signer builds
-	/// itself, once it has checked that input spends that state's output.
-	AccumulatorRelease { tx: String, prevouts: Vec<String>, input: u32, root: String, bitmap: String },
+	/// itself, once it has checked that input spends that state's output and
+	/// that the transaction releases exactly `slots`, each with its leaf's
+	/// record, the connector asset its owner's release names and that release
+	/// ([`check_accumulator_release`]); a release is recorded under each
+	/// slot's salt before anything is signed.
+	AccumulatorRelease {
+		tx: String, prevouts: Vec<String>, input: u32, root: String, bitmap: String, slots: Vec<WireReleasedSlot>,
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		known: Option<WireEntryRef>,
+		/// As `rebind`'s: only whether the signer would sign it.
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		check: bool,
+	},
 	/// An issuer-operated asset's mint at input 0 of a round: the witness of
 	/// the limiter's coin, once the signer has checked the round
 	/// ([`crate::issuer::check_reissue`]) and the limiter's tool signed it.
@@ -515,6 +575,333 @@ pub enum Request {
 		owner_sig: Option<String>,
 		credit: String,
 	},
+}
+
+/// One slot of a lowest node a reclaim takes back: its batch leaf's record
+/// ([`arca_covenant::LeafRecord`]'s binary form, hex), from which the signer
+/// rebuilds the node and reads the leaf's salt, and the slot's consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireReclaimSlot {
+	pub record: String,
+	pub consent: WireConsent,
+}
+
+/// A coin's consent to a reclaim, as RECLAIM and RECLAIM-D take it
+/// ([`arca_covenant::node::ReleaseTree`]): its key's release, naming the
+/// connector asset of the round the coin was given up in, or its key's
+/// delegation into the reassignment that spent it and, for every output of
+/// that reassignment in order, that coin's consent in turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WireConsent {
+	Release {
+		key: String,
+		signature: String,
+		/// The connector asset `M` the release names, in display order.
+		connector: String,
+		/// The releasing coin's record ([`arca_covenant::CoinRecord`]'s
+		/// binary form, hex), for a coin that is no slot's own batch leaf:
+		/// its lineage binds its key and its salt to the slot.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		coin: Option<String>,
+	},
+	Delegation { key: String, signature: String, to: Vec<WireConsent> },
+}
+
+impl WireConsent {
+	/// The steps of RECLAIM-D the consent takes.
+	pub fn steps(&self) -> usize {
+		match self {
+			WireConsent::Release { .. } => 1,
+			WireConsent::Delegation { to, .. } => to.iter().fold(1usize, |n, c| n.saturating_add(c.steps())),
+		}
+	}
+}
+
+/// One slot a release of slots of an accumulator batch takes: its leaf's
+/// record ([`arca_covenant::AccumulatorRecord`]'s binary form, hex), the
+/// connector asset `M` its owner's release names (display order), and that
+/// release.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WireReleasedSlot {
+	pub record: String,
+	pub connector: String,
+	pub signature: String,
+}
+
+/// Whether `leaf` is a lowest node's RECLAIM or RECLAIM-D: both push the
+/// release prefix `"Arca/release" ‖ genesis ‖ H`, and no other path of the
+/// operator's does. A reclaim takes its owners' coins back, so the signer
+/// signs one only as a reclaim ([`check_reclaim`]), never as a plain spend.
+pub fn is_reclaim(leaf: &Script) -> bool {
+	leaf.instructions().any(|i| matches!(i, Ok(elements::script::Instruction::PushBytes(p))
+		if p.len() == arca_covenant::message::RELEASE_TAG.len() + 64 && p.starts_with(arca_covenant::message::RELEASE_TAG)))
+}
+
+/// The policy a coin's record is read under to find what it rests on, as of
+/// the latest authorisation it carries: any exit delay, notice, depth and
+/// reserve. Whether the coin was fit to take was its receiver's to judge;
+/// here only its lineage and `operator`'s own signatures along it count.
+fn lineage_policy(operator: XOnlyPublicKey, chain: arca_covenant::Chain, record: &arca_covenant::CoinRecord)
+	-> Result<arca_covenant::WalletPolicy, String>
+{
+	fn latest(r: &arca_covenant::CoinRecord) -> u32 {
+		use arca_covenant::CoinRecord;
+		match r {
+			CoinRecord::Leaf { auths, .. } => auths.iter().map(|(_, t)| t.to_consensus_u32()).max().unwrap_or(0),
+			CoinRecord::Accumulator { auth, .. } => auth.1.to_consensus_u32(),
+			CoinRecord::Board(_) => 0,
+			CoinRecord::Transfer(_) | CoinRecord::Fill(_) => r.parents().into_iter().map(latest).max().unwrap_or(0),
+		}
+	}
+	let now = MedianTime::from_consensus(latest(record).max(arca_covenant::time::LOCKTIME_THRESHOLD)).map_err(|e| e.to_string())?;
+	let one = RelativeTime::from_units(1).map_err(|e| e.to_string())?;
+	Ok(arca_covenant::WalletPolicy {
+		chain, operator, now, min_notice: one, horizon: 0, min_exit_delay: one,
+		max_exit_delay: RelativeTime::from_units(u16::MAX).map_err(|e| e.to_string())?,
+		max_levels: arca_covenant::record::MAX_LEVELS, min_reserve: arca_covenant::ReserveFloor::Atoms(0), refuse_sweep: false,
+	})
+}
+
+/// What a reclaim's check reads everything against.
+struct Reclaiming<'a> {
+	operator: XOnlyPublicKey,
+	chain: arca_covenant::Chain,
+	/// `H`, the reclaimed node's children hash, and its release prefix.
+	node: [u8; 32],
+	prefix: &'a [u8],
+	/// The explicit asset of each input of the reclaim.
+	held: Vec<AssetId>,
+	bases: &'a [elements::Transaction],
+}
+
+impl Reclaiming<'_> {
+	/// `key`'s release of the node for the round of `connector`, checked: the
+	/// signature is `key`'s over the node's release, and an input of the
+	/// reclaim holds the connector asset, as RECLAIM reads it. Returns the
+	/// release's digest.
+	fn release(&self, key: &XOnlyPublicKey, signature: &str, connector: &str) -> Result<(AssetId, [u8; 32]), String> {
+		let m: AssetId = connector.parse().map_err(|e| format!("connector: {}", e))?;
+		let sig = Signature::from_slice(&unhex(signature)?).map_err(|e| format!("a release's signature: {}", e))?;
+		let digest = arca_covenant::message::release_message(self.prefix, m).digest;
+		if !arca_covenant::sign::verify_digest(&sig, &digest, key) {
+			return Err(format!("the release of the node {} for the round of connector asset {} is not signed by the key {}",
+				hex(&self.node), m, hex(&key.serialize())));
+		}
+		if !self.held.contains(&m) {
+			return Err(format!("a release names the connector asset {}, which no input of the reclaim holds", m));
+		}
+		Ok((m, digest))
+	}
+
+	/// The coin `consent` speaks for, a coin paid out of round that rests on
+	/// the node, with every coin its consent releases added to `out`. A
+	/// release's coin is read from its record, whose lineage carries
+	/// `operator`'s own signature over every reassignment on the way from the
+	/// batch ([`arca_covenant::CoinRecord::resolve`]). A delegation's coin is
+	/// the one coin of its key that every output of one reassignment was made
+	/// from: each output in order must consent in turn, so a consent that
+	/// leaves out a coin the reassignment made, or names one it did not, is
+	/// refused, and with it any coin still held under the node.
+	fn coin(&self, consent: &WireConsent, depth: usize, out: &mut Vec<ReleasedCoin>) -> Result<arca_covenant::ValidCoin, String> {
+		use arca_covenant::{CoinRecord, ValidOrigin};
+		if depth > arca_covenant::node::RECLAIM_STEPS {
+			return Err("a consent deeper than RECLAIM-D's steps".into());
+		}
+		match consent {
+			WireConsent::Release { key, signature, connector, coin } => {
+				let key = XOnlyPublicKey::from_slice(&unhex(key)?).map_err(|e| format!("key: {}", e))?;
+				let coin = coin.as_deref().ok_or_else(|| format!("the release by {} names no coin: a holder that is no slot's own owner \
+					releases with its coin's record", hex(&key.serialize())))?;
+				let record = CoinRecord::from_bytes(&unhex(coin)?).map_err(|e| format!("a releasing coin's record: {}", e))?;
+				let valid = record.resolve(self.bases, &lineage_policy(self.operator, self.chain, &record)?)
+					.map_err(|e| format!("the record of the coin of {} does not check: {}", hex(&key.serialize()), e))?;
+				if valid.leaf.owner != key || valid.leaf.operator != self.operator || valid.leaf.chain != self.chain {
+					return Err(format!("the coin's record is not of a coin of the key {} under this signer's key and chain",
+						hex(&key.serialize())));
+				}
+				if !valid.release_nodes().contains(&(self.chain, self.node)) {
+					return Err(format!("the coin of {} does not rest on the node reclaimed", hex(&key.serialize())));
+				}
+				let (m, digest) = self.release(&key, signature, connector)?;
+				out.push(ReleasedCoin { owner: key.serialize(), salt: valid.leaf.salt, connector: m.into_inner().to_byte_array(), digest });
+				Ok(valid)
+			},
+			WireConsent::Delegation { key, signature, to } => {
+				let key = XOnlyPublicKey::from_slice(&unhex(key)?).map_err(|e| format!("key: {}", e))?;
+				if to.is_empty() || to.len() > arca_covenant::node::MAX_DELEGATES {
+					return Err(format!("a delegation to {} keys; a reassignment has 1 to {} outputs", to.len(), arca_covenant::node::MAX_DELEGATES));
+				}
+				let made = to.iter().map(|c| self.coin(c, depth + 1, out)).collect::<Result<Vec<_>, _>>()?;
+				// Every coin named is an output of one spend, at its index, and
+				// the spend has no other output.
+				let mut from: Option<arca_covenant::ValidCoin> = None;
+				let mut outputs: Option<&Vec<ExplicitOutput>> = None;
+				for (j, c) in made.iter().enumerate() {
+					let (parents, outs, index): (Vec<&arca_covenant::ValidCoin>, _, _) = match &c.origin {
+						ValidOrigin::Transfer { inputs, outputs, index } => (inputs.iter().map(|i| &i.coin).collect(), outputs, *index),
+						ValidOrigin::Fill { order, inputs, outputs, index, .. } =>
+							(std::iter::once(&**order).chain(inputs.iter().map(|i| &i.coin)).collect(), outputs, *index),
+						_ => return Err(format!("the delegation of {} names a coin no reassignment made", hex(&key.serialize()))),
+					};
+					if index != j || outs.len() != to.len() || outputs.is_some_and(|o| o != outs) {
+						return Err(format!("the delegation of {} does not name every output of one reassignment, each in its place",
+							hex(&key.serialize())));
+					}
+					outputs = Some(outs);
+					let parent = parents.into_iter().find(|p| p.leaf.owner == key && from.as_ref().is_none_or(|f| f.id == p.id))
+						.ok_or_else(|| format!("the coins the delegation of {} names were not all made from one coin of that key",
+							hex(&key.serialize())))?;
+					if from.is_none() {
+						from = Some(parent.clone());
+					}
+				}
+				let from = from.expect("at least one output");
+				let keys: Vec<XOnlyPublicKey> = made.iter().map(|c| c.leaf.owner).collect();
+				let sig = Signature::from_slice(&unhex(signature)?).map_err(|e| format!("a delegation's signature: {}", e))?;
+				let message = self.chain.delegation_message(&keys).map_err(|e| e.to_string())?;
+				if !arca_covenant::sign::verify_digest(&sig, &message.digest, &key) {
+					return Err(format!("the delegation to the keys of the reassignment's outputs is not signed by the key {}",
+						hex(&key.serialize())));
+				}
+				Ok(from)
+			},
+		}
+	}
+}
+
+/// The coins a reclaim of a lowest node takes back, checked: `leaf` is the
+/// RECLAIM or RECLAIM-D leaf the signer is asked to sign for, `prevouts` the
+/// outputs the reclaim's inputs spend, `slots` every slot of the node in
+/// owner order, `bases` the transactions the coins of holders rest on.
+///
+/// Each slot's record rebuilds the node from its own leaf
+/// ([`arca_covenant::LeafRecord::branch`]): the leaf's script, salt included,
+/// pins its entry, the entries the node's children hash `H`, and `H` the
+/// reclaim leaf, which must be `leaf`. So the salt a slot is recorded under
+/// is the one the node itself commits to, whatever the server says. A slot
+/// consents by its own owner's release, or, on a node with RECLAIM-D, by its
+/// owner's delegation followed down to the releases of the coins it became
+/// ([`Reclaiming::coin`]); RECLAIM takes only the first. Every release is
+/// checked as the script checks it. The chain takes any witness that fits, so
+/// what makes a reclaim safe is that every coin resting on the node is among
+/// those returned, and none of them was paid on: the caller refuses the
+/// reclaim when the record holds a spend under any of their salts, and
+/// records a release under each ([`SpendRecord::admit_releases`]).
+pub fn check_reclaim(operator: &XOnlyPublicKey, chain: arca_covenant::Chain, prevouts: &[elements::TxOut], leaf: &Script,
+	slots: &[WireReclaimSlot], bases: &[elements::Transaction]) -> Result<Vec<ReleasedCoin>, String>
+{
+	use arca_covenant::{LeafRecord, ValidOrigin};
+	if !is_reclaim(leaf) {
+		return Err("the leaf is no RECLAIM or RECLAIM-D of a lowest node".into());
+	}
+	if slots.is_empty() {
+		return Err("a reclaim names every slot of its node".into());
+	}
+	if slots.iter().fold(0usize, |n, s| n.saturating_add(s.consent.steps())) > arca_covenant::node::RECLAIM_STEPS {
+		return Err(format!("the consents take more than RECLAIM-D's {} steps", arca_covenant::node::RECLAIM_STEPS));
+	}
+	let held: Vec<AssetId> = prevouts.iter().filter_map(|p| p.asset.explicit()).collect();
+	let mut out = vec![];
+	for (i, slot) in slots.iter().enumerate() {
+		let record = LeafRecord::from_bytes(&unhex(&slot.record)?).map_err(|e| format!("slot {}'s record: {}", i, e))?;
+		if record.chain != chain || record.schedule.operator != *operator {
+			return Err(format!("slot {}'s record is of another chain or another operator", i));
+		}
+		let branch = record.branch().map_err(|e| format!("slot {}'s record: {}", i, e))?;
+		let lowest = branch.nodes.last().ok_or_else(|| format!("slot {}'s record has no node", i))?;
+		let reclaim = lowest.reclaim.as_ref().ok_or_else(|| format!("slot {}'s record has no RECLAIM", i))?;
+		let delegated = reclaim.delegated.as_ref() == Some(leaf);
+		if reclaim.script != *leaf && !delegated {
+			return Err(format!("slot {}'s record does not rebuild the node reclaimed: its leaf, its salt or its place is another's", i));
+		}
+		if record.lowest.index as usize != i || reclaim.owners.len() != slots.len() {
+			return Err(format!("the node has {} slots, and the record given for slot {} is slot {}'s", reclaim.owners.len(), i,
+				record.lowest.index));
+		}
+		let by = Reclaiming { operator: *operator, chain, node: lowest.children_hash(), prefix: &reclaim.prefix, held: held.clone(), bases };
+		match &slot.consent {
+			WireConsent::Release { key, signature, connector, .. } => {
+				if unhex(key)? != record.owner.serialize() {
+					return Err(format!("slot {} is released by another key than its owner's", i));
+				}
+				let (m, digest) = by.release(&record.owner, signature, connector)?;
+				out.push(ReleasedCoin { owner: record.owner.serialize(), salt: record.salt(), connector: m.into_inner().to_byte_array(), digest });
+			},
+			consent @ WireConsent::Delegation { .. } => {
+				if !delegated {
+					return Err(format!("slot {} consents by a delegation, which RECLAIM does not take", i));
+				}
+				let coin = by.coin(consent, 0, &mut out)?;
+				let is_slot = matches!(&coin.origin, ValidOrigin::Leaf { valid, .. }
+					if valid.branch.nodes.last().is_some_and(|n| n.children_hash() == by.node))
+					&& coin.leaf.owner == record.owner && coin.leaf.salt == record.salt();
+				if !is_slot {
+					return Err(format!("slot {}'s consent does not start at the slot's own leaf", i));
+				}
+			},
+		}
+	}
+	out.sort_by_key(|c| (c.salt, c.digest));
+	out.dedup();
+	Ok(out)
+}
+
+/// The coins a release of slots of an accumulator batch without a sweep
+/// takes back, checked: `state` is the batch's state under the signer's key,
+/// spent at input `input` of `tx`, and `slots` the slots released, in
+/// increasing order. Each slot's record rebuilds its place in the batch from
+/// its own leaf ([`arca_covenant::AccumulatorRecord::exit`]), so its salt is
+/// the one the batch's root commits to; its owner's release is checked as
+/// the program checks it; and the transaction must leave the rest under the
+/// state that follows the release of exactly these slots, so the signature
+/// frees no slot that is not named. The caller records a release under each
+/// salt before it signs ([`SpendRecord::admit_releases`]).
+pub fn check_accumulator_release(chain: arca_covenant::Chain, state: &arca_covenant::AccumulatorPolicy, tx: &elements::Transaction,
+	prevouts: &[elements::TxOut], input: usize, slots: &[WireReleasedSlot]) -> Result<Vec<ReleasedCoin>, String>
+{
+	use arca_covenant::accumulator::{release_digest, Released};
+	let spent = prevouts.get(input).and_then(ExplicitOutput::from_txout).filter(|o| o.script_pubkey == state.script_pubkey())
+		.ok_or_else(|| format!("input {} spends no explicit output of the accumulator batch of root {} in that state under this signer's key",
+			input, hex(&state.root)))?;
+	let mut released = Vec::with_capacity(slots.len());
+	let mut out = Vec::with_capacity(slots.len());
+	for s in slots {
+		let record = arca_covenant::AccumulatorRecord::from_bytes(&unhex(&s.record)?).map_err(|e| format!("a slot's record: {}", e))?;
+		if record.chain != chain || record.operator() != state.operator {
+			return Err(format!("slot {}'s record is of another chain or another operator", record.slot));
+		}
+		let exit = record.exit().map_err(|e| format!("slot {}'s record: {}", record.slot, e))?;
+		let connector: AssetId = s.connector.parse().map_err(|e| format!("connector: {}", e))?;
+		let signature = Signature::from_slice(&unhex(&s.signature)?).map_err(|e| format!("a release's signature: {}", e))?;
+		if !prevouts.iter().any(|p| p.asset.explicit() == Some(connector)) {
+			return Err(format!("slot {}'s release names the connector asset {}, which no input of the release holds", record.slot, connector));
+		}
+		out.push(ReleasedCoin {
+			owner: record.owner.serialize(), salt: record.salt(), connector: connector.into_inner().to_byte_array(),
+			digest: release_digest(&chain, &state.root, &exit.record.record(exit.slot), connector),
+		});
+		released.push(Released { exit, connector, signature });
+	}
+	// In the batch, each bit clear, each release its owner's.
+	let weight = state.check_release_slots(&chain, &released).map_err(|e| e.to_string())?;
+	let rest = spent.value.checked_sub(weight)
+		.ok_or_else(|| format!("the slots weigh {}, more than the {} the batch holds", weight, spent.value))?;
+	// What is left stays under the state after exactly these slots: the
+	// program takes no other set with this signature.
+	if rest > 0 {
+		let next: Vec<u16> = released.iter().map(|r| r.exit.slot).collect();
+		let after = state.after_all(&next).script_pubkey();
+		let kept = tx.output.get(2 * input + 1).filter(|o| o.nonce.is_null()).and_then(ExplicitOutput::from_txout)
+			.is_some_and(|o| o.asset == spent.asset && o.value == rest && o.script_pubkey == after);
+		if !kept {
+			return Err(format!("output {} is not the batch's rest of {} under the state after the slots named: the release would \
+				free other slots than those it records", 2 * input + 1, rest));
+		}
+	}
+	Ok(out)
 }
 
 /// Why the signer will not sign a spend: `Ok` when `leaf` names `operator`
@@ -690,13 +1077,59 @@ pub const ALREADY_SIGNED: &str = "already_signed";
 /// not read or written), which the same request may get past later.
 pub const DECLINED: &str = "declined";
 
-/// What a rebindable message the signer signed is, for its record.
+/// What an entry of the record is: a rebindable message the signer signed,
+/// or a coin it let go back to the operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Signed {
 	/// Into anything but a forfeit output: one per salt.
 	Spend,
 	/// Into a forfeit output for the round whose connector asset is this.
 	Forfeit([u8; 32]),
+	/// No rebindable message: the coin's holder released its place in its
+	/// batch for the round whose connector asset is this, and the signer
+	/// signed the reclaim, or the release of slots, that takes the place
+	/// back. The entry's digest is the release its holder signed.
+	Release([u8; 32]),
+}
+
+impl Signed {
+	/// The kind's word in a line of the record and on the wire.
+	pub fn name(&self) -> &'static str {
+		match self {
+			Signed::Spend => "spend",
+			Signed::Forfeit(_) => "forfeit",
+			Signed::Release(_) => "release",
+		}
+	}
+
+	/// The kind in a sentence: `the spend`, `the forfeit`, `the release`.
+	pub fn the(&self) -> &'static str {
+		match self {
+			Signed::Spend => "the spend",
+			Signed::Forfeit(_) => "the forfeit",
+			Signed::Release(_) => "the release",
+		}
+	}
+
+	/// The connector asset of the round a forfeit or a release names.
+	pub fn connector(&self) -> Option<[u8; 32]> {
+		match self {
+			Signed::Spend => None,
+			Signed::Forfeit(m) | Signed::Release(m) => Some(*m),
+		}
+	}
+}
+
+/// A coin a reclaim or a release of slots takes back, as the signer records
+/// it before it signs: the key that released it, the coin's salt, the
+/// connector asset `M` of the round its release names, and the release the
+/// key signed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReleasedCoin {
+	pub owner: [u8; 32],
+	pub salt: [u8; 32],
+	pub connector: [u8; 32],
+	pub digest: [u8; 32],
 }
 
 /// A leaf, as each entry of the record names it: its owner's key and its salt.
@@ -1007,16 +1440,17 @@ impl Entry {
 	fn text(&self) -> String {
 		match self.kind {
 			Signed::Spend => format!("{} spend {} {} {}", self.n, hex(&self.owner), hex(&self.salt), hex(&self.digest)),
-			Signed::Forfeit(m) => format!("{} forfeit {} {} {} {}", self.n, hex(&self.owner), hex(&self.salt), hex(&self.digest), hex(&m)),
+			Signed::Forfeit(m) | Signed::Release(m) => format!("{} {} {} {} {} {}", self.n, self.kind.name(), hex(&self.owner),
+				hex(&self.salt), hex(&self.digest), hex(&m)),
 		}
 	}
 
 	pub fn to_wire(&self) -> WireEntry {
 		WireEntry {
 			entry: self.n,
-			kind: match self.kind { Signed::Spend => "spend", Signed::Forfeit(_) => "forfeit" }.into(),
+			kind: self.kind.name().into(),
 			owner: hex(&self.owner), salt: hex(&self.salt), digest: hex(&self.digest),
-			connector: match self.kind { Signed::Forfeit(m) => Some(hex(&m)), Signed::Spend => None },
+			connector: self.kind.connector().map(|m| hex(&m)),
 			hash: hex(&self.hash),
 		}
 	}
@@ -1027,6 +1461,7 @@ impl Entry {
 			kind: match (w.kind.as_str(), &w.connector) {
 				("spend", None) => Signed::Spend,
 				("forfeit", Some(m)) => Signed::Forfeit(unhex32(m)?),
+				("release", Some(m)) => Signed::Release(unhex32(m)?),
 				_ => return Err(format!("an entry of kind {:?}", w.kind)),
 			},
 			owner: unhex32(&w.owner)?, salt: unhex32(&w.salt)?, digest: unhex32(&w.digest)?, hash: unhex32(&w.hash)?,
@@ -1098,7 +1533,7 @@ fn check_line(line: &[u8], prev: Option<&[u8; 32]>) -> Result<(u64, [u8; 32], [u
 	let ok = match f.as_slice() {
 		[n, kind, rest @ ..] => {
 			n.iter().all(u8::is_ascii_digit) && !n.is_empty()
-				&& ((*kind == b"spend" && rest.len() == 4) || (*kind == b"forfeit" && rest.len() == 5))
+				&& ((*kind == b"spend" && rest.len() == 4) || ((*kind == b"forfeit" || *kind == b"release") && rest.len() == 5))
 				&& rest.iter().all(|x| is_hex32(x))
 		},
 		_ => false,
@@ -1129,6 +1564,7 @@ fn parse_entry(line: &str) -> Result<Entry, String> {
 	let (kind, owner, salt, digest, hash) = match f.as_slice() {
 		[_, "spend", o, s, d, h] => (Signed::Spend, *o, *s, *d, *h),
 		[_, "forfeit", o, s, d, m, h] => (Signed::Forfeit(unhex32(m)?), *o, *s, *d, *h),
+		[_, "release", o, s, d, m, h] => (Signed::Release(unhex32(m)?), *o, *s, *d, *h),
 		_ => return Err("not a record line".into()),
 	};
 	Ok(Entry { n, kind, owner: unhex32(owner)?, salt: unhex32(salt)?, digest: unhex32(digest)?, hash: unhex32(hash)? })
@@ -1983,17 +2419,75 @@ impl SpendRecord {
 			return Ok(Some(*e));
 		}
 		for e in &had {
-			if e.digest != *digest {
+			// A release is no message of `S`'s under the salt: it stands
+			// beside the forfeit for its own round, which gives the same coin
+			// up, and beside another release for that round (of another node
+			// the coin rests on), and beside nothing else.
+			let stands = match (e.kind, kind) {
+				(Signed::Release(a), Signed::Release(b)) | (Signed::Release(a), Signed::Forfeit(b)) | (Signed::Forfeit(a), Signed::Release(b)) => a == b,
+				(Signed::Release(_), _) | (_, Signed::Release(_)) => false,
+				_ => e.digest == *digest,
+			};
+			if stands {
+				continue;
+			}
+			if matches!(e.kind, Signed::Release(_)) || matches!(kind, Signed::Release(_)) {
 				return Err(format!(
-					"{}: S has already co-signed {} {} under salt {} (entry {}, for the leaf of {}); the signer co-signs one \
-					 message under a salt, ever, since its signature commits to the salt and not to the owner, and two \
-					 messages under one salt burn the operator's bond",
-					ALREADY_SIGNED, match e.kind { Signed::Spend => "the spend", Signed::Forfeit(_) => "the forfeit" }, hex(&e.digest),
-					hex(salt), e.n, hex(&e.owner),
+					"{}: the record holds {} {} under salt {} (entry {}, for the leaf of {}), and the signer is asked for {} under it: a \
+					 coin its holder released goes back to the operator and is spent or given up in no other round, and a coin that was \
+					 paid on, or given up in another round, is released by nobody but the holders it moved to",
+					ALREADY_SIGNED, e.kind.the(), hex(&e.digest), hex(salt), e.n, hex(&e.owner), kind.the(),
 				));
 			}
+			return Err(format!(
+				"{}: S has already co-signed {} {} under salt {} (entry {}, for the leaf of {}); the signer co-signs one \
+				 message under a salt, ever, since its signature commits to the salt and not to the owner, and two \
+				 messages under one salt burn the operator's bond",
+				ALREADY_SIGNED, e.kind.the(), hex(&e.digest), hex(salt), e.n, hex(&e.owner),
+			));
 		}
 		Ok(None)
+	}
+
+	/// Whether the signer may sign a reclaim, or a release of slots, that
+	/// takes back every coin of `coins`: when it may, a release is in the
+	/// record under each coin's salt, on disk, before this returns, and the
+	/// latest of their entries is returned. Every coin is checked before any
+	/// is recorded: a coin paid on out of round (a spend under its salt),
+	/// given up or released for another round, or of a salt a compaction
+	/// dropped, refuses them all ([`Self::admissible`]), and so does one coin
+	/// released for two rounds among `coins` themselves. A release once
+	/// recorded stays, signed or not: its coin's holder gave it up, and no
+	/// spend under its salt is signed after it.
+	pub fn admit_releases(&mut self, coins: &[ReleasedCoin]) -> Result<Entry, String> {
+		self.releases_admissible(coins)?;
+		let mut last: Option<Entry> = None;
+		for c in coins {
+			let e = self.admit(&c.owner, &c.salt, Signed::Release(c.connector), &c.digest)?;
+			if last.is_none_or(|l| e.n > l.n) {
+				last = Some(e);
+			}
+		}
+		Ok(last.expect("at least one coin"))
+	}
+
+	/// [`Self::admit_releases`], reading the record and writing nothing.
+	/// The coins are checked against each other first: each is recorded in
+	/// turn, so two releases of one coin for two rounds would pass the record
+	/// as it was and refuse the second only once the first is written.
+	pub fn releases_admissible(&self, coins: &[ReleasedCoin]) -> Result<(), String> {
+		if coins.is_empty() {
+			return Err("a reclaim releases at least one coin".into());
+		}
+		let mut rounds = std::collections::HashMap::with_capacity(coins.len());
+		for c in coins {
+			if let Some(m) = rounds.insert(c.salt, c.connector).filter(|m| *m != c.connector) {
+				return Err(format!(
+					"{}: the request releases the coin under salt {} for two rounds, of connectors {} and {}: a coin goes back \
+					 to the operator for one round, and nothing is recorded for any coin", DECLINED, hex(&c.salt), hex(&m), hex(&c.connector)));
+			}
+		}
+		coins.iter().try_for_each(|c| self.admissible(&c.salt, Signed::Release(c.connector), &c.digest).map(|_| ()))
 	}
 
 	/// Compacts the record at `from` (kept for `operator` on the chain of
@@ -2329,7 +2823,8 @@ impl SignerClient {
 	}
 
 	/// The entries of the signer's record under `salt`: what `S` has
-	/// co-signed for a leaf of that salt, a spend or forfeits.
+	/// co-signed for a leaf of that salt, a spend or forfeits, and the
+	/// releases recorded under it.
 	pub async fn under(&self, salt: &[u8; 32]) -> Result<Vec<Entry>, SignerError> {
 		let r = self.ask(&Request::Under { salt: hex(salt) }).await?;
 		r.entries.unwrap_or_default().iter().map(Entry::from_wire).collect::<Result<_, _>>().map_err(SignerError::Answer)
@@ -2533,13 +3028,15 @@ impl SignerClient {
 		Signature::from_slice(&unhex(&s).map_err(SignerError::Answer)?).map_err(|e| SignerError::Answer(e.to_string()))
 	}
 
-	/// `S`'s signature over the outputs of `tx`, a release of slots from the
-	/// accumulator batch output of state `state` it spends at input `input`
-	/// (`prevouts` the outputs every input spends): over
+	/// `S`'s signature over the outputs of `tx`, a release of `slots` from
+	/// the accumulator batch output of state `state` it spends at input
+	/// `input` (`prevouts` the outputs every input spends): over
 	/// [`arca_covenant::accumulator::payout_digest`], which the signer builds
-	/// itself. The transaction goes without its witnesses.
+	/// itself, once it has recorded a release under each slot's salt
+	/// ([`check_accumulator_release`]). The transaction goes without its
+	/// witnesses.
 	pub async fn accumulator_release(&self, tx: &elements::Transaction, prevouts: &[elements::TxOut], input: usize,
-		state: &arca_covenant::AccumulatorPolicy) -> Result<Signature, SignerError>
+		state: &arca_covenant::AccumulatorPolicy, slots: &[WireReleasedSlot]) -> Result<Signature, SignerError>
 	{
 		let mut bare = tx.clone();
 		for i in &mut bare.input {
@@ -2551,9 +3048,61 @@ impl SignerClient {
 			input: input as u32,
 			root: hex(&state.root),
 			bitmap: hex(&state.bitmap.to_bytes()),
+			slots: slots.to_vec(),
+			known: self.known().await?,
+			check: false,
 		}).await?;
-		let s = r.signature.ok_or_else(|| SignerError::Answer("no signature".into()))?;
-		Signature::from_slice(&unhex(&s).map_err(SignerError::Answer)?).map_err(|e| SignerError::Answer(e.to_string()))
+		self.recorded(&r).await
+	}
+
+	/// `S`'s signature over the reclaim of a lowest node by its RECLAIM or
+	/// RECLAIM-D leaf `leaf`, at input `input` of `tx` (`prevouts` the
+	/// outputs every input spends), once the signer has followed `slots`,
+	/// every slot of the node in owner order, down to the coins the reclaim
+	/// takes back, and recorded a release under each one's salt
+	/// ([`check_reclaim`]). `bases` are the transactions the coins of holders
+	/// other than the slots' owners rest on. The transaction goes without its
+	/// witnesses.
+	pub async fn reclaim(&self, tx: &elements::Transaction, prevouts: &[elements::TxOut], input: usize, leaf: &Script,
+		slots: &[WireReclaimSlot], bases: &[elements::Transaction]) -> Result<Signature, SignerError>
+	{
+		let mut bare = tx.clone();
+		for i in &mut bare.input {
+			i.witness = Default::default();
+		}
+		let r = self.ask(&Request::Reclaim {
+			tx: hex(&elements::encode::serialize(&bare)),
+			prevouts: prevouts.iter().map(|p| hex(&elements::encode::serialize(p))).collect(),
+			input: input as u32,
+			leaf: hex(leaf.as_bytes()),
+			slots: slots.to_vec(),
+			bases: bases.iter().map(|t| hex(&elements::encode::serialize(t))).collect(),
+			known: self.known().await?,
+			check: false,
+		}).await?;
+		self.recorded(&r).await
+	}
+
+	/// The latest entry of the signer's record the server's database knows,
+	/// as a request names it.
+	async fn known(&self) -> Result<Option<WireEntryRef>, SignerError> {
+		Ok(match &self.store {
+			Some(store) => store.signer_head().await.map_err(|e| SignerError::Database(e.to_string()))?
+				.map(|(entry, hash)| WireEntryRef { entry, hash: hex(&hash), signature: None }),
+			None => None,
+		})
+	}
+
+	/// The signature of an answer that recorded entries, the database told
+	/// the record's head it came with.
+	async fn recorded(&self, r: &Response) -> Result<Signature, SignerError> {
+		let head = SignedHead::from_answer(r)?;
+		if let (Some(store), Some(h)) = (&self.store, &head) {
+			self.keep_acks(h).await?;
+			store.set_signer_head_signed(h.entry, &h.hash, h.signature.as_ref()).await.map_err(|e| SignerError::Database(e.to_string()))?;
+		}
+		let s = r.signature.as_deref().ok_or_else(|| SignerError::Answer("no signature".into()))?;
+		Signature::from_slice(&unhex(s).map_err(SignerError::Answer)?).map_err(|e| SignerError::Answer(e.to_string()))
 	}
 
 	/// `S`'s exit authorisation for the slot of record `record` in the
@@ -2570,6 +3119,194 @@ impl SignerClient {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A new record of no keepers in a directory of its own, for `test`.
+	fn new_record(test: &str) -> (PathBuf, XOnlyPublicKey, elements::BlockHash) {
+		use elements::secp256k1_zkp::{Keypair, SECP256K1};
+		let dir = std::env::temp_dir().join(format!("arca-signer-record-{}-{}", test, std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let operator = Keypair::from_seckey_slice(SECP256K1, &[7; 32]).unwrap().x_only_public_key().0;
+		let genesis = elements::BlockHash::from_byte_array([9; 32]);
+		let path = dir.join("record");
+		SpendRecord::create(&path, &operator, &genesis, &RecordKeepers::default()).unwrap();
+		(path, operator, genesis)
+	}
+
+	fn coin(salt: u8, connector: u8, digest: u8) -> ReleasedCoin {
+		ReleasedCoin { owner: [salt ^ 0xff; 32], salt: [salt; 32], connector: [connector; 32], digest: [digest; 32] }
+	}
+
+	/// A release is recorded under its coin's salt, and stands there beside
+	/// the forfeit for its own round and another release for that round, and
+	/// beside nothing else: no spend, and no forfeit or release for another
+	/// round, before it or after it.
+	#[test]
+	fn a_release_stands_beside_its_rounds_forfeit_and_beside_no_spend() {
+		let (path, operator, genesis) = new_record("releases");
+		let (mut r, _) = SpendRecord::open(&path, &operator, &genesis).unwrap();
+		let refused = |e: String, has: &str| assert!(e.starts_with("already_signed:") && e.contains(has), "{}", e);
+		let (m, other) = ([0x4d; 32], [0x4e; 32]);
+
+		// Given up in a round, then released for it: the usual order.
+		r.admit(&[1; 32], &[1; 32], Signed::Forfeit(m), &[0x10; 32]).unwrap();
+		let e = r.admit_releases(&[coin(1, 0x4d, 0x11)]).unwrap();
+		assert_eq!((e.n, e.kind, e.salt, e.digest), (2, Signed::Release(m), [1; 32], [0x11; 32]));
+		assert_eq!(r.entries_under(&[1; 32]).unwrap().iter().map(|e| e.kind).collect::<Vec<_>>(), vec![Signed::Forfeit(m), Signed::Release(m)]);
+		// The same forfeit again is the entry it was; a spend is refused, and
+		// the refusal names the first entry under the salt it does not stand
+		// beside: the forfeit, a message `S` signed, before the release.
+		assert_eq!(r.admit(&[1; 32], &[1; 32], Signed::Forfeit(m), &[0x10; 32]).unwrap().n, 1);
+		refused(r.admit(&[1; 32], &[1; 32], Signed::Spend, &[0x12; 32]).unwrap_err(), "the forfeit");
+		refused(r.admit(&[1; 32], &[1; 32], Signed::Spend, &[0x11; 32]).unwrap_err(), "the forfeit");
+		assert_eq!(r.head().0, 2, "a refusal writes nothing");
+
+		// Released first: no spend signs after it, were its digest the
+		// release's own; its round's forfeit still signs, no other's, and a
+		// release for another round is refused.
+		assert_eq!(r.admit_releases(&[coin(2, 0x4d, 0x20)]).unwrap().n, 3);
+		refused(r.admit(&[2; 32], &[2; 32], Signed::Spend, &[0x24; 32]).unwrap_err(), "the release");
+		refused(r.admit(&[2; 32], &[2; 32], Signed::Spend, &[0x20; 32]).unwrap_err(), "the release");
+		refused(r.admit(&[2; 32], &[2; 32], Signed::Forfeit(other), &[0x21; 32]).unwrap_err(), "the release");
+		refused(r.admit_releases(&[coin(2, 0x4e, 0x20)]).unwrap_err(), "the release");
+		assert_eq!(r.admit(&[2; 32], &[2; 32], Signed::Forfeit(m), &[0x21; 32]).unwrap().n, 4);
+		// A second forfeit for the round, another message, is still a second.
+		refused(r.admit(&[2; 32], &[2; 32], Signed::Forfeit(m), &[0x22; 32]).unwrap_err(), "the forfeit");
+		// The coin's release of another node it rests on, for the same round.
+		assert_eq!(r.admit_releases(&[coin(2, 0x4d, 0x23)]).unwrap().n, 5);
+		// Asked again: the entries they were, nothing added.
+		assert_eq!(r.admit_releases(&[coin(2, 0x4d, 0x20), coin(2, 0x4d, 0x23), coin(1, 0x4d, 0x11)]).unwrap().n, 5);
+		assert_eq!(r.head().0, 5);
+
+		// Paid on out of round, then a release by the key it left: refused,
+		// whatever round it names.
+		r.admit(&[3; 32], &[3; 32], Signed::Spend, &[0x30; 32]).unwrap();
+		refused(r.admit_releases(&[coin(3, 0x4d, 0x31)]).unwrap_err(), "the spend");
+		refused(r.admit_releases(&[coin(3, 0x4d, 0x30)]).unwrap_err(), "the spend");
+		// Given up in another round than the release names.
+		r.admit(&[4; 32], &[4; 32], Signed::Forfeit(other), &[0x40; 32]).unwrap();
+		refused(r.admit_releases(&[coin(4, 0x4d, 0x41)]).unwrap_err(), "the forfeit");
+
+		// All of a reclaim's coins or none: one coin paid on refuses the
+		// reclaim, and the others' releases are not recorded.
+		let head = r.head();
+		refused(r.admit_releases(&[coin(5, 0x4d, 0x50), coin(3, 0x4d, 0x31), coin(6, 0x4d, 0x60)]).unwrap_err(), "the spend");
+		assert_eq!(r.head(), head);
+		assert!(r.entries_under(&[5; 32]).unwrap().is_empty() && r.entries_under(&[6; 32]).unwrap().is_empty());
+		assert!(r.releases_admissible(&[coin(5, 0x4d, 0x50), coin(6, 0x4d, 0x60)]).is_ok());
+		assert!(r.releases_admissible(&[coin(5, 0x4d, 0x50), coin(3, 0x4d, 0x31)]).is_err());
+		assert_eq!(r.head(), head, "asking writes nothing");
+		assert!(r.admit_releases(&[]).is_err());
+		assert_eq!(r.admit_releases(&[coin(5, 0x4d, 0x50), coin(6, 0x4d, 0x60)]).unwrap().n, head.0 + 2);
+
+		// Read back from disk as written, and carried on the wire.
+		let before: Vec<Entry> = r.entries_after(0, 100).unwrap();
+		drop(r);
+		let (r, repaired) = SpendRecord::open(&path, &operator, &genesis).unwrap();
+		assert!(repaired.is_none());
+		assert_eq!(r.entries_after(0, 100).unwrap(), before);
+		let release = r.entries_under(&[5; 32]).unwrap()[0];
+		let wire = release.to_wire();
+		assert_eq!((wire.kind.as_str(), wire.connector.as_deref()), ("release", Some(hex(&m).as_str())));
+		assert_eq!(Entry::from_wire(&wire).unwrap(), release);
+		assert!(Entry::from_wire(&WireEntry { connector: None, ..wire.clone() }).is_err(), "a release names its round");
+		refused(r.admissible(&[5; 32], Signed::Spend, &[0x51; 32]).unwrap_err(), "the release");
+		drop(r);
+
+		// A compaction that drops a released coin's salt keeps the salt: no
+		// message and no release under it after.
+		let into = path.with_file_name("compacted");
+		let drop_salts: std::collections::HashSet<[u8; 32]> = [[5u8; 32]].into_iter().collect();
+		SpendRecord::compact(&path, &into, &operator, &genesis, &drop_salts).unwrap();
+		let (mut r, _) = SpendRecord::open(&into, &operator, &genesis).unwrap();
+		assert!(r.dropped(&[5; 32]) && r.entries_under(&[5; 32]).unwrap().is_empty());
+		refused(r.admit_releases(&[coin(5, 0x4d, 0x50)]).unwrap_err(), "compacted");
+		assert_eq!(r.entries_under(&[6; 32]).unwrap().len(), 1, "a release carried over");
+		refused(r.admit(&[6; 32], &[6; 32], Signed::Spend, &[0x61; 32]).unwrap_err(), "the release");
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	/// One request that releases a coin for two rounds is refused whole
+	/// before anything is written, though the record as it was takes either
+	/// release alone: no release of it, nor of the request's other coins.
+	#[test]
+	fn a_release_of_one_coin_for_two_rounds_in_one_request_records_nothing() {
+		let (path, operator, genesis) = new_record("releases-batch");
+		let (mut r, _) = SpendRecord::open(&path, &operator, &genesis).unwrap();
+		r.admit(&[1; 32], &[1; 32], Signed::Forfeit([0x4d; 32]), &[0x10; 32]).unwrap();
+		let head = r.head();
+		let declined = |e: String| assert!(e.starts_with("declined:") && e.contains("two rounds"), "{}", e);
+
+		for batch in [
+			vec![coin(7, 0x4d, 0x70), coin(8, 0x4d, 0x80), coin(7, 0x4e, 0x71)],
+			// The same digest under both rounds, and the conflict first.
+			vec![coin(7, 0x4d, 0x70), coin(7, 0x4e, 0x70), coin(8, 0x4d, 0x80)],
+			// The coin the record gave up for its round released for it
+			// first, which alone the record takes, then the conflict.
+			vec![coin(9, 0x4d, 0x90), coin(1, 0x4d, 0x11), coin(9, 0x4f, 0x91)],
+		] {
+			assert!(batch.iter().all(|c| r.releases_admissible(&[*c]).is_ok()), "each release alone is admissible");
+			declined(r.releases_admissible(&batch).unwrap_err());
+			declined(r.admit_releases(&batch).unwrap_err());
+			assert_eq!(r.head(), head, "a refused request records nothing");
+			for salt in [[1; 32], [7; 32], [8; 32], [9; 32]] {
+				let held = r.entries_under(&salt).unwrap();
+				assert!(held.iter().all(|e| !matches!(e.kind, Signed::Release(_))), "no release under {}", hex(&salt));
+			}
+		}
+
+		// One coin's releases of two nodes for the same round, in one
+		// request, still stand together.
+		assert_eq!(r.admit_releases(&[coin(7, 0x4d, 0x70), coin(7, 0x4d, 0x72)]).unwrap().n, head.0 + 2);
+		drop(r);
+		let (r, repaired) = SpendRecord::open(&path, &operator, &genesis).unwrap();
+		assert!(repaired.is_none());
+		assert_eq!(r.head().0, head.0 + 2, "on disk as recorded");
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	/// A lowest node's RECLAIM and RECLAIM-D are told from every other leaf
+	/// the operator signs for by the release prefix they push: the signer
+	/// signs neither as a plain spend.
+	#[test]
+	fn a_reclaim_leaf_is_told_from_the_operators_other_paths() {
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::secp256k1_zkp::{Keypair, SECP256K1};
+		let key = |b: u8| Keypair::from_seckey_slice(SECP256K1, &[b; 32]).unwrap().x_only_public_key().0;
+		let chain = arca_covenant::Chain::new(elements::BlockHash::from_byte_array([9; 32]));
+		let delay = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+		for (schedule, delegated) in [
+			(arca_covenant::ClockSchedule::never(key(7)), false),
+			(arca_covenant::ClockSchedule::never(key(7)), true),
+			(arca_covenant::ClockSchedule::new(AssetId::from_slice(&[5; 32]).unwrap(), key(7), delay,
+				vec![MedianTime::from_consensus(1_900_000_000).unwrap()]).unwrap(), true),
+		] {
+			let leaves: Vec<LeafSpec> = (0..5u8).map(|i| LeafSpec {
+				claim: None, template: arca_covenant::Template::Vtxo1, owner: key(20 + i), value: 1_000_000, owner_nonce: [i + 1; 32],
+				operator_nonce: [i + 101; 32], exit_delay: delay, unlock_hash: [i + 60; 32], htlc: None, order: None, landing: None, channel: None,
+			}).collect();
+			let tree = Tree::build(TreeParams { asset: AssetId::from_slice(&[7; 32]).unwrap(), chain, schedule, burn: false,
+				delegated_reclaim: delegated, radix: 4, reserve: ReserveRule::Fixed { node: 1, entry: 1 }, min_leaf: 1_000 }, &leaves).unwrap();
+			for (level, nodes) in tree.levels().iter().enumerate() {
+				for node in nodes {
+					assert!(!is_reclaim(&node.policy.unroll_script()), "an unroll is no reclaim");
+					if let Some(sweep) = node.policy.sweep_script() {
+						assert!(!is_reclaim(&sweep), "a sweep is no reclaim");
+					}
+					assert_eq!(node.policy.reclaim_script().is_some(), level == 0, "only a lowest node carries RECLAIM");
+					for leaf in node.policy.reclaim_script().into_iter().chain(node.policy.reclaim_delegated_script()) {
+						assert!(is_reclaim(&leaf));
+						// And each still names S with OP_CHECKSIG, as a spend must.
+						assert!(leaf.as_bytes().ends_with(&[&[0x20u8][..], &key(7).serialize(), &[0xac]].concat()));
+					}
+					assert_eq!(node.policy.reclaim_delegated_script().is_some(), level == 0 && delegated);
+				}
+			}
+		}
+		assert!(!is_reclaim(&Script::from([&[0x20u8][..], &key(7).serialize(), &[0xac]].concat())));
+		assert!(!is_reclaim(&Script::from(vec![0x0c, b'A', b'r', b'c', b'a', b'/', b'r', b'e', b'l', b'e', b'a', b's', b'e'])),
+			"the tag alone, without a chain and a node, is no release prefix");
+	}
 
 	#[test]
 	fn a_forfeit_that_gives_the_coin_away_to_its_fee_is_not_signed() {

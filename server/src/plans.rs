@@ -360,7 +360,7 @@ impl Plans {
 		if let Some(e) = held.first() {
 			return Err(PlanError::Conflict(format!("coin {}: the operator's signer has already co-signed {} under its salt (entry {}): \
 				it is refreshed in no round, its owner's way home is its exit", coin, match e.kind { Signed::Forfeit(_) => "a forfeit",
-				Signed::Spend => "a spend" }, e.n)));
+				Signed::Spend => "a spend", Signed::Release(_) => "a release" }, e.n)));
 		}
 		Ok(c)
 	}

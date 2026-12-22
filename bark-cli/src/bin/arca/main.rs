@@ -172,6 +172,15 @@ enum Cmd {
 		/// vtxo-1 or vtxo-2.
 		template: Option<String>,
 	},
+	/// The wallet's own floor under the anchor depth, after setting it when
+	/// one is given: the least Bitcoin blocks it counts on a block's anchor
+	/// before it calls the block final, whatever its operator publishes.
+	/// Unset, one block on the main chain and none on a test chain; 0 goes
+	/// back to that.
+	AnchorDepthFloor {
+		/// Bitcoin blocks.
+		blocks: Option<u64>,
+	},
 	/// Shows, or sets with `on` or `off`, whether the wallet trades only when
 	/// every checkpoint of the trade has its owner's exit: with it on, a swap
 	/// or a fill without it is refused before anything is signed.
@@ -1684,6 +1693,7 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		Cmd::Info => w.info(),
 		Cmd::Supply { asset: a } => w.supply(asset(&a)?),
 		Cmd::LeafTemplate { template } => w.leaf_template(template.as_deref()),
+		Cmd::AnchorDepthFloor { blocks } => w.anchor_depth_floor(blocks),
 		Cmd::RequireCheckpointExit { set } => w.require_checkpoint_exit(match set.as_deref() {
 			None => None,
 			Some("on") => Some(true),

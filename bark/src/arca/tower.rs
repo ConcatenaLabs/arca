@@ -52,6 +52,18 @@
 //! still takes a deposit in the clear (`{"genesis_hash", "record",
 //! "bases"}`).
 //!
+//! **One deposit, one id.** Every deposit is kept under its own id (a plain
+//! one's the hash of its record, a lock's and an offboard's that hash with
+//! their own suffix, a sealed one's that of its withdrawal key, salt and
+//! blob), and taking one removes or replaces no other. A deposit leaves a
+//! watchtower only by its withdrawal, signed by its owner key, and a lock's
+//! is replaced only by the same lock's, whose endings the key of its side
+//! signs; the date it acts from, which nobody signs, stays the one it was
+//! first taken with. Whoever else holds a coin's record (the lock's other
+//! side, a sender up its lineage, the operator) can add a deposit of its
+//! own, and can take none away. A lock's record is taken only as a lock's
+//! deposit.
+//!
 //! **The watchtower's side.** A watchtower is a wallet of its own (its
 //! mnemonic holds the coins it pays fees with) that takes deposits
 //! ([`Wallet::tower_deposit`]) and withdrawals ([`Wallet::tower_withdraw`]),
@@ -950,8 +962,17 @@ impl Wallet {
 
 	/// Takes a deposit (`{"genesis_hash", "record", "bases"}`): a coin
 	/// record, checked as a receiver checks one, resting on a batch, and the
-	/// transactions it rests on. A later deposit for the same owner key
-	/// replaces the earlier one. Answers its id.
+	/// transactions it rests on. Answers its id.
+	///
+	/// A plain deposit carries no signature of anyone's, so it is kept under
+	/// its own id and removes or replaces no other deposit
+	/// ([`super::store::Store::tower_put`]): a deposit goes only by its
+	/// withdrawal, which its owner key signs ([`Self::tower_withdraw`]). And
+	/// a lock's record is taken only as a lock's deposit, which the key of
+	/// the side it is held for signs ([`Self::tower_deposit_lock`]): the
+	/// lock's other side holds the same record, and a plain deposit of it
+	/// would stand under the payee's key beside the deposit that ends the
+	/// lock, where nothing but that deposit is ever meant to be.
 	pub fn tower_deposit(&mut self, body: &Value) -> Result<Value, Error> {
 		if body["genesis_hash"].as_str() != Some(self.genesis.genesis_hash().to_string().as_str()) {
 			return Err(Error::Refused("wrong_chain: the deposit is for another chain".into()));
@@ -972,6 +993,10 @@ impl Wallet {
 		if sch.is_empty() && !has_lineage(&record) {
 			return Err(Error::Refused("invalid_record: the coin rests on no batch and has no lineage: no sweep takes it, and no \
 				sender can take it back".into()));
+		}
+		if record.is_lock() {
+			return Err(Error::Refused("invalid_record: the coin is a lock between two holders: a watchtower holds it only as a lock's \
+				deposit, for one side, with that side's ending signed by its key".into()));
 		}
 		let (owner, _) = record.owner().ok_or_else(|| Error::Refused("invalid_record: the record names no owner".into()))?;
 		let bases = txs_of(&body["bases"])?;
@@ -1559,7 +1584,13 @@ impl Wallet {
 	/// `out` of its asset to the script `to`: it names no outpoint, so it
 	/// spends the leaf wherever the leaf lands. A later deposit of the same
 	/// lock and side replaces its endings and keeps what the watchtower
-	/// learnt and did.
+	/// learnt and did, and the date it acts from: `act_from` is under no
+	/// signature, and the lock's other side, which holds the same record,
+	/// could otherwise put it past the timeout, or bring the lock on the
+	/// chain early, with the endings it saw. The holder's wallet sends the
+	/// same date again; to change it, its key withdraws the deposit
+	/// ([`Self::tower_withdraw`]) and deposits it anew. The answer names the
+	/// date the watchtower acts from.
 	fn tower_deposit_lock(&mut self, body: &Value) -> Result<Value, Error> {
 		let bad = |w: String| Error::Refused(format!("invalid_record: {}", w));
 		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
@@ -1615,11 +1646,12 @@ impl Wallet {
 		}
 		let id = hex(&super::lock::lock_deposit_id(&bytes, role));
 		let before: Value = self.store.tower_lock(&id)?.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or(Value::Null);
-		let kept = json!({"role": role, "payment_hash": hash, "holder": holder.to_string(), "act_from": lock["act_from"].as_u64().unwrap_or(0),
+		let act_from = before["act_from"].as_u64().or_else(|| lock["act_from"].as_u64()).unwrap_or(0);
+		let kept = json!({"role": role, "payment_hash": hash, "holder": holder.to_string(), "act_from": act_from,
 			"to": hex(to.as_bytes()), "endings": endings, "preimage": preimage.map(Value::from).unwrap_or(before["preimage"].clone()),
 			"ending": before["ending"]});
 		self.store.tower_put_lock(&id, &holder.to_string(), &coin.id.to_string(), &bytes, &json!(body["bases"]).to_string(), &hash, &kept.to_string())?;
-		Ok(json!({"deposit": id, "leaf_id": coin.id.to_string(), "state": "held", "lock": role}))
+		Ok(json!({"deposit": id, "leaf_id": coin.id.to_string(), "state": "held", "lock": role, "act_from": act_from}))
 	}
 
 	/// Takes a preimage (`{"payment_hash", "preimage"}`) for the payees'
@@ -1877,7 +1909,7 @@ impl Wallet {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
 	use super::*;
 	use elements::hashes::Hash as _;
 
@@ -2246,7 +2278,7 @@ mod tests {
 		url
 	}
 
-	fn tower_wallet(node_url: &str, genesis: elements::BlockHash, operator: XOnlyPublicKey) -> Wallet {
+	pub(crate) fn tower_wallet(node_url: &str, genesis: elements::BlockHash, operator: XOnlyPublicKey) -> Wallet {
 		let s = super::super::store::Store::open_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
 		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
 		let meta = [
@@ -2272,14 +2304,48 @@ mod tests {
 		Wallet::open_in(s, TEST_MNEMONIC, Some("p".into())).unwrap()
 	}
 
+	/// A batch leaf of a tree of four, as its holder keeps it: the operator's
+	/// and the owner's keys, the leaf's coin record with the owner's
+	/// authorisations, the round that pays its batch, and the batch's
+	/// schedule.
+	pub(crate) struct LeafFixture {
+		pub(crate) operator: elements::secp256k1_zkp::Keypair,
+		pub(crate) owner: elements::secp256k1_zkp::Keypair,
+		pub(crate) record: CoinRecord,
+		pub(crate) round: Transaction,
+		pub(crate) schedule: ClockSchedule,
+	}
+
 	/// Builds a valid sealed deposit (a batch leaf) and the on-chain release
 	/// output that triggers it.
 	fn sealed_deposit_fixture(genesis: elements::BlockHash) -> (XOnlyPublicKey, Value, String, elements::TxOut) {
+		use elements::confidential;
+		let f = leaf_fixture(genesis);
+		let chain = Chain::new(genesis);
+		let record_bytes = f.record.to_bytes().unwrap();
+		let payload = json!({"record": hex(&record_bytes), "bases": [hex(&elements::encode::serialize(&f.round))]}).to_string();
+		let r_script = f.schedule.r().script_pubkey();
+		let trigger = release_trigger(&r_script, &f.schedule.token);
+		let salt = [0x33u8; 32];
+		let wkey = withdraw_key(&f.owner, &salt).unwrap();
+		let (sealed, id) = seal(&chain, payload.as_bytes(), &[trigger], &wkey.x_only_public_key().0, &salt).unwrap();
+		let trigger_out = elements::TxOut {
+			asset: confidential::Asset::Explicit(f.schedule.token),
+			value: confidential::Value::Explicit(1),
+			nonce: confidential::Nonce::Null,
+			script_pubkey: r_script,
+			witness: Default::default(),
+		};
+		(f.operator.x_only_public_key().0, json!({"genesis_hash": genesis.to_string(), "sealed": sealed}), hex(&id), trigger_out)
+	}
+
+	pub(crate) fn leaf_fixture(genesis: elements::BlockHash) -> LeafFixture {
 		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
 		use elements::confidential;
 		use elements::secp256k1_zkp::{Keypair, Secp256k1};
 		let secp = Secp256k1::new();
-		let op = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap().x_only_public_key().0;
+		let operator = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap();
+		let op = operator.x_only_public_key().0;
 		let owner_kp = Keypair::from_seckey_slice(&secp, &[11; 32]).unwrap();
 		let owner = owner_kp.x_only_public_key().0;
 		let chain = Chain::new(genesis);
@@ -2338,22 +2404,283 @@ mod tests {
 		let valid_leaf = leaf_record.validate(&round_tx, &WalletPolicy::new(chain, op, now), &owner, &[1; 32]).unwrap();
 		let auth_t = MedianTime::from_consensus(1_800_000_000 + 28 * 86_400 - DEPOSIT_LEAD).unwrap();
 		let auths = NewValid::Tree(valid_leaf).sign_auths(&owner_kp, auth_t);
-		let coin_record = CoinRecord::Leaf { record: leaf_record, preimage, auths };
-		let record_bytes = coin_record.to_bytes().unwrap();
-		let payload = json!({"record": hex(&record_bytes), "bases": [hex(&elements::encode::serialize(&round_tx))]}).to_string();
-		let r_script = schedule.r().script_pubkey();
-		let trigger = release_trigger(&r_script, &token);
-		let salt = [0x33u8; 32];
-		let wkey = withdraw_key(&owner_kp, &salt).unwrap();
-		let (sealed, id) = seal(&chain, payload.as_bytes(), &[trigger], &wkey.x_only_public_key().0, &salt).unwrap();
-		let trigger_out = elements::TxOut {
-			asset: confidential::Asset::Explicit(token),
-			value: confidential::Value::Explicit(1),
-			nonce: confidential::Nonce::Null,
-			script_pubkey: r_script,
-			witness: Default::default(),
+		let record = CoinRecord::Leaf { record: leaf_record, preimage, auths };
+		LeafFixture { operator, owner: owner_kp, record, round: round_tx, schedule }
+	}
+
+	/// A watchtower over a chain of ten blocks, and the batch leaf of
+	/// [`leaf_fixture`] on it.
+	fn tower_with_leaf() -> (Wallet, LeafFixture, elements::BlockHash) {
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 10, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state);
+		let f = leaf_fixture(genesis);
+		(tower_wallet(&url, genesis, f.operator.x_only_public_key().0), f, genesis)
+	}
+
+	/// The payee's and the payer's refund keys of [`lock_of`]'s lock.
+	fn lock_keys() -> (elements::secp256k1_zkp::Keypair, elements::secp256k1_zkp::Keypair) {
+		use elements::secp256k1_zkp::{Keypair, SECP256K1};
+		(Keypair::from_seckey_slice(SECP256K1, &[12; 32]).unwrap(), Keypair::from_seckey_slice(SECP256K1, &[13; 32]).unwrap())
+	}
+
+	/// A lock the owner of `f`'s leaf pays to another holder out of round:
+	/// the lock's coin record, each pair signed by the leaf's owner and the
+	/// operator, as its payee and its payer both hold it.
+	fn lock_of(f: &LeafFixture, genesis: elements::BlockHash) -> CoinRecord {
+		use arca_covenant::{LockTerms, NewLeaf, Pair, Transfer, TransferInput, TransferPlan};
+		let chain = Chain::new(genesis);
+		let op = f.operator.x_only_public_key().0;
+		let (payee, refund) = lock_keys();
+		let now = MedianTime::from_consensus(1_800_000_000 + 28 * 86_400 - DEPOSIT_LEAD).unwrap();
+		let coin = f.record.resolve(std::slice::from_ref(&f.round), &WalletPolicy { horizon: 0, ..WalletPolicy::new(chain, op, now) }).unwrap();
+		let delay = coin.leaf.exit_delay;
+		let leaf = NewLeaf {
+			lock: Some(LockTerms {
+				payment_hash: sha256::Hash::hash(&[0x77; 32]).to_byte_array(),
+				timeout: MedianTime::from_consensus(1_800_000_000 + 10 * 86_400).unwrap(),
+				refunder: refund.x_only_public_key().0,
+				refund_delay: RelativeTime::from_units(delay.units() + arca_covenant::REFUND_DELAY_MARGIN_UNITS).unwrap(),
+			}),
+			owner: payee.x_only_public_key().0, owner_nonce: [0x21; 32], creator_nonce: [0x22; 32], exit_delay: delay, htlc: None,
+			landing: None, v2: false,
 		};
-		(op, json!({"genesis_hash": genesis.to_string(), "sealed": sealed}), hex(&id), trigger_out)
+		let outputs = vec![ExplicitOutput::new(coin.asset, 998_000, leaf.policy(op, chain).script_pubkey())];
+		let plan = TransferPlan { inputs: vec![(coin, 999_000)], outputs: outputs.clone(), checkpoint_exit: false, locks: vec![] };
+		let pair = |m: arca_covenant::CsfsMessage| Pair { operator: sign(&f.operator, &m.digest), owner: sign(&f.owner, &m.digest) };
+		CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: f.record.clone(), checkpoint_value: 999_000, checkpoint: pair(plan.checkpoint_message(0).unwrap()),
+				reassignment: pair(plan.reassignment_message(0).unwrap()), exit: false, lock: None,
+			}],
+			outputs, index: 0, leaf,
+		}))
+	}
+
+	/// The payee's deposit of `lock` with a watchtower: its CLAIM signed
+	/// beforehand by the payee's key, paying `fee`.
+	fn payee_lock_deposit(lock: &CoinRecord, f: &LeafFixture, genesis: elements::BlockHash, fee: u64) -> Value {
+		let chain = Chain::new(genesis);
+		let CoinRecord::Transfer(t) = lock else { panic!("a lock is a reassignment's output") };
+		let policy = t.leaf.policy(f.operator.x_only_public_key().0, chain).lock_policy().unwrap();
+		let (payee, _) = lock_keys();
+		let (asset, value) = (t.outputs[0].asset, t.outputs[0].value);
+		let to = Script::from(vec![0x51, 0x20, 9, 9]);
+		let m = policy.claim_message(asset, value, &[ExplicitOutput::new(asset, value - fee, to.clone())]).unwrap();
+		json!({"genesis_hash": genesis.to_string(), "record": hex(&lock.to_bytes().unwrap()),
+			"bases": [hex(&elements::encode::serialize(&f.round))],
+			"lock": {"role": "payee", "payment_hash": hex(&policy.terms.payment_hash), "holder": payee.x_only_public_key().0.to_string(),
+				"act_from": 1_800_500_000u64, "to": hex(to.as_bytes()),
+				"endings": [{"out": value - fee, "sig": hex(sign(&payee, &m.digest).as_ref())}], "preimage": null}})
+	}
+
+	/// The lock's payer holds the lock's own record, whose owner is the
+	/// payee's key. Sent to the payee's watchtower as a plain deposit, with no
+	/// `lock` field and no signature of anyone's, it is refused, and the
+	/// payee's deposit stays as it was: its endings, its state, and what the
+	/// watchtower learnt. Before, the plain deposit was taken and removed
+	/// every other deposit under its owner key, the lock's among them, so no
+	/// watchtower claimed the lock while its payee was away.
+	#[test]
+	fn a_plain_deposit_of_a_locks_record_leaves_the_payees_lock_deposit_held() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, f, genesis) = tower_with_leaf();
+		let lock = lock_of(&f, genesis);
+		let bytes = lock.to_bytes().unwrap();
+		let body = payee_lock_deposit(&lock, &f, genesis, 500);
+		let held = w.tower_deposit(&body).unwrap();
+		let lock_id = hex(&super::super::lock::lock_deposit_id(&bytes, "payee"));
+		assert_eq!((held["deposit"].as_str(), held["lock"].as_str()), (Some(lock_id.as_str()), Some("payee")));
+		// The watchtower learns the preimage, as a payee's wallet hands it in.
+		w.tower_call("lock_preimage", &json!({"payment_hash": body["lock"]["payment_hash"], "preimage": hex(&[0x77; 32])})).unwrap();
+		let before = (w.store.tower_get(&lock_id).unwrap().unwrap(), w.store.tower_lock(&lock_id).unwrap().unwrap());
+		assert!(before.1.contains(&hex(&[0x77; 32])));
+
+		// The payer's attempt: the same record and bases, as a plain deposit.
+		let plain = json!({"genesis_hash": body["genesis_hash"], "record": body["record"], "bases": body["bases"]});
+		let e = w.tower_deposit(&plain).unwrap_err().to_string();
+		assert!(e.contains("invalid_record") && e.contains("lock"), "{}", e);
+		// And through the many-item call, refused the same, each item alone.
+		let many = w.tower_call("deposits", &json!({"deposits": [plain.clone(), plain]})).unwrap();
+		assert!(many["answers"].as_array().unwrap().iter().all(|a| a["error"]["code"] == "invalid_record"), "{}", many);
+
+		let row = w.store.tower_get(&lock_id).unwrap().expect("the payee's lock deposit is still held");
+		assert_eq!((row.owner.as_str(), row.state.as_str(), &row.record), (before.0.owner.as_str(), "held", &bytes));
+		assert_eq!(w.store.tower_lock(&lock_id).unwrap().unwrap(), before.1, "its endings and its preimage are untouched");
+		assert_eq!(w.store.tower_count().unwrap(), 1, "and nothing was added beside it");
+		assert!(w.store.tower_get(&hex(&deposit_id(&bytes))).unwrap().is_none());
+
+		// The lock's deposit is replaced only by the payee's own: an ending
+		// signed by another key is refused, and the deposit stays.
+		let mut forged = body.clone();
+		forged["lock"]["endings"][0]["sig"] = json!(hex(sign(&lock_keys().1, &[5; 32]).as_ref()));
+		forged["lock"]["act_from"] = json!(u64::MAX);
+		let e = w.tower_deposit(&forged).unwrap_err().to_string();
+		assert!(e.contains("bad_signature"), "{}", e);
+		assert_eq!(w.store.tower_lock(&lock_id).unwrap().unwrap(), before.1);
+
+		// Only the payee's key withdraws it.
+		let did = unhex32(&lock_id).unwrap();
+		let (payee, refund) = lock_keys();
+		let withdrawal = |k: &elements::secp256k1_zkp::Keypair| {
+			let owner = payee.x_only_public_key().0;
+			json!({"deposit": lock_id, "owner": owner.to_string(),
+				"signature": hex(sign(k, &withdraw_digest(&Chain::new(genesis), &owner, &did)).as_ref())})
+		};
+		assert!(w.tower_withdraw(&withdrawal(&refund)).unwrap_err().to_string().contains("bad_signature"));
+		assert!(w.store.tower_get(&lock_id).unwrap().is_some());
+		assert_eq!(w.tower_withdraw(&withdrawal(&payee)).unwrap()["held"], true);
+		assert!(w.store.tower_get(&lock_id).unwrap().is_none() && w.store.tower_lock(&lock_id).unwrap().is_none());
+	}
+
+	/// A lock's `act_from` is under no signature, and the lock's other side
+	/// holds its record and may have seen its endings. The same lock's
+	/// deposit again, with the payee's own endings and another date (past
+	/// the timeout, far on, or at once), leaves the date the watchtower acts
+	/// from as the first deposit set it. The endings and the preimage a later
+	/// deposit brings are still taken; a new date comes in only after the
+	/// payee's key withdrew the deposit.
+	#[test]
+	fn a_lock_deposit_again_keeps_the_date_its_watchtower_acts_from() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, f, genesis) = tower_with_leaf();
+		let lock = lock_of(&f, genesis);
+		let bytes = lock.to_bytes().unwrap();
+		let lock_id = hex(&super::super::lock::lock_deposit_id(&bytes, "payee"));
+		let held = |w: &Wallet| -> Value { serde_json::from_str(&w.store.tower_lock(&lock_id).unwrap().unwrap()).unwrap() };
+		let body = payee_lock_deposit(&lock, &f, genesis, 500);
+		let first = body["lock"]["act_from"].as_u64().unwrap();
+		assert_eq!(w.tower_deposit(&body).unwrap()["act_from"], first);
+		assert_eq!(held(&w)["act_from"], first);
+		let state = w.store.tower_get(&lock_id).unwrap().unwrap().state;
+
+		// The payer, with the payee's endings: past the lock's timeout, far
+		// on, at once, a moment early, and with no date.
+		let timeout = 1_800_000_000u64 + 10 * 86_400;
+		assert!(first < timeout);
+		let mut agains = vec![];
+		for date in [timeout + 1, u64::MAX, 0, first - 1] {
+			let mut again = body.clone();
+			again["lock"]["act_from"] = json!(date);
+			agains.push(again);
+		}
+		let mut undated = body.clone();
+		undated["lock"].as_object_mut().unwrap().remove("act_from");
+		agains.push(undated);
+		for again in &agains {
+			assert_eq!(w.tower_deposit(again).unwrap()["act_from"], first, "the answer names the date held");
+			assert_eq!(held(&w)["act_from"], first, "{}", again["lock"]["act_from"]);
+		}
+		// Through the many-item call the same.
+		let many = w.tower_call("deposits", &json!({"deposits": agains})).unwrap();
+		assert!(many["answers"].as_array().unwrap().iter().all(|a| a["ok"]["act_from"] == first), "{}", many);
+		assert_eq!(held(&w)["act_from"], first);
+		assert_eq!(w.tower_deposits().unwrap()[0]["lock"]["act_from"], first, "listed as held");
+
+		// The payee's wallet again, with the preimage and endings at another
+		// fee: both taken, the date kept, the deposit's state as it was.
+		let mut update = payee_lock_deposit(&lock, &f, genesis, 900);
+		update["lock"]["preimage"] = json!(hex(&[0x77; 32]));
+		update["lock"]["act_from"] = json!(u64::MAX);
+		assert_eq!(w.tower_deposit(&update).unwrap()["act_from"], first);
+		let l = held(&w);
+		assert_eq!((l["act_from"].as_u64(), l["preimage"].as_str(), &l["endings"]),
+			(Some(first), Some(hex(&[0x77; 32]).as_str()), &update["lock"]["endings"]));
+		assert_eq!(w.store.tower_get(&lock_id).unwrap().unwrap().state, state);
+		assert_eq!(w.store.tower_count().unwrap(), 1);
+
+		// Withdrawn by the payee's key, and deposited anew: its new date.
+		let (payee, _) = lock_keys();
+		let owner = payee.x_only_public_key().0;
+		let sig = sign(&payee, &withdraw_digest(&Chain::new(genesis), &owner, &unhex32(&lock_id).unwrap()));
+		w.tower_withdraw(&json!({"deposit": lock_id, "owner": owner.to_string(), "signature": hex(sig.as_ref())})).unwrap();
+		let mut anew = body.clone();
+		anew["lock"]["act_from"] = json!(first - 3_600);
+		assert_eq!(w.tower_deposit(&anew).unwrap()["act_from"], first - 3_600);
+		assert_eq!(held(&w)["act_from"], first - 3_600);
+	}
+
+	/// No deposit removes another. A coin given up for an offboard is held
+	/// under its owner key, as a plain deposit of the same record is; the
+	/// operator holds that record too, and a plain deposit of it used to
+	/// remove the offboard's, and with it the answer to a preimage withheld.
+	/// Now each stays under its own id, a second plain deposit of the coin
+	/// (its authorisations signed again) beside the first, and each goes only
+	/// by its own withdrawal.
+	#[test]
+	fn a_plain_deposit_removes_no_other_deposit_of_its_owner_key() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, f, genesis) = tower_with_leaf();
+		let bytes = f.record.to_bytes().unwrap();
+		let bases = json!([hex(&elements::encode::serialize(&f.round))]);
+		let offboard = json!({"genesis_hash": genesis.to_string(), "record": hex(&bytes), "bases": bases,
+			"offboard": {"round": f.round.txid().to_string(), "vouts": [0], "unlock_hash": hex(&[4; 32]), "slack_seconds": 600}});
+		let off_id = w.tower_deposit(&offboard).unwrap()["deposit"].as_str().unwrap().to_string();
+		assert_eq!(off_id, hex(&offboard_deposit_id(&bytes)));
+		let off_before = (w.store.tower_get(&off_id).unwrap().unwrap().record, w.store.tower_lock(&off_id).unwrap().unwrap());
+
+		// The same record, plain: taken under its own id, beside the other.
+		let plain = json!({"genesis_hash": genesis.to_string(), "record": hex(&bytes), "bases": bases});
+		let plain_id = w.tower_deposit(&plain).unwrap()["deposit"].as_str().unwrap().to_string();
+		assert_eq!(plain_id, hex(&deposit_id(&bytes)));
+		assert_ne!(plain_id, off_id);
+		// The coin again, its authorisations signed for another time: a third.
+		let CoinRecord::Leaf { record, preimage, auths } = f.record.clone() else { panic!("a leaf") };
+		let valid = record.validate(&f.round, &WalletPolicy::new(Chain::new(genesis), f.operator.x_only_public_key().0,
+			MedianTime::from_consensus(1_800_000_000).unwrap()), &f.owner.x_only_public_key().0, &[1; 32]).unwrap();
+		let later = MedianTime::from_consensus(auths[0].1.to_consensus_u32() + 60).unwrap();
+		let again = CoinRecord::Leaf { record, preimage, auths: NewValid::Tree(valid).sign_auths(&f.owner, later) }.to_bytes().unwrap();
+		let again_id = w.tower_deposit(&json!({"genesis_hash": genesis.to_string(), "record": hex(&again), "bases": bases})).unwrap()
+			["deposit"].as_str().unwrap().to_string();
+		// The same deposit again changes nothing.
+		w.tower_deposit(&plain).unwrap();
+
+		assert_eq!(w.store.tower_count().unwrap(), 3);
+		let owner = f.owner.x_only_public_key().0.to_string();
+		for id in [&off_id, &plain_id, &again_id] {
+			assert_eq!(w.store.tower_get(id).unwrap().expect("every deposit is held").owner, owner);
+		}
+		assert_eq!((w.store.tower_get(&off_id).unwrap().unwrap().record, w.store.tower_lock(&off_id).unwrap().unwrap()), off_before);
+		assert!(w.store.tower_lock(&plain_id).unwrap().is_none() && w.store.tower_lock(&again_id).unwrap().is_none());
+
+		// A withdrawal removes the deposit it names and no other.
+		let key = f.owner.x_only_public_key().0;
+		let sig = sign(&f.owner, &withdraw_digest(&Chain::new(genesis), &key, &unhex32(&plain_id).unwrap()));
+		w.tower_withdraw(&json!({"deposit": plain_id, "owner": owner, "signature": hex(sig.as_ref())})).unwrap();
+		assert!(w.store.tower_get(&plain_id).unwrap().is_none());
+		assert!(w.store.tower_get(&off_id).unwrap().is_some() && w.store.tower_get(&again_id).unwrap().is_some());
+	}
+
+	/// The store keeps the kinds of deposit apart: a plain one never writes
+	/// over a lock's or an offboard's row, and a lock's is written only over
+	/// the same lock's, of the same key and record.
+	#[test]
+	fn the_store_writes_no_deposit_over_one_of_another_kind_or_key() {
+		let s = super::super::store::Store::open_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+		s.tower_put_lock("aa", "payee", "leaf", b"record", "[]", "hash", "{\"role\":\"payee\"}").unwrap();
+		// A plain deposit under the lock's id, or under its owner key.
+		s.tower_put("aa", "someone", "other", b"another", "[1]").unwrap();
+		s.tower_put("bb", "payee", "leaf", b"record", "[]").unwrap();
+		let row = s.tower_get("aa").unwrap().unwrap();
+		assert_eq!((row.owner.as_str(), row.leaf_id.as_str(), row.record.as_slice(), row.bases.as_str()), ("payee", "leaf", &b"record"[..], "[]"));
+		assert_eq!(s.tower_lock("aa").unwrap().as_deref(), Some("{\"role\":\"payee\"}"));
+		assert_eq!(s.tower_count().unwrap(), 2);
+		// The same lock again replaces its own terms and bases.
+		s.tower_put_lock("aa", "payee", "leaf", b"record", "[2]", "hash", "{\"role\":\"payee\",\"n\":2}").unwrap();
+		assert_eq!(s.tower_get("aa").unwrap().unwrap().bases, "[2]");
+		assert_eq!(s.tower_lock("aa").unwrap().as_deref(), Some("{\"role\":\"payee\",\"n\":2}"));
+		// Another key, another record, or a plain deposit's id: refused, and
+		// what is held stays.
+		for (id, owner, record) in [("aa", "payer", &b"record"[..]), ("aa", "payee", &b"another"[..]), ("bb", "payee", &b"record"[..])] {
+			let e = s.tower_put_lock(id, owner, "leaf", record, "[3]", "hash", "{}").unwrap_err().to_string();
+			assert!(e.contains("is not replaced"), "{}", e);
+		}
+		assert_eq!(s.tower_get("aa").unwrap().unwrap().bases, "[2]");
+		assert_eq!(s.tower_lock("aa").unwrap().as_deref(), Some("{\"role\":\"payee\",\"n\":2}"));
+		assert!(s.tower_lock("bb").unwrap().is_none());
+		assert_eq!(s.tower_get("bb").unwrap().unwrap().bases, "[]");
 	}
 
 	/// Deep reorg deeper than SCAN_BACK (marker at 200, fork at 50, trigger at

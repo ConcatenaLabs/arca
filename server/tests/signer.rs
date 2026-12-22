@@ -1660,3 +1660,444 @@ async fn a_rebind_naming_an_enclave_is_refused_and_the_restricted_flag_is_ignore
 	println!("the same rebind without them: signed, entry {}", entry);
 	assert_eq!(entry, 1);
 }
+
+// ---------------------------------------------------------------------------
+// Reclaims and releases: recorded under the salts they release
+// ---------------------------------------------------------------------------
+
+mod releases {
+	use super::*;
+	use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+	use arca_covenant::{ClockSchedule, CoinRecord, MedianTime, NewLeaf, Pair, RelativeTime, Template, Transfer, TransferInput, TransferPlan, WalletPolicy};
+	use elements::secp256k1_zkp::schnorr::Signature;
+	use elements::{OutPoint, Transaction, TxIn, TxOut, Txid};
+	use server::signer::{hex, After, Signed, WireConsent, WireReclaimSlot, WireReleasedSlot};
+
+	pub fn asset(b: u8) -> AssetId {
+		AssetId::from_slice(&[b; 32]).unwrap()
+	}
+
+	fn delay() -> RelativeTime {
+		RelativeTime::from_seconds_ceil(36 * 3600).unwrap()
+	}
+
+	pub fn spec(owner: &Keypair, i: u8) -> LeafSpec {
+		LeafSpec {
+			claim: None, template: Template::Vtxo1, owner: xonly(owner), value: 1_000_000, owner_nonce: [i + 1; 32],
+			operator_nonce: [i + 101; 32], exit_delay: delay(), unlock_hash: arca_covenant::script::sha256(&[i + 60; 32]), htlc: None,
+			order: None, landing: None, channel: None,
+		}
+	}
+
+	/// A batch without a sweep of one lowest node, a leaf for each of
+	/// `owners`, with RECLAIM-D beside RECLAIM when `delegated`.
+	pub fn tree(s: &Keypair, genesis: BlockHash, owners: &[&Keypair], delegated: bool, tag: u8) -> Tree {
+		let leaves: Vec<LeafSpec> = owners.iter().enumerate().map(|(i, k)| {
+			let mut l = spec(k, i as u8);
+			l.operator_nonce[31] = tag;
+			l
+		}).collect();
+		Tree::build(TreeParams {
+			asset: asset(7), chain: Chain::new(genesis), schedule: ClockSchedule::never(xonly(s)), burn: false, delegated_reclaim: delegated,
+			radix: 4, reserve: ReserveRule::Fixed { node: 1, entry: 1 }, min_leaf: 1_000,
+		}, &leaves).unwrap()
+	}
+
+	/// A reclaim of the lowest node of `tree`: the node at input 0, an atom
+	/// of each connector asset of `connectors` after it, everything to the
+	/// operator. Returns it with the outputs its inputs spend.
+	pub fn reclaim_of(tree: &Tree, connectors: &[AssetId], to: u8) -> (Transaction, Vec<TxOut>) {
+		let node = &tree.levels()[0][0];
+		let mut input = vec![TxIn { previous_output: OutPoint::new(Txid::from_slice(&[0xa1; 32]).unwrap(), 0), ..Default::default() }];
+		let mut prevouts = vec![node.output().txout()];
+		let mut output = vec![ExplicitOutput::new(asset(7), node.value - 500, Script::from(vec![0x51, to])).txout()];
+		for (i, m) in connectors.iter().enumerate() {
+			input.push(TxIn { previous_output: OutPoint::new(Txid::from_slice(&[0xb0 + i as u8; 32]).unwrap(), 1), ..Default::default() });
+			let atom = ExplicitOutput::new(*m, 1, Script::from(vec![0x51, 0x77])).txout();
+			output.push(atom.clone());
+			prevouts.push(atom);
+		}
+		output.push(TxOut::new_fee(500, asset(7)));
+		(Transaction { version: 2, lock_time: elements::LockTime::ZERO, input, output }, prevouts)
+	}
+
+	pub fn sign(k: &Keypair, digest: &[u8; 32]) -> Signature {
+		sign_digest(k, digest, &[0; 32])
+	}
+
+	/// `owner`'s own release of slot `i` of `tree`'s node for the round of
+	/// connector asset `m`.
+	pub fn released(tree: &Tree, i: usize, owner: &Keypair, m: AssetId) -> WireReclaimSlot {
+		let node = &tree.levels()[0][0];
+		let sig = sign(owner, &node.policy.release_message(m).unwrap().digest);
+		WireReclaimSlot {
+			record: hex(&tree.record(i).to_bytes().unwrap()),
+			consent: WireConsent::Release { key: hex(&xonly(owner).serialize()), signature: hex(sig.as_ref()), connector: m.to_string(), coin: None },
+		}
+	}
+
+	fn declined(e: SignerError, has: &str) {
+		assert!(matches!(&e, SignerError::Declined(m) if m.contains(has)), "expected a refusal naming {:?}: {}", has, e);
+	}
+
+	fn refused_twice(e: SignerError, has: &str) {
+		assert!(matches!(&e, SignerError::AlreadySigned(m) if m.contains(has)), "expected already_signed naming {:?}: {}", has, e);
+	}
+
+	/// A reclaim of a lowest node is signed only as a reclaim, with every
+	/// slot's record and its owner's release, and a release is recorded
+	/// under the salt of every coin it takes back before the signature goes
+	/// out: found there by anyone who reads the record, and in the way of any
+	/// spend of the coin after. A coin that was paid on out of round (a
+	/// spend under its salt) is released by nobody but the holders it moved
+	/// to: its own key's release, which the chain would take, is refused,
+	/// and nothing of the reclaim is recorded.
+	#[tokio::test]
+	async fn a_reclaim_is_recorded_under_every_salt_it_releases_and_refused_for_a_coin_paid_on() {
+		let s = keypair("operator");
+		let genesis = BlockHash::from_raw_hash(sha256d::Hash::hash(b"a chain of reclaims"));
+		let p = SignerProcess::start(&s, genesis);
+		let client = SignerClient::new(&p.socket);
+		let (a, b) = (keypair("slot 0"), keypair("slot 1"));
+		let m = asset(0x4d);
+		let t = tree(&s, genesis, &[&a, &b], false, 1);
+		let node = &t.levels()[0][0];
+		let leaf = node.policy.reclaim_script().unwrap();
+		let (tx, prevouts) = reclaim_of(&t, &[m], 1);
+		let slots = vec![released(&t, 0, &a, m), released(&t, 1, &b, m)];
+		let salts = [t.record(0).salt(), t.record(1).salt()];
+
+		// As a plain spend of one of the operator's paths: refused.
+		declined(client.spend(&tx, &prevouts, 0, &leaf).await.unwrap_err(), "a reclaim is asked as one");
+		assert!(client.under(&salts[0]).await.unwrap().is_empty());
+
+		// What a reclaim must carry, each refused with nothing recorded.
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &slots[..1], &[]).await.unwrap_err(), "slots");
+		let swapped = vec![slots[1].clone(), slots[0].clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &swapped, &[]).await.unwrap_err(), "slot");
+		// Another leaf's record in slot 0 (another salt): it rebuilds another node.
+		let other = tree(&s, genesis, &[&a, &b], false, 2);
+		let lied = vec![WireReclaimSlot { record: hex(&other.record(0).to_bytes().unwrap()), ..slots[0].clone() }, slots[1].clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &lied, &[]).await.unwrap_err(), "does not rebuild the node");
+		// A release by another key, and one naming a round no input holds.
+		let forged = vec![released(&t, 0, &b, m), slots[1].clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &forged, &[]).await.unwrap_err(), "another key");
+		let WireConsent::Release { signature, .. } = &released(&t, 0, &b, m).consent else { unreachable!() };
+		let WireConsent::Release { key, connector, .. } = &slots[0].consent else { unreachable!() };
+		let wrong_sig = vec![WireReclaimSlot { record: slots[0].record.clone(), consent: WireConsent::Release {
+			key: key.clone(), signature: signature.clone(), connector: connector.clone(), coin: None } }, slots[1].clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &wrong_sig, &[]).await.unwrap_err(), "is not signed by the key");
+		let elsewhere = vec![released(&t, 0, &a, asset(0x4e)), slots[1].clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &elsewhere, &[]).await.unwrap_err(), "no input of the reclaim holds");
+		for salt in &salts {
+			assert!(client.under(salt).await.unwrap().is_empty(), "a refused reclaim records nothing");
+		}
+
+		// The reclaim: signed over its own signature hash, a release under
+		// each salt, each the release its owner signed.
+		let sig = client.reclaim(&tx, &prevouts, 0, &leaf, &slots, &[]).await.unwrap();
+		let digest = arca_covenant::sign::script_spend_sighash(&tx, 0, &prevouts, &leaf, genesis).unwrap();
+		assert!(verify_digest(&sig, &digest, &xonly(&s)));
+		for (i, (salt, owner)) in salts.iter().zip([&a, &b]).enumerate() {
+			let held = client.under(salt).await.unwrap();
+			assert_eq!(held.len(), 1, "slot {}", i);
+			assert_eq!(held[0].kind, Signed::Release(m.into_inner().to_byte_array()));
+			assert_eq!(held[0].owner, xonly(owner).serialize());
+			assert_eq!(held[0].digest, node.policy.release_message(m).unwrap().digest, "the release its owner signed");
+		}
+		let head = client.head().await.unwrap();
+		assert_eq!(head.0, 2, "two entries, one a coin released");
+		println!("a reclaim of two slots: signed {}, a release recorded under each salt (entries 1 and 2)", hex32(&sig));
+
+		// Asked again (a fee changed, an answer lost): signed again, nothing added.
+		let (tx2, prevouts2) = reclaim_of(&t, &[m], 2);
+		let again = client.reclaim(&tx2, &prevouts2, 0, &leaf, &slots, &[]).await.unwrap();
+		assert!(verify_digest(&again, &arca_covenant::sign::script_spend_sighash(&tx2, 0, &prevouts2, &leaf, genesis).unwrap(), &xonly(&s)));
+		assert_eq!(client.head().await.unwrap(), head);
+
+		// A coin released is paid on nowhere: no spend under its salt after.
+		let out = ExplicitOutput::new(asset(7), 999_000, Script::from(vec![0x51, 9]));
+		let spend = client.rebind(&xonly(&a), &owner_sig(&a, genesis, &salts[0], asset(7), 1_000_000, std::slice::from_ref(&out)), &salts[0],
+			After::NONE, asset(7), 1_000_000, std::slice::from_ref(&out), None).await.unwrap_err();
+		println!("a spend of a coin released: {}", spend);
+		refused_twice(spend, "the release");
+		// Nor is it released for another round.
+		let m2 = asset(0x4f);
+		let (tx3, prevouts3) = reclaim_of(&t, &[m2], 3);
+		let later = vec![released(&t, 0, &a, m2), released(&t, 1, &b, m2)];
+		refused_twice(client.reclaim(&tx3, &prevouts3, 0, &leaf, &later, &[]).await.unwrap_err(), "the release");
+		assert_eq!(client.head().await.unwrap(), head);
+
+		// The exploit: slot 0's coin of another batch was paid on out of
+		// round, the operator co-signing its move into its checkpoint. Its
+		// first owner then signs a release of its own, which the chain cannot
+		// tell from its holder's. The signer can: nothing is signed, and slot
+		// 1's release is not recorded either.
+		let t = tree(&s, genesis, &[&a, &b], false, 3);
+		let node = &t.levels()[0][0];
+		let leaf = node.policy.reclaim_script().unwrap();
+		let salts = [t.record(0).salt(), t.record(1).salt()];
+		client.rebind(&xonly(&a), &owner_sig(&a, genesis, &salts[0], asset(7), 1_000_000, std::slice::from_ref(&out)), &salts[0],
+			After::NONE, asset(7), 1_000_000, std::slice::from_ref(&out), None).await.unwrap();
+		let before = client.head().await.unwrap();
+		let (tx, prevouts) = reclaim_of(&t, &[m], 4);
+		let slots = vec![released(&t, 0, &a, m), released(&t, 1, &b, m)];
+		let e = client.reclaim(&tx, &prevouts, 0, &leaf, &slots, &[]).await.unwrap_err();
+		println!("a reclaim over a coin paid on out of round: {}", e);
+		refused_twice(e, "the spend");
+		assert_eq!(client.head().await.unwrap(), before, "nothing recorded");
+		assert!(client.under(&salts[1]).await.unwrap().is_empty(), "the other slot's release is not recorded alone");
+		assert_eq!(client.under(&salts[0]).await.unwrap().len(), 1);
+	}
+
+	/// `a`'s unroll authorisations for its leaf `i` of `tree`, as its coin
+	/// record carries them.
+	fn leaf_record(tree: &Tree, i: usize, owner: &Keypair) -> CoinRecord {
+		let record = tree.record(i);
+		let at = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let auths = record.branch().unwrap().nodes.iter().map(|n| (sign(owner, &n.unroll_authorisation(at).digest), at)).collect();
+		CoinRecord::Leaf { record, preimage: [i as u8 + 60; 32], auths }
+	}
+
+	/// On a node with RECLAIM-D, a coin paid on out of round consents through
+	/// its delegation, followed down to the coins it became: each of them,
+	/// read from its record with the operator's own signatures along its
+	/// lineage, releases under its own salt, and every output of the
+	/// reassignment must be among them. The first owner's own release (the
+	/// coin moved on), a holder left out, and a holder that paid its coin on
+	/// in turn are each refused.
+	#[tokio::test]
+	async fn a_delegated_reclaim_releases_the_coins_its_slots_became_and_no_coin_still_held() {
+		let s = keypair("operator");
+		let genesis = BlockHash::from_raw_hash(sha256d::Hash::hash(b"a chain of delegated reclaims"));
+		let chain = Chain::new(genesis);
+		let p = SignerProcess::start(&s, genesis);
+		let client = SignerClient::new(&p.socket);
+		let (a, b, c, e) = (keypair("slot 0"), keypair("slot 1"), keypair("paid"), keypair("change"));
+		let m = asset(0x4d);
+		let t = tree(&s, genesis, &[&a, &b], true, 1);
+		let node = &t.levels()[0][0];
+		let h = node.policy.children_hash();
+		let leaf = node.policy.reclaim_delegated_script().unwrap();
+		let round = Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![TxIn::default()],
+			output: vec![t.batch_output().txout()] };
+
+		// Slot 0's coin is paid out of round into two coins, the operator
+		// co-signing both of its messages: a spend under its salt and one
+		// under its checkpoint's.
+		let rec_a = leaf_record(&t, 0, &a);
+		let policy = WalletPolicy { horizon: 0, ..WalletPolicy::new(chain, xonly(&s), MedianTime::from_consensus(1_800_000_000).unwrap()) };
+		let coin_a = rec_a.resolve(std::slice::from_ref(&round), &policy).unwrap();
+		let new = |k: &Keypair, n: u8| NewLeaf { owner: xonly(k), owner_nonce: [n; 32], creator_nonce: [n + 1; 32], exit_delay: delay(),
+			htlc: None, landing: None, v2: false, lock: None };
+		let leaves = [new(&c, 0x31), new(&e, 0x41)];
+		let outputs: Vec<ExplicitOutput> = leaves.iter().zip([600_000u64, 399_000])
+			.map(|(l, v)| ExplicitOutput::new(asset(7), v, l.policy(xonly(&s), chain).script_pubkey())).collect();
+		let plan = TransferPlan { inputs: vec![(coin_a.clone(), 999_500)], outputs: outputs.clone(), checkpoint_exit: false, locks: vec![] };
+		let (cp_m, re_m) = (plan.checkpoint_message(0).unwrap(), plan.reassignment_message(0).unwrap());
+		let checkpoint = plan.checkpoint(0);
+		let cp = client.rebind(&xonly(&a), &sign(&a, &cp_m.digest), &coin_a.leaf.salt, After::NONE, asset(7), coin_a.value,
+			&[plan.checkpoint_output(0)], None).await.unwrap();
+		let re = client.rebind(&checkpoint.owner, &sign(&a, &re_m.digest), &checkpoint.salt, After::NONE, asset(7), 999_500, &outputs, None)
+			.await.unwrap();
+		let made = |j: usize| CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput { coin: rec_a.clone(), checkpoint_value: 999_500, checkpoint: Pair { operator: cp, owner: sign(&a, &cp_m.digest) },
+				reassignment: Pair { operator: re, owner: sign(&a, &re_m.digest) }, exit: false, lock: None }],
+			outputs: outputs.clone(), index: j as u8, leaf: leaves[j],
+		}));
+		let (rec_c, rec_e) = (made(0), made(1));
+		let salt_c = rec_c.resolve(std::slice::from_ref(&round), &policy).unwrap().leaf.salt;
+		let salt_e = rec_e.resolve(std::slice::from_ref(&round), &policy).unwrap().leaf.salt;
+
+		// Each holder's release of the node, with its coin's record; slot 0's
+		// delegation to the keys of both outputs.
+		let release = |k: &Keypair, coin: Option<&CoinRecord>| WireConsent::Release {
+			key: hex(&xonly(k).serialize()), signature: hex(sign(k, &chain.release_message(&h, m).digest).as_ref()), connector: m.to_string(),
+			coin: coin.map(|r| hex(&r.to_bytes().unwrap())),
+		};
+		let delegation = |to: Vec<WireConsent>, keys: &[&Keypair]| WireConsent::Delegation {
+			key: hex(&xonly(&a).serialize()),
+			signature: hex(sign(&a, &chain.delegation_message(&keys.iter().map(|k| xonly(k)).collect::<Vec<_>>()).unwrap().digest).as_ref()),
+			to,
+		};
+		let slot = |i: usize, consent: WireConsent| WireReclaimSlot { record: hex(&t.record(i).to_bytes().unwrap()), consent };
+		let slot_b = released(&t, 1, &b, m);
+		let (tx, prevouts) = reclaim_of(&t, &[m], 1);
+		let bases = [round.clone()];
+		let start = client.head().await.unwrap();
+		assert_eq!(start.0, 2, "the transfer's two messages");
+
+		// The exploit: slot 0's first owner, whose coin moved on, releases
+		// the node with its own key.
+		let own = vec![released(&t, 0, &a, m), slot_b.clone()];
+		let e1 = client.reclaim(&tx, &prevouts, 0, &leaf, &own, &bases).await.unwrap_err();
+		println!("the first owner's own release of a coin that moved on: {}", e1);
+		refused_twice(e1, "the spend");
+		// A holder left out: the delegation must name every output.
+		let short = vec![slot(0, delegation(vec![release(&c, Some(&rec_c))], &[&c])), slot_b.clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &short, &bases).await.unwrap_err(), "every output of one reassignment");
+		// A holder's release with no coin, with another's coin, and out of place.
+		let bare = vec![slot(0, delegation(vec![release(&c, None), release(&e, Some(&rec_e))], &[&c, &e])), slot_b.clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &bare, &bases).await.unwrap_err(), "names no coin");
+		let borrowed = vec![slot(0, delegation(vec![release(&c, Some(&rec_e)), release(&e, Some(&rec_e))], &[&c, &e])), slot_b.clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &borrowed, &bases).await.unwrap_err(), "not of a coin of the key");
+		let crossed = vec![slot(0, delegation(vec![release(&e, Some(&rec_e)), release(&c, Some(&rec_c))], &[&e, &c])), slot_b.clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &crossed, &bases).await.unwrap_err(), "each in its place");
+		// Without the round the coins rest on, a holder's record does not check.
+		let whole = vec![slot(0, delegation(vec![release(&c, Some(&rec_c)), release(&e, Some(&rec_e))], &[&c, &e])), slot_b.clone()];
+		declined(client.reclaim(&tx, &prevouts, 0, &leaf, &whole, &[]).await.unwrap_err(), "does not check");
+		// By RECLAIM alone, a delegation is not taken.
+		let plain = node.policy.reclaim_script().unwrap();
+		declined(client.reclaim(&tx, &prevouts, 0, &plain, &whole, &bases).await.unwrap_err(), "RECLAIM does not take");
+		assert_eq!(client.head().await.unwrap(), start, "nothing recorded by any of them");
+
+		// The reclaim, every coin the slots became released: a release under
+		// each holder's salt and slot 1's, none under the coin that moved on.
+		let sig = client.reclaim(&tx, &prevouts, 0, &leaf, &whole, &bases).await.unwrap();
+		assert!(verify_digest(&sig, &arca_covenant::sign::script_spend_sighash(&tx, 0, &prevouts, &leaf, genesis).unwrap(), &xonly(&s)));
+		let kind = Signed::Release(m.into_inner().to_byte_array());
+		for (salt, owner) in [(salt_c, &c), (salt_e, &e), (t.record(1).salt(), &b)] {
+			let held = client.under(&salt).await.unwrap();
+			assert_eq!(held.len(), 1);
+			assert_eq!((held[0].kind, held[0].owner, held[0].digest), (kind, xonly(owner).serialize(), chain.release_message(&h, m).digest));
+		}
+		let moved = client.under(&coin_a.leaf.salt).await.unwrap();
+		assert_eq!(moved.iter().map(|x| x.kind).collect::<Vec<_>>(), vec![Signed::Spend], "the coin that moved on holds its spend alone");
+		assert_eq!(client.head().await.unwrap().0, start.0 + 3);
+		println!("a delegated reclaim: signed {}, releases recorded under the salts of the two coins slot 0 became and of slot 1", hex32(&sig));
+
+		// A holder that paid its coin on in turn does not release it: in
+		// another batch, the coin slot 0 became is spent before the reclaim.
+		let t = tree(&s, genesis, &[&a, &b], true, 2);
+		let node = &t.levels()[0][0];
+		let h = node.policy.children_hash();
+		let leaf = node.policy.reclaim_delegated_script().unwrap();
+		let round = Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![TxIn::default()],
+			output: vec![t.batch_output().txout()] };
+		let rec_a = leaf_record(&t, 0, &a);
+		let coin_a = rec_a.resolve(std::slice::from_ref(&round), &policy).unwrap();
+		let one = new(&c, 0x51);
+		let outputs = vec![ExplicitOutput::new(asset(7), 999_000, one.policy(xonly(&s), chain).script_pubkey())];
+		let plan = TransferPlan { inputs: vec![(coin_a.clone(), 999_500)], outputs: outputs.clone(), checkpoint_exit: false, locks: vec![] };
+		let (cp_m, re_m) = (plan.checkpoint_message(0).unwrap(), plan.reassignment_message(0).unwrap());
+		let checkpoint = plan.checkpoint(0);
+		let cp = client.rebind(&xonly(&a), &sign(&a, &cp_m.digest), &coin_a.leaf.salt, After::NONE, asset(7), coin_a.value,
+			&[plan.checkpoint_output(0)], None).await.unwrap();
+		let re = client.rebind(&checkpoint.owner, &sign(&a, &re_m.digest), &checkpoint.salt, After::NONE, asset(7), 999_500, &outputs, None)
+			.await.unwrap();
+		let rec_c = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput { coin: rec_a.clone(), checkpoint_value: 999_500, checkpoint: Pair { operator: cp, owner: sign(&a, &cp_m.digest) },
+				reassignment: Pair { operator: re, owner: sign(&a, &re_m.digest) }, exit: false, lock: None }],
+			outputs: outputs.clone(), index: 0, leaf: one,
+		}));
+		let salt_c = one.salt();
+		let on = ExplicitOutput::new(asset(7), 998_000, Script::from(vec![0x51, 8]));
+		client.rebind(&xonly(&c), &owner_sig(&c, genesis, &salt_c, asset(7), 999_000, std::slice::from_ref(&on)), &salt_c, After::NONE,
+			asset(7), 999_000, std::slice::from_ref(&on), None).await.unwrap();
+		let before = client.head().await.unwrap();
+		let stale = vec![
+			WireReclaimSlot { record: hex(&t.record(0).to_bytes().unwrap()), consent: WireConsent::Delegation {
+				key: hex(&xonly(&a).serialize()), signature: hex(sign(&a, &chain.delegation_message(&[xonly(&c)]).unwrap().digest).as_ref()),
+				to: vec![WireConsent::Release { key: hex(&xonly(&c).serialize()),
+					signature: hex(sign(&c, &chain.release_message(&h, m).digest).as_ref()), connector: m.to_string(),
+					coin: Some(hex(&rec_c.to_bytes().unwrap())) }],
+			} },
+			released(&t, 1, &b, m),
+		];
+		let (tx, prevouts) = reclaim_of(&t, &[m], 2);
+		let e2 = client.reclaim(&tx, &prevouts, 0, &leaf, &stale, &[round]).await.unwrap_err();
+		println!("a holder's release of a coin it paid on: {}", e2);
+		refused_twice(e2, "the spend");
+		assert_eq!(client.head().await.unwrap(), before);
+	}
+
+	/// A release of slots of an accumulator batch without a sweep is signed
+	/// only for the slots it names, each with its leaf's record and its
+	/// owner's release, and recorded under each one's salt first. A slot
+	/// whose coin was paid on out of round is not released by its first
+	/// owner, and a transaction that would free other slots than those named
+	/// is not signed.
+	#[tokio::test]
+	async fn a_release_of_slots_is_recorded_under_each_slots_salt_and_refused_for_a_coin_paid_on() {
+		use arca_covenant::accumulator::{payout_digest, release_digest, Accumulator, AccumulatorParams};
+		let s = keypair("operator");
+		let genesis = BlockHash::from_raw_hash(sha256d::Hash::hash(b"a chain of slots"));
+		let chain = Chain::new(genesis);
+		let p = SignerProcess::start(&s, genesis);
+		let client = SignerClient::new(&p.socket);
+		let owners = [keypair("slot 0"), keypair("slot 1"), keypair("slot 2")];
+		let m = asset(0x4d);
+		let acc = Accumulator::build(AccumulatorParams {
+			asset: asset(7), chain, schedule: ClockSchedule::never(xonly(&s)), burn: false, reserve: ReserveRule::Fixed { node: 1, entry: 1 },
+			min_leaf: 1_000,
+		}, &owners.iter().enumerate().map(|(i, k)| spec(k, i as u8)).collect::<Vec<_>>()).unwrap();
+		let state = *acc.policy();
+		assert!(state.no_sweep());
+		let weight = |i: usize| acc.slots()[i].weight().unwrap();
+		let slot = |i: usize, k: &Keypair, m: AssetId| WireReleasedSlot {
+			record: hex(&acc.record(i).to_bytes().unwrap()), connector: m.to_string(),
+			signature: hex(sign(k, &release_digest(&chain, &state.root, &acc.exit(i).record.record(i as u16), m)).as_ref()),
+		};
+		// A release of `freed`: the batch at input 0, an atom of the connector
+		// asset after it, the rest at output 1 under the state after them.
+		let release_of = |freed: &[u16], to: u8| {
+			let gone: u64 = freed.iter().map(|j| weight(*j as usize)).sum();
+			let input = vec![TxIn { previous_output: OutPoint::new(Txid::from_slice(&[0xc1; 32]).unwrap(), 0), ..Default::default() },
+				TxIn { previous_output: OutPoint::new(Txid::from_slice(&[0xc2; 32]).unwrap(), 1), ..Default::default() }];
+			let atom = ExplicitOutput::new(m, 1, Script::from(vec![0x51, 0x77])).txout();
+			let prevouts = vec![ExplicitOutput::new(asset(7), acc.total(), state.script_pubkey()).txout(), atom.clone()];
+			let output = vec![
+				ExplicitOutput::new(asset(7), gone - 500, Script::from(vec![0x51, to])).txout(),
+				ExplicitOutput::new(asset(7), acc.total() - gone, state.after_all(freed).script_pubkey()).txout(),
+				atom, TxOut::new_fee(500, asset(7)),
+			];
+			(Transaction { version: 2, lock_time: elements::LockTime::ZERO, input, output }, prevouts)
+		};
+		let salts: Vec<[u8; 32]> = (0..3).map(|i| acc.record(i).salt()).collect();
+
+		// Slot 2's coin is paid on out of round: a spend under its salt.
+		let out = ExplicitOutput::new(asset(7), 999_000, Script::from(vec![0x51, 9]));
+		client.rebind(&xonly(&owners[2]), &owner_sig(&owners[2], genesis, &salts[2], asset(7), 1_000_000, std::slice::from_ref(&out)),
+			&salts[2], After::NONE, asset(7), 1_000_000, std::slice::from_ref(&out), None).await.unwrap();
+		let start = client.head().await.unwrap();
+
+		// The exploit: slot 2's first owner signs a release, and the server
+		// asks for the payout.
+		let (tx, prevouts) = release_of(&[1, 2], 1);
+		let both = [slot(1, &owners[1], m), slot(2, &owners[2], m)];
+		let e = client.accumulator_release(&tx, &prevouts, 0, &state, &both).await.unwrap_err();
+		println!("a release of a slot whose coin was paid on: {}", e);
+		refused_twice(e, "the spend");
+		assert!(client.under(&salts[1]).await.unwrap().is_empty(), "slot 1's release is not recorded alone");
+		// Naming fewer slots than the transaction frees: its rest is under
+		// another state than theirs.
+		declined(client.accumulator_release(&tx, &prevouts, 0, &state, &both[..1]).await.unwrap_err(), "free other slots");
+		// A slot's record of another batch, a release by another key, a
+		// connector no input holds, and no slot at all.
+		let (tx, prevouts) = release_of(&[0, 1], 1);
+		let forged = [slot(0, &owners[1], m), slot(1, &owners[1], m)];
+		declined(client.accumulator_release(&tx, &prevouts, 0, &state, &forged).await.unwrap_err(), "release");
+		let elsewhere = [slot(0, &owners[0], asset(0x4e)), slot(1, &owners[1], m)];
+		declined(client.accumulator_release(&tx, &prevouts, 0, &state, &elsewhere).await.unwrap_err(), "no input of the release holds");
+		assert!(client.accumulator_release(&tx, &prevouts, 0, &state, &[]).await.is_err());
+		assert_eq!(client.head().await.unwrap(), start, "nothing recorded by any of them");
+
+		// The release of slots 0 and 1: the payout signed, a release under each salt.
+		let named = [slot(0, &owners[0], m), slot(1, &owners[1], m)];
+		let sig = client.accumulator_release(&tx, &prevouts, 0, &state, &named).await.unwrap();
+		assert!(verify_digest(&sig, &payout_digest(&chain, &state, 0, &tx), &xonly(&s)));
+		for i in 0..2usize {
+			let held = client.under(&salts[i]).await.unwrap();
+			assert_eq!(held.len(), 1);
+			assert_eq!(held[0].kind, Signed::Release(m.into_inner().to_byte_array()));
+			assert_eq!(held[0].owner, xonly(&owners[i]).serialize());
+			assert_eq!(held[0].digest, release_digest(&chain, &state.root, &acc.exit(i).record.record(i as u16), m));
+		}
+		assert_eq!(client.head().await.unwrap().0, start.0 + 2);
+		println!("a release of two slots: payout signed {}, a release recorded under each salt", hex32(&sig));
+		// A slot released is paid on nowhere after.
+		let late = client.rebind(&xonly(&owners[0]), &owner_sig(&owners[0], genesis, &salts[0], asset(7), 1_000_000, std::slice::from_ref(&out)),
+			&salts[0], After::NONE, asset(7), 1_000_000, std::slice::from_ref(&out), None).await.unwrap_err();
+		refused_twice(late, "the release");
+	}
+}

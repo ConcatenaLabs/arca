@@ -31,6 +31,22 @@
 //! reveals the preimage there; the server reads it from the claim and
 //! settles the payment the same way.
 //!
+//! The preimage is taken only when both halves of the claim will stand
+//! ([`Receives::claim`]). Before it is recorded, and so before the node is
+//! asked to settle anything, the claim's transfer is checked as a
+//! co-signature checks it, the signer asked whether it would sign, with
+//! nothing recorded ([`Cosigner::check_claim`]): a transfer the operator
+//! would then refuse (its leaf on the chain, spent, or out of bounds) is
+//! refused with the preimage untaken, so the operator never holds a preimage
+//! it settled a payment with beside a leaf it would not co-sign. And the
+//! node must still hold the payment, a margin of blocks before its parts
+//! expire ([`held_for_claim`]): a payment the node let go is not co-signed
+//! away unpaid. One deadline closes every way a preimage is taken (a claim,
+//! a preimage posted alone, an early preimage promoted) and opens the
+//! watcher's refund ([`claim_open`]): the leaf's timeout once the leaf is on
+//! the chain, where the refund opens then, and the timeout and the
+//! operator's delay while it is not, where nothing can refund it.
+//!
 //! A payment out of the tree that pays the very invoice the operator made for
 //! a payment into its tree is settled inside the operator
 //! ([`Receives::take_internal`]): the operator's node would be paying its
@@ -81,6 +97,60 @@ use crate::store::{
 /// The blocks an invoice's final lock time adds to what the leaf needs, for
 /// the blocks found between the payment and its check.
 const CLTV_SLACK: u32 = 12;
+
+/// The blocks a held payment's parts must still be locked for when its
+/// preimage is taken: time for the node to settle it before they expire.
+pub const CLAIM_HELD_BLOCKS: u64 = CLTV_SLACK as u64;
+
+/// Whether the preimage of a payment into the tree is still taken at median
+/// time `now`: its leaf times out at `timeout`, the operator's refund delay
+/// is `operator_delay` seconds, and `on_chain` says the leaf's output was
+/// seen on the chain. `Err` says why not.
+///
+/// Off the chain nothing can refund the leaf, and its claim is taken until
+/// the timeout and the operator's delay, when the payment is failed back. On
+/// the chain the operator's refund opens at the timeout (its two locks, the
+/// timeout and the delay from the leaf's confirmation, run at once), and the
+/// watcher broadcasts it from then: a preimage taken after would leave the
+/// operator the payment and the leaf both. So from the timeout on, the
+/// preimage of a leaf on the chain is not taken; its owner claims the leaf
+/// there while it is unspent, which reveals the preimage where the server
+/// reads it, or the refund takes the leaf and the payment is failed back.
+pub fn claim_open(now: u64, timeout: u64, operator_delay: u64, on_chain: bool) -> Result<(), String> {
+	if now >= timeout.saturating_add(operator_delay) {
+		return Err("the time to claim the leaf is over".into());
+	}
+	if on_chain && now > timeout {
+		return Err("the leaf is on the chain and past its timeout, where the operator's refund of it is open: its preimage is not \
+			taken; the leaf is claimed on the chain while it is unspent".into());
+	}
+	Ok(())
+}
+
+/// Whether the node still holds the payment, by its answer `held` to
+/// `holdinvoicelookup`, with its parts locked for [`CLAIM_HELD_BLOCKS`] more:
+/// only then is the payment's preimage taken and its leaf co-signed to its
+/// owner. `Err` says why not: a payment cancelled, expired or unknown to the
+/// node would be co-signed away unpaid.
+pub fn held_for_claim(held: &Value) -> Result<(), String> {
+	match held["state"].as_str() {
+		// Settled already: the preimage is the operator's, and the leaf its
+		// owner's to have.
+		Some("settled") => return Ok(()),
+		Some("accepted") => {},
+		other => return Err(format!("the operator's node no longer holds the payment (its hold is {}): its preimage is not taken, and \
+			its leaf is not co-signed", other.unwrap_or("unknown"))),
+	}
+	let (Some(expiry), Some(height)) = (held["cltv_expiry"].as_u64(), held["blockheight"].as_u64()) else {
+		return Err("the operator's node does not say how long the payment is still held for: its preimage is not taken now".into());
+	};
+	let left = expiry.saturating_sub(height);
+	if left < CLAIM_HELD_BLOCKS {
+		return Err(format!("the payment the operator's node holds expires in {} blocks, fewer than the {} it settles one within: its \
+			preimage is not taken, and its leaf is not co-signed", left, CLAIM_HELD_BLOCKS));
+	}
+	Ok(())
+}
 
 /// The operator's terms for a payment into the tree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -337,7 +407,7 @@ impl Receives {
 				return Ok(Some(r));
 			},
 		};
-		if now >= r.timeout.unwrap_or(0) as u64 + self.config.operator_delay.seconds() {
+		if self.preimage_taken(&r, now).await?.is_err() {
 			return Ok(Some(r));
 		}
 		let Ok(_gate) = self.gate.try_lock() else { return Ok(Some(r)) };
@@ -359,7 +429,7 @@ impl Receives {
 				return Ok(Some(r));
 			},
 		};
-		if now >= r.timeout.unwrap_or(0) as u64 + self.config.operator_delay.seconds() {
+		if self.preimage_taken(&r, now).await?.is_err() {
 			return Ok(Some(r));
 		}
 		let promoted = self.store.claim_receive(hash, &pre).await?;
@@ -759,9 +829,7 @@ impl Receives {
 			return Err(ReceiveError::Htlc(format!("its leaf never came (its participation is {})", p.state.as_str())));
 		}
 		let now = self.now().await?.to_consensus_u32() as u64;
-		if now >= r.timeout.unwrap_or(0) as u64 + self.config.operator_delay.seconds() {
-			return Err(ReceiveError::Htlc("the time to claim the leaf is over".into()));
-		}
+		self.preimage_taken(&r, now).await?.map_err(ReceiveError::Htlc)?;
 		match p.state {
 			ParticipationState::Pending | ParticipationState::Issued => {
 				if self.store.store_receive_preimage(hash, preimage).await? {
@@ -792,6 +860,44 @@ impl Receives {
 	async fn leaf_of(&self, r: &ReceiveRow) -> Result<Option<[u8; 32]>, ReceiveError> {
 		let Some(id) = r.participation_id else { return Ok(None) };
 		Ok(self.store.participation(&id).await?.and_then(|p| p.outputs.first().and_then(|o| o.leaf_id)))
+	}
+
+	/// Whether the preimage of the payment `r` is still taken at median time
+	/// `now` ([`claim_open`]): the one deadline of a claim, a preimage posted
+	/// alone and an early preimage promoted, which is also where the
+	/// watcher's refund of the leaf opens. The inner `Err` says why not.
+	async fn preimage_taken(&self, r: &ReceiveRow, now: u64) -> Result<Result<(), String>, ReceiveError> {
+		let timeout = r.timeout.unwrap_or(0) as u64;
+		// Only past its timeout does it matter where the leaf is.
+		let on_chain = now > timeout && match self.leaf_of(r).await? {
+			Some(leaf) => self.seen_on_chain(&leaf).await?,
+			None => false,
+		};
+		Ok(claim_open(now, timeout, self.config.operator_delay.seconds(), on_chain))
+	}
+
+	/// Whether an output of the leaf `leaf` was seen on the chain, spent or
+	/// not: from then its ending is the chain's.
+	async fn seen_on_chain(&self, leaf: &[u8; 32]) -> Result<bool, ReceiveError> {
+		let Some(row) = self.store.leaf(leaf).await? else { return Ok(false) };
+		Ok(!self.store.sightings_of(&row.script_pubkey).await?.is_empty())
+	}
+
+	/// Refuses to take the preimage of the payment `r` unless what holds the
+	/// payment still does: the operator's node, by its own answer
+	/// ([`held_for_claim`]). A payment held inside the operator rests on its
+	/// payer's send leaf, which the receive itself decides, and is asked of
+	/// no node. While the node cannot be asked, no preimage is taken.
+	async fn still_held(&self, r: &ReceiveRow) -> Result<(), ReceiveError> {
+		if r.held_by_send {
+			return Ok(());
+		}
+		let hash = r.new.payment_hash;
+		let leg = self.leg_of(r).ok_or_else(|| ReceiveError::Htlc("the operator has no node for the payment's asset now: its preimage \
+			is not taken until the node that holds it can be asked".into()))?;
+		let held = leg.cln.call("holdinvoicelookup", json!({ "payment_hash": hex(&hash) }), Duration::from_secs(10)).await
+			.map_err(|e| ReceiveError::Leg(crate::lightning::node_error(&leg, &e)))?;
+		held_for_claim(&held).map_err(ReceiveError::Htlc)
 	}
 
 	async fn on_accepted(&self, r: &ReceiveRow) -> Result<(), ReceiveError> {
@@ -965,13 +1071,10 @@ impl Receives {
 		Ok(())
 	}
 
-	/// Takes the preimage of the payment `hash` with the transfer of its
-	/// leaf: see the [module documentation](self).
-	pub async fn claim(&self, hash: &[u8; 32], preimage: &[u8; 32], transfer: &TransferRequest) -> Result<Claimed, ReceiveError> {
-		if arca_covenant::script::sha256(preimage) != *hash {
-			return Err(ReceiveError::Htlc("the preimage does not open the payment hash".into()));
-		}
-		let _gate = self.gate.lock().await;
+	/// The payment `hash` as a claim finds it, its leaf its owner's: refused
+	/// while it is not held, once it is failed back, and while its
+	/// participation is not released.
+	async fn claimable(&self, hash: &[u8; 32]) -> Result<ReceiveRow, ReceiveError> {
 		let r = self.store.receive(hash).await?.ok_or_else(|| ReceiveError::Unknown(hex(hash)))?;
 		match r.state {
 			ReceiveState::Accepted | ReceiveState::Claimed => {},
@@ -985,11 +1088,42 @@ impl Receives {
 			return Err(ReceiveError::Htlc(format!("the leaf is not the owner's yet (its participation is {}): it is claimed once its \
 				round is final and the owner has completed the participation (forfeit_leaves)", p.state.as_str())));
 		}
+		Ok(r)
+	}
+
+	/// Takes the preimage of the payment `hash` with the transfer of its
+	/// leaf: see the [module documentation](self).
+	///
+	/// The preimage is recorded, and the payment settled with it, only once
+	/// the leaf's co-signature is in reach: the claim is within its deadline
+	/// ([`claim_open`]), the transfer spends this payment's leaf and would be
+	/// co-signed as it stands, the signer asked ([`Cosigner::check_claim`]),
+	/// and the node still holds the payment ([`held_for_claim`]). A claim
+	/// refused by any of them leaves nothing recorded: no preimage, no
+	/// settlement, no spend. They are made before the payments' gate is
+	/// taken, so a slow signer or node holds no other payment up, and the
+	/// deadline is read again under it.
+	pub async fn claim(&self, hash: &[u8; 32], preimage: &[u8; 32], transfer: &TransferRequest) -> Result<Claimed, ReceiveError> {
+		if arca_covenant::script::sha256(preimage) != *hash {
+			return Err(ReceiveError::Htlc("the preimage does not open the payment hash".into()));
+		}
+		let r = self.claimable(hash).await?;
 		if r.state == ReceiveState::Accepted {
 			let now = self.now().await?.to_consensus_u32() as u64;
-			if now >= r.timeout.unwrap_or(0) as u64 + self.config.operator_delay.seconds() {
-				return Err(ReceiveError::Htlc("the time to claim the leaf is over".into()));
+			self.preimage_taken(&r, now).await?.map_err(ReceiveError::Htlc)?;
+			let leaf = self.leaf_of(&r).await?.ok_or_else(|| ReceiveError::Htlc("the payment's leaf is not made yet".into()))?;
+			if !transfer.inputs.iter().any(|i| i.leaf_id.0 == leaf) {
+				return Err(ReceiveError::Htlc("the transfer does not spend the leaf of the payment: its preimage is taken only with \
+					the claim of that leaf".into()));
 			}
+			self.cosigner.check_claim(transfer, hash).await?;
+			self.still_held(&r).await?;
+		}
+		let _gate = self.gate.lock().await;
+		let r = self.claimable(hash).await?;
+		if r.state == ReceiveState::Accepted {
+			let now = self.now().await?.to_consensus_u32() as u64;
+			self.preimage_taken(&r, now).await?.map_err(ReceiveError::Htlc)?;
 			self.store.claim_receive(hash, preimage).await?;
 			log::info!("lightning: the payment of hash {}: its owner handed over the preimage", hex(hash));
 		}
@@ -1113,6 +1247,56 @@ mod tests {
 			held_by_send: true,
 			send_timeout: Some(1_800_020_000),
 		}
+	}
+
+	/// One deadline for every way a preimage is taken, which is where the
+	/// watcher's refund of a leaf on the chain opens: its timeout. Off the
+	/// chain nothing refunds the leaf, and the claim stays open for the
+	/// operator's delay more.
+	#[test]
+	fn a_preimage_is_not_taken_once_the_refund_of_its_leaf_on_the_chain_is_open() {
+		let (timeout, delay) = (1_800_010_000u64, 2_048u64);
+		// Off the chain: until the timeout and the operator's delay.
+		for now in [timeout - 1, timeout, timeout + 1, timeout + delay - 1] {
+			assert_eq!(claim_open(now, timeout, delay, false), Ok(()), "off the chain at {}", now);
+		}
+		for now in [timeout + delay, timeout + delay + 1, u64::MAX] {
+			assert!(claim_open(now, timeout, delay, false).unwrap_err().contains("is over"), "off the chain at {}", now);
+		}
+		// On the chain: up to the timeout, as the watcher refunds only past it.
+		for now in [0, timeout - 1, timeout] {
+			assert_eq!(claim_open(now, timeout, delay, true), Ok(()), "on the chain at {}", now);
+		}
+		// Past it the refund is open: the window the claim used to take a
+		// preimage in while the watcher took the leaf.
+		for now in [timeout + 1, timeout + delay / 2, timeout + delay - 1] {
+			let e = claim_open(now, timeout, delay, true).unwrap_err();
+			assert!(e.contains("refund") && e.contains("not taken"), "on the chain at {}: {}", now, e);
+		}
+		assert!(claim_open(timeout + delay, timeout, delay, true).unwrap_err().contains("is over"));
+		// A timeout near the end of time overflows nothing.
+		assert_eq!(claim_open(u64::MAX - 1, u64::MAX - 5, 10, false), Ok(()));
+	}
+
+	/// The preimage is taken only while the node still holds the payment it
+	/// settles, with blocks enough before its parts expire: a payment the
+	/// node cancelled, lost or is about to time out is not co-signed away.
+	#[test]
+	fn a_preimage_is_not_taken_for_a_payment_the_node_no_longer_holds() {
+		let held = |state: &str, expiry: u64, height: u64| json!({"state": state, "cltv_expiry": expiry, "blockheight": height});
+		assert_eq!(held_for_claim(&held("accepted", 1_000, 900)), Ok(()));
+		assert_eq!(held_for_claim(&held("accepted", 900 + CLAIM_HELD_BLOCKS, 900)), Ok(()), "exactly the margin");
+		assert!(held_for_claim(&held("accepted", 900 + CLAIM_HELD_BLOCKS - 1, 900)).unwrap_err().contains("expires in"));
+		assert!(held_for_claim(&held("accepted", 900, 950)).unwrap_err().contains("expires in 0"), "past its expiry");
+		for gone in ["cancelled", "unknown", "waiting", "open", "expired"] {
+			let e = held_for_claim(&held(gone, 1_000, 900)).unwrap_err();
+			assert!(e.contains("no longer holds") && e.contains(gone), "{}: {}", gone, e);
+		}
+		assert!(held_for_claim(&json!({})).unwrap_err().contains("no longer holds"), "no answer of a hold");
+		assert!(held_for_claim(&json!({"state": "accepted"})).unwrap_err().contains("does not say"), "held, its expiry unknown");
+		assert!(held_for_claim(&json!({"state": "accepted", "cltv_expiry": 1_000})).unwrap_err().contains("does not say"));
+		// Settled by an earlier claim of the same payment: nothing left to lose.
+		assert_eq!(held_for_claim(&json!({"state": "settled"})), Ok(()));
 	}
 
 	#[test]

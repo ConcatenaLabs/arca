@@ -531,14 +531,19 @@ impl Store {
 		self.conn.query_row("SELECT COUNT(*) FROM tower_deposit", [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(db)
 	}
 
-	/// Takes a deposit; one held before for the same owner key is replaced.
+	/// Takes a plain deposit under its id, and touches no other: a deposit
+	/// leaves a watchtower only by its own withdrawal, signed by its owner
+	/// key ([`Self::tower_delete`]). A plain deposit asks for no signature,
+	/// so one that removed or replaced another would let whoever holds a
+	/// coin's record (its sender, the other side of a lock, the operator)
+	/// take away the deposit its holder relies on: a lock's, an offboard's,
+	/// or an earlier one of the same coin. One already held under the id
+	/// stays as it is.
 	pub fn tower_put(&self, id: &str, owner: &str, leaf_id: &str, record: &[u8], bases: &str) -> Result<(), Error> {
-		let tx = self.conn.unchecked_transaction().map_err(db)?;
-		tx.execute("DELETE FROM tower_deposit WHERE owner = ?1 AND id != ?2", params![owner, id]).map_err(db)?;
-		tx.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at) \
+		self.conn.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at) \
 			VALUES (?1, ?2, ?3, ?4, ?5, 'held', '', '[]', ?6, ?6) ON CONFLICT(id) DO NOTHING", params![id, owner, leaf_id, record, bases, now()])
 			.map_err(db)?;
-		tx.commit().map_err(db)
+		Ok(())
 	}
 
 	fn tower_row(r: &rusqlite::Row) -> rusqlite::Result<TowerRow> {
@@ -622,11 +627,22 @@ impl Store {
 
 	/// Takes or replaces a lock's deposit ([`super::tower`]): the coin as a
 	/// plain deposit, and `lock`, the lock's JSON (its side, its endings,
-	/// when the watchtower acts). A replacement keeps what the watchtower
-	/// learnt and did (`preimage`, `ending`) and its state, unless its
-	/// endings changed.
+	/// when the watchtower acts). A replacement keeps the deposit's state and
+	/// takes `lock` as it is: the caller carries over what the watchtower
+	/// learnt and did (`preimage`, `ending`) and the date it acts from
+	/// (`act_from`), which no signature covers. It replaces only a deposit of
+	/// the same kind, key and record: an id held by any other deposit (a
+	/// plain or a sealed one, or another key's) is refused, so no deposit is
+	/// ever written over by one of another kind.
 	pub fn tower_put_lock(&self, id: &str, owner: &str, leaf_id: &str, record: &[u8], bases: &str, hash: &str, lock: &str) -> Result<(), Error> {
 		let tx = self.conn.unchecked_transaction().map_err(db)?;
+		let held: Option<(String, Vec<u8>, bool)> = tx.query_row(
+			"SELECT owner, record, EXISTS (SELECT 1 FROM tower_lock WHERE tower_lock.id = tower_deposit.id) FROM tower_deposit WHERE id = ?1",
+			params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(db)?;
+		if held.is_some_and(|(o, r, timed)| !timed || o != owner || r != record) {
+			return Err(Error::Refused(format!("invalid_record: deposit {} is held as another kind of deposit, or for another key: it is \
+				not replaced", id)));
+		}
 		let t = now();
 		tx.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at) \
 			VALUES (?1, ?2, ?3, ?4, ?5, 'held', '', '[]', ?6, ?6) ON CONFLICT(id) DO UPDATE SET bases = ?5, updated_at = ?6",

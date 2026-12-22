@@ -1586,11 +1586,16 @@ async fn check_signer_entries(store: &Store, signer: &SignerClient) -> Result<()
 		let Some(end) = page.last() else { break };
 		after = end.n;
 		last = Some((end.n, end.hash));
+		// A release is no message the server asked a signature over: it is
+		// the signer's own note of a coin a reclaim took back, under which it
+		// signs no spend whatever the database holds, so a database that
+		// forgot the reclaim can build nothing against it.
+		let page: Vec<_> = page.into_iter().filter(|e| !matches!(e.kind, Signed::Release(_))).collect();
 		let keys: Vec<([u8; 32], [u8; 32], [u8; 32])> = page.iter().map(|e| (e.owner, e.salt, e.digest)).collect();
 		for i in store.unknown_messages(&keys).await.map_err(err("the database"))? {
 			let e = &page[i];
-			unknown.push(format!("entry {}, the {} {} of the leaf of {} under salt {}", e.n,
-				match e.kind { Signed::Spend => "spend", Signed::Forfeit(_) => "forfeit" }, hex(&e.digest), hex(&e.owner), hex(&e.salt)));
+			unknown.push(format!("entry {}, the {} {} of the leaf of {} under salt {}", e.n, e.kind.name(), hex(&e.digest), hex(&e.owner),
+				hex(&e.salt)));
 		}
 		// Enough to refuse, and to name: a database far older than a long
 		// record is not read against all of it.

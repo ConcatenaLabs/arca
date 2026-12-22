@@ -293,6 +293,7 @@ impl Participations {
 				let (what, why) = match e.kind {
 					Signed::Forfeit(_) => ("the forfeit", "a coin under a forfeit the signer holds stays given up"),
 					Signed::Spend => ("the spend", "the coin was paid on"),
+					Signed::Release(_) => ("the release", "a coin its holder released went back to the operator"),
 				};
 				return Err(ParticipationError::SignedAlready(format!(
 					"coin {}: the operator's signer has already co-signed {} {} under salt {} (entry {}): {}, and is taken in no round; \

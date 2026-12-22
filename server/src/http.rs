@@ -944,22 +944,24 @@ async fn record_head(app: &Arc<App>) -> Option<api::RecordHead> {
 	match handed_out {
 		Some(h) if cached.as_ref().is_some_and(|c| c.entry < h.entry) => {
 			// Behind a head the server handed out: that head, signed as it
-			// went out, from memory, the signer asked again meanwhile.
+			// went out, with the keeper acknowledgements stored for it, the
+			// signer asked again meanwhile.
 			if let Turn::Stale(_) = cell.turn(Duration::ZERO) {
 				let (cell, read) = (cell.clone(), read());
 				tokio::spawn(async move { cell.put(read.await) });
 			}
-			match h.signature.and_then(|s| Signature::from_slice(&s).ok()) {
-				Some(sig) => Some(record_head_json(&crate::signer::SignedHead { entry: h.entry, hash: h.hash, signature: Some(sig),
-					acks: vec![] })),
-				// Handed out unsigned (as at a start, before the signer's
-				// next signature): asked of the signer, in this call.
-				None => {
-					let h = read_record_head(app).await;
-					cell.put(h.clone());
-					h.as_ref().map(record_head_json)
-				},
+			let required = app.keepers.lock().unwrap_or_else(|e| e.into_inner()).required as usize;
+			if let Some(sig) = h.signature.and_then(|s| Signature::from_slice(&s).ok()) {
+				let acks = app.store.head_acks(h.entry, &h.hash).await.unwrap_or_default();
+				if acks.len() >= required {
+					return Some(record_head_json(&crate::signer::SignedHead { entry: h.entry, hash: h.hash, signature: Some(sig), acks }));
+				}
 			}
+			// Handed out unsigned or without enough stored keeper acks yet:
+			// ask the signer directly in this call.
+			let h = read_record_head(app).await;
+			cell.put(h.clone());
+			h.as_ref().map(record_head_json)
 		},
 		_ => served(cell, RECORD_HEAD_FOR, read).await.as_ref().map(record_head_json),
 	}
@@ -2859,6 +2861,7 @@ async fn served_entry(app: &App, r: crate::store::ServedLeaf) -> Result<api::Lea
 			state: if t.signed { "signed" } else { "recorded" }.into(),
 			checkpoint_value: t.checkpoint_value.to_string(),
 			checkpoint_sig: hex(&t.checkpoint_owner_sig),
+			checkpoint_operator_sig: t.checkpoint_operator_sig.filter(|_| t.signed).map(|s| hex(&s)),
 		}));
 	}
 	for p in &r.participations {

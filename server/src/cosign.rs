@@ -464,6 +464,19 @@ impl Cosigner {
 		self.cosign_with(req, false).await
 	}
 
+	/// Whether [`Cosigner::cosign`] would co-sign `req`, the claim of the
+	/// leaf received over Lightning under `payment_hash`, once that payment's
+	/// preimage is taken: every check a co-signature makes before anything is
+	/// recorded (the coins given, live and nowhere on the chain, the outputs,
+	/// the values and margins, the owners' signatures, and the signer asked
+	/// whether it would sign each message), with nothing recorded and nothing
+	/// signed. The received leaf itself passes while its payment is held and
+	/// its preimage not yet taken, which is what the claim is about to
+	/// change. A claim already co-signed passes.
+	pub async fn check_claim(&self, req: &TransferRequest, payment_hash: &[u8; 32]) -> Result<(), CosignError> {
+		self.cosign_as(req, false, Some(payment_hash)).await.map(|_| ())
+	}
+
 	/// [`Cosigner::cosign`] for a payment out of the tree over Lightning:
 	/// its outputs may include `htlc-1` leaves of a payment out of the tree,
 	/// which the caller ([`crate::lightning::send`]) has checked against the
@@ -473,6 +486,15 @@ impl Cosigner {
 	}
 
 	async fn cosign_with(&self, req: &TransferRequest, htlc_outputs: bool) -> Result<Cosigned, CosignError> {
+		self.cosign_as(req, htlc_outputs, None).await?.ok_or_else(|| CosignError::Internal("a co-signature without its answer".into()))
+	}
+
+	/// [`Cosigner::cosign_with`]; with `claiming`, only its checks, up to
+	/// where the transfer would be recorded ([`Cosigner::check_claim`]):
+	/// `None` is answered then, and nothing was written or signed.
+	async fn cosign_as(&self, req: &TransferRequest, htlc_outputs: bool, claiming: Option<&[u8; 32]>)
+		-> Result<Option<Cosigned>, CosignError>
+	{
 		let n = req.inputs.len();
 		if n == 0 || n > MAX_INPUTS {
 			return Err(CosignError::Malformed(format!("{} inputs; a transfer takes 1 to {}", n, MAX_INPUTS)));
@@ -492,7 +514,10 @@ impl Cosigner {
 		let transfer = req.hash();
 		// A request repeated byte for byte gets the answer it got.
 		if self.store.transfer(&transfer).await?.is_some_and(|t| t.signed) {
-			return self.answer(&transfer).await;
+			return match claiming {
+				Some(_) => Ok(None),
+				None => self.answer(&transfer).await.map(Some),
+			};
 		}
 		// A coin whose holder is frozen is refused before anything else.
 		let given: Vec<LeafId> = req.inputs.iter().map(|i| i.leaf_id).collect();
@@ -580,7 +605,7 @@ impl Cosigner {
 				return Err(CosignError::NotServed(format!("coin {} is of asset {}, which is not served by this operator now: its \
 					owner takes it on the chain", i.leaf_id, c.coin.asset)));
 			}
-			self.check_htlc_input(&i.leaf_id, &c.coin).await?;
+			self.check_htlc_input(&i.leaf_id, &c.coin, claiming).await?;
 			crate::locks::check_input(&self.store, &c.coin, i.lock, now, recorded, &transfer).await?;
 			checked.push(c);
 		}
@@ -700,7 +725,7 @@ impl Cosigner {
 			}
 		}
 		let mut asked_first = false;
-		if known.is_none() {
+		if known.is_none() || claiming.is_some() {
 			match self.check_messages(&checked, req, &plan, &outputs).await? {
 				Ok(()) => asked_first = true,
 				Err((k, e)) if matches!(e, SignerError::Declined(_) | SignerError::Frozen(_)) => {
@@ -708,14 +733,21 @@ impl Cosigner {
 						crate::signer::hex(&transfer), checked[k].coin.id, e);
 					return Err(CosignError::Signer(e));
 				},
+				// Asked only whether it would be co-signed: not while the
+				// signer cannot say so.
+				Err((_, e)) if claiming.is_some() => return Err(CosignError::Signer(e)),
 				// Anything else is met again below, the transfer recorded.
 				Err(_) => {},
 			}
 		}
+		// Every check made, nothing recorded, nothing signed.
+		if claiming.is_some() {
+			return Ok(None);
+		}
 
 		// Recorded before anything is signed; a repeated request finds it.
 		match known {
-			Some(t) if t.signed => return self.answer(&transfer).await,
+			Some(t) if t.signed => return self.answer(&transfer).await.map(Some),
 			// Recorded, not yet signed: the signer was not reached last time.
 			// New delegations supplied on replay are step-checked under the
 			// node locks before insertion; already-stored ones are no-ops.
@@ -908,7 +940,7 @@ impl Cosigner {
 		self.store.complete_transfer(&transfer, &sig_bytes_list, &records, head).await?;
 		log::info!("co-signed transfer {} of {} input(s) into {} new leaf/leaves",
 			crate::signer::hex(&transfer), n, m);
-		self.answer(&transfer).await
+		self.answer(&transfer).await.map(Some)
 	}
 
 	/// An `htlc-1` coin is given up only once its payment is decided against
@@ -916,8 +948,11 @@ impl Cosigner {
 	/// once the payment failed (the operator never paid, and never will);
 	/// one received, only through its claim, the preimage handed over
 	/// (`lightning_receive_claim`). A coin the operator could claim with a
-	/// preimage it holds is never co-signed back to its owner.
-	async fn check_htlc_input(&self, id: &LeafId, coin: &arca_covenant::ValidCoin) -> Result<(), CosignError> {
+	/// preimage it holds is never co-signed back to its owner. With
+	/// `claiming`, the hash of a payment received whose claim is being
+	/// checked before its preimage is taken ([`Cosigner::check_claim`]), that
+	/// payment's leaf passes while the payment is still held.
+	async fn check_htlc_input(&self, id: &LeafId, coin: &arca_covenant::ValidCoin, claiming: Option<&[u8; 32]>) -> Result<(), CosignError> {
 		let Some(t) = &coin.leaf.htlc else { return Ok(()) };
 		match t.direction {
 			arca_covenant::HtlcDirection::Send => match self.store.send(&t.payment_hash).await? {
@@ -930,8 +965,10 @@ impl Cosigner {
 			// over the preimage, which settles the payment it was issued
 			// against.
 			arca_covenant::HtlcDirection::Receive => {
+				let about_to = claiming == Some(&t.payment_hash);
 				let claimed = match self.store.receive(&t.payment_hash).await? {
-					Some(r) if r.state == crate::store::ReceiveState::Claimed => match r.participation_id {
+					Some(r) if r.state == crate::store::ReceiveState::Claimed
+						|| (about_to && r.state == crate::store::ReceiveState::Accepted) => match r.participation_id {
 						Some(p) => self.store.participation(&p).await?
 							.is_some_and(|p| p.outputs.first().and_then(|o| o.leaf_id) == Some(id.0)),
 						None => false,
@@ -1086,10 +1123,7 @@ impl Cosigner {
 		}
 		let Some((k, e)) = other else { return Ok(signed_part) };
 		let leaf = checked[k].coin.id;
-		let what = match e.kind {
-			crate::signer::Signed::Spend => "the spend",
-			crate::signer::Signed::Forfeit(_) => "the forfeit",
-		};
+		let what = e.kind.the();
 		let refused = SignerError::AlreadySigned(format!(
 			"{}: coin {}: S has already co-signed {} {} under salt {} (entry {}, for the leaf of {}); the signer co-signs one message \
 			 under a salt, ever, so it signs nothing of this transfer",

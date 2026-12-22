@@ -837,6 +837,29 @@ impl Watcher {
 		Ok(sig)
 	}
 
+	/// The operator's signature over a reclaim of a lowest node by `leaf`,
+	/// its RECLAIM or RECLAIM-D, which the signer gives once it has recorded
+	/// a release under the salt of every coin `slots` (every slot of the
+	/// node, in owner order) releases ([`crate::signer::check_reclaim`]);
+	/// `bases` are the transactions the coins of holders rest on. The
+	/// wallet's coins the reclaim took are given back when it is refused.
+	async fn reclaim_sig(&self, tx: &Transaction, prevouts: &[elements::TxOut], leaf: &Script, slots: &[crate::signer::WireReclaimSlot],
+		bases: &[Transaction]) -> Result<Signature, WatcherError>
+	{
+		let signed = async {
+			let sig = self.signer.reclaim(tx, prevouts, 0, leaf, slots, bases).await?;
+			let digest = script_spend_sighash(tx, 0, prevouts, leaf, self.params.chain.genesis_hash()).map_err(build("the signature hash"))?;
+			if !verify_digest(&sig, &digest, &self.params.operator) {
+				return Err(WatcherError::Build("the signer signed another signature hash than the server computed".into()));
+			}
+			Ok(sig)
+		}.await;
+		if signed.is_err() {
+			self.wallet.release(&tx.txid()).await?;
+		}
+		signed
+	}
+
 	/// Signs the wallet's inputs and publishes: the node must take the
 	/// transaction now, or nothing is recorded and the wallet's coins are
 	/// given back. Returns its txid, or `None` when the node refused it.
@@ -2964,11 +2987,15 @@ impl Watcher {
 					}
 					if level == 0 {
 						let ids = &leaf_ids[node.leaves.clone()];
+						// Each slot's leaf record: the signer rebuilds the node
+						// from them, and reads each coin's salt there.
+						let records: Vec<Vec<u8>> = node.leaves.clone()
+							.map(|i| tree.record(i).to_bytes().map_err(build("a leaf's record"))).collect::<Result<_, _>>()?;
 						step = step.max(if node.leaves.clone().all(|i| released.contains_key(&i)) {
-							self.reclaim_node(node, op, &released, ids).await?
+							self.reclaim_node(node, op, &released, ids, &records).await?
 						} else {
 							let cs: Vec<&crate::delegations::Consent> = node.leaves.clone().map(|i| &consents[&i]).collect();
-							self.reclaim_node_delegated(node, op, &cs, ids).await?
+							self.reclaim_node_delegated(node, op, &cs, ids, &records).await?
 						});
 					} else if let Some(by) = toward.filter(|_| self.config.reclaim_early && !expired) {
 						self.unroll_released(node, level, depth, op, &leaves, by).await?;
@@ -3053,7 +3080,17 @@ impl Watcher {
 		let rs = pay.made;
 		let txid = rs.tx.txid();
 		self.wallet.take(&atoms.iter().collect::<Vec<_>>(), &txid).await?;
-		let sig = match self.signer.accumulator_release(&rs.tx, &rs.prevouts, 0, &state).await {
+		// Each slot's leaf record with its owner's release: the signer reads
+		// each coin's salt there, and records the release under it.
+		let mut named_slots = Vec::with_capacity(picked.len());
+		for (slot, r) in &picked {
+			named_slots.push(crate::signer::WireReleasedSlot {
+				record: hex(&acc.record(*slot as usize).to_bytes().map_err(build("a slot's record"))?),
+				connector: AssetId::from_byte_array(r.connector_asset).to_string(),
+				signature: hex(&r.signature),
+			});
+		}
+		let sig = match self.signer.accumulator_release(&rs.tx, &rs.prevouts, 0, &state, &named_slots).await {
 			Ok(sig) if verify_digest(&sig, &rs.digest(&chain), &self.params.operator) => sig,
 			Ok(_) => {
 				self.wallet.release(&txid).await?;
@@ -3398,7 +3435,7 @@ impl Watcher {
 	/// Reclaims the lowest node `node`, on the chain at `op`, with every
 	/// owner's release and an atom of each connector asset they name.
 	async fn reclaim_node(&self, node: &arca_covenant::tree::TreeNode, op: OutPoint,
-		released: &HashMap<usize, crate::store::ReleaseRow>, leaf_ids: &[[u8; 32]]) -> Result<Step, WatcherError>
+		released: &HashMap<usize, crate::store::ReleaseRow>, leaf_ids: &[[u8; 32]], records: &[Vec<u8>]) -> Result<Step, WatcherError>
 	{
 		// The releases in owner order: the node's owners are its leaves'.
 		let rows: Vec<&crate::store::ReleaseRow> = node.leaves.clone().map(|i| &released[&i]).collect();
@@ -3442,7 +3479,16 @@ impl Watcher {
 		let ks = pay.made;
 		let txid = ks.tx.txid();
 		self.wallet.take(&atoms.iter().collect::<Vec<_>>(), &txid).await?;
-		let sig = self.operator_sig(&ks.tx, &ks.prevouts, 0, &ks.script).await?;
+		let slots: Vec<crate::signer::WireReclaimSlot> = node.policy.owners().iter().zip(&rows).zip(records).map(|((key, r), record)| {
+			crate::signer::WireReclaimSlot {
+				record: hex(record),
+				consent: crate::signer::WireConsent::Release {
+					key: hex(&key.serialize()), signature: hex(&r.signature),
+					connector: AssetId::from_byte_array(r.connector_asset).to_string(), coin: None,
+				},
+			}
+		}).collect();
+		let sig = self.reclaim_sig(&ks.tx, &ks.prevouts, &ks.script, &slots, &[]).await?;
 		let below = sig_k(&ks, sig).map_err(WatcherError::Build)?;
 		let n = ks.tx.input.len();
 		let u = ks.finish(below);
@@ -3458,7 +3504,7 @@ impl Watcher {
 	/// `consents` holds each owner's, in owner order, and the reclaim takes an
 	/// atom of each connector asset their releases name.
 	async fn reclaim_node_delegated(&self, node: &arca_covenant::tree::TreeNode, op: OutPoint,
-		consents: &[&crate::delegations::Consent], leaf_ids: &[[u8; 32]]) -> Result<Step, WatcherError>
+		consents: &[&crate::delegations::Consent], leaf_ids: &[[u8; 32]], records: &[Vec<u8>]) -> Result<Step, WatcherError>
 	{
 		let mut rounds = vec![];
 		for c in consents {
@@ -3495,8 +3541,31 @@ impl Watcher {
 		}).await?;
 		let ks = pay.made;
 		let txid = ks.tx.txid();
+		// The record of every coin whose holder releases the node, but a
+		// slot's own leaf (its slot carries that), and the transactions those
+		// coins rest on: the signer follows each from its slot.
+		let mut holders = vec![];
+		for c in consents.iter().filter(|c| !c.direct()) {
+			c.released(&mut holders);
+		}
+		let mut coin_records: HashMap<[u8; 32], Vec<u8>> = HashMap::new();
+		let mut bases: Vec<Transaction> = vec![];
+		for id in holders {
+			let row = self.store.leaf(&id).await?.ok_or_else(|| WatcherError::Build(format!("leaf {} is not known", hex(&id))))?;
+			let record = CoinRecord::from_bytes(&row.record).map_err(build("the coin record"))?;
+			let mut of = vec![];
+			coins::bases(&self.store, &record, &mut of).await.map_err(build("the coin's bases"))?;
+			for t in of {
+				if !bases.iter().any(|b| b.txid() == t.txid()) {
+					bases.push(t);
+				}
+			}
+			coin_records.insert(id, row.record);
+		}
+		let slots: Vec<crate::signer::WireReclaimSlot> = consents.iter().zip(records)
+			.map(|(c, record)| crate::signer::WireReclaimSlot { record: hex(record), consent: c.wire(&coin_records) }).collect();
 		self.wallet.take(&atoms.iter().collect::<Vec<_>>(), &txid).await?;
-		let sig = self.operator_sig(&ks.tx, &ks.prevouts, 0, &ks.script).await?;
+		let sig = self.reclaim_sig(&ks.tx, &ks.prevouts, &ks.script, &slots, &bases).await?;
 		let below = items(&ks, sig).map_err(WatcherError::Build)?;
 		let n = ks.tx.input.len();
 		let u = ks.finish(below);

@@ -2,10 +2,11 @@
 //! server gives (a rewrite of `/v1/mailbox_read` covers each mailbox of a
 //! `/v1/mailbox_reads` too, and one of `/v1/tree` or `/v1/participation_status`
 //! each entry of a `/v1/trees` or `/v1/participation_statuses`), or a request
-//! on its way to it, or hold a call unanswered: an operator lying to one wallet,
-//! or gone mid-call. It logs every call as the wallet saw it. In front of a
-//! node's RPC (it passes the request's credentials on) it is another node,
-//! one that answers some calls otherwise.
+//! on its way to it, or hold a call unanswered, or answer one itself and
+//! never forward it: an operator lying to one wallet, or gone mid-call, or
+//! keeping what the request carried. It logs every call as the wallet saw
+//! it. In front of a node's RPC (it passes the request's credentials on) it
+//! is another node, one that answers some calls otherwise.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -42,6 +43,10 @@ pub struct Proxy {
 	/// gateway with the server gone answers (a 502): the call lost on its
 	/// way, the server never seeing it.
 	lose: Arc<Mutex<Vec<String>>>,
+	/// Paths answered at once with this status and body, never forwarded.
+	/// A request rewrite still runs, so a test can read the body first;
+	/// the server itself never sees the call.
+	swallow: Arc<Mutex<Vec<(String, u16, Value)>>>,
 	/// How long each call waits before it is forwarded: a far link.
 	delay: Arc<Mutex<Duration>>,
 }
@@ -79,6 +84,12 @@ fn serve(mut s: TcpStream, target: &str, p: &Proxy) -> std::io::Result<()> {
 		if req != before {
 			body = req.to_string().into_bytes();
 		}
+	}
+	if let Some((_, status, v)) = p.swallow.lock().unwrap().iter().find(|(q, ..)| q == &path).cloned() {
+		p.log.lock().unwrap().push((path.clone(), req, status, v.clone()));
+		let text = v.to_string();
+		write!(s, "HTTP/1.1 {} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, text.len(), text)?;
+		return s.flush();
 	}
 	if p.hold.lock().unwrap().contains(&path) {
 		p.log.lock().unwrap().push((path.clone(), req, 0, Value::Null));
@@ -204,6 +215,7 @@ impl Proxy {
 			log: Arc::new(Mutex::new(vec![])),
 			hold: Arc::new(Mutex::new(vec![])),
 			lose: Arc::new(Mutex::new(vec![])),
+			swallow: Arc::new(Mutex::new(vec![])),
 			delay: Arc::new(Mutex::new(Duration::ZERO)),
 		};
 		let (q, target) = (p.clone(), target.to_string());
@@ -253,6 +265,15 @@ impl Proxy {
 	/// Holds calls to `path` no more: the next is forwarded.
 	pub fn release(&self, path: &str) {
 		self.hold.lock().unwrap().retain(|p| p != path);
+	}
+
+	/// Answers every call to `path` with `status` and `body` from now on,
+	/// never forwarding it. A request rewrite still runs first, and the
+	/// server never sees the call.
+	pub fn swallow(&self, path: &str, status: u16, body: Value) {
+		let mut d = self.swallow.lock().unwrap();
+		d.retain(|(p, ..)| p != path);
+		d.push((path.to_string(), status, body));
 	}
 
 	/// Answers every call to `path` with a 502 from now on, never forwarding
