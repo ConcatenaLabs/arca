@@ -4248,13 +4248,13 @@ async fn a_wallet_lists_its_participations_with_their_round_and_new_leaves() {
 	let _ = std::fs::remove_dir_all(&c.dir);
 }
 
-/// R7c's F8: the forfeit's margin is bounded from the floor the operator
-/// publishes, as a transfer's margins are, whatever the wallet's own node
-/// makes of the asset. A wallet whose node values X five times higher than
-/// the operator's (its floor in X atoms five times lower) completes its
-/// refresh; a bound from its own node would have refused the forfeit.
+/// The forfeit's margin is bounded by the wallet's own node, whatever floor
+/// the operator publishes. A wallet whose node values X five times higher than
+/// the operator's (its floor in X atoms five times lower) signs no forfeit at
+/// the operator's price; once its node values X within a third of the
+/// operator's, the same round completes.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_forfeit_margin_is_bounded_from_the_operators_floor() {
+async fn the_forfeit_margin_is_bounded_by_the_wallets_own_node() {
 	let mut r = Running::start().await;
 	let x = r.x;
 	let url = r.url();
@@ -4278,6 +4278,11 @@ async fn the_forfeit_margin_is_bounded_from_the_operators_floor() {
 	node_proxy.rewrite(Some(rates_rewrite(x, Some(5.0), None)));
 	let s = w.ok(&["sync"]);
 	println!("F8 the refresh with the wallet's node valuing X five times higher: {}", s["participations"][0]);
+	assert!(s["participations"][0]["refused"].as_str().unwrap_or("").contains("atoms uncommitted"), "{}", s["participations"]);
+	assert_eq!(coin_of(&w, &board)["state"], "given", "no forfeit is signed");
+	node_proxy.rewrite(Some(rates_rewrite(x, Some(1.25), None)));
+	let s = w.ok(&["sync"]);
+	println!("F8 the refresh with the wallet's node valuing X a quarter higher: {}", s["participations"][0]);
 	assert_eq!(s["participations"][0]["state"], "released", "{}", s["participations"]);
 	assert_eq!(coin_of(&w, &board)["state"], "spent");
 	let _ = std::fs::remove_dir_all(&w.dir);

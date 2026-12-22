@@ -499,6 +499,16 @@ pub(crate) const SYNC_NOTE: &str = "sync keeps the coin alive by itself: from re
 	its new leaf, whatever stands in the way. Run {sync} at least once a day while the wallet holds a coin off the chain or waits \
 	for a payment, whatever next_sync_at says; {exit} takes the coin now";
 
+/// What the wallet says of a coin it gave up for an offboard whose preimage
+/// has not come in time.
+pub(crate) const OFFBOARD_OVERDUE_NOTE: &str = "the coin was given up for an offboard, and the operator has not given the preimage that \
+	opens the offboard's output: sync takes the coin on the chain before the operator could reclaim that output";
+
+/// Why the wallet's schedule is an hour at most while an offboard's preimage
+/// has not come.
+pub(crate) const OFFBOARD_WAIT_NOTE: &str = "an offboard's forfeits are with the operator and its preimage has not come: sync asks for it \
+	every hour, and takes the coins given up for it on the chain at their home date";
+
 /// Why the wallet's schedule is a day at most while it waits for a payment.
 pub(crate) const WAITING_NOTE: &str = "the wallet waits for a payment to a receive request it handed out: a coin paid to it is read \
 	only by sync, and its sender may have paid with a coin days from its exit date, so sync runs at least once a day until it \
@@ -2043,7 +2053,10 @@ impl Wallet {
 	/// that day nothing is taken on the chain because the operator fails to
 	/// answer: the coin is shown with its dates, and `sync` tries again.
 	/// After a stop of the operator's signer, each held coin within three
-	/// days of its exit date ([`HOME_WINDOW`]). Listed: each coin taken, each
+	/// days of its exit date ([`HOME_WINDOW`]). A coin given up for an
+	/// offboard whose preimage is overdue goes home then, whatever its exit
+	/// date ([`Self::offboard_waits`]): the operator could reclaim the
+	/// offboard's output and claim the coin's forfeit after it. Listed: each coin taken, each
 	/// coin in its last three days before its exit date, and, after a stop or
 	/// while the operator cannot be reached (`why`), every held coin. With
 	/// `exit`, `sync`'s work (`arca exit` takes any of them at once, on the
@@ -2055,7 +2068,9 @@ impl Wallet {
 
 	/// D67: the leaves received over Lightning whose claim has had no
 	/// co-signed answer by their home date, taken home by their claim, and
-	/// no other coin: what `sync` takes before it asks the operator anything.
+	/// each coin given up for an offboard whose preimage has not come by the
+	/// last date that leaves its way back whole; and no other coin: what
+	/// `sync` takes before it asks the operator anything.
 	pub(crate) fn home_received(&mut self) -> Result<Vec<Value>, Error> {
 		self.home_where(true, &Home::Answering, true)
 	}
@@ -2079,7 +2094,11 @@ impl Wallet {
 	fn home_where(&mut self, exit: bool, why: &Home, received_only: bool) -> Result<Vec<Value>, Error> {
 		let now = self.now()?.to_consensus_u32() as u64;
 		let refused = self.refused_refreshes()?;
-		let mut out = vec![];
+		// A node that cannot say where an offboard stands holds back no other
+		// coin.
+		let (mut out, overdue) = if exit { self.offboards_to_bring_home(now as u32, received_only) }
+			else { self.offboards_overdue(now as u32, received_only).map(|o| (vec![], o)) }
+			.unwrap_or_else(|e| (vec![json!({"offboards": {"error": e.to_string()}})], BTreeMap::new()));
 		// D62: a leaf received over Lightning whose claim went out with its
 		// preimage, and has no co-signed answer, goes home by its claim at
 		// its home date, whatever the operator does: those first (D67), as
@@ -2100,15 +2119,17 @@ impl Wallet {
 			let dates = CoinDates::of(c.expiry);
 			let by = dates.map(|d| d.exit_by);
 			let claim_home = claims.get(&c.leaf_id).filter(|h| now >= **h as u64).copied();
-			if received_only && claim_home.is_none() {
+			let offboard = overdue.get(&c.leaf_id);
+			if received_only && claim_home.is_none() && offboard.is_none() {
 				continue;
 			}
-			let due = Self::due_home(now, by, claim_home, matches!(why, Home::Stopped));
+			let due = offboard.is_some() || Self::due_home(now, by, claim_home, matches!(why, Home::Stopped));
 			let near = dates.is_some_and(|d| now >= d.sync_daily_from as u64);
 			if !due && !near && matches!(why, Home::Answering) {
 				continue;
 			}
 			let note = match why {
+				_ if offboard.is_some() => OFFBOARD_OVERDUE_NOTE.to_string(),
 				Home::Stopped => self.spelling.say(HOME_NOTE),
 				Home::Unreachable(w) => format!("{} (as this sync found: {})", self.spelling.say(UNREACHABLE_NOTE), w),
 				Home::Answering => match refused.get(&c.leaf_id) {
@@ -2123,6 +2144,10 @@ impl Wallet {
 				v["refresh_from"] = json!(d.refresh_from);
 				v["home_from"] = json!(d.home_from);
 			}
+			if let Some((pid, at)) = offboard {
+				v["offboard"] = json!(pid);
+				v["offboard_home"] = json!(at);
+			}
 			if exit && due {
 				v["exit"] = self.exit(&c.leaf_id, None).unwrap_or_else(|e| json!({"error": e.to_string()}));
 				if let Some(row) = self.store.coin(&c.leaf_id)?.filter(|r| r.state == "exiting") {
@@ -2132,6 +2157,12 @@ impl Wallet {
 						(Some(h), _) => format!("its claim with the payment's preimage has had no co-signed answer, and its home date (median \
 							time {}) has come: it comes home by its claim before the operator's refund can open{}", h,
 							late.map(|l| format!(" ({})", l)).unwrap_or_default()),
+						(None, _) if offboard.is_some() => {
+							let (pid, at) = offboard.expect("checked");
+							format!("the operator has its forfeit for offboard {} and has not given the preimage that opens the offboard by \
+								median time {}: the coin comes home while the operator's reclaim is still closed, so that it must \
+								publish the preimage to take the coin, or the wallet has it back", pid, at)
+						},
 						(None, why) => match why {
 						Home::Stopped => format!("the operator's signer is stopped, and the coin's exit date{} is within three days", date),
 						Home::Unreachable(w) => format!("its refresh has not completed a day before its exit date{}, and the operator \
@@ -2483,7 +2514,11 @@ impl Wallet {
 	/// being built, by the chain's median time, or the take is void; the
 	/// terms are the operator's `info.fills` as the wallet last read them);
 	/// `null` when nothing waits, and now for a wallet that has never synced
-	/// (`create` leaves it due, so a client's first wake syncs). `due` says
+	/// (`create` leaves it due, so a client's first wake syncs). While the
+	/// preimage of an offboard whose forfeits are handed over has not come,
+	/// an hour at most, and the date its coins go home without it
+	/// (`offboards`: each with `home_from`, and `home_by`, the last one that
+	/// leaves their way back whole before the operator's reclaim). `due` says
 	/// whether it is now;
 	/// `why` says what holds the time back; `home_blocked` lists the coins
 	/// due home that `sync` cannot take home for want of a fee coin, with the
@@ -2493,8 +2528,9 @@ impl Wallet {
 	/// ([`Self::receive_requests`]), and `pending_coins` every coin pending
 	/// for the wallet, counted nowhere. `next_exit_at` (and `exit_due`) is
 	/// the next date of an exit step alone (D67): a leaf received over
-	/// Lightning whose claim has had no co-signed answer at its home date, an
-	/// exit's next step; [`Self::sync_exits`] takes those steps and asks the
+	/// Lightning whose claim has had no co-signed answer at its home date, a
+	/// coin of an offboard at its `home_by`, an exit's next step;
+	/// [`Self::sync_exits`] takes those steps and asks the
 	/// operator nothing, and `sync` takes them before it asks the operator
 	/// anything.
 	/// Asks nothing of the operator, and nothing of the node but the tip and,
@@ -2597,6 +2633,36 @@ impl Wallet {
 				let at = at.max(now);
 				next_exit = Some(next_exit.map_or(at, |n| n.min(at)));
 			}
+		}
+		// An offboard whose preimage has not come: asked for every hour, its
+		// coins home from their date, which the exit steps alone meet too at
+		// the last one. Never in the schedule's way: a node that cannot say
+		// where the round is leaves the hour.
+		match self.offboard_waits() {
+			Ok(waits) => {
+				let mut shown = vec![];
+				for w in waits.iter().filter(|w| !w.coins.is_empty() || w.answered) {
+					let hour = base.saturating_add(3600);
+					let at = w.due.filter(|_| !w.coins.is_empty()).map_or(hour, |d| d.min(hour));
+					next = Some(next.map_or(at, |n| n.min(at)));
+					if let Some(by) = w.by.filter(|_| !w.coins.is_empty()).map(|b| b.max(now)) {
+						next_exit = Some(next_exit.map_or(by, |n| n.min(by)));
+					}
+					shown.push(json!({"offboard": w.participation, "round": w.round.to_string(), "coins": w.coins, "home_from": w.due,
+						"home_by": w.by}));
+				}
+				if !shown.is_empty() {
+					out["offboards"] = json!(shown);
+					if out.get("why").is_none() {
+						out["why"] = json!(OFFBOARD_WAIT_NOTE);
+					}
+				}
+			},
+			Err(e) => {
+				let hour = base.saturating_add(3600);
+				next = Some(next.map_or(hour, |n| n.min(hour)));
+				out["offboards"] = json!({"error": e.to_string()});
+			},
 		}
 		// D61: a coin pending for the wallet is read only by `sync` once its
 		// transfer completes, whenever that is: a day at most, until it
@@ -4229,13 +4295,14 @@ impl Wallet {
 	/// ([`Self::due_home`]: a leaf received over Lightning from its claim's
 	/// home date; a coin from its `home_from`, or after a stop of the
 	/// operator's signer within [`HOME_WINDOW`] of its exit date, or at
-	/// once while it has no date yet), whose exit takes a fee coin the
+	/// once while it has no date yet; one given up for an offboard once its
+	/// preimage is overdue), whose exit takes a fee coin the
 	/// wallet does not hold ([`Self::exit_fee`] says `missing`: an asset the
 	/// node does not take for fees now, or a board's conversion, and no
 	/// on-chain coin of the wallet's in an asset it takes). Each with its
 	/// dates (`home_from` and `exit_by`, `null` while it has none), its
 	/// claim's home date when it goes by its claim (`claim_home`), and what
-	/// makes it due (`due`: `claim`, `home_from`, or `stopped`); the assets
+	/// makes it due (`due`: `claim`, `offboard`, `home_from`, or `stopped`); the assets
 	/// the node takes for fees now (`fee_assets`: an on-chain coin in any of
 	/// them lets each such coin come home); and what to show (`why`). `None`
 	/// while there is none: it clears once the wallet holds such a coin, or
@@ -4246,6 +4313,7 @@ impl Wallet {
 		let stopped = self.rolled_back()?.is_some();
 		let claims = self.receive_home_dates()?;
 		let given_up = self.given_up_set()?;
+		let overdue = self.offboards_overdue(now, false)?;
 		let mut view: Option<Vec<FeeHolding>> = None;
 		let mut coins = vec![];
 		for c in self.store.coins_in_states(Self::HOMEWARD)? {
@@ -4254,11 +4322,12 @@ impl Wallet {
 			}
 			let dates = CoinDates::of(c.expiry);
 			let claim_home = claims.get(&c.leaf_id).filter(|h| now >= **h).copied();
-			if !Self::due_home(now as u64, dates.map(|d| d.exit_by), claim_home, stopped) {
+			let offboard = overdue.contains_key(&c.leaf_id);
+			if !offboard && !Self::due_home(now as u64, dates.map(|d| d.exit_by), claim_home, stopped) {
 				continue;
 			}
 			if self.exit_fee(&c, &mut view)?.is_some_and(|f| f["fee_coin"] == "missing") {
-				let due = if claim_home.is_some() { "claim" } else if stopped { "stopped" } else { "home_from" };
+				let due = if claim_home.is_some() { "claim" } else if offboard { "offboard" } else if stopped { "stopped" } else { "home_from" };
 				let mut v = json!({"leaf_id": c.leaf_id, "kind": c.kind, "asset": c.asset, "value": c.value.to_string(), "state": c.state,
 					"home_from": dates.map(|d| d.home_from), "exit_by": dates.map(|d| d.exit_by), "due": due});
 				if let Some(h) = claim_home {

@@ -150,7 +150,7 @@ use arca_covenant::sign::{script_spend_sighash, sign_digest, verify_digest};
 use arca_covenant::Chain;
 use server::keeper::{reached, start_quorum, Held, KeeperAddr, KeeperClient, WireAck, KEEPERS_UNAVAILABLE};
 use server::signer::{
-	check_spend, hex, parse_amount, record_end_digest, record_head_digest, unhex, unhex32, RecordKeepers, Request, Response, Signed,
+	check_forfeit_output, check_spend, hex, parse_amount, record_end_digest, record_head_digest, unhex, unhex32, RecordKeepers, Request, Response, Signed,
 	SpendRecord, WireChannel, WireState,
 	WireEntryRef, WireKeepers, WireStopProof, ALREADY_SIGNED, DECLINED, MAX_ENTRIES, MAX_REQUEST, MAX_WITNESS, RECORD_BEHIND,
 	RECORD_DIFFERS, STOPPED,
@@ -986,13 +986,14 @@ async fn answer(state: &State, line: &str) -> Response {
 				}
 				let outputs = outputs.iter().map(|o| o.to_output()).collect::<Result<Vec<_>, _>>()?;
 				// A forfeit is a forfeit only if its one output is the forfeit
-				// output its parts make, of the coin's asset and less than it.
+				// output its parts make, of the coin's asset and less than it
+				// by no more than a forfeit's fee can need.
 				let kind = match &forfeit {
 					None => Signed::Spend,
 					Some(f) => {
 						let policy = f.to_policy(key.x_only_public_key().0)?;
 						match outputs.as_slice() {
-							[o] if o.script_pubkey == policy.script_pubkey() && o.asset == asset_in && o.value < value_in => {},
+							[o] if o.script_pubkey == policy.script_pubkey() && o.asset == asset_in => check_forfeit_output(value_in, o.value)?,
 							_ => return Err("the forfeit's parts do not make the one output committed to".into()),
 						}
 						Signed::Forfeit(policy.connector.into_inner().to_byte_array())

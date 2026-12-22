@@ -525,9 +525,8 @@ impl Wallet {
 		let units = |k: &str| send[k].as_u64().and_then(|u| u16::try_from(u).ok()).and_then(|u| RelativeTime::from_units(u).ok())
 			.ok_or_else(|| Error::Refused(format!("the operator publishes no {} for a payment over Lightning", k)));
 		let operator_delay = units("operator_delay_units")?;
-		let owner_delay = units("owner_delay_units")?;
-		let timeout_seconds = send["timeout_seconds"].as_u64().ok_or_else(|| Error::Refused("the operator publishes no timeout for a \
-			payment over Lightning".into()))? as u32;
+		let owner_delay = send_owner_delay(units("owner_delay_units")?, self.exit_delay().max(Self::delay(self.cfg.max_exit_delay_units)))?;
+		let timeout_seconds = send_timeout_seconds(send)?;
 		let now = self.now()?.to_consensus_u32();
 		Ok(PayChecks { inv, asset, value, fee, hash, info, operator_delay, owner_delay, timeout_seconds, now })
 	}
@@ -1542,6 +1541,35 @@ pub fn max_payment(info: &Value, asset: AssetId, direction: &str) -> Value {
 		.map(|a| a["lightning"]["max_payment"][direction].clone()).filter(|v| v.is_string()).unwrap_or(Value::Null)
 }
 
+/// The longest `timeout_seconds` the wallet takes from an operator for a
+/// payment over Lightning: ten days. The payment's coin is locked for the
+/// receiver until then, and an operator that neither pays nor fails the
+/// payment keeps it locked that long. A server asks for a day by default, and
+/// one the operator bundle installs for nine, which a payment to another
+/// operator's leaf takes.
+pub(crate) const MAX_SEND_TIMEOUT_SECONDS: u32 = 10 * 86_400;
+
+/// The least a payment's leaf times out in, as the operator publishes it
+/// (`info.lightning.send.timeout_seconds`), refused past
+/// [`MAX_SEND_TIMEOUT_SECONDS`].
+fn send_timeout_seconds(send: &Value) -> Result<u32, Error> {
+	let asked = send["timeout_seconds"].as_u64().ok_or_else(|| Error::Refused("the operator publishes no timeout for a \
+		payment over Lightning".into()))?;
+	u32::try_from(asked).ok().filter(|t| *t <= MAX_SEND_TIMEOUT_SECONDS).ok_or_else(|| Error::Refused(format!("the operator would have a \
+		payment's coin locked for {} s at least; the wallet locks one for at most {} s; nothing is signed", asked, MAX_SEND_TIMEOUT_SECONDS)))
+}
+
+/// The owner's delay `asked` by the operator for a payment's leaf, refused
+/// past `most`, the longest exit delay the wallet takes a coin with: it is
+/// the leaf's exit delay, which the owner waits out for the refund.
+fn send_owner_delay(asked: RelativeTime, most: RelativeTime) -> Result<RelativeTime, Error> {
+	if asked > most {
+		return Err(Error::Refused(format!("the operator would have the owner of a payment's coin wait {} s to take it back on the chain; \
+			the wallet takes no coin with an exit delay above {} s; nothing is signed", asked.seconds(), most.seconds())));
+	}
+	Ok(asked)
+}
+
 struct PayChecks {
 	inv: Invoice,
 	asset: AssetId,
@@ -1583,6 +1611,51 @@ impl ExplicitOutputOf {
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	#[test]
+	fn an_operators_lock_durations_for_a_payment_are_bounded() {
+		for t in [3_600u64, 86_400, 4 * 86_400, 777_600, 10 * 86_400] {
+			assert_eq!(send_timeout_seconds(&json!({"timeout_seconds": t})).unwrap() as u64, t);
+		}
+		for t in [10 * 86_400 + 1, 365 * 86_400, u32::MAX as u64, (1u64 << 32) + 86_400, u64::MAX] {
+			let e = send_timeout_seconds(&json!({"timeout_seconds": t})).unwrap_err().to_string();
+			assert!(e.contains(&format!("locked for {} s", t)), "{}", e);
+		}
+		assert!(send_timeout_seconds(&json!({})).is_err());
+		let units = |u: u16| RelativeTime::from_units(u).unwrap();
+		// Two units in the tests, 72 by default, up to the wallet's longest.
+		for u in [2, 72, 338] {
+			assert_eq!(send_owner_delay(units(u), units(338)).unwrap(), units(u));
+		}
+		for u in [339, u16::MAX] {
+			let e = send_owner_delay(units(u), units(338)).unwrap_err().to_string();
+			assert!(e.contains("nothing is signed"), "{}", e);
+		}
+	}
+
+	#[test]
+	fn a_payment_under_an_operators_excessive_locks_is_refused_unsigned() {
+		use super::super::pay::tests::send_fixture_of;
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs();
+		let coin_expiry = u32::try_from(now.saturating_add(86_400 * 30)).unwrap();
+		let invoice = super::super::restore::tests::test_bolt11_at(asset, 50_000, &[42; 32], now);
+		for (k, owner, timeout, why) in [("timeout", 2u64, 11 * 86_400u64, "locked for 950400 s"), ("owner", 60_000, 3_600, "exit delay above")] {
+			let (mut w, _, _, asked, ids, dir) = send_fixture_of(&format!("lightning-locks-{}", k), &[(200_000, coin_expiry)], json!({
+				"assets": [{"asset": asset.to_string(), "min_leaf": "1000", "fees": {"lightning_ppm": 0}, "lightning": {"state": "up"}}],
+				"lightning": {"send": {"operator_delay_units": 1, "owner_delay_units": owner, "timeout_seconds": timeout}}
+			}), Default::default());
+			for e in [w.lightning_pay_quote(&invoice, Some(asset), None).unwrap_err(),
+				w.lightning_pay_shown(&invoice, Some(asset), None, None, None).unwrap_err()] {
+				assert!(matches!(e, Error::Refused(ref m) if m.contains(why)), "{}: {}", k, e);
+			}
+			assert_eq!(w.store.coin(&ids[0]).unwrap().unwrap().state, "live");
+			assert!(asked.lock().unwrap().iter().all(|p| !p.starts_with("/v1/lightning_send") && !p.starts_with("/v1/cosign_transfer")));
+			drop(w);
+			let _ = std::fs::remove_dir_all(dir);
+		}
+	}
 
 	#[test]
 	fn shown_refusal_preserves_pending_refresh() {

@@ -422,7 +422,12 @@ and is not found this way.
   distribution, are taken only as `vtxo-1`.
   The forfeit of each coin given up is built from the validated leaf of the
   coin's own asset and its round, and its refund delay must end before the new
-  leaves' exit deadline.
+  leaves' exit deadline, and is three days at most. What the forfeit leaves
+  uncommitted, its margin, goes to whoever broadcasts it, so the wallet bounds
+  it by its own measures and not by what the operator publishes: four times the
+  fee a forfeit of its size takes at the relay floor of the wallet's own node,
+  and a third over; one atom where that node does not take the asset for fees;
+  and never more than 1% of the coin (one atom for the smallest).
   That bound on the reserves is for what the wallet signs. A leaf whose
   reserves fall short of it is checked again with one-atom reserves and every
   other check, so the refusal is taken as one of the reserves only once the
@@ -989,7 +994,8 @@ and is not found this way.
   (`mailbox.dropped`, and `refusals`) and holds nothing. A coin due home
   as `sync` takes it home (from its `home_from`; a leaf received over
   Lightning whose claim has had no co-signed answer, from its claim's home
-  date; after a stop of the operator's signer, from three days before its
+  date; one given up for an offboard whose preimage is overdue; after a stop
+  of the operator's signer, from three days before its
   exit date, or at once while it has no date yet) whose exit takes a fee
   coin the wallet does not hold (its asset is one the node does not take
   for fees, or it is a board, whose conversion carries no reserve, and the
@@ -998,7 +1004,7 @@ and is not found this way.
   round: the schedule names it
   (`home_blocked`: the coins, each with its `home_from` and `exit_by`,
   `null` while it has none, its claim's `claim_home` when it goes by its
-  claim, and what makes it due, `due`: `claim`, `home_from` or `stopped`;
+  claim, and what makes it due, `due`: `claim`, `offboard`, `home_from` or `stopped`;
   the assets the node takes for fees now, `fee_assets`; and what to show,
   `why`), and says so in `why` when nothing else holds the time. The
   library's `refresh_needed` names it the same way (`home_blocked`, which no
@@ -1091,10 +1097,11 @@ from its own node's: it leaves twice the operator's least, within the
 operator's most, as room for the operator's floor to rise before it
 co-signs. And it stays within its own bound: margins above 10,000 millionths
 of the coins they come out of are refused before anything is signed, whatever
-floor the operator publishes. A forfeit signed in a refresh leaves the
-margin the operator prices; the wallet takes one only up to four times the
-operator's published floor over 1,000 vbytes, or one atom where the
-operator's node does not accept the asset.
+floor the operator publishes. A forfeit signed in a refresh or an offboard
+leaves the margin the operator prices; the wallet takes one only up to its
+own bound, which its own node prices (see what `sync` checks before it signs
+a forfeit): four times the fee at that node's floor and a third over, one atom
+where that node does not accept the asset, and 1% of the coin at most.
 
 The operator charges each asset by that asset's own schedule (`info`'s
 `assets[].fees`: parts per million of a coin and a fixed part a coin, in the
@@ -1226,6 +1233,8 @@ times out a little past the least the operator takes (`info`'s
 `lightning.send.timeout_seconds` past the chain's median time) unless
 `--timeout` names a median time, which must lie in the operator's window,
 that least to twice it, or the payment is refused before anything is signed.
+The wallet pays under no operator that asks for more than ten days there, or
+for an owner's delay above the longest exit delay the wallet takes.
 An invoice the operator made itself, for a payment into its tree (one wallet
 of the operator paying another), is paid inside the operator, with no lock
 time on any channel: the receiver's leaf times out the operator's
@@ -1617,8 +1626,17 @@ pays out, never their sum against the amount.
 `sync` hands over the forfeits once the round is final, and the operator then
 unlocks the round's offboard output into the address: its output 0 pays exactly
 the amount there (`arca offboards` names the output, `vout`, once paid). The wallet unlocks it itself when the operator has not within
-ten minutes of median time. `arca offboards` reads where each stands from the
-chain: `waiting` for its round, `in_round`, `unlocking`, `paid` (the unlock's
+ten minutes of median time. An operator that holds the forfeits and withholds
+the preimage could reclaim that output once its delay has run, so the wallet
+does not wait for it: from six hours after the hand-over (and the round's
+block), and in any case while the reclaim is still a day, the coin's exit delay
+and the forfeit's refund delay away, `sync` takes the coins given up on the
+chain. The operator must then claim their forfeits, which publishes the
+preimage, or the wallet has its refund. The schedule names the dates
+(`offboards`: `home_from`, and `home_by`, the last one, which `sync --exits-only` meets
+too without asking the operator), and runs `sync` every hour until the preimage
+is in. A forfeit asked for later than `home_by` is not signed. `arca offboards`
+reads where each stands from the chain: `waiting` for its round, `in_round`, `unlocking`, `paid` (the unlock's
 `txid`, and whether it is `final`), `reclaimed` (the operator took the output
 back after its delay) or `not_made` (the participation ended without a round,
 or the operator refused it: the coins are the wallet's again). The operator
@@ -2145,6 +2163,17 @@ until a block or the mempool shows its trigger; `held`, `brought`,
 not check) and what it broadcast for each, and for a lock its side, when it
 acts and whether it knows the preimage (`lock`); `arca watchtower pass`
 runs one pass.
+
+**Offboards.** A coin given up for an offboard whose preimage has not come
+must start home before the operator's reclaim is too near (see Paying an address
+on the chain), and nothing on the chain calls for it. So the wallet deposits its
+record in the clear, with the round's outputs that pay the offboard and how long
+after the round's block to wait, with each watchtower whose `info` says
+`offboards`. From that date the watchtower brings the coin on the chain, unless
+the offboard was unlocked. The refund of a forfeit the operator then publishes
+and does not claim is the wallet's to sign: it must run `sync` before the
+reclaim. A coin that is a board still is not deposited (its conversion takes its
+owner's key).
 
 **Locks.** A lock between two holders (see Locks between two holders) must
 be ended by its holder, not only kept: its payee must claim it before its
@@ -3438,9 +3467,10 @@ and holding it there, with the reason shown:
   operator, and `sync` does only what it does on the chain; once the witness
   answers again, the coin that waited in the mailbox is taken and the
   payment goes through;
-- a forfeit's margin bounded from the operator's published floor: a wallet
-  whose node values the asset five times higher than the operator's
-  completes its refresh;
+- a forfeit's margin bounded by the wallet's own node, whatever floor the
+  operator publishes: a wallet whose node values the asset five times higher
+  than the operator's signs no forfeit, and completes its refresh once the two
+  are within a third of each other;
 - a receiver's refresh of two coins paid from a board, which leaves the
   sender's change on the same lineage live off chain (nothing of the lineage
   published, the sender's wallet untouched), every coin showing the board's
