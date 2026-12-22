@@ -246,7 +246,13 @@ word for nothing it can check:
   half of a forfeit. The server's word on a coin's state is never taken: a
   coin a held coin's record spends was spent by that transfer, which the
   operator co-signed, whatever the server says of it (an old copy), and a coin
-  whose forfeit its owner signed is never live;
+  whose forfeit its owner signed is never live. Nor does its owner's
+  signature alone make a coin spent in a transfer, since it exists for every
+  transfer the wallet asked for, co-signed or not: the coin is spent only on
+  the operator's signature over the same move into its checkpoint, served
+  with the transfer and checked under the operator's key, and without it is
+  held as handed over (`sending`) and taken home, whatever the server calls
+  the transfer;
 - a coin whose leaf the lost wallet took home (its own output on the chain)
   is followed as its exit: `exited` once its claim, paying one of the
   mnemonic's receive addresses, is final, `exiting` while it is not or the
@@ -743,7 +749,10 @@ and is not found this way.
   and report it as `ok`. The wallet caps the burial it counts at any reported
   `anchordepth` and waits for a valid proof even at a release threshold of 0.
   The required depth is the operator's `finality.anchor_depth` from `info`,
-  on every chain, with a default of 0 for an operator that publishes none.
+  with a default of 0 for an operator that publishes none, and never less
+  than the wallet's own floor: one Bitcoin block on the main chain whatever
+  the operator publishes, none on a test chain, and deeper on either once
+  its user sets one (`anchor-depth-floor BLOCKS`, at most 144).
   Final is never irreversible against Bitcoin: at any depth a Bitcoin
   reorganisation of the anchored block takes the round or board out again. A coin
   is spendable only while everything it rests on is final. The wallet asks again
@@ -1264,7 +1273,10 @@ once). The margin is the larger of three blocks and an eighth of the leaf's
 lock, from its round's confirmation to its timeout: a client that wakes
 that much late for the leaf's home date still claims it first. Later than
 that the wallet keeps the preimage: the payment is failed back to its payer
-and the leaf is the operator's. Once the preimage has gone out the payment
+and the leaf is the operator's. A leaf whose own output, or the entry that
+pays it, is already on the chain is claimed there at once with the preimage
+kept: the operator co-signs no spend of it, so the preimage is shown only
+by the claim on the chain. Once the preimage has gone out the payment
 is never called failed: if the operator does not answer the claim with its
 co-signature, the leaf comes home by its claim at its home date (the
 timeout less the exit delay, the unroll and the margin), which `sync` takes
@@ -2652,6 +2664,7 @@ registry for both commands.
 | `supervised-check TXID:VOUT` | Reads the published batch at output `VOUT` of round `TXID` of a supervised asset, from the published tree and the chain alone (see Holding a supervised asset): the asset supervised on the wallet's node, every leaf a landing leaf with the allowance the operator publishes, every output of the round explicit, each leaf's landing and whether the node shows it frozen; `ok` and the `problems` found |
 | `supply ASSET` | For an asset the operator serves issuer-operated, the operator's supply report (`issuer_supply`): each mint of its rounds and each burn of its own, the totals, what is final, the value live in its burn-only batches and where its mint limiter stands; each mint and burn read again from the wallet's node, with what the chain says beside the operator's figure (`on_chain`, `agrees`), and `checked_on_the_node: true` only when every one agrees. It checks the transactions the report lists, not that the list is whole: a mint left out of it is found only by following the asset's reissuance token on the chain |
 | `leaf-template [vtxo-1\|vtxo-2]` | The template of the wallet's own new leaves, after setting it when one is named: its refreshes, its change and what its receive requests ask a sender for. `vtxo-1` (the default) has the tapscript collaborative path; `vtxo-2` has the Simplicity program `arca/collab-2`, whose pair also binds the coin's index and the coins it is spent beside, so one leg of a swap never moves without the other. Both exit alike, by the same script; a `vtxo-2` coin's collaborative spend is larger on the chain (556 vB against 280). Coins held keep their template until refreshed; a coin of a supervised asset is a landing leaf whatever is set, the leaves an in-tree fill of a resting order makes the wallet are `vtxo-1` (the fill request names no template), and a `vtxo-2` coin is refreshed by `sync` rather than planned |
+| `anchor-depth-floor [BLOCKS]` | The wallet's own floor under the anchor depth, after setting it when one is given: the least Bitcoin blocks it counts on a block's anchor before it calls the block final, whatever its operator publishes. Unset, one block on the main chain and none on a test chain; a floor set only deepens that, up to 144, and `0` goes back to it. Answers the floor (`anchor_depth_floor`), what was set (`set`), the chain's own (`chain_floor`) and the depth counted now (`anchor_depth`) |
 | `require-checkpoint-exit [on\|off]` | Whether the wallet trades only when every checkpoint of the trade has its owner's exit, after setting it when `on` or `off` is named; off by default. With it on, a swap or a fill is refused before anything is signed when the operator does not offer the exit (`info.checkpoint_exit`), when the other side's offer or acceptance does not ask for it, when a resting order's maker reads no `coin-2` record, or when a coin of the trade cannot have it (its leaf is neither plain nor a landing leaf) |
 | `bond` | The operator's equivocation bond as the wallet checks it on its own node (`state`: `none`, `bonded`, `noticed` or `missing`, and `why`), its coin, asset and value, when it can be withdrawn while in notice, whether the wallet requires one (`required`), what the wallet holds out of round, whether the bond covers it (`covers`), and the instant budget when one is set (`instant_budget`) |
 | `instant-budget SHARE` | Sets the share of the bond's value the wallet holds out of round at most (`0.1`, or `off`): a counterparty's instant budget |
@@ -2678,7 +2691,7 @@ registry for both commands.
 | `lightning claim INVOICE [--wait S]` | Claims a payment to a Bitcoin invoice of the wallet's while the payer pays, waiting up to `S` seconds (300): `claimed`, `waiting`, or `reissued` with a fresh invoice when the payment can no longer be claimed (see The Bitcoin side) |
 | `lightning preimage HASH PREIMAGE` | Hands the wallet the preimage of a payment it receives under a hash it did not make: kept once it opens the hash; `sync` then claims the leaf |
 | `lightning lookup HASH` | The operator's payment into its tree under `HASH`, as it serves it to anyone holding the hash: invoice, state, the leaf's exit delay, `held_by`, and the preimage once known |
-| `lightning post-preimage HASH PREIMAGE` | Hands the operator the preimage of a payment into its tree: it claims the payment once its leaf is its owner's and decides a payment held inside the operator; the operator serves it from then on |
+| `lightning post-preimage HASH PREIMAGE` | Hands the operator the preimage of a payment into its tree: it claims the payment once its leaf is its owner's and decides a payment held inside the operator; the operator serves it from then on. Refused for a payment the wallet receives under a hash of its own making: that preimage goes to the operator only with the claim of the leaf the wallet holds for it |
 | `lightning receives` | Every payment the wallet asked to receive, by payment hash: the invoice, asset, amount, fee, the leaf's value and participation, and its state (`waiting`, `issuing`, `claiming`, `received` or `failed` with the reason); never the preimage |
 | `quote [--leaf L]… [--max-fee-ppm N] [--piece P [--pieces K]]` | The refresh fee of each coin a participation would give up (every live coin when none is named), coin by coin with the schedule it was priced by (`coins`), within the wallet's bound, before anything is signed; with `--piece`, the leaves each asset's participations would make (`pieces`) |
 | `participate [--leaf L]… [--not-before T] [--max-fee-ppm N] [--piece P [--pieces K]] [--shown FEES]` (`refresh`) | Gives up the coins named (every live coin when none is) for a new leaf in each of their assets (with `--piece`, for up to `--pieces` leaves of P atoms, 14 at most and by default, and one leaf of the rest: coins of a size the wallet chooses, cut inside the round; a rest below the operator's smallest leaf is never left alone, the last piece and it are made two leaves of half their sum; refused below twice the smallest leaf, and for a channel or a landing leaf), in one participation per asset, since a round carries one asset, or one per 16 coins of an asset that has more, the most a participation gives up: each asset's coins are refreshed in that asset's next round. Every other command that gives coins up in a participation (`order_rest`, `order_place`, `offboard`, a take) chooses at most 16, the largest first when the wallet holds more, and is refused naming a refresh, which merges them, when 16 do not hold what it needs. Each new leaf is under a fresh key whose own signature proves the wallet holds it; each participation names the leaf record formats the wallet reads to an operator that reads them (`info.participations.record_formats`), which then puts its new leaves only into batches whose records the wallet reads; each participation pays the operator's refresh fee in its own asset, within the wallet's bound (`--max-fee-ppm` raises it for this command); each coin's fee is printed before anything is signed. It answers each participation (`participations`), one the server refused or did not take now with its `error` and a `note`: a refused one gives its coins back; one not taken now (no answer, or the operator taking no new work in its asset while its rate is stale, `rate_stale`) stands, its coins given, and `sync` posts it again, while every other asset's goes on. It is refused only when none was taken. With `--shown` (`quote`'s `coins`, as JSON), the participation goes ahead only on the very fees a program showed its user, and is refused before anything is signed when they changed |

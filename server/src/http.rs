@@ -2859,6 +2859,7 @@ async fn served_entry(app: &App, r: crate::store::ServedLeaf) -> Result<api::Lea
 			state: if t.signed { "signed" } else { "recorded" }.into(),
 			checkpoint_value: t.checkpoint_value.to_string(),
 			checkpoint_sig: hex(&t.checkpoint_owner_sig),
+			checkpoint_operator_sig: t.checkpoint_operator_sig.filter(|_| t.signed).map(|s| hex(&s)),
 		}));
 	}
 	for p in &r.participations {

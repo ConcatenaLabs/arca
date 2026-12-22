@@ -150,8 +150,8 @@ use arca_covenant::sign::{script_spend_sighash, sign_digest, verify_digest};
 use arca_covenant::Chain;
 use server::keeper::{reached, start_quorum, Held, KeeperAddr, KeeperClient, WireAck, KEEPERS_UNAVAILABLE};
 use server::signer::{
-	check_forfeit_output, check_spend, hex, parse_amount, record_end_digest, record_head_digest, unhex, unhex32, RecordKeepers, Request, Response, Signed,
-	SpendRecord, WireChannel, WireState,
+	check_accumulator_release, check_forfeit_output, check_reclaim, check_spend, hex, is_reclaim, parse_amount, record_end_digest,
+	record_head_digest, unhex, unhex32, RecordKeepers, ReleasedCoin, Request, Response, Signed, SpendRecord, WireChannel, WireState,
 	WireEntryRef, WireKeepers, WireStopProof, ALREADY_SIGNED, DECLINED, MAX_ENTRIES, MAX_REQUEST, MAX_WITNESS, RECORD_BEHIND,
 	RECORD_DIFFERS, STOPPED,
 };
@@ -801,7 +801,7 @@ async fn futures_join<F: std::future::Future>(fs: impl Iterator<Item = F>) -> Ve
 
 /// The refusal code of a signer error: the code it starts with.
 fn code_of(e: &str) -> Option<String> {
-	[ALREADY_SIGNED, RECORD_BEHIND, RECORD_DIFFERS, STOPPED, KEEPERS_UNAVAILABLE, server::supervision::FROZEN].into_iter()
+	[ALREADY_SIGNED, DECLINED, RECORD_BEHIND, RECORD_DIFFERS, STOPPED, KEEPERS_UNAVAILABLE, server::supervision::FROZEN].into_iter()
 		.find(|c| e.starts_with(&format!("{}:", c))).map(str::to_string)
 }
 
@@ -1118,7 +1118,7 @@ async fn answer(state: &State, line: &str) -> Response {
 			rand::rngs::OsRng.fill_bytes(&mut aux);
 			let sig = sign_digest(key, &message.digest, &aux);
 			eprintln!("arca-signer: signed rebind {} ({}) for the leaf of {} under salt {}: entry {}", hex(&message.digest),
-				match kind { Signed::Spend => "spend", Signed::Forfeit(_) => "forfeit" }, hex(&owner.serialize()), hex(&salt), entry.n);
+				kind.name(), hex(&owner.serialize()), hex(&salt), entry.n);
 			Response { signature: Some(hex(sig.as_ref())), entry: Some(head), acks, ..none }
 		},
 		Request::OrderFill { owner, salt, asset_in, exit_delay_units, order, value_in, partial, outputs, known, check } => {
@@ -1196,6 +1196,12 @@ async fn answer(state: &State, line: &str) -> Response {
 					.collect::<Result<Vec<_>, String>>()?;
 				let leaf = elements::Script::from(unhex(&leaf)?);
 				check_spend(&key.x_only_public_key().0, &tx, &prevouts, input as usize, &leaf)?;
+				// A reclaim takes back the coins under its node: it is signed
+				// only with those coins named, and recorded.
+				if is_reclaim(&leaf) {
+					return Err("the leaf is a lowest node's RECLAIM: a reclaim is asked as one (reclaim), naming every slot of the node \
+						and the coins it takes back, which the signer records before it signs".into());
+				}
 				// The operator keeps no unit of an asset this signer mints.
 				let minted: Vec<elements::AssetId> = state.issuers.iter().map(|i| i.limiter.asset).collect();
 				server::issuer::check_spend_burns(&minted, &tx)?;
@@ -1211,6 +1217,29 @@ async fn answer(state: &State, line: &str) -> Response {
 			let sig = sign_digest(key, &digest, &aux);
 			eprintln!("arca-signer: signed spend of input {} of {}", input, txid);
 			Response { signature: Some(hex(sig.as_ref())), ..none }
+		},
+		Request::Reclaim { tx, prevouts, input, leaf, slots, bases, known, check } => {
+			let parsed = (|| -> Result<_, String> {
+				let tx: elements::Transaction = elements::encode::deserialize(&unhex(&tx)?).map_err(|e| format!("tx: {}", e))?;
+				let prevouts = prevouts.iter()
+					.map(|p| elements::encode::deserialize::<elements::TxOut>(&unhex(p)?).map_err(|e| format!("prevout: {}", e)))
+					.collect::<Result<Vec<_>, String>>()?;
+				let bases = bases.iter()
+					.map(|t| elements::encode::deserialize::<elements::Transaction>(&unhex(t)?).map_err(|e| format!("a base transaction: {}", e)))
+					.collect::<Result<Vec<_>, String>>()?;
+				let leaf = elements::Script::from(unhex(&leaf)?);
+				check_spend(&key.x_only_public_key().0, &tx, &prevouts, input as usize, &leaf)?;
+				let coins = check_reclaim(&key.x_only_public_key().0, *chain, &prevouts, &leaf, &slots, &bases)?;
+				// The operator keeps no unit of an asset this signer mints.
+				let minted: Vec<elements::AssetId> = state.issuers.iter().map(|i| i.limiter.asset).collect();
+				server::issuer::check_spend_burns(&minted, &tx)?;
+				let digest = script_spend_sighash(&tx, input as usize, &prevouts, &leaf, genesis).map_err(|e| e.to_string())?;
+				Ok((format!("the reclaim {} of a lowest node of {} slot(s)", tx.txid(), slots.len()), digest, coins, known_of(&known)?))
+			})();
+			match parsed {
+				Ok((what, digest, coins, known)) => sign_release(state, &what, &digest, &coins, known, check).await,
+				Err(e) => declined(e),
+			}
 		},
 		Request::Reissue { reissue } => {
 			let issuer = match elements::AssetId::from_str(&reissue.asset).ok().and_then(|a| state.issuers.iter().find(|i| i.limiter.asset == a)) {
@@ -1282,7 +1311,7 @@ async fn answer(state: &State, line: &str) -> Response {
 			eprintln!("arca-signer: signed the unroll authorisation of the node with children hash {} from {}", hex(&h), time);
 			Response { signature: Some(hex(sig.as_ref())), ..none }
 		},
-		Request::AccumulatorRelease { tx, prevouts, input, root, bitmap } => {
+		Request::AccumulatorRelease { tx, prevouts, input, root, bitmap, slots, known, check } => {
 			let parsed = (|| -> Result<_, String> {
 				let tx: elements::Transaction = elements::encode::deserialize(&unhex(&tx)?).map_err(|e| format!("tx: {}", e))?;
 				let prevouts = prevouts.iter()
@@ -1299,21 +1328,19 @@ async fn answer(state: &State, line: &str) -> Response {
 					return Err(format!("input {} spends no output of the accumulator batch of root {} in that state under this signer's key",
 						input, hex(&root)));
 				}
+				// The slots it frees, each its owner's to release, and no other.
+				let coins = check_accumulator_release(*chain, &st, &tx, &prevouts, input as usize, &slots)?;
 				// The operator keeps no unit of an asset this signer mints.
 				let minted: Vec<elements::AssetId> = state.issuers.iter().map(|i| i.limiter.asset).collect();
 				server::issuer::check_spend_burns(&minted, &tx)?;
-				Ok((tx.txid(), arca_covenant::accumulator::payout_digest(chain, &st, input, &tx), st.bitmap.count()))
+				Ok((format!("the outputs of the release {} of {} slot(s) of the accumulator batch {} ({} slots gone before)", tx.txid(),
+					slots.len(), hex(&root), st.bitmap.count()), arca_covenant::accumulator::payout_digest(chain, &st, input, &tx), coins,
+					known_of(&known)?))
 			})();
-			let (txid, digest, left) = match parsed {
-				Ok(p) => p,
-				Err(e) => return declined(e),
-			};
-			let mut aux = [0u8; 32];
-			rand::rngs::OsRng.fill_bytes(&mut aux);
-			let sig = sign_digest(key, &digest, &aux);
-			eprintln!("arca-signer: signed the outputs of the release {} of slots of the accumulator batch {} ({} slots gone before)", txid,
-				root, left);
-			Response { signature: Some(hex(sig.as_ref())), ..none }
+			match parsed {
+				Ok((what, digest, coins, known)) => sign_release(state, &what, &digest, &coins, known, check).await,
+				Err(e) => declined(e),
+			}
 		},
 		Request::AccumulatorExit { root, record: slot_record, time } => {
 			let parsed = (|| -> Result<_, String> {
@@ -1335,6 +1362,68 @@ async fn answer(state: &State, line: &str) -> Response {
 			Response { signature: Some(hex(sig.as_ref())), ..none }
 		},
 	}
+}
+
+/// The latest entry of the record the server's database knows, as a request
+/// names it: entry 0 when it names none.
+fn known_of(known: &Option<server::signer::WireEntryRef>) -> Result<(u64, [u8; 32]), String> {
+	Ok(match known {
+		Some(k) => (k.entry, unhex32(&k.hash)?),
+		None => (0, [0; 32]),
+	})
+}
+
+/// Signs `digest`, a reclaim's signature hash or the payout of a release of
+/// slots (`what`, in words), once a release is in the record under the salt
+/// of every coin of `coins`, which it takes back: refused when the record
+/// holds a spend under any of them, or a forfeit or a release for another
+/// round ([`SpendRecord::admit_releases`]). As a rebind, nothing is signed
+/// before enough keepers answered after a start, the entries are on disk
+/// before the signature, and with keepers the signature goes out only once
+/// they hold a head at or after the entries. With `check`, only whether it
+/// would sign: the record read, nothing written.
+async fn sign_release(state: &State, what: &str, digest: &[u8; 32], coins: &[ReleasedCoin], known: (u64, [u8; 32]), check: bool) -> Response {
+	let none = Response::default();
+	if check {
+		let r = state.record.lock().unwrap_or_else(|e| e.into_inner());
+		return match r.releases_admissible(coins) {
+			Ok(()) => none,
+			Err(e) => failed(e),
+		};
+	}
+	if let Err(e) = state.check_keepers().await {
+		eprintln!("arca-signer: refused {}: {}", what, e);
+		return failed(e);
+	}
+	// Under one lock: no spend of a coin is recorded between the look for
+	// one and its release.
+	let admitted = {
+		let mut r = state.record.lock().unwrap_or_else(|e| e.into_inner());
+		r.check_known(known.0, &known.1).and_then(|_| r.admit_releases(coins))
+	};
+	let entry = match admitted {
+		Ok(e) => e,
+		Err(e) => {
+			eprintln!("arca-signer: refused {}: {}", what, e);
+			return failed(e);
+		},
+	};
+	let (head, acks) = match &state.keepers {
+		Some(_) => match state.held_outside(entry.n).await {
+			Ok((h, a)) => (h, Some(a)),
+			Err(e) => {
+				eprintln!("arca-signer: {} recorded up to entry {}, not answered: {}", what, entry.n, e);
+				return failed(e);
+			},
+		},
+		None => (state.signed_head(entry.n, &entry.hash), None),
+	};
+	let mut aux = [0u8; 32];
+	rand::rngs::OsRng.fill_bytes(&mut aux);
+	let sig = sign_digest(&state.key, digest, &aux);
+	eprintln!("arca-signer: signed {}: {} coin(s) released, under the salt(s) {}, up to entry {}", what, coins.len(),
+		coins.iter().map(|c| hex(&c.salt)).collect::<Vec<_>>().join(", "), entry.n);
+	Response { signature: Some(hex(sig.as_ref())), entry: Some(head), acks, ..none }
 }
 
 /// What the signer signs for a `channel-1` coin: the state message of

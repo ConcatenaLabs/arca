@@ -43,14 +43,16 @@ pub struct ServedMadeBy {
 }
 
 /// A transfer a coin was given up to: its id, whether the operator signed
-/// it, the coin's checkpoint value, and its owner's signature over the
-/// coin's move into its checkpoint.
+/// it, the coin's checkpoint value, its owner's signature over the coin's
+/// move into its checkpoint, and the operator's over the same message once
+/// the transfer is signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedTransferSpend {
 	pub transfer_id: [u8; 32],
 	pub signed: bool,
 	pub checkpoint_value: u64,
 	pub checkpoint_owner_sig: [u8; 64],
+	pub checkpoint_operator_sig: Option<[u8; 64]>,
 }
 
 /// A forfeit of a coin, with the round it names.
@@ -437,16 +439,19 @@ async fn served_rows(conn: &tokio_postgres::Client, rows: &[tokio_postgres::Row]
 		};
 		let mut transfers = vec![];
 		for t in conn.query(
-			"SELECT t.transfer_id, t.state, i.checkpoint_value, i.checkpoint_owner_sig FROM transfer_input i
+			"SELECT t.transfer_id, t.state, i.checkpoint_value, i.checkpoint_owner_sig, i.checkpoint_operator_sig FROM transfer_input i
 			 JOIN transfer t ON t.transfer_id = i.transfer_id WHERE i.leaf_id = $1",
 			&[&&id[..]],
 		).await? {
 			let sig: Vec<u8> = t.get(3);
+			let operator: Option<Vec<u8>> = t.get(4);
 			transfers.push(ServedTransferSpend {
 				transfer_id: array32(t.get(0), "transfer id")?,
 				signed: t.get::<_, &str>(1) == "signed",
 				checkpoint_value: t.get::<_, i64>(2) as u64,
 				checkpoint_owner_sig: sig.try_into().map_err(|_| StoreError::Corrupt("a checkpoint signature".into()))?,
+				checkpoint_operator_sig: operator.map(|s| s.try_into().map_err(|_| StoreError::Corrupt("a checkpoint signature".into())))
+					.transpose()?,
 			});
 		}
 		let mut participations = vec![];

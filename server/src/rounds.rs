@@ -4772,12 +4772,15 @@ impl Rounds {
 			for i in &p.inputs {
 				let Some(salt) = self.store.salt_of_leaf(&i.leaf_id).await? else { continue };
 				let held = self.signer.under(&salt).await.map_err(|e| RoundError::Internal(format!("the signer's record: {}", e)))?;
-				if let Some(e) = held.iter().find(|e| !matches!(e.kind, crate::signer::Signed::Forfeit(c) if c == m)) {
+				// Its forfeit for `r`, and a release for `r` (the reclaim of the
+				// place it left), are this round's own.
+				if let Some(e) = held.iter().find(|e| e.kind.connector() != Some(m)) {
 					out.push((pid, format!("coin {} it gave up is under {} {} the signer co-signed (entry {}) while round {} was out of the \
 						chain, and the signer co-signs one message under a salt, ever: its forfeit for round {} can never be signed, so its \
 						new leaves of the round are never credited and their preimage never goes out; the coin is its owner's on the chain, \
 						by its exit or by that forfeit's refund", LeafId(i.leaf_id),
-						match e.kind { crate::signer::Signed::Spend => "a spend", crate::signer::Signed::Forfeit(_) => "a forfeit" },
+						match e.kind { crate::signer::Signed::Spend => "a spend", crate::signer::Signed::Forfeit(_) => "a forfeit",
+							crate::signer::Signed::Release(_) => "a release" },
 						crate::signer::hex(&e.digest), e.n, r.round_id, r.round_id)));
 					continue 'participation;
 				}
@@ -4933,7 +4936,8 @@ impl Rounds {
 					return Ok(Some(format!("coin {}: the operator's signer has co-signed {} {} under its salt (entry {}), and co-signs \
 						one message under a salt, ever: the coin is not given up again in a re-run; its owner's way home is its exit, \
 						and if the round returns the participation is restored as it stood in it", id,
-						match e.kind { crate::signer::Signed::Spend => "a spend", crate::signer::Signed::Forfeit(_) => "a forfeit" },
+						match e.kind { crate::signer::Signed::Spend => "a spend", crate::signer::Signed::Forfeit(_) => "a forfeit",
+							crate::signer::Signed::Release(_) => "a release" },
 						crate::signer::hex(&e.digest), e.n)));
 				}
 			}

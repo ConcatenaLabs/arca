@@ -2054,7 +2054,10 @@ pub struct GivenPayment {
 
 /// A transfer the coin is an input of: whether the operator signed it, the
 /// coin's checkpoint value, and the owner's signature over the coin's move
-/// into its checkpoint, which the owner checks is its own.
+/// into its checkpoint, which the owner checks is its own. A signed transfer
+/// comes with the operator's signature over that same message: the owner
+/// takes the coin as spent on that signature, which binds the operator to
+/// the one spend under the coin's salt, and never on `state`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GivenTransfer {
@@ -2063,6 +2066,10 @@ pub struct GivenTransfer {
 	pub state: String,
 	pub checkpoint_value: String,
 	pub checkpoint_sig: String,
+	/// The operator's signature over the coin's move into its checkpoint,
+	/// once it signed the transfer.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub checkpoint_operator_sig: Option<String>,
 }
 
 /// A participation the coin was given up to: its state, every part its id

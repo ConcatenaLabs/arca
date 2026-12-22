@@ -12216,14 +12216,16 @@ pub(crate) mod tests {
 		let id_b1 = valid_b1.id.to_string();
 		let id_c1 = valid_c1.id.to_string();
 
-		// Signed checkpoint for a1 so catch-up (`/v1/leaf_data`) sees a1 spent by another device's transfer.
+		// Checkpoint for a1 signed by its owner and co-signed by the operator, so catch-up
+		// (`/v1/leaf_data`) sees a1 spent by another device's transfer.
 		let a1_kp = keys.leaf(&nonce_a1).unwrap();
 		let a1_cpv = valid_a1.value - 1_000;
 		let a1_plan = TransferPlan {
 			locks: vec![], checkpoint_exit: false,
 			inputs: vec![(valid_a1.clone(), a1_cpv)], outputs: vec![],
 		};
-		let a1_cp_sig = sign(&a1_kp, &a1_plan.checkpoint_message(0).unwrap().digest);
+		let a1_cp_digest = a1_plan.checkpoint_message(0).unwrap().digest;
+		let a1_cp_sig = sign(&a1_kp, &a1_cp_digest);
 		let a1_entry = json!({
 			"cursor": "1",
 			"leaf_id": id_a1,
@@ -12238,6 +12240,7 @@ pub(crate) mod tests {
 					"state": "signed",
 					"checkpoint_value": a1_cpv.to_string(),
 					"checkpoint_sig": hex(a1_cp_sig.as_ref()),
+					"checkpoint_operator_sig": hex(sign(&op_key, &a1_cp_digest).as_ref()),
 				}
 			}],
 		});

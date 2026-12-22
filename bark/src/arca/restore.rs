@@ -26,7 +26,13 @@
 //!   from every part of it), the owner's half of a forfeit. The server's
 //!   `state` is never taken: a coin a record of the wallet's shows spent (an
 //!   input of a coin the operator co-signed) is spent whatever the server says
-//!   of it, and one whose forfeit the owner signed is never live;
+//!   of it, and one whose forfeit the owner signed is never live. Nor is the
+//!   owner's signature enough to call a coin spent in a transfer: it exists
+//!   for every transfer the wallet ever asked for, co-signed or not. A coin
+//!   is spent in a transfer only on the operator's own signature over the
+//!   coin's move into its checkpoint, served with the transfer and checked
+//!   against the operator key the wallet pinned; without it the coin is held
+//!   as handed over, and taken home;
 //! - **what the chain says**: every base is read from the chain, and the
 //!   restore ends with a `sync`, which re-checks every coin, follows every
 //!   forfeit, completes every participation and takes home what is due.
@@ -4336,6 +4342,15 @@ impl Wallet {
 	/// way decides the coin's state; every participation is kept, with its
 	/// forfeits, as the wallet kept them.
 	///
+	/// A transfer the owner signed makes the coin spent only with the
+	/// operator's signature over the same checkpoint message
+	/// (`checkpoint_operator_sig`), checked under the operator key the coin's
+	/// leaf names: an operator that kept the owner's half of a transfer it
+	/// never co-signed, and serves it as signed, would otherwise have the
+	/// restored wallet drop a coin that is still its own, neither refreshed,
+	/// exited nor deposited from then on. Without that signature the coin is
+	/// held as handed over (`sending`), whatever `state` says.
+	///
 	/// A leaf received over Lightning is given up only to its claim, which
 	/// carries its preimage: one whose claim the server recorded and has not
 	/// co-signed is left to [`Self::restore_htlc`], held as handed over with
@@ -4359,11 +4374,19 @@ impl Wallet {
 				let cpv = amount(&t["checkpoint_value"], "a checkpoint value").unwrap_or(0);
 				// Into a checkpoint with or without its owner's exit: the pair
 				// names the checkpoint's output, so one of the two verifies.
-				let signed = [false, true].into_iter().any(|checkpoint_exit| {
+				let moved = [false, true].into_iter().find_map(|checkpoint_exit| {
 					let plan = TransferPlan { locks: vec![], checkpoint_exit, inputs: vec![(coin.clone(), cpv)], outputs: vec![] };
 					plan.checkpoint_message(0).ok().zip(signature(&t["checkpoint_sig"]))
-						.is_some_and(|(m, s)| arca_covenant::sign::verify_digest(&s, &m.digest, &owner))
+						.filter(|(m, s)| arca_covenant::sign::verify_digest(s, &m.digest, &owner)).map(|(m, _)| m.digest)
 				});
+				// The operator's half of the same pair: its signature over the
+				// very message the owner signed. The owner's half exists for
+				// every transfer the wallet ever asked for, co-signed or not;
+				// only the operator's says the coin was spent, and binds it to
+				// that one spend under the coin's salt.
+				let cosigned = moved.zip(signature(&t["checkpoint_operator_sig"]))
+					.is_some_and(|(m, s)| arca_covenant::sign::verify_digest(&s, &m, &coin.leaf.operator));
+				let signed = moved.is_some();
 				if !signed {
 					let why = format!("the server says coin {} was given up in transfer {}, with a checkpoint signature that is not its owner's: \
 						the wallet holds the coin as its own", id, tid);
@@ -4405,12 +4428,26 @@ impl Wallet {
 					}
 					continue;
 				}
-				if t["state"] == "signed" {
+				if cosigned {
 					self.store.set_coin_spent(id, &format!("transfer {}", tid))?;
 				} else if !is_lost {
-					self.store.set_coin_state(id, "sending", &format!("given up in transfer {}, which the operator recorded and has not co-signed: \
-						the wallet restored from its mnemonic holds no request to post again; sync takes the coin home from home_from unless the \
-						operator completes the transfer", tid))?;
+					// What the server calls the transfer decides nothing: one
+					// it says it signed, with no signature of the operator's
+					// that checks, is held as one it has not co-signed.
+					let why = if t["state"] == "signed" {
+						format!("the server says transfer {} of coin {} is co-signed, and serves no signature of the operator's over the coin's \
+							move into its checkpoint that checks: the coin is held as handed over, not as spent, and sync takes it home from \
+							home_from unless a spend of it the operator co-signed is shown", tid, id)
+					} else {
+						format!("given up in transfer {}, which the operator recorded and has not co-signed: \
+							the wallet restored from its mnemonic holds no request to post again; sync takes the coin home from home_from unless the \
+							operator completes the transfer", tid)
+					};
+					if t["state"] == "signed" {
+						self.store.refused(&format!("restore of coin {}", id), &why)?;
+						notes.push(json!({"leaf_id": id, "note": why}));
+					}
+					self.store.set_coin_state(id, "sending", &why)?;
 				}
 				continue;
 			}
@@ -5545,6 +5582,15 @@ pub(crate) mod tests {
 		Wallet::open_in(s, TEST_MNEMONIC, Some("p".into())).unwrap()
 	}
 
+	/// The operator's half of a co-signed transfer's checkpoint, as the server
+	/// serves it (`checkpoint_operator_sig`): the signature of the operator
+	/// whose secret key is `[secret; 32]` over `digest`, the message the
+	/// coin's owner signed.
+	fn operator_cosig(secret: u8, digest: &[u8; 32]) -> String {
+		let operator = Keypair::from_seckey_slice(&Secp256k1::new(), &[secret; 32]).unwrap();
+		hex(super::super::wallet::sign(&operator, digest).as_ref())
+	}
+
 	/// What [`test_wallet`] sets up in its store.
 	fn set_up_test_store(s: &super::super::store::Store, server: &str, node: &str, genesis: elements::BlockHash, operator: XOnlyPublicKey) {
 		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
@@ -6309,7 +6355,8 @@ pub(crate) mod tests {
 
 		let cpv = coin.value - 1_000;
 		let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(coin.clone(), cpv)], outputs: vec![] };
-		let cp_sig = super::super::wallet::sign(&kp, &plan.checkpoint_message(0).unwrap().digest);
+		let digest = plan.checkpoint_message(0).unwrap().digest;
+		let cp_sig = super::super::wallet::sign(&kp, &digest);
 		let mut e_transfer = entry_a.clone();
 		e_transfer["given"] = json!([{
 			"transfer": {
@@ -6317,6 +6364,7 @@ pub(crate) mod tests {
 				"state": "signed",
 				"checkpoint_value": cpv.to_string(),
 				"checkpoint_sig": hex(cp_sig.as_ref()),
+				"checkpoint_operator_sig": operator_cosig(7, &digest),
 			}
 		}]);
 
@@ -6339,6 +6387,89 @@ pub(crate) mod tests {
 		assert!(unheld.is_empty());
 		assert_eq!(w.store.coin(&id_a).unwrap().unwrap().state, "spent",
 			"transfer-then-void duplicate entries must leave held coin spent, not resurrect it to live");
+	}
+
+	/// A transfer the server serves as `"signed"` makes a held coin `spent`
+	/// only with the operator's own signature over the coin's move into its
+	/// checkpoint, checked under the operator key the coin names. Served with
+	/// none, with the owner's in its place, with another key's, with the
+	/// operator's over another checkpoint, or with what is no signature, the
+	/// coin is held as handed over (`sending`) and the refusal is recorded;
+	/// with the operator's it is `spent`, whatever `state` says.
+	#[test]
+	fn restore_given_takes_a_transfer_as_spent_only_on_the_operators_checkpoint_signature() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, id_a, entry_a, id_b, entry_b) = two_board_fixture();
+		let info = json!({"keepers": {"keys": [], "required": 0}});
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		w.take_served(&info, &[entry_a, entry_b], &[], false, None).unwrap();
+
+		let checkpoint = |coin: &ValidCoin, cpv: u64| {
+			TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(coin.clone(), cpv)], outputs: vec![] }
+				.checkpoint_message(0).unwrap().digest
+		};
+		// A transfer of coin `id` as the server serves it: its owner's
+		// checkpoint signature, the state the server gives the transfer, and
+		// what it serves as the operator's signature.
+		let served = |id: &str, cpv: u64, owner_sig: &str, state: &str, operator_sig: Option<String>| {
+			let mut t = json!({"transfer_id": "tx-served", "state": state, "checkpoint_value": cpv.to_string(), "checkpoint_sig": owner_sig});
+			if let Some(s) = operator_sig {
+				t["checkpoint_operator_sig"] = json!(s);
+			}
+			json!({"leaf_id": id, "given": [{"transfer": t}]})
+		};
+		// A held coin, live, with a checkpoint value, the checkpoint message
+		// and its owner's signature over it.
+		let held = |w: &Wallet, id: &str| {
+			let row = w.store.coin(id).unwrap().unwrap();
+			assert_eq!(row.state, "live");
+			let coin = w.held_valid(&row, now).unwrap();
+			let cpv = coin.value - 1_000;
+			let digest = checkpoint(&coin, cpv);
+			let owner_sig = hex(super::super::wallet::sign(&w.keys.leaf(&row.owner_nonce).unwrap(), &digest).as_ref());
+			(coin, cpv, digest, owner_sig)
+		};
+
+		// Served as signed with nothing of the operator's that checks: held as
+		// handed over, never as spent, and the refusal is recorded.
+		let (coin, cpv, digest, owner_sig) = held(&w, &id_a);
+		for (what, operator_sig) in [
+			("no signature", None),
+			("the owner's own signature", Some(owner_sig.clone())),
+			("another key's signature", Some(operator_cosig(8, &digest))),
+			("the operator's signature over another checkpoint", Some(operator_cosig(7, &checkpoint(&coin, cpv - 1)))),
+			("what is no signature", Some("zz".to_string())),
+		] {
+			let refused_before = w.store.refusals().unwrap().len();
+			let notes = w.restore_given(&id_a, &served(&id_a, cpv, &owner_sig, "signed", operator_sig), &coin, now, &BTreeMap::new()).unwrap();
+			let row = w.store.coin(&id_a).unwrap().unwrap();
+			assert_eq!((row.state.as_str(), row.spent_by.as_deref()), ("sending", None), "{}", what);
+			assert!(notes.iter().any(|n| n["leaf_id"] == id_a.as_str()
+				&& n["note"].as_str().is_some_and(|s| s.contains("no signature of the operator's"))), "{}: {:?}", what, notes);
+			let refusals = w.store.refusals().unwrap();
+			assert_eq!(refusals.len(), refused_before + 1, "{}", what);
+			assert!(refusals.last().is_some_and(|(_, of, why)| of.contains(&id_a) && why.contains("held as handed over, not as spent")),
+				"{}: {:?}", what, refusals.last());
+		}
+		// With the operator's signature over the message its owner signed: spent.
+		let notes = w.restore_given(&id_a, &served(&id_a, cpv, &owner_sig, "signed", Some(operator_cosig(7, &digest))), &coin, now,
+			&BTreeMap::new()).unwrap();
+		assert!(notes.is_empty(), "{:?}", notes);
+		let row = w.store.coin(&id_a).unwrap().unwrap();
+		assert_eq!((row.state.as_str(), row.spent_by.as_deref()), ("spent", Some("transfer tx-served")));
+
+		// What the server calls the transfer decides nothing either way: one it
+		// says it only recorded is held as handed over, with nothing refused,
+		// and is spent once the operator's signature comes with it.
+		let (coin, cpv, digest, owner_sig) = held(&w, &id_b);
+		let refused_before = w.store.refusals().unwrap().len();
+		let notes = w.restore_given(&id_b, &served(&id_b, cpv, &owner_sig, "recorded", None), &coin, now, &BTreeMap::new()).unwrap();
+		assert!(notes.is_empty(), "{:?}", notes);
+		assert_eq!(w.store.coin(&id_b).unwrap().unwrap().state, "sending");
+		assert_eq!(w.store.refusals().unwrap().len(), refused_before, "a transfer the server does not call signed claims no co-signature");
+		w.restore_given(&id_b, &served(&id_b, cpv, &owner_sig, "recorded", Some(operator_cosig(7, &digest))), &coin, now, &BTreeMap::new()).unwrap();
+		let row = w.store.coin(&id_b).unwrap().unwrap();
+		assert_eq!((row.state.as_str(), row.spent_by.as_deref()), ("spent", Some("transfer tx-served")));
 	}
 
 	/// `take_served` deduplicates only identical complete entries, so a failed
@@ -6376,7 +6507,8 @@ pub(crate) mod tests {
 
 		let cpv = coin.value - 1_000;
 		let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(coin, cpv)], outputs: vec![] };
-		let cp_sig = super::super::wallet::sign(&kp, &plan.checkpoint_message(0).unwrap().digest);
+		let digest = plan.checkpoint_message(0).unwrap().digest;
+		let cp_sig = super::super::wallet::sign(&kp, &digest);
 
 		let stub = json!({
 			"leaf_id": id_a,
@@ -6391,6 +6523,7 @@ pub(crate) mod tests {
 				"state": "signed",
 				"checkpoint_value": cpv.to_string(),
 				"checkpoint_sig": hex(cp_sig.as_ref()),
+				"checkpoint_operator_sig": operator_cosig(7, &digest),
 			}
 		}]);
 
@@ -6746,11 +6879,12 @@ pub(crate) mod tests {
 		assert_eq!(held_row_1.state, "live");
 		assert_ne!(held_row_1.record, served_bytes_0, "restored leaf must carry re-signed auths differing from operator copy");
 
-		// Build a valid owner-signed transfer in `given` spending leaf 0.
+		// Build a valid owner-signed, operator-co-signed transfer in `given` spending leaf 0.
 		let coin_0 = w1.held_valid(&held_row_1, now).unwrap();
 		let cpv = coin_0.value - 1_000;
 		let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(coin_0, cpv)], outputs: vec![] };
-		let cp_sig = super::super::wallet::sign(&kp_0, &plan.checkpoint_message(0).unwrap().digest);
+		let digest = plan.checkpoint_message(0).unwrap().digest;
+		let cp_sig = super::super::wallet::sign(&kp_0, &digest);
 		let mut served_with_given = initial_entry_0.clone();
 		served_with_given["given"] = json!([{
 			"transfer": {
@@ -6758,6 +6892,7 @@ pub(crate) mod tests {
 				"state": "signed",
 				"checkpoint_value": cpv.to_string(),
 				"checkpoint_sig": hex(cp_sig.as_ref()),
+				"checkpoint_operator_sig": operator_cosig(200, &digest),
 			}
 		}]);
 
@@ -11181,10 +11316,12 @@ pub(crate) mod tests {
 	}
 
 	/// A non-superseded `lost` coin in `restore_given` served with an unsigned
-	/// transfer must stay `lost` (never `sending`), whereas a valid owner-signed
-	/// `"signed"` transfer must mark it `spent` so `can_revive_lost_coin` can no
-	/// longer revive it. Also verifies `catch_up_due` ignores a `pass_retry_after`
-	/// further in the future than `CATCH_UP_EVERY` (backwards clock jump).
+	/// transfer must stay `lost` (never `sending`), and so must one served with
+	/// a `"signed"` transfer that carries no signature of the operator's,
+	/// whereas a transfer the operator co-signed must mark it `spent` so
+	/// `can_revive_lost_coin` can no longer revive it. Also verifies
+	/// `catch_up_due` ignores a `pass_retry_after` further in the future than
+	/// `CATCH_UP_EVERY` (backwards clock jump).
 	#[test]
 	fn restore_given_marks_revivable_lost_spent_on_signed_transfer_and_clamps_pass_retry_after() {
 		let _serial = super::super::chain::gap_serial();
@@ -11225,15 +11362,18 @@ pub(crate) mod tests {
 		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost");
 		assert!(w.store.is_coin_superseded(&sup_id).unwrap());
 
-		let build_transfer_entry = |w: &Wallet, cid: &str, nonce: [u8; 32], tid: &str, tstate: &str| -> (ValidCoin, Value) {
+		// A transfer of coin `cid` as the server serves it: its owner's checkpoint
+		// signature, and with `cosigned` the operator's over the same message.
+		let build_transfer_entry = |w: &Wallet, cid: &str, nonce: [u8; 32], tid: &str, tstate: &str, cosigned: bool| -> (ValidCoin, Value) {
 			let kp = w.keys.leaf(&nonce).unwrap();
 			let pk = kp.x_only_public_key().0;
 			let row = w.store.coin(cid).unwrap().unwrap();
 			let valid = w.checked_as_held(&Wallet::record_of(&row).unwrap(), &pk, &nonce, now).unwrap().valid;
 			let cpv = valid.value;
 			let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(valid.clone(), cpv)], outputs: vec![] };
-			let cp_sig = super::super::wallet::sign(&kp, &plan.checkpoint_message(0).unwrap().digest);
-			let entry = json!({
+			let digest = plan.checkpoint_message(0).unwrap().digest;
+			let cp_sig = super::super::wallet::sign(&kp, &digest);
+			let mut entry = json!({
 				"leaf_id": cid,
 				"given": [{
 					"transfer": {
@@ -11244,19 +11384,28 @@ pub(crate) mod tests {
 					}
 				}],
 			});
+			if cosigned {
+				entry["given"][0]["transfer"]["checkpoint_operator_sig"] = json!(operator_cosig(7, &digest));
+			}
 			(valid, entry)
 		};
 
-		// 1. Unsigned (`pending`) transfer on revivable `lost` coin leaves it `lost`.
-		let (lost_valid, unsigned_entry) = build_transfer_entry(&w, &lost_id, lost_nonce, "tr-lost-unsigned", "pending");
+		// 1. Unsigned (`pending`) transfer on revivable `lost` coin leaves it `lost`,
+		//    and so does one the server calls `signed` without the operator's signature.
+		let (lost_valid, unsigned_entry) = build_transfer_entry(&w, &lost_id, lost_nonce, "tr-lost-unsigned", "pending", false);
 		w.restore_given(&lost_id, &unsigned_entry, &lost_valid, now, &BTreeMap::new()).unwrap();
 		assert_eq!(w.store.coin(&lost_id).unwrap().unwrap().state, "lost",
 			"unsigned transfer must not turn a lost coin into sending");
 		assert!(w.store.can_revive_lost_coin(&w.store.coin(&lost_id).unwrap().unwrap()).unwrap());
+		let (_, said_signed_entry) = build_transfer_entry(&w, &lost_id, lost_nonce, "tr-lost-said-signed", "signed", false);
+		w.restore_given(&lost_id, &said_signed_entry, &lost_valid, now, &BTreeMap::new()).unwrap();
+		assert_eq!(w.store.coin(&lost_id).unwrap().unwrap().state, "lost",
+			"a transfer served as signed without the operator's signature must leave a lost coin lost");
+		assert!(w.store.can_revive_lost_coin(&w.store.coin(&lost_id).unwrap().unwrap()).unwrap());
 
 		// 2. Co-signed (`signed`) transfer on revivable `lost` coin marks it `spent`,
 		//    so `can_revive_lost_coin` can no longer revive it.
-		let (_, signed_entry) = build_transfer_entry(&w, &lost_id, lost_nonce, "tr-lost-signed", "signed");
+		let (_, signed_entry) = build_transfer_entry(&w, &lost_id, lost_nonce, "tr-lost-signed", "signed", true);
 		w.restore_given(&lost_id, &signed_entry, &lost_valid, now, &BTreeMap::new()).unwrap();
 		let lost_after = w.store.coin(&lost_id).unwrap().unwrap();
 		assert_eq!(lost_after.state, "spent",
@@ -11266,7 +11415,7 @@ pub(crate) mod tests {
 			"spent coin must not be revivable by can_revive_lost_coin");
 
 		// 3. Co-signed transfer on a superseded `lost` coin leaves it untouched (`lost`).
-		let (sup_valid, sup_signed_entry) = build_transfer_entry(&w, &sup_id, sup_nonce, "tr-sup-signed", "signed");
+		let (sup_valid, sup_signed_entry) = build_transfer_entry(&w, &sup_id, sup_nonce, "tr-sup-signed", "signed", true);
 		w.restore_given(&sup_id, &sup_signed_entry, &sup_valid, now, &BTreeMap::new()).unwrap();
 		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost",
 			"superseded dead terminal coin must skip co-signed transfer arm");

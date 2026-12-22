@@ -240,9 +240,9 @@ impl<'a> Reads<'a> {
 /// input that holds its connector asset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Consent {
-	/// `key` released the node for round `round_id`, whose connector asset is
-	/// `connector`.
-	Release { key: XOnlyPublicKey, sig: Signature, round_id: i64, connector: AssetId },
+	/// `key`, the key of the coin `leaf_id`, released the node for round
+	/// `round_id`, whose connector asset is `connector`.
+	Release { leaf_id: [u8; 32], key: XOnlyPublicKey, sig: Signature, round_id: i64, connector: AssetId },
 	/// `key` delegated to the owner keys of the outputs, each consenting in
 	/// turn.
 	Delegation { key: XOnlyPublicKey, sig: Signature, to: Vec<Consent> },
@@ -271,6 +271,35 @@ impl Consent {
 				}
 			},
 			Consent::Delegation { to, .. } => to.iter().for_each(|c| c.rounds(out)),
+		}
+	}
+
+	/// The coins whose releases the consent carries.
+	pub fn released(&self, out: &mut Vec<[u8; 32]>) {
+		match self {
+			Consent::Release { leaf_id, .. } => {
+				if !out.contains(leaf_id) {
+					out.push(*leaf_id);
+				}
+			},
+			Consent::Delegation { to, .. } => to.iter().for_each(|c| c.released(out)),
+		}
+	}
+
+	/// The consent as the signer takes it with a reclaim
+	/// ([`crate::signer::WireConsent`]): each release with its coin's record,
+	/// from `records` by the coin's id; a slot's own owner's goes without,
+	/// its slot carrying its leaf's record.
+	pub fn wire(&self, records: &HashMap<[u8; 32], Vec<u8>>) -> crate::signer::WireConsent {
+		use crate::signer::{hex, WireConsent};
+		match self {
+			Consent::Release { leaf_id, key, sig, connector, .. } => WireConsent::Release {
+				key: hex(&key.serialize()), signature: hex(sig.as_ref()), connector: connector.to_string(),
+				coin: records.get(leaf_id).map(|r| hex(r)),
+			},
+			Consent::Delegation { key, sig, to } => WireConsent::Delegation {
+				key: hex(&key.serialize()), signature: hex(sig.as_ref()), to: to.iter().map(|c| c.wire(records)).collect(),
+			},
 		}
 	}
 
@@ -327,13 +356,13 @@ pub fn consent<'a>(store: &'a Store, leaf_id: [u8; 32], key: XOnlyPublicKey, nod
 				Ok(Some(Consent::Delegation { key, sig, to }))
 			},
 			SpentBy::Other => match is_rest(Reads::of(store), &leaf_id).await? {
-				Some(false) => release_of(key, store.holder_releases(&leaf_id, &node_hash).await?),
+				Some(false) => release_of(leaf_id, key, store.holder_releases(&leaf_id, &node_hash).await?),
 				_ => Ok(None),
 			},
 			// The htlc-1 leaf of a payment out of the tree that was paid is
 			// the operator's, and its sender's key releases it.
 			SpentBy::Nothing => match store.send_of_leaf(&leaf_id).await? {
-				Some(s) if s.state == SendState::Paid => release_of(key, store.paid_send_releases(&leaf_id, &node_hash).await?),
+				Some(s) if s.state == SendState::Paid => release_of(leaf_id, key, store.paid_send_releases(&leaf_id, &node_hash).await?),
 				_ => Ok(None),
 			},
 		}
@@ -382,11 +411,12 @@ pub fn steps_from(ahead: &CoinReads, leaf: &[u8; 32]) -> Option<Vec<[u8; 32]>> {
 /// the node's slots, but the one at which it stops.
 pub const WALK_READS: usize = RECLAIM_STEPS + 1;
 
-/// `key`'s consent by the latest of its releases `rows`, if any.
-fn release_of(key: XOnlyPublicKey, rows: Vec<HolderReleaseRow>) -> Result<Option<Consent>, StoreError> {
+/// The consent of the coin `leaf_id`, of key `key`, by the latest of its
+/// releases `rows`, if any.
+fn release_of(leaf_id: [u8; 32], key: XOnlyPublicKey, rows: Vec<HolderReleaseRow>) -> Result<Option<Consent>, StoreError> {
 	let Some(r) = rows.last() else { return Ok(None) };
 	let Ok(sig) = Signature::from_slice(&r.signature) else { return Ok(None) };
-	Ok(Some(Consent::Release { key, sig, round_id: r.round_id, connector: AssetId::from_slice(&r.connector_asset)
+	Ok(Some(Consent::Release { leaf_id, key, sig, round_id: r.round_id, connector: AssetId::from_slice(&r.connector_asset)
 		.map_err(|e| StoreError::Corrupt(e.to_string()))? }))
 }
 

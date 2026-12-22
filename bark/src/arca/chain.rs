@@ -14,18 +14,29 @@
 //! read again at every look and command. The active chain, anchor burial
 //! and the anchor status are checked in each view.
 //!
-//! **The anchor depth** is the operator's: the wallet judges finality as the
-//! operator it uses does, from the `finality.anchor_depth` its `info`
-//! publishes ([`ChainSource::follow_anchor_depth`]), so that a coin the
-//! operator takes into a round is one the wallet calls final, and the other
-//! way round, on every chain. An operator that publishes none is held to
-//! [`ANCHOR_DEPTH`], which is 0: a coin is final once its block is certified
-//! while the node's anchor status is `ok`. An operator may publish a deeper
-//! depth for its own protection, and the wallet then waits for that many
-//! Bitcoin blocks too. Final is never irreversible against Bitcoin: at any
-//! depth a Bitcoin reorganisation of the anchored block still takes the
-//! block, and everything built on it, out of the chain, and the wallet
-//! follows that as it follows any other.
+//! **The anchor depth** is the operator's, above a floor of the wallet's own:
+//! the wallet judges finality as the operator it uses does, from the
+//! `finality.anchor_depth` its `info` publishes
+//! ([`ChainSource::follow_anchor_depth`]), so that a coin the operator takes
+//! into a round is one the wallet calls final, and the other way round. An
+//! operator that publishes none is held to [`ANCHOR_DEPTH`], which is 0: a
+//! coin is final once its block is certified while the node's anchor status
+//! is `ok`. An operator may publish a deeper depth for its own protection,
+//! and the wallet then waits for that many Bitcoin blocks too. The depth is
+//! a number read from the operator at every contact, so the wallet bounds it
+//! from below ([`ChainSource::set_anchor_floor`]): the operator's `info`
+//! raises the depth the wallet counts, and never lowers it under the floor.
+//! On the main chain the floor is [`MAIN_ANCHOR_FLOOR`] Bitcoin block
+//! whatever the operator publishes; on any other chain (a test network,
+//! where an operator at depth 0 is the usual setting) it is 0; and the
+//! wallet's user may set a deeper one on either ([`anchor_floor_of`]). At
+//! depth 0 a one-block Bitcoin reorganisation takes a round the wallet has
+//! already called final out of the chain, and with it every coin paid out of
+//! round from its leaves; a floor of one block is what a wallet holding
+//! value asks for itself, whoever its operator is. Final is never
+//! irreversible against Bitcoin: at any depth a Bitcoin reorganisation of
+//! the anchored block still takes the block, and everything built on it,
+//! out of the chain, and the wallet follows that as it follows any other.
 //!
 //! The node must run with `-txindex`, so the wallet can fetch any transaction
 //! by its id, and with `-validateanchor`, without which it has no notion of
@@ -118,6 +129,19 @@ use super::Error;
 /// publishes no depth of its own: none, so a block is final once it is
 /// certified ([`ChainSource::follow_anchor_depth`]).
 pub const ANCHOR_DEPTH: u64 = 0;
+
+/// The least anchor depth a wallet on the main chain counts, whatever its
+/// operator publishes: one Bitcoin block on the anchor, so a round it calls
+/// final is not undone by the reorganisation of the one block that anchors
+/// it ([`anchor_floor_of`]).
+pub const MAIN_ANCHOR_FLOOR: u64 = 1;
+
+/// The deepest floor a user sets: a day of Bitcoin blocks. Past it nothing
+/// would ever read as final in time to be of use.
+pub const ANCHOR_FLOOR_MOST: u64 = 144;
+
+/// The name the node gives the main chain.
+pub const MAIN_CHAIN: &str = "sequentia";
 
 /// The most transactions [`ChainSource::gone`] reads walking back through
 /// parents that are off the chain.
@@ -213,8 +237,10 @@ pub struct Tip {
 pub struct ChainSource {
 	client: Client,
 	memo: Arc<Mutex<Memo>>,
-	/// The anchor depth finality counts ([`ChainSource::anchor_depth`]).
+	/// The anchor depth the operator asks for ([`ChainSource::anchor_depth`]).
 	anchor_depth: Arc<AtomicU64>,
+	/// The wallet's own floor under it ([`ChainSource::set_anchor_floor`]).
+	anchor_floor: Arc<AtomicU64>,
 	/// The most scripts one scan carries here: [`SCAN_WHOLE`] until the
 	/// node's route refuses a scan of that many, then [`SCAN_MOST`]
 	/// ([`ChainSource::coins_at`]).
@@ -787,11 +813,22 @@ fn not_found(e: &RpcError) -> bool {
 	}
 }
 
-/// The anchor depth the wallet counts for an operator that publishes
-/// `published`, on any chain: the operator's own, or [`ANCHOR_DEPTH`] when it
-/// publishes none ([`ChainSource::follow_anchor_depth`]).
+/// The anchor depth an operator that publishes `published` asks for: its
+/// own, or [`ANCHOR_DEPTH`] when it publishes none. What the wallet counts is
+/// this or its own floor, whichever is deeper
+/// ([`ChainSource::follow_anchor_depth`]).
 pub fn anchor_depth_of(published: Option<u64>) -> u64 {
 	published.unwrap_or(ANCHOR_DEPTH)
+}
+
+/// The wallet's own floor under the anchor depth, on the chain the node
+/// names `chain_name`, with `set` the floor its user set, if any:
+/// [`MAIN_ANCHOR_FLOOR`] on the main chain and 0 on any other, or the user's
+/// where that is deeper. A user's floor only ever deepens it: nothing set
+/// in a store takes a wallet on the main chain below its one block.
+pub fn anchor_floor_of(chain_name: &str, set: Option<u64>) -> u64 {
+	let own = if chain_name == MAIN_CHAIN { MAIN_ANCHOR_FLOOR } else { 0 };
+	own.max(set.unwrap_or(0))
 }
 
 /// Maximum windowed walk attempts before falling back to a single
@@ -829,6 +866,7 @@ impl ChainSource {
 		ChainSource {
 			client: Client::new(url, auth).with_timeout(60), memo: Arc::new(Mutex::new(Memo::default())),
 			anchor_depth: Arc::new(AtomicU64::new(ANCHOR_DEPTH)),
+			anchor_floor: Arc::new(AtomicU64::new(0)),
 			scan_most: Arc::new(AtomicU64::new(SCAN_WHOLE as u64)),
 			#[cfg(test)]
 			busy_patience: BUSY_PATIENCE,
@@ -884,18 +922,31 @@ impl ChainSource {
 	/// [`ChainSource::follow_anchor_depth`] has read it, and [`ANCHOR_DEPTH`]
 	/// until then.
 	pub fn anchor_depth(&self) -> u64 {
-		self.anchor_depth.load(Ordering::SeqCst)
+		self.anchor_depth.load(Ordering::SeqCst).max(self.anchor_floor())
+	}
+
+	/// The wallet's own floor under the anchor depth: 0 until it is set.
+	pub fn anchor_floor(&self) -> u64 {
+		self.anchor_floor.load(Ordering::SeqCst)
+	}
+
+	/// Sets the wallet's own floor under the anchor depth
+	/// ([`anchor_floor_of`]): from now on finality counts at least `floor`
+	/// Bitcoin blocks on a block's anchor, whatever the operator publishes
+	/// now or later. Every clone of the source keeps to it.
+	pub fn set_anchor_floor(&self, floor: u64) {
+		self.anchor_floor.store(floor, Ordering::SeqCst);
 	}
 
 	/// Follows the anchor depth an operator publishes (`published`, its
 	/// `info`'s `finality.anchor_depth`), and returns the depth finality
-	/// counts from now on: the operator's, on every chain, or
-	/// [`ANCHOR_DEPTH`] when it publishes none. Every clone of the source
-	/// follows it.
+	/// counts from now on: the operator's ([`ANCHOR_DEPTH`] when it publishes
+	/// none), or the wallet's own floor where that is deeper. The operator
+	/// raises the depth and never takes it under the floor. Every clone of
+	/// the source follows it.
 	pub fn follow_anchor_depth(&self, published: Option<u64>) -> u64 {
-		let d = anchor_depth_of(published);
-		self.anchor_depth.store(d, Ordering::SeqCst);
-		d
+		self.anchor_depth.store(anchor_depth_of(published), Ordering::SeqCst);
+		self.anchor_depth()
 	}
 
 	pub fn client(&self) -> &Client {
@@ -3157,8 +3208,39 @@ mod test {
 		assert_eq!(chain.anchor_depth(), 0, "0 until the operator's is read");
 		assert_eq!(chain.follow_anchor_depth(Some(3)), 3);
 		assert_eq!(other.anchor_depth(), 3, "every clone follows it");
-		assert_eq!(chain.follow_anchor_depth(Some(0)), 0, "no floor: an operator's 0 is followed after a deeper one");
+		assert_eq!(chain.follow_anchor_depth(Some(0)), 0, "with no floor set, an operator's 0 is followed after a deeper one");
 		assert_eq!(chain.follow_anchor_depth(None), 0);
+	}
+
+	/// The wallet's own floor under the operator's depth: one Bitcoin block
+	/// on the main chain, none on a test chain, the user's where that is
+	/// deeper. The operator's `info` raises the depth the wallet counts and
+	/// never takes it under the floor, at any read and in any order.
+	#[test]
+	fn the_operators_anchor_depth_never_goes_under_the_wallets_own_floor() {
+		assert_eq!(MAIN_ANCHOR_FLOOR, 1);
+		assert_eq!(anchor_floor_of(MAIN_CHAIN, None), 1, "the main chain: one block, whatever is published");
+		assert_eq!(anchor_floor_of(MAIN_CHAIN, Some(0)), 1, "a user's 0 does not take the main chain under its block");
+		assert_eq!(anchor_floor_of(MAIN_CHAIN, Some(6)), 6, "a user's deeper floor stands");
+		for test_chain in ["elementsregtest", "test", "liquidtestnet", ""] {
+			assert_eq!(anchor_floor_of(test_chain, None), 0, "{:?}: an operator at depth 0 is followed", test_chain);
+			assert_eq!(anchor_floor_of(test_chain, Some(2)), 2, "{:?}: the user's floor stands there too", test_chain);
+		}
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None);
+		let other = chain.clone();
+		chain.set_anchor_floor(anchor_floor_of(MAIN_CHAIN, None));
+		assert_eq!((chain.anchor_floor(), chain.anchor_depth()), (1, 1), "the floor before any info is read");
+		assert_eq!(other.anchor_depth(), 1, "every clone keeps to it");
+		assert_eq!(chain.follow_anchor_depth(Some(0)), 1, "an operator's 0 is raised to the floor");
+		assert_eq!(chain.follow_anchor_depth(None), 1, "and so is one that publishes none");
+		assert_eq!(chain.follow_anchor_depth(Some(4)), 4, "a deeper depth is followed");
+		assert_eq!(chain.follow_anchor_depth(Some(0)), 1, "and lowered again only to the floor");
+		// A floor set later holds against the depth already read.
+		chain.follow_anchor_depth(Some(2));
+		chain.set_anchor_floor(3);
+		assert_eq!(other.anchor_depth(), 3);
+		chain.set_anchor_floor(0);
+		assert_eq!(other.anchor_depth(), 2, "with the floor gone, the operator's own");
 	}
 
 	/// `fork_height` walks off-chain headers back to the active fork point,

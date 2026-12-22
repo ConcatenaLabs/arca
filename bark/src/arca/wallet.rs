@@ -74,6 +74,11 @@ const BOARD_CREDITED_AT: &str = "board_credited_at.";
 /// The store's key for the anchor depth the operator last published, empty
 /// when it published none.
 const ANCHOR_DEPTH_META: &str = "anchor_depth";
+
+/// Where the wallet keeps the floor its user set under the anchor depth, in
+/// Bitcoin blocks ([`Wallet::anchor_depth_floor`]); absent, the chain's own
+/// ([`super::chain::anchor_floor_of`]).
+const ANCHOR_FLOOR_META: &str = "anchor_depth_floor";
 /// The store's key for the rounds of released participations found final at
 /// the last complete re-check (a JSON list), not looked at again while the
 /// chain only grows.
@@ -1067,12 +1072,17 @@ impl Wallet {
 		};
 		let genesis = Chain::new(parse("the genesis hash", &get("genesis")?)?);
 		let operator = parse("the operator key", &get("operator")?)?;
-		let coin_type = if get("chain_name")? == "sequentia" { 0 } else { 1 };
+		let chain_name = get("chain_name")?;
+		let coin_type = if chain_name == "sequentia" { 0 } else { 1 };
 		let keys = Keys::new(mnemonic, cfg.account, coin_type)?;
 		let chain = ChainSource::new(&cfg.node_url, cfg.node_user.as_deref(), cfg.node_password.as_deref(), cfg.node_cookie.as_deref());
 		// The blocks earlier sessions' searches read, so this one reads only
 		// those it has not seen ([`Wallet::keep_chain_seen`]).
 		chain.see_kept(&store.chain_seen()?);
+		// The wallet's own floor under the anchor depth, set before anything
+		// of the operator's is followed: no `info`, kept or read, takes the
+		// depth under it.
+		chain.set_anchor_floor(super::chain::anchor_floor_of(&chain_name, opt(ANCHOR_FLOOR_META)?.and_then(|d| d.parse().ok())));
 		// The operator's anchor depth as last read, until its `info` is read
 		// again ([`Self::server_info`]).
 		chain.follow_anchor_depth(opt(ANCHOR_DEPTH_META)?.and_then(|d| d.parse().ok()));
@@ -1403,9 +1413,38 @@ impl Wallet {
 		Ok(info)
 	}
 
+	/// The wallet's own floor under the anchor depth, in Bitcoin blocks, after
+	/// setting it to `set` when given: the least depth it counts before it
+	/// calls a block final, whatever its operator publishes
+	/// ([`super::chain::anchor_floor_of`]). Unset, it is the chain's own: one
+	/// block on the main chain, none on a test chain. A user's floor only
+	/// deepens that, up to [`super::chain::ANCHOR_FLOOR_MOST`]; `Some(0)`
+	/// goes back to the chain's own. A wallet at a deeper floor than its
+	/// operator's depth calls a round final later than the operator does,
+	/// and hands over what it signs once a round is final that much later.
+	pub fn anchor_depth_floor(&mut self, set: Option<u64>) -> Result<Value, Error> {
+		let chain_name = self.store.meta("chain_name")?.unwrap_or_else(|| super::chain::MAIN_CHAIN.into());
+		if let Some(blocks) = set {
+			if blocks > super::chain::ANCHOR_FLOOR_MOST {
+				return Err(Error::Refused(format!("a floor of {} Bitcoin blocks under the anchor depth: at most {}", blocks,
+					super::chain::ANCHOR_FLOOR_MOST)));
+			}
+			match blocks {
+				0 => self.store.delete_meta(ANCHOR_FLOOR_META)?,
+				b => self.store.set_meta(ANCHOR_FLOOR_META, &b.to_string())?,
+			}
+			self.chain.set_anchor_floor(super::chain::anchor_floor_of(&chain_name, Some(blocks)));
+		}
+		let user = self.store.meta(ANCHOR_FLOOR_META)?.and_then(|d| d.parse::<u64>().ok());
+		Ok(json!({"anchor_depth_floor": self.chain.anchor_floor(), "set": user,
+			"chain_floor": super::chain::anchor_floor_of(&chain_name, None), "anchor_depth": self.chain.anchor_depth()}))
+	}
+
 	/// Judges finality from now on as the operator does, by the anchor depth
 	/// its `info` publishes ([`ChainSource::follow_anchor_depth`]), and keeps
-	/// it for the next time the wallet opens.
+	/// it for the next time the wallet opens. The depth counted is never
+	/// under the wallet's own floor ([`Self::anchor_depth_floor`]), whatever
+	/// is published or kept.
 	fn follow_anchor_depth(&self, info: &Value) -> Result<(), Error> {
 		let published = info["finality"]["anchor_depth"].as_u64();
 		self.chain.follow_anchor_depth(published);
@@ -4497,8 +4536,10 @@ impl Wallet {
 			"chain": self.store.meta("chain_name")?,
 			"operator": self.operator.to_string(),
 			// The Bitcoin blocks that must bury a certified block's anchor for
-			// the wallet to call a coin in it final: the operator's.
+			// the wallet to call a coin in it final: the operator's, or the
+			// wallet's own floor where that is deeper.
 			"anchor_depth": self.chain.anchor_depth(),
+			"anchor_depth_floor": self.chain.anchor_floor(),
 			"mailbox_key": self.keys.mailbox()?.x_only_public_key().0.to_string(),
 			// Where every coin of a supervised asset lands, and stays frozen
 			// while its issuer freezes the holder.
@@ -5356,6 +5397,72 @@ mod tests {
 			let w = open(name, 1);
 			assert!(!w.refuses_sweep() && !w.accept_policy(now).refuse_sweep, "{} accepts both kinds", name);
 		}
+	}
+
+	/// A wallet on the main chain counts at least one Bitcoin block on a
+	/// block's anchor, whatever depth its operator published when it was
+	/// made or publishes now, 0 included; a wallet on a test chain follows
+	/// its operator's 0, as every test operator runs. The user's own floor
+	/// deepens either, is kept across openings, and is never a way under the
+	/// main chain's block.
+	#[test]
+	fn a_main_chain_wallet_keeps_its_own_floor_under_the_operators_anchor_depth() {
+		const A: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let store = |name: &str, coin_type: u32, published: &str| {
+			let s = Store::open_connection(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+			let cfg = Config::spec_delays("https://example.org/arca", "http://127.0.0.1:1/");
+			let pins = Pins { genesis: "00".repeat(32), chain_name: name.into(), operator: key(7).x_only_public_key().0.to_string(),
+				keepers: json!({"keys": [], "required": 0}).to_string(), tip_height: 1, tip_hash: "00".repeat(32), anchor_depth: published.into() };
+			Wallet::write_pins(&s, &cfg, pins).unwrap();
+			s.set_meta("mailbox_key", &Keys::new(A, 0, coin_type).unwrap().mailbox().unwrap().x_only_public_key().0.to_string()).unwrap();
+			s
+		};
+		// The main chain: the operator's 0, kept from its info or published
+		// none at all, is counted as 1.
+		for published in ["0", ""] {
+			let main = Wallet::open_in(store("sequentia", 0, published), A, None).unwrap();
+			assert_eq!((main.chain.anchor_floor(), main.chain.anchor_depth()), (1, 1), "published {:?}", published);
+			main.follow_anchor_depth(&json!({"finality": {"anchor_depth": 0}})).unwrap();
+			assert_eq!(main.chain.anchor_depth(), 1, "an info that publishes 0 lowers nothing");
+			main.follow_anchor_depth(&json!({})).unwrap();
+			assert_eq!(main.chain.anchor_depth(), 1, "nor one that publishes none");
+			main.follow_anchor_depth(&json!({"finality": {"anchor_depth": 3}})).unwrap();
+			assert_eq!(main.chain.anchor_depth(), 3, "a deeper depth is followed");
+			assert_eq!(main.store.meta(ANCHOR_DEPTH_META).unwrap().as_deref(), Some("3"), "what the operator published is kept as it was");
+			main.follow_anchor_depth(&json!({"finality": {"anchor_depth": 0}})).unwrap();
+			assert_eq!(main.chain.anchor_depth(), 1);
+		}
+		// A deeper depth the operator published is followed from the start.
+		assert_eq!(Wallet::open_in(store("sequentia", 0, "4"), A, None).unwrap().chain.anchor_depth(), 4);
+
+		// A test chain: the operator's 0 is followed, as before.
+		for name in ["elementsregtest", "test"] {
+			let w = Wallet::open_in(store(name, 1, "0"), A, None).unwrap();
+			assert_eq!((w.chain.anchor_floor(), w.chain.anchor_depth()), (0, 0), "{}", name);
+			w.follow_anchor_depth(&json!({"finality": {"anchor_depth": 2}})).unwrap();
+			assert_eq!(w.chain.anchor_depth(), 2);
+			w.follow_anchor_depth(&json!({"finality": {"anchor_depth": 0}})).unwrap();
+			assert_eq!(w.chain.anchor_depth(), 0, "{}: no floor of its own", name);
+		}
+
+		// The user's floor: deeper on either chain, kept in the store, and
+		// never under the main chain's own.
+		let mut w = Wallet::open_in(store("elementsregtest", 1, "0"), A, None).unwrap();
+		assert_eq!(w.anchor_depth_floor(None).unwrap(), json!({"anchor_depth_floor": 0, "set": null, "chain_floor": 0, "anchor_depth": 0}));
+		assert_eq!(w.anchor_depth_floor(Some(2)).unwrap(), json!({"anchor_depth_floor": 2, "set": 2, "chain_floor": 0, "anchor_depth": 2}));
+		w.follow_anchor_depth(&json!({"finality": {"anchor_depth": 0}})).unwrap();
+		assert_eq!(w.chain.anchor_depth(), 2);
+		assert!(w.anchor_depth_floor(Some(super::super::chain::ANCHOR_FLOOR_MOST + 1)).is_err());
+		assert_eq!(w.chain.anchor_floor(), 2, "a refused floor changes nothing");
+		assert_eq!(w.anchor_depth_floor(Some(0)).unwrap()["anchor_depth_floor"], 0, "0 goes back to the chain's own");
+		assert_eq!(w.store.meta(ANCHOR_FLOOR_META).unwrap(), None);
+
+		let s = store("sequentia", 0, "0");
+		s.set_meta(ANCHOR_FLOOR_META, "6").unwrap();
+		let mut main = Wallet::open_in(s, A, None).unwrap();
+		assert_eq!((main.chain.anchor_floor(), main.chain.anchor_depth()), (6, 6), "the floor kept in the store is read at opening");
+		assert_eq!(main.anchor_depth_floor(Some(0)).unwrap(),
+			json!({"anchor_depth_floor": 1, "set": null, "chain_floor": 1, "anchor_depth": 1}), "back to the main chain's own block, not to 0");
 	}
 
 	/// The pins are written all or none: a join that fails part way leaves a

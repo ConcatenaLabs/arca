@@ -1116,9 +1116,21 @@ impl Wallet {
 	/// Hands the operator the preimage of a payment into its tree: it decides
 	/// a payment held inside the operator, and the operator serves it from
 	/// then on.
+	///
+	/// Never the preimage of a payment the wallet receives under a hash of
+	/// its own making: that preimage is the wallet's alone until it claims,
+	/// and it leaves the wallet only with the claim of the leaf it holds
+	/// ([`Self::claim_received`]), in the request that asks the operator's
+	/// co-signature of that leaf, and only while the leaf could still be
+	/// taken home should the co-signature not come. Handed over alone, it
+	/// would let the operator settle the payment with no leaf of the
+	/// wallet's to show for it, or with one whose refund is already open.
 	pub fn lightning_post_preimage(&self, hash: &str, preimage: &[u8; 32]) -> Result<Value, Error> {
 		if hex(&arca_covenant::script::sha256(preimage)) != hash {
 			return Err(Error::Refused(format!("the preimage does not open hash {}", hash)));
+		}
+		if let Some(why) = own_preimage_kept(self.receives()?.get(hash)) {
+			return Err(Error::Refused(why));
 		}
 		self.server.post("lightning_preimage", &json!({"payment_hash": hash, "preimage": hex(preimage)}))
 	}
@@ -1332,6 +1344,21 @@ impl Wallet {
 		let block = info["lightning"]["receive"]["block_seconds"].as_u64().unwrap_or(60).max(1);
 		let (home_at, margin) = self.receive_home(&coin, &a.bases, refund_from, block)?;
 		let given = rec["hash_given"] == true;
+		// A leaf whose entry or own output is on the chain is spent there and
+		// nowhere else: the operator co-signs no spend of it, so a preimage
+		// handed over for it would buy no co-signature, and only tell the
+		// operator how to settle the payment. It is kept, and the leaf goes
+		// home by its claim at once, which is the one place its preimage is
+		// then shown.
+		if !handed && !(given && rec["preimage"].is_null()) && self.received_on_chain(&coin)? {
+			rec["state"] = json!("claiming");
+			rec["home_at"] = json!(home_at.min(now));
+			rec["margin"] = json!(margin);
+			rec["kept"] = json!("the leaf is on the chain, where the operator co-signs no spend of it: the preimage is not handed over, \
+				and sync takes the leaf home by its claim");
+			self.set_receive(hash, rec.clone())?;
+			return Ok(json!({"payment_hash": hash, "state": "claiming", "note": rec["kept"], "home_at": rec["home_at"]}));
+		}
 		// A hash the wallet did not make: its preimage comes from elsewhere,
 		// and until it has it the leaf is held as it is. That preimage is no
 		// secret of the wallet's, whose payer may have it already, so it is
@@ -1399,6 +1426,14 @@ impl Wallet {
 		rec["leaf"] = answer["outputs"][0].clone();
 		self.set_receive(hash, rec)?;
 		Ok(json!({"payment_hash": hash, "state": "received", "transfer": answer}))
+	}
+
+	/// Whether the received leaf `coin` is on the chain already, as the
+	/// wallet's own node shows it: its own output or the entry that pays it,
+	/// unspent. From then the operator co-signs no spend of it
+	/// ([`Self::claim_received`]).
+	fn received_on_chain(&self, coin: &arca_covenant::ValidCoin) -> Result<bool, Error> {
+		Ok(self.chain.locate(&received_spots(coin))?.iter().any(Option::is_some))
 	}
 
 	/// The transfer that claimed the leaf received under `hash`, and the leaf
@@ -1520,6 +1555,30 @@ impl Wallet {
 	}
 }
 
+/// Why the preimage of the receive `rec` (the wallet's own record of a
+/// payment it receives, if it has one under the hash) is not handed to the
+/// operator alone: the wallet made it. `None` for a hash the wallet did not
+/// make, whose preimage is no secret of its own, and for a payment that is
+/// not the wallet's to receive ([`Wallet::lightning_post_preimage`]).
+fn own_preimage_kept(rec: Option<&Value>) -> Option<String> {
+	let rec = rec.filter(|r| r["hash_given"] != true)?;
+	Some(format!("the wallet made the preimage of this payment itself (it is {}): it is handed to the operator only with the claim of \
+		the leaf the wallet holds for it, which asks the operator's co-signature in the same request, never alone",
+		rec["state"].as_str().unwrap_or("asked for")))
+}
+
+/// The outputs that put the received leaf `coin` on the chain: its own, and
+/// the entry in front of it, which only its own leaf can spend.
+fn received_spots(coin: &arca_covenant::ValidCoin) -> Vec<elements::TxOut> {
+	let mut spots = vec![coin.output().txout()];
+	match &coin.origin {
+		arca_covenant::ValidOrigin::Leaf { valid, .. } => spots.push(valid.branch.entry_output().txout()),
+		arca_covenant::ValidOrigin::Accumulator { valid, .. } => spots.push(valid.entry_output().txout()),
+		_ => {},
+	}
+	spots
+}
+
 /// The id of the participation the operator records for the leaf of the
 /// payment received under `hash`: `SHA256("Arca/lightning-receive" ‖ hash)`.
 pub fn receive_participation_id(hash: &[u8; 32]) -> [u8; 32] {
@@ -1611,6 +1670,7 @@ impl ExplicitOutputOf {
 #[cfg(test)]
 mod test {
 	use super::*;
+	use elements::hashes::Hash as _;
 
 	#[test]
 	fn an_operators_lock_durations_for_a_payment_are_bounded() {
@@ -1631,6 +1691,66 @@ mod test {
 			let e = send_owner_delay(units(u), units(338)).unwrap_err().to_string();
 			assert!(e.contains("nothing is signed"), "{}", e);
 		}
+	}
+
+	/// The preimage of a payment the wallet receives under a hash of its own
+	/// making leaves the wallet only with the claim of its leaf: posted
+	/// alone, it is refused before anything reaches the operator, at every
+	/// stage of the receive. A hash the wallet did not make, and a payment
+	/// that is not the wallet's to receive, are posted as before.
+	#[test]
+	fn a_preimage_the_wallet_made_is_never_handed_to_the_operator_alone() {
+		let _serial = super::super::chain::gap_serial();
+		for state in ["requested", "waiting", "issuing", "claiming", "received", "failed"] {
+			let own = json!({"state": state, "nonce": "11".repeat(32)});
+			let why = own_preimage_kept(Some(&own)).expect("the wallet's own preimage is kept");
+			assert!(why.contains("only with the claim") && why.contains(state), "{}", why);
+			let own = json!({"state": state, "hash_given": false});
+			assert!(own_preimage_kept(Some(&own)).is_some());
+		}
+		assert_eq!(own_preimage_kept(Some(&json!({"state": "issuing", "hash_given": true}))), None, "a hash the wallet did not make");
+		assert_eq!(own_preimage_kept(None), None, "a payment that is not the wallet's to receive");
+
+		// Through the wallet: refused with nothing sent (the operator here is
+		// unreachable, and is never asked).
+		let genesis = elements::BlockHash::from_byte_array([3; 32]);
+		let f = super::super::tower::tests::leaf_fixture(genesis);
+		let w = super::super::tower::tests::tower_wallet("http://127.0.0.1:1/", genesis, f.operator.x_only_public_key().0);
+		let pre = [0x5a; 32];
+		let hash = hex(&arca_covenant::script::sha256(&pre));
+		w.set_receive(&hash, json!({"state": "issuing", "nonce": "22".repeat(32), "asset": "00", "amount": "1000"})).unwrap();
+		let e = w.lightning_post_preimage(&hash, &pre).unwrap_err();
+		assert!(matches!(&e, Error::Refused(m) if m.contains("made the preimage")), "{:?}", e);
+		assert!(matches!(w.lightning_post_preimage(&hash, &[1; 32]).unwrap_err(), Error::Refused(m) if m.contains("does not open")));
+		// The same payment under a hash handed to the wallet: sent on, and
+		// only the unreachable operator stops it.
+		w.set_receive(&hash, json!({"state": "issuing", "hash_given": true, "nonce": "22".repeat(32)})).unwrap();
+		assert!(!matches!(w.lightning_post_preimage(&hash, &pre).unwrap_err(), Error::Refused(_)));
+		// And a payment the wallet does not receive.
+		let other = [0x6b; 32];
+		assert!(!matches!(w.lightning_post_preimage(&hex(&arca_covenant::script::sha256(&other)), &other).unwrap_err(), Error::Refused(_)));
+	}
+
+	/// What puts a received leaf on the chain, where the operator co-signs no
+	/// spend of it and the wallet keeps its preimage for the claim there:
+	/// the leaf's own output and the entry in front of it, and nothing above
+	/// them, which other leaves of the batch share.
+	#[test]
+	fn a_received_leaf_is_on_the_chain_by_its_entry_or_its_own_output() {
+		use arca_covenant::{Chain, WalletPolicy};
+		let genesis = elements::BlockHash::from_byte_array([3; 32]);
+		let f = super::super::tower::tests::leaf_fixture(genesis);
+		let now = MedianTime::from_consensus(1_800_000_000 + 28 * 86_400 - super::super::tower::DEPOSIT_LEAD).unwrap();
+		let policy = WalletPolicy { horizon: 0, ..WalletPolicy::new(Chain::new(genesis), f.operator.x_only_public_key().0, now) };
+		let coin = f.record.resolve(std::slice::from_ref(&f.round), &policy).unwrap();
+		let spots = received_spots(&coin);
+		let arca_covenant::ValidOrigin::Leaf { valid, .. } = &coin.origin else { panic!("a batch leaf") };
+		assert_eq!(spots, vec![coin.output().txout(), valid.branch.entry_output().txout()]);
+		assert_ne!(spots[0].script_pubkey, spots[1].script_pubkey);
+		for node in &valid.branch.nodes {
+			assert!(!spots.contains(&node.output().txout()), "a node above the entry is shared with other leaves");
+		}
+		assert!(!f.round.output.iter().any(|o| spots.contains(o)), "nothing of the round itself");
 	}
 
 	#[test]
