@@ -4,7 +4,7 @@ use std::sync::{Arc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use ark::rounds::RoundEvent;
+use ark::rounds::{RoundAttempt, RoundEvent};
 use futures::{FutureExt, StreamExt};
 use log::{info, trace, warn};
 #[cfg(not(feature = "wasm-web"))]
@@ -81,6 +81,9 @@ struct DaemonProcess {
 
 	/// Cached [crate::Config::daemon_manual_sync].
 	manual_sync: bool,
+
+	/// Cached [crate::Config::daemon_maintenance_refresh].
+	maintenance_refresh: bool,
 }
 
 impl DaemonProcess {
@@ -93,6 +96,7 @@ impl DaemonProcess {
 			shutdown,
 			sync_interval: Duration::from_secs(wallet.config().daemon_sync_interval_secs),
 			manual_sync: wallet.config().daemon_manual_sync,
+			maintenance_refresh: wallet.config().daemon_maintenance_refresh,
 			wallet: Arc::downgrade(&wallet.inner),
 		}
 	}
@@ -149,19 +153,28 @@ impl DaemonProcess {
 		}
 	}
 
+	/// The round attempt the daemon joins by itself to refresh the VTXOs that
+	/// are due, if `event` starts one: a round's first attempt, and only while
+	/// [crate::Config::daemon_maintenance_refresh] leaves the refreshes to the
+	/// daemon. With it off no event makes the daemon join a round.
+	fn maintenance_attempt<'a>(&self, event: &'a RoundEvent) -> Option<&'a RoundAttempt> {
+		match event {
+			RoundEvent::Attempt(attempt) if self.maintenance_refresh && attempt.attempt_seq == 0 => {
+				Some(attempt)
+			},
+			_ => None,
+		}
+	}
+
 	async fn handle_round_event(&self, wallet: &Wallet, event: &RoundEvent) -> anyhow::Result<()> {
 		// Do a refresh if you need to
-		match &event {
-			&RoundEvent::Attempt(attempt) => {
-				if attempt.attempt_seq == 0 {
-					if let Err(err) = wallet.join_round_for_maintenance_refresh(attempt).await {
-						warn!("Failed to join round for maintenance refresh: {:#}", err);
-					}
-				};
-			},
-			_ => {},
-		};
+		if let Some(attempt) = self.maintenance_attempt(event) {
+			if let Err(err) = wallet.join_round_for_maintenance_refresh(attempt).await {
+				warn!("Failed to join round for maintenance refresh: {:#}", err);
+			}
+		}
 
+		// The rounds the wallet joined are carried forward whoever joined them.
 		wallet.progress_pending_rounds(Some(event)).await
 	}
 
@@ -483,5 +496,152 @@ where
 				bark_runtime::sleep(Duration::from_secs(1)).await;
 			},
 		}
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use ark::{Vtxo, VtxoPolicy, VtxoRequest};
+	use ark::attestations::Challenge;
+	use ark::rounds::{RoundFailed, RoundSeq};
+	use ark::test_util::dummy::{DummyTestVtxoSpec, DUMMY_USER_KEY};
+	use ark::vtxo::Full;
+	use bitcoin::Amount;
+	use bitcoin_ext::BlockHeight;
+
+	use crate::Config;
+	use crate::persist::adaptor::StorageAdaptorWrapper;
+	use crate::round::RoundParticipation;
+	use crate::vtxo::{VtxoState, VtxoStateKind};
+
+	use super::*;
+
+	/// The chain tip every test wallet sits at.
+	const TIP: BlockHeight = 1_000;
+
+	async fn wallet(configure: impl FnOnce(&mut Config)) -> Wallet {
+		Wallet::new_for_test_with(
+			Arc::new(StorageAdaptorWrapper::new_memory()), TIP, configure,
+		).await
+	}
+
+	fn daemon(wallet: &Wallet) -> DaemonProcess {
+		DaemonProcess::new(CancellationToken::new(), wallet)
+	}
+
+	fn attempt(attempt_seq: usize) -> RoundEvent {
+		RoundEvent::Attempt(RoundAttempt {
+			round_seq: RoundSeq::new(7),
+			attempt_seq,
+			challenge: Challenge::new([0; 32]),
+		})
+	}
+
+	fn failed() -> RoundEvent {
+		RoundEvent::Failed(RoundFailed { round_seq: RoundSeq::new(7) })
+	}
+
+	/// A vtxo of `sats` expiring at `expiry_height`.
+	fn vtxo(sats: u64, expiry_height: BlockHeight) -> Vtxo<Full> {
+		let fee = Amount::from_sat(330);
+		DummyTestVtxoSpec {
+			amount: Amount::from_sat(sats) + fee,
+			fee,
+			expiry_height,
+			..Default::default()
+		}.build().1
+	}
+
+	async fn state_kind(wallet: &Wallet, vtxo: &Vtxo<Full>) -> VtxoStateKind {
+		wallet.inner.db.get_wallet_vtxo(vtxo.id()).await.unwrap().unwrap().state.kind()
+	}
+
+	#[tokio::test]
+	async fn the_daemon_joins_a_rounds_first_attempt_to_refresh_by_default() {
+		let wallet = wallet(|_| {}).await;
+		let daemon = daemon(&wallet);
+		assert!(daemon.maintenance_refresh);
+
+		let first = attempt(0);
+		let joined = daemon.maintenance_attempt(&first).expect("a round's first attempt is joined");
+		assert_eq!(joined.attempt_seq, 0);
+		// Only the first attempt of a round, and no other event.
+		assert!(daemon.maintenance_attempt(&attempt(1)).is_none());
+		assert!(daemon.maintenance_attempt(&attempt(2)).is_none());
+		assert!(daemon.maintenance_attempt(&failed()).is_none());
+	}
+
+	#[tokio::test]
+	async fn a_daemon_told_not_to_refresh_joins_no_round() {
+		let wallet = wallet(|c| c.daemon_maintenance_refresh = false).await;
+		let daemon = daemon(&wallet);
+		assert!(!daemon.maintenance_refresh);
+
+		for event in [attempt(0), attempt(1), attempt(2), failed()] {
+			assert!(daemon.maintenance_attempt(&event).is_none(),
+				"no event makes this daemon join a round: {}", event.kind());
+		}
+
+		// Only the refreshes are off: the daemon still runs its sync, mailbox, round
+		// events and exit loops, which is where Lightning receives are claimed.
+		assert!(!daemon.manual_sync);
+	}
+
+	/// A coin that is due stays as it is when a round starts: the daemon joins nothing
+	/// for it, derives no key for a new coin and records no movement.
+	#[tokio::test]
+	async fn a_daemon_told_not_to_refresh_leaves_a_due_coin_alone() {
+		let wallet = wallet(|c| c.daemon_maintenance_refresh = false).await;
+		let daemon = daemon(&wallet);
+		// Regtest refreshes a coin within 12 blocks of its expiry.
+		let due = vtxo(50_000, TIP + 5);
+		wallet.store_vtxos([&due], &VtxoState::Spendable).await.unwrap();
+		assert_eq!(
+			wallet.get_vtxos_to_refresh().await.unwrap().iter().map(|v| v.id()).collect::<Vec<_>>(),
+			vec![due.id()],
+			"the coin is due for a refresh",
+		);
+
+		for event in [attempt(0), attempt(1), failed()] {
+			daemon.handle_round_event(&wallet, &event).await.unwrap();
+		}
+
+		assert_eq!(state_kind(&wallet, &due).await, VtxoStateKind::Spendable);
+		assert!(wallet.pending_round_states().await.unwrap().is_empty());
+		assert_eq!(wallet.inner.db.get_last_vtxo_key_index().await.unwrap(), None);
+		assert!(wallet.history().await.unwrap().is_empty());
+	}
+
+	/// A round the caller joined is still carried forward: only the daemon's own joining
+	/// is off. Here the attempt cannot start, the wallet having no server, so carrying
+	/// it forward ends it and gives its coin back.
+	#[tokio::test]
+	async fn a_daemon_told_not_to_refresh_still_carries_the_callers_rounds_forward() {
+		let wallet = wallet(|c| c.daemon_maintenance_refresh = false).await;
+		let daemon = daemon(&wallet);
+		let coin = vtxo(50_000, TIP + 500);
+		wallet.store_vtxos([&coin], &VtxoState::Spendable).await.unwrap();
+
+		let participation = RoundParticipation {
+			inputs: vec![coin.clone()],
+			outputs: vec![VtxoRequest {
+				amount: coin.amount(),
+				policy: VtxoPolicy::new_pubkey(DUMMY_USER_KEY.public_key()),
+			}],
+			unblinded_mailbox_id: None,
+		};
+		// The caller's own join; dropping the state gives up its lock.
+		drop(wallet.join_next_round(participation, None).await.unwrap());
+		assert_eq!(wallet.pending_round_states().await.unwrap().len(), 1);
+		assert_eq!(state_kind(&wallet, &coin).await, VtxoStateKind::Locked);
+
+		// An event that starts nothing leaves the round waiting.
+		daemon.handle_round_event(&wallet, &failed()).await.unwrap();
+		assert_eq!(wallet.pending_round_states().await.unwrap().len(), 1);
+
+		daemon.handle_round_event(&wallet, &attempt(0)).await.unwrap();
+		assert!(wallet.pending_round_states().await.unwrap().is_empty(),
+			"the round the caller joined was taken to its end");
+		assert_eq!(state_kind(&wallet, &coin).await, VtxoStateKind::Spendable);
 	}
 }

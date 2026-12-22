@@ -35,6 +35,8 @@ use bark::persist::BarkPersister;
 use bark::vtxo::VtxoStateKind;
 use bark::{OpenWalletArgs, Wallet};
 
+use crate::fee_limit::{refusal_of, within, FeeLimit};
+
 /// The blocks before a coin's expiry from which default mode takes it out of an
 /// ark that refuses it or cannot be reached: a day, one block per level of the
 /// coin's exit with room for fees to rise.
@@ -135,7 +137,8 @@ pub async fn funding_transactions(wallet: &Wallet) -> anyhow::Result<Vec<bitcoin
 }
 
 /// Notes whether the server last refused this wallet: `refresh` and
-/// `schedule_refreshes` call it with their outcome.
+/// `schedule_refreshes` call it with their outcome, unless it was the caller's
+/// own fee limit that refused.
 pub fn note_server(wallet: &Wallet, refused: bool) {
 	let mut g = REFUSED.lock().unwrap();
 	let s = g.get_or_insert_with(HashSet::new);
@@ -345,9 +348,16 @@ async fn address_arg(wallet: &Wallet, net: Network, args: &Value) -> anyhow::Res
 /// is at the address after a Bitcoin block, in the wallet's one BTC figure, and a wallet
 /// that boards by itself boards it again in coins the server takes.
 ///
-/// -> one entry per coin: `{ vtxo, amount, txid }` when it left, `{ vtxo, amount, error }`
-/// when the server refused it (it is tried again at the next call).
-pub async fn offboard_oversized(wallet: &Wallet) -> anyhow::Result<Vec<Value>> {
+/// The server names its largest coin and its offboard fee both, so a server could send
+/// every coin this way at a fee of its choosing. With `limit`, each offboard is priced
+/// first ([Wallet::price_offboard_vtxos]) and made only when the limit allows its fee on
+/// the coin's amount: one over it is not made, and says so in its entry. The rest of the
+/// call goes on: the coin stays where it was and is tried again at the next call.
+///
+/// -> one entry per coin: `{ vtxo, amount, fee, txid }` when it left, `{ vtxo, amount, error }`
+/// when it did not (it is tried again at the next call), with `refused` (the
+/// [FeeRefusal]'s figures) when it was the limit that refused it.
+pub async fn offboard_oversized(wallet: &Wallet, limit: Option<&FeeLimit>) -> anyhow::Result<Vec<Value>> {
 	let over = wallet.oversized_vtxos_due().await?;
 	if over.is_empty() {
 		return Ok(vec![]);
@@ -357,20 +367,39 @@ pub async fn offboard_oversized(wallet: &Wallet) -> anyhow::Result<Vec<Value>> {
 	let mut out = Vec::with_capacity(over.len());
 	for v in over {
 		let (id, amount) = (v.id(), v.amount());
-		match wallet.offboard_vtxos([id], address.clone()).await {
-			Ok(txid) => {
+		let left = async {
+			let priced = wallet.price_offboard_vtxos([id], address.clone()).await?;
+			let fee = priced.cost().fee;
+			let txid = within(limit, priced, |priced| wallet.offboard_priced(priced)).await?;
+			let fee = fee.context("offboard fee was not priced")?;
+			anyhow::Ok((txid, fee))
+		}.await;
+		match left {
+			Ok((txid, fee)) => {
 				log::info!("{} ({}) is above the server's largest coin: offboarded to {} in {}",
 					id, amount, address, txid);
-				out.push(json!({ "vtxo": id.to_string(), "amount": sat(amount), "txid": txid.to_string() }));
+				out.push(json!({
+					"vtxo": id.to_string(), "amount": sat(amount), "fee": sat(fee), "txid": txid.to_string(),
+				}));
 			},
 			Err(e) => {
 				log::warn!("{} ({}) is above the server's largest coin; its offboard was refused: {:#}",
 					id, amount, e);
-				out.push(json!({ "vtxo": id.to_string(), "amount": sat(amount), "error": format!("{:#}", e) }));
+				out.push(offboard_refused(id, amount, &e));
 			},
 		}
 	}
 	Ok(out)
+}
+
+/// The entry of a coin whose offboard was not made: why in words, and the figures when
+/// it was the caller's fee limit that refused it.
+fn offboard_refused(id: VtxoId, amount: Amount, e: &anyhow::Error) -> Value {
+	let mut entry = json!({ "vtxo": id.to_string(), "amount": sat(amount), "error": format!("{:#}", e) });
+	if let Some(refused) = refusal_of(e) {
+		entry["refused"] = refused;
+	}
+	entry
 }
 
 /// Runs one exit command.
@@ -517,6 +546,32 @@ pub async fn run(wallet: &Wallet, cmd: &str, args: &Value) -> anyhow::Result<Val
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	#[test]
+	fn an_offboard_the_fee_limit_refused_says_so_in_its_entry() {
+		use crate::fee_limit::{Charge, Cost};
+		let id = VtxoId::from_str(&format!("{}:0", "07".repeat(32))).unwrap();
+		let amount = Amount::from_sat(20_000_000);
+		let limit = FeeLimit::new(100, Amount::from_sat(1_000), Amount::from_sat(100_000)).unwrap();
+		let refusal = limit.allow(&Cost {
+			what: Charge::Offboard, vtxos: vec![id], amount, fee: Some(Amount::from_sat(19_000_000)), height: None,
+		}).unwrap_err();
+
+		let entry = offboard_refused(id, amount, &refusal.clone().into());
+		assert_eq!(entry["vtxo"], id.to_string());
+		assert_eq!(entry["amount"], "20000000");
+		assert_eq!(entry["error"], refusal.to_string());
+		assert_eq!(entry["refused"], refusal.json());
+		assert_eq!(entry["refused"]["what"], "offboard");
+		assert_eq!(entry["refused"]["fee"], "19000000");
+		assert_eq!(entry["refused"]["ceiling"], "100000");
+		assert!(entry.get("txid").is_none());
+
+		// The server's own refusal, or any other failure, carries no figures.
+		let entry = offboard_refused(id, amount, &anyhow!("offboard fee leaves dust"));
+		assert_eq!(entry["error"], "offboard fee leaves dust");
+		assert!(entry.get("refused").is_none());
+	}
 
 	#[test]
 	fn worth_needs_more_than_the_cost() {

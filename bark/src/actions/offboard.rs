@@ -887,6 +887,61 @@ impl WalletAction for Offboard {
 	}
 }
 
+/// Quotes and validates a whole-coin offboard without locking or signing.
+///
+/// Structural errors (missing server, too many inputs, duplicate inputs) fail immediately.
+/// Fee calculation overflow (`fee = None`) and dust-leaving fees (`fee = Some(fee)`) are
+/// returned in the [`Result`] alongside the calculated fee so callers enforcing a fee
+/// ceiling can emit a structured fee-policy refusal before spendability validation fails.
+pub(crate) async fn price_whole_offboard(
+	wallet: &Wallet,
+	destination: bitcoin::Address,
+	vtxos: Vec<WalletVtxo>,
+) -> anyhow::Result<(Option<Amount>, Result<Offboard, String>)> {
+	let (srv, ark) = wallet.require_server().await?;
+	if vtxos.len() > srv.ark_info().await.max_offboard_inputs {
+		bail!(
+			"max inputs for offboard is {}, {} were provided",
+			srv.ark_info().await.max_offboard_inputs, vtxos.len(),
+		);
+	}
+	let input_vtxo_ids: Vec<VtxoId> = vtxos.iter().map(|v| v.id()).collect();
+	let unique = input_vtxo_ids.iter().collect::<HashSet<_>>();
+	if input_vtxo_ids.len() != unique.len() {
+		bail!("offboard inputs must not contain duplicates");
+	}
+
+	let offboard_feerate = srv.offboard_feerate().await?;
+	let tip = wallet.inner.chain.tip().await?;
+	let destination_spk = destination.script_pubkey();
+	let dust = destination_spk.minimal_non_dust();
+	let vtxos_amount = vtxos.iter().map(|v| v.amount()).sum::<Amount>();
+	let fee = ark.fees.offboard.calculate(
+		&destination_spk, vtxos_amount, offboard_feerate,
+		vtxos.iter().map(|v| VtxoFeeInfo::from_vtxo_and_tip(v, tip)),
+	);
+	let Some(fee) = fee else {
+		return Ok((None, Err("error calculating offboard fee".to_owned())));
+	};
+	let net_amount = match fees::validate_and_subtract_fee_min_dust(vtxos_amount, fee, dust) {
+		Ok(net) => net,
+		Err(e) => return Ok((Some(fee), Err(format!("offboard fee leaves dust: {e:#}")))),
+	};
+	let id = {
+		let bytes: [u8; 16] = rand::random();
+		bytes.as_hex().to_string()
+	};
+	Ok((Some(fee), Ok(Offboard {
+		id,
+		kind: OffboardKind::OffboardWhole { input_vtxo_ids },
+		destination: destination.into_unchecked(),
+		onchain_output_amount: net_amount,
+		committed_fee: fee,
+		committed_fee_rate: offboard_feerate,
+		progress: Progress::Start,
+	})))
+}
+
 /// Build a fresh [`Offboard`] in [`Progress::Start`]: pick inputs (for
 /// `SendOnchain`), derive the offboard key (for `SendOnchain`), validate fee/dust
 /// constraints, and lock the inputs under the new action id.
