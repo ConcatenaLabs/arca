@@ -96,10 +96,86 @@ fn btc_address(wallet_net: Network, s: &str) -> anyhow::Result<bitcoin::Address>
 	a.require_network(wallet_net).context("the address is for another Bitcoin network")
 }
 
-/// The longest lock, in blocks, a Lightning payment out of the ark can take:
-/// the server pays with at most its HTLC-send delta less its own margin.
-fn max_route_delay(info: &bark::ark::ArkInfo) -> u32 {
-	(info.htlc_send_expiry_delta as u32).saturating_sub(info.htlc_expiry_delta as u32)
+/// The longest a Lightning route out of the ark may take, in blocks: the server
+/// pays with at most its HTLC-send delta less its own margin.
+///
+/// The lock on the wallet's own Ark HTLC coins is `htlc_send_expiry_delta`.
+fn max_route_delay(htlc_send_expiry_delta: u16, htlc_expiry_delta: u16) -> u32 {
+	(htlc_send_expiry_delta as u32).saturating_sub(htlc_expiry_delta as u32)
+}
+
+/// The lock fields `info` and `pay_fee` both answer.
+///
+/// `htlc_send_expiry_delta` is how long the wallet's own Ark HTLC coins stay
+/// locked. `htlc_expiry_delta` is the server's margin under that lock.
+/// `max_route_delay` stays, for callers that already read it.
+fn lightning_lock_fields(htlc_send_expiry_delta: u16, htlc_expiry_delta: u16) -> serde_json::Map<String, Value> {
+	let mut locks = serde_json::Map::new();
+	locks.insert("htlc_send_expiry_delta".to_owned(), json!(htlc_send_expiry_delta));
+	locks.insert("htlc_expiry_delta".to_owned(), json!(htlc_expiry_delta));
+	locks.insert(
+		"max_route_delay".to_owned(),
+		json!(max_route_delay(htlc_send_expiry_delta, htlc_expiry_delta)),
+	);
+	locks
+}
+
+/// `body` plus the lock fields [`lightning_lock_fields`] names. `info` and
+/// `pay_fee` answer through this, so those fields have one definition.
+fn with_lightning_locks(body: Value, htlc_send_expiry_delta: u16, htlc_expiry_delta: u16) -> Value {
+	let Value::Object(mut map) = body else { return body };
+	map.extend(lightning_lock_fields(htlc_send_expiry_delta, htlc_expiry_delta));
+	Value::Object(map)
+}
+
+/// A positive whole number of blocks, from a JSON number or a digit string.
+/// Zero, a fraction, a negative and anything else are not one.
+fn positive_block_count(v: &Value) -> Option<u64> {
+	match v {
+		Value::Number(n) => n.as_u64().filter(|n| *n > 0),
+		Value::String(s) => {
+			let t = s.trim();
+			if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+				return None;
+			}
+			t.parse::<u64>().ok().filter(|n| *n > 0)
+		},
+		_ => None,
+	}
+}
+
+/// `max_send_expiry` when the caller set one.
+///
+/// Absent is no cap. Present must be a positive whole number of blocks.
+fn max_send_expiry_arg(args: &Value) -> anyhow::Result<Option<u64>> {
+	match args.get("max_send_expiry") {
+		None => Ok(None),
+		Some(v) => positive_block_count(v)
+			.map(Some)
+			.ok_or_else(|| anyhow!("'max_send_expiry' is not a positive whole number of blocks")),
+	}
+}
+
+/// Whether paying may go ahead under a cap on the wallet's own lock.
+///
+/// `htlc_send_expiry_delta` is how long the wallet's own Ark HTLC coins stay
+/// locked, in blocks. Equal to `max` is allowed. Longer is refused.
+fn allow_send_expiry(htlc_send_expiry_delta: u16, max: u64) -> anyhow::Result<()> {
+	if (htlc_send_expiry_delta as u64) > max {
+		bail!(
+			"refused: the wallet's own Ark HTLC coins would stay locked for {} blocks, more than the {} allowed",
+			htlc_send_expiry_delta, max,
+		);
+	}
+	Ok(())
+}
+
+/// Parse and validate `pay` arguments before querying any prior send state.
+fn parse_pay_args(args: &Value) -> anyhow::Result<(Bolt11Invoice, Option<u64>)> {
+	let s = str_arg(args, "invoice")?;
+	let inv = Bolt11Invoice::from_str(s).map_err(|e| anyhow!("the invoice does not decode: {}", e))?;
+	let max_send_expiry = max_send_expiry_arg(args)?;
+	Ok((inv, max_send_expiry))
 }
 
 fn send_state(st: LightningSendState) -> Value {
@@ -146,7 +222,7 @@ pub async fn run(wallet: &Wallet, cmd: &str, args: &Value) -> anyhow::Result<Val
 	match cmd {
 		"info" => {
 			let info = wallet.require_ark_info().await?;
-			Ok(json!({
+			Ok(with_lightning_locks(json!({
 				"network": info.network.to_string(),
 				"server_pubkey": info.server_pubkey.to_string(),
 				"min_board_sat": sat(info.min_board_amount),
@@ -154,8 +230,7 @@ pub async fn run(wallet: &Wallet, cmd: &str, args: &Value) -> anyhow::Result<Val
 				"required_board_confirmations": info.required_board_confirmations,
 				"vtxo_lifetime": info.vtxo_lifetime,
 				"vtxo_exit_delta": info.vtxo_exit_delta,
-				"max_route_delay": max_route_delay(&info),
-			}))
+			}), info.htlc_send_expiry_delta, info.htlc_expiry_delta))
 		},
 		"balance" => {
 			let b = wallet.balance().await?;
@@ -219,10 +294,10 @@ pub async fn run(wallet: &Wallet, cmd: &str, args: &Value) -> anyhow::Result<Val
 			Ok(json!({ "fee": sat(e.fee), "gross": sat(e.gross_amount) }))
 		},
 		// Pays a BOLT11 invoice, refused before anything moves when the fee would be
-		// more than `max_fee_sats` or the route's lock could run past `max_delay`.
+		// more than `max_fee_sats`, the route's lock could run past `max_delay`,
+		// or the wallet's own Ark HTLC coins would stay locked past `max_send_expiry`.
 		"pay" => {
-			let s = str_arg(args, "invoice")?;
-			let inv = Bolt11Invoice::from_str(s).map_err(|e| anyhow!("the invoice does not decode: {}", e))?;
+			let (inv, max_send_expiry) = parse_pay_args(args)?;
 			let hash = PaymentHash::from(&inv);
 			match wallet.lightning_send_state(hash).await? {
 				LightningSendState::Unknown => {},
@@ -231,10 +306,16 @@ pub async fn run(wallet: &Wallet, cmd: &str, args: &Value) -> anyhow::Result<Val
 			let amount = Amount::from_sat(inv.amount_milli_satoshis().context("the invoice names no amount")?.div_ceil(1000));
 			let info = wallet.require_ark_info().await?;
 			if let Some(max) = args.get("max_delay").and_then(|v| v.as_u64()) {
-				if (max_route_delay(&info) as u64) > max {
+				let delay = max_route_delay(info.htlc_send_expiry_delta, info.htlc_expiry_delta);
+				if (delay as u64) > max {
 					bail!("refused: a payment from the ark may lock for {} blocks, more than the {} allowed",
-						max_route_delay(&info), max);
+						delay, max);
 				}
+			}
+			// The wallet's own Ark HTLC coins stay locked for `htlc_send_expiry_delta`
+			// blocks. Refuse that before the payment is made.
+			if let Some(max) = max_send_expiry {
+				allow_send_expiry(info.htlc_send_expiry_delta, max)?;
 			}
 			let fee = wallet.estimate_lightning_send_fee(amount).await?.fee;
 			if args.get("max_fee_sats").is_some() && fee > sats_arg(args, "max_fee_sats")? {
@@ -261,7 +342,10 @@ pub async fn run(wallet: &Wallet, cmd: &str, args: &Value) -> anyhow::Result<Val
 		"pay_fee" => {
 			let info = wallet.require_ark_info().await?;
 			let e = wallet.estimate_lightning_send_fee(sats_arg(args, "sats")?).await?;
-			Ok(json!({ "fee": sat(e.fee), "gross": sat(e.gross_amount), "max_route_delay": max_route_delay(&info) }))
+			Ok(with_lightning_locks(
+				json!({ "fee": sat(e.fee), "gross": sat(e.gross_amount) }),
+				info.htlc_send_expiry_delta, info.htlc_expiry_delta,
+			))
 		},
 		// An invoice the server holds a payment to until the wallet claims it;
 		// the wallet's daemon claims it as soon as it is held. With
@@ -402,6 +486,11 @@ pub async fn run(wallet: &Wallet, cmd: &str, args: &Value) -> anyhow::Result<Val
 mod test {
 	use super::*;
 
+	fn check_max_send_expiry(args: &Value, htlc_send_expiry_delta: u16) -> anyhow::Result<()> {
+		let Some(max) = max_send_expiry_arg(args)? else { return Ok(()) };
+		allow_send_expiry(htlc_send_expiry_delta, max)
+	}
+
 	#[test]
 	fn networks() {
 		assert_eq!(network("testnet4").unwrap(), Network::Testnet4);
@@ -448,5 +537,150 @@ mod test {
 		assert!(btc_address(Network::Testnet4, t4).is_ok());
 		assert!(btc_address(Network::Bitcoin, t4).is_err());
 		assert!(btc_address(Network::Testnet4, "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4").is_err());
+	}
+
+	/// The three lock fields `info` and `pay_fee` answer, on the objects those
+	/// commands build. `max_route_delay` is the send delta less the margin, and
+	/// saturates at zero. The two deltas stay as the server named them.
+	fn assert_lock_fields(body: &Value, send: u16, margin: u16) {
+		assert_eq!(body["htlc_send_expiry_delta"], json!(send));
+		assert_eq!(body["htlc_expiry_delta"], json!(margin));
+		assert_eq!(body["max_route_delay"], json!(max_route_delay(send, margin)));
+		assert!(body["htlc_send_expiry_delta"].as_u64().is_some());
+		assert!(body["htlc_expiry_delta"].as_u64().is_some());
+		assert!(body["max_route_delay"].as_u64().is_some());
+	}
+
+	#[test]
+	fn info_and_pay_fee_answer_both_htlc_deltas() {
+		let info = with_lightning_locks(json!({
+			"network": "regtest",
+			"server_pubkey": "02aa",
+			"min_board_sat": "1000",
+			"max_vtxo_sat": null,
+			"required_board_confirmations": 6,
+			"vtxo_lifetime": 4032,
+			"vtxo_exit_delta": 48,
+		}), 2016, 40);
+		assert_eq!(info["network"], "regtest");
+		assert_eq!(info["vtxo_exit_delta"], 48);
+		assert_lock_fields(&info, 2016, 40);
+		assert_eq!(info["max_route_delay"], 1976);
+
+		let fee = with_lightning_locks(json!({
+			"fee": "12",
+			"gross": "1012",
+		}), 2016, 40);
+		assert_eq!(fee["fee"], "12");
+		assert_eq!(fee["gross"], "1012");
+		assert_lock_fields(&fee, 2016, 40);
+
+		// A margin longer than the send delta does not hide the wallet's own lock.
+		let short = with_lightning_locks(json!({ "fee": "1", "gross": "2" }), 6, 40);
+		assert_lock_fields(&short, 6, 40);
+		assert_eq!(short["htlc_send_expiry_delta"], 6);
+		assert_eq!(short["htlc_expiry_delta"], 40);
+		assert_eq!(short["max_route_delay"], 0);
+
+		let equal = with_lightning_locks(json!({}), 100, 100);
+		assert_lock_fields(&equal, 100, 100);
+		assert_eq!(equal["max_route_delay"], 0);
+
+		let widest = with_lightning_locks(json!({}), u16::MAX, 0);
+		assert_lock_fields(&widest, u16::MAX, 0);
+		assert_eq!(widest["max_route_delay"], u16::MAX as u32);
+	}
+
+	#[test]
+	fn max_send_expiry_allows_a_lock_within_the_cap() {
+		// No cap: pay proceeds as it did before the argument existed.
+		assert!(check_max_send_expiry(&json!({}), 2016).is_ok());
+		assert!(check_max_send_expiry(&json!({ "max_send_expiry": null }), 1).is_err());
+
+		for (send, max) in [(0u16, 1u64), (1, 1), (100, 100), (100, 101), (u16::MAX, u16::MAX as u64), (u16::MAX, u64::MAX)] {
+			let args = json!({ "max_send_expiry": max });
+			check_max_send_expiry(&args, send).unwrap_or_else(|e| panic!("send {send} under {max}: {e:#}"));
+			let as_text = json!({ "max_send_expiry": max.to_string() });
+			check_max_send_expiry(&as_text, send).unwrap_or_else(|e| panic!("text cap {max}: {e:#}"));
+		}
+		// Send 100 with a margin of 90: a route may take 10 blocks, and the coins stay locked for 100.
+		assert_eq!(max_route_delay(100, 90), 10);
+		check_max_send_expiry(&json!({ "max_send_expiry": 100 }), 100).unwrap();
+		check_max_send_expiry(&json!({ "max_send_expiry": " 100 " }), 100).unwrap();
+	}
+
+	#[test]
+	fn max_send_expiry_refuses_a_longer_lock() {
+		let err = check_max_send_expiry(&json!({ "max_send_expiry": 99 }), 100).unwrap_err();
+		let msg = format!("{err:#}");
+		assert!(msg.contains("refused"), "{msg}");
+		assert!(msg.contains("100"), "{msg}");
+		assert!(msg.contains("99"), "{msg}");
+		assert!(msg.contains("own Ark HTLC"), "{msg}");
+
+		// A cap of 50 sits above the route delay of 10 and below the coin lock of 100.
+		assert!(max_route_delay(100, 90) < 50);
+		let err = check_max_send_expiry(&json!({ "max_send_expiry": 50 }), 100).unwrap_err();
+		assert!(format!("{err:#}").contains("100"), "{err:#}");
+
+		let err = check_max_send_expiry(&json!({ "max_send_expiry": (u16::MAX as u64) - 1 }), u16::MAX).unwrap_err();
+		assert!(format!("{err:#}").contains("refused"), "{err:#}");
+
+		// Equal is allowed; one block over is not.
+		assert!(check_max_send_expiry(&json!({ "max_send_expiry": 40 }), 40).is_ok());
+		assert!(check_max_send_expiry(&json!({ "max_send_expiry": 39 }), 40).is_err());
+	}
+
+	#[test]
+	fn max_send_expiry_refuses_zero_and_malformed() {
+		let bad = [
+			json!(0),
+			json!(0.0),
+			json!(40.0),
+			json!(-1),
+			json!(1.5),
+			json!("0"),
+			json!("00"),
+			json!(""),
+			json!("  "),
+			json!("-3"),
+			json!("+10"),
+			json!("1.0"),
+			json!("1e2"),
+			json!("18446744073709551616"),
+			json!("99999999999999999999999"),
+			json!("abc"),
+			json!("10 blocks"),
+			json!(null),
+			json!(true),
+			json!([]),
+			json!({}),
+		];
+		for v in bad {
+			let args = json!({ "max_send_expiry": v });
+			let err = check_max_send_expiry(&args, 10).unwrap_err();
+			let msg = format!("{err:#}");
+			assert!(msg.contains("max_send_expiry"), "{v}: {msg}");
+			assert!(msg.contains("positive whole number"), "{v}: {msg}");
+			assert!(!msg.contains("refused:"), "{v} must fail as a bad argument, not as a lock: {msg}");
+		}
+		// A positive whole number still parses, including a digit string.
+		assert_eq!(max_send_expiry_arg(&json!({ "max_send_expiry": 40 })).unwrap(), Some(40));
+		assert_eq!(max_send_expiry_arg(&json!({ "max_send_expiry": "40" })).unwrap(), Some(40));
+		assert_eq!(max_send_expiry_arg(&json!({})).unwrap(), None);
+	}
+
+	#[test]
+	fn pay_validates_max_send_expiry_before_state_lookup() {
+		// Valid BOLT11 invoice with payment secret so parse_pay_args reaches max_send_expiry validation.
+		let valid_invoice = "lntbs100u1p5j0x82sp5d0rwfh7tgrrlwsegy9rx3tzpt36cqwjqza5x4wvcjxjzscfaf6jspp5d8q7354dg3p8h0kywhqq5dq984r8f5en98hf9ln85ug0w8fx6hhsdqqcqzpc9qyysgqyk54v7tpzprxll7e0jyvtxcpgwttzk84wqsfjsqvcdtq47zt2wssxsmtjhz8dka62mdnf9jafhu3l4cpyfnsx449v4wstrwzzql2w5qqs8uh7p";
+		let (_, cap) = parse_pay_args(&json!({ "invoice": valid_invoice })).unwrap();
+		assert_eq!(cap, None);
+		let (_, cap) = parse_pay_args(&json!({ "invoice": valid_invoice, "max_send_expiry": 144 })).unwrap();
+		assert_eq!(cap, Some(144));
+		for bad in [json!(0), json!(null), json!(40.0), json!("abc"), json!("18446744073709551616")] {
+			let err = parse_pay_args(&json!({ "invoice": valid_invoice, "max_send_expiry": bad })).unwrap_err();
+			assert!(format!("{err:#}").contains("max_send_expiry"), "{bad}: {err:#}");
+		}
 	}
 }
