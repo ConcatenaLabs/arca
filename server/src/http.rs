@@ -1813,8 +1813,7 @@ async fn channel_state(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectIn
 	let req: api::ChannelStateRequest = parse(body, app.max_request)?;
 	app.reads.refusal("a read of a channel", app.source(peer.ip(), &headers))?;
 	let id = leaf_id(&req.leaf_id)?;
-	let after = req.states_after.as_deref().map(|a| a.parse::<u64>()
-		.map_err(|_| Refusal::malformed(format!("states_after: not a state number: {:?}", a)))).transpose()?;
+	let after = req.states_after.as_deref().map(states_after).transpose()?;
 	let k = authenticate(&app, "channel_state", &req.auth, &id.0).await?;
 	let v = app.channels.view(&id).await?;
 	if k != v.policy.owner {
@@ -1822,6 +1821,19 @@ async fn channel_state(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectIn
 	}
 	let (states, more) = app.channels.signed_states(&id, after.unwrap_or(0), api::CHANNEL_STATES_PAGE).await?;
 	Ok(Json(channel_view(&id, &v, &states, more)))
+}
+
+/// The state number a `channel_state` request asks the states after
+/// (`states_after`): a decimal amount, no higher than the highest number a
+/// channel state can carry ([`arca_covenant::channel::MAX_NUMBER`]), which
+/// is what the store keeps it as. Anything else is the request's fault.
+fn states_after(a: &str) -> Result<u64, Refusal> {
+	let n = amount(a).map_err(|r| Refusal::malformed(format!("states_after: not a state number: {}", r.message)))?;
+	if n > arca_covenant::channel::MAX_NUMBER {
+		return Err(Refusal::malformed(format!("states_after out of range: {} is past the highest state number, {}", n,
+			arca_covenant::channel::MAX_NUMBER)));
+	}
+	Ok(n)
 }
 
 /// The answer of `channel_state`: what the server holds of channel `id`
@@ -3130,6 +3142,25 @@ mod tests {
 			assert_eq!((e.status, e.code.as_str()), (StatusCode::BAD_REQUEST, "malformed"));
 			assert!(e.message.contains(arca_covenant::ENCLAVE_RETIRED), "{}", e.message);
 		}
+	}
+
+	/// `states_after` is a state number up to the highest a channel state
+	/// can carry: one past it, or past what a u64 holds, or not a decimal
+	/// number, is the request's fault (400, `malformed`), never the server's.
+	#[test]
+	fn states_after_past_the_highest_state_number_is_malformed() {
+		let max = arca_covenant::channel::MAX_NUMBER;
+		assert_eq!(states_after("0").unwrap(), 0);
+		assert_eq!(states_after("2").unwrap(), 2);
+		assert_eq!(states_after(&max.to_string()).unwrap(), max);
+		for bad in [(max + 1).to_string(), u64::MAX.to_string(), "18446744073709551616".into(), "-1".into(), "01".into(), "1.5".into(),
+			"".into(), "x".into()]
+		{
+			let r = states_after(&bad).unwrap_err();
+			assert_eq!((r.status, r.code.as_str()), (StatusCode::BAD_REQUEST, "malformed"), "{:?}: {}", bad, r.message);
+			assert!(r.message.starts_with("states_after"), "{:?}: {}", bad, r.message);
+		}
+		assert!(states_after(&(max + 1).to_string()).unwrap_err().message.contains("out of range"));
 	}
 
 	/// `channel_state` answers a page of the channel's signed states,

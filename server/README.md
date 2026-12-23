@@ -2738,7 +2738,8 @@ signatures (the opening, with none, before there is one), the latest note,
 and whether anything of it waits for the signer (`pending`). Beside them,
 `states` lists every state both sides signed, lowest number first, each with
 both signatures, at most 500 an answer: `states_next` names the number to
-ask after (`states_after`) while more follow. A wallet restored from its
+ask after (`states_after`, a decimal state number no higher than 2^63 - 1;
+anything else is refused `malformed`) while more follow. A wallet restored from its
 mnemonic keeps them all, so that it knows whichever of them is published on
 the chain, and answers it.
 
