@@ -310,7 +310,10 @@ record names of it before the chain is read, and only for a record whose
 owner key the mnemonic derives from its nonce. A coin the server calls given
 up without such signatures is checked at once, whatever else the server
 serves beside it, so no word of the server's holds a live coin back from the
-balance, its exit date and its deposits. A restore served more than 5,000
+balance, its exit date and its deposits. So is a coin the server serves
+without its record (nothing of it can be checked before its step), a lock
+between two holders (its refund is its payer's to sign, not its owner's), and
+every coin past the first of one owner nonce (the wallet's keys use each once). A restore served more than 5,000
 such coins (`HISTORY_MOST`) checks every coin before it returns, as
 `--at-once` does, and says how many (`history.checked_at_once`). Those
 coins are kept in the store as served, and each `sync` checks a slice of them
@@ -335,7 +338,10 @@ and every record that spends a coin taken at once. `restore` says how many are l
 each `sync` whose step ran answers it under `history`. While any is left, the
 schedule holds `sync` due at once (`history_left`), so a program that sleeps
 until `next_sync_at` drains the history in a few passes, long before any
-coin's exit date. A catch-up leaves those coins to the steps.
+coin's exit date. While none of it can be checked (the operator does not
+answer, or every coin left rests on a transaction out of the chain for now),
+`sync` is due a minute after the last one instead, and a wallet stopped by a
+rollback is not woken for it. A catch-up leaves those coins to the steps.
 
 A participation the server serves as under way (`pending` or `issued`), or as
 released, with no forfeit of the coin's owner for its round, is kept
@@ -344,13 +350,24 @@ served again (a resting order at an old price, an old offboard), so the wallet
 signs nothing for it and `sync` hands over no forfeit. Its coin stays given up
 to it at the operator until the operator voids it or it expires, or
 `withdraw_participation` takes it back while it is pending, and goes home at
-its date if neither comes first. A forfeit of the owner's for its round, or
-its new leaves held from a final round, take it up as before.
+its date if neither comes first; a coin whose owner signed a forfeit of it
+for an earlier round is held under that forfeit instead, and is never live
+while that round could confirm. A forfeit of the owner's for its round takes
+it up as before; and once the chain alone shows it ran (its round final, and
+its new leaves held, or rebuilt from the published tree and opened by their
+preimage, or its offboard outputs unlocked by a final transaction), `sync`
+settles it signing nothing: its new leaves are the wallet's, and each coin it
+gave up is held as given (`handed`). A participation held in its forfeit step
+on one coin's forfeit stays there whatever the server serves of it on another
+coin without one.
 
 A channel leaf the restore holds is read from the operator before the
-restore's `sync`: every state of it both sides signed, each checked and kept
-(the operator serves them a page at a time), so that the wallet answers
-whichever of them is published on the chain, and its latest note. A note is
+restore's `sync`, whatever it is now (live, on its way home, given up,
+pending), and a channel leaf it takes is read before anything follows it on
+the chain: every state of it both sides signed, each checked and kept (the
+operator serves them a page at a time), so that the wallet answers whichever
+of them is published on the chain, and its latest note. Once every state is
+kept, each read asks only for the states past the latest. A note is
 the operator's signature alone, and one it withholds leaves no trace on the
 chain, so `restore` says under `channels` that a restored channel's balance
 rests on the operator's answer.
@@ -2533,8 +2550,12 @@ only by the channel's leaf on the chain. Whoever brings the leaf on the chain
 starts its exit delay, and its settle needs no signature, so while the wallet
 is away the watchtower publishes the latest state over an older one, settles
 it once its delay has run, and claims the credit before the operator's credit
-window opens; each pays only the wallet's key. A newer state or note replaces
-the deposit, and the wallet withdraws the old one.
+window opens; each pays only the wallet's key. It follows only what is in a
+block, and ends only on what is final. A newer state or note replaces the
+deposit, and the wallet withdraws the old one from each watchtower once the
+new one is held there. A deposit made once the leaf is in a block names the
+transaction that holds it (`trigger_txid`), so the watchtower opens it at
+once.
 
 `channel exit` runs one step a run, as far as the chain allows: the coin's
 path unrolled as any leaf's, the latest state published over whatever state

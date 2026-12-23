@@ -1405,7 +1405,12 @@ impl Wallet {
 	/// up there, and is completed as any other. A participation a restore
 	/// kept withdrawn, served with no forfeit of its owner's
 	/// ([`super::restore::STALE_PARTICIPATION_NOTE`]), is taken back the same
-	/// way: the withdrawal signs nothing that spends a coin.
+	/// way: the withdrawal signs nothing that spends a coin. A coin comes
+	/// back as one of any participation the operator will not run does
+	/// ([`Self::give_back`]): one under a forfeit the wallet signed for a
+	/// round that could still confirm is held until that round is gone, and
+	/// one another participation of the wallet's still holds stays given up
+	/// to it.
 	pub fn withdraw_participation(&self, pid: &str) -> Result<Value, Error> {
 		let Some((_, body, _, _, state, _, _)) = self.store.participation(pid)? else {
 			return Err(Error::Refused(format!("the wallet made no participation {}", pid)));
@@ -1437,32 +1442,17 @@ impl Wallet {
 		if st["state"] != "void" {
 			return Err(Error::Refused(format!("the operator answers participation {} as {}, not void", pid, st["state"])));
 		}
-		let mut back = vec![];
-		for l in &leaves {
-			let returned = st["inputs"].as_array().and_then(|a| a.iter().find(|i| i["leaf_id"].as_str() == Some(l.as_str())))
-				.and_then(|i| i["returned"].as_bool()).unwrap_or(true);
-			if returned && self.store.coin(l)?.is_some_and(|c| c.state == "given") {
-				back.push(l.clone());
-			}
-		}
-		let swap_held = self.accepted_swap_coins()?;
-		let mut live_again = vec![];
-		let mut held_for_swap = vec![];
-		for l in &back {
-			if let Some(sid) = swap_held.get(l) {
-				self.store.set_coin_state(l, "offered", &format!("swap {}", sid))?;
-				held_for_swap.push(l.clone());
-			} else {
-				self.store.set_coin_state(l, "live", "")?;
-				live_again.push(l.clone());
-			}
-		}
-		// A round of it the wallet refused is behind it now: its mark goes.
-		self.store.delete_meta(&round_refused_key(pid))?;
-		self.store.set_participation(pid, "void", None, None)?;
-		let mut out = json!({"participation": pid, "state": "void", "live_again": live_again, "void_reason": st["void_reason"]});
-		if !held_for_swap.is_empty() {
-			out["held_for_swap"] = json!(held_for_swap);
+		// Each coin it gave up comes back as one of a participation the
+		// operator will not run does ([`Self::release_given`]): live again
+		// only with no forfeit of it the wallet signed for a round not gone,
+		// and no other participation of the wallet's holding it; its mark of
+		// a refused round goes with it.
+		let gb = self.release_given(pid, &leaves, &st)?;
+		write_given_back(&self.store, pid, "void", &gb)?;
+		let GivenBack { live_again, held_for_swap, until_gone, held, kept_elsewhere, note, reason, .. } = gb;
+		let mut out = Self::given_back_json(pid, "void", &note, reason, live_again, held_for_swap, &until_gone, &held);
+		if !kept_elsewhere.is_empty() {
+			out["kept_elsewhere"] = json!(kept_elsewhere);
 		}
 		Ok(out)
 	}
@@ -2053,9 +2043,21 @@ impl Wallet {
 			match st["state"].as_str().unwrap_or("") {
 				// The server will not run it, or its forfeit day passed.
 				s @ ("void" | "expired") => out.push(self.give_back(&pid, &given, s, &st)?),
-				_ if state == "withdrawn" && serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true)) =>
-					out.push(json!({"participation": pid, "state": "withdrawn", "served": st["state"],
-						"note": super::restore::STALE_PARTICIPATION_NOTE})),
+				// One a restore kept withdrawn: completed once the chain alone
+				// shows it ran (its new leaves held from a final round, or
+				// rebuilt from its published tree; its offboards unlocked),
+				// signing nothing, so a coin it gave up is not counted beside
+				// the leaf it made; else left as it is.
+				_ if state == "withdrawn" && serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true)) => {
+					let given_json = serde_json::to_string(&given).map_err(|e| Error::Store(e.to_string()))?;
+					out.push(match self.settle_withdrawn(&pid, &body, &given_json, &wanted, &st) {
+						Ok(Some(v)) => v,
+						Ok(None) => json!({"participation": pid, "state": "withdrawn", "served": st["state"],
+							"note": super::restore::STALE_PARTICIPATION_NOTE}),
+						Err(e @ Error::Store(_)) => return Err(e),
+						Err(e) => json!({"participation": pid, "state": "withdrawn", "served": st["state"], "error": e.to_string()}),
+					});
+				},
 				_ if state == "withdrawn" => out.push(json!({"participation": pid, "state": "withdrawn",
 					"note": "the wallet is taking a coin of it on-chain, and signs nothing for it"})),
 				// A refresh of received coins that has waited too long for the
@@ -2137,14 +2139,98 @@ impl Wallet {
 	/// the two confirms first. An operator that does not say which coins it
 	/// gave back is taken to give back every coin with no forfeit open.
 	fn give_back(&mut self, pid: &str, given: &[String], why: &str, st: &Value) -> Result<Value, Error> {
+		let gb = self.release_given(pid, given, st)?;
+		self.store.atomically(|s| write_given_back(s, pid, why, &gb))?;
+		let GivenBack { live_again, held_for_swap, until_gone, held, kept_elsewhere, note, reason, .. } = gb;
+		let mut out_held = vec![];
+		for (l, open) in &held {
+			let mut h = json!({"leaf_id": l, "forfeit_for_round": open.iter().map(|f| f.round.clone()).collect::<Vec<_>>()});
+			// A forfeit for a lost round, not on the chain:
+			// the coin goes on the chain at once by its exit.
+			let mut exit = !open.is_empty();
+			for f in open {
+				let row = self.store.coin(l)?.ok_or_else(|| Error::Store(format!("no coin {}", l)))?;
+				let on_chain = self.chain.locate(std::slice::from_ref(&self.forfeit_of(&row, f)?.output().txout()))?[0].is_some();
+				exit &= !on_chain && self.round_gone(f)?;
+			}
+			if exit {
+				h["exit"] = self.exit(l, None).unwrap_or_else(|e| json!({"error": e.to_string(),
+					"note": "exit the coin, naming an asset the wallet holds on the chain for the fees (--fee-asset)"}));
+			}
+			out_held.push(h);
+		}
+		let mut out = Self::given_back_json(pid, why, &note, reason, live_again, held_for_swap, &until_gone, &held);
+		out["held"] = json!(out_held);
+		if !kept_elsewhere.is_empty() {
+			out["kept_elsewhere"] = json!(kept_elsewhere);
+		}
+		Ok(out)
+	}
+
+	/// What [`Self::give_back`] and [`Self::withdraw_participation`] say of
+	/// the coins of participation `pid` the operator will not run, its coins
+	/// as [`Self::release_given`] left them.
+	#[allow(clippy::too_many_arguments)]
+	fn given_back_json(pid: &str, why: &str, note: &str, reason: Option<String>, live_again: Vec<String>, held_for_swap: Vec<String>,
+		until_gone: &[(String, Vec<ForfeitRow>)], held: &[(String, Vec<ForfeitRow>)]) -> Value
+	{
+		let until: Vec<Value> = until_gone.iter().map(|(l, standing)| json!({"leaf_id": l,
+			"forfeit_for_round": standing.iter().map(|f| f.round.clone()).collect::<Vec<_>>(),
+			"note": "given back by the operator; held until the round its forfeit was signed for is gone"})).collect();
+		let mut out = json!({"participation": pid, "state": why, "live_again": live_again,
+			"held": held.iter().map(|(l, open)| json!({"leaf_id": l, "forfeit_for_round": open.iter().map(|f| f.round.clone())
+				.collect::<Vec<_>>()})).collect::<Vec<_>>(),
+			"held_until_gone": until,
+			"note": if held.is_empty() {
+				if !held_for_swap.is_empty() && live_again.is_empty() {
+					format!("{}; its coins stay held for their swap acceptance", note)
+				} else {
+					format!("{}; its coins are live again", note)
+				}
+			} else {
+				format!("{}; a coin under a forfeit that may still be claimed or confirm stays given up: its forfeit is followed on \
+				the chain and refunded once its delay has run, and one whose forfeit is not on the chain is exited", note)
+			}});
+		if !held_for_swap.is_empty() {
+			out["held_for_swap"] = json!(held_for_swap);
+		}
+		if let Some(r) = reason {
+			out["void_reason"] = json!(r);
+		}
+		out
+	}
+
+	/// How each coin of `given` stands once the operator will not run
+	/// participation `pid` (`st` its status), as [`Self::give_back`] says:
+	/// live again (or held for its swap) when the operator gave it back and
+	/// no forfeit of it is open; held `forfeited` until the round of a
+	/// forfeit of it the wallet signed is gone, should the operator have
+	/// given it back while that round could still confirm; held under its
+	/// forfeit when the operator keeps it. A coin another participation of
+	/// the wallet's still holds open is left given up to that one
+	/// (`kept_elsewhere`): this one's end does not make it live. Nothing is
+	/// written: [`write_given_back`] writes it.
+	fn release_given(&self, pid: &str, given: &[String], st: &Value) -> Result<GivenBack, Error> {
 		let reason = st["void_reason"].as_str().map(str::to_string);
 		let mut back = vec![];
 		let mut held = vec![];
-		// D75: given back, but under a forfeit for a round not gone.
+		// Given back, but under a forfeit for a round not gone.
 		let mut until_gone: Vec<(String, Vec<ForfeitRow>)> = vec![];
+		// The coins every other participation still open holds.
+		let mut open_elsewhere: BTreeSet<String> = BTreeSet::new();
+		for (other, _, others, _, _, _, _) in self.store.participations_not_in(&["released", "void", "expired", "refused", "lost"])? {
+			if other != pid {
+				open_elsewhere.extend(serde_json::from_str::<Vec<String>>(&others).unwrap_or_default());
+			}
+		}
+		let mut kept_elsewhere = vec![];
 		for l in given {
 			let Some(c) = self.store.coin(l)? else { continue };
 			if !matches!(c.state.as_str(), "given" | "forfeited") {
+				continue;
+			}
+			if open_elsewhere.contains(l) {
+				kept_elsewhere.push(l.clone());
 				continue;
 			}
 			let followed: Vec<ForfeitRow> = self.store.forfeits_of(l)?.into_iter().filter(|f| FOLLOWED.contains(&f.state.as_str())).collect();
@@ -2184,77 +2270,17 @@ impl Wallet {
 		let swap_held = self.accepted_swap_coins()?;
 		let mut live_again = vec![];
 		let mut held_for_swap = vec![];
+		let mut swaps = BTreeMap::new();
 		for l in &back {
-			if swap_held.contains_key(l) {
-				held_for_swap.push(l.clone());
-			} else {
-				live_again.push(l.clone());
+			match swap_held.get(l) {
+				Some(sid) => {
+					held_for_swap.push(l.clone());
+					swaps.insert(l.clone(), sid.clone());
+				},
+				None => live_again.push(l.clone()),
 			}
 		}
-		self.store.atomically(|s| {
-			for l in &held_for_swap {
-				let sid = &swap_held[l];
-				s.set_coin_state(l, "offered", &format!("swap {}", sid))?;
-			}
-			for l in &live_again {
-				s.set_coin_state(l, "live", "")?;
-			}
-			for (l, standing) in &until_gone {
-				s.set_coin_state(l, "forfeited", &format!("{}; the operator gave the coin back, but the wallet signed its forfeit for round \
-					{}, which is not gone (no input of it is spent by a final transaction of another) and could still confirm: the coin is \
-					held until that round is gone, and is live again then", note,
-					standing.iter().map(|f| f.round.clone()).collect::<Vec<_>>().join(", ")))?;
-				s.set_meta(&given_back_key(l), pid)?;
-			}
-			for (l, open) in &held {
-				s.set_coin_state(l, "forfeited", &format!("{}; the coin is held under its forfeit, and is the wallet's on the chain, \
-					by that forfeit's refund or its exit", note))?;
-				for f in open.iter().filter(|f| f.state == "void") {
-					s.set_forfeit_state(l, &f.round, "signed", "the operator keeps the coin given up under this forfeit: followed until \
-						the coin's exit or this forfeit's refund is final")?;
-				}
-			}
-			s.delete_meta(&round_refused_key(pid))?;
-			s.set_participation(pid, why, None, None)
-		})?;
-		let mut out_held = vec![];
-		for (l, open) in &held {
-			let mut h = json!({"leaf_id": l, "forfeit_for_round": open.iter().map(|f| f.round.clone()).collect::<Vec<_>>()});
-			// A forfeit for a lost round, not on the chain:
-			// the coin goes on the chain at once by its exit.
-			let mut exit = !open.is_empty();
-			for f in open {
-				let row = self.store.coin(l)?.ok_or_else(|| Error::Store(format!("no coin {}", l)))?;
-				let on_chain = self.chain.locate(std::slice::from_ref(&self.forfeit_of(&row, f)?.output().txout()))?[0].is_some();
-				exit &= !on_chain && self.round_gone(f)?;
-			}
-			if exit {
-				h["exit"] = self.exit(l, None).unwrap_or_else(|e| json!({"error": e.to_string(),
-					"note": "exit the coin, naming an asset the wallet holds on the chain for the fees (--fee-asset)"}));
-			}
-			out_held.push(h);
-		}
-		let until: Vec<Value> = until_gone.iter().map(|(l, standing)| json!({"leaf_id": l,
-			"forfeit_for_round": standing.iter().map(|f| f.round.clone()).collect::<Vec<_>>(),
-			"note": "given back by the operator; held until the round its forfeit was signed for is gone"})).collect();
-		let mut out = json!({"participation": pid, "state": why, "live_again": live_again, "held": out_held, "held_until_gone": until,
-			"note": if held.is_empty() {
-				if !held_for_swap.is_empty() && live_again.is_empty() {
-					format!("{}; its coins stay held for their swap acceptance", note)
-				} else {
-					format!("{}; its coins are live again", note)
-				}
-			} else {
-				format!("{}; a coin under a forfeit that may still be claimed or confirm stays given up: its forfeit is followed on \
-				the chain and refunded once its delay has run, and one whose forfeit is not on the chain is exited", note)
-			}});
-		if !held_for_swap.is_empty() {
-			out["held_for_swap"] = json!(held_for_swap);
-		}
-		if let Some(r) = reason {
-			out["void_reason"] = json!(r);
-		}
-		Ok(out)
+		Ok(GivenBack { live_again, held_for_swap, swaps, until_gone, held, kept_elsewhere, note, reason })
 	}
 
 	/// The forfeit swap of an issued participation, once its round is final.
@@ -3772,6 +3798,54 @@ pub(crate) const FOLLOWED: [&str; 3] = ["signed", "refunding", "claiming"];
 /// The store's key for the coins a person asked to settle
 /// ([`Wallet::keep_settling`]).
 const SETTLE_ASKED: &str = "settle_asked";
+
+/// How the coins of a participation the operator will not run stand
+/// ([`Wallet::release_given`]).
+struct GivenBack {
+	/// The wallet's again.
+	live_again: Vec<String>,
+	/// The wallet's again, held for the swap it accepted.
+	held_for_swap: Vec<String>,
+	/// The swap each of them is held for.
+	swaps: BTreeMap<String, String>,
+	/// Given back, held while a forfeit of it the wallet signed for a round
+	/// not gone could still be claimed.
+	until_gone: Vec<(String, Vec<ForfeitRow>)>,
+	/// Kept by the operator, under a forfeit the wallet signed.
+	held: Vec<(String, Vec<ForfeitRow>)>,
+	/// Given up to another participation of the wallet's still open.
+	kept_elsewhere: Vec<String>,
+	note: String,
+	reason: Option<String>,
+}
+
+/// Writes how the coins of participation `pid` stand once the operator will
+/// not run it (`gb`, [`Wallet::release_given`]), and its state `why`; its
+/// mark of a refused round goes.
+fn write_given_back(s: &super::store::Store, pid: &str, why: &str, gb: &GivenBack) -> Result<(), Error> {
+	for l in &gb.held_for_swap {
+		s.set_coin_state(l, "offered", &format!("swap {}", gb.swaps[l]))?;
+	}
+	for l in &gb.live_again {
+		s.set_coin_state(l, "live", "")?;
+	}
+	for (l, standing) in &gb.until_gone {
+		s.set_coin_state(l, "forfeited", &format!("{}; the operator gave the coin back, but the wallet signed its forfeit for round {}, \
+			which is not gone (no input of it is spent by a final transaction of another) and could still confirm: the coin is held until \
+			that round is gone, and is live again then", gb.note, standing.iter().map(|f| f.round.clone()).collect::<Vec<_>>().join(", ")))?;
+		s.set_meta(&given_back_key(l), pid)?;
+	}
+	for (l, open) in &gb.held {
+		s.set_coin_state(l, "forfeited", &format!("{}; the coin is held under its forfeit, and is the wallet's on the chain, by that \
+			forfeit's refund or its exit", gb.note))?;
+		for f in open.iter().filter(|f| f.state == "void") {
+			s.set_forfeit_state(l, &f.round, "signed", "the operator keeps the coin given up under this forfeit: followed until the coin's \
+				exit or this forfeit's refund is final")?;
+		}
+	}
+	s.delete_meta(&round_refused_key(pid))?;
+	s.set_participation(pid, why, None, None)
+}
 
 /// Where the wallet marks a coin the operator gave back while a forfeit the
 /// wallet signed for it could still be claimed (D75): held `forfeited` until

@@ -62,6 +62,14 @@ struct Kept {
 	/// kept so its number is never reused and an exit still recognizes it
 	/// if the operator later co-signs and publishes it.
 	refused: Vec<Value>,
+	/// Whether the wallet has read every state the operator serves of the
+	/// channel, from its first, with none refused: from then on a read asks
+	/// only for the states past its latest ([`Wallet::channel_sync`]).
+	/// Kept as `false` by a store that never wrote it.
+	backfilled: bool,
+	/// Where a read of every state from the first, cut short, goes on
+	/// from: the number its last page ended at.
+	cursor: Option<u64>,
 }
 
 /// The credit of `k` not folded in `latest`, as the chain pays it: a note
@@ -105,6 +113,8 @@ impl Kept {
 			credit_sig: v["credit_sig"].as_str().map(str::to_string),
 			pending: v.get("pending").filter(|p| !p.is_null()).cloned(),
 			refused: v["refused"].as_array().cloned().unwrap_or_default(),
+			backfilled: v["backfilled"].as_bool().unwrap_or(false),
+			cursor: v.get("cursor").filter(|c| !c.is_null()).and_then(|c| num(c, "cursor").ok()),
 		})
 	}
 
@@ -113,8 +123,26 @@ impl Kept {
 			"states": self.states.iter().map(|(s, o, p)| json!({"state": state_json(s), "owner_sig": o, "operator_sig": p}))
 				.collect::<Vec<_>>(),
 			"credit": self.credit.to_string(), "credit_sig": self.credit_sig, "pending": self.pending,
-			"refused": self.refused,
+			"refused": self.refused, "backfilled": self.backfilled, "cursor": self.cursor.map(|c| c.to_string()),
 		})
+	}
+
+	/// Where state number `n` is in `states`, which are kept in order:
+	/// `Ok` with its place when it is kept, `Err` with where it goes.
+	fn place(&self, n: u64) -> Result<usize, usize> {
+		self.states.binary_search_by_key(&n, |k| k.0.number)
+	}
+
+	/// Whether `s` is kept already, exactly as it is.
+	fn holds(&self, s: &State) -> bool {
+		self.place(s.number).is_ok_and(|i| self.states[i].0 == *s)
+	}
+
+	/// The next read of the channel goes on from state `n`, one served that
+	/// did not check: every state below it is read, those from it on not.
+	fn resume_from(&mut self, n: u64) {
+		self.backfilled = false;
+		self.cursor = n.checked_sub(1).filter(|c| *c > 0);
 	}
 
 	/// The latest state both sides signed, or the opening.
@@ -148,21 +176,23 @@ impl Kept {
 		}
 		let pending = self.pending.as_ref().and_then(|p| state_of(&p["state"]).ok()).filter(|p| p.number == n);
 		let refused = self.refused.iter().filter_map(|r| state_of(&r["state"]).ok()).find(|s| s.number == n);
-		self.states.iter().find(|s| s.0.number == n).map(|s| s.0).or(pending).or(refused)
+		self.place(n).ok().map(|i| self.states[i].0).or(pending).or(refused)
 	}
 
+	/// Keeps `s`, both sides' signatures over it checked, in its place by
+	/// number; one kept already is kept as it is, and another state of the
+	/// same number refuses it.
 	fn adopt(&mut self, s: State, owner_sig: String, operator_sig: String) -> Result<(), Error> {
-		if let Some(existing) = self.states.iter().find(|k| k.0.number == s.number) {
-			if existing.0 != s {
-				return Err(Error::Refused(format!(
-					"the operator shows a conflicting state at number {} ({:?} vs {:?})", s.number, s, existing.0
-				)));
-			}
-			return Ok(());
+		match self.place(s.number) {
+			Ok(i) if self.states[i].0 != s => Err(Error::Refused(format!(
+				"the operator shows a conflicting state at number {} ({:?} vs {:?})", s.number, s, self.states[i].0
+			))),
+			Ok(_) => Ok(()),
+			Err(i) => {
+				self.states.insert(i, (s, owner_sig, operator_sig));
+				Ok(())
+			},
 		}
-		self.states.push((s, owner_sig, operator_sig));
-		self.states.sort_by_key(|k| k.0.number);
-		Ok(())
 	}
 }
 
@@ -199,15 +229,27 @@ fn checked_state(policy: &ChannelPolicy, operator: &XOnlyPublicKey, v: &Value) -
 /// sides signed and that checks ([`checked_state`]), and its note when it is
 /// `operator`'s and higher than the wallet's. Each that does not check is
 /// kept out, and named in the answer. Two states that check under one
-/// number refuse the whole answer: both carry the wallet's own signature.
-fn take_view(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey, v: &Value) -> Result<Vec<String>, Error> {
+/// number refuse the whole answer: both carry the wallet's own signature. A
+/// state the wallet keeps already, exactly as served, is not checked again:
+/// its signatures were checked when it was kept. Answers why each was kept
+/// out, and the lowest number of a state kept out.
+fn take_view(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey, v: &Value) -> Result<(Vec<String>, Option<u64>), Error> {
 	let mut rejected = vec![];
+	let mut lowest: Option<u64> = None;
 	let latest = json!({"state": v["state"], "owner_sig": v["owner_sig"], "operator_sig": v["operator_sig"]});
 	for s in v["states"].as_array().into_iter().flatten().chain(std::iter::once(&latest)) {
+		let served = state_of(&s["state"]).ok();
+		if served.is_some_and(|st| k.holds(&st)) {
+			continue;
+		}
 		match checked_state(policy, operator, s) {
 			Ok(Some((s, o, p))) => k.adopt(s, o, p)?,
 			Ok(None) => {},
-			Err(why) => rejected.push(why),
+			Err(why) => {
+				rejected.push(why);
+				let n = served.map_or(0, |st| st.number);
+				lowest = Some(lowest.map_or(n, |l| l.min(n)));
+			},
 		}
 	}
 	if let (Some(c), Some(sg)) = (v["note"]["credit"].as_str(), v["note"]["signature"].as_str()) {
@@ -222,7 +264,93 @@ fn take_view(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey, v:
 			None => rejected.push(format!("a note of {} is served that the operator's key did not sign", c)),
 		}
 	}
-	Ok(rejected)
+	Ok((rejected, lowest))
+}
+
+/// How a read of a channel's states ended ([`Wallet::channel_sync`]).
+enum StatesRead {
+	/// At the operator's last page.
+	Whole,
+	/// At the most pages one read takes, more to ask past this number.
+	CutAt(u64),
+	/// At a page whose next number does not move past the one it was asked
+	/// after.
+	Stuck,
+}
+
+/// Reads into `k` the states and note the operator serves of the channel
+/// of `policy` (`operator` its key), a page at a time, `ask` answering a
+/// `channel_state` request asking for the states past a number
+/// (`states_after`, none for the first page): see
+/// [`Wallet::channel_sync`]. From the first state while `k` is not
+/// `backfilled` (from its `cursor`, where an earlier read stopped), past
+/// the latest it keeps once it is. Answers the last page served and why
+/// each state or note kept out was. An error stops the read: whether `k`
+/// took anything before it is said beside it, and `k` then goes on from
+/// where the read stopped; two states that check under one number take
+/// nothing.
+fn read_channel(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey, mut ask: impl FnMut(Option<u64>) -> Result<Value, Error>)
+	-> Result<(Value, Vec<String>), (Error, bool)>
+{
+	let mut rejected = vec![];
+	// The lowest number of a state served that does not check: the next
+	// read goes on from just before it.
+	let mut lowest: Option<u64> = None;
+	let mut after: Option<u64> = if k.backfilled { k.states.last().map(|s| s.0.number) } else { k.cursor };
+	// Whether the operator serves the states a page at a time: an older one
+	// serves the latest alone, and refuses `states_after`.
+	let mut paged = false;
+	let mut pages = 0;
+	let (v, end) = loop {
+		let page = match ask(after) {
+			Ok(p) => p,
+			// An operator that does not know `states_after`: asked from the
+			// first, as it serves the channel.
+			Err(Error::Server { code, .. }) if code == "malformed" && after.is_some() && pages == 0 => {
+				k.backfilled = false;
+				k.cursor = None;
+				after = None;
+				continue;
+			},
+			Err(e) => {
+				if pages > 0 {
+					match lowest {
+						Some(n) => k.resume_from(n),
+						None if !k.backfilled => k.cursor = after,
+						None => {},
+					}
+				}
+				return Err((e, pages > 0));
+			},
+		};
+		let (why, low) = take_view(k, policy, operator, &page).map_err(|e| (e, false))?;
+		rejected.extend(why);
+		if let Some(n) = low {
+			lowest = Some(lowest.map_or(n, |l| l.min(n)));
+		}
+		paged |= page["states"].is_array() || page["states_next"].is_string();
+		pages += 1;
+		// The next page, while the operator names one past this one.
+		match page["states_next"].as_str().and_then(|n| n.parse::<u64>().ok()) {
+			Some(n) if after.is_none_or(|a| n > a) && pages < STATE_PAGES_MOST => after = Some(n),
+			Some(n) if after.is_none_or(|a| n > a) => break (page, StatesRead::CutAt(n)),
+			Some(_) => break (page, StatesRead::Stuck),
+			None => break (page, StatesRead::Whole),
+		}
+	};
+	match (lowest, end) {
+		// A state that does not check: read again from just before it.
+		(Some(n), _) => k.resume_from(n),
+		// Every state from the first read, none refused.
+		(None, StatesRead::Whole) if paged => {
+			k.backfilled = true;
+			k.cursor = None;
+		},
+		(None, StatesRead::CutAt(n)) if !k.backfilled => k.cursor = Some(n),
+		(None, StatesRead::Stuck) if !k.backfilled => k.cursor = None,
+		_ => {},
+	}
+	Ok((v, rejected))
 }
 
 impl Wallet {
@@ -534,28 +662,39 @@ impl Wallet {
 	/// ([`Self::channel_exit`]), and its latest is the highest of them. One
 	/// that does not check is not kept, and said (`rejected`). A state the
 	/// wallet sent and never saw answered is sent again.
+	///
+	/// The states are read from the first once (`backfilled` from then on,
+	/// when the operator served them a page at a time and none was refused);
+	/// every read after asks only for the states past the latest the wallet
+	/// keeps, and one it keeps already is not checked again. A read cut
+	/// short (the operator's bound on reads, the link) keeps what it took and
+	/// goes on from where it stopped at the next; one that finds a state that
+	/// does not check goes on from just before that state at the next, so a
+	/// gap the operator fills is filled. An operator that does not know
+	/// `states_after` is asked as before, from the first.
 	pub fn channel_sync(&self, leaf_id: &str) -> Result<Value, Error> {
 		let (row, policy, asset) = self.channel_coin(leaf_id)?;
 		let key = self.coin_key(&row.owner_nonce)?;
 		let id = unhex(leaf_id)?;
 		let mut k = self.kept(leaf_id)?;
-		let mut rejected = vec![];
-		let mut after: Option<u64> = None;
-		let mut pages = 0;
-		let v = loop {
+		let read = read_channel(&mut k, &policy, &self.operator, |after| {
 			let auth = self.server.auth("channel_state", &key, &self.genesis, &id)?;
 			let mut body = json!({"auth": auth, "leaf_id": leaf_id});
 			if let Some(a) = after {
 				body["states_after"] = json!(a.to_string());
 			}
-			let page = self.server.post("channel_state", &body)?;
-			rejected.extend(take_view(&mut k, &policy, &self.operator, &page)?);
-			pages += 1;
-			// The next page, while the operator names one past this one.
-			match page["states_next"].as_str().and_then(|n| n.parse::<u64>().ok()) {
-				Some(n) if after.is_none_or(|a| n > a) && pages < STATE_PAGES_MOST => after = Some(n),
-				_ => break page,
-			}
+			self.server.post("channel_state", &body)
+		});
+		let (v, rejected) = match read {
+			Ok(r) => r,
+			// Cut short: what was taken is kept, and the read goes on from
+			// where it stopped next time.
+			Err((e, took)) => {
+				if took {
+					self.keep(leaf_id, &k)?;
+				}
+				return Err(e);
+			},
 		};
 		if !rejected.is_empty() {
 			self.store.refused(&format!("channel {}", leaf_id), &format!("the operator serves states or notes of the channel that do not \
@@ -689,9 +828,20 @@ impl Wallet {
 	/// has run, its settle; the credit not folded claimed from the
 	/// operator's side; and the wallet's outputs swept to an address of its
 	/// own. Fees come from an on-chain coin in the asset named or chosen.
+	///
+	/// A channel the wallet has never read from the operator (a restore that
+	/// finds its leaf on the chain already) is read first
+	/// ([`Self::channel_sync`]), so the exit knows every state both sides
+	/// signed and the latest note; an operator that does not answer leaves
+	/// the exit to go on with what the wallet keeps. A spend by the
+	/// collaborative path ends the exit only once it is final: one in the
+	/// mempool may be replaced, and one in a block not final may be undone.
 	pub fn channel_exit(&mut self, leaf_id: &str, fee_asset: Option<AssetId>) -> Result<Value, Error> {
 		let (row, policy, asset) = self.channel_coin(leaf_id)?;
 		let key = self.coin_key(&row.owner_nonce)?;
+		if self.store.channel(leaf_id)?.is_none() {
+			let _ = self.channel_sync(leaf_id);
+		}
 		let k = self.kept(leaf_id)?;
 		let latest = k.latest(&policy);
 		let record = Self::record_of(&row)?;
@@ -747,7 +897,7 @@ impl Wallet {
 			if self.chain.unspent(&at)? {
 				break None;
 			}
-			let Some((tx, _)) = self.chain.spender(&at, from_height)? else {
+			let Some((tx, height)) = self.chain.spender(&at, from_height)? else {
 				return Ok(json!({"leaf_id": leaf_id, "state": "waiting", "steps": steps,
 					"next": format!("channel output {} is spent by a transaction the wallet cannot find yet", at)}));
 			};
@@ -801,6 +951,13 @@ impl Wallet {
 				},
 				ChannelSpend::Settle => break Some((tx, state)),
 				ChannelSpend::Collab => {
+					// In the mempool, or in a block not final: it may yet be
+					// replaced or undone, and the exit is not over.
+					if height.is_none() || !self.chain.finality(&tx.txid())?.is_final() {
+						return Ok(json!({"leaf_id": leaf_id, "state": "waiting", "steps": steps, "spent_by": tx.txid().to_string(),
+							"next": format!("channel output {} is spent by its collaborative path in {}, which is not final yet; run again \
+								once it is", at, tx.txid())}));
+					}
 					self.store.set_coin_state(leaf_id, "spent", &format!("its channel was spent by {}, by its collaborative path",
 						tx.txid()))?;
 					return Ok(json!({"leaf_id": leaf_id, "state": "spent", "spent_by": tx.txid().to_string(),
@@ -944,7 +1101,210 @@ mod tests {
 	use super::*;
 
 	fn kept(credit: u64) -> Kept {
-		Kept { states: vec![], credit, credit_sig: None, pending: None, refused: vec![] }
+		Kept { credit, ..Kept::default() }
+	}
+
+	/// A channel of the wallet's, the owner's and the operator's keys, and
+	/// its states 1 to `n`, the owner paying 100 in each.
+	fn signed_channel(n: u64) -> (ChannelPolicy, elements::secp256k1_zkp::Keypair, elements::secp256k1_zkp::Keypair, Vec<State>) {
+		use arca_covenant::channel::ChannelTerms;
+		use arca_covenant::{Chain, RelativeTime};
+		use elements::hashes::Hash as _;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let secp = Secp256k1::new();
+		let (owner, operator) = (Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap(), Keypair::from_seckey_slice(&secp, &[2; 32]).unwrap());
+		let policy = ChannelPolicy {
+			owner: owner.x_only_public_key().0, operator: operator.x_only_public_key().0, salt: [7; 32],
+			chain: Chain::new(elements::BlockHash::from_byte_array([9; 32])), exit_delay: RelativeTime::from_units(1).unwrap(),
+			terms: ChannelTerms { value: 10_000_000, capacity: 5_000_000, window: RelativeTime::from_units(2).unwrap() },
+		};
+		let mut s = policy.opening();
+		let states = (1..=n).map(|_| {
+			s = s.pay(100, 0).unwrap();
+			s
+		}).collect();
+		(policy, owner, operator, states)
+	}
+
+	/// What an operator that pages its states serves of a channel: pages of
+	/// `page` states past the number asked after, the latest beside each,
+	/// and `states_next` while more follow; every `channel_state` request it
+	/// answered is kept in `asked` (its `states_after`). With `paged` false,
+	/// an older operator: the latest alone, and `states_after` refused.
+	struct Served {
+		policy: ChannelPolicy,
+		owner: elements::secp256k1_zkp::Keypair,
+		operator: elements::secp256k1_zkp::Keypair,
+		states: Vec<State>,
+		page: usize,
+		paged: bool,
+		/// A request that fails (by its place among the requests answered).
+		fail_at: Option<usize>,
+		/// A state served with signatures that do not verify.
+		bad: Option<u64>,
+		asked: Vec<Option<u64>>,
+	}
+
+	impl Served {
+		fn signed(&self, s: &State) -> Value {
+			let d = self.policy.state_message(s).unwrap().digest;
+			let by = if self.bad == Some(s.number) { &self.owner } else { &self.operator };
+			json!({"state": state_json(s), "owner_sig": hex(sign(&self.owner, &d).as_ref()), "operator_sig": hex(sign(by, &d).as_ref())})
+		}
+
+		fn answer(&mut self, after: Option<u64>) -> Result<Value, Error> {
+			self.asked.push(after);
+			if self.fail_at == Some(self.asked.len() - 1) {
+				return Err(Error::Unreachable("the operator's bound on reads".into()));
+			}
+			if !self.paged && after.is_some() {
+				return Err(Error::Server { call: "channel_state".into(), status: 400, code: "malformed".into(),
+					message: "unknown field `states_after`".into() });
+			}
+			let latest = self.states.last().copied().unwrap_or(self.policy.opening());
+			let mut v = self.signed(&latest);
+			v["pending"] = json!(false);
+			if self.paged {
+				let from = after.unwrap_or(0);
+				let page: Vec<&State> = self.states.iter().filter(|s| s.number > from).take(self.page + 1).collect();
+				let more = page.len() > self.page;
+				let page = &page[..page.len().min(self.page)];
+				if !page.is_empty() {
+					v["states"] = json!(page.iter().map(|s| self.signed(s)).collect::<Vec<_>>());
+				}
+				if more {
+					v["states_next"] = json!(page.last().unwrap().number.to_string());
+				}
+			}
+			Ok(v)
+		}
+	}
+
+	fn served(n: u64, page: usize) -> Served {
+		let (policy, owner, operator, states) = signed_channel(n);
+		Served { policy, owner, operator, states, page, paged: true, fail_at: None, bad: None, asked: vec![] }
+	}
+
+	fn read(k: &mut Kept, srv: &mut Served) -> Result<(Value, Vec<String>), (Error, bool)> {
+		let (policy, op) = (srv.policy, srv.operator.x_only_public_key().0);
+		read_channel(k, &policy, &op, |after| srv.answer(after))
+	}
+
+	/// A channel is read from its first state once, a page at a time; once
+	/// every state is kept (`backfilled`), each read asks only for the states
+	/// past its latest, in one request, and a state it keeps already is not
+	/// checked again. What it keeps of the read is kept in the store's form,
+	/// and a store that never wrote it reads as never read.
+	#[test]
+	fn a_channel_is_read_from_its_first_state_once_and_then_past_its_latest() {
+		let mut srv = served(1_200, 500);
+		let mut k = kept(0);
+		let (_, rejected) = read(&mut k, &mut srv).unwrap();
+		assert!(rejected.is_empty(), "{:?}", rejected);
+		assert_eq!(srv.asked, vec![None, Some(500), Some(1_000)], "three pages from the first");
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (1_200, true, None));
+		assert!(k.states.windows(2).all(|w| w[0].0.number + 1 == w[1].0.number), "kept in order");
+
+		// The next read asks past the latest, once: nothing new.
+		srv.asked.clear();
+		read(&mut k, &mut srv).unwrap();
+		assert_eq!(srv.asked, vec![Some(1_200)]);
+		// Two more states: the next read takes them alone.
+		let mut s = *srv.states.last().unwrap();
+		for _ in 0..2 {
+			s = s.pay(100, 0).unwrap();
+			srv.states.push(s);
+		}
+		srv.asked.clear();
+		read(&mut k, &mut srv).unwrap();
+		assert_eq!((srv.asked.clone(), k.states.len()), (vec![Some(1_200)], 1_202));
+
+		// A state kept already is not checked again, whatever signatures are
+		// served beside it; another state of the same number that both
+		// signed refuses the answer, and one they did not sign is kept out.
+		let mut again = served(3, 10);
+		let mut k3 = kept(0);
+		read(&mut k3, &mut again).unwrap();
+		let mut page = again.signed(&again.states[1]);
+		page["owner_sig"] = json!("00");
+		page["states"] = json!([page.clone()]);
+		let (why, low) = take_view(&mut k3, &again.policy, &again.operator.x_only_public_key().0, &page).unwrap();
+		assert_eq!((why.len(), low), (0, None), "kept already, exactly: not checked again");
+		let twin = State { number: 2, owner: again.states[1].owner - 1, operator: again.states[1].operator + 1, folded: 0 };
+		assert!(take_view(&mut k3, &again.policy, &again.operator.x_only_public_key().0, &again.signed(&twin)).is_err());
+		let mut unsigned = again.signed(&twin);
+		unsigned["operator_sig"] = unsigned["owner_sig"].clone();
+		let (why, low) = take_view(&mut k3, &again.policy, &again.operator.x_only_public_key().0, &unsigned).unwrap();
+		assert_eq!((why.len(), low), (1, Some(2)));
+		assert_eq!(k3.state(&again.policy, 2), Some(again.states[1]), "the state kept stands");
+
+		// Kept in the store's form; one written before these fields reads as
+		// never read.
+		let loaded = Kept::load(Some(k.json().to_string())).unwrap();
+		assert_eq!((loaded.states.len(), loaded.backfilled, loaded.cursor), (1_202, true, None));
+		let mut old = k.json();
+		old.as_object_mut().unwrap().remove("backfilled");
+		old.as_object_mut().unwrap().remove("cursor");
+		let loaded = Kept::load(Some(old.to_string())).unwrap();
+		assert_eq!((loaded.states.len(), loaded.backfilled, loaded.cursor), (1_202, false, None));
+	}
+
+	/// A read cut short keeps what it took, and the next goes on from where
+	/// it stopped; one that finds a state that does not check goes on from
+	/// just before it, so the operator can fill the gap; an operator that
+	/// does not page is asked from the first, as before, and never taken to
+	/// have served every state.
+	#[test]
+	fn a_channel_read_cut_short_goes_on_where_it_stopped() {
+		let mut srv = served(1_200, 500);
+		srv.fail_at = Some(1);
+		let mut k = kept(0);
+		let (e, took) = read(&mut k, &mut srv).unwrap_err();
+		assert!(matches!(e, Error::Unreachable(_)) && took, "{:?}", e);
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (501, false, Some(500)), "the first page and the latest, kept");
+		let loaded = Kept::load(Some(k.json().to_string())).unwrap();
+		assert_eq!(loaded.cursor, Some(500), "where it goes on, in the store");
+		srv.fail_at = None;
+		srv.asked.clear();
+		read(&mut k, &mut srv).unwrap();
+		assert_eq!(srv.asked, vec![Some(500), Some(1_000)], "on from where it stopped");
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (1_200, true, None));
+
+		// State 700 served with a signature that does not check: kept out,
+		// and the next read goes on from just before it.
+		let mut srv = served(1_200, 500);
+		srv.bad = Some(700);
+		let mut k = kept(0);
+		let (_, rejected) = read(&mut k, &mut srv).unwrap();
+		assert_eq!(rejected.len(), 1, "{:?}", rejected);
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (1_199, false, Some(699)));
+		srv.bad = None;
+		srv.asked.clear();
+		read(&mut k, &mut srv).unwrap();
+		assert_eq!(srv.asked, vec![Some(699), Some(1_199)], "from just before the gap");
+		assert_eq!((k.states.len(), k.backfilled), (1_200, true));
+		assert_eq!(k.state(&srv.policy, 700), Some(srv.states[699]), "the gap filled");
+
+		// Backfilled, a new state that does not check: read again from it.
+		let mut s = *srv.states.last().unwrap();
+		s = s.pay(100, 0).unwrap();
+		srv.states.push(s);
+		srv.bad = Some(1_201);
+		read(&mut k, &mut srv).unwrap();
+		assert_eq!((k.backfilled, k.cursor), (false, Some(1_200)));
+
+		// An operator that does not page: the latest alone, every read from
+		// the first; one kept as backfilled by a store is asked again so.
+		let mut old = served(4, 500);
+		old.paged = false;
+		let mut k = kept(0);
+		read(&mut k, &mut old).unwrap();
+		assert_eq!((k.states.len(), k.backfilled), (1, false));
+		k.backfilled = true;
+		old.asked.clear();
+		read(&mut k, &mut old).unwrap();
+		assert_eq!(old.asked, vec![Some(4), None], "refused past its latest, asked again from the first");
+		assert_eq!((k.backfilled, k.cursor), (false, None));
 	}
 
 	#[test]
@@ -1033,7 +1393,8 @@ mod tests {
 			{"state": state_json(&off), "owner_sig": "00", "operator_sig": "00"},
 		]);
 		let mut k = kept(0);
-		let rejected = take_view(&mut k, &policy, &op, &page).unwrap();
+		let (rejected, lowest) = take_view(&mut k, &policy, &op, &page).unwrap();
+		assert_eq!(lowest, Some(2), "the lowest state kept out");
 		assert_eq!(k.states.iter().map(|s| s.0.number).collect::<Vec<_>>(), vec![1, 4], "the states that check: {:?}", rejected);
 		assert_eq!(k.latest(&policy), s4, "the highest is the latest");
 		assert_eq!(rejected.len(), 3, "{:?}", rejected);
@@ -1048,7 +1409,8 @@ mod tests {
 		let mut next = signed_by(&s4, &owner, &operator);
 		next["states"] = json!([signed_by(&s2, &owner, &operator), signed_by(&s3, &owner, &operator)]);
 		next["note"] = note(9_000, &other);
-		let rejected = take_view(&mut k, &policy, &op, &next).unwrap();
+		let (rejected, lowest) = take_view(&mut k, &policy, &op, &next).unwrap();
+		assert_eq!(lowest, None, "a note kept out is no state kept out");
 		assert_eq!(k.states.iter().map(|s| s.0.number).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
 		assert_eq!(k.state(&policy, 2), Some(s2));
 		assert_eq!(rejected.len(), 1, "the note of another key: {:?}", rejected);
@@ -1060,7 +1422,7 @@ mod tests {
 		// nothing and refuses nothing.
 		let mut fresh = kept(0);
 		let opening = json!({"state": state_json(&policy.opening()), "owner_sig": null, "operator_sig": null, "note": null});
-		assert!(take_view(&mut fresh, &policy, &op, &opening).unwrap().is_empty());
+		assert_eq!(take_view(&mut fresh, &policy, &op, &opening).unwrap(), (vec![], None));
 		assert!(fresh.states.is_empty());
 
 		// Another state 2 that both signed refuses the answer.
