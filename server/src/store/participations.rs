@@ -492,12 +492,24 @@ impl Store {
 	/// transaction, so no state or payment slips between the read and the
 	/// coin's being given up.
 	pub async fn insert_participation_seen(&self, p: &NewParticipation, seen: &[super::ChannelSeen]) -> Result<(), StoreError> {
-		let mut conn = self.conn().await?;
-		let t = conn.transaction().await?;
-		super::channels::check_seen(&t, seen).await?;
-		insert_participation_in(&t, p, false).await?;
-		t.commit().await?;
-		Ok(())
+		for attempt in 0..2 {
+			let mut conn = self.conn().await?;
+			let t = conn.transaction().await?;
+			let res: Result<(), StoreError> = async {
+				super::channels::check_seen(&t, seen).await?;
+				insert_participation_in(&t, p, false).await?;
+				t.commit().await?;
+				Ok(())
+			}.await;
+			match res {
+				Err(e) if attempt == 0 && e.is_deadlock() => {
+					log::warn!("insert_participation {}: deadlock detected, retrying once", hex(&p.id));
+					continue;
+				},
+				other => return other,
+			}
+		}
+		unreachable!()
 	}
 
 	/// The participation `id`, with its inputs, outputs and fees.
@@ -1534,21 +1546,28 @@ pub(super) async fn insert_participation_in(t: &tokio_postgres::Transaction<'_>,
 				&i64_of(f.filled)?, &i64_of(f.price)?, &f.shared],
 		).await?;
 	}
-	for (k, i) in p.inputs.iter().enumerate() {
+	// Lock input leaf rows in canonical leaf_id order to prevent lock-order
+	// deadlocks across concurrent participations or transfers sharing inputs.
+	let mut lock_order: Vec<[u8; 32]> = p.inputs.iter().map(|i| i.leaf_id).collect();
+	lock_order.sort_unstable();
+	lock_order.dedup();
+	for leaf_id in &lock_order {
 		let r = t.query_opt(
 			"SELECT leaf_id, kind::text, asset, value, owner_key, script_pubkey, hops, record, state::text, spent_by
 			 FROM leaf WHERE leaf_id = $1 FOR UPDATE",
-			&[&&i.leaf_id[..]],
+			&[&&leaf_id[..]],
 		).await?;
 		let leaf = match r {
 			Some(r) => leaf_row(&r)?,
-			None => return Err(StoreError::LeafUnknown(hex(&i.leaf_id))),
+			None => return Err(StoreError::LeafUnknown(hex(leaf_id))),
 		};
 		match leaf.state {
 			super::LeafState::Live => {},
-			super::LeafState::Spent => return Err(StoreError::LeafSpent(hex(&i.leaf_id))),
-			other => return Err(StoreError::LeafNotLive(hex(&i.leaf_id), other.as_str())),
+			super::LeafState::Spent => return Err(StoreError::LeafSpent(hex(leaf_id))),
+			other => return Err(StoreError::LeafNotLive(hex(leaf_id), other.as_str())),
 		}
+	}
+	for (k, i) in p.inputs.iter().enumerate() {
 		let r = t.execute(
 			"INSERT INTO participation_input (participation_id, idx, leaf_id, asset, value, margin, attestation)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7)",

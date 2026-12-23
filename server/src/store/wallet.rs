@@ -175,6 +175,41 @@ impl Store {
 		Ok(conn.execute("UPDATE wallet_coin SET spent_by = NULL WHERE spent_by = $1", &[&&txid[..]]).await?)
 	}
 
+	/// Returns `(txid, vout, spent_by)` for wallet coins marked `spent_by` a
+	/// transaction not tracked in any server table (`round`, `nursery_tx`,
+	/// `watcher_tx`, `distribution_return`, `watched_tx`, `tx_block`). Callers
+	/// must still verify with the node (`unspent(..., true)`) before freeing,
+	/// because spends such as `withdraw` or confirmed no-change spends are not
+	/// recorded in those tables.
+	pub async fn orphaned_wallet_coin_candidates(&self) -> Result<Vec<([u8; 32], u32, [u8; 32])>, StoreError> {
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT c.txid, c.vout, c.spent_by FROM wallet_coin c
+			 WHERE c.spent_by IS NOT NULL
+			   AND NOT EXISTS (SELECT 1 FROM round r WHERE r.txid = c.spent_by)
+			   AND NOT EXISTS (SELECT 1 FROM nursery_tx n WHERE n.txid = c.spent_by)
+			   AND NOT EXISTS (SELECT 1 FROM watcher_tx w WHERE w.txid = c.spent_by)
+			   AND NOT EXISTS (SELECT 1 FROM distribution_return d WHERE d.txid = c.spent_by)
+			   AND NOT EXISTS (SELECT 1 FROM watched_tx x WHERE x.txid = c.spent_by)
+			   AND NOT EXISTS (SELECT 1 FROM tx_block b WHERE b.txid = c.spent_by)",
+			&[],
+		).await?;
+		rows.iter().map(|r| {
+			Ok((array32(r.get(0), "txid")?, r.get::<_, i32>(1) as u32, array32(r.get(2), "spent_by")?))
+		}).collect()
+	}
+
+	/// Clears `spent_by` on a single wallet coin only if it still matches
+	/// `expected_spent_by` (guarding against concurrent reservations).
+	pub async fn release_wallet_coin_if_spent_by(&self, txid: &[u8; 32], vout: u32, expected_spent_by: &[u8; 32]) -> Result<bool, StoreError> {
+		let conn = self.conn().await?;
+		let n = conn.execute(
+			"UPDATE wallet_coin SET spent_by = NULL WHERE txid = $1 AND vout = $2 AND spent_by = $3",
+			&[&&txid[..], &(vout as i32), &&expected_spent_by[..]],
+		).await?;
+		Ok(n == 1)
+	}
+
 	/// The outputs paying the wallet that it refused.
 	pub async fn wallet_refusals(&self) -> Result<Vec<WalletRefusal>, StoreError> {
 		let conn = self.conn().await?;

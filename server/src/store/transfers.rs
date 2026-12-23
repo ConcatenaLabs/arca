@@ -160,26 +160,46 @@ impl Store {
 	#[allow(clippy::too_many_arguments)]
 	pub(crate) async fn record_transfer<F>(&self, transfer_id: &[u8; 32], reassignment: &NewReassignment, admit: F,
 		inputs: &[NewTransferInput], outputs: &[NewTransferOutput], messages: &[super::SignerMessage],
-		delegations: &[([u8; 32], [u8; 64])], locks: &[super::NewLock], steps: &super::ReclaimStepCheck<'_>)
+		delegations: &[([u8; 32], [u8; 64])], locks: &[super::NewLock],
+		ended_locks: &[([u8; 32], super::LockState, Option<[u8; 32]>)], steps: &super::ReclaimStepCheck<'_>)
 		-> Result<(), StoreError>
 	where
-		F: FnOnce(&[(Vec<u8>, Vec<u8>)]) -> Result<(), String>,
+		F: Fn(&[(Vec<u8>, Vec<u8>)]) -> Result<(), String>,
 	{
-		let mut conn = self.conn().await?;
-		let t = conn.transaction().await?;
-		super::delegations::lock_reclaim_nodes(&t, steps.lock_nodes).await?;
-		if let Some((coins, cost)) = steps.check {
-			if !coins.is_empty() {
-				if let Some(v) = crate::delegations::check_reclaim_steps_on(&t, coins, cost).await? {
-					return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+		for attempt in 0..2 {
+			let mut conn = self.conn().await?;
+			let t = conn.transaction().await?;
+			let res: Result<(), StoreError> = async {
+				super::delegations::lock_reclaim_nodes(&t, steps.lock_nodes).await?;
+				if let Some((coins, cost)) = steps.check {
+					if !coins.is_empty() {
+						if let Some(v) = crate::delegations::check_reclaim_steps_on(&t, coins, cost).await? {
+							return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+						}
+					}
 				}
+				record_transfer_in(&t, transfer_id, reassignment, &admit, inputs, outputs, messages).await?;
+				super::delegations::insert_delegations_in(&t, transfer_id, delegations).await?;
+				super::locks::insert_locks_on(&t, transfer_id, locks).await?;
+				let mut sorted_ended: Vec<&([u8; 32], super::LockState, Option<[u8; 32]>)> = ended_locks.iter().collect();
+				sorted_ended.sort_unstable_by_key(|(id, ..)| *id);
+				for (leaf_id, state, preimage) in sorted_ended {
+					if !super::locks::end_lock_in(&t, leaf_id, *state, preimage.as_ref(), transfer_id).await? {
+						return Err(StoreError::LockEnded(super::hex(leaf_id)));
+					}
+				}
+				t.commit().await?;
+				Ok(())
+			}.await;
+			match res {
+				Err(e) if attempt == 0 && e.is_deadlock() => {
+					log::warn!("record_transfer {}: deadlock detected, retrying once", super::hex(transfer_id));
+					continue;
+				},
+				other => return other,
 			}
 		}
-		record_transfer_in(&t, transfer_id, reassignment, admit, inputs, outputs, messages).await?;
-		super::delegations::insert_delegations_in(&t, transfer_id, delegations).await?;
-		super::locks::insert_locks_on(&t, transfer_id, locks).await?;
-		t.commit().await?;
-		Ok(())
+		unreachable!()
 	}
 
 	/// Completes a recorded transfer: the operator's signatures, each output's
@@ -241,51 +261,23 @@ impl Store {
 	/// anything of it. Returns the inputs given back; none when the transfer
 	/// is not recorded or was signed.
 	pub async fn drop_transfer(&self, transfer_id: &[u8; 32], reason: &str) -> Result<Vec<[u8; 32]>, StoreError> {
-		let mut conn = self.conn().await?;
-		let t = conn.transaction().await?;
-		let state = t.query_opt("SELECT state FROM transfer WHERE transfer_id = $1 FOR UPDATE", &[&&transfer_id[..]]).await?;
-		if state.as_ref().map(|r| r.get::<_, &str>(0)) != Some("recorded") {
-			return Ok(vec![]);
+		for attempt in 0..2 {
+			let mut conn = self.conn().await?;
+			let t = conn.transaction().await?;
+			let res: Result<Vec<[u8; 32]>, StoreError> = async {
+				let back = drop_transfer_in(&t, transfer_id, reason).await?;
+				t.commit().await?;
+				Ok(back)
+			}.await;
+			match res {
+				Err(e) if attempt == 0 && e.is_deadlock() => {
+					log::warn!("drop_transfer {}: deadlock detected, retrying once", super::hex(transfer_id));
+					continue;
+				},
+				other => return other,
+			}
 		}
-		let inputs: Vec<Vec<u8>> = t.query("SELECT leaf_id FROM transfer_input WHERE transfer_id = $1", &[&&transfer_id[..]]).await?
-			.iter().map(|r| r.get(0)).collect();
-		let posted = t.query("SELECT leaf_id, mailbox_key FROM transfer_output WHERE transfer_id = $1 ORDER BY idx",
-			&[&&transfer_id[..]]).await?;
-		let outputs: Vec<Vec<u8>> = posted.iter().map(|r| r.get(0)).collect();
-		let mailboxes: Vec<Vec<u8>> = posted.iter().map(|r| r.get(1)).collect();
-		super::mailbox::lock_mailboxes(&t, mailboxes.iter().map(Vec::as_slice)).await?;
-		for r in &posted {
-			let leaf: Vec<u8> = r.get(0);
-			let mailbox: Vec<u8> = r.get(1);
-			let notice = serde_json::json!({"leaf_id": super::hex(&leaf), "transfer_id": super::hex(transfer_id), "reason": reason});
-			t.execute("INSERT INTO mailbox_message (mailbox_key, kind, leaf_id, payload) VALUES ($1, 'withdrawn', NULL, $2)",
-				&[&mailbox, &notice.to_string().into_bytes()]).await?;
-		}
-		t.execute("DELETE FROM reassignment WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
-		t.execute("DELETE FROM transfer_output WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
-		t.execute("DELETE FROM leaf WHERE leaf_id = ANY($1) AND state = 'pending'", &[&outputs]).await?;
-		t.execute(
-			"DELETE FROM arca_script a WHERE ((a.kind = 'checkpoint' AND a.leaf_id = ANY($1)) OR a.leaf_id = ANY($2))
-			 AND NOT EXISTS (SELECT 1 FROM script_sighting s WHERE s.script_pubkey = a.script_pubkey)
-			 AND NOT EXISTS (SELECT 1 FROM leaf l WHERE l.script_pubkey = a.script_pubkey)",
-			&[&inputs, &outputs],
-		).await?;
-		t.execute("DELETE FROM transfer_input WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
-		// The inputs' delegations into it go with it: they name outputs that
-		// will never exist, and each coin given back may delegate again.
-		t.execute("DELETE FROM delegation WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
-		t.execute("DELETE FROM transfer WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
-		// A lock it made goes with it; one it ended is open again.
-		t.execute("DELETE FROM swap_lock WHERE made_by = $1", &[&&transfer_id[..]]).await?;
-		t.execute("UPDATE swap_lock SET state = 'open', ended_by = NULL, updated_at = now() WHERE ended_by = $1",
-			&[&&transfer_id[..]]).await?;
-		let back = t.query(
-			"UPDATE leaf SET state = 'live', spent_by = NULL, updated_at = now()
-			 WHERE leaf_id = ANY($1) AND state = 'spent' AND spent_by = $2 RETURNING leaf_id",
-			&[&inputs, &&transfer_id[..]],
-		).await?;
-		t.commit().await?;
-		back.iter().map(|r| array32(r.get(0), "leaf id")).collect()
+		unreachable!()
 	}
 
 	/// Every transfer recorded and not yet signed, oldest first.
@@ -337,6 +329,55 @@ impl Store {
 	}
 }
 
+/// Drops recorded transfer `transfer_id` inside an open database transaction
+/// `t`: shared by [`Store::drop_transfer`] and [`Store::drop_order_fill`].
+pub(super) async fn drop_transfer_in(t: &tokio_postgres::Transaction<'_>, transfer_id: &[u8; 32], reason: &str)
+	-> Result<Vec<[u8; 32]>, StoreError>
+{
+	let state = t.query_opt("SELECT state FROM transfer WHERE transfer_id = $1 FOR UPDATE", &[&&transfer_id[..]]).await?;
+	if state.as_ref().map(|r| r.get::<_, &str>(0)) != Some("recorded") {
+		return Ok(vec![]);
+	}
+	let inputs: Vec<Vec<u8>> = t.query("SELECT leaf_id FROM transfer_input WHERE transfer_id = $1", &[&&transfer_id[..]]).await?
+		.iter().map(|r| r.get(0)).collect();
+	let posted = t.query("SELECT leaf_id, mailbox_key FROM transfer_output WHERE transfer_id = $1 ORDER BY idx",
+		&[&&transfer_id[..]]).await?;
+	let outputs: Vec<Vec<u8>> = posted.iter().map(|r| r.get(0)).collect();
+	let mailboxes: Vec<Vec<u8>> = posted.iter().map(|r| r.get(1)).collect();
+	super::mailbox::lock_mailboxes(t, mailboxes.iter().map(Vec::as_slice)).await?;
+	for r in &posted {
+		let leaf: Vec<u8> = r.get(0);
+		let mailbox: Vec<u8> = r.get(1);
+		let notice = serde_json::json!({"leaf_id": super::hex(&leaf), "transfer_id": super::hex(transfer_id), "reason": reason});
+		t.execute("INSERT INTO mailbox_message (mailbox_key, kind, leaf_id, payload) VALUES ($1, 'withdrawn', NULL, $2)",
+			&[&mailbox, &notice.to_string().into_bytes()]).await?;
+	}
+	t.execute("DELETE FROM reassignment WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
+	t.execute("DELETE FROM transfer_output WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
+	t.execute("DELETE FROM leaf WHERE leaf_id = ANY($1) AND state = 'pending'", &[&outputs]).await?;
+	t.execute(
+		"DELETE FROM arca_script a WHERE ((a.kind = 'checkpoint' AND a.leaf_id = ANY($1)) OR a.leaf_id = ANY($2))
+		 AND NOT EXISTS (SELECT 1 FROM script_sighting s WHERE s.script_pubkey = a.script_pubkey)
+		 AND NOT EXISTS (SELECT 1 FROM leaf l WHERE l.script_pubkey = a.script_pubkey)",
+		&[&inputs, &outputs],
+	).await?;
+	t.execute("DELETE FROM transfer_input WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
+	// The inputs' delegations into it go with it: they name outputs that
+	// will never exist, and each coin given back may delegate again.
+	t.execute("DELETE FROM delegation WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
+	t.execute("DELETE FROM transfer WHERE transfer_id = $1", &[&&transfer_id[..]]).await?;
+	// A lock it made goes with it; one it ended is open again.
+	t.execute("DELETE FROM swap_lock WHERE made_by = $1", &[&&transfer_id[..]]).await?;
+	t.execute("UPDATE swap_lock SET state = 'open', ended_by = NULL, updated_at = now() WHERE ended_by = $1",
+		&[&&transfer_id[..]]).await?;
+	let back = t.query(
+		"UPDATE leaf SET state = 'live', spent_by = NULL, updated_at = now()
+		 WHERE leaf_id = ANY($1) AND state = 'spent' AND spent_by = $2 RETURNING leaf_id",
+		&[&inputs, &&transfer_id[..]],
+	).await?;
+	back.iter().map(|r| array32(r.get(0), "leaf id")).collect()
+}
+
 /// [`Store::record_transfer`] inside the database transaction `t`, which the
 /// caller commits: a fill of a resting order records its transfer, the order
 /// coin's spend and the fill together.
@@ -355,20 +396,25 @@ where
 		&[&&reassignment.first_output[..]]).await?;
 	let seen: Vec<(Vec<u8>, Vec<u8>)> = seen.iter().map(|r| (r.get(0), r.get(1))).collect();
 	admit(&seen).map_err(StoreError::Mergeable)?;
-	for i in inputs {
+	// Lock input leaf rows in canonical leaf_id order to prevent lock-order
+	// deadlocks across concurrent requests sharing inputs.
+	let mut lock_order: Vec<[u8; 32]> = inputs.iter().map(|i| i.leaf_id).collect();
+	lock_order.sort_unstable();
+	lock_order.dedup();
+	for leaf_id in &lock_order {
 		let r = t.query_opt(
 			"SELECT leaf_id, kind::text, asset, value, owner_key, script_pubkey, hops, record, state::text, spent_by
 			 FROM leaf WHERE leaf_id = $1 FOR UPDATE",
-			&[&&i.leaf_id[..]],
+			&[&&leaf_id[..]],
 		).await?;
 		let leaf: LeafRow = match r {
 			Some(r) => leaf_row(&r)?,
-			None => return Err(StoreError::LeafUnknown(super::hex(&i.leaf_id))),
+			None => return Err(StoreError::LeafUnknown(super::hex(leaf_id))),
 		};
 		match leaf.state {
 			super::LeafState::Live => {},
-			super::LeafState::Spent => return Err(StoreError::LeafSpent(super::hex(&i.leaf_id))),
-			other => return Err(StoreError::LeafNotLive(super::hex(&i.leaf_id), other.as_str())),
+			super::LeafState::Spent => return Err(StoreError::LeafSpent(super::hex(leaf_id))),
+			other => return Err(StoreError::LeafNotLive(super::hex(leaf_id), other.as_str())),
 		}
 	}
 	t.execute("INSERT INTO transfer (transfer_id, request_hash, state) VALUES ($1, $1, 'recorded')",

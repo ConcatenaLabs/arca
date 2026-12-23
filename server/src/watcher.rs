@@ -580,7 +580,8 @@ impl Watcher {
 		laps.lap("reclaims");
 		active.extend(self.collections(now, &batches).await?);
 		laps.lap("collections");
-		self.store.forget_touches(next).await?;
+		let retry_batches: Vec<(i64, u32)> = active.iter().copied().collect();
+		self.store.replace_touches(next, &retry_batches).await?;
 		self.store.set_watch_cursor("due_mtp", now.to_consensus_u32() as i64).await?;
 		*reads = PassReads { from_xid: next, active };
 		drop(reads);

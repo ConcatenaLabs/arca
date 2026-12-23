@@ -272,6 +272,9 @@ pub enum StoreError {
 	CoinPlanned(String),
 	#[error("the unlock hash is one the server knows already: every participation and plan step has a hash of its own")]
 	UnlockHashReused,
+	/// A lock ended by another transfer while recording a transfer.
+	#[error("lock {0} was ended by another transfer")]
+	LockEnded(String),
 }
 
 /// A database error with where the store met it: the place of the `?` that
@@ -338,6 +341,10 @@ impl From<tokio_postgres::Error> for StoreError {
 }
 
 impl StoreError {
+	pub(crate) fn is_deadlock(&self) -> bool {
+		matches!(self, StoreError::Db(d) if d.code().is_some_and(|c| c.code() == "40P01"))
+	}
+
 	fn from_pool(e: bb8::RunError<ConnError>, waited: Duration) -> StoreError {
 		match e {
 			bb8::RunError::TimedOut => StoreError::Busy(waited),

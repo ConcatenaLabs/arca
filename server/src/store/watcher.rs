@@ -427,10 +427,22 @@ impl Store {
 	}
 
 	/// Forgets the touches logged by transactions older than `below`, which
-	/// a pass has read and acted on.
+	/// a pass has read and acted on, while durably re-recording `retry` batches
+	/// so pending retry work survives a restart.
 	pub async fn forget_touches(&self, below: u64) -> Result<(), StoreError> {
-		let conn = self.conn().await?;
-		conn.execute("DELETE FROM watch_touch WHERE xid < $1::text::xid8", &[&below.to_string()]).await?;
+		self.replace_touches(below, &[]).await
+	}
+
+	/// Atomically forgets touches older than `below` and inserts fresh touch
+	/// rows for every batch in `retry`.
+	pub async fn replace_touches(&self, below: u64, retry: &[(i64, u32)]) -> Result<(), StoreError> {
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		t.execute("DELETE FROM watch_touch WHERE xid < $1::text::xid8", &[&below.to_string()]).await?;
+		for &(round_id, vout) in retry {
+			t.execute("INSERT INTO watch_touch (round_id, vout) VALUES ($1, $2)", &[&round_id, &(vout as i32)]).await?;
+		}
+		t.commit().await?;
 		Ok(())
 	}
 

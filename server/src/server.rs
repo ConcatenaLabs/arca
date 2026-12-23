@@ -2048,6 +2048,11 @@ impl Server {
 				..RoundConfig::default()
 			}, participations.active());
 		let forfeits = Forfeits::new(store.clone(), finality.clone(), params.clone(), signer.clone(), cosigner.clone(), rounds.releases());
+		if config.watcher.read_slice < 0
+			|| (config.watcher.read_slice == 0 && !chain_name.as_deref().is_some_and(|n| n.contains("regtest")))
+		{
+			return Err(StartError("watcher.read_slice is at least 1".into()));
+		}
 		let watcher = Watcher::new(store.clone(), finality.clone(), params.clone(), wallet.clone(), nursery.clone(), signer,
 			rounds.clone(), WatcherConfig {
 				reclaim_early: config.watcher.reclaim_early,
@@ -2057,7 +2062,7 @@ impl Server {
 				block_share_vbytes: config.watcher.block_share_vbytes.max(1),
 				block_interval: Duration::from_secs(config.watcher.block_interval_seconds.max(1)),
 				unroll_at_release: config.watcher.unroll_at_release,
-				read_slice: config.watcher.read_slice.max(0),
+				read_slice: config.watcher.read_slice,
 				collect_owed_after,
 			});
 
@@ -2073,6 +2078,30 @@ impl Server {
 				"the chain shows what the database does not know, so the database is older than the chain (restored from an \
 				 older copy, or a commit lost) and serving from it could co-sign or build against what it forgot; restore the \
 				 database to its latest state (see the server's README) before starting: {}", unknown.join("; "))));
+		}
+		// Release any pool coin reservations orphaned by a crash before their
+		// round or watcher transaction was recorded, releasing each coin only
+		// after the node confirms it is still unspent in blocks and mempool.
+		match store.orphaned_wallet_coin_candidates().await {
+			Ok(candidates) => {
+				let mut released = 0u64;
+				for (txid, vout, spent_by) in candidates {
+					let op = elements::OutPoint::new(<elements::Txid as elements::hashes::Hash>::from_byte_array(txid), vout);
+					match finality.call(move |c| c.unspent(&op, true)).await {
+						Ok(Some(_)) => match store.release_wallet_coin_if_spent_by(&txid, vout, &spent_by).await {
+							Ok(true) => released += 1,
+							Ok(false) => {},
+							Err(e) => log::warn!("orphaned wallet coin release for {}:{}: {}", op.txid, vout, e),
+						},
+						Ok(None) => {},
+						Err(e) => log::warn!("orphaned wallet coin check for {}:{}: {}", op.txid, vout, e),
+					}
+				}
+				if released > 0 {
+					log::warn!("released {} orphaned wallet coin reservation(s) at start", released);
+				}
+			},
+			Err(e) => log::warn!("orphaned wallet coin cleanup at start: {}", e),
 		}
 		// A forfeit recorded and never given the operator's half is completed
 		// now, and every minute after (the signer may come back later).

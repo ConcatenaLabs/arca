@@ -745,13 +745,28 @@ impl Cosigner {
 			return Ok(None);
 		}
 
+		let ended_locks: Vec<([u8; 32], crate::store::LockState, Option<[u8; 32]>)> = checked.iter().zip(&req.inputs)
+			.filter_map(|(c, i)| {
+				let spend = i.lock?;
+				let (state, preimage) = crate::locks::ending(spend);
+				Some((c.coin.id.0, state, preimage))
+			}).collect();
+
 		// Recorded before anything is signed; a repeated request finds it.
 		match known {
 			Some(t) if t.signed => return self.answer(&transfer).await.map(Some),
 			// Recorded, not yet signed: the signer was not reached last time.
 			// New delegations supplied on replay are step-checked under the
 			// node locks before insertion; already-stored ones are no-ops.
+			// Ensure any ended locks are recorded atomically while the transfer
+			// is still `'recorded'` (upgrade path from earlier binaries).
 			Some(_) => {
+				if !ended_locks.is_empty() {
+					self.store.ensure_locks_ended(&transfer, &ended_locks).await.map_err(|e| match e {
+						StoreError::LockEnded(id) => CosignError::Lock(format!("the lock {} was ended by another transfer: the operator co-signs one ending of a lock", id)),
+						other => other.into(),
+					})?;
+				}
 				if !made.is_empty() || !del_rows.is_empty() {
 					let nodes = crate::delegations::delegated_node_hashes(&lock_coins);
 					let _step_guards = if !nodes.is_empty() {
@@ -834,24 +849,14 @@ impl Cosigner {
 					lock_nodes: &lock_nodes,
 					check: step_cost.map(|c| (delegating_coins.as_slice(), c)),
 				};
-				self.store.record_transfer(&transfer, &reassignment, admit, &ins, &outs, &signer_messages, &del_rows, &made, &step_check)
+				self.store.record_transfer(&transfer, &reassignment, admit, &ins, &outs, &signer_messages, &del_rows, &made, &ended_locks, &step_check)
 					.await.map_err(|e| match e {
 						StoreError::LeafSpent(id) => CosignError::DoubleSpend(id.parse().unwrap_or(req.inputs[0].leaf_id)),
 						StoreError::LeafNotLive(id, state) => CosignError::NotLive(id.parse().unwrap_or(req.inputs[0].leaf_id), state),
+						StoreError::LockEnded(id) => CosignError::Lock(format!("the lock {} was ended by another transfer: the operator co-signs one ending of a lock", id)),
 						other => other.into(),
 					})?;
 			},
-		}
-
-		// The locks it ends are marked ended by it before anything is signed;
-		// a repeated request changes nothing.
-		for (c, i) in checked.iter().zip(&req.inputs) {
-			let Some(spend) = i.lock else { continue };
-			let (state, preimage) = crate::locks::ending(spend);
-			if !self.store.end_lock(&c.coin.id.0, state, preimage.as_ref(), &transfer).await? {
-				return Err(CosignError::Lock(format!("the lock {} was ended by another transfer: the operator co-signs one ending of a \
-					lock", c.coin.id)));
-			}
 		}
 
 		// Nothing of it is signed while the signer holds anything else under
