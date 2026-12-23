@@ -1,7 +1,7 @@
 //! Offline refresh's plans: what a holder pre-signed for each step, and where
 //! each step stands ([`crate::plans`]).
 
-use super::participations::{draw_nonce, insert_participation_in, NewParticipation};
+use super::participations::{draw_nonce, insert_participation_in, void_participation_in, NewParticipation, ParticipationState};
 use super::{array32, hex, Store, StoreError};
 
 /// Where a plan stands. See the schema for each state.
@@ -252,6 +252,22 @@ async fn read_plan<C: tokio_postgres::GenericClient>(c: &C, id: &[u8; 32]) -> Re
 		});
 	}
 	Ok(Some(plan))
+}
+
+/// Step `idx` of plan `plan` void with `reason` inside `t`, and the plan,
+/// open or done, stopped with it ([`Store::void_step`]). Whether the step
+/// was not void before.
+async fn void_step_in(t: &tokio_postgres::Transaction<'_>, plan: &[u8; 32], idx: u16, reason: &str) -> Result<bool, StoreError> {
+	// A step done can be void too: its round lost after it was final.
+	let n = t.execute(
+		"UPDATE plan_step SET state = 'void', reason = $3, updated_at = now() WHERE plan_id = $1 AND idx = $2 AND state <> 'void'",
+		&[&&plan[..], &(idx as i16), &reason],
+	).await?;
+	t.execute(
+		"UPDATE plan SET state = 'stopped', reason = $2, updated_at = now() WHERE plan_id = $1 AND state IN ('open', 'done')",
+		&[&&plan[..], &format!("step {}: {}", idx, reason)],
+	).await?;
+	Ok(n == 1)
 }
 
 impl Store {
@@ -507,17 +523,59 @@ impl Store {
 	pub async fn void_step(&self, plan: &[u8; 32], idx: u16, reason: &str) -> Result<bool, StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
-		// A step done can be void too: its round lost after it was final.
-		let n = t.execute(
-			"UPDATE plan_step SET state = 'void', reason = $3, updated_at = now() WHERE plan_id = $1 AND idx = $2 AND state <> 'void'",
-			&[&&plan[..], &(idx as i16), &reason],
-		).await?;
-		t.execute(
-			"UPDATE plan SET state = 'stopped', reason = $2, updated_at = now() WHERE plan_id = $1 AND state IN ('open', 'done')",
-			&[&&plan[..], &format!("step {}: {}", idx, reason)],
-		).await?;
+		let voided = void_step_in(&t, plan, idx, reason).await?;
 		t.commit().await?;
-		Ok(n == 1)
+		Ok(voided)
+	}
+
+	/// Settles the running step `idx` of plan `plan` by where its
+	/// participation stands, whole or not at all, the step and the
+	/// participation locked together:
+	/// - void or expired (a round's checks void a step's participation and
+	///   leave the step as it was): the step is void with the
+	///   participation's reason, and the plan stopped;
+	/// - pending, with `expire_pending` given (no round took it before the
+	///   plan's own last date): the participation is void with that reason,
+	///   as [`Store::void_participation`] leaves it (its coin given back, the
+	///   key it wanted free), and the step void and the plan stopped with it,
+	///   so no round takes it once its coin's batch is released;
+	/// - pending otherwise, issued or released: left as it is, for its round
+	///   to decide ([`Store::finish_step`]).
+	///
+	/// Returns the participation's state after that; `None` when the step is
+	/// not running.
+	pub async fn settle_running_step(&self, plan: &[u8; 32], idx: u16, expire_pending: Option<&str>)
+		-> Result<Option<ParticipationState>, StoreError>
+	{
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let Some(r) = t.query_opt(
+			"SELECT p.participation_id, p.state::text, p.void_reason FROM plan_step s
+			 JOIN participation p ON p.participation_id = s.participation_id
+			 WHERE s.plan_id = $1 AND s.idx = $2 AND s.state = 'running'
+			 FOR UPDATE OF s, p",
+			&[&&plan[..], &(idx as i16)],
+		).await? else {
+			return Ok(None);
+		};
+		let pid = array32(r.get(0), "participation id")?;
+		let state = ParticipationState::parse(r.get(1))?;
+		let reason: Option<String> = r.get(2);
+		let after = match (state, expire_pending) {
+			(ParticipationState::Void | ParticipationState::Expired, _) => {
+				let why = reason.unwrap_or_else(|| format!("its participation {} is {}", hex(&pid), state.as_str()));
+				void_step_in(&t, plan, idx, &why).await?;
+				state
+			},
+			(ParticipationState::Pending, Some(why)) => {
+				void_participation_in(&t, &pid, why).await?;
+				void_step_in(&t, plan, idx, why).await?;
+				ParticipationState::Void
+			},
+			(ParticipationState::Pending | ParticipationState::Issued | ParticipationState::Released, _) => state,
+		};
+		t.commit().await?;
+		Ok(Some(after))
 	}
 
 	/// Cancels the steps of plan `plan` that have not started: the plan,

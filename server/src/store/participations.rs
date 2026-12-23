@@ -1107,15 +1107,9 @@ impl Store {
 	pub async fn void_participation(&self, id: &[u8; 32], why: &str) -> Result<bool, StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
-		let n = t.execute(
-			"UPDATE participation SET state = 'void', void_reason = $2, updated_at = now() WHERE participation_id = $1 AND state = 'pending'",
-			&[&&id[..], &why],
-		).await?;
-		if n != 1 {
+		if !void_participation_in(&t, id, why).await? {
 			return Ok(false);
 		}
-		give_back(&t, id).await?;
-		free_keys(&t, id).await?;
 		t.commit().await?;
 		Ok(true)
 	}
@@ -1444,6 +1438,23 @@ async fn lock_in_round(t: &tokio_postgres::Transaction<'_>, id: &[u8; 32], attem
 		return Err(StoreError::NotInRound(state.as_str()));
 	}
 	Ok(state)
+}
+
+/// [`Store::void_participation`] inside `t`, which the caller commits: the
+/// participation `id` void with `why` if it is pending, each coin it gave up
+/// for which no forfeit was ever signed given back ([`give_back`]) and the
+/// keys it wanted free ([`free_keys`]). Whether it was pending.
+pub(super) async fn void_participation_in(t: &tokio_postgres::Transaction<'_>, id: &[u8; 32], why: &str) -> Result<bool, StoreError> {
+	let n = t.execute(
+		"UPDATE participation SET state = 'void', void_reason = $2, updated_at = now() WHERE participation_id = $1 AND state = 'pending'",
+		&[&&id[..], &why],
+	).await?;
+	if n != 1 {
+		return Ok(false);
+	}
+	give_back(t, id).await?;
+	free_keys(t, id).await?;
+	Ok(true)
 }
 
 /// The keys participation `id` wanted, free again: it is void or expired, and

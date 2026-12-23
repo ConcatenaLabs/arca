@@ -1554,7 +1554,11 @@ What the server does with a plan once it holds it:
   five days before a coin's expiry from which a step runs), as the holder's
   wallet reckons it. A holder away on a plan finds that coin unswept. From
   that date no step starts, and once no step that gives the coin up is in a
-  round the batch is released as any other: the coin is brought on the chain
+  round the batch is released as any other. A step is in a round only while
+  its participation is issued: one a round's checks voided voids the step
+  and stops the plan, and one still pending at that date is voided with it,
+  its coin given back, so no round takes it once the batch is released. The
+  coin is then brought on the chain
   under its holder's key before any sweep, a leaf a step made by the
   operator's own unroll authorisations where its holder has not handed over
   its own. So a holder that stops its own plan holds the operator's batch no
@@ -4536,7 +4540,10 @@ brought on the chain answered with that step's refund, which pays the holder
 the step's value at its address. A stopped plan's coin is held, its batch not
 released past its expiry, until the holder cancels the plan, and one whose
 holder never cancels it no longer than the plan's own last date, the coin then
-brought on the chain under its holder's key. A step whose
+brought on the chain under its holder's key. A running step whose
+participation a round's checks voided is void and its plan stopped, and one
+still pending at the plan's own last date is voided with its step, its coin
+given back: neither holds its batch past that date. A step whose
 round is lost (its block disconnected and the operator's input taken by
 another transaction, final) is void, the plan stopped, and the holder takes
 the coin the step gave up home with nothing answering it. Every refusal of a

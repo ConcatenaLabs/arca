@@ -367,6 +367,57 @@ async fn a_stopped_plan_holds_its_batch_no_longer_than_its_own_last_date() {
 	assert_eq!(plan_status(&r, &m.id)["state"], "stopped", "the plan stands as it was; its coin is its holder's on the chain");
 }
 
+/// A running step holds its coin's batch past the plan's own last date only
+/// while its participation is in a round. One a round's checks voided, its
+/// step left running, is settled: the step void, the plan stopped, and the
+/// batch held by the plan's dates alone. One still pending at that date is
+/// voided with its step, its coin given back, and holds nothing either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_running_step_no_round_decides_holds_its_batch_no_longer() {
+	let mut r = common::rounds::start_with_sweep().await;
+	let cv = round_coin(&mut r, "RV").await;
+	let cp = round_coin(&mut r, "RP").await;
+	let (ev, ep) = (expiry_of(&cv), expiry_of(&cp));
+	let mv = make_plan(&r, &cv, "RV", 1);
+	let mp = make_plan(&r, &cp, "RP", 1);
+	assert_eq!(r.http.post("submit_plan", &mv.body).ok()["state"], "open");
+	assert_eq!(r.http.post("submit_plan", &mp.body).ok()["state"], "open");
+	// Both steps start in their coins' free window; no round runs them.
+	let now = mtp(&r).to_consensus_u32();
+	advance_mtp(&r, ev.max(ep) - 5 * DAY + HOUR - now).await;
+	r.synced().await;
+	let store = &r.server.store;
+	assert_eq!(server::plans::apply(store, &r.server.params, mtp(&r)).await.unwrap(), 2, "both steps start");
+
+	// V's participation voided as a round's checks void one, its step left
+	// running.
+	let pv = server::plans::step_participation_id(&mv.id, 1);
+	assert!(store.void_participation(&pv, "voided by a round's check, for this test").await.unwrap());
+	assert_eq!(plan_status(&r, &mv.id)["steps"][0]["state"], "running");
+	let bv = store.batch_leaf(&cv.held.id.0).await.unwrap().unwrap();
+	let until = server::plans::hold_until(ev, 1);
+	server::plans::holds_batch(store, bv.round_id, bv.vout, until - 1).await.unwrap().expect("held within the plan's dates");
+	let st = plan_status(&r, &mv.id);
+	println!("V's plan, its step's participation void: {}", st);
+	assert_eq!((st["state"].clone(), st["steps"][0]["state"].clone()), (json!("stopped"), json!("void")), "{}", st);
+	assert!(server::plans::holds_batch(store, bv.round_id, bv.vout, until).await.unwrap().is_none(), "past its dates nothing holds it");
+
+	// P's participation, still pending, holds its batch within the plan's
+	// dates and is voided at its last date.
+	let pp = server::plans::step_participation_id(&mp.id, 1);
+	let bp = store.batch_leaf(&cp.held.id.0).await.unwrap().unwrap();
+	let until = server::plans::hold_until(ep, 1);
+	server::plans::holds_batch(store, bp.round_id, bp.vout, until - 1).await.unwrap().expect("held within the plan's dates");
+	assert_eq!(plan_status(&r, &mp.id)["steps"][0]["state"], "running", "still pending within its dates");
+	assert!(server::plans::holds_batch(store, bp.round_id, bp.vout, until).await.unwrap().is_none(), "no round took it by its last date");
+	let st = plan_status(&r, &mp.id);
+	println!("P's plan, its step's participation pending at its last date: {}", st);
+	assert_eq!((st["state"].clone(), st["steps"][0]["state"].clone()), (json!("stopped"), json!("void")), "{}", st);
+	assert_eq!(store.participation(&pp).await.unwrap().unwrap().state, server::store::ParticipationState::Void);
+	assert_eq!(store.leaf(&cp.held.id.0).await.unwrap().unwrap().state, server::store::LeafState::Live, "its coin given back");
+	assert!(r.server.rounds.run_round().await.unwrap().is_none(), "no round takes either step");
+}
+
 /// A plan answers its own quote: one asked for another coin, or with another
 /// margin than the quote named, is refused. A coin paid out of round to the
 /// key a waiting step names is refused, and the step runs under it all the

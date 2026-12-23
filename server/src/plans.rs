@@ -756,6 +756,18 @@ pub async fn apply(store: &Store, params: &Params, now: MedianTime) -> Result<us
 	for id in store.open_plans().await? {
 		let Some(plan) = store.plan(&id).await? else { continue };
 		let Some(next) = plan.next().cloned() else { continue };
+		// A running step whose participation a round's checks voided, or
+		// that no round took before the plan's own last date, is void: it
+		// holds its coin's batch no longer ([`holds_batch`]).
+		if next.state == StepState::Running {
+			let until = plan_hold_until(store, &plan).await?;
+			if let Some(ParticipationState::Void | ParticipationState::Expired) =
+				store.settle_running_step(&id, next.step.idx, past_last_date(now.to_consensus_u32(), until).as_deref()).await?
+			{
+				log::warn!("plan {}: step {} is void and the plan stopped: its participation will not run", hex(&id), next.step.idx);
+			}
+			continue;
+		}
 		if next.state != StepState::Waiting {
 			continue;
 		}
@@ -951,6 +963,28 @@ pub fn holds_at(running: bool, now: u32, until: Option<u32>) -> bool {
 	running || until.is_none_or(|u| now < u)
 }
 
+/// Whether a running step whose participation stands at `state` (once
+/// [`Store::settle_running_step`] has settled it) is in a round that decides
+/// its coin at `now`, the plan's own last date `until`: an issued one is; a
+/// pending one only before that date (past it, it is voided first); a
+/// released one is the round's already, its step done at the next pass
+/// ([`finish`]); a void or expired one never runs.
+pub fn running_holds(state: ParticipationState, now: u32, until: Option<u32>) -> bool {
+	match state {
+		ParticipationState::Issued => true,
+		ParticipationState::Pending => until.is_none_or(|u| now < u),
+		ParticipationState::Released | ParticipationState::Void | ParticipationState::Expired => false,
+	}
+}
+
+/// Why a running step's participation still pending at `now` is voided:
+/// `now` is at or past the plan's own last date `until`. `None` before it,
+/// or while it cannot be read.
+fn past_last_date(now: u32, until: Option<u32>) -> Option<String> {
+	until.filter(|u| now >= *u).map(|u| format!("no round took the step's participation by the plan's own last date, median time {}: \
+		its coin is its holder's, brought on the chain under its key at its batch's release", u))
+}
+
 /// Why the batch at output `vout` of the round `round_id` must not be
 /// released at `now`, or `None`: it holds the current coin of a plan that
 /// is open or stopped, which is not on the chain, while [`holds_at`] says
@@ -970,8 +1004,17 @@ pub async fn holds_batch(store: &Store, round_id: i64, vout: u32, now: u32) -> R
 		if matches!(row.state, LeafState::Lost | LeafState::Expired) || !store.sightings_of(&row.script_pubkey).await?.is_empty() {
 			continue;
 		}
-		let running = plan.steps.iter().any(|s| s.state == StepState::Running);
 		let until = plan_hold_until(store, &plan).await?;
+		// A step holds the batch past the plan's own last date only while a
+		// round decides its participation: one voided by a round's checks
+		// holds nothing, and one no round took by that date is voided first
+		// ([`Store::settle_running_step`]).
+		let mut running = false;
+		for s in plan.steps.iter().filter(|s| s.state == StepState::Running) {
+			if let Some(state) = store.settle_running_step(&id, s.step.idx, past_last_date(now, until).as_deref()).await? {
+				running |= running_holds(state, now, until);
+			}
+		}
 		if !holds_at(running, now, until) {
 			continue;
 		}
@@ -1206,9 +1249,9 @@ mod tests {
 	use arca_covenant::plan::PlanStep;
 	use arca_covenant::{LeafId, RelativeTime, WalletPolicy};
 
-	use super::{answers_quote, hold_until, holds_at, PlanError};
+	use super::{answers_quote, hold_until, holds_at, past_last_date, running_holds, PlanError};
 	use crate::params::FeeSchedule;
-	use crate::store::QuoteTerms;
+	use crate::store::{ParticipationState, QuoteTerms};
 
 	const DAY: u32 = 86_400;
 
@@ -1274,5 +1317,36 @@ mod tests {
 		assert!(!holds_at(false, until + 30 * DAY, Some(until)));
 		assert!(holds_at(true, until + 30 * DAY, Some(until)), "a step in a round decides the coin first");
 		assert!(holds_at(false, until + 30 * DAY, None), "held while the date cannot be read");
+	}
+
+	/// A running step holds its coin's batch past the plan's own last date
+	/// only while a round decides its participation: not once a round's
+	/// checks voided it, nor while it is still pending past that date (it is
+	/// voided then, and its coin goes home).
+	#[test]
+	fn a_running_step_holds_its_batch_only_while_a_round_decides_it() {
+		use ParticipationState::{Expired, Issued, Pending, Released, Void};
+		let u = 1_800_000_000;
+		let until = Some(u);
+		let (before, past) = (u - 1, u + 30 * DAY);
+		for now in [before, u, past] {
+			assert!(running_holds(Issued, now, until), "in a round that decides the coin");
+			assert!(!running_holds(Void, now, until), "voided by a round's checks");
+			assert!(!running_holds(Expired, now, until));
+			assert!(!running_holds(Released, now, until), "the round's already");
+		}
+		assert!(running_holds(Pending, before, until));
+		assert!(!running_holds(Pending, u, until), "from the plan's last date");
+		assert!(!running_holds(Pending, past, until));
+		assert!(running_holds(Pending, past, None), "held while the date cannot be read");
+		// The batch, as `holds_batch` reads it past the date.
+		assert!(!holds_at(running_holds(Void, past, until), past, until), "a void participation holds nothing");
+		assert!(!holds_at(running_holds(Pending, past, until), past, until), "nor one no round took");
+		assert!(holds_at(running_holds(Issued, past, until), past, until), "an issued one does");
+		assert!(holds_at(running_holds(Void, before, until), before, until), "before the date the plan's own dates hold it");
+		// A pending participation is voided only from that date.
+		assert_eq!(past_last_date(before, until), None);
+		assert!(past_last_date(u, until).is_some_and(|why| why.contains(&u.to_string())));
+		assert_eq!(past_last_date(past, None), None, "nothing is voided while the date cannot be read");
 	}
 }
