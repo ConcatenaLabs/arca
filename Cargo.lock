@@ -1500,7 +1500,7 @@ checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
 [[package]]
 name = "elements"
 version = "0.25.3"
-source = "git+https://github.com/ConcatenaLabs/SWK?rev=87a9f5e7f98356a2c00712884019079566aacfec#87a9f5e7f98356a2c00712884019079566aacfec"
+source = "git+https://github.com/ConcatenaLabs/SWK?rev=fec7b47c2d32d422b918ea61d30a3988cf643771#fec7b47c2d32d422b918ea61d30a3988cf643771"
 dependencies = [
  "bech32",
  "bitcoin",
@@ -4460,7 +4460,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.2",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

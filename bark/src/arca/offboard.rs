@@ -1559,6 +1559,7 @@ mod test {
 				merkle_root: make_merkle(std::slice::from_ref(&genesis_tx)),
 				time: TEST_NOW - 1_000, height: 0, ext: Default::default(),
 				bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: vec![genesis_tx],
 		}
@@ -1602,6 +1603,7 @@ mod test {
 				version: 0x20000000, prev_blockhash: genesis_hash, merkle_root: make_merkle(&block1_txs),
 				time: TEST_NOW, height: 1, ext: Default::default(),
 				bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: block1_txs,
 		};
