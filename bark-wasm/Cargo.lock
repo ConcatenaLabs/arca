@@ -3969,7 +3969,7 @@ dependencies = [
 [[patch.unused]]
 name = "elements"
 version = "0.25.3"
-source = "git+https://github.com/ConcatenaLabs/SWK?rev=87a9f5e7f98356a2c00712884019079566aacfec#87a9f5e7f98356a2c00712884019079566aacfec"
+source = "git+https://github.com/ConcatenaLabs/SWK?rev=fec7b47c2d32d422b918ea61d30a3988cf643771#fec7b47c2d32d422b918ea61d30a3988cf643771"
 
 [[patch.unused]]
 name = "lwk_common"
