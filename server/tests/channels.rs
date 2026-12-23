@@ -406,3 +406,43 @@ async fn the_watcher_answers_a_stale_channel_state_under_a_deferred_participatio
 	assert_eq!(tx.output[0].script_pubkey, c.policy.script_pubkey(&c1), "the update advances to Eve's latest state 1");
 	assert_eq!(status(&r, &pid)["state"], "void", "the deferred no-forfeit participation is voided");
 }
+
+/// An interrupted channel update left unsigned in the store blocks both
+/// channels as `channel_busy`; the server's `finish_unsigned` pass completes
+/// both state and note from the stored owner signature and unblocks both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finish_unsigned_completes_an_interrupted_channel_update() {
+	let mut r = start().await;
+	let ch = open(&mut r, &[keypair("grace"), keypair("heidi")]).await;
+	let (c, d) = (&ch[0], &ch[1]);
+
+	// Insert state 1 and its receiver note unsigned, simulating a signer outage
+	// after `begin_channel_state` committed.
+	let c1 = c.policy.opening().pay(50_000, 0).unwrap();
+	let owner_sig = sign_digest(&c.key, &c.policy.state_message(&c1).unwrap().digest, &random32());
+	let new = server::store::NewChannelState {
+		leaf_id: c.id().0,
+		state: c1,
+		owner_sig: *owner_sig.as_ref(),
+		pays: Some((d.id().0, 50_000)),
+		script_pubkey: c.policy.script_pubkey(&c1).to_bytes(),
+	};
+	r.server.store.begin_channel_state(&new, |_, _, _| Ok(())).await.unwrap();
+
+	// While unsigned, the receiving channel cannot fold/update either.
+	let d1 = d.policy.opening();
+	let busy = update(&r, d, &d1, None);
+	assert_eq!(busy.refusal().0, "conflict", "{}", busy.json);
+
+	// The recovery pass completes both the payer's state and the receiver's note.
+	let done = r.server.channels.finish_unsigned().await.unwrap();
+	assert_eq!(done, 1);
+	let latest = r.server.store.channel_latest_signed(&c.id().0).await.unwrap().expect("signed state");
+	assert_eq!(latest.state.number, 1);
+	let note = r.server.store.channel_note_signed(&d.id().0).await.unwrap().expect("signed note");
+	assert_eq!(note.credit, 50_000);
+
+	// Both channels are unblocked: Heidi folds the credit into state 1.
+	let d_fold = d.policy.opening().pay(0, 50_000).unwrap();
+	update(&r, d, &d_fold, None).ok();
+}

@@ -1705,10 +1705,12 @@ async fn a_tree_whose_reserves_cannot_pay_its_exit_is_refused() {
 	let refusals = c.ok(&["refusals"]);
 	assert!(refusals.to_string().contains(&format!("declined round {}", round.txid())), "said in its refusals: {}", refusals);
 	// The node no longer takes Y: one atom is the rule there, and the coin
-	// is refreshed in a round of its own.
+	// is refreshed in a round of its own once its decline strike cooldown ends.
 	set_fee_rates(&r, &[(x, 100_000_000)]);
 	let p = c.ok(&["participate", "--leaf", &board]);
 	assert_eq!(p["participations"][0]["exit_needs_fee_coin"]["assets"], json!([y.to_string()]), "{}", p);
+	tokio::task::block_in_place(|| common::node::advance_mtp(&r.rt, r.server.params.fill_forfeit_window_seconds + 1));
+	r.synced().await;
 	final_round(&r).await;
 	let s = c.ok(&["sync"]);
 	let done = s["participations"].as_array().unwrap().iter().find(|p| p["state"] == "released").cloned()

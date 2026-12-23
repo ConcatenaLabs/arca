@@ -1340,6 +1340,9 @@ impl Participations {
 		let mut last_times = Vec::with_capacity(inputs.len());
 		let policy = self.params.participation_policy(now);
 		for (k, i) in inputs.iter().enumerate() {
+			if let Some(why) = crate::plans::blocks_participation(&self.store, &i.leaf_id.0, id).await? {
+				return Err(ParticipationError::Planned(why));
+			}
 			let c = coins::check_plain(&self.store, &policy, &i.leaf_id, id, coins::BoardDates::Within(Params::PARTICIPATION_HORIZON)).await?;
 			if c.coin.leaf.htlc.is_some() {
 				return Err(ParticipationError::HtlcInput(k, i.leaf_id));

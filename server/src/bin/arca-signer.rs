@@ -1357,17 +1357,18 @@ async fn answer(state: &State, line: &str) -> Response {
 				},
 			}
 		},
-		Request::ChannelNote { channel, state: wire_state, owner_sig, credit } => {
+		Request::ChannelNote { channel, state: wire_state, owner_sig, credit, check } => {
 			let credit = match parse_amount(&credit) {
 				Ok(c) => c,
 				Err(e) => return declined(format!("credit: {}", e)),
 			};
 			let signed = channel_ask(state, &channel, &wire_state, owner_sig.as_deref(), Some(credit))
-				.and_then(|ask| Ok((sign_channel(state, &ask, false)?, ask.what)));
+				.and_then(|ask| Ok((sign_channel(state, &ask, check)?, ask.what)));
 			match signed {
-				Ok((sig, what)) => {
+				Ok((None, _)) => none,
+				Ok((Some(sig), what)) => {
 					eprintln!("arca-signer: signed {}", what);
-					Response { signature: sig.map(|s| hex(s.as_ref())), ..none }
+					Response { signature: Some(hex(sig.as_ref())), ..none }
 				},
 				Err(e) => {
 					eprintln!("arca-signer: refused a channel note: {}", e.error.as_deref().unwrap_or(""));
@@ -1905,7 +1906,7 @@ mod tests {
 
 	async fn ask_note(state: &State, owner: &Keypair, p: &ChannelPolicy, st: &arca_covenant::State, credit: u64) -> Response {
 		let req = Request::ChannelNote { channel: WireChannel::from_policy(p), state: WireState::from_state(st),
-			owner_sig: (st.number > 0).then(|| owner_sig(owner, p, st)), credit: credit.to_string() };
+			owner_sig: (st.number > 0).then(|| owner_sig(owner, p, st)), credit: credit.to_string(), check: false };
 		answer(state, &serde_json::to_string(&req).unwrap()).await
 	}
 

@@ -14,7 +14,8 @@
 //! channel's latest state and its latest note, records it together with the
 //! receiver's next note (the receiver's latest credit plus the amount, within
 //! the operator's side of the receiver's latest state: the capacity already
-//! there), then has the signer sign the note and then the state, and answers
+//! there), checks the receiver's note with the signer, then has the signer
+//! sign the payer's state and then the receiver's note, and answers
 //! with both. The receiver needs nothing more and need not be online: the
 //! note is enforceable on the chain with nobody's help. The payer relies on
 //! the operator for this one request; a request repeated after a lost answer
@@ -277,15 +278,31 @@ impl Channels {
 			Begun::New(credit) => (None, credit.map(|c| (c, None))),
 			Begun::Again(row, note) => (row.operator_sig, note.map(|n| (n.credit, n.signature))),
 		};
-		// The payer's state is checked with the signer before the note is
-		// signed: a state it refuses for good is dropped with nothing signed.
-		if state_sig.is_none() && u.pay.is_some() {
-			if let Err(e) = self.signer.check_channel_state(&policy, &u.state, &u.owner_sig).await {
-				return Err(self.refused(&u.leaf, u.state.number, e).await);
+		// Check the receiver's note admissibility with the signer before
+		// signing the payer's state: if the receiver's channel is closed or
+		// out of sync in the signer, drop both unsigned rows with nothing signed.
+		if state_sig.is_none() {
+			if let (Some((to, _)), Some(rp), Some((credit, None))) = (&u.pay, &receiver, &note) {
+				let (rstate, rsig) = self.signed_state(to, rp).await?;
+				if let Err(e) = self.signer.check_channel_note(rp, &rstate, rsig.as_ref(), *credit).await {
+					return Err(self.refused(&u.leaf, u.state.number, e).await);
+				}
 			}
 		}
-		// The receiver's note first: a note signed with the payer's state
-		// refused would be the operator's loss, never a holder's.
+		// Sign the payer's state before the receiver's credit note: once the
+		// payer's state is co-signed, a transient failure on the note never
+		// leaves the receiver with credit backed by an unsigned payer state,
+		// and `finish_unsigned` completes the note once the signer answers.
+		let operator_sig = match state_sig {
+			Some(s) => sig(&s)?,
+			None => match self.signer.channel_state(&policy, &u.state, &u.owner_sig).await {
+				Ok(s) => {
+					self.store.set_channel_state_sig(&u.leaf.0, u.state.number, s.as_ref().try_into().expect("64 bytes")).await?;
+					s
+				},
+				Err(e) => return Err(self.refused(&u.leaf, u.state.number, e).await),
+			},
+		};
 		let note = match (&u.pay, receiver, note) {
 			(Some((to, _)), Some(rp), Some((credit, existing))) => {
 				let s = match existing {
@@ -305,19 +322,52 @@ impl Channels {
 			},
 			_ => None,
 		};
-		let operator_sig = match state_sig {
-			Some(s) => sig(&s)?,
-			None => match self.signer.channel_state(&policy, &u.state, &u.owner_sig).await {
-				Ok(s) => {
-					self.store.set_channel_state_sig(&u.leaf.0, u.state.number, s.as_ref().try_into().expect("64 bytes")).await?;
-					s
-				},
-				Err(e) => return Err(self.refused(&u.leaf, u.state.number, e).await),
-			},
-		};
 		log::info!("channel {} state {}: owner {}, operator {}{}", u.leaf, u.state.number, u.state.owner, u.state.operator,
 			match &note { Some((to, c, _)) => format!(", paid {} into channel {} (credit {})", amount, to, c), None => String::new() });
 		Ok(Answer { operator_sig, note })
+	}
+
+	/// Completes every channel update left unsigned after a transient signer
+	/// failure, or drops an unsigned update that can no longer be completed
+	/// (neither state nor note signed), so neither channel stays wedged waiting
+	/// for the original payer to retry.
+	pub async fn finish_unsigned(&self) -> Result<usize, ChannelError> {
+		let mut done = 0;
+		for (row, note) in self.store.unsigned_channel_states().await? {
+			let leaf = LeafId(row.leaf_id);
+			let owner_sig = match sig(&row.owner_sig) {
+				Ok(s) => s,
+				Err(e) => {
+					log::error!("channel {} state {}: stored owner signature unreadable: {}", leaf, row.state.number, e);
+					if row.operator_sig.is_none() && note.as_ref().is_none_or(|n| n.signature.is_none()) {
+						let _ = self.store.drop_channel_state(&row.leaf_id, row.state.number).await;
+					}
+					continue;
+				},
+			};
+			let u = Update { leaf, state: row.state, owner_sig, pay: row.pays.map(|(to, amt)| (LeafId(to), amt)) };
+			match self.update(&u).await {
+				Ok(_) => {
+					done += 1;
+					log::info!("channel {} state {}, left unsigned, completed by the server", leaf, row.state.number);
+				},
+				Err(ChannelError::Signer(e)) if !e.is_final() => {
+					log::warn!("channel {} state {} stays unsigned for now: {}", leaf, row.state.number, e);
+				},
+				Err(e) => {
+					if row.operator_sig.is_none() && note.as_ref().is_none_or(|n| n.signature.is_none()) {
+						if let Err(d) = self.store.drop_channel_state(&row.leaf_id, row.state.number).await {
+							log::error!("channel {} state {}: could not drop uncompletable unsigned row ({}): {}", leaf, row.state.number, e, d);
+						} else {
+							log::warn!("channel {} state {}: dropped unsigned row that could not be completed: {}", leaf, row.state.number, e);
+						}
+					} else {
+						log::warn!("channel {} state {} is partially signed and could not be completed: {}", leaf, row.state.number, e);
+					}
+				},
+			}
+		}
+		Ok(done)
 	}
 
 	/// The latest signed state of channel `id` and its owner's signature, or

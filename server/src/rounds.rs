@@ -2734,8 +2734,23 @@ impl Rounds {
 				deadline, as any other", whole + unsigned, round_txid)));
 		}
 		if self.store.expire_participation(id, u32::MAX).await? {
-			log::warn!("participation {} expired at the request of the owners of its coins, who declined round {}: {}; its coins are \
-				given back, its new leaves never credited", crate::signer::hex(id), round_txid, why);
+			if !p.inputs.is_empty() {
+				let window = self.params.fill_forfeit_window_seconds;
+				match self.now().await {
+					Ok(now) => match self.store.strike_coins(&Self::given_up(&p), now.to_consensus_u32(), window.max(1), STRIKE_CAP).await {
+						Ok(until) => log::warn!("participation {} expired at the request of the owners of its coins, who declined round {}: {}; \
+							its coins are given back, its new leaves never credited, and its coins run again only in a round of their own, from median time {}",
+							crate::signer::hex(id), round_txid, why, until),
+						Err(e) => log::warn!("participation {} expired on decline of round {}, but striking its coins failed: {}",
+							crate::signer::hex(id), round_txid, e),
+					},
+					Err(e) => log::warn!("participation {} expired on decline of round {}, but reading median time to strike its coins failed: {}",
+						crate::signer::hex(id), round_txid, e),
+				}
+			} else {
+				log::warn!("participation {} expired at the request of the owners of its coins, who declined round {}: {}; its coins are \
+					given back, its new leaves never credited", crate::signer::hex(id), round_txid, why);
+			}
 			return Ok(Declined::Expired);
 		}
 		Ok(Declined::Refused("it was released or expired meanwhile".into()))
@@ -3403,10 +3418,29 @@ impl Rounds {
 				ask.given.insert(i.leaf_id);
 			}
 			// A holder moving coins out of the Ark (an offboard: a stake, a
-			// withdrawal) is never held by the cap: the cap holds refreshes
-			// back so that the pool keeps what such moves need, and holding
-			// them too would leave that float unused.
-			ask.exempt |= row.outputs.iter().any(|o| matches!(o.kind, WantedKind::Offboard { .. }));
+			// withdrawal) is exempt from the cap only for the offboard's own
+			// value: a pure offboard runs whatever the cap, while a mixed
+			// refresh and offboard still counts the refreshed value against it.
+			let mut offboard_by_asset: BTreeMap<AssetId, u64> = BTreeMap::new();
+			for o in &row.outputs {
+				if matches!(o.kind, WantedKind::Offboard { .. }) {
+					let asset = AssetId::from_byte_array(o.asset);
+					*offboard_by_asset.entry(asset).or_default() = offboard_by_asset.get(&asset).copied().unwrap_or(0).saturating_add(o.value);
+				}
+			}
+			for (asset, off) in offboard_by_asset {
+				let refreshed = ask.adds.get(&asset).copied().unwrap_or(0).saturating_sub(off);
+				if let Some(v) = ask.adds.get_mut(&asset) {
+					*v = refreshed;
+				}
+				if let Some(v) = ask.opens.get_mut(&asset) {
+					*v = (*v).min(refreshed);
+				}
+				if let Some(v) = ask.arriving.get_mut(&asset) {
+					*v = (*v).min(refreshed);
+				}
+			}
+			ask.exempt |= !row.outputs.is_empty() && row.outputs.iter().all(|o| matches!(o.kind, WantedKind::Offboard { .. }));
 			asks.push(ask);
 		}
 		laps.lap("asks");
@@ -3937,6 +3971,15 @@ impl Rounds {
 			Err(e) => return release(RoundError::Chain(e.to_string())).await,
 		}
 
+		// A round that fills orders, or without a sweep runs any participation
+		// giving up coins (batches or offboards), waits, built, for its
+		// participations' forfeits ([`Self::forfeits_ready`]); any other goes
+		// out at once.
+		let waits = !fills.is_empty() || (no_sweep && chosen.iter().any(|r| !r.inputs.is_empty()));
+		let signer_head = match self.store.signer_head_signed().await {
+			Ok(h) => h,
+			Err(e) => return release(e.into()).await,
+		};
 		// Recorded, then broadcast.
 		let new = NewRound {
 			txid: txid.to_byte_array(),
@@ -3949,7 +3992,7 @@ impl Rounds {
 			batches: new_batches,
 			offboards: new_offboards,
 			participations: chosen.iter().map(|r| (r.id, r.attempt)).collect(),
-			signer_head: self.store.signer_head_signed().await?,
+			signer_head,
 			reruns: ties.iter().map(|t| NewRerun {
 				replaces: t.replaces, tie: (t.coin.txid, t.coin.vout), via: t.via.map(|v| v.to_byte_array()),
 			}).collect(),
@@ -3967,6 +4010,7 @@ impl Rounds {
 				next_minted: next.minted,
 				next_elapsed: next.elapsed,
 			}),
+			held: waits,
 		};
 		let round_id = match self.store.insert_round(&new).await {
 			Ok(id) => id,
@@ -3975,12 +4019,6 @@ impl Rounds {
 		if let Some(cache) = cache {
 			cache.invalidate(given_assets(chosen));
 		}
-		// A round that fills orders, or holds a batch without a sweep, waits,
-		// built, for its participations' forfeits ([`Self::forfeits_ready`]);
-		// any other goes out at once.
-		// (A round of offboards alone holds no batch: its outputs come back to
-		// the operator by their reclaim if no preimage goes out.)
-		let waits = !fills.is_empty() || (no_sweep && !groups.is_empty() && chosen.iter().any(|r| !r.inputs.is_empty()));
 		let broadcast = if !waits {
 			self.submit(round_id, &tx, built.fee).await?
 		} else {
@@ -4580,6 +4618,14 @@ impl Rounds {
 				}
 			}
 			if self.store.expire_participation(&id, cutoff).await? {
+				if let Some(p) = self.store.participation(&id).await? {
+					if !p.inputs.is_empty() {
+						let window = self.params.fill_forfeit_window_seconds;
+						if let Err(e) = self.store.strike_coins(&Self::given_up(&p), now, window.max(1), STRIKE_CAP).await {
+							log::warn!("participation {} expired, but striking its coins failed: {}", crate::signer::hex(&id), e);
+						}
+					}
+				}
 				log::warn!("participation {} expired: it was not released by the later of a day after its round was found final \
 					and its coins' exit deadline (its forfeits did not come, or were not co-signed); each coin for which no forfeit was \
 					recorded is given back, the others stay given up, and its new leaves are never credited", crate::signer::hex(&id));

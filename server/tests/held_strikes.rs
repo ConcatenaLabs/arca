@@ -639,3 +639,34 @@ async fn a_participation_that_gives_up_nothing_never_waits_on_a_holders_forfeits
 	assert_eq!(state_of(&r, &free).await, RoundState::Final);
 	assert_eq!(st["state"], "issued", "{}", st);
 }
+
+/// Without a sweep, a round of offboards alone is still held unbroadcast until
+/// every participation hands over its forfeits; if the holder never answers,
+/// the round is dropped unbroadcast and its coin is struck.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_offboards_only_round_without_a_sweep_is_held_until_forfeits() {
+	let mut r = start().await;
+	let x = r.x;
+	let k = keypair("OB held board");
+	let (coin, _) = credited_board(&mut r, &k, x).await;
+	let dest = elements::Script::new_v0_wpkh(&elements::WPubkeyHash::hash(&keypair("OB held dest").public_key().serialize()));
+	let out = server::participations::OutputRequest::Offboard { asset: x, value: VALUE - 1_000, script: dest };
+	let (body, id) = participation_body(&[&coin], &[out], &[(x, 1_000)], None, xonly(&r.s), r.chain);
+	assert_eq!(r.http.post("submit_participation", &body).ok()["state"], "pending");
+
+	let built = r.server.rounds.run_round().await.unwrap().expect("a held offboard round");
+	let txid = built.tx.txid();
+	assert!(built.broadcast.starts_with("held"), "{}", built.broadcast);
+	assert_eq!(built.batches.len(), 0);
+	assert_eq!(built.offboards, 1);
+	let row = r.server.store.round_by_txid(&txid.to_byte_array()).await.unwrap().unwrap();
+	assert!(r.server.store.round_held(row.round_id).await.unwrap(), "stored held flag is true");
+	r.server.rounds.pass().await.unwrap();
+	assert_eq!(state_of(&r, &txid).await, RoundState::Built, "offboard round waits for forfeits");
+
+	// Letting the forfeit window pass drops the round unbroadcast and strikes the coin.
+	window_passes(&r).await;
+	assert_eq!(state_of(&r, &txid).await, RoundState::Lost);
+	assert_eq!(status(&r, &id)["state"], "void");
+	assert!(r.server.store.strike_of(&[coin.id.0]).await.unwrap().is_some(), "dropped offboard coin is struck");
+}
