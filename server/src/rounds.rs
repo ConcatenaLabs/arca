@@ -185,12 +185,22 @@
 //! once ([`Rounds::run_round_of`]):
 //! - After a drop, the participations that did hand their forfeits over run
 //!   again at once, in a round of their own: while any of them can run, the
-//!   next round of the asset takes them and no newcomer. So an answering
-//!   participation goes out at most one window late for each participation
-//!   that drops out beside it, whoever joins meanwhile. That bound is per
-//!   participation, not per holder: the server cannot tell holders apart
-//!   (a fresh key per coin, and a mailbox binding that only the leaf's own
-//!   key signs), so one holder's several coins cost a window each.
+//!   next round of the asset takes them and no newcomer. One that answered
+//!   in [`ISOLATE_AFTER_DROPS`] such rounds in a row, each dropped for
+//!   another's forfeits, runs only alone from then on, unstruck, in a round
+//!   built beside the others' ([`SOLO_ROUNDS_PER_PASS`]). The server cannot
+//!   tell holders apart (a fresh key per coin, and a mailbox binding that
+//!   only the leaf's own key signs), so one holder's several coins could
+//!   otherwise answer and drop out one at a time, a window each: an
+//!   answering participation goes out at most two windows late, however
+//!   many coins drop out beside it, whoever joins meanwhile.
+//! - The window runs from when the round was built, or, for a round built
+//!   before the server stopped, from when it serves again
+//!   ([`forfeit_window_from`]): nobody can hand anything over while it is
+//!   stopped, so a stop longer than the window voids nobody at the restart.
+//! - A dropped round is killed on the chain at most [`KILLS_PER_WINDOW`]
+//!   times in a window ([`KillBudget`]); a kill past that waits for a later
+//!   pass, unless a round spends one of the coins the drop freed first.
 //! - The coins a voided participation gave up are struck
 //!   ([`Store::strike_coins`]), and a coin paid on from one out of round is
 //!   caught through its lineage ([`Store::coin_lineage`]); a coin beside
@@ -242,7 +252,8 @@
 //! the transaction without its witnesses, in its status, validates its new
 //! leaf against it, and signs. A take whose forfeits have not come
 //! [`Params::fill_forfeit_window_seconds`] after its round was built (by the
-//! chain's median time) is voided, the round dropped unbroadcast and its
+//! chain's median time; after the server serves again, for a round built
+//! before it stopped) is voided, the round dropped unbroadcast and its
 //! coins freed, and the takes that did hand theirs over run again in the
 //! round built after it. Its preimage goes out once the round is final, as
 //! any participation's.
@@ -263,8 +274,9 @@
 //! that never reached finality is never whole. And a round dropped
 //! unbroadcast dies on the chain: one of its own coins is spent at once in a
 //! transaction of the wallet's ([`Rounds::void_on_chain`]), done again at
-//! each pass until one is under way, so the round can never confirm, whoever
-//! holds it, and every wallet that signed a forfeit for it sees it gone.
+//! each pass until one is under way (within [`KILLS_PER_WINDOW`] a window),
+//! so the round can never confirm, whoever holds it, and every wallet that
+//! signed a forfeit for it sees it gone.
 //!
 //! Each batch is published ([`Rounds::tree`]): its round, its output, its
 //! token's output, the round's connector output, its asset, schedule, radix,
@@ -1302,6 +1314,67 @@ pub const CAP_EXEMPT: u32 = 6 * 86_400;
 /// The longest a struck coin waits before its round of its own: a day.
 pub const STRIKE_CAP: u32 = 86_400;
 
+/// How many held rounds a participation that answered may see dropped one
+/// after another for others' missing forfeits before it runs only in a round
+/// of its own ([`Standing::Isolated`]): two. The first drop's answering
+/// participations run again together, which costs nobody a second window
+/// when one holder dropped out; one dropped beside them again is no longer
+/// trusted to share a round, as the server cannot tell holders apart.
+pub const ISOLATE_AFTER_DROPS: usize = 2;
+
+/// How many rounds of its own an asset gets at one build of the rounds
+/// ([`Rounds::run_rounds`]): each participation that runs only alone holds
+/// back nobody, so they are built side by side, and one that waits for a
+/// round of its own waits behind at most this many others.
+pub const SOLO_ROUNDS_PER_PASS: usize = 32;
+
+/// How many dropped held rounds are killed on the chain
+/// ([`Rounds::void_on_chain`]) in any forfeit window of median time
+/// ([`Params::fill_forfeit_window_seconds`]). A kill past that waits for a
+/// pass with room: the round's coins were freed when it was dropped, so a
+/// round built meanwhile that spends one of them kills it in passing, and
+/// one participant's many drops cost the operator no more than this many
+/// spends a window.
+pub const KILLS_PER_WINDOW: usize = 4;
+
+/// The median time a held round's forfeit window runs from: when the round
+/// was built, or, for a round built before this server started serving, when
+/// it started (`serving_since`). No participant can hand anything over while
+/// the server is stopped, so a stop eats nobody's window; a round built while
+/// the server serves keeps its window from when it was built.
+pub fn forfeit_window_from(created_mtp: u32, serving_since: u32) -> u32 {
+	created_mtp.max(serving_since)
+}
+
+/// How many held rounds in a row a participation's attempts (`lost_held`, the
+/// latest first, each whether its round was held and is lost) saw dropped.
+pub fn held_drops(lost_held: &[bool]) -> usize {
+	lost_held.iter().take_while(|d| **d).count()
+}
+
+/// The kill spends [`Rounds::void_on_chain`] made, by median time: at most
+/// [`KILLS_PER_WINDOW`] in any window.
+#[derive(Debug, Default)]
+pub struct KillBudget {
+	made: std::collections::VecDeque<u32>,
+}
+
+impl KillBudget {
+	/// Whether a kill spend may be made at `now`, `cap` of them in any
+	/// `window` seconds of median time.
+	pub fn room(&mut self, now: u32, window: u32, cap: usize) -> bool {
+		while self.made.front().is_some_and(|t| now >= t.saturating_add(window)) {
+			self.made.pop_front();
+		}
+		self.made.len() < cap
+	}
+
+	/// A kill spend made at `now`.
+	pub fn made(&mut self, now: u32) {
+		self.made.push_back(now);
+	}
+}
+
 /// How a pending participation stands toward a held round.
 enum Standing {
 	/// It has not been in a dropped round, and gives up no struck coin.
@@ -1309,6 +1382,10 @@ enum Standing {
 	/// It handed its forfeits over for a held round dropped because another
 	/// participation's did not come: it runs again first.
 	Rerun,
+	/// It handed its forfeits over for [`ISOLATE_AFTER_DROPS`] held rounds
+	/// in a row, each dropped for another's: it runs only alone, unstruck,
+	/// so no one dropping out beside it holds it back again.
+	Isolated,
 	/// It gives up a struck coin whose wait is over: it runs only alone.
 	Solo,
 	/// It gives up a struck coin still waiting, until this median time.
@@ -1322,8 +1399,12 @@ struct Picks {
 	shared: Vec<[u8; 32]>,
 	/// Those of `shared` that run again after a dropped round.
 	reruns: Vec<[u8; 32]>,
-	/// Those that run only alone.
+	/// Those that give up a struck coin whose wait is over: they run only
+	/// alone.
 	solo: Vec<[u8; 32]>,
+	/// Those that run only alone, unstruck ([`Standing::Isolated`]): built
+	/// before `solo`.
+	isolated: Vec<[u8; 32]>,
 	/// Those that give up no coin, when every round is held for its
 	/// forfeits ([`RoundConfig::no_sweep`]): they run in a round of their
 	/// own ([`Rounds::run_free_round_of`]) and never in `shared`.
@@ -1557,6 +1638,12 @@ pub struct Rounds {
 	/// How long the latest passes over the rounds and builds took
 	/// ([`Rounds::pass_seconds`]).
 	pass_times: std::sync::Mutex<std::collections::VecDeque<Duration>>,
+	/// The chain's median time when this server first read it, once it
+	/// followed the chain at its start: the earliest a held round's forfeit
+	/// window runs from ([`forfeit_window_from`]).
+	serving_since: std::sync::OnceLock<u32>,
+	/// The kill spends of dropped held rounds made lately ([`KillBudget`]).
+	kills: std::sync::Mutex<KillBudget>,
 }
 
 /// How many of the latest passes and builds [`Rounds::pass_seconds`] keeps.
@@ -1751,7 +1838,8 @@ impl Rounds {
 			going_out: Mutex::new(()), releasing: Mutex::new(()), fundable_seen: Mutex::new(None), in_flight_seen: Mutex::new(None),
 			holders: Mutex::new(Default::default()), active, wake: tokio::sync::Notify::new(), release_wake: tokio::sync::Notify::new(),
 			releases: crate::watcher::Releases::new(), fill_due: Arc::new(tokio::sync::Notify::new()),
-			pass_times: std::sync::Mutex::new(Default::default()) })
+			pass_times: std::sync::Mutex::new(Default::default()), serving_since: std::sync::OnceLock::new(),
+			kills: std::sync::Mutex::new(KillBudget::default()) })
 	}
 
 	/// Rung when a round held for its forfeits that spends only the operator
@@ -2040,9 +2128,21 @@ impl Rounds {
 		BatchKind::choose(specs, self.config.radix, self.config.accumulator_exit_rate_ppm, issuer, self.config.no_sweep)
 	}
 
+	/// The chain's median time at the tip the server has followed. The first
+	/// read is when this server started serving ([`Self::serving_since`]):
+	/// the server follows the chain to its tip before its first pass over the
+	/// rounds, and every round it builds reads it first.
 	async fn now(&self) -> Result<MedianTime, RoundError> {
 		let tip = self.store.tip_block().await?.ok_or(RoundError::NotSynced)?;
-		MedianTime::from_consensus(tip.median_time as u32).map_err(|e| RoundError::Internal(e.to_string()))
+		let now = MedianTime::from_consensus(tip.median_time as u32).map_err(|e| RoundError::Internal(e.to_string()))?;
+		self.serving_since.get_or_init(|| now.to_consensus_u32());
+		Ok(now)
+	}
+
+	/// The chain's median time when this server started serving: the first
+	/// [`Self::now`] it read, or `now` when it has read none.
+	fn serving_since(&self, now: u32) -> u32 {
+		*self.serving_since.get_or_init(|| now)
 	}
 
 	async fn floor(&self, asset: AssetId) -> Result<Option<u64>, RoundError> {
@@ -2250,19 +2350,25 @@ impl Rounds {
 		for asset in assets {
 			let short = asset.to_string()[..8].to_string();
 			for kind in 0..3 {
-				let run = match kind {
-					0 => self.run_free_round_of_with(asset, Some(&mut cap_cache)).await,
-					1 => self.run_round_of_with(asset, Some(&mut cap_cache)).await,
-					_ => self.run_solo_round_of_with(asset, Some(&mut cap_cache)).await,
-				};
-				laps.lap(format!("{} {}", ["free", "shared", "solo"][kind], short));
-				match run {
-					Ok(Some(b)) => built.push(b),
-					Ok(None) => {},
-					Err(e) => {
-						log::warn!("rounds: the round of asset {}: {}", asset, e);
-						failed.push((asset, e));
-					},
+				// Rounds of their own are built side by side, each holding
+				// back nobody: one that waits for its own waits behind few.
+				let most = if kind == 2 { SOLO_ROUNDS_PER_PASS } else { 1 };
+				for _ in 0..most {
+					let run = match kind {
+						0 => self.run_free_round_of_with(asset, Some(&mut cap_cache)).await,
+						1 => self.run_round_of_with(asset, Some(&mut cap_cache)).await,
+						_ => self.run_solo_round_of_with(asset, Some(&mut cap_cache)).await,
+					};
+					laps.lap(format!("{} {}", ["free", "shared", "solo"][kind], short));
+					match run {
+						Ok(Some(b)) => built.push(b),
+						Ok(None) => break,
+						Err(e) => {
+							log::warn!("rounds: the round of asset {}: {}", asset, e);
+							failed.push((asset, e));
+							break;
+						},
+					}
 				}
 			}
 		}
@@ -2270,15 +2376,19 @@ impl Rounds {
 		laps.lap("takes waiting");
 		for asset in takes {
 			for solo in [false, true] {
-				let run = self.fill_round_of(asset, solo, Some(&mut cap_cache)).await;
-				laps.lap(format!("{} {}", if solo { "solo fill" } else { "fill" }, &asset.to_string()[..8]));
-				match run {
-					Ok(Some(b)) => built.push(b),
-					Ok(None) => {},
-					Err(e) => {
-						log::warn!("rounds: the fill round of asset {}: {}", asset, e);
-						failed.push((asset, e));
-					},
+				let most = if solo { SOLO_ROUNDS_PER_PASS } else { 1 };
+				for _ in 0..most {
+					let run = self.fill_round_of(asset, solo, Some(&mut cap_cache)).await;
+					laps.lap(format!("{} {}", if solo { "solo fill" } else { "fill" }, &asset.to_string()[..8]));
+					match run {
+						Ok(Some(b)) => built.push(b),
+						Ok(None) => break,
+						Err(e) => {
+							log::warn!("rounds: the fill round of asset {}: {}", asset, e);
+							failed.push((asset, e));
+							break;
+						},
+					}
 				}
 			}
 		}
@@ -2345,8 +2455,9 @@ impl Rounds {
 		self.fill_round_of(asset, false, None).await
 	}
 
-	/// Builds a fill round of `asset` for the first take giving up a struck
-	/// coin whose wait is over, alone ([`Rounds::run_solo_round_of`]).
+	/// Builds a fill round of `asset` for the first take that runs only
+	/// alone, isolated or giving up a struck coin whose wait is over
+	/// ([`Rounds::run_solo_round_of`]).
 	pub async fn run_solo_fill_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
 		self.fill_round_of(asset, true, None).await
 	}
@@ -2360,8 +2471,8 @@ impl Rounds {
 		let picks = self.picks(now, |row| row.fill.is_some()
 			&& row.outputs.first().map(|o| AssetId::from_byte_array(o.asset)) == Some(asset)).await?;
 		if solo {
-			for id in picks.solo {
-				if let Some(b) = self.fill_round_from(asset, now, &[id], cache.as_deref_mut()).await? {
+			for id in picks.isolated.iter().chain(&picks.solo) {
+				if let Some(b) = self.fill_round_from(asset, now, &[*id], cache.as_deref_mut()).await? {
 					return Ok(Some(b));
 				}
 			}
@@ -2835,11 +2946,15 @@ impl Rounds {
 		self.round_from(asset, now, &picks.free, cache).await
 	}
 
-	/// Builds a round of `asset` for the first participation giving up a
-	/// struck coin whose wait is over, alone: its coins' last participation
-	/// was voided because its forfeits for a held round did not come, so it
-	/// runs where it holds back nobody, and its strike is cleared once that
-	/// round goes out. Returns `None` when none can run.
+	/// Builds a round of `asset` for the first participation that runs only
+	/// alone, isolated ones first: one that answered in held rounds dropped
+	/// for others' missing forfeits, [`ISOLATE_AFTER_DROPS`] in a row
+	/// ([`Standing::Isolated`]), so that nobody dropping out beside it holds
+	/// it back again; then one giving up a struck coin whose wait is over,
+	/// whose coins' last participation was voided because its forfeits for a
+	/// held round did not come, so it runs where it holds back nobody, and
+	/// its strike is cleared once that round goes out. Returns `None` when
+	/// none can run.
 	pub async fn run_solo_round_of(&self, asset: AssetId) -> Result<Option<Built>, RoundError> {
 		self.run_solo_round_of_with(asset, None).await
 	}
@@ -2851,8 +2966,8 @@ impl Rounds {
 			return Ok(None);
 		}
 		let picks = self.picks(now, |row| row.fill.is_none() && Self::asset_of(row) == Some(asset)).await?;
-		for id in picks.solo {
-			if let Some(b) = self.round_from(asset, now, &[id], cache.as_deref_mut()).await? {
+		for id in picks.isolated.iter().chain(&picks.solo) {
+			if let Some(b) = self.round_from(asset, now, &[*id], cache.as_deref_mut()).await? {
 				return Ok(Some(b));
 			}
 		}
@@ -2877,10 +2992,18 @@ impl Rounds {
 			}
 		}
 		if row.attempt > 0 {
-			if let Some(a) = self.store.attempts(&row.id).await?.first() {
-				if a.round_lost && self.store.round_held(a.round_id).await? {
-					return Ok(Standing::Rerun);
+			let mut lost_held = vec![];
+			for a in self.store.attempts(&row.id).await? {
+				let dropped = a.round_lost && self.store.round_held(a.round_id).await?;
+				lost_held.push(dropped);
+				if !dropped || lost_held.len() >= ISOLATE_AFTER_DROPS {
+					break;
 				}
+			}
+			match held_drops(&lost_held) {
+				0 => {},
+				n if n >= ISOLATE_AFTER_DROPS => return Ok(Standing::Isolated),
+				_ => return Ok(Standing::Rerun),
 			}
 		}
 		Ok(Standing::Fresh)
@@ -2909,6 +3032,7 @@ impl Rounds {
 					picks.reruns.push(id);
 				},
 				Standing::Solo => picks.solo.push(id),
+				Standing::Isolated => picks.isolated.push(id),
 				Standing::Waits(until) => {
 					let why = format!("This waits until median time {}: an earlier participation giving up these coins was voided because \
 						its forfeits did not reach the operator in time, and its round was dropped. They then run in a round of their own, \
@@ -4201,9 +4325,11 @@ impl Rounds {
 	/// operator's value under that leaf would be stranded for good, and the
 	/// owner could take its old coin home as well. When the window
 	/// ([`Params::fill_forfeit_window_seconds`], by the chain's median time
-	/// from when the round was built) has passed without them, the round is
-	/// dropped unbroadcast: its coins are freed, each participation whose
-	/// forfeits did not come is voided, saying why, and the others run again.
+	/// from when the round was built, or from when this server started
+	/// serving for a round built before it: [`forfeit_window_from`]) has
+	/// passed without them, the round is dropped unbroadcast: its coins are
+	/// freed, each participation whose forfeits did not come is voided, saying
+	/// why, and the others run again.
 	///
 	/// Each coin a voided participation gave up is struck
 	/// ([`Store::strike_coins`]): it then waits, and runs only alone. A
@@ -4229,13 +4355,15 @@ impl Rounds {
 		}
 		let now = self.now().await?.to_consensus_u32();
 		let window = self.params.fill_forfeit_window_seconds;
-		if (now as u64) < r.created_mtp as u64 + window as u64 {
+		let from = forfeit_window_from(r.created_mtp, self.serving_since(now));
+		if (now as u64) < from as u64 + window as u64 {
 			return Ok(false);
 		}
 		let mut voids: Vec<([u8; 32], String)> = vec![];
 		for id in missing {
-			let mut why = format!("its forfeits did not come within {} s of its round being built: a round that fills orders, or holds a \
-				batch without a sweep, goes out only once every participation in it has handed over its forfeits", window);
+			let mut why = format!("its forfeits did not come within {} s of its round being built, or of the server serving again after a \
+				stop: a round that fills orders, or holds a batch without a sweep, goes out only once every participation in it has handed \
+				over its forfeits", window);
 			if let Some(p) = self.store.participation(&id).await? {
 				if !p.inputs.is_empty() {
 					let until = self.store.strike_coins(&Self::given_up(&p), now, window.max(1), STRIKE_CAP).await?;
@@ -4306,7 +4434,9 @@ impl Rounds {
 	/// round dropped unbroadcast, back to the wallet in a transaction of its
 	/// own, handed to the nursery: once that is final the round can never
 	/// confirm, whoever holds it, and every wallet whose take signed a
-	/// forfeit for it finds it gone. Its fee is in the round's fee asset when
+	/// forfeit for it finds it gone. At most [`KILLS_PER_WINDOW`] such spends
+	/// are made in a forfeit window of median time ([`KillBudget`]); one past
+	/// that waits for a later pass, and nothing is done meanwhile. Its fee is in the round's fee asset when
 	/// the node still accepts it, else in another the node accepts. Nothing
 	/// is done when a coin of the round is spent already by another
 	/// transaction of the wallet's (that one voids it, or frees the coin
@@ -4334,6 +4464,18 @@ impl Rounds {
 				_ => coins.push(c),
 			}
 		}
+		// Within the kill budget: past it the kill waits for a pass with
+		// room, unless a round spends one of the coins first.
+		let now = self.now().await?.to_consensus_u32();
+		let window = self.params.fill_forfeit_window_seconds.max(1);
+		if !coins.is_empty() && !self.kills.lock().unwrap_or_else(|e| e.into_inner()).room(now, window, KILLS_PER_WINDOW) {
+			if said_anew(&r.txid, "kill", "budget") {
+				log::warn!("round {} ({}), dropped unbroadcast: its own coin is spent at a later pass, {} dropped rounds having been killed \
+					in the last {} s of median time; a round built meanwhile that spends one of its coins kills it as well", r.round_id,
+					round_txid, KILLS_PER_WINDOW, window);
+			}
+			return Ok(None);
+		}
 		let fee_asset = AssetId::from_byte_array(r.fee_asset);
 		coins.sort_by_key(|c| (AssetId::from_byte_array(c.asset) != fee_asset, c.value));
 		let rates = self.finality.call(|c| c.fee_rates()).await.map_err(|e| RoundError::Chain(e.to_string()))?;
@@ -4350,6 +4492,7 @@ impl Rounds {
 						let txid = built.tx.txid();
 						let answer = self.nursery.submit(&built.tx, NurseryKind::Wallet, Some(built.fee)).await
 							.map_err(|e| RoundError::Internal(format!("the nursery: {}", e)))?;
+						self.kills.lock().unwrap_or_else(|e| e.into_inner()).made(now);
 						log::warn!("round {} ({}), dropped unbroadcast: its coin {}:{} spent back to the wallet by {} (fee {} of {}): {}; once \
 							that is final the round can never confirm", r.round_id, round_txid, Txid::from_byte_array(coin.txid), coin.vout, txid,
 							built.fee.amount, built.fee.asset, answer);
@@ -5502,6 +5645,71 @@ async fn run_loop<R: RoundRunner, C: Clock>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A held round's forfeit window runs from when it was built while the
+	/// server serves, so the chain's clock moving on while it runs ends it on
+	/// time; for a round built before the server started serving, it runs
+	/// from then, so a stop longer than the window ends nobody's at the
+	/// restart.
+	#[test]
+	fn a_held_rounds_window_runs_from_when_the_server_serves_it() {
+		let window = 600u32;
+		let passed = |now: u32, created: u32, serving: u32| now >= forfeit_window_from(created, serving) + window;
+		// Built while the server serves: the window from the build, the clock
+		// moving on ends it on time.
+		let (serving, built) = (1_800_000_000, 1_800_000_500);
+		assert_eq!(forfeit_window_from(built, serving), built);
+		assert!(!passed(built + window - 1, built, serving));
+		assert!(passed(built + window, built, serving));
+		assert!(passed(built + 700, built, serving), "a test's 700 s ends it");
+		// Built before a stop of an hour: a whole window from the restart.
+		let (built, restart) = (1_800_000_000, 1_800_003_600);
+		assert!(!passed(restart, built, restart), "nobody is voided at the restart");
+		assert!(!passed(restart + window - 1, built, restart));
+		assert!(passed(restart + window, built, restart));
+		// A stop shorter than the window: still a whole window from the
+		// restart, never less than from the build.
+		let restart = built + 60;
+		assert_eq!(forfeit_window_from(built, restart), restart);
+		assert!(!passed(built + window, built, restart));
+	}
+
+	/// A participation that answered in dropped held rounds runs again with
+	/// the others after the first drop, and alone from the second in a row.
+	#[test]
+	fn an_answering_participation_runs_alone_after_two_drops_in_a_row() {
+		assert_eq!(ISOLATE_AFTER_DROPS, 2);
+		assert_eq!(held_drops(&[]), 0);
+		assert_eq!(held_drops(&[false, true, true]), 0, "its last round was not a dropped held round");
+		assert_eq!(held_drops(&[true]), 1);
+		assert_eq!(held_drops(&[true, false, true]), 1, "in a row");
+		assert_eq!(held_drops(&[true, true]), 2);
+		assert_eq!(held_drops(&[true, true, true]), 3);
+	}
+
+	/// No more than [`KILLS_PER_WINDOW`] kill spends in any window of median
+	/// time; room again as the oldest leaves the window.
+	#[test]
+	fn dropped_rounds_are_killed_within_a_budget_a_window() {
+		let (window, cap) = (600u32, KILLS_PER_WINDOW);
+		let mut b = KillBudget::default();
+		let t = 1_800_000_000u32;
+		for i in 0..cap as u32 {
+			assert!(b.room(t + i, window, cap), "kill {}", i);
+			b.made(t + i);
+		}
+		assert!(!b.room(t + cap as u32, window, cap), "the budget is spent");
+		assert!(!b.room(t + window - 1, window, cap), "still within the window of the first");
+		assert!(b.room(t + window, window, cap), "the first left the window");
+		b.made(t + window);
+		assert!(!b.room(t + window, window, cap), "and its room is taken again");
+		assert!(b.room(t + 2 * window + cap as u32, window, cap), "a window later every kill has left it");
+		// Room asked and not used takes none.
+		let mut b = KillBudget::default();
+		for _ in 0..10 {
+			assert!(b.room(t, window, cap));
+		}
+	}
 
 	/// The seconds a pass and a poll take: rounded up, at least 1, and at
 	/// most `u32::MAX` however long either is, with no overflow.

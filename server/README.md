@@ -1965,9 +1965,12 @@ releases. A forfeit names the round's connector asset, which only that
 transaction issues, so one signed for a round that never confirms spends
 nothing. A participation whose forfeits have not come
 `[fills] forfeit_window_seconds` after its round was built (by the chain's
-median time) is voided, its coins its owner's again; the round is dropped
-unbroadcast, killed on the chain by a spend of one of its own coins, and the
-participations that did hand theirs over run again in the next round. The
+median time), or, for a round built before the server stopped, after the
+server serves again (nobody can hand a forfeit over while it is stopped, so a
+stop longer than the window voids nobody at the restart), is voided, its coins
+its owner's again; the round is dropped unbroadcast, killed on the chain by a
+spend of one of its own coins, and the participations that did hand theirs
+over run again in the next round. The
 signer is asked for its half of a forfeit only once its round meets its chain
 requirement: for a round whose every input is the operator wallet's own coin,
 once the node holds it in its mempool or a block (woken as the pass over the
@@ -1992,17 +1995,22 @@ too):
 
 - After a drop, the participations that handed their forfeits over run
   again at once, alone: while any of them can run, the next round of the
-  asset takes them and no newcomer. An answering participation so goes out
-  at most one window late for each participation that drops out beside it,
-  whoever joins meanwhile. The bound is per participation, not per holder:
-  the server cannot tell holders apart. A wallet draws a fresh key for every
-  coin; anyone can bind its own leaves to another wallet's mailbox key,
-  since only the leaf's key signs that binding; and the payer and the payee
-  of a payment out of round rest on the same board or batch leaf. So one
-  holder that brings several coins, each in a participation of its own, and
-  lets one drop in each round, holds the others back one window per coin.
-  Each such coin costs it a board, and the operator a spend that kills the
-  dropped round.
+  asset takes them and no newcomer. The server cannot tell holders apart. A
+  wallet draws a fresh key for every coin; anyone can bind its own leaves to
+  another wallet's mailbox key, since only the leaf's key signs that
+  binding; and the payer and the payee of a payment out of round rest on the
+  same board or batch leaf. So one holder could bring several coins, each in
+  a participation of its own, and let one drop in each round. A
+  participation that answered in two dropped rounds in a row therefore runs
+  only in a round of its own from then on, unstruck, built beside the
+  others' (up to 32 an asset at each build): an answering participation goes
+  out at most two windows late, however many coins drop out beside it,
+  whoever joins meanwhile, and a hostile coin left alone holds back nobody.
+- A dropped round is killed on the chain by a spend that costs the operator
+  a small fee; at most 4 are made in any forfeit window of median time. A
+  kill past that waits for a later pass, unless a round built meanwhile
+  spends one of the coins the drop freed and kills it in passing, so one
+  holder's many drops cost the operator no more than that.
 - Each coin a voided participation gave up is struck, and with it every
   coin paid on from it out of round, by its holder or by whoever it paid:
   the server follows each reassignment and fill output back to the coins
@@ -2287,7 +2295,8 @@ mempool or an unfinalised block, so neither a round dropped unbroadcast nor one
 lost to an order race or shallow reorg before finality leaves anything in the
 signer's record. A take whose
 forfeits have not come `[fills] forfeit_window_seconds` (600 unless set) after
-its round was built, by the chain's median time, is voided, its coins given
+its round was built, by the chain's median time (after the server serves again,
+for a round built before it stopped), is voided, its coins given
 back; the round is dropped unbroadcast, its coins freed, and every take that
 did hand its forfeits over runs again in the round built after it. A take's
 preimage goes out once its round is final, as any participation's:
@@ -2308,10 +2317,10 @@ had handed over stays given up, its owner's on the chain). A round dropped
 unbroadcast is killed on the chain: the server spends one of the round's own
 coins back to its wallet at once, in a transaction of its own (its fee in the
 round's fee asset while the node accepts it, else in another it accepts), and
-tries again at every pass until one is under way, so the dropped round can
-never confirm, whoever holds it, and every wallet that signed a forfeit for it
-sees it gone. That costs the operator one small transaction's fee for each
-round dropped.
+tries again at every pass until one is under way (at most 4 in a forfeit
+window, as above), so the dropped round can never confirm, whoever holds it,
+and every wallet that signed a forfeit for it sees it gone. That costs the
+operator one small transaction's fee for each round dropped.
 
 ### Rollbacks
 
@@ -4234,7 +4243,9 @@ and one paid on from it out of round, waiting and then running alone, its
 strike cleared once it answers; a payee that drops out leaving its payer's
 change unstruck, in the next shared round, while the payee's coin and the
 coins it pays on from it wait and run alone; one holder with three coins
-holding an honest refresh back one window per coin, the bound; and a wallet
+holding an honest refresh back two windows at most, the bound; a held round
+built before the server stops for longer than the window, whose participants
+get a whole window from the restart; and a wallet
 that hands over its forfeits
 only after broadcast refused in words, its coin untouched, while an operator
 with a sweep takes it. The collection of the coins whose own paths finish
