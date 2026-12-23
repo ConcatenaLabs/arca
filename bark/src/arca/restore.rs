@@ -5631,6 +5631,7 @@ pub(crate) mod tests {
 			height: 5,
 			ext: Default::default(),
 			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+			pos_witness: None,
 		};
 		let block_hash = header.block_hash().to_string();
 		let header_hex = hex(&elements::encode::serialize(&header));
@@ -5829,6 +5830,7 @@ pub(crate) mod tests {
 			height: 5,
 			ext: Default::default(),
 			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+			pos_witness: None,
 		};
 		let block_hash = header.block_hash().to_string();
 		let header_hex = hex(&elements::encode::serialize(&header));
@@ -7013,6 +7015,7 @@ pub(crate) mod tests {
 						height: h as u32,
 						ext: Default::default(),
 						bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+						pos_witness: None,
 					};
 					prev = hdr.block_hash();
 					blocks.push(elements::Block { header: hdr, txdata });
@@ -14764,6 +14767,7 @@ pub(crate) mod tests {
 				height: 5,
 				ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: block5_txs,
 		};
@@ -14777,6 +14781,7 @@ pub(crate) mod tests {
 				height: 6,
 				ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: block6_txs,
 		};

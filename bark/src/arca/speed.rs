@@ -1034,7 +1034,7 @@ mod tests {
 		let url = format!("http://{}/", listener.local_addr().unwrap());
 		let header = elements::BlockHeader {
 			version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(), merkle_root: elements::TxMerkleNode::all_zeros(),
-			time: NOW, height: 5, ext: Default::default(), bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+			time: NOW, height: 5, ext: Default::default(), bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())), pos_witness: None,
 		};
 		let block = header.block_hash().to_string();
 		let header_hex = hex(&elements::encode::serialize(&header));

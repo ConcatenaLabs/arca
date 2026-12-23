@@ -3125,7 +3125,7 @@ mod test {
 		let headers: Vec<_> = (1..=3).map(|height| {
 			let header = BlockHeader {
 				version: 0x20000000, prev_blockhash: prev, merkle_root: elements::TxMerkleNode::all_zeros(),
-				time: 0, height, bitcoin_anchor: Some((100, BlockHash::all_zeros())),
+				time: 0, height, bitcoin_anchor: Some((100, BlockHash::all_zeros())), pos_witness: None,
 				ext: elements::BlockExtData::Proof { challenge: Script::new(), solution: Script::new() },
 			};
 			prev = header.block_hash();
@@ -5798,7 +5798,7 @@ mod test {
 	fn first_header() -> elements::BlockHeader {
 		use elements::hashes::Hash;
 		elements::BlockHeader { version: 0x20000000, prev_blockhash: BlockHash::all_zeros(), merkle_root: elements::TxMerkleNode::all_zeros(),
-			time: 0, height: 1, ext: Default::default(), bitcoin_anchor: Some((0, BlockHash::all_zeros())) }
+			time: 0, height: 1, ext: Default::default(), bitcoin_anchor: Some((0, BlockHash::all_zeros())), pos_witness: None }
 	}
 
 	/// Brief RV50, item 4: what a store holding the whole bound costs: its
@@ -6057,6 +6057,7 @@ mod test {
 					height: h as u32,
 					ext: Default::default(),
 					bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+					pos_witness: None,
 				},
 				txdata,
 			};

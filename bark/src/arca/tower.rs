@@ -2080,6 +2080,7 @@ pub(crate) mod tests {
 			height: height as u32,
 			ext: Default::default(),
 			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+			pos_witness: None,
 		};
 		sequentia_ext::Block { header, txdata: vec![tx] }
 	}

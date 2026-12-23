@@ -5756,6 +5756,7 @@ pub(crate) mod tests {
 				merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
 				time: 1_799_999_000, height: 0, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: vec![genesis_tx],
 		};
@@ -5767,6 +5768,7 @@ pub(crate) mod tests {
 				version: 0x20000000, prev_blockhash: genesis_hash, merkle_root: elements::TxMerkleNode::all_zeros(),
 				time: 1_800_000_000, height: 1, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: txs,
 		};
@@ -5896,6 +5898,7 @@ pub(crate) mod tests {
 				merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
 				time: 1_799_999_000, height: 0, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: vec![genesis_tx],
 		};
@@ -6213,6 +6216,7 @@ pub(crate) mod tests {
 				merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
 				time: 1_799_999_000, height: 0, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: vec![genesis_tx],
 		};
@@ -6346,6 +6350,7 @@ pub(crate) mod tests {
 				merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
 				time: 1_799_999_000, height: 0, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: vec![genesis_tx],
 		};
@@ -6572,6 +6577,7 @@ pub(crate) mod tests {
 				merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
 				time: 1_799_999_000, height: 0, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: vec![genesis_tx],
 		};
@@ -7045,6 +7051,7 @@ pub(crate) mod tests {
 				merkle_root: make_merkle(std::slice::from_ref(&genesis_tx)),
 				time: 1_799_999_000, height: 0, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: vec![genesis_tx],
 		};
@@ -7056,6 +7063,7 @@ pub(crate) mod tests {
 				version: 0x20000000, prev_blockhash: genesis_hash, merkle_root: make_merkle(&txs),
 				time: 1_800_000_000, height: 1, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: txs,
 		};
@@ -7070,6 +7078,7 @@ pub(crate) mod tests {
 				version: 0x20000000, prev_blockhash: block1_hash, merkle_root: make_merkle(&b2_txs),
 				time: 1_800_000_060, height: 2, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: b2_txs,
 		};
@@ -9772,6 +9781,7 @@ pub(crate) mod tests {
 				merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
 				time: 1_799_999_000, height: 0, ext: Default::default(),
 				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
 			},
 			txdata: vec![genesis_tx],
 		};
@@ -13447,6 +13457,7 @@ pub(crate) mod tests {
 					height: height as u32,
 					ext: Default::default(),
 					bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+					pos_witness: None,
 				},
 				txdata,
 			}

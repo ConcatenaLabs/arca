@@ -55,7 +55,7 @@ bitcoin = { version = "0.32.7", features = [ "serde", "rand", "rand-std" ] }
 # Sequentia's transaction and block encoding: rust-elements with the
 # `sequentia` feature (issuance denomination byte, Bitcoin anchor in the block
 # header), as vendored by SWK. One copy serves every Sequentia Rust project.
-elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "87a9f5e7f98356a2c00712884019079566aacfec", features = [ "sequentia" ] }
+elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "fec7b47c2d32d422b918ea61d30a3988cf643771", features = [ "sequentia" ] }
 # The Sequentia Wallet Kit's keys and signer, for the operator's on-chain
 # wallet. The kit names its own crates and `elements` by version; the patches
 # at the end of this file point them at the kit and at the `elements` above.
@@ -139,5 +139,5 @@ tracing-attributes = "0.1.31"
 # git dependency the kit's own patches do not apply, so these do: the kit's
 # common crate from the kit, and the one Sequentia `elements` for everything.
 [patch.crates-io]
-elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "87a9f5e7f98356a2c00712884019079566aacfec" }
+elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "fec7b47c2d32d422b918ea61d30a3988cf643771" }
 lwk_common = { git = "https://github.com/ConcatenaLabs/SWK", rev = "6f432d9584dff5e4b1226d4b32657c52f3d8457b" }
