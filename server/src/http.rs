@@ -1805,19 +1805,31 @@ async fn channel_update(State(app): State<Arc<App>>, body: Result<Bytes, BytesRe
 }
 
 /// `POST /v1/channel_state`: what the server holds of a channel, for its
-/// owner's key.
+/// owner's key, with a page of every state both sides signed, from the
+/// first above `states_after` ([`api::ChannelView::states`]).
 async fn channel_state(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap,
 	body: Result<Bytes, BytesRejection>) -> Result<Json<api::ChannelView>, Refusal>
 {
 	let req: api::ChannelStateRequest = parse(body, app.max_request)?;
 	app.reads.refusal("a read of a channel", app.source(peer.ip(), &headers))?;
 	let id = leaf_id(&req.leaf_id)?;
+	let after = req.states_after.as_deref().map(|a| a.parse::<u64>()
+		.map_err(|_| Refusal::malformed(format!("states_after: not a state number: {:?}", a)))).transpose()?;
 	let k = authenticate(&app, "channel_state", &req.auth, &id.0).await?;
 	let v = app.channels.view(&id).await?;
 	if k != v.policy.owner {
 		return Err(Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated", "the key is not the channel's owner's".to_string()));
 	}
-	Ok(Json(api::ChannelView {
+	let (states, more) = app.channels.signed_states(&id, after.unwrap_or(0), api::CHANNEL_STATES_PAGE).await?;
+	Ok(Json(channel_view(&id, &v, &states, more)))
+}
+
+/// The answer of `channel_state`: what the server holds of channel `id`
+/// (`v`), and `states`, a page of its signed states, `more` following it.
+fn channel_view(id: &LeafId, v: &crate::channels::View, states: &[(arca_covenant::State, Signature, Signature)], more: bool)
+	-> api::ChannelView
+{
+	api::ChannelView {
 		leaf_id: id.to_string(),
 		asset: v.asset.to_string(),
 		value: v.policy.terms.value.to_string(),
@@ -1828,7 +1840,10 @@ async fn channel_state(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectIn
 		operator_sig: v.sigs.map(|(_, s)| hex(s.as_ref())),
 		note: v.note.map(|(c, s)| api::ChannelNote { leaf_id: id.to_string(), credit: c.to_string(), signature: hex(s.as_ref()) }),
 		pending: v.pending,
-	}))
+		states: states.iter().map(|(s, o, p)| api::ChannelSignedState { state: state_json(s), owner_sig: hex(o.as_ref()),
+			operator_sig: hex(p.as_ref()) }).collect(),
+		states_next: if more { states.last().map(|(s, ..)| s.number.to_string()) } else { None },
+	}
 }
 
 /// A landing leaf's landing, in the record's JSON form of it, for the
@@ -3115,6 +3130,65 @@ mod tests {
 			assert_eq!((e.status, e.code.as_str()), (StatusCode::BAD_REQUEST, "malformed"));
 			assert!(e.message.contains(arca_covenant::ENCLAVE_RETIRED), "{}", e.message);
 		}
+	}
+
+	/// `channel_state` answers a page of the channel's signed states,
+	/// lowest number first, each with both signatures, and names the number
+	/// to ask after while more follow. An answer without them, as a server
+	/// that keeps no such list gives, still reads, and so does a request
+	/// without `states_after`.
+	#[test]
+	fn a_channel_view_carries_its_signed_states_page_by_page() {
+		use arca_covenant::channel::{ChannelPolicy, ChannelTerms, State};
+		use arca_covenant::sign::{sign_digest, verify_digest};
+		let secp = elements::secp256k1_zkp::Secp256k1::new();
+		let kp = |b: u8| elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap();
+		let (owner, operator) = (kp(1), kp(2));
+		let policy = ChannelPolicy {
+			owner: owner.x_only_public_key().0, operator: operator.x_only_public_key().0, salt: [3; 32],
+			chain: arca_covenant::Chain::new(elements::hashes::Hash::all_zeros()), exit_delay: RelativeTime::from_units(1).unwrap(),
+			terms: ChannelTerms { value: 100_000, capacity: 40_000, window: RelativeTime::from_units(2).unwrap() },
+		};
+		let signed = |s: &State| {
+			let d = policy.state_message(s).unwrap().digest;
+			(*s, sign_digest(&owner, &d, &[4; 32]), sign_digest(&operator, &d, &[5; 32]))
+		};
+		let s1 = policy.opening().pay(10_000, 0).unwrap();
+		let s2 = s1.pay(5_000, 0).unwrap();
+		let page = vec![signed(&s1), signed(&s2)];
+		let id = LeafId([6; 32]);
+		let v = crate::channels::View { policy, asset: AssetId::from_slice(&[7; 32]).unwrap(), state: s2, sigs: Some((page[1].1, page[1].2)),
+			note: None, pending: false };
+		let more = channel_view(&id, &v, &page, true);
+		assert_eq!(more.states.len(), 2);
+		assert_eq!(more.states_next.as_deref(), Some("2"), "the number to ask after");
+		for (w, (s, ..)) in more.states.iter().zip(&page) {
+			let st = state_of(&w.state).unwrap();
+			assert_eq!(st, *s, "lowest number first");
+			let d = policy.state_message(&st).unwrap().digest;
+			let sig = |h: &str| Signature::from_slice(&unhex(h).unwrap()).unwrap();
+			assert!(verify_digest(&sig(&w.owner_sig), &d, &policy.owner) && verify_digest(&sig(&w.operator_sig), &d, &policy.operator));
+		}
+		assert_eq!((more.state.number.as_str(), more.owner_sig.is_some()), ("2", true), "the latest stays where it was");
+		let last = channel_view(&id, &v, &page[1..], false);
+		assert_eq!((last.states.len(), last.states_next), (1, None), "the last page names no next");
+		let text = serde_json::to_value(&more).unwrap();
+		assert_eq!(serde_json::from_value::<api::ChannelView>(text.clone()).unwrap(), more);
+		let mut old = text;
+		let o = old.as_object_mut().unwrap();
+		o.remove("states");
+		o.remove("states_next");
+		let read: api::ChannelView = serde_json::from_value(old).unwrap();
+		assert!(read.states.is_empty() && read.states_next.is_none(), "an answer without the list reads");
+		let none = channel_view(&id, &v, &[], false);
+		let text = serde_json::to_value(&none).unwrap();
+		assert!(text.get("states").is_none() && text.get("states_next").is_none(), "no list, no field: {}", text);
+		let auth = serde_json::json!({"key": "00", "challenge": "00", "signature": "00"});
+		let req: api::ChannelStateRequest = serde_json::from_value(serde_json::json!({"auth": auth, "leaf_id": id.to_string()})).unwrap();
+		assert_eq!(req.states_after, None);
+		let req: api::ChannelStateRequest = serde_json::from_value(serde_json::json!({"auth": auth, "leaf_id": id.to_string(),
+			"states_after": "2"})).unwrap();
+		assert_eq!(req.states_after.as_deref(), Some("2"));
 	}
 
 	fn ip(s: &str) -> IpAddr {
