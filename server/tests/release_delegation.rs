@@ -1233,7 +1233,7 @@ async fn a_paid_sends_leaf_is_released_by_its_sender() {
 	let change = Coin { held: Held { key: ck, nonce: cn, id: done.outputs[1].0, record: done.outputs[1].1.clone() }, bases: c[0].bases.clone() };
 	let row = server::store::SendRow { payment_hash: hash, asset: { use elements::hashes::Hash; x.into_inner().to_byte_array() },
 		invoice: "lnsq1test".into(), amount: 399_000, fee: 1_000, transfer_id: done.transfer_id, htlc_leaf_id: htlc_id.0,
-		state: server::store::SendState::Paying, preimage: None, reason: None };
+		state: server::store::SendState::Paying, preimage: None, reason: None, retry_seconds: None };
 	r.db.store.record_send(&row).await.unwrap();
 
 	// The terms and a release while the payment is paying: refused.

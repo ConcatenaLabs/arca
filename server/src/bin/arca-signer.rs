@@ -82,6 +82,14 @@
 //! under any other. A record an older signer compacted kept no salt; the
 //! signer says so at start, and compacted again it keeps every salt listed.
 //!
+//! Beside the record the signer keeps the highest state it signed of each
+//! channel (`<record>.channel-states`, `server::signer::channel_states_path`),
+//! made with the first state it signs: a state is on disk there before its
+//! signature is returned, and the signer signs a state of a channel only
+//! above the highest it signed, or that one again. The file goes with the
+//! record wherever the record goes, as `<record>.acknowledged` does, and a
+//! compaction writes the new record's (`<new file>.channel-states`).
+//!
 //! Every head of the record the signer hands out is signed with `S`, and so
 //! is every running hash a witness is answered with, and the record's end
 //! together with the nonce the witness carried. A head's signature never
@@ -1260,12 +1268,11 @@ async fn answer(state: &State, line: &str) -> Response {
 			}
 		},
 		Request::ChannelState { channel, state: wire_state, owner_sig, check } => {
-			match channel_digest(state, &channel, &wire_state, Some(&owner_sig), None) {
-				Ok(_) if check => none,
-				Ok((digest, what)) => {
-					let mut aux = [0u8; 32];
-					rand::rngs::OsRng.fill_bytes(&mut aux);
-					let sig = sign_digest(key, &digest, &aux);
+			let signed = channel_ask(state, &channel, &wire_state, Some(&owner_sig), None)
+				.and_then(|ask| Ok((sign_channel(state, &ask, check)?, ask.what)));
+			match signed {
+				Ok((None, _)) => none,
+				Ok((Some(sig), what)) => {
 					eprintln!("arca-signer: signed {}", what);
 					Response { signature: Some(hex(sig.as_ref())), ..none }
 				},
@@ -1280,13 +1287,12 @@ async fn answer(state: &State, line: &str) -> Response {
 				Ok(c) => c,
 				Err(e) => return declined(format!("credit: {}", e)),
 			};
-			match channel_digest(state, &channel, &wire_state, owner_sig.as_deref(), Some(credit)) {
-				Ok((digest, what)) => {
-					let mut aux = [0u8; 32];
-					rand::rngs::OsRng.fill_bytes(&mut aux);
-					let sig = sign_digest(key, &digest, &aux);
+			let signed = channel_ask(state, &channel, &wire_state, owner_sig.as_deref(), Some(credit))
+				.and_then(|ask| Ok((sign_channel(state, &ask, false)?, ask.what)));
+			match signed {
+				Ok((sig, what)) => {
 					eprintln!("arca-signer: signed {}", what);
-					Response { signature: Some(hex(sig.as_ref())), ..none }
+					Response { signature: sig.map(|s| hex(s.as_ref())), ..none }
 				},
 				Err(e) => {
 					eprintln!("arca-signer: refused a channel note: {}", e.error.as_deref().unwrap_or(""));
@@ -1426,17 +1432,27 @@ async fn sign_release(state: &State, what: &str, digest: &[u8; 32], coins: &[Rel
 	Response { signature: Some(hex(sig.as_ref())), entry: Some(head), acks, ..none }
 }
 
-/// What the signer signs for a `channel-1` coin: the state message of
-/// `wire_state`, or with `credit` the note of that cumulative credit, each
-/// rebuilt from the channel's terms under the signer's own key and chain,
-/// with what it is in words. Refused unless the owner signed the state, the
-/// state's balances add up to the channel's value, a note keeps within the
-/// state's cap, the signer is not stopped, and its record holds nothing under
-/// the coin's salt (a coin given up or paid on takes no new state). Its
-/// refusal is the answer: `declined` for what the request asks, `stopped`, or
-/// none when the record could not be read.
-fn channel_digest(state: &State, channel: &WireChannel, wire_state: &WireState, owner_sig: Option<&str>, credit: Option<u64>)
-	-> Result<([u8; 32], String), Response>
+/// What the signer is asked to sign for a `channel-1` coin: a state, or a
+/// credit note that stands on one.
+struct ChannelAsk {
+	salt: [u8; 32],
+	/// The state: its number and its message's digest.
+	number: u64,
+	state: [u8; 32],
+	/// A note's digest, which is signed in place of the state's.
+	note: Option<[u8; 32]>,
+	/// What is signed, in words.
+	what: String,
+}
+
+/// What `wire_state` asks of the channel `channel`: its state message, or
+/// with `credit` the note of that cumulative credit, each rebuilt from the
+/// channel's terms under the signer's own key and chain. Refused (`declined`)
+/// unless the owner signed the state, the state's balances add up to the
+/// channel's value, and a note keeps within the state's cap. Whether the
+/// record admits it is [`sign_channel`]'s to say.
+fn channel_ask(state: &State, channel: &WireChannel, wire_state: &WireState, owner_sig: Option<&str>, credit: Option<u64>)
+	-> Result<ChannelAsk, Response>
 {
 	let policy = channel.to_policy(state.key.x_only_public_key().0, state.chain).map_err(declined)?;
 	let st = wire_state.to_state().map_err(declined)?;
@@ -1455,30 +1471,49 @@ fn channel_digest(state: &State, channel: &WireChannel, wire_state: &WireState, 
 			}
 		},
 	}
-	{
-		let r = state.record.lock().unwrap_or_else(|e| e.into_inner());
-		if let Some(why) = r.stopped() {
-			return Err(failed(format!("{}: the signer is stopped: {}", STOPPED, why)));
-		}
-		let under = r.entries_under(&policy.salt).map_err(|e| failed(format!("the record could not be read: {}", e)))?;
-		if let Some(e) = under.first() {
-			return Err(declined(format!("the record holds entry {} under salt {}: the coin was given up or paid on, and takes no new \
-				state or note", e.n, hex(&policy.salt))));
-		}
-	}
-	match credit {
-		None => Ok((message.digest, format!("state {} of the channel under salt {} ({} to the owner, {} to the operator)", st.number,
-			hex(&policy.salt), st.owner, st.operator))),
+	let (note, what) = match credit {
+		None => (None, format!("state {} of the channel under salt {} ({} to the owner, {} to the operator)", st.number,
+			hex(&policy.salt), st.owner, st.operator)),
 		Some(c) => {
 			if c == 0 || c > st.credit_cap() {
 				return Err(declined(format!("a note of {} for state {}, whose cap is {}: the operator's balance covers no more", c,
 					st.number, st.credit_cap())));
 			}
 			let note = policy.note_message(c).map_err(|e| declined(e.to_string()))?;
-			Ok((note.digest, format!("a credit note of {} for the channel under salt {} (state {}, cap {})", c, hex(&policy.salt),
-				st.number, st.credit_cap())))
+			(Some(note.digest), format!("a credit note of {} for the channel under salt {} (state {}, cap {})", c, hex(&policy.salt),
+				st.number, st.credit_cap()))
 		},
+	};
+	Ok(ChannelAsk { salt: policy.salt, number: st.number, state: message.digest, note, what })
+}
+
+/// Signs what `ask` asks, when the record admits it, all under the record's
+/// lock: the look for an entry under the coin's salt (a coin given up or
+/// paid on takes no new state or note), the state's number against the
+/// highest signed of the channel, noted before anything is signed
+/// ([`SpendRecord::admit_channel_state`]), and the signature. So a spend, a
+/// forfeit or a release of the coin is recorded before the look, and refuses
+/// it, or after the signature, never between them, and two states at one
+/// number are never both signed. With `check`, only whether it would sign:
+/// the record read, nothing noted, `None`. Its refusal is the answer:
+/// `declined` or `already_signed` for what the record holds, `stopped`, or
+/// none when the record could not be read or written.
+fn sign_channel(state: &State, ask: &ChannelAsk, check: bool) -> Result<Option<Signature>, Response> {
+	let mut r = state.record.lock().unwrap_or_else(|e| e.into_inner());
+	if let Some(why) = r.stopped() {
+		return Err(failed(format!("{}: the signer is stopped: {}", STOPPED, why)));
 	}
+	match (&ask.note, check) {
+		(Some(_), _) => r.channel_note_admissible(&ask.salt, ask.number, &ask.state),
+		(None, true) => r.channel_state_admissible(&ask.salt, ask.number, &ask.state).map(|_| ()),
+		(None, false) => r.admit_channel_state(&ask.salt, ask.number, &ask.state),
+	}.map_err(failed)?;
+	if check {
+		return Ok(None);
+	}
+	let mut aux = [0u8; 32];
+	rand::rngs::OsRng.fill_bytes(&mut aux);
+	Ok(Some(sign_digest(&state.key, &ask.note.unwrap_or(ask.state), &aux)))
 }
 
 /// The operator record in `file`, signed with `key` for the chain of
@@ -1732,5 +1767,217 @@ async fn main() {
 			out.push('\n');
 			let _ = write.write_all(out.as_bytes()).await;
 		});
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use arca_covenant::{ChannelPolicy, ChannelTerms, RelativeTime};
+	use server::signer::Signed;
+
+	const SALT: [u8; 32] = [0x5a; 32];
+
+	fn keypair(b: u8) -> Keypair {
+		Keypair::from_seckey_slice(&Secp256k1::new(), &[b; 32]).unwrap()
+	}
+
+	fn genesis() -> BlockHash {
+		<BlockHash as elements::hashes::Hash>::from_byte_array([9; 32])
+	}
+
+	/// A new record of no keepers in a directory of its own, for `test`.
+	fn new_record(test: &str) -> PathBuf {
+		let dir = std::env::temp_dir().join(format!("arca-signer-bin-{}-{}", test, std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("record");
+		SpendRecord::create(&path, &keypair(7).x_only_public_key().0, &genesis(), &RecordKeepers::default()).unwrap();
+		path
+	}
+
+	/// A signer started on the record at `path`, as `main` starts one
+	/// without keepers.
+	fn start(path: &std::path::Path) -> State {
+		let key = keypair(7);
+		let (record, repaired) = SpendRecord::open(path, &key.x_only_public_key().0, &genesis()).unwrap();
+		assert_eq!(repaired, None);
+		State { key, chain: Chain::new(genesis()), genesis: genesis(), record: Mutex::new(record), keepers: None, sigs: Default::default(),
+			issuers: vec![], mint_tool: PathBuf::from("mint-limiter"), supervision: None }
+	}
+
+	/// A channel of 1,000,000 under `salt`, 400,000 of it the operator's at
+	/// its opening, owned by the key of `owner`.
+	fn channel(state: &State, owner: &Keypair, salt: [u8; 32]) -> ChannelPolicy {
+		let exit_delay = RelativeTime::from_units(254).unwrap();
+		ChannelPolicy { owner: owner.x_only_public_key().0, operator: state.operator(), salt, chain: state.chain, exit_delay,
+			terms: ChannelTerms { value: 1_000_000, capacity: 400_000, window: exit_delay } }
+	}
+
+	fn owner_sig(owner: &Keypair, p: &ChannelPolicy, st: &arca_covenant::State) -> String {
+		hex(sign_digest(owner, &p.state_message(st).unwrap().digest, &[3; 32]).as_ref())
+	}
+
+	async fn ask_state(state: &State, owner: &Keypair, p: &ChannelPolicy, st: &arca_covenant::State, check: bool) -> Response {
+		let req = Request::ChannelState { channel: WireChannel::from_policy(p), state: WireState::from_state(st),
+			owner_sig: owner_sig(owner, p, st), check };
+		answer(state, &serde_json::to_string(&req).unwrap()).await
+	}
+
+	async fn ask_note(state: &State, owner: &Keypair, p: &ChannelPolicy, st: &arca_covenant::State, credit: u64) -> Response {
+		let req = Request::ChannelNote { channel: WireChannel::from_policy(p), state: WireState::from_state(st),
+			owner_sig: (st.number > 0).then(|| owner_sig(owner, p, st)), credit: credit.to_string() };
+		answer(state, &serde_json::to_string(&req).unwrap()).await
+	}
+
+	/// `r` carries `S`'s signature over `digest`.
+	fn signed(state: &State, r: &Response, digest: &[u8; 32]) -> bool {
+		let Some(s) = &r.signature else { return false };
+		verify_digest(&Signature::from_slice(&unhex(s).unwrap()).unwrap(), digest, &state.operator())
+	}
+
+	fn refused(r: &Response, code: &str, says: &str) {
+		assert_eq!(r.signature, None, "{:?}", r);
+		assert_eq!(r.code.as_deref(), Some(code), "{:?}", r);
+		assert!(r.error.as_deref().unwrap_or("").contains(says), "{:?}", r);
+	}
+
+	/// A state is signed once: the same state again is signed again, so a
+	/// request repeated after a lost answer completes; another state at its
+	/// number, or any state below the highest signed, is refused for good;
+	/// and asking whether a state would be signed notes nothing.
+	#[tokio::test]
+	async fn a_channels_states_are_signed_once_each_above_every_state_signed_before() {
+		let path = new_record("monotonic");
+		let state = start(&path);
+		let owner = keypair(21);
+		let p = channel(&state, &owner, SALT);
+		let digest = |st: &arca_covenant::State| p.state_message(st).unwrap().digest;
+		let s1 = p.opening().pay(100_000, 0).unwrap();
+		let other1 = p.opening().pay(99_999, 0).unwrap();
+		let s2 = s1.pay(50_000, 0).unwrap();
+		let other2 = s1.pay(1, 0).unwrap();
+		let s3 = s2.pay(10, 0).unwrap();
+
+		// Asked whether it would sign: nothing is noted, and nothing made.
+		let r = ask_state(&state, &owner, &p, &other1, true).await;
+		assert_eq!((r.signature.clone(), r.error.clone()), (None, None), "{:?}", r);
+		assert!(!server::signer::channel_states_path(&path).exists());
+
+		assert!(signed(&state, &ask_state(&state, &owner, &p, &s1, false).await, &digest(&s1)));
+		assert!(signed(&state, &ask_state(&state, &owner, &p, &s1, false).await, &digest(&s1)), "the same state again");
+		for check in [true, false] {
+			refused(&ask_state(&state, &owner, &p, &other1, check).await, ALREADY_SIGNED, "S has already co-signed state 1");
+		}
+		// A number skipped is the server's to refuse; the signer holds only
+		// that numbers rise.
+		assert!(signed(&state, &ask_state(&state, &owner, &p, &s2, false).await, &digest(&s2)));
+		for st in [&s1, &other1, &other2] {
+			for check in [true, false] {
+				refused(&ask_state(&state, &owner, &p, st, check).await, ALREADY_SIGNED, "S has already co-signed state 2");
+			}
+		}
+		assert!(signed(&state, &ask_state(&state, &owner, &p, &s2, false).await, &digest(&s2)), "the latest again");
+		assert!(signed(&state, &ask_state(&state, &owner, &p, &s3, false).await, &digest(&s3)));
+		assert_eq!(state.record.lock().unwrap().channel_state(&SALT), Some((3, digest(&s3))));
+		// Another channel is its own.
+		let q = channel(&state, &owner, [0x5b; 32]);
+		let q1 = q.opening().pay(7, 0).unwrap();
+		assert!(signed(&state, &ask_state(&state, &owner, &q, &q1, false).await, &q.state_message(&q1).unwrap().digest));
+		// None of it is an entry of the record.
+		assert_eq!(state.record.lock().unwrap().len(), 0);
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	/// The database restored from an older copy, the signer started again:
+	/// it holds what it signed. A second state at a number it signed is
+	/// refused, and so is a note on a state since replaced; the state it
+	/// signed last is signed again, and the channel goes on from it.
+	#[tokio::test]
+	async fn a_database_rolled_back_gets_no_second_state_at_a_number_the_signer_signed() {
+		let path = new_record("rollback");
+		let owner = keypair(22);
+		let (p, s1, s2, s3) = {
+			let state = start(&path);
+			let p = channel(&state, &owner, SALT);
+			let s1 = p.opening().pay(100_000, 0).unwrap();
+			let s2 = s1.pay(100_000, 0).unwrap();
+			let s3 = s2.pay(100_000, 0).unwrap();
+			// A note stands on the opening while no state is signed.
+			assert!(signed(&state, &ask_note(&state, &owner, &p, &p.opening(), 1_000).await, &p.note_message(1_000).unwrap().digest));
+			for st in [&s1, &s2, &s3] {
+				assert!(signed(&state, &ask_state(&state, &owner, &p, st, false).await, &p.state_message(st).unwrap().digest));
+			}
+			(p, s1, s2, s3)
+		};
+		// Started again, on the same record.
+		let state = start(&path);
+		assert_eq!(state.record.lock().unwrap().channel_state(&SALT), Some((3, p.state_message(&s3).unwrap().digest)));
+		// The database is back at state 1: its owner signs another state 2.
+		let fork2 = s1.pay(5, 0).unwrap();
+		let fork3 = s2.pay(5, 0).unwrap();
+		for (st, n) in [(&fork2, 2), (&fork3, 3), (&s1, 1), (&s2, 2)] {
+			assert_eq!(st.number, n);
+			for check in [true, false] {
+				let r = ask_state(&state, &owner, &p, st, check).await;
+				refused(&r, ALREADY_SIGNED, "S has already co-signed state 3");
+				assert!(r.error.unwrap().contains("a database restored from an older copy"));
+			}
+		}
+		// A note stands on the latest state signed alone: not on one
+		// replaced, the opening included, nor on one the signer never signed.
+		for st in [&p.opening(), &s1, &s2, &fork3, &s3.pay(1, 0).unwrap()] {
+			refused(&ask_note(&state, &owner, &p, st, 2_000).await, DECLINED, "the latest state S co-signed of it is state 3");
+		}
+		assert!(signed(&state, &ask_note(&state, &owner, &p, &s3, 2_000).await, &p.note_message(2_000).unwrap().digest));
+		refused(&ask_note(&state, &owner, &p, &s3, s3.credit_cap() + 1).await, DECLINED, "the operator's balance covers no more");
+		// What it signed last is signed again, and the channel goes on.
+		assert!(signed(&state, &ask_state(&state, &owner, &p, &s3, false).await, &p.state_message(&s3).unwrap().digest));
+		let s4 = s3.pay(1, 0).unwrap();
+		assert!(signed(&state, &ask_state(&state, &owner, &p, &s4, false).await, &p.state_message(&s4).unwrap().digest));
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	/// A coin with an entry under its salt takes no state and no note, asked
+	/// or checked; and a channel that took states is still given up: its
+	/// forfeit is recorded after them, as a close into a round needs, and
+	/// nothing of the channel is signed from then on.
+	#[tokio::test]
+	async fn a_coin_given_up_takes_no_state_and_a_channel_with_states_still_closes() {
+		let path = new_record("closing");
+		let state = start(&path);
+		let owner = keypair(23);
+		let p = channel(&state, &owner, SALT);
+		let s1 = p.opening().pay(100_000, 0).unwrap();
+		let s2 = s1.pay(100_000, 0).unwrap();
+		assert!(signed(&state, &ask_state(&state, &owner, &p, &s1, false).await, &p.state_message(&s1).unwrap().digest));
+		// Closed into a round: its forfeit, as a rebind records it.
+		let forfeit = state.record.lock().unwrap().admit(&owner.x_only_public_key().0.serialize(), &SALT, Signed::Forfeit([4; 32]), &[5; 32]).unwrap();
+		assert_eq!(forfeit.n, 1);
+		for check in [true, false] {
+			refused(&ask_state(&state, &owner, &p, &s2, check).await, DECLINED, "given up or paid on");
+			// Not the state it signed before, either.
+			refused(&ask_state(&state, &owner, &p, &s1, check).await, DECLINED, "given up or paid on");
+		}
+		refused(&ask_note(&state, &owner, &p, &s1, 1_000).await, DECLINED, "given up or paid on");
+		assert_eq!(state.record.lock().unwrap().channel_state(&SALT).map(|s| s.0), Some(1), "nothing noted past the forfeit");
+
+		// A coin paid on before it took any state: none, and no note on its
+		// opening.
+		let q = channel(&state, &owner, [0x5c; 32]);
+		state.record.lock().unwrap().admit(&owner.x_only_public_key().0.serialize(), &q.salt, Signed::Spend, &[6; 32]).unwrap();
+		let q1 = q.opening().pay(1, 0).unwrap();
+		refused(&ask_state(&state, &owner, &q, &q1, false).await, DECLINED, "given up or paid on");
+		refused(&ask_note(&state, &owner, &q, &q.opening(), 1_000).await, DECLINED, "given up or paid on");
+		assert_eq!(state.record.lock().unwrap().channel_state(&q.salt), None);
+
+		// A state its owner did not sign is refused before the record is read.
+		let r = channel(&state, &owner, [0x5d; 32]);
+		let r1 = r.opening().pay(1, 0).unwrap();
+		let req = Request::ChannelState { channel: WireChannel::from_policy(&r), state: WireState::from_state(&r1),
+			owner_sig: owner_sig(&keypair(24), &r, &r1), check: false };
+		refused(&answer(&state, &serde_json::to_string(&req).unwrap()).await, DECLINED, "does not verify");
+		assert_eq!(state.record.lock().unwrap().channel_state(&r.salt), None);
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 	}
 }

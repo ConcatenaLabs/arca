@@ -1638,7 +1638,10 @@ pays out, never their sum against the amount.
 `sync` hands over the forfeits once the round is final, and the operator then
 unlocks the round's offboard output into the address: its output 0 pays exactly
 the amount there (`arca offboards` names the output, `vout`, once paid). The wallet unlocks it itself when the operator has not within
-ten minutes of median time. An operator that holds the forfeits and withholds
+ten minutes of median time: the output's margin pays the fee where it pays the
+node's floor, and a coin the wallet holds on the chain, in an asset the node
+takes for fees, where it does not (an asset the node takes no fee in leaves the
+output no margin). An operator that holds the forfeits and withholds
 the preimage could reclaim that output once its delay has run, so the wallet
 does not wait for it: from six hours after the hand-over (and the round's
 block), and in any case while the reclaim is still a day, the coin's exit delay
@@ -2169,7 +2172,15 @@ in a block or the mempool, then broadcasts whatever is still missing of the
 coin's path (for a lineage exit, the checkpoint and the reassignment), from the lowest
 output the chain holds unspent, each transaction paid from the reserve the
 output it spends holds when the node accepts the batch's asset for fees, else
-from an on-chain coin of the watchtower wallet's. Coins on one branch share
+from an on-chain coin of the watchtower wallet's. Its own coins pay no more
+in fees than a ceiling for one deposit, over every pass, and one for a pass,
+over every deposit (50,000 and 500,000 atoms of the node's reference unit
+unless told otherwise: `arca watchtower fee-caps [--deposit N] [--pass N]`,
+`--defaults` for those again): a step that needs a fee coin past either is
+not broadcast, nor the steps after it, while the steps before it and every
+step its own reserve pays are, and the deposit's note says which ceiling
+holds it; past a pass's ceiling the rest waits for the next pass, past a
+deposit's it is its owner's to bring. Coins on one branch share
 its nodes, whoever built them. It needs only its node, never the operator.
 `arca watchtower deposits` lists what it holds (`sealed`, naming no coin
 until a block or the mempool shows its trigger; `held`, `brought`,
@@ -2680,7 +2691,7 @@ registry for both commands.
 | `board ASSET AMOUNT [--fee-asset A] [--quote \| --shown FEE]` | With `--quote`, only says what the board would pay now (its fee in the fee asset's own atoms, its size, the coins it spends), signing, asking and broadcasting nothing; with `--shown` (that answer's `fee`, as JSON) it goes ahead only on that very fee, refused before anything is registered or signed when it changed. Otherwise: brings on-chain coins into Arca, the credits of its orders at their keys among them. The server registers the board before it is broadcast, so a refused board spends nothing; the coin is spendable once the board transaction is final. Only a refusal marks the board `lost`: when the server's answer is not seen (no answer, a timeout, a 5xx), the server may hold the board and broadcast it itself, so the coin stays `pending` with its transaction and `sync` posts the same registration again |
 | `boards` | Where each board stands, by the server and by the chain |
 | `watchtowers [URL…] [--none \| --operator \| --default URL…]` | The watchtowers the wallet deposits its coins with and where the list comes from (`setting`; `operator`, those `info` lists; or `operator and defaults`, with the program's defaults), after naming them, or the defaults, when given (see Watchtowers) |
-| `watchtower serve [--listen ADDR] [--interval S]` | Runs this wallet as a watchtower for other wallets' coins until stopped: deposits over HTTP, and a pass every `S` seconds (see Watchtowers). `watchtower pass` runs one pass; `watchtower deposits` lists the deposits held, each with its state and what was broadcast for it |
+| `watchtower serve [--listen ADDR] [--interval S]` | Runs this wallet as a watchtower for other wallets' coins until stopped: deposits over HTTP, and a pass every `S` seconds (see Watchtowers). `watchtower pass` runs one pass; `watchtower deposits` lists the deposits held, each with its state and what was broadcast for it; `watchtower fee-caps [--deposit N] [--pass N] [--defaults]` shows or sets the most it pays of its own coins in fees for one deposit and in one pass |
 | `receive [--asset A] [--amount N]` | A single-use receive request (`arca:…`): a fresh key and owner nonce, the wallet's mailbox, the exit delay asked for, the template it asks for when it is `vtxo-2` (`leaf-template`), the coin record formats the wallet reads (`reads`; a sender pays a request without it only from coins of format 1), the wallet's channels that can be paid now (`channels`, by asset; in the asset named, when one is), and the median time it lapses at (`until`, 27 days on). A request naming an asset the operator does not serve is refused |
 | `forget-request OWNER` | Stops waiting for a payment to the unpaid receive request of key `OWNER` (as `sync`'s `schedule.receive_requests` lists it): it lapses now and no longer holds the schedule; a coin paid to it is still read by any later `sync`. `forget-request restored` ends the hold a restore puts on the schedule for requests handed out before it |
 | `send REQUEST [--amount N] [--asset A] [--route any\|channel\|leaf]` | Pays a receive request or a channel code: over the wallet's channel into the receiver's when the text names one in the asset and the wallet's can pay it (see Channel leaves); otherwise a receive request out of round, unless it has lapsed: the coins of the asset (those furthest from their exit date first), each into a checkpoint, and the reassignment into the receiver's leaf and the change. For a coin resting on a lowest node with RECLAIM-D the wallet also signs the delegation of its release to every output's owner key, so the operator can reclaim that node once the coins' holders refresh; never for an order resting again after a fill, whose key is the order's and has delegated. The server co-signs and posts the coins to the mailboxes. `route` in the answer says which |

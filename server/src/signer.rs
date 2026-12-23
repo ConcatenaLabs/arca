@@ -108,11 +108,21 @@
 //!   channel's opening, which needs no signature: the operator's balance
 //!   covers every credit not folded.
 //!
-//!   Neither is recorded: a newer state replaces an older one by consensus,
-//!   a note is cumulative, and neither is under the forms the equivocation
-//!   bond reads. Both are refused once the record holds any entry under the
-//!   coin's salt (its forfeit, a spend or a release: the coin was given up,
-//!   paid on or taken back), and while the signer is stopped;
+//!   Neither is an entry of the record: a newer state replaces an older one
+//!   by consensus, a note is cumulative, and neither is under the forms the
+//!   equivocation bond reads. The signer keeps the highest state it signed
+//!   of each channel beside the record ([`channel_states_path`]), on disk
+//!   before the signature is returned, and signs a state only above it, or
+//!   that same state again: a database restored from an older copy cannot
+//!   have `S` sign a second state at a number it signed, nor one below. A
+//!   note stands on the latest state `S` signed, or on any state of a
+//!   channel it signed none of. Both are refused once the record holds any
+//!   entry under the coin's salt (its forfeit, a spend or a release: the
+//!   coin was given up, paid on or taken back), or keeps the salt from a
+//!   compaction, and while the signer signs nothing; the look at the record
+//!   and the signature are under one lock, so no entry under the salt comes
+//!   between them. A coin that took states is still given up, by its forfeit
+//!   in a round, as any coin is;
 //! - `{"op":"reissue","reissue":{…}}`: for an issuer-operated asset whose
 //!   mint limiter the signer was started with, the witness of the limiter's
 //!   coin at input 0 of a round, once the signer has checked the round's
@@ -1275,6 +1285,16 @@ pub fn acknowledged_path(record: &Path) -> PathBuf {
 	PathBuf::from(p)
 }
 
+fn sync_parent_dir(path: &Path) -> Result<(), String> {
+	let dir = match path.parent() {
+		Some(d) if !d.as_os_str().is_empty() => d,
+		_ => Path::new("."),
+	};
+	std::fs::File::open(dir)
+		.and_then(|d| d.sync_all())
+		.map_err(|e| format!("{}: {}", dir.display(), e))
+}
+
 /// Notes beside the record at `record` that its head `entry`, `hash` has
 /// been acknowledged by as many keepers as it requires, once: the file is
 /// made and synced, with its directory, the first time, and left as it is
@@ -1292,9 +1312,7 @@ pub fn mark_acknowledged(record: &Path, entry: u64, hash: &[u8; 32]) -> Result<(
 	};
 	f.write_all(format!("entry {} {}: the first head of the record its keepers acknowledged; a keeper that holds no head from \
 		now on has lost its heads file\n", entry, hex(hash)).as_bytes()).and_then(|_| f.sync_all()).map_err(fail)?;
-	if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-		std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(fail)?;
-	}
+	sync_parent_dir(&path)?;
 	Ok(())
 }
 
@@ -1380,10 +1398,148 @@ pub fn write_keepers_seen(record: &Path, seen: &[([u8; 32], KeeperSeen)]) -> Res
 	f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| fail(&tmp, e))?;
 	drop(f);
 	std::fs::rename(&tmp, &path).map_err(|e| fail(&path, e))?;
-	if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-		std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| fail(dir, e))?;
-	}
+	sync_parent_dir(&path)?;
 	Ok(())
+}
+
+/// Where the signer keeps, beside the record at `record`, the highest state
+/// it signed of each `channel-1` coin: after a first line naming the format,
+/// one line a state signed, `<salt> <number> <digest>`
+/// ([`SpendRecord::admit_channel_state`]).
+pub fn channel_states_path(record: &Path) -> PathBuf {
+	let mut p = record.as_os_str().to_owned();
+	p.push(".channel-states");
+	PathBuf::from(p)
+}
+
+/// The first line of [`channel_states_path`]'s file.
+const CHANNEL_STATES_MAGIC: &str = "arca-channel-states 1";
+
+/// The states of `channel-1` coins the signer signed, as it keeps them
+/// beside its record ([`channel_states_path`]): after a first line naming
+/// the format, one line a state signed, `<salt> <number> <digest>` (the
+/// coin's salt, the state's number and its message's digest), appended and
+/// synced before the signature is returned. Under a salt each line's number
+/// is above the one before it, so the last is the channel's highest. The
+/// file is made with the first state signed, whole or not at all, and a
+/// record that has none has signed none since the signer kept it. It is read
+/// when the record is opened, under the record's lock: a last line cut short
+/// by a crash was never answered, and is removed; any other line that does
+/// not read, or a number that does not rise, stops the signer from starting.
+/// A compaction carries over the highest state of each channel alone
+/// ([`SpendRecord::compact`]).
+///
+/// It is no part of the record's running hash and no keeper holds it: it
+/// stands against a database restored from an older copy, as the record
+/// does, and, unlike the record, not against a restore of the signer's own
+/// disk.
+struct ChannelStates {
+	path: PathBuf,
+	/// `None` until the first state is signed.
+	file: Option<std::fs::File>,
+	/// The file's length, every line in it whole.
+	size: u64,
+	/// The highest state signed under each salt: its number and its digest.
+	latest: std::collections::HashMap<[u8; 32], (u64, [u8; 32])>,
+}
+
+impl ChannelStates {
+	/// Reads the states kept beside the record at `record`: none where there
+	/// is no file. Returns them, and a note when a last line cut short was
+	/// removed.
+	fn open(record: &Path) -> Result<(ChannelStates, Option<String>), String> {
+		use std::io::BufRead;
+		let path = channel_states_path(record);
+		let fail = |e: std::io::Error| format!("{}: {}", path.display(), e);
+		let file = match std::fs::OpenOptions::new().read(true).append(true).open(&path) {
+			Ok(f) => f,
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+				return Ok((ChannelStates { path, file: None, size: 0, latest: Default::default() }, None));
+			},
+			Err(e) => return Err(fail(e)),
+		};
+		let mut reader = std::io::BufReader::new(file.try_clone().map_err(fail)?);
+		let mut line: Vec<u8> = Vec::with_capacity(160);
+		let mut latest: std::collections::HashMap<[u8; 32], (u64, [u8; 32])> = Default::default();
+		let (mut at, mut k, mut repaired) = (0u64, 0u64, None);
+		loop {
+			line.clear();
+			let got = reader.read_until(b'\n', &mut line).map_err(fail)?;
+			if got == 0 {
+				break;
+			}
+			k += 1;
+			let text = String::from_utf8_lossy(&line[..got]).trim_end_matches('\n').to_string();
+			let bad = |what: &str| format!("{} line {}: {}: {:?}", path.display(), k, what, text.chars().take(200).collect::<String>());
+			if !line.ends_with(b"\n") {
+				if k == 1 {
+					return Err(bad("the first line is cut short"));
+				}
+				repaired = Some(format!("the last line of {} was cut short, by a write that failed or a crash, and its state was never \
+					signed: removed ({} bytes)", path.display(), got));
+				file.set_len(at).and_then(|_| file.sync_all()).map_err(fail)?;
+				break;
+			}
+			at += got as u64;
+			if k == 1 {
+				if text != CHANNEL_STATES_MAGIC {
+					return Err(bad(&format!("it does not start with {:?}", CHANNEL_STATES_MAGIC)));
+				}
+				continue;
+			}
+			let f: Vec<&str> = text.split(' ').collect();
+			let (salt, number, digest) = match f.as_slice() {
+				[s, n, d] if is_hex32(s.as_bytes()) && is_hex32(d.as_bytes()) && !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => {
+					(unhex32(s)?, n.parse::<u64>().map_err(|_| bad("a state's number"))?, unhex32(d)?)
+				},
+				_ => return Err(bad("not a line of the states the signer signed")),
+			};
+			if latest.get(&salt).is_some_and(|(last, _)| number <= *last) {
+				return Err(bad("a state not above the one signed before it under its salt: the file has been changed"));
+			}
+			latest.insert(salt, (number, digest));
+		}
+		if k == 0 {
+			return Err(format!("{}: it does not start with {:?}", path.display(), CHANNEL_STATES_MAGIC));
+		}
+		// Ensure every intact line read from page cache is durable on disk
+		// before an idempotent replay can acknowledge it without another write.
+		file.sync_all().map_err(fail)?;
+		Ok((ChannelStates { path, file: Some(file), size: at, latest }, repaired))
+	}
+
+	/// Makes the file at `path` ([`channel_states_path`]), holding `states`,
+	/// the highest state signed under each salt, whole or not at all: written
+	/// to a new file, synced, then renamed into place, with the directory
+	/// synced. It never replaces one already there. Returns it open, and its
+	/// length.
+	fn create(path: &Path, states: &std::collections::BTreeMap<[u8; 32], (u64, [u8; 32])>) -> Result<(std::fs::File, u64), String> {
+		use std::io::Write;
+		use std::os::unix::fs::OpenOptionsExt;
+		if path.exists() {
+			return Err(format!("{}: the states the signer signed are kept there already; the file is never replaced", path.display()));
+		}
+		let mut tmp = path.as_os_str().to_owned();
+		tmp.push(".new");
+		let tmp = PathBuf::from(tmp);
+		let fail = |p: &Path, e: std::io::Error| format!("{}: {}", p.display(), e);
+		let mut text = format!("{}\n", CHANNEL_STATES_MAGIC);
+		for (salt, (number, digest)) in states {
+			text.push_str(&Self::line(salt, *number, digest));
+		}
+		let _ = std::fs::remove_file(&tmp);
+		let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp).map_err(|e| fail(&tmp, e))?;
+		f.write_all(text.as_bytes()).and_then(|_| f.sync_all()).map_err(|e| fail(&tmp, e))?;
+		drop(f);
+		std::fs::rename(&tmp, path).map_err(|e| fail(path, e))?;
+		sync_parent_dir(path)?;
+		let file = std::fs::OpenOptions::new().read(true).append(true).open(path).map_err(|e| fail(path, e))?;
+		Ok((file, text.len() as u64))
+	}
+
+	fn line(salt: &[u8; 32], number: u64, digest: &[u8; 32]) -> String {
+		format!("{} {} {}\n", hex(salt), number, hex(digest))
+	}
 }
 
 /// The head a proof of a rollback kept beside the record names, from its
@@ -1656,6 +1812,10 @@ fn line_at(file: &std::fs::File, at: u64) -> Result<String, String> {
 /// anything a request repeated or the database's start check asks, are read
 /// back from the file.
 ///
+/// Beside the record, and under its lock, the signer keeps the highest state
+/// it signed of each `channel-1` coin ([`channel_states_path`]): no entry of
+/// the record, and no part of its running hash.
+///
 /// A record can be compacted into a new one ([`SpendRecord::compact`]),
 /// dropping the entries under salts the server no longer serves (leaves
 /// whose batches have expired): a compacted record's first line, in format
@@ -1743,6 +1903,9 @@ pub struct SpendRecord {
 	/// Whether it is a compaction of format 2, 3 or 4, which dropped entries
 	/// without keeping their salts.
 	salts_lost: bool,
+	/// The highest state signed of each `channel-1` coin, kept beside the
+	/// record and governed by its lock.
+	channels: ChannelStates,
 }
 
 impl SpendRecord {
@@ -1777,9 +1940,7 @@ impl SpendRecord {
 			w.flush().map_err(fail)?;
 		}
 		file.sync_all().map_err(fail)?;
-		if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-			std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(fail)?;
-		}
+		sync_parent_dir(path)?;
 		Ok(())
 	}
 
@@ -1900,10 +2061,13 @@ impl SpendRecord {
 			Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
 			Err(e) => return Err(format!("{}: {}", stop_path.display(), e)),
 		};
+		// The states of channels the signer signed, read under the record's
+		// lock, which is the only way to them.
+		let (channels, channels_repaired) = ChannelStates::open(path)?;
 		let mut record = SpendRecord {
 			file, size: first, first, base, head: base, count: 0, kept: Vec::with_capacity(lines as usize), added: Default::default(),
 			lines: 0, marks: vec![], recent: Default::default(), refusing: None, stopped, stop_path, stop_head, operator: *operator,
-			genesis: *genesis, keepers, format, dropped, salts_lost,
+			genesis: *genesis, keepers, format, dropped, salts_lost, channels,
 		};
 		let mut at = first;
 		let mut k = 1u64;
@@ -1986,6 +2150,10 @@ impl SpendRecord {
 		// before the record answers anything, so its latest entry is on disk
 		// before its head is signed.
 		record.file.sync_all().map_err(fail)?;
+		let repaired = match (repaired, channels_repaired) {
+			(Some(a), Some(b)) => Some(format!("{}; {}", a, b)),
+			(a, b) => a.or(b),
+		};
 		Ok((record, repaired))
 	}
 
@@ -2298,9 +2466,12 @@ impl SpendRecord {
 			head.signature.as_deref().unwrap_or(""), self.head.0, hex(&self.head.1));
 		let written = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&self.stop_path)
 			.and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
-			.and_then(|_| match self.stop_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-				Some(dir) => std::fs::File::open(dir).and_then(|d| d.sync_all()),
-				None => Ok(()),
+			.and_then(|_| {
+				let dir = match self.stop_path.parent() {
+					Some(d) if !d.as_os_str().is_empty() => d,
+					_ => Path::new("."),
+				};
+				std::fs::File::open(dir).and_then(|d| d.sync_all())
 			});
 		let kept = match written {
 			Ok(()) => format!("the proof is kept in {}; the operator clears it with arca-signer --clear-stopped", self.stop_path.display()),
@@ -2322,9 +2493,7 @@ impl SpendRecord {
 			Err(e) => return Err(format!("{}: {}", path.display(), e)),
 		};
 		std::fs::remove_file(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
-		if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-			std::fs::File::open(dir).and_then(|d| d.sync_all()).map_err(|e| format!("{}: {}", dir.display(), e))?;
-		}
+		sync_parent_dir(&path)?;
 		Ok(Some(text))
 	}
 
@@ -2490,6 +2659,115 @@ impl SpendRecord {
 		coins.iter().try_for_each(|c| self.admissible(&c.salt, Signed::Release(c.connector), &c.digest).map(|_| ()))
 	}
 
+	/// The highest state the signer signed of the channel under `salt`: its
+	/// number and its message's digest. `None` for a channel it signed no
+	/// state of since it kept them.
+	pub fn channel_state(&self, salt: &[u8; 32]) -> Option<(u64, [u8; 32])> {
+		self.channels.latest.get(salt).copied()
+	}
+
+	/// Why the coin under `salt` takes no state and no note, if it takes
+	/// none: the signer signs nothing ([`Self::refusing`]: a record that is
+	/// not whole cannot say the coin was not given up), or the record holds
+	/// an entry under the salt, or keeps the salt from a compaction (the
+	/// coin was given up, paid on or taken back).
+	fn channel_closed(&self, salt: &[u8; 32]) -> Result<(), String> {
+		if let Some(why) = self.refusing() {
+			return Err(why.to_string());
+		}
+		if self.dropped(salt) {
+			return Err(format!("{}: the record keeps salt {} from a compaction that dropped its entries: the coin was given up or paid \
+				on, and takes no new state or note", DECLINED, hex(salt)));
+		}
+		let under = self.under(salt).map_err(|e| format!("the record could not be read: {}", e))?;
+		if let Some(e) = under.first() {
+			return Err(format!("{}: the record holds entry {} under salt {}: the coin was given up or paid on, and takes no new \
+				state or note", DECLINED, e.n, hex(salt)));
+		}
+		Ok(())
+	}
+
+	/// Whether [`Self::admit_channel_state`] would admit state `number`, of
+	/// message `digest`, of the channel under `salt`, reading and writing
+	/// nothing: `true` for the state already signed, which is signed again,
+	/// `false` for one it would note, or why it refuses: the coin takes no
+	/// state (the signer signs nothing, or the record holds an entry under
+	/// the salt or keeps the salt from a compaction), or `S` signed a state
+	/// at that number or above it that is not this one (`already_signed`).
+	pub fn channel_state_admissible(&self, salt: &[u8; 32], number: u64, digest: &[u8; 32]) -> Result<bool, String> {
+		self.channel_closed(salt)?;
+		match self.channel_state(salt) {
+			None => Ok(false),
+			Some((last, _)) if number > last => Ok(false),
+			Some((last, d)) if number == last && d == *digest => Ok(true),
+			Some((last, d)) => Err(format!(
+				"{}: S has already co-signed state {} of the channel under salt {} ({}), and is asked for state {} ({}): it signs a \
+				 state once, and only above every state it signed before, so that a database restored from an older copy cannot \
+				 have it sign another state at a number it signed, or below one",
+				ALREADY_SIGNED, last, hex(salt), hex(&d), number, hex(digest))),
+		}
+	}
+
+	/// Whether `S` may sign state `number`, of message `digest`, of the
+	/// channel under `salt`: when it may, the state is noted beside the
+	/// record, on disk, before this returns, as the highest signed under the
+	/// salt. The state already noted there is admitted again, so a request
+	/// repeated after a lost answer completes; any other at its number or
+	/// below is refused ([`Self::channel_state_admissible`]). The caller
+	/// signs before it releases the record's lock, so no entry under the
+	/// salt is recorded between this look and the signature.
+	pub fn admit_channel_state(&mut self, salt: &[u8; 32], number: u64, digest: &[u8; 32]) -> Result<(), String> {
+		use std::io::Write;
+		if self.channel_state_admissible(salt, number, digest)? {
+			return Ok(());
+		}
+		if self.channels.file.is_none() {
+			let (file, size) = ChannelStates::create(&self.channels.path, &Default::default())
+				.map_err(|e| format!("the channel's state could not be noted beside the record, so nothing is signed: {}", e))?;
+			self.channels.file = Some(file);
+			self.channels.size = size;
+		}
+		let line = ChannelStates::line(salt, number, digest);
+		let file = self.channels.file.as_mut().expect("made");
+		if let Err(error) = file.write_all(line.as_bytes()).and_then(|_| file.sync_data()) {
+			// Undone at once, as a line of the record is.
+			return match file.set_len(self.channels.size).and_then(|_| file.sync_data()) {
+				Ok(()) => Err(format!("the channel's state could not be noted beside the record, so nothing is signed: {}; the line cut \
+					short was removed", error)),
+				Err(again) => {
+					let why = format!("the channel's state could not be noted beside the record ({}), nor the line cut short removed \
+						({}): nothing is signed until the signer is started again, which removes it", error, again);
+					self.refusing = Some(why.clone());
+					Err(why)
+				},
+			};
+		}
+		self.channels.size += line.len() as u64;
+		self.channels.latest.insert(*salt, (number, *digest));
+		Ok(())
+	}
+
+	/// Whether `S` may sign a credit note that stands on state `number`, of
+	/// message `digest`, of the channel under `salt`, reading and writing
+	/// nothing: refused when the coin takes no note, as it takes no state
+	/// ([`Self::channel_state_admissible`]), and when the state is not the
+	/// latest `S` signed of the channel. A state below it was replaced, and
+	/// one that is not it `S` never signed: either is what a database
+	/// restored from an older copy, or another, would name. A channel `S`
+	/// signed no state of since it kept them takes a note on any state its
+	/// owner signed, its opening included.
+	pub fn channel_note_admissible(&self, salt: &[u8; 32], number: u64, digest: &[u8; 32]) -> Result<(), String> {
+		self.channel_closed(salt)?;
+		match self.channel_state(salt) {
+			None => Ok(()),
+			Some((last, d)) if number == last && d == *digest => Ok(()),
+			Some((last, d)) => Err(format!(
+				"{}: the note stands on state {} of the channel under salt {} ({}), and the latest state S co-signed of it is state \
+				 {} ({}): a note stands on the channel's latest state, never on one replaced or one S did not sign",
+				DECLINED, number, hex(salt), hex(digest), last, hex(&d))),
+		}
+	}
+
 	/// Compacts the record at `from` (kept for `operator` on the chain of
 	/// `genesis`, and locked while this runs, so its signer is stopped) into a
 	/// new record at `into`, dropping every entry under a salt of `drop`: the
@@ -2503,9 +2781,13 @@ impl SpendRecord {
 	/// hash. It keeps every salt whose entries it or an earlier compaction
 	/// dropped ([`RECORD_VERSION_SALTS`]), so the signer never signs under
 	/// one again; compacting a record an older signer compacted, which kept
-	/// none, it keeps every salt of `drop`. Returns how many entries it
-	/// carried and dropped, how many salts the new record keeps, and the
-	/// entry the new record goes on from.
+	/// none, it keeps every salt of `drop`. Where the old record has the
+	/// states of channels beside it ([`channel_states_path`]), the highest
+	/// state signed of each goes over beside the new record, one line a
+	/// channel, but for the channels under a salt the new record keeps, which
+	/// take no state again. Returns
+	/// how many entries it carried and dropped, how many salts the new record
+	/// keeps, and the entry the new record goes on from.
 	pub fn compact(from: &Path, into: &Path, operator: &XOnlyPublicKey, genesis: &elements::BlockHash,
 		drop: &std::collections::HashSet<[u8; 32]>) -> Result<(u64, u64, u64, (u64, [u8; 32])), String>
 	{
@@ -2565,7 +2847,21 @@ impl SpendRecord {
 		let base = old.head();
 		let header = format!("{} {} {} {} {} {} {} {} {} {}\n", RECORD_MAGIC, RECORD_VERSION_SALTS, hex(&operator.serialize()), genesis,
 			keepers, base.0, hex(&base.1), salt_lines.len(), lines, hex(&carried_hash));
-		Self::write_new(into, &header, |w| {
+		if into.exists() {
+			return Err(format!("{}: a record is there already; a record is made once, and never replaced", into.display()));
+		}
+		// Write and sync the compacted channel states BEFORE publishing the new
+		// spend record, so an interrupted compaction can never leave an openable
+		// destination record missing its channel-state history.
+		let created_channels = if old.channels.file.is_some() {
+			let states: std::collections::BTreeMap<[u8; 32], (u64, [u8; 32])> = old.channels.latest.iter()
+				.filter(|(salt, _)| !kept.contains(*salt)).map(|(salt, st)| (*salt, *st)).collect();
+			ChannelStates::create(&channel_states_path(into), &states)?;
+			true
+		} else {
+			false
+		};
+		if let Err(err) = Self::write_new(into, &header, |w| {
 			for l in &salt_lines {
 				w.write_all(l.as_bytes()).map_err(|e| format!("{}: {}", into.display(), e))?;
 			}
@@ -2573,7 +2869,12 @@ impl SpendRecord {
 				w.write_all(carry(text, l).as_bytes()).and_then(|_| w.write_all(b"\n")).map_err(|e| format!("{}: {}", into.display(), e))?;
 				Ok(true)
 			})
-		})?;
+		}) {
+			if created_channels {
+				let _ = std::fs::remove_file(channel_states_path(into));
+			}
+			return Err(err);
+		}
 		// What the keepers have acknowledged goes over too: the new record's
 		// keepers are the old one's, and hold its heads.
 		if let Ok(text) = std::fs::read_to_string(acknowledged_path(from)) {
@@ -3318,5 +3619,149 @@ mod tests {
 			let e = check_forfeit_output(value, out).unwrap_err();
 			assert!(e.contains("a coin of"), "{}", e);
 		}
+	}
+
+	/// The highest state signed of a channel is on disk beside the record
+	/// before it is admitted, and read back when the record is opened: a
+	/// state is admitted once, above every state before it, the same state
+	/// again, and no other at its number or below. A last line cut short was
+	/// never signed, and is removed; a file that does not read stops the
+	/// record from opening.
+	#[test]
+	fn the_highest_state_signed_of_a_channel_outlives_the_signer() {
+		use std::io::Write;
+		let (path, operator, genesis) = new_record("channel-states");
+		let states = channel_states_path(&path);
+		let (salt, other) = ([0x31u8; 32], [0x32u8; 32]);
+		{
+			let (mut r, _) = SpendRecord::open(&path, &operator, &genesis).unwrap();
+			assert_eq!(r.channel_state(&salt), None);
+			assert_eq!(r.channel_state_admissible(&salt, 1, &[1; 32]), Ok(false));
+			assert!(!states.exists(), "a look makes nothing");
+			r.admit_channel_state(&salt, 1, &[1; 32]).unwrap();
+			assert_eq!(std::fs::read_to_string(&states).unwrap(), format!("{}\n{} 1 {}\n", CHANNEL_STATES_MAGIC, hex(&salt), hex(&[1; 32])));
+			assert_eq!(r.channel_state_admissible(&salt, 1, &[1; 32]), Ok(true));
+			r.admit_channel_state(&salt, 1, &[1; 32]).unwrap();
+			let e = r.admit_channel_state(&salt, 1, &[9; 32]).unwrap_err();
+			assert!(e.starts_with("already_signed: S has already co-signed state 1"), "{}", e);
+			// Numbers rise; they need not follow one another here.
+			r.admit_channel_state(&salt, 5, &[5; 32]).unwrap();
+			r.admit_channel_state(&other, 2, &[2; 32]).unwrap();
+			for (n, d) in [(1, [1u8; 32]), (4, [4; 32]), (5, [9; 32])] {
+				assert!(r.admit_channel_state(&salt, n, &d).unwrap_err().starts_with("already_signed: S has already co-signed state 5"));
+			}
+			assert_eq!(r.len(), 0, "no state is an entry of the record");
+			// The same line once: a state admitted again writes nothing.
+			assert_eq!(std::fs::read_to_string(&states).unwrap().lines().count(), 4);
+		}
+		// Opened again: what it signed, and nothing below it.
+		{
+			let (mut r, repaired) = SpendRecord::open(&path, &operator, &genesis).unwrap();
+			assert_eq!(repaired, None);
+			assert_eq!((r.channel_state(&salt), r.channel_state(&other)), (Some((5, [5; 32])), Some((2, [2; 32]))));
+			assert!(r.admit_channel_state(&salt, 5, &[9; 32]).unwrap_err().starts_with(ALREADY_SIGNED));
+			assert!(r.admit_channel_state(&salt, 3, &[3; 32]).unwrap_err().starts_with(ALREADY_SIGNED));
+			r.admit_channel_state(&salt, 5, &[5; 32]).unwrap();
+			// A note stands on the latest state signed, and on any state of a
+			// channel no state was signed of.
+			assert_eq!(r.channel_note_admissible(&salt, 5, &[5; 32]), Ok(()));
+			for (n, d) in [(0, [0u8; 32]), (4, [4; 32]), (5, [9; 32]), (6, [6; 32])] {
+				let e = r.channel_note_admissible(&salt, n, &d).unwrap_err();
+				assert!(e.starts_with("declined: the note stands on state") && e.contains("the latest state S co-signed of it is state 5"), "{}", e);
+			}
+			assert_eq!(r.channel_note_admissible(&[0x33; 32], 7, &[7; 32]), Ok(()));
+		}
+		// A line cut short by a crash was never signed: removed, and said.
+		let whole = std::fs::read(&states).unwrap();
+		std::fs::OpenOptions::new().append(true).open(&states).unwrap().write_all(format!("{} 6 {}", hex(&salt), &hex(&[6; 32])[..40]).as_bytes()).unwrap();
+		{
+			let (mut r, repaired) = SpendRecord::open(&path, &operator, &genesis).unwrap();
+			assert!(repaired.is_some_and(|n| n.contains("cut short") && n.contains("never signed")));
+			assert_eq!(std::fs::read(&states).unwrap(), whole);
+			assert_eq!(r.channel_state(&salt), Some((5, [5; 32])));
+			r.admit_channel_state(&salt, 6, &[7; 32]).unwrap();
+		}
+		// A file that does not read, or whose numbers do not rise, is not
+		// taken for an empty one.
+		let good = std::fs::read_to_string(&states).unwrap();
+		for (bad, why) in [
+			(good.replacen(CHANNEL_STATES_MAGIC, "arca-channel-states 0", 1), "it does not start with"),
+			(format!("{}{} x {}\n", good, hex(&salt), hex(&[8; 32])), "not a line of the states the signer signed"),
+			(format!("{}{} 6 {}\n", good, hex(&salt), hex(&[8; 32])), "a state not above the one signed before it"),
+			(String::new(), "it does not start with"),
+		] {
+			std::fs::write(&states, bad).unwrap();
+			let e = SpendRecord::open(&path, &operator, &genesis).err().expect("refused");
+			assert!(e.contains(why), "{}", e);
+		}
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	/// A coin with an entry under its salt, or whose salt a compaction kept,
+	/// takes no state and no note; a coin that took states is still given up
+	/// or paid on, once, as the record's rule has it. A compaction carries
+	/// the highest state of every other channel over, one line a channel.
+	#[test]
+	fn a_channels_states_stand_beside_the_records_entries_and_go_over_at_a_compaction() {
+		let (path, operator, genesis) = new_record("channel-compact");
+		let (closed, open, spent) = ([0x41u8; 32], [0x42u8; 32], [0x43u8; 32]);
+		{
+			let (mut r, _) = SpendRecord::open(&path, &operator, &genesis).unwrap();
+			for salt in [&closed, &open] {
+				r.admit_channel_state(salt, 1, &[1; 32]).unwrap();
+				r.admit_channel_state(salt, 2, &[2; 32]).unwrap();
+			}
+			// Given up after its states: the forfeit is recorded, and its
+			// round's release beside it; then nothing of the channel.
+			r.admit(&[7; 32], &closed, Signed::Forfeit([8; 32]), &[9; 32]).unwrap();
+			r.admit_releases(&[ReleasedCoin { owner: [7; 32], salt: closed, connector: [8; 32], digest: [10; 32] }]).unwrap();
+			for (n, d) in [(2, [2u8; 32]), (3, [3; 32])] {
+				let e = r.admit_channel_state(&closed, n, &d).unwrap_err();
+				assert!(e.starts_with("declined: the record holds entry 1 under salt") && e.contains("given up or paid on"), "{}", e);
+				assert_eq!(r.channel_state_admissible(&closed, n, &d), Err(e.clone()));
+				assert_eq!(r.channel_note_admissible(&closed, n, &d), Err(e));
+			}
+			assert_eq!(r.channel_state(&closed), Some((2, [2; 32])));
+			// Paid on before any state.
+			r.admit(&[7; 32], &spent, Signed::Spend, &[11; 32]).unwrap();
+			assert!(r.admit_channel_state(&spent, 1, &[1; 32]).unwrap_err().contains("given up or paid on"));
+			assert_eq!(r.channel_state(&spent), None);
+			r.admit_channel_state(&open, 3, &[3; 32]).unwrap();
+		}
+		let into = path.with_file_name("compacted");
+		SpendRecord::compact(&path, &into, &operator, &genesis, &[closed].into_iter().collect()).unwrap();
+		assert_eq!(std::fs::read_to_string(channel_states_path(&into)).unwrap(),
+			format!("{}\n{} 3 {}\n", CHANNEL_STATES_MAGIC, hex(&open), hex(&[3; 32])));
+		let (mut r, _) = SpendRecord::open(&into, &operator, &genesis).unwrap();
+		assert_eq!((r.channel_state(&open), r.channel_state(&closed)), (Some((3, [3; 32])), None));
+		assert!(r.admit_channel_state(&open, 3, &[9; 32]).unwrap_err().starts_with(ALREADY_SIGNED));
+		r.admit_channel_state(&open, 4, &[4; 32]).unwrap();
+		// The salt it kept: no state, though no entry is left under it.
+		assert!(r.entries_under(&closed).unwrap().is_empty());
+		let e = r.admit_channel_state(&closed, 9, &[9; 32]).unwrap_err();
+		assert!(e.starts_with("declined: the record keeps salt") && e.contains("given up or paid"), "{}", e);
+		assert_eq!(r.channel_note_admissible(&closed, 9, &[9; 32]), Err(e));
+		// Compacted again with its last channel's salt dropped too, though no
+		// entry is under it: the file goes over all the same, as the record's
+		// other side files do, and keeps the channel's state.
+		drop(r);
+		let again = path.with_file_name("compacted-again");
+		SpendRecord::compact(&into, &again, &operator, &genesis, &[open].into_iter().collect()).unwrap();
+		assert_eq!(std::fs::read_to_string(channel_states_path(&again)).unwrap(),
+			format!("{}\n{} 4 {}\n", CHANNEL_STATES_MAGIC, hex(&open), hex(&[4; 32])));
+		// A record that signed no state has no such file, compacted or not.
+		let (bare, _, _) = new_record("channel-compact-bare");
+		let bare_into = bare.with_file_name("compacted");
+		SpendRecord::compact(&bare, &bare_into, &operator, &genesis, &Default::default()).unwrap();
+		assert!(!channel_states_path(&bare).exists() && !channel_states_path(&bare_into).exists());
+		let _ = std::fs::remove_dir_all(bare.parent().unwrap());
+		let (mut r, _) = SpendRecord::open(&again, &operator, &genesis).unwrap();
+		assert!(r.admit_channel_state(&open, 4, &[9; 32]).unwrap_err().starts_with(ALREADY_SIGNED));
+		// A record that refuses everything admits no state.
+		r.check_known(99, &[0; 32]).unwrap_err();
+		assert!(r.admit_channel_state(&open, 5, &[5; 32]).unwrap_err().starts_with(RECORD_BEHIND));
+		assert!(r.channel_state_admissible(&open, 4, &[4; 32]).unwrap_err().starts_with(RECORD_BEHIND));
+		assert!(r.channel_note_admissible(&open, 4, &[4; 32]).unwrap_err().starts_with(RECORD_BEHIND));
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 	}
 }

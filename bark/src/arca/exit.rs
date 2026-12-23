@@ -182,12 +182,39 @@ pub(crate) struct Payer {
 	/// its txid. The endings a lock's watchtower holds are signed over the
 	/// leaf such steps make ([`Wallet::lock_deposit`]).
 	pub(crate) reserve_only: bool,
+	/// The most the payer's fee coins pay, where something holds them to a
+	/// ceiling: a watchtower's, which pays for coins that are not its own
+	/// ([`Wallet::tower_pass`]). `None` for the wallet's own exits.
+	pub(crate) ceiling: Option<Ceiling>,
+}
+
+/// A ceiling on what a payer's fee coins pay in fees, in atoms of the node's
+/// reference unit ([`Wallet::fee_value`]), whatever asset each pays in. A
+/// step whose own reserve pays its fee is no part of it.
+pub(crate) struct Ceiling {
+	/// What the fee coins may still pay.
+	pub(crate) left: u64,
+	/// Each transaction a fee coin paid for, and what its fee is worth.
+	pub(crate) paid: Vec<(Txid, u64)>,
+	/// Whether a step was refused a fee coin, its fee past what was left.
+	pub(crate) refused: bool,
+}
+
+impl Ceiling {
+	pub(crate) fn of(left: u64) -> Ceiling {
+		Ceiling { left, paid: vec![], refused: false }
+	}
 }
 
 impl Payer {
 	/// A payer of fees in `asset`, when named.
 	pub(crate) fn new(asset: Option<AssetId>) -> Payer {
-		Payer { asset, moved: None, coin: None, change: None, used: vec![], min_fee: 0, anchor: false, reserve_only: false }
+		Payer { asset, moved: None, coin: None, change: None, used: vec![], min_fee: 0, anchor: false, reserve_only: false, ceiling: None }
+	}
+
+	/// Whether a step was refused a fee coin by the payer's ceiling.
+	pub(crate) fn over_ceiling(&self) -> bool {
+		self.ceiling.as_ref().is_some_and(|c| c.refused)
 	}
 }
 
@@ -275,10 +302,31 @@ impl Wallet {
 		if let Some(c) = payer.coin.clone() {
 			return Ok(c);
 		}
+		let candidates = self.fee_candidates()?;
 		let asset = match (payer.asset, payer.moved) {
 			(Some(a), _) => a,
 			(None, Some(moved)) => {
-				let a = self.choose_fee_asset(moved, &self.fee_holdings()?)?;
+				let holdings = self.fee_holdings()?;
+				// Prefer holdings whose largest unused coin actually covers the
+				// estimated fee, so an insufficient dust coin of the moved asset
+				// falls back to another accepted fee asset that can pay.
+				let mut covering: Vec<super::wallet::FeeHolding> = Vec::new();
+				for h in &holdings {
+					let largest_unused = candidates.iter()
+						.filter(|(op, o, _)| o.asset.explicit() == Some(h.asset) && !payer.used.contains(op))
+						.map(|(_, o, _)| o.value.explicit().unwrap_or(0))
+						.max()
+						.unwrap_or(0);
+					let est = self.fee_for(h.asset, 400)?.max(payer.min_fee);
+					if largest_unused >= est {
+						covering.push(super::wallet::FeeHolding { asset: h.asset, largest: largest_unused, per_kvb: h.per_kvb });
+					}
+				}
+				let a = if !covering.is_empty() {
+					self.choose_fee_asset(moved, &covering)?
+				} else {
+					self.choose_fee_asset(moved, &holdings)?
+				};
 				payer.asset = Some(a);
 				a
 			},
@@ -286,7 +334,7 @@ impl Wallet {
 				node, or its reserve does not cover the floor; name an accepted asset the wallet holds on-chain (--fee-asset)".into())),
 		};
 		self.fee_for(asset, 1)?;
-		let c = self.fee_candidates()?.into_iter()
+		let c = candidates.into_iter()
 			.filter(|(op, o, _)| o.asset.explicit() == Some(asset) && !payer.used.contains(op))
 			.max_by_key(|(_, o, _)| o.value.explicit().unwrap_or(0))
 			.ok_or_else(|| Error::Refused(format!("the wallet holds no on-chain coin of asset {} to pay the exit's fees with", asset)))?;
@@ -294,7 +342,10 @@ impl Wallet {
 	}
 
 	/// Builds one transaction of an exit: with the output's own reserve when
-	/// that pays the floor, else with a fee coin, whose input it signs.
+	/// that pays the floor, else with a fee coin, whose input it signs. A
+	/// payer held to a ceiling ([`Ceiling`]) is refused the fee coin of a
+	/// step whose fee is worth more than the ceiling leaves, and nothing of
+	/// that step is built or signed; a step its reserve pays never is.
 	pub(crate) fn with_fee(&self, payer: &mut Payer, build: &dyn Fn(&FeeSource) -> Result<UnrollTx, Error>) -> Result<UnrollTx, Error> {
 		let u = build(&FeeSource::Reserve);
 		if let Ok(u) = &u {
@@ -312,13 +363,16 @@ impl Wallet {
 		}
 		let (op, coin, key) = self.fee_coin(payer)?;
 		let asset = payer.asset.expect("a fee coin has an asset");
-		if payer.change.is_none() {
-			payer.change = Some(self.change_key()?);
-		}
-		let (change, change_key) = payer.change.clone().expect("set");
+		// Size the transaction and check any fee ceiling with a non-allocating
+		// P2WPKH script first so a refused step does not consume a persistent
+		// change index.
+		let probe_change = match &payer.change {
+			Some((s, _)) => s.clone(),
+			None => super::keys::p2wpkh(&self.keys.onchain(super::keys::CHANGE, 0)?),
+		};
 		let mut fee = self.fee_for(asset, 400)?.max(payer.min_fee);
 		loop {
-			let src = FeeSource::Coin { outpoint: op, coin: coin.clone(), fee, change: change.clone() };
+			let src = FeeSource::Coin { outpoint: op, coin: coin.clone(), fee, change: probe_change.clone() };
 			let mut u = build(&src)?;
 			let i = u.tx.input.iter().position(|t| t.previous_output == op).expect("the fee coin is an input");
 			let needed = self.fee_for(asset, Self::signed_vsize(&u.tx, &[i]))?;
@@ -326,9 +380,38 @@ impl Wallet {
 				fee = needed;
 				continue;
 			}
+			let worth = match &mut payer.ceiling {
+				Some(c) => {
+					let worth = self.fee_value(asset, fee)?;
+					if worth > c.left {
+						c.refused = true;
+						return Err(Error::Refused(format!("a step of the path takes a fee coin for a fee of {} of asset {}, worth {} atoms of \
+							the node's reference unit, and its payer's coins may pay {} more", fee, asset, worth, c.left)));
+					}
+					c.left -= worth;
+					Some(worth)
+				},
+				None => None,
+			};
+			let (change, change_key) = match &payer.change {
+				Some(c) => c.clone(),
+				None => {
+					let allocated = self.change_key()?;
+					payer.change = Some(allocated.clone());
+					if allocated.0 != probe_change {
+						let real_src = FeeSource::Coin { outpoint: op, coin: coin.clone(), fee, change: allocated.0.clone() };
+						u = build(&real_src)?;
+					}
+					allocated
+				},
+			};
+			let i = u.tx.input.iter().position(|t| t.previous_output == op).expect("the fee coin is an input");
 			self.sign_p2wpkh(&mut u.tx, i, &coin, &key);
 			payer.used.push(op);
 			let txid = u.tx.txid();
+			if let (Some(c), Some(worth)) = (&mut payer.ceiling, worth) {
+				c.paid.push((txid, worth));
+			}
 			// The next step's fee coin: the largest output to the change in
 			// the fee asset, the coin's own change. A margin of the same asset
 			// goes to the change too, ahead of it, and is far smaller.
@@ -555,7 +638,7 @@ impl Wallet {
 		let key = self.keys.leaf(&row.owner_nonce)?;
 		let to = self.claim_script(coin, claim_index as u32)?;
 		let after = self.claim_witness(coin, &row.owner_nonce)?;
-		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false, reserve_only: false };
+		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false, reserve_only: false, ceiling: None };
 		let new = self.claim_tx(&mut payer, &key, coin, leaf_at, &to, &after)?;
 		let txid = self.chain.broadcast_any_fee(&new.tx).map_err(|e| Error::Refused(format!("coin {}'s output is spent in the mempool \
 			by {}, which is not the wallet's; the node refused the claim that outbids it: {}", leaf_id, other.txid(), e)))?;
@@ -621,7 +704,7 @@ impl Wallet {
 			}
 			need = need.max(b);
 		}
-		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false, reserve_only: false };
+		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false, reserve_only: false, ceiling: None };
 		let new = match self.claim_tx(&mut payer, &key, coin, leaf_at, &to, &after) {
 			Ok(c) => c,
 			Err(e) => {
@@ -925,7 +1008,7 @@ impl Wallet {
 		// that of every P2WPKH change.
 		let dummy = self.keys.onchain(CHANGE, 0)?;
 		let mut payer = Payer { asset: fee_asset, moved: Some(coin.asset), coin: None,
-			change: Some((super::keys::p2wpkh(&dummy), dummy)), used: vec![], min_fee: 0, anchor: true, reserve_only: false };
+			change: Some((super::keys::p2wpkh(&dummy), dummy)), used: vec![], min_fee: 0, anchor: true, reserve_only: false, ceiling: None };
 		let mut path = vec![];
 		Self::path_outputs(&coin, &mut path);
 		let here = Here { outputs: path.clone(), at: self.chain.locate(&path)? };
@@ -1038,7 +1121,7 @@ impl Wallet {
 			Some(a) => Some(a),
 			None => prior["fee_asset"].as_str().map(AssetId::from_str).transpose().map_err(|e| Error::Store(e.to_string()))?,
 		};
-		let mut payer = Payer { asset: fee_asset, moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true, reserve_only: false };
+		let mut payer = Payer { asset: fee_asset, moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true, reserve_only: false, ceiling: None };
 		let mut path = vec![];
 		Self::path_outputs(&coin, &mut path);
 		let here = Here { outputs: path.clone(), at: self.chain.locate(&path)? };
@@ -1723,7 +1806,7 @@ impl Wallet {
 			}
 		}
 		let fee_asset = fee_asset.or(prior["fee_asset"].as_str().and_then(|a| AssetId::from_str(a).ok()));
-		let mut payer = Payer { asset: fee_asset, moved: Some(asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true, reserve_only: false };
+		let mut payer = Payer { asset: fee_asset, moved: Some(asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true, reserve_only: false, ceiling: None };
 		let mut path = vec![];
 		Self::path_outputs(&i.coin, &mut path);
 		path.push(cp_out.clone());

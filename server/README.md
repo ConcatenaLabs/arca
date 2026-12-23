@@ -158,8 +158,10 @@ to an older state:
   is lost cannot be replaced by a new one: the operator stops co-signing.
   The files the signer keeps beside its record live with it, on the same
   storage, and are never restored or edited either: `<record>.acknowledged`
-  and `<record>.keepers-seen` ([The keepers](#the-keepers)), and
-  `<record>.stopped`, the proof of a rollback.
+  and `<record>.keepers-seen` ([The keepers](#the-keepers)),
+  `<record>.channel-states`, the highest state it signed of each channel
+  ([Channel leaves](#channel-leaves)), and `<record>.stopped`, the proof of
+  a rollback.
 - A record and a database rolled back together (a snapshot of the whole
   machine restored) pass every check the server makes of itself, so the
   record is held outside the machine: by keepers on other machines, which
@@ -1585,7 +1587,8 @@ the deposit alone, needing only a node. For a coin paid out of round it also
 answers a sender up the coin's lineage who takes an earlier coin home before
 any release: as soon as a leaf or checkpoint the coin descends from appears,
 it publishes the checkpoint and the reassignment the deposit carries, within
-that leaf's exit delay, paying from their margins or a coin of its own. A deposit is the coin's record with
+that leaf's exit delay, paying from their margins or a coin of its own, its own coins within a ceiling for one
+deposit and one for a pass (the CLI's README). A deposit is the coin's record with
 its owner's unroll authorisations, those of the holder's own batch leaf
 signed for an hour before its batch's first expiry, so it unrolls nothing
 before the batch can be released. Nothing in it lets anyone take the coin:
@@ -2750,10 +2753,18 @@ it (`template`).
 from the channel's terms and the state, with the owner's signature over the
 same message, so every output a state leads to carries the coin's
 collaborative leaf under `K`; and a note only within the cap of a state the
-owner signed, or of the opening. Neither is recorded, and neither is under a
-form the equivocation bond reads. Both are refused once the signer's record
-holds anything under the coin's salt (its forfeit or a spend), and while it is
-stopped.
+owner signed, or of the opening. Neither is an entry of its record, and neither
+is under a form the equivocation bond reads. Beside the record the signer keeps
+the highest state it signed of each channel (`<record>.channel-states`), on
+disk before the signature is returned: it signs a state only above that one, or
+that same state again, so a database restored from an older copy gets no second
+state at a number the signer signed, and a note only on the latest state it
+signed (on any state its owner signed, the opening included, while it has
+signed none). Both are refused once the signer's record holds anything under
+the coin's salt (its forfeit or a spend) or keeps the salt from a compaction,
+and while it signs nothing; the look at the record and the signature are under
+one lock, so no spend or forfeit of the coin is recorded between them. A
+channel that took states is still given up by its forfeit, as above.
 
 ## The forfeit swap
 
@@ -3612,10 +3623,13 @@ names, the ones dropped before with them, since `expired-salts` lists every
 expired leaf's salt.
 The compaction also writes the new record's side files beside it,
 `<new file>.acknowledged` and `<new file>.keepers-seen`, carried over from
-the old record's. The operator then moves the new file and those two side
+the old record's, and, where the old record has one,
+`<new file>.channel-states`: the highest state signed of each channel, one
+line a channel, but for the channels under a salt the new record keeps, which
+take no state again. The operator then moves the new file and those side
 files into the old ones' places together (`<record>`,
-`<record>.acknowledged`, `<record>.keepers-seen`), and starts the signer
-on it.
+`<record>.acknowledged`, `<record>.keepers-seen`,
+`<record>.channel-states`), and starts the signer on it.
 
 ### The signed head, witnessed
 
@@ -3878,8 +3892,8 @@ While it runs:
     arcad /etc/arca/arcad.toml expired-salts > expired.salts           # what the record no longer needs
     arca-signer --key-file /etc/arca/operator.key --genesis <genesis hash> --record /var/lib/arca/signer.record \
         --compact-into /var/lib/arca/signer.record.new --drop-salts expired.salts   # with the signer stopped
-    for f in "" .acknowledged .keepers-seen; do                         # the new record and its side files, together
-        mv /var/lib/arca/signer.record.new$f /var/lib/arca/signer.record$f
+    for f in "" .acknowledged .keepers-seen .channel-states; do         # the new record and the side files written with it, together
+        [ -e /var/lib/arca/signer.record.new$f ] && mv /var/lib/arca/signer.record.new$f /var/lib/arca/signer.record$f
     done
     arca-signer --key-file /etc/arca/operator.key --genesis <genesis hash> --record /var/lib/arca/signer.record \
         --clear-stopped                    # removes the proof of a rollback, with the signer stopped

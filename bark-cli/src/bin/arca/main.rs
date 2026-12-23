@@ -59,6 +59,20 @@ enum TowerCmd {
 	Pass,
 	/// The deposits held, each with its state and what it cost.
 	Deposits,
+	/// The most the watchtower pays of its own coins in fees, in atoms of
+	/// the node's reference unit: shown, or set with a value. A step its own
+	/// reserve pays is counted in neither.
+	FeeCaps {
+		/// For one deposit, over every pass.
+		#[arg(long)]
+		deposit: Option<u64>,
+		/// In one pass, over every deposit.
+		#[arg(long)]
+		pass: Option<u64>,
+		/// Back to the defaults.
+		#[arg(long, conflicts_with_all = ["deposit", "pass"])]
+		defaults: bool,
+	},
 }
 
 #[derive(Subcommand)]
@@ -2013,6 +2027,8 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		Cmd::Watchtower(TowerCmd::Serve { listen, interval }) => tower::serve(&mut w, &listen, interval),
 		Cmd::Watchtower(TowerCmd::Pass) => w.tower_pass(),
 		Cmd::Watchtower(TowerCmd::Deposits) => w.tower_deposits(),
+		Cmd::Watchtower(TowerCmd::FeeCaps { defaults: true, .. }) => w.default_tower_fee_caps(),
+		Cmd::Watchtower(TowerCmd::FeeCaps { deposit, pass, .. }) => w.set_tower_fee_caps(deposit, pass),
 		Cmd::PlanCancel { plan } => w.plan_cancel(&plan),
 		Cmd::PlanRelease { coins, max_fee_ppm } => w.plan_release(&coins, max_fee_ppm),
 		Cmd::Care { scan, expiries, max_fee_ppm, plan_within, channels, no_open } => {
