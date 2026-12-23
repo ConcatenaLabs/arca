@@ -1497,12 +1497,47 @@ pub(super) async fn credit(t: &tokio_postgres::Transaction<'_>, round_id: i64) -
 	).await?)
 }
 
+/// The keys participation `p` claims before it locks a coin
+/// ([`insert_participation_in`]): the key of every leaf it wants, and every
+/// credit key of an order it wants (a fill makes a leaf under each).
+fn claimed_keys(p: &NewParticipation) -> Vec<Vec<u8>> {
+	let mut keys = vec![];
+	for o in &p.outputs {
+		if let WantedKind::Leaf { owner_key, order, .. } = &o.kind {
+			keys.push(owner_key.to_vec());
+			for c in order.iter().flat_map(|o| o.credits.iter()) {
+				keys.push(c.to_vec());
+			}
+		}
+	}
+	keys
+}
+
 /// Records participation `p` inside `t`, as [`Store::insert_participation`]
 /// does; with `keep_nonces`, each leaf wanted keeps the operator nonce it
 /// names (a plan's step, whose nonces and salts the plan took).
 pub(super) async fn insert_participation_in(t: &tokio_postgres::Transaction<'_>, p: &NewParticipation, keep_nonces: bool)
 	-> Result<(), StoreError>
 {
+	// Every key it wants a leaf under, and every credit key of an order it
+	// wants, claimed before any coin is locked, in the order a plan claims
+	// its step keys before locking its coin (`Store::insert_plan`): a plan
+	// recorded at once that names one of them is read below, or reads this
+	// participation first. A plan's own step keeps the keys its plan claimed.
+	if !keep_nonces {
+		super::coins::claim_keys(t, claimed_keys(p)).await?;
+		for o in &p.outputs {
+			let WantedKind::Leaf { order: Some(order), .. } = &o.kind else { continue };
+			for c in &order.credits {
+				if t.query_opt("SELECT 1 FROM leaf WHERE owner_key = $1 AND state NOT IN ('lost', 'expired')", &[&&c[..]]).await?.is_some()
+					|| t.query_opt("SELECT 1 FROM plan_step WHERE owner_key = $1 AND state IN ('waiting', 'running')", &[&&c[..]]).await?
+						.is_some()
+				{
+					return Err(StoreError::KeyReused);
+				}
+			}
+		}
+	}
 	let r = t.execute(
 		"INSERT INTO participation (participation_id, unlock_hash, preimage, not_before, refund_delay_units, record_formats, arriving)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7)",

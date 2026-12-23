@@ -289,9 +289,13 @@ pub(super) async fn insert_coin(tx: &tokio_postgres::Transaction<'_>, coin: &New
 /// all at once in the keys' order (`leaf_served_claim_all`), before it
 /// claims any one of them by inserting: a transaction that claims several
 /// keys never waits on one while holding a later one, so no two wait on each
-/// other in a cycle.
+/// other in a cycle. One key is claimed first too, before any leaf is
+/// locked: a plan claims its step keys before it locks its coin
+/// (`Store::insert_plan`), so a transfer that locks that coin, then claims
+/// its one output's key by inserting it, would wait on the plan while the
+/// plan waits on it.
 pub(crate) async fn claim_keys(t: &tokio_postgres::Transaction<'_>, keys: Vec<Vec<u8>>) -> Result<(), StoreError> {
-	if keys.len() > 1 {
+	if !keys.is_empty() {
 		t.execute("SELECT leaf_served_claim_all($1)", &[&keys]).await?;
 	}
 	Ok(())
