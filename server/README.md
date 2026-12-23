@@ -1526,8 +1526,11 @@ is wanted by nothing else; each step's salt is new to the server (promised to
 the step from then on); every signature verifies, every preimage opens its
 hash, every value and exit delay is within bounds, every fee covers the
 schedule, every operator script is the quote's, and no holder's address is a
-script the server knows as an Arca script. A plan submitted again is answered
-with its status.
+script the server knows as an Arca script. The quote names the coin it was
+asked for and the margin it quotes: a plan answers it only for that coin, with
+that margin and that operator script at every step (`out_of_bounds`
+otherwise; a quote that names neither is answered by no plan, and its holder
+asks again). A plan submitted again is answered with its status.
 
 A plan's status (`plan_status`, `plans`) serves `L(0)`'s owner's attestation
 over the plan's id and, for each step, every field the id commits to (its
@@ -1545,9 +1548,22 @@ What the server does with a plan once it holds it:
   step whose round is lost: a step runs only under the leaf its plan names, so
   it is not run again.
 - The watcher releases no batch that holds the current coin of a plan that is
-  open or stopped, whether its step has run or not: a holder away on a plan
-  finds that coin unswept. A plan is over once it is done or its holder
-  cancels it (`cancel_plan`, signed by the plan's mailbox key).
+  open or stopped, whether its step has run or not, until the plan's own last
+  date: the first expiry its last coin has at the earliest, the coin it starts
+  from's first expiry plus 22 days a step (the acceptance horizon less the
+  five days before a coin's expiry from which a step runs), as the holder's
+  wallet reckons it. A holder away on a plan finds that coin unswept. From
+  that date no step starts, and once no step that gives the coin up is in a
+  round the batch is released as any other: the coin is brought on the chain
+  under its holder's key before any sweep, a leaf a step made by the
+  operator's own unroll authorisations where its holder has not handed over
+  its own. So a holder that stops its own plan holds the operator's batch no
+  longer than the plan would have. A plan is over once it is done or its
+  holder cancels it (`cancel_plan`, signed by the plan's mailbox key).
+- A key a waiting or running step names is that step's alone: a coin paid to
+  it out of round, a board under it, or a resting order's credit to it is
+  refused (`key_reused`), so no one stops a plan by taking its next leaf's
+  key first.
 - A coin a plan names carries its holder's refund halves for as long as its
   script is unspent; with one, the operator alone could void a reassignment of
   it. So no transfer of such a coin is co-signed (`planned`); its holder
@@ -4499,15 +4515,18 @@ with no holder present, its participation wanting the plan's leaf, the old
 batch released and swept only after the step, and a coin a step gave up
 brought on the chain answered with that step's refund, which pays the holder
 the step's value at its address. A stopped plan's coin is held, its batch not
-released past its expiry, until the holder cancels the plan. A step whose
+released past its expiry, until the holder cancels the plan, and one whose
+holder never cancels it no longer than the plan's own last date, the coin then
+brought on the chain under its holder's key. A step whose
 round is lost (its block disconnected and the operator's input taken by
 another transaction, final) is void, the plan stopped, and the holder takes
 the coin the step gave up home with nothing answering it. Every refusal of a
 quote and a plan (an operator script not the quote's, a holder address that
 is an Arca script, a nonce the quote did not draw, an unbalanced step, an
 exit delay above the operator's, a second plan of one coin, seven steps,
-another key's attestation, a board, a key another plan holds) is asserted by
-its code.
+another key's attestation, a board, a key another plan holds, a quote asked
+for another coin, a margin not the quote's, a coin paid out of round to the
+key a waiting step names) is asserted by its code.
 
 `tests/signer_outage.rs` takes a batch to its expiry with the signer
 stopped: the watcher's passes cannot sign its token's release, and the

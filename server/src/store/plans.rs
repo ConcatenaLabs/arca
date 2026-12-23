@@ -158,6 +158,30 @@ impl PlanRow {
 	}
 }
 
+/// What a plan's quote names: the script the operator's share of every
+/// refund pays to, the coin it was asked for, and the margin it quotes for
+/// every step's refund. A quote that names no coin or margin is answered by
+/// no plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteTerms {
+	pub operator_script: Vec<u8>,
+	pub coin: Option<[u8; 32]>,
+	pub margin: Option<u64>,
+}
+
+async fn quote_terms_on<C: tokio_postgres::GenericClient>(c: &C, quote: &[u8; 32]) -> Result<Option<QuoteTerms>, StoreError> {
+	let Some(r) = c.query_opt("SELECT operator_script, coin, margin FROM plan_quote WHERE quote_id = $1", &[&&quote[..]]).await? else {
+		return Ok(None);
+	};
+	let coin: Option<Vec<u8>> = r.get(1);
+	let margin: Option<i64> = r.get(2);
+	Ok(Some(QuoteTerms {
+		operator_script: r.get(0),
+		coin: coin.map(|c| array32(c, "quoted coin")).transpose()?,
+		margin: margin.map(|m| u64_of(m, "quoted margin")).transpose()?,
+	}))
+}
+
 fn sig64(v: Vec<u8>, what: &str) -> Result<[u8; 64], StoreError> {
 	v.try_into().map_err(|_| StoreError::Corrupt(format!("{} is not 64 bytes", what)))
 }
@@ -245,21 +269,24 @@ impl Store {
 		Ok(out)
 	}
 
-	/// The script the quote `quote` names for the operator's share of every
-	/// refund: `script` the first time, the one named before after that.
-	pub async fn quote_script_or(&self, quote: &[u8; 32], script: &[u8]) -> Result<Vec<u8>, StoreError> {
+	/// What the quote `quote` names: `terms` the first time, what it named
+	/// before after that (a coin or margin it named none of is `terms`').
+	pub async fn quote_terms_or(&self, quote: &[u8; 32], terms: &QuoteTerms) -> Result<QuoteTerms, StoreError> {
 		let conn = self.conn().await?;
-		conn.execute("INSERT INTO plan_quote (quote_id, operator_script) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-			&[&&quote[..], &script]).await?;
-		let r = conn.query_one("SELECT operator_script FROM plan_quote WHERE quote_id = $1", &[&&quote[..]]).await?;
-		Ok(r.get(0))
+		let margin = terms.margin.map(i64_of).transpose()?;
+		conn.execute(
+			"INSERT INTO plan_quote (quote_id, operator_script, coin, margin) VALUES ($1, $2, $3, $4)
+			 ON CONFLICT (quote_id) DO UPDATE SET coin = COALESCE(plan_quote.coin, EXCLUDED.coin),
+			   margin = COALESCE(plan_quote.margin, EXCLUDED.margin)",
+			&[&&quote[..], &terms.operator_script, &terms.coin.as_ref().map(|c| &c[..]), &margin],
+		).await?;
+		quote_terms_on(&**conn, quote).await?.ok_or_else(|| StoreError::Corrupt(format!("quote {} is gone", hex(quote))))
 	}
 
-	/// The script the quote `quote` named, if there is such a quote.
-	pub async fn quote_script(&self, quote: &[u8; 32]) -> Result<Option<Vec<u8>>, StoreError> {
+	/// What the quote `quote` named, if there is such a quote.
+	pub async fn quote_terms(&self, quote: &[u8; 32]) -> Result<Option<QuoteTerms>, StoreError> {
 		let conn = self.conn().await?;
-		let r = conn.query_opt("SELECT operator_script FROM plan_quote WHERE quote_id = $1", &[&&quote[..]]).await?;
-		Ok(r.map(|r| r.get(0)))
+		quote_terms_on(&**conn, quote).await
 	}
 
 	/// Every plan that is open or stopped: its current coin is held unswept.
@@ -293,7 +320,11 @@ impl Store {
 	pub async fn insert_plan(&self, p: &NewPlan) -> Result<(), StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
-		super::coins::claim_keys(&t, p.steps.iter().map(|s| s.owner_key.to_vec()).collect()).await?;
+		// Every step's key claimed before anything reads: a coin recorded at
+		// once under one of them is read here, or reads the step first
+		// (`insert_coin`), whatever the number of steps.
+		let keys: Vec<Vec<u8>> = p.steps.iter().map(|s| s.owner_key.to_vec()).collect();
+		t.execute("SELECT leaf_served_claim_all($1)", &[&keys]).await?;
 		let state: Option<String> = t.query_opt("SELECT state::text FROM leaf WHERE leaf_id = $1 FOR UPDATE", &[&&p.coin[..]]).await?
 			.map(|r| r.get(0));
 		match state.as_deref() {

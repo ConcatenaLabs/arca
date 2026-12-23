@@ -2712,7 +2712,7 @@ impl Watcher {
 				}
 				// A holder away on an offline-refresh plan finds its coin
 				// unswept: the batch holding a plan's current coin waits.
-				if let Some(why) = crate::plans::holds_batch(&self.store, round.round_id, b.vout).await? {
+				if let Some(why) = crate::plans::holds_batch(&self.store, round.round_id, b.vout, now.to_consensus_u32()).await? {
 					log::info!("watcher: the batch at output {} of round {} is not released at clock {}'s expiry: {}", b.vout, round.round_id,
 						j, why);
 					return Ok(());
@@ -2792,9 +2792,11 @@ impl Watcher {
 	/// coin resting on one through transfers, that is live, not on the chain,
 	/// not given up to a participation (its forfeit stored), not an `htlc-1`
 	/// leaf (its payment's own paths settle it) and not a claim leaf of a
-	/// distribution (which goes back to its payer). Paid from each output's
-	/// reserve where the node accepts the batch's asset, else from a wallet
-	/// coin.
+	/// distribution (which goes back to its payer). A leaf a plan's step made
+	/// whose holder has not handed over its unroll authorisations is brought
+	/// by the operator's own ([`Self::plan_leaf_coin`]). Paid from each
+	/// output's reserve where the node accepts the batch's asset, else from a
+	/// wallet coin.
 	async fn unroll_live(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime) -> Result<(), WatcherError> {
 		let Some((_, leaves)) = self.store.batch(&round.txid, b.vout).await? else { return Ok(()) };
 		let mut stack = vec![];
@@ -2822,7 +2824,12 @@ impl Watcher {
 				continue;
 			}
 			let r = async {
-				let coin = self.coin(&leaf).await?;
+				// A leaf a plan's step made whose holder has not handed over
+				// its unroll authorisations: by the operator's own.
+				let coin = match crate::plans::unhanded_step_leaf(&self.store, &leaf).await? {
+					Some(preimage) => self.plan_leaf_coin(&leaf, preimage).await?,
+					None => self.coin(&leaf).await?,
+				};
 				if coin.leaf.htlc.is_some() {
 					return Ok(false);
 				}

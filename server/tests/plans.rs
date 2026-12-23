@@ -15,8 +15,13 @@
 //!    whole value.
 //! 2. The batch guard: the current coin of a plan whose step can never run
 //!    (stopped) is not released at its batch's expiry; once the holder
-//!    cancels the plan, it is.
-//! 3. Every refusal of a quote and of a plan, printed verbatim.
+//!    cancels the plan, it is. A holder that never cancels holds the batch
+//!    until the plan's own last date: then it is released, and the coin
+//!    brought on the chain under its holder's key.
+//! 3. Every refusal of a quote and of a plan, printed verbatim: among them a
+//!    plan under a quote asked for another coin, or with another margin than
+//!    the quote's, and a coin paid out of round to the key a waiting step
+//!    names.
 //! 4. A step whose round is lost: void, the plan stopped, the coin it gave up
 //!    its holder's again, unreleased past its expiry, and taken home.
 //! 5. A planned coin given up in a round by its holder's own participation:
@@ -78,6 +83,11 @@ fn quote(r: &Running, coin: &Coin, nonces: &[[u8; 32]]) -> common::client::Answe
 /// A plan of `steps` steps from `coin`, quoted, built and signed as a wallet
 /// would, every leaf holding the coin's value.
 fn make_plan(r: &Running, coin: &Coin, label: &str, steps: usize) -> Made {
+	make_plan_edited(r, coin, label, steps, &|_| {})
+}
+
+/// [`make_plan`], each step edited by `edit` before the plan is signed.
+fn make_plan_edited(r: &Running, coin: &Coin, label: &str, steps: usize, edit: &dyn Fn(&mut PlanStep)) -> Made {
 	let v = coin.valid(r);
 	let keys: Vec<Keypair> = (1..=steps).map(|i| keypair(&format!("{} key {}", label, i))).collect();
 	let nonces: Vec<[u8; 32]> = (0..steps).map(|_| random32()).collect();
@@ -98,6 +108,8 @@ fn make_plan(r: &Running, coin: &Coin, label: &str, steps: usize) -> Made {
 			margin: q["steps"][j]["margin"].as_str().unwrap().parse().unwrap(),
 		}).collect(),
 	};
+	let mut plan = plan;
+	plan.steps.iter_mut().for_each(edit);
 	plan.check().unwrap();
 	let id = plan.id();
 	let mailbox = keypair(&format!("{} mailbox", label));
@@ -320,6 +332,77 @@ async fn the_current_coin_of_a_stopped_plan_is_not_released_until_its_holder_can
 	assert_eq!(st["state"], "cancelled", "{}", st);
 	drive(&r, "the release once the plan is cancelled", 4, |l| has(l, "release", &token)).await;
 	println!("the plan cancelled: the batch is released");
+}
+
+/// A holder that stops its own plan and never cancels it holds the batch of
+/// the plan's coin no longer than the plan's own last date: from then the
+/// batch is released as any other, and the coin is brought on the chain under
+/// its holder's key before any sweep.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_plan_holds_its_batch_no_longer_than_its_own_last_date() {
+	let mut r = common::rounds::start_with_sweep().await;
+	let c0 = round_coin(&mut r, "B").await;
+	let e0 = expiry_of(&c0);
+	let m = make_plan(&r, &c0, "B", 1);
+	assert_eq!(r.http.post("submit_plan", &m.body).ok()["state"], "open");
+	assert!(r.server.store.void_step(&m.id, 1, "stopped, for this test").await.unwrap());
+	assert_eq!(plan_status(&r, &m.id)["state"], "stopped");
+	let token = match &c0.held.record {
+		CoinRecord::Leaf { record, .. } => record.schedule.token.into_inner().to_byte_array().to_vec(),
+		_ => unreachable!(),
+	};
+	let until = server::plans::hold_until(e0, 1);
+	println!("coin {} expires at {}; the plan's own last date is {}", c0.held.id, e0, until);
+	let now = mtp(&r).to_consensus_u32();
+	advance_mtp(&r, until - HOUR - now).await;
+	r.synced().await;
+	for _ in 0..3 {
+		r.server.watcher.pass().await.unwrap();
+		settle(&r).await;
+	}
+	assert!(!has(&common::flow::log(&r).await, "release", &token), "held within the plan's dates");
+	advance_mtp(&r, 2 * HOUR).await;
+	drive(&r, "the release past the plan's own last date", 6, |l| has(l, "release", &token)).await;
+	drive(&r, "the stopped plan's coin brought on the chain", 24, |l| has(l, "entry", &c0.held.id.0)).await;
+	assert_eq!(plan_status(&r, &m.id)["state"], "stopped", "the plan stands as it was; its coin is its holder's on the chain");
+}
+
+/// A plan answers its own quote: one asked for another coin, or with another
+/// margin than the quote named, is refused. A coin paid out of round to the
+/// key a waiting step names is refused, and the step runs under it all the
+/// same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_answers_its_own_quote_and_its_waiting_keys_are_its_own() {
+	let mut r = common::rounds::start_with_sweep().await;
+	let x = r.x;
+	let c0 = round_coin(&mut r, "K").await;
+	let c1 = round_coin(&mut r, "K1").await;
+	let e0 = expiry_of(&c0);
+	let other = make_plan(&r, &c1, "K1", 1);
+	let mut m = make_plan(&r, &c0, "K", 1);
+	let mine = m.body["quote"].clone();
+	m.body["quote"] = other.body["quote"].clone();
+	let why = refused(r.http.post("submit_plan", &m.body), "out_of_bounds", "a plan under a quote asked for another coin");
+	assert!(why.contains("was asked for coin"), "{}", why);
+	m.body["quote"] = mine;
+	let cheap = make_plan_edited(&r, &c0, "K cheap", 1, &|s| s.margin = 1);
+	let why = refused(r.http.post("submit_plan", &cheap.body), "out_of_bounds", "a plan with another margin than its quote's");
+	assert!(why.contains("margin of 1"), "{}", why);
+	assert_eq!(r.http.post("submit_plan", &m.body).ok()["state"], "open");
+
+	// The holder pays a coin of its own to the key its waiting step names.
+	let (b, btx) = credited_board(&mut r, &keypair("K board"), x).await;
+	let bv = b.record.resolve(std::slice::from_ref(&btx), &r.policy()).unwrap();
+	let (to_step, _) = new_leaf(&m.keys[0]);
+	refused(r.http.post("cosign_transfer", &transfer_body(&[(&b, bv.clone(), bv.value - 2_000)], &[(x, bv.value - 4_000, to_step)],
+		xonly(&r.s), r.chain)), "key_reused", "a coin paid to the key a waiting step names");
+	let st = plan_status(&r, &m.id);
+	assert_eq!((st["state"].as_str(), st["steps"][0]["state"].as_str()), (Some("open"), Some("waiting")), "{}", st);
+	let now = mtp(&r).to_consensus_u32();
+	advance_mtp(&r, e0 - 5 * DAY + HOUR - now).await;
+	r.synced().await;
+	round(&mut r).await;
+	assert_eq!(plan_status(&r, &m.id)["state"], "done", "the step ran under its own key");
 }
 
 #[tokio::test(flavor = "multi_thread")]

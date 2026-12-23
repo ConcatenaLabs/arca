@@ -805,7 +805,9 @@ impl Wallet {
 			if st["state"] == "stopped" {
 				v["reason"] = st["reason"].clone();
 				// The operator holds the batch of a stopped plan's coin until
-				// the coin is on the chain. The wallet cancels the plan, which
+				// the coin is on the chain, and no longer than the plan's own
+				// last date, when it brings the coin on the chain under the
+				// wallet's key itself. The wallet cancels the plan, which
 				// lets that batch go as any other, only while the coin can
 				// still be refreshed, or once it is no longer at stake: a coin
 				// on its way home keeps the plan stopped until it is home.
@@ -824,7 +826,8 @@ impl Wallet {
 					}
 				} else {
 					v["note"] = json!(format!("the operator stopped the plan, and holds the batch of its coin {} until the coin is on the \
-						chain; the wallet takes it home and cancels the plan once it is", current));
+						chain, and no longer than the plan's own last date, when it brings the coin on the chain itself; the wallet takes it \
+						home and cancels the plan once it is", current));
 				}
 			}
 			out.push(v);

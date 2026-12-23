@@ -2316,8 +2316,10 @@ spent by another transaction, final), did not happen: the coin it gave up is
 the wallet's again, and the step shows `lost`. A plan the operator stopped (a
 step that can never run, such as one whose round is lost) leaves its coin the
 wallet's, and the operator holds that coin's batch while the plan is
-stopped: `sync` cancels the plan while the coin can still be refreshed, or
-once the coin is home, and keeps it stopped while the coin is on its way. `arca
+stopped, no longer than the plan's own last date (then it brings the coin on
+the chain under the wallet's key itself): `sync` cancels the plan while the
+coin can still be refreshed, or once the coin is home, and keeps it stopped
+while the coin is on its way. `arca
 plans` shows each plan, its steps and their leaves and states, and its dates;
 `arca plan-cancel PLAN` cancels the steps that have not started (refused while
 a step is running, its participation taken and its round not yet final). A

@@ -1312,6 +1312,14 @@ impl Store {
 		Ok(conn.query_opt("SELECT 1 FROM leaf WHERE owner_key = $1 AND state NOT IN ('lost', 'expired')", &[&&key[..]]).await?.is_some())
 	}
 
+	/// Whether a waiting or running step of an offline-refresh plan names
+	/// `key` for its leaf: no other coin takes it.
+	pub async fn key_of_plan_step(&self, key: &[u8; 32]) -> Result<bool, StoreError> {
+		let conn = self.conn().await?;
+		Ok(conn.query_opt("SELECT 1 FROM plan_step WHERE owner_key = $1 AND state IN ('waiting', 'running')", &[&&key[..]]).await?
+			.is_some())
+	}
+
 	/// The ids of the participations in `state`, oldest first.
 	pub async fn participations_in(&self, state: ParticipationState) -> Result<Vec<[u8; 32]>, StoreError> {
 		let conn = self.conn().await?;

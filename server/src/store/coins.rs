@@ -222,10 +222,24 @@ async fn take_salt(tx: &tokio_postgres::Transaction<'_>, coin: &NewCoin) -> Resu
 
 /// Inserts `coin` inside `tx`: takes its nonce and its salt, records its
 /// scripts, writes the leaf. A key wanted by a participation that stands is
-/// refused for any coin but the batch leaf that participation's round makes.
+/// refused for any coin but the batch leaf that participation's round makes,
+/// and so is a key that a waiting or running step of an offline-refresh plan
+/// names: that step's leaf is the batch leaf its own round makes, and a coin
+/// paid to its key otherwise would leave the step a reused key, the plan
+/// stopped, and its batch held for the plan.
 pub(super) async fn insert_coin(tx: &tokio_postgres::Transaction<'_>, coin: &NewCoin) -> Result<(), StoreError> {
 	if let Some(nonce) = &coin.operator_nonce {
 		take_nonce(tx, nonce, &coin.leaf_id).await?;
+	}
+	if coin.kind != LeafKind::Batch {
+		// The key claimed first: a plan recorded at once names it before this
+		// reads, or reads this leaf before it names it (`Store::insert_plan`).
+		tx.execute("SELECT leaf_served_claim($1)", &[&&coin.owner_key[..]]).await?;
+		if tx.query_opt("SELECT 1 FROM plan_step WHERE owner_key = $1 AND state IN ('waiting', 'running')", &[&&coin.owner_key[..]])
+			.await?.is_some()
+		{
+			return Err(StoreError::KeyReused);
+		}
 	}
 	// A key a participation wants is promised to the leaf its round makes,
 	// while the participation stands. A coin a fill makes for an order's
