@@ -28,7 +28,8 @@
 //! `schema/V47__participation_arriving.sql`,
 //! `schema/V48__offboard_by_participation.sql`, `schema/V49__leaf_made_xid.sql`,
 //! `schema/V50__swap_lock.sql`, `schema/V51__resting_order_refresh.sql`,
-//! `schema/V52__early_lightning_preimage.sql`),
+//! `schema/V52__early_lightning_preimage.sql`, `schema/V53__pass_reads.sql`,
+//! `schema/V54__lightning_send_retry.sql`),
 //! built from
 //! nothing by [`Store::connect`] and
 //! applied in order, each once, under a lock. Every
@@ -173,6 +174,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
 	(51, include_str!("../../schema/V51__resting_order_refresh.sql")),
 	(52, include_str!("../../schema/V52__early_lightning_preimage.sql")),
 	(53, include_str!("../../schema/V53__pass_reads.sql")),
+	(54, include_str!("../../schema/V54__lightning_send_retry.sql")),
 ];
 
 /// A rebindable message the server asks the signer to sign, recorded before

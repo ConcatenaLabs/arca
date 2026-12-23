@@ -36,8 +36,15 @@
 //! leaf through its collaborative path. A payment whose answer is not known
 //! is asked about again, and paid again only when the node never started it;
 //! one whose every part failed before this run is called failed only once a
-//! `pay` an earlier run started can no longer try another route. The leaf's
-//! refund path is the owner's when the operator does neither.
+//! `pay` an earlier run started can no longer try another route, however
+//! near the leaf's timeout is. The leaf's refund path is the owner's when
+//! the operator does neither.
+//!
+//! The transfer is co-signed before the payment is recorded. A server that
+//! stops between the two holds a co-signed `htlc-1` coin and no payment for
+//! it: the same request again is then no new payment, and is recorded and
+//! paid whatever has changed since, as one already recorded is answered, so
+//! the coin does not wait for its refund on the chain.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -291,10 +298,17 @@ impl Sends {
 				return Ok(Sent { cosigned, payment: r });
 			}
 		}
+		// A transfer co-signed whose payment is not recorded: the server
+		// stopped between the two. The coins are given up already, so nothing
+		// of what a new payment is held to now (its holder's freeze, the
+		// invoice's expiry, the timeout's window, the limit) refuses it.
+		let cosigned = self.store.transfer(&transfer_id).await?.is_some_and(|t| t.signed);
 		// A coin whose holder is frozen is refused before anything else
 		// about the payment.
-		let given: Vec<arca_covenant::LeafId> = req.transfer.inputs.iter().map(|i| i.leaf_id).collect();
-		self.cosigner.gate(&given).await?;
+		if !cosigned {
+			let given: Vec<arca_covenant::LeafId> = req.transfer.inputs.iter().map(|i| i.leaf_id).collect();
+			self.cosigner.gate(&given).await?;
+		}
 		if terms.direction != HtlcDirection::Send {
 			return Err(SendError::Htlc("the htlc-1 leaf of a payment out of the tree is one the operator claims (direction send)".into()));
 		}
@@ -321,7 +335,7 @@ impl Sends {
 				{}: a coin in one asset never pays an invoice in another", a, asset))),
 			None => return Err(SendError::Invoice("the invoice names no asset: on Sequentia an invoice names the asset it is paid in".into())),
 		}
-		if inv.created_at.saturating_add(inv.expiry) <= unix_now() + 60 {
+		if !cosigned && inv.created_at.saturating_add(inv.expiry) <= unix_now() + 60 {
 			return Err(SendError::Invoice("the invoice has expired, or expires within a minute".into()));
 		}
 		if inv.payment_hash != terms.payment_hash {
@@ -331,32 +345,34 @@ impl Sends {
 			return Err(SendError::Invoice(format!("the invoice asks {} msat, which is not a whole number of atoms", inv.amount_msat)));
 		}
 		let amount = inv.amount_msat / 1000;
-		let fee = self.params.fees(&asset).map_err(SendError::Fee)?.lightning(amount);
-		if out.value != amount.saturating_add(fee) {
-			return Err(SendError::Fee(format!("the htlc-1 leaf holds {} of asset {}; the invoice asks {} and the operator's fee for it \
-				is {} (its schedule in the asset), so the leaf holds {}", out.value, asset, amount, fee, amount + fee)));
-		}
-		if terms.operator_delay != self.config.operator_delay {
-			return Err(SendError::Htlc(format!("the htlc-1 leaf's operator delay is {} units; the operator's is {}",
-				terms.operator_delay.units(), self.config.operator_delay.units())));
-		}
-		if out.leaf.exit_delay < self.config.owner_delay {
-			return Err(SendError::Htlc(format!("the htlc-1 leaf's exit delay is {} units; the operator takes {} at least, its time to \
-				claim before the owner's refund", out.leaf.exit_delay.units(), self.config.owner_delay.units())));
-		}
+		let fee = if cosigned {
+			out.value.checked_sub(amount).ok_or_else(|| SendError::Fee(format!(
+				"the co-signed htlc-1 leaf holds {} of asset {}, less than the invoice's {}",
+				out.value, asset, amount)))?
+		} else {
+			let fee = self.params.fees(&asset).map_err(SendError::Fee)?.lightning(amount);
+			if out.value != amount.saturating_add(fee) {
+				return Err(SendError::Fee(format!("the htlc-1 leaf holds {} of asset {}; the invoice asks {} and the operator's fee for it \
+					is {} (its schedule in the asset), so the leaf holds {}", out.value, asset, amount, fee, amount + fee)));
+			}
+			if terms.operator_delay != self.config.operator_delay {
+				return Err(SendError::Htlc(format!("the htlc-1 leaf's operator delay is {} units; the operator's is {}",
+					terms.operator_delay.units(), self.config.operator_delay.units())));
+			}
+			if out.leaf.exit_delay < self.config.owner_delay {
+				return Err(SendError::Htlc(format!("the htlc-1 leaf's exit delay is {} units; the operator takes {} at least, its time to \
+					claim before the owner's refund", out.leaf.exit_delay.units(), self.config.owner_delay.units())));
+			}
+			fee
+		};
 		let now = self.now().await?.to_consensus_u32();
 		let t = terms.timeout.to_consensus_u32();
-		let (lo, hi) = (now.saturating_add(self.config.timeout_seconds), now.saturating_add(2 * self.config.timeout_seconds));
 		let _gate = self.gate.lock().await;
 		let recorded = self.store.send(&terms.payment_hash).await?;
-		match &recorded {
-			Some(r) if r.transfer_id != transfer_id => return Err(SendError::InUse(format!("a payment for hash {} is {} already, by \
-				another transfer: an invoice is paid once", crate::signer::hex(&terms.payment_hash), r.state.name()))),
-			Some(_) => {},
-			None => {
-				if t < lo || t > hi {
-					return Err(SendError::Htlc(format!("the htlc-1 leaf's timeout {} is not between {} and {} (median times)", t, lo, hi)));
-				}
+		match standing(recorded.as_ref(), cosigned, &transfer_id)? {
+			Standing::Recorded | Standing::Cosigned => {},
+			Standing::New => {
+				check_timeout(&self.config, t, now)?;
 				// The operator's own invoice is paid inside the operator, with
 				// no lock time on any channel: its receive must take it.
 				match self.own(&req.invoice, &terms.payment_hash).await? {
@@ -399,6 +415,7 @@ impl Sends {
 		let payment = self.store.record_send(&SendRow {
 			payment_hash: terms.payment_hash, asset: asset.into_inner().to_byte_array(), invoice: req.invoice.clone(), amount, fee,
 			transfer_id, htlc_leaf_id: leaf_id.0, state: SendState::Paying, preimage: None, reason: None,
+			retry_seconds: Some(self.config.retry_seconds),
 		}).await?;
 		if payment.state == SendState::Paying {
 			self.start(payment.clone()).await;
@@ -458,7 +475,7 @@ impl Sends {
 		if parts.iter().any(|p| p["status"] == "pending") {
 			return Ok(NodeView::Pending);
 		}
-		let started = parts.iter().filter_map(|p| p["created_at"].as_u64()).min().unwrap_or(0);
+		let started = parts.iter().filter_map(|p| p["created_at"].as_u64()).min();
 		Ok(if parts.is_empty() { NodeView::Never } else { NodeView::Failed(started) })
 	}
 
@@ -494,21 +511,17 @@ impl Sends {
 		}
 		// Within the stall margin of the leaf's timeout the payment is decided
 		// as soon as the node can say: claimed with the preimage at once, or
-		// failed without waiting for an earlier `pay` to try another route,
-		// so the leaf goes back to its owner, or is the operator's, before the
-		// owner's refund could open.
+		// failed when it was never started, so the leaf goes back to its
+		// owner, or is the operator's, before the owner's refund could open.
 		let near = now.saturating_add(self.config.stall_margin_seconds) >= t;
-		match self.on_node(&leg, &hash).await.map_err(|e| e.to_string())? {
-			NodeView::Complete(pre) => return self.decide(&hash, Some(&pre), None).await,
-			NodeView::Pending => return Ok(()),
-			// A `pay` an earlier run started may still try another route
-			// until its time runs out: failed only once it has.
-			NodeView::Failed(started) if !near && unix_now() < started + self.config.retry_seconds as u64 + 120 => return Ok(()),
-			NodeView::Failed(_) => return self.decide(&hash, None, Some("the node failed every part of the payment")).await,
-			NodeView::Never if near => return self.decide(&hash, None, Some("the leaf's timeout is within the operator's stall margin: \
-				the payment is not started")).await,
-			NodeView::Never => {},
+		let persisted_retry = row.retry_seconds.unwrap_or(self.config.retry_seconds);
+		match next_step(self.on_node(&leg, &hash).await.map_err(|e| e.to_string())?, near, unix_now(), persisted_retry) {
+			Step::Paid(pre) => return self.decide(&hash, Some(&pre), None).await,
+			Step::Wait => return Ok(()),
+			Step::Failed(why) => return self.decide(&hash, None, Some(why)).await,
+			Step::Pay => {},
 		}
+		self.store.set_send_retry_seconds(&hash, self.config.retry_seconds).await.map_err(|e| e.to_string())?;
 		let maxdelay = lock_bound(t, now, self.config.block_seconds, self.config.stall_margin_seconds).max(1);
 		let params = json!({
 			"bolt11": row.invoice,
@@ -518,7 +531,7 @@ impl Sends {
 		});
 		log::info!("lightning: paying {} atoms of asset {} for hash {} through {} (routing at most {} atoms, lock times within {} \
 			blocks)", row.amount, asset, crate::signer::hex(&hash), leg.name(), row.fee, maxdelay);
-		let wait = Duration::from_secs(self.config.retry_seconds as u64 + 120);
+		let wait = Duration::from_secs(retry_window(self.config.retry_seconds));
 		match leg.cln.call("pay", params, wait).await {
 			Ok(r) if r["status"] == "complete" => {
 				let pre = r["payment_preimage"].as_str().and_then(|h| crate::signer::unhex32(h).ok())
@@ -636,11 +649,89 @@ impl Sends {
 	}
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NodeView {
 	Complete([u8; 32]),
 	Pending,
-	Failed(u64),
+	Failed(Option<u64>),
 	Never,
+}
+
+/// What [`Sends::pay`] does with what the node holds of a payment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+	/// Paid, with the preimage.
+	Paid([u8; 32]),
+	/// Nothing yet: the payment is asked about again.
+	Wait,
+	/// Failed, and why: the leaf goes back to its owner.
+	Failed(&'static str),
+	/// Never started: paid now.
+	Pay,
+}
+
+/// How long after its first part started a `pay` of `retry` seconds can
+/// still try another route, in seconds: its time to retry and two minutes
+/// for the node to give up the last part.
+fn retry_window(retry: u32) -> u64 {
+	retry as u64 + 120
+}
+
+/// What to do with `view`, what the node holds of a payment, at `unix`
+/// (seconds), `near` saying the leaf's timeout is within the stall margin.
+/// A payment whose every part failed is failed only once the `pay` that
+/// started it can no longer try another route ([`retry_window`]), near the
+/// timeout as much as far from it: an earlier run's `pay` that succeeded
+/// after the payment was called failed would pay the invoice from the
+/// operator's own funds, the leaf co-signed back to its owner. Only a
+/// payment the node never started is failed for being near.
+fn next_step(view: NodeView, near: bool, unix: u64, retry: u32) -> Step {
+	match view {
+		NodeView::Complete(pre) => Step::Paid(pre),
+		NodeView::Pending => Step::Wait,
+		NodeView::Failed(None) => Step::Wait,
+		NodeView::Failed(Some(started)) if unix < started.saturating_add(retry_window(retry)) => Step::Wait,
+		NodeView::Failed(Some(_)) => Step::Failed("the node failed every part of the payment"),
+		NodeView::Never if near => Step::Failed("the leaf's timeout is within the operator's stall margin: the payment is not started"),
+		NodeView::Never => Step::Pay,
+	}
+}
+
+/// How a request stands to what the operator holds for its payment hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Standing {
+	/// Nothing co-signed, nothing recorded: a new payment, taken only on the
+	/// operator's terms as they stand now.
+	New,
+	/// Its transfer is co-signed and its payment not recorded: the server
+	/// stopped between the two. The payment is recorded now, on the terms
+	/// the transfer was co-signed on.
+	Cosigned,
+	/// Recorded, for this transfer.
+	Recorded,
+}
+
+/// How the request whose transfer is `transfer_id`, co-signed or not
+/// (`cosigned`), stands to `recorded`, the payment recorded for its hash:
+/// refused when that payment is another transfer's.
+fn standing(recorded: Option<&SendRow>, cosigned: bool, transfer_id: &[u8; 32]) -> Result<Standing, SendError> {
+	match recorded {
+		Some(r) if r.transfer_id != *transfer_id => Err(SendError::InUse(format!("a payment for hash {} is {} already, by another \
+			transfer: an invoice is paid once", crate::signer::hex(&r.payment_hash), r.state.name()))),
+		Some(_) => Ok(Standing::Recorded),
+		None if cosigned => Ok(Standing::Cosigned),
+		None => Ok(Standing::New),
+	}
+}
+
+/// The timeout `t` a new payment's leaf takes at the median time `now`:
+/// between `timeout_seconds` and twice that past it.
+fn check_timeout(config: &SendConfig, t: u32, now: u32) -> Result<(), SendError> {
+	let (lo, hi) = (now.saturating_add(config.timeout_seconds), now.saturating_add(config.timeout_seconds.saturating_mul(2)));
+	if t < lo || t > hi {
+		return Err(SendError::Htlc(format!("the htlc-1 leaf's timeout {} is not between {} and {} (median times)", t, lo, hi)));
+	}
+	Ok(())
 }
 
 /// The JSON of a payment, as `lightning_send` and `lightning_send_status`
@@ -665,7 +756,7 @@ pub fn payment_json(r: &SendRow) -> Value {
 
 #[cfg(test)]
 mod test {
-	use super::lock_bound;
+	use super::*;
 
 	/// R7j F7, read from the bound alone: a payment whose lock times add up
 	/// to the bound resolves before its leaf's timeout through a stall of up
@@ -687,5 +778,88 @@ mod test {
 			assert!(now as u64 + margin as u64 + unguarded * 2 * block as u64 > t as u64, "without the margin the stall breaks it");
 		}
 		assert_eq!(lock_bound(now + 100, now, block, margin), 0, "no room left: no lock time");
+	}
+
+	/// A server that starts again near a leaf's timeout finds every part of
+	/// its payment failed on the node, while the `pay` its earlier run
+	/// started may still try another route: the payment waits until that
+	/// `pay` has run out, within the stall margin as outside it, and is
+	/// failed only then.
+	#[test]
+	fn a_payment_whose_parts_failed_waits_out_the_earlier_pay_however_near_the_timeout() {
+		let retry = 60u32;
+		let started = 1_800_000_000u64;
+		let over = started + retry as u64 + 120;
+		for near in [true, false] {
+			for unix in [started, started + 1, started + retry as u64, over - 1] {
+				assert_eq!(next_step(NodeView::Failed(Some(started)), near, unix, retry), Step::Wait,
+					"{} s after its first part, near the timeout: {}", unix - started, near);
+			}
+			for unix in [over, over + 1, over + 86_400] {
+				assert_eq!(next_step(NodeView::Failed(Some(started)), near, unix, retry), Step::Failed("the node failed every part of the payment"),
+					"{} s after its first part, near the timeout: {}", unix - started, near);
+			}
+			// A failed node reply without a usable `created_at` never decides failed.
+			assert_eq!(next_step(NodeView::Failed(None), near, over + 86_400, retry), Step::Wait);
+			// A restart with a shorter config still honours the original persisted retry window.
+			assert_eq!(next_step(NodeView::Failed(Some(started)), near, started + 200, 600), Step::Wait);
+			// What the node says for good is taken at once, either way.
+			assert_eq!(next_step(NodeView::Complete([7; 32]), near, started, retry), Step::Paid([7; 32]));
+			assert_eq!(next_step(NodeView::Pending, near, over + 86_400, retry), Step::Wait);
+		}
+		// Only a payment never started is failed for being near, and paid
+		// otherwise.
+		assert!(matches!(next_step(NodeView::Never, true, started, retry), Step::Failed(why) if why.contains("stall margin")));
+		assert_eq!(next_step(NodeView::Never, false, started, retry), Step::Pay);
+	}
+
+	fn config() -> SendConfig {
+		SendConfig {
+			operator_delay: RelativeTime::from_units(1).unwrap(), owner_delay: RelativeTime::from_units(3).unwrap(),
+			timeout_seconds: 86_400, block_seconds: 60, retry_seconds: 60, stall_margin_seconds: 6 * 3600,
+		}
+	}
+
+	fn row(transfer_id: [u8; 32]) -> SendRow {
+		SendRow {
+			payment_hash: [1; 32], asset: [2; 32], invoice: "an invoice".into(), amount: 30_000, fee: 40, transfer_id, htlc_leaf_id: [3; 32],
+			state: SendState::Paying, preimage: None, reason: None, retry_seconds: Some(60),
+		}
+	}
+
+	/// The server stops after it co-signed a payment's transfer and before
+	/// it recorded the payment. The wallet asks again past the slack its
+	/// leaf's timeout had: a new payment with that timeout is refused, and
+	/// this one, whose transfer is co-signed, is no new payment, so its
+	/// timeout is not judged again and it is recorded.
+	#[test]
+	fn a_transfer_co_signed_before_a_stop_is_no_new_payment_past_its_timeouts_window() {
+		let c = config();
+		let now = 1_800_000_000u32;
+		let (transfer, other) = ([9u8; 32], [8u8; 32]);
+		// As a wallet builds it: 600 s over the least timeout.
+		let t = now + c.timeout_seconds + 600;
+		assert_eq!(standing(None, false, &transfer).unwrap(), Standing::New);
+		check_timeout(&c, t, now).unwrap();
+		// Co-signed, not recorded; asked again as the chain moves on.
+		for later in [now, now + 600, now + 601, now + 3_600, t, t + 86_400] {
+			assert_eq!(standing(None, true, &transfer).unwrap(), Standing::Cosigned, "{} s on", later - now);
+		}
+		// The window is a new payment's alone: 601 s on, this timeout is
+		// refused to one.
+		check_timeout(&c, t, now + 600).unwrap();
+		let e = check_timeout(&c, t, now + 601).unwrap_err();
+		assert!(matches!(&e, SendError::Htlc(m) if m.contains("is not between")), "{}", e);
+		assert!(matches!(check_timeout(&c, now + 2 * c.timeout_seconds + 1, now), Err(SendError::Htlc(_))), "past twice the least");
+		// Recorded then, the same request is answered from the record, and
+		// another transfer for the hash refused, co-signed or not.
+		assert_eq!(standing(Some(&row(transfer)), true, &transfer).unwrap(), Standing::Recorded);
+		for cosigned in [true, false] {
+			let e = standing(Some(&row(other)), cosigned, &transfer).unwrap_err();
+			assert_eq!(e.code(), "in_use", "{}", e);
+		}
+		// Large timeout_seconds does not overflow in check_timeout.
+		let huge = SendConfig { timeout_seconds: u32::MAX / 2 + 10, ..config() };
+		assert!(check_timeout(&huge, u32::MAX, now).is_ok());
 	}
 }

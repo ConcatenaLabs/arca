@@ -47,9 +47,10 @@ pub struct SendRow {
 	pub state: SendState,
 	pub preimage: Option<[u8; 32]>,
 	pub reason: Option<String>,
+	pub retry_seconds: Option<u32>,
 }
 
-pub(super) const COLUMNS: &str = "payment_hash, asset, invoice, amount, fee, transfer_id, htlc_leaf_id, state, preimage, reason";
+pub(super) const COLUMNS: &str = "payment_hash, asset, invoice, amount, fee, transfer_id, htlc_leaf_id, state, preimage, reason, retry_seconds";
 
 pub(super) fn row_of(r: &tokio_postgres::Row) -> Result<SendRow, StoreError> {
 	Ok(SendRow {
@@ -63,6 +64,7 @@ pub(super) fn row_of(r: &tokio_postgres::Row) -> Result<SendRow, StoreError> {
 		state: SendState::parse(r.get(7))?,
 		preimage: r.get::<_, Option<Vec<u8>>>(8).map(|p| array32(p, "preimage")).transpose()?,
 		reason: r.get(9),
+		retry_seconds: r.get::<_, Option<i32>>(10).map(|v| u32::try_from(v).map_err(|_| StoreError::Corrupt("negative retry_seconds".into()))).transpose()?,
 	})
 }
 
@@ -71,14 +73,29 @@ impl Store {
 	/// already: then returns that one, whatever it is.
 	pub async fn record_send(&self, s: &SendRow) -> Result<SendRow, StoreError> {
 		let conn = self.conn().await?;
+		let retry = s.retry_seconds.map(|v| i32::try_from(v).unwrap_or(i32::MAX));
 		conn.execute(
-			"INSERT INTO lightning_send (payment_hash, asset, invoice, amount, fee, transfer_id, htlc_leaf_id, state)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, 'paying') ON CONFLICT (payment_hash) DO NOTHING",
+			"INSERT INTO lightning_send (payment_hash, asset, invoice, amount, fee, transfer_id, htlc_leaf_id, state, retry_seconds)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, 'paying', $8) ON CONFLICT (payment_hash) DO NOTHING",
 			&[&&s.payment_hash[..], &&s.asset[..], &s.invoice, &(s.amount as i64), &(s.fee as i64), &&s.transfer_id[..],
-				&&s.htlc_leaf_id[..]],
+				&&s.htlc_leaf_id[..], &retry],
 		).await?;
 		drop(conn);
 		self.send(&s.payment_hash).await?.ok_or_else(|| StoreError::Corrupt("a payment recorded is gone".into()))
+	}
+
+	/// Records the `retry_for` duration handed to the Lightning node before
+	/// dispatching `pay`, keeping the largest window ever dispatched for this
+	/// payment so a restart with a shorter setting still waits it out.
+	pub async fn set_send_retry_seconds(&self, payment_hash: &[u8; 32], retry_seconds: u32) -> Result<(), StoreError> {
+		let conn = self.conn().await?;
+		let retry = i32::try_from(retry_seconds).unwrap_or(i32::MAX);
+		conn.execute(
+			"UPDATE lightning_send SET retry_seconds = GREATEST(COALESCE(retry_seconds, 0), $2), updated_at = now()
+			 WHERE payment_hash = $1 AND state = 'paying'",
+			&[&&payment_hash[..], &retry],
+		).await?;
+		Ok(())
 	}
 
 	/// The payment for `payment_hash`.

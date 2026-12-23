@@ -48,11 +48,11 @@ use elements::hashes::{sha256, Hash};
 use elements::{AssetId, OutPoint, Script, Txid};
 use serde_json::{json, Value};
 
-use arca_covenant::spend::FeeSource;
 use arca_covenant::{ExplicitOutput, LeafId, MedianTime, OffboardPolicy, RelativeTime, Template, WalletPolicy};
 
 use super::chain::{hex, unhex, unhex32};
 use super::client::{key_proof_digest, participation_id, Wanted};
+use super::exit::Payer;
 use super::order::UNLOCK_GRACE_SECONDS;
 use super::round::{fee_within, refresh_fee, schedule_of, DEFAULT_MAX_FEE_PPM};
 use super::store::CoinRow;
@@ -1377,7 +1377,8 @@ impl Wallet {
 	/// participation is released, the round's offboard output is recorded;
 	/// once the wallet has held the preimage for [`UNLOCK_GRACE_SECONDS`] and
 	/// the operator has not unlocked the output, the wallet unlocks it
-	/// itself, its margin paying the fee where the node accepts the asset.
+	/// itself, its margin paying the fee where that pays the node's floor,
+	/// and a fee coin of the wallet's where it does not.
 	pub(crate) fn progress_offboards(&mut self) -> Result<Vec<Value>, Error> {
 		let mut list: Vec<Value> = self.store.meta(OFFBOARDS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
 		if list.is_empty() {
@@ -1423,9 +1424,13 @@ impl Wallet {
 		Ok(out)
 	}
 
-	/// The unlock of offboard `e`'s output at `off` into its address, its
-	/// margin the fee: where the node does not take the asset for fees the
-	/// operator's watcher, which attaches a coin, unlocks it.
+	/// The unlock of offboard `e`'s output at `off` into its address: its
+	/// margin the fee where that pays the node's floor, unchanged; where it
+	/// does not (the node takes no fee in the asset now, so the output holds
+	/// no margin, or the floor has risen past it), with a fee coin of the
+	/// wallet's, in an asset the node takes ([`Self::with_fee`]). The wallet
+	/// holds the preimage and waits for nobody: an operator whose watcher
+	/// left the output locked could reclaim it once its delay has passed.
 	fn unlock_offboard(&self, e: &Value, off: &OutPoint, preimage: &[u8; 32]) -> Result<Txid, Error> {
 		let asset = AssetId::from_str(e["asset"].as_str().unwrap_or("")).map_err(|err| Error::Store(err.to_string()))?;
 		let amount: u64 = e["amount"].as_str().unwrap_or("").parse().map_err(|_| Error::Store("an offboard's amount".into()))?;
@@ -1439,11 +1444,9 @@ impl Wallet {
 			reclaim_delay: RelativeTime::from_units(e["reclaim_units"].as_u64().unwrap_or(0) as u16)
 				.map_err(|err| Error::Refused(err.to_string()))?,
 		};
-		if self.chain.floor_per_kvb(asset)?.is_none() {
-			return Err(Error::Refused(format!("the node does not take asset {} for fees now: the operator's watcher unlocks the \
-				offboard, attaching a coin of its own", asset)));
-		}
-		let u = policy.unlock_tx(*off, held, preimage, &FeeSource::Reserve).map_err(|err| Error::Refused(err.to_string()))?;
+		let mut payer = Payer::new(None);
+		payer.moved = Some(asset);
+		let u = self.with_fee(&mut payer, &|src| policy.unlock_tx(*off, held, preimage, src).map_err(|err| Error::Refused(err.to_string())))?;
 		self.chain.broadcast(&u.tx)
 	}
 
@@ -1518,12 +1521,14 @@ mod test {
 	use arca_covenant::channel::{ChannelPolicy, State};
 	use arca_covenant::forfeit::ConnectorPolicy;
 	use arca_covenant::sign::sign_digest;
+	use arca_covenant::spend::FeeSource;
 	use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
 	use arca_covenant::{BoardRecord, Chain, Channel, ClockSchedule, CoinRecord, MedianTime, RelativeTime, Template, WalletPolicy};
 
 	use super::*;
 	use super::super::keys::Keys;
 	use super::super::store::{CoinRow, Store};
+	use super::super::tower::{DEFAULT_TOWER_DEPOSIT_FEE_CAP, DEFAULT_TOWER_PASS_FEE_CAP};
 
 	const TEST_NOW: u32 = 1_800_000_000;
 	const TEST_MNEMONIC: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -4088,6 +4093,357 @@ mod test {
 		t.w.progress_deposits().unwrap();
 		assert!(t.w.store.deposit(&format!("offboard:{}", t.leaf)).unwrap().is_none());
 		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// An offboard of 900,000 of asset `0x71…` whose round is final at the
+	/// wallet's node, its output holding `margin` beyond the amount; the node
+	/// takes fees in `fee_asset` alone, and the wallet holds one coin of
+	/// 50,000 of asset `0x72…` on the chain when `funded`.
+	struct Unlockable {
+		dir: std::path::PathBuf,
+		w: Wallet,
+		moving: Arc<Moving>,
+		policy: OffboardPolicy,
+		/// The offboard as the wallet keeps it, and its output.
+		e: Value,
+		off: OutPoint,
+		/// The wallet's coin.
+		coin: OutPoint,
+	}
+
+	const UNLOCK_ASSET: [u8; 32] = [0x71; 32];
+	const UNLOCK_FEE_ASSET: [u8; 32] = [0x72; 32];
+
+	impl Unlockable {
+		fn new(tag: &str, margin: u64, fee_asset: [u8; 32], funded: bool) -> Unlockable {
+			let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x73; 32]).unwrap().x_only_public_key().0;
+			let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+			let genesis = genesis_block().header.block_hash();
+			let asset = AssetId::from_slice(&UNLOCK_ASSET).unwrap();
+			let policy = OffboardPolicy {
+				unlock_hash: sha256::Hash::hash(&SECRET).to_byte_array(),
+				destination: ExplicitOutput::new(asset, 900_000, offboard_test_script()), operator: op,
+				reclaim_delay: RelativeTime::from_units(RECLAIM_UNITS).unwrap(),
+			};
+			let round = Transaction { version: 2, lock_time: LockTime::ZERO,
+				input: vec![TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0x74; 32]), 0), ..Default::default() }],
+				output: vec![policy.output(margin).txout()] };
+			let mine = super::super::keys::p2wpkh(&keys.onchain(super::super::keys::RECEIVE, 0).unwrap());
+			let funding = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![],
+				output: vec![ExplicitOutput::new(AssetId::from_slice(&UNLOCK_FEE_ASSET).unwrap(), 50_000, mine).txout()] };
+			let moving = Arc::new(Moving { now: TEST_NOW.into(), sent: Mutex::new(vec![]) });
+			let mut held = vec![round.clone()];
+			if funded {
+				held.push(funding.clone());
+			}
+			let (node, _) = mock_moving_node(held, vec![], AssetId::from_slice(&fee_asset).unwrap(), Some(moving.clone()));
+			let (dir, w) = open_test_wallet(tag, "http://127.0.0.1:1", &node, genesis, op, None, &[]);
+			let e = json!({"asset": asset.to_string(), "amount": "900000", "script": hex(offboard_test_script().as_bytes()),
+				"reclaim_units": RECLAIM_UNITS});
+			Unlockable { dir, w, moving, policy, e, off: OutPoint::new(round.txid(), 0), coin: OutPoint::new(funding.txid(), 0) }
+		}
+
+		fn sent(&self) -> Vec<Transaction> {
+			self.moving.sent.lock().unwrap().clone()
+		}
+	}
+
+	impl Drop for Unlockable {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.dir);
+		}
+	}
+
+	/// The node takes no fee in the offboard's asset, so the round's output
+	/// holds no margin for its unlock. The wallet does not leave the unlock
+	/// to the operator's watcher: it attaches a coin of its own in an asset
+	/// the node takes, and pays the address in full.
+	#[test]
+	fn an_offboard_in_an_asset_the_node_takes_no_fee_in_is_unlocked_with_a_fee_coin() {
+		let t = Unlockable::new("unlock-fee-coin", 0, UNLOCK_FEE_ASSET, true);
+		let (asset, fee_asset) = (AssetId::from_slice(&UNLOCK_ASSET).unwrap(), AssetId::from_slice(&UNLOCK_FEE_ASSET).unwrap());
+		assert_eq!(t.w.chain.floor_per_kvb(asset).unwrap(), None);
+		let txid = t.w.unlock_offboard(&t.e, &t.off, &SECRET).unwrap();
+		let sent = t.sent();
+		assert_eq!(sent.len(), 1);
+		let tx = &sent[0];
+		assert_eq!(tx.txid(), txid);
+		// The offboard's output by its preimage, and the wallet's coin, signed.
+		assert_eq!(tx.input.iter().map(|i| i.previous_output).collect::<Vec<_>>(), vec![t.off, t.coin]);
+		assert_eq!(tx.input[0].witness.script_witness, t.policy.unlock_witness(&SECRET));
+		assert_eq!(tx.input[1].witness.script_witness.len(), 2, "a P2WPKH signature and its key");
+		// The address is paid in full; the fee is the coin's, in its asset, at
+		// the node's floor or above; the rest of the coin is the wallet's.
+		assert_eq!(tx.output[0], t.policy.destination.txout());
+		let fees: Vec<(AssetId, u64)> = tx.output.iter().filter(|o| o.is_fee()).map(|o| (o.asset.explicit().unwrap(), o.value.explicit().unwrap())).collect();
+		assert_eq!(fees.len(), 1, "{:?}", fees);
+		assert_eq!(fees[0].0, fee_asset);
+		assert!(t.w.pays_floor(tx).unwrap());
+		let change: Vec<&elements::TxOut> = tx.output.iter().filter(|o| !o.is_fee() && o.asset.explicit() == Some(fee_asset)).collect();
+		assert_eq!(change.len(), 1);
+		assert_eq!(change[0].value.explicit(), Some(50_000 - fees[0].1));
+		assert_eq!(tx.output.len(), 3, "nothing of the offboard's asset beside its address");
+	}
+
+	/// Where the node takes the offboard's asset and the output's margin
+	/// pays its floor, the unlock is the one the margin pays, as it was: no
+	/// coin of the wallet's is spent, held or not.
+	#[test]
+	fn an_offboards_margin_pays_its_unlock_where_it_pays_the_nodes_floor() {
+		for (tag, funded) in [("unlock-margin", false), ("unlock-margin-funded", true)] {
+			let t = Unlockable::new(tag, 1_000, UNLOCK_ASSET, funded);
+			let txid = t.w.unlock_offboard(&t.e, &t.off, &SECRET).unwrap();
+			let expected = t.policy.unlock_tx(t.off, 901_000, &SECRET, &FeeSource::Reserve).unwrap().tx;
+			assert_eq!(t.sent(), vec![expected.clone()]);
+			assert_eq!((txid, expected.input.len()), (expected.txid(), 1));
+		}
+	}
+
+	/// With no coin in an asset the node takes, nothing is broadcast, and
+	/// the refusal says what is missing; a margin below the node's floor is
+	/// made up by a fee coin, the margin going to the wallet's change.
+	#[test]
+	fn an_offboards_unlock_without_a_fee_coin_is_refused_and_a_margin_below_the_floor_takes_one() {
+		let t = Unlockable::new("unlock-no-coin", 0, UNLOCK_FEE_ASSET, false);
+		let e = t.w.unlock_offboard(&t.e, &t.off, &SECRET).unwrap_err();
+		assert!(matches!(&e, Error::Refused(m) if m.contains("holds no on-chain coin in an asset the node accepts for fees")), "{}", e);
+		assert!(t.sent().is_empty());
+
+		// The node takes the offboard's asset, and its floor asks more than the
+		// 10 atoms the output holds beyond the amount: the wallet's own
+		// coin, of that asset here, pays.
+		let asset = AssetId::from_slice(&UNLOCK_ASSET).unwrap();
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x73; 32]).unwrap().x_only_public_key().0;
+		let genesis = genesis_block().header.block_hash();
+		let round = Transaction { version: 2, lock_time: LockTime::ZERO,
+			input: vec![TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0x75; 32]), 0), ..Default::default() }],
+			output: vec![t.policy.output(10).txout()] };
+		let mine = super::super::keys::p2wpkh(&keys.onchain(super::super::keys::RECEIVE, 0).unwrap());
+		let funding = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![ExplicitOutput::new(asset, 50_000, mine).txout()] };
+		let moving = Arc::new(Moving { now: TEST_NOW.into(), sent: Mutex::new(vec![]) });
+		let (node, _) = mock_moving_node(vec![round.clone(), funding.clone()], vec![], asset, Some(moving.clone()));
+		let (dir, w) = open_test_wallet("unlock-low-margin", "http://127.0.0.1:1", &node, genesis, op, None, &[]);
+		let off = OutPoint::new(round.txid(), 0);
+		assert!(!w.pays_floor(&t.policy.unlock_tx(off, 900_010, &SECRET, &FeeSource::Reserve).unwrap().tx).unwrap());
+		w.unlock_offboard(&t.e, &off, &SECRET).unwrap();
+		let sent = moving.sent.lock().unwrap().clone();
+		assert_eq!(sent.len(), 1);
+		assert_eq!(sent[0].input.iter().map(|i| i.previous_output).collect::<Vec<_>>(), vec![off, OutPoint::new(funding.txid(), 0)]);
+		assert_eq!(sent[0].output[0], t.policy.destination.txout());
+		assert!(w.pays_floor(&sent[0]).unwrap());
+		let fee: u64 = sent[0].output.iter().filter(|o| o.is_fee()).filter_map(|o| o.value.explicit()).sum();
+		let back: u64 = sent[0].output.iter().skip(1).filter(|o| !o.is_fee()).filter_map(|o| o.value.explicit()).sum();
+		assert_eq!(back, 10 + 50_000 - fee, "the margin and the coin's change are the wallet's");
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// A watchtower holding a plain deposit of a leaf of asset `0x7a…` for
+	/// each of `nonces`, each alone in a batch that is released, so that a
+	/// pass brings every one on the chain. The node takes fees in that asset
+	/// (`accepted`: each step's own reserve of 1,000 pays), or in asset
+	/// `0x7b…` alone, of which the watchtower holds one coin of 1,000,000:
+	/// every step then takes a fee coin of its.
+	struct Towered {
+		dir: std::path::PathBuf,
+		tower: Wallet,
+		moving: Arc<Moving>,
+		/// Each deposit as it was made, and its id.
+		bodies: Vec<Value>,
+		ids: Vec<String>,
+	}
+
+	impl Towered {
+		fn new(tag: &str, nonces: &[u8], accepted: bool) -> Towered {
+			let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x7c; 32]).unwrap().x_only_public_key().0;
+			let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+			let genesis = genesis_block().header.block_hash();
+			let (asset, fee_asset) = (AssetId::from_slice(&[0x7a; 32]).unwrap(), AssetId::from_slice(&[0x7b; 32]).unwrap());
+			let mine = super::super::keys::p2wpkh(&keys.onchain(super::super::keys::RECEIVE, 0).unwrap());
+			let mut held = vec![Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![],
+				output: vec![ExplicitOutput::new(fee_asset, 1_000_000, mine).txout()] }];
+			let mut bodies = vec![];
+			for n in nonces {
+				let (row, batch) = make_plain_leaf(&keys, op, genesis, asset, *n, VALUE, TEST_NOW + 25 * 86_400);
+				let CoinRecord::Leaf { record, .. } = CoinRecord::from_bytes(&row.record).unwrap() else { panic!("a batch leaf") };
+				// The batch's token at R: released.
+				let sch = &record.schedule;
+				held.push(Transaction { version: 2, lock_time: LockTime::ZERO,
+					input: vec![TxIn { previous_output: OutPoint::new(Txid::from_byte_array([*n; 32]), 7), ..Default::default() }],
+					output: vec![ExplicitOutput::new(sch.token, 1, sch.r().script_pubkey()).txout()] });
+				bodies.push(json!({"genesis_hash": genesis.to_string(), "record": hex(&row.record), "bases": [hex(&elements::encode::serialize(&batch))]}));
+				held.push(batch);
+			}
+			let moving = Arc::new(Moving { now: TEST_NOW.into(), sent: Mutex::new(vec![]) });
+			let (node, _) = mock_moving_node(held, vec![], if accepted { asset } else { fee_asset }, Some(moving.clone()));
+			let (dir, mut tower) = open_test_wallet(tag, "http://127.0.0.1:1", &node, genesis, op, None, &[]);
+			let ids = bodies.iter().map(|b| tower.tower_deposit(b).unwrap()["deposit"].as_str().unwrap().to_string()).collect();
+			Towered { dir, tower, moving, bodies, ids }
+		}
+
+		/// One pass, on the chain as it stands now: what it did.
+		fn pass(&mut self) -> Vec<Value> {
+			self.tower.chain.drop_view();
+			self.tower.tower_pass().unwrap()["acted"].as_array().unwrap().clone()
+		}
+
+		fn sent(&self) -> usize {
+			self.moving.sent.lock().unwrap().len()
+		}
+
+		/// What the watchtower's coins paid for each step of `line`, a
+		/// deposit's line of a pass; 0 for a step its own reserve paid.
+		fn paid(line: &Value) -> Vec<u64> {
+			line["broadcast"].as_array().unwrap().iter().map(|s| match s["paid_by"].as_str().unwrap() {
+				"a coin of the watchtower's" => s["fee_value"].as_str().unwrap().parse().unwrap(),
+				"its own reserve" => { assert!(s["fee_value"].is_null(), "{}", s); 0 },
+				other => panic!("paid by {}", other),
+			}).collect()
+		}
+	}
+
+	impl Drop for Towered {
+		fn drop(&mut self) {
+			let _ = std::fs::remove_dir_all(&self.dir);
+		}
+	}
+
+	/// A watchtower pays of its own coins, for one deposit, no more than its
+	/// ceiling for a deposit, over every pass: the steps within it are
+	/// broadcast, the step past it and those after it are not, however often
+	/// it passes, and it says so once. Steps their own reserves pay are held
+	/// to no ceiling, were it nothing at all.
+	#[test]
+	fn a_watchtower_pays_for_one_deposit_no_more_of_its_own_coins_than_its_ceiling() {
+		// What the whole path costs the watchtower's coins, under the defaults.
+		let mut whole = Towered::new("tower-cap-probe", &[0x81], false);
+		assert_eq!(whole.tower.tower_fee_caps().unwrap(), (DEFAULT_TOWER_DEPOSIT_FEE_CAP, DEFAULT_TOWER_PASS_FEE_CAP));
+		let acted = whole.pass();
+		assert_eq!((&acted[0]["state"], acted[0]["leaf"].is_string()), (&json!("brought"), true), "{:?}", acted);
+		let steps = Towered::paid(&acted[0]);
+		assert!(steps.len() >= 2 && steps.iter().all(|v| *v > 0), "every step takes a fee coin: {:?}", steps);
+		assert_eq!(whole.sent(), steps.len());
+		let total: u64 = steps.iter().sum();
+		assert!(total <= DEFAULT_TOWER_DEPOSIT_FEE_CAP);
+
+		// The same deposit under a ceiling that covers its first step, one
+		// atom short of the second.
+		let mut t = Towered::new("tower-cap-deposit", &[0x81], false);
+		let cap = steps[0] + steps[1] - 1;
+		t.tower.set_tower_fee_caps(Some(cap), None).unwrap();
+		let acted = t.pass();
+		assert_eq!(acted.len(), 1, "{:?}", acted);
+		assert_eq!(acted[0]["state"], "brought", "{:?}", acted);
+		assert!(acted[0]["leaf"].is_null(), "its leaf is not out: {}", acted[0]);
+		assert_eq!(Towered::paid(&acted[0]), vec![steps[0]]);
+		let note = acted[0]["note"].as_str().unwrap();
+		assert!(note.contains("1 step(s) of its path broadcast") && note.contains(&format!("have paid {} for this deposit, of the {} ", steps[0], cap))
+			&& note.contains("for one deposit at most"), "{}", note);
+		assert_eq!(t.sent(), 1);
+		let row = t.tower.store.tower_get(&t.ids[0]).unwrap().unwrap();
+		assert_eq!((row.state.as_str(), super::super::tower::tests::coin_fees(&row.txs)), ("brought", steps[0]));
+
+		// Pass after pass, nothing more of the watchtower's is spent, and it
+		// is said once.
+		let acted = t.pass();
+		assert_eq!(acted.len(), 1, "{:?}", acted);
+		assert!(acted[0]["error"].as_str().unwrap().contains("for one deposit at most"), "{:?}", acted);
+		assert_eq!(t.pass(), Vec::<Value>::new());
+		assert_eq!(t.sent(), 1);
+		assert_eq!(super::super::tower::tests::coin_fees(&t.tower.store.tower_get(&t.ids[0]).unwrap().unwrap().txs), steps[0]);
+
+		// The ceiling is the coin's: its deposit withdrawn and made again
+		// starts no new one.
+		let owner = Keys::new(TEST_MNEMONIC, 0, 1).unwrap().leaf(&[0x81; 32]).unwrap();
+		let id: [u8; 32] = unhex32(&t.ids[0]).unwrap();
+		let digest = super::super::tower::withdraw_digest(&Chain::new(genesis_block().header.block_hash()), &owner.x_only_public_key().0, &id);
+		let gone = t.tower.tower_withdraw(&json!({"deposit": t.ids[0], "signature": hex(sign(&owner, &digest).as_ref())})).unwrap();
+		assert_eq!(gone["held"], true, "{}", gone);
+		assert!(t.tower.store.tower_get(&t.ids[0]).unwrap().is_none());
+		assert_eq!(t.tower.tower_deposit(&t.bodies[0]).unwrap()["state"], "held");
+		assert_eq!(super::super::tower::tests::coin_fees(&t.tower.store.tower_get(&t.ids[0]).unwrap().unwrap().txs), 0);
+		let acted = t.pass();
+		assert!(acted[0]["error"].as_str().unwrap().contains(&format!("have paid {} for this deposit, of the {} ", steps[0], cap)), "{:?}", acted);
+		assert_eq!(t.sent(), 1);
+
+		// Told to pay the whole path, it brings the rest: what it paid before
+		// counts.
+		t.tower.set_tower_fee_caps(Some(total - 1), None).unwrap();
+		t.pass();
+		assert!(t.sent() < steps.len(), "one atom short of the last step");
+		t.tower.set_tower_fee_caps(Some(total), None).unwrap();
+		let acted = t.pass();
+		assert!(acted[0]["leaf"].is_string(), "{:?}", acted);
+		assert_eq!(t.sent(), steps.len());
+		let row = t.tower.store.tower_get(&t.ids[0]).unwrap().unwrap();
+		assert_eq!(t.tower.store.meta(&format!("tower_coin_fees:{}", row.leaf_id)).unwrap(), Some(total.to_string()), "the coin's, whole");
+		assert_eq!(super::super::tower::tests::coin_fees(&row.txs), total - steps[0], "what this deposit's own broadcasts cost");
+
+		// No ceiling holds a step its own reserve pays: with nothing to pay
+		// of its own coins, the watchtower brings the whole path of a coin
+		// in an asset the node takes.
+		let mut free = Towered::new("tower-cap-reserve", &[0x81], true);
+		free.tower.set_tower_fee_caps(Some(0), Some(0)).unwrap();
+		let acted = free.pass();
+		assert!(acted[0]["leaf"].is_string(), "{:?}", acted);
+		assert_eq!(Towered::paid(&acted[0]), vec![0; steps.len()]);
+		assert_eq!(free.sent(), steps.len());
+		// And at nothing at all, no step that takes a fee coin goes out,
+		// until the watchtower is told its defaults again.
+		let mut none = Towered::new("tower-cap-nothing", &[0x81], false);
+		none.tower.set_tower_fee_caps(Some(0), None).unwrap();
+		assert_eq!(none.tower.tower_fee_caps().unwrap(), (0, DEFAULT_TOWER_PASS_FEE_CAP));
+		let acted = none.pass();
+		assert!(acted[0]["error"].as_str().unwrap().contains("for one deposit at most"), "{:?}", acted);
+		assert_eq!(none.sent(), 0);
+		// Repeated passes refused by a zero ceiling must not consume persistent change indices.
+		assert_eq!(none.pass(), Vec::<Value>::new());
+		assert_eq!(none.tower.store.take_index(super::super::keys::CHANGE).unwrap(), 0);
+		let shown = none.tower.default_tower_fee_caps().unwrap();
+		assert_eq!((&shown["deposit_fee_cap"], &shown["pass_fee_cap"]),
+			(&json!(DEFAULT_TOWER_DEPOSIT_FEE_CAP.to_string()), &json!(DEFAULT_TOWER_PASS_FEE_CAP.to_string())));
+		assert!(none.pass()[0]["leaf"].is_string());
+		assert_eq!(none.sent(), steps.len());
+	}
+
+	/// A watchtower pays of its own coins, in one pass, no more than its
+	/// ceiling for a pass, over every deposit: the deposit the pass has
+	/// nothing left for waits for the next pass, which brings it.
+	#[test]
+	fn a_watchtower_pays_in_one_pass_no_more_of_its_own_coins_than_its_ceiling() {
+		let mut whole = Towered::new("tower-pass-probe", &[0x82], false);
+		let steps = Towered::paid(&whole.pass()[0]);
+		let total: u64 = steps.iter().sum();
+
+		// Two deposits, and a pass that pays for one path and the first step
+		// of another, less an atom.
+		let mut t = Towered::new("tower-pass-cap", &[0x82, 0x83], false);
+		t.tower.set_tower_fee_caps(None, Some(total + steps[0] - 1)).unwrap();
+		let acted = t.pass();
+		assert_eq!(acted.len(), 2, "{:?}", acted);
+		let (done, waits): (Vec<&Value>, Vec<&Value>) = acted.iter().partition(|a| a["leaf"].is_string());
+		assert_eq!((done.len(), waits.len()), (1, 1), "{:?}", acted);
+		assert_eq!(Towered::paid(done[0]).iter().sum::<u64>(), total);
+		assert!(waits[0]["error"].as_str().unwrap().contains(&format!("too little is left of the {} ", total + steps[0] - 1))
+			&& waits[0]["error"].as_str().unwrap().contains("waits for the next pass"), "{:?}", acted);
+		assert_eq!(t.sent(), steps.len());
+		// The next pass has its own ceiling: the other deposit is brought.
+		let acted = t.pass();
+		assert_eq!(acted.len(), 1, "{:?}", acted);
+		assert_eq!((&acted[0]["deposit"], acted[0]["leaf"].is_string()), (&waits[0]["deposit"], true), "{:?}", acted);
+		assert_eq!(t.sent(), 2 * steps.len());
+		assert_eq!(t.pass(), Vec::<Value>::new());
+
+		// A pass with room for a step and no more broadcasts that step of the
+		// first deposit, and nothing of the second.
+		let mut t = Towered::new("tower-pass-step", &[0x82, 0x83], false);
+		t.tower.set_tower_fee_caps(None, Some(steps[0])).unwrap();
+		let acted = t.pass();
+		assert_eq!(acted.len(), 2, "{:?}", acted);
+		assert_eq!(t.sent(), 1);
+		assert!(acted.iter().any(|a| a["note"].as_str().is_some_and(|n| n.contains("1 step(s) of its path broadcast") && n.contains("waits for the next pass"))),
+			"{:?}", acted);
+		assert!(acted.iter().any(|a| a["error"].as_str().is_some_and(|n| n.contains("waits for the next pass"))), "{:?}", acted);
 	}
 
 	#[test]

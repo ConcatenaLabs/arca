@@ -4835,6 +4835,16 @@ impl Wallet {
 		Ok(Self::above_floor(vsize.saturating_mul(floor).div_ceil(1000)))
 	}
 
+	/// What a fee of `atoms` of `asset` is worth as the node values fees now,
+	/// in atoms of its reference unit, rounded up: the one measure of fees
+	/// paid in different assets. A refusal when the node does not accept
+	/// `asset` for fees.
+	pub(crate) fn fee_value(&self, asset: AssetId, atoms: u64) -> Result<u64, Error> {
+		let rate = self.chain.fee_rates()?.get(&asset).copied().filter(|r| *r > 0).ok_or_else(|| Self::not_accepted(asset))?;
+		// The node values a atoms at a × rate / 10^8 reference units.
+		Ok((atoms as u128 * rate as u128).div_ceil(100_000_000).min(u64::MAX as u128) as u64)
+	}
+
 	/// How far above the node's relay floor a fee the wallet pays is set, in percent. The floor
 	/// in an asset's own atoms moves with every update of the asset's exchange rate: a fee
 	/// exactly at it is refused ("min relay fee not met") when the rate drops between the

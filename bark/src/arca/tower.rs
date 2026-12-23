@@ -130,7 +130,7 @@ use arca_covenant::{Chain, ClockSchedule, CoinRecord, ExplicitOutput, MedianTime
 
 use super::chain::{hex, unhex, unhex32};
 use super::client::ServerClient;
-use super::exit::{Here, Payer};
+use super::exit::{Ceiling, Here, Payer};
 use super::round::NewValid;
 use super::wallet::{sign, Wallet};
 use super::Error;
@@ -426,6 +426,120 @@ pub fn open(chain: &Chain, sealed: &Value, trigger: &[u8], k: usize) -> Result<V
 	let plain = aead(&content, &unhex(sealed["blob"].as_str().unwrap_or(""))?, true)?;
 	let n = u32::from_le_bytes(plain.get(..4).and_then(|b| b.try_into().ok()).ok_or_else(|| Error::Refused("bad_seal: empty".into()))?) as usize;
 	plain.get(4..4 + n).map(<[u8]>::to_vec).ok_or_else(|| Error::Refused("bad_seal: the length runs past the payload".into()))
+}
+
+/// The store's note of the most a watchtower pays of its own coins in fees
+/// for one deposit, in atoms of the node's reference unit
+/// ([`Wallet::tower_fee_caps`]).
+pub const TOWER_DEPOSIT_FEE_CAP: &str = "tower_deposit_fee_cap";
+/// The store's note of the most a watchtower pays of its own coins in fees
+/// in one pass, over every deposit, in atoms of the node's reference unit.
+pub const TOWER_PASS_FEE_CAP: &str = "tower_pass_fee_cap";
+/// What a watchtower pays of its own coins in fees for one deposit at most,
+/// unless told otherwise: about a hundred steps with a fee coin at the
+/// node's least relay fee of 1,000 a kvB, where a coin's whole path is a
+/// dozen.
+pub const DEFAULT_TOWER_DEPOSIT_FEE_CAP: u64 = 50_000;
+/// What a watchtower pays of its own coins in fees in one pass at most,
+/// unless told otherwise: ten deposits' worth.
+pub const DEFAULT_TOWER_PASS_FEE_CAP: u64 = 500_000;
+
+/// The store's note of what the watchtower's own coins have paid in fees for
+/// one coin, in atoms of the reference unit: this and the coin's leaf id. It
+/// is kept by the coin and outlives its deposit, so a deposit withdrawn and
+/// made again, or made again with other authorisations, opens no ceiling of
+/// its own.
+const TOWER_COIN_FEES: &str = "tower_coin_fees:";
+
+/// Who paid the fee of a step a watchtower broadcast, as its deposit's
+/// `txs` say it.
+const PAID_BY_COIN: &str = "a coin of the watchtower's";
+const PAID_BY_RESERVE: &str = "its own reserve";
+
+/// What the watchtower's own coins have paid in fees for the deposit whose
+/// broadcasts are `txs`, in atoms of the reference unit: each step a coin of
+/// its paid for, at what its fee was worth when it was broadcast
+/// (`fee_value`). A step noted before the watchtower kept that counts for
+/// nothing.
+fn coin_fees_of(txs: &str) -> u64 {
+	serde_json::from_str::<Value>(txs).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
+		.filter(|s| s["paid_by"] == PAID_BY_COIN)
+		.filter_map(|s| s["fee_value"].as_str().and_then(|v| v.parse::<u64>().ok()))
+		.fold(0, u64::saturating_add)
+}
+
+/// What a pass may pay of the watchtower's own coins in fees: for each
+/// deposit no more than `deposit`, what earlier passes paid for its coin
+/// counted ([`Wallet::tower_coin_fees`]), and for every deposit together
+/// what is `left` of the pass's own ceiling. A watchtower pays the fees of
+/// coins that are not its own wherever their reserves do not, so without a
+/// ceiling a depositor drains its coins with a path that needs a fee coin at
+/// every step, a long lineage of transfers in an asset the node takes no fee
+/// in. A step its own reserve pays costs the watchtower nothing, and is held
+/// to neither.
+pub(crate) struct PassFees {
+	deposit: u64,
+	pass: u64,
+	left: u64,
+}
+
+impl PassFees {
+	pub(crate) fn new(deposit: u64, pass: u64) -> PassFees {
+		PassFees { deposit, pass, left: pass }
+	}
+
+	/// What the watchtower's coins may still pay in this pass for a deposit
+	/// whose coin they paid `paid` for before.
+	fn left_for(&self, paid: u64) -> u64 {
+		self.deposit.saturating_sub(paid).min(self.left)
+	}
+
+	/// A payer of the fees of a deposit's coin, of asset `moved`, held to
+	/// what is left for it, `paid` paid for it before.
+	fn payer(&self, paid: u64, moved: AssetId) -> Payer {
+		let mut payer = Payer::new(None);
+		payer.moved = Some(moved);
+		payer.ceiling = Some(Ceiling::of(self.left_for(paid)));
+		payer
+	}
+
+	/// Notes `worth` paid in this pass.
+	fn pay(&mut self, worth: u64) {
+		self.left = self.left.saturating_sub(worth);
+	}
+
+	/// Credits back `worth` when a pre-charged broadcast was definitely
+	/// rejected before entering the mempool or chain.
+	fn refund(&mut self, worth: u64) {
+		self.left = self.left.saturating_add(worth).min(self.pass);
+	}
+
+	/// Why a step of a deposit's path got no fee coin, the watchtower's
+	/// coins having paid `before` for its coin in earlier passes and `now`
+	/// in this one: its deposit's ceiling, or the pass's, whichever left
+	/// less. The same words pass after pass while nothing more is paid, so
+	/// it is said once.
+	fn held(&self, before: u64, now: u64) -> String {
+		if self.deposit.saturating_sub(before) <= self.left.saturating_add(now) {
+			format!("a step of its path needs a fee coin, and the watchtower's own coins have paid {} for this deposit, of the {} (atoms \
+				of the node's reference unit) they pay in fees for one deposit at most: the steps their own reserves pay go on, and the \
+				rest is its owner's to bring", before.saturating_add(now), self.deposit)
+		} else {
+			format!("a step of its path needs a fee coin, and too little is left of the {} (atoms of the node's reference unit) the \
+				watchtower's own coins pay in fees in one pass at most: the rest of its path waits for the next pass", self.pass)
+		}
+	}
+}
+
+/// What [`Wallet::tower_path`] did of a deposit's path.
+struct Brought {
+	/// A line a step broadcast, in order.
+	steps: Vec<Value>,
+	/// Where the leaf is, once every step of the path is out.
+	leaf: Option<OutPoint>,
+	/// Why the rest of the path is not out, when it is not: a step past
+	/// what the watchtower's coins may pay, or one the node refused.
+	held: Option<String>,
 }
 
 fn txs_of(v: &Value) -> Result<Vec<Transaction>, Error> {
@@ -1333,11 +1447,16 @@ impl Wallet {
 
 	/// One pass over the deposits: each coin a batch it rests on has
 	/// released, or an offboard's preimage was not given for in time,
-	/// brought on the chain, as far as the chain allows now. What it
-	/// did, a line a deposit it acted on or found changed.
+	/// brought on the chain, as far as the chain allows now, and as far as
+	/// the watchtower's own coins pay for it: a step whose reserve does not
+	/// pay its fee takes a fee coin of the watchtower's only within what it
+	/// pays for one deposit and in one pass ([`Self::tower_fee_caps`]). What
+	/// it did, a line a deposit it acted on or found changed.
 	pub fn tower_pass(&mut self) -> Result<Value, Error> {
 		let mut memo = BTreeMap::new();
 		let mut out = self.tower_open()?;
+		let (deposit, pass) = self.tower_fee_caps()?;
+		let mut fees = PassFees::new(deposit, pass);
 		for row in self.store.tower_all()? {
 			// A coin read as gone is looked at again: the chain is read in two
 			// steps (its set of unspent outputs, then the mempool), and a
@@ -1349,9 +1468,9 @@ impl Wallet {
 			}
 			let r = match lock {
 				Some(l) => serde_json::from_str::<Value>(&l).map_err(|e| Error::Store(e.to_string()))
-					.and_then(|mut l| if l["offboard"].is_null() { self.tower_lock_one(&row, &mut l) }
-						else { self.tower_offboard_one(&row, &l["offboard"]) }),
-				None => self.tower_one(&row, &mut memo),
+					.and_then(|mut l| if l["offboard"].is_null() { self.tower_lock_one(&row, &mut l, &mut fees) }
+						else { self.tower_offboard_one(&row, &l["offboard"], &mut fees) }),
+				None => self.tower_one(&row, &mut memo, &mut fees),
 			};
 			match r {
 				Ok(Some(v)) => out.push(v),
@@ -1368,7 +1487,7 @@ impl Wallet {
 		Ok(json!({"acted": out}))
 	}
 
-	fn tower_one(&mut self, row: &super::store::TowerRow, memo: &mut BTreeMap<Vec<u8>, bool>) -> Result<Option<Value>, Error> {
+	fn tower_one(&mut self, row: &super::store::TowerRow, memo: &mut BTreeMap<Vec<u8>, bool>, fees: &mut PassFees) -> Result<Option<Value>, Error> {
 		let record = CoinRecord::from_bytes(&row.record).map_err(|e| Error::Store(e.to_string()))?;
 		let bases = txs_of(&serde_json::from_str::<Value>(&row.bases).map_err(|e| Error::Store(e.to_string()))?)?;
 		let mut sch = vec![];
@@ -1398,14 +1517,152 @@ impl Wallet {
 		} else {
 			format!("a sender up its lineage took an earlier coin on the chain ({})", seen.join("; "))
 		};
-		self.tower_bring(row, &coin, &here, &why)
+		self.tower_bring(row, &coin, &here, &why, fees)
+	}
+
+	/// The most the watchtower pays of its own coins in fees, in atoms of the
+	/// node's reference unit: for one deposit, over every pass, and in one
+	/// pass, over every deposit. The defaults
+	/// ([`DEFAULT_TOWER_DEPOSIT_FEE_CAP`], [`DEFAULT_TOWER_PASS_FEE_CAP`])
+	/// unless told otherwise ([`Self::set_tower_fee_caps`]).
+	pub fn tower_fee_caps(&self) -> Result<(u64, u64), Error> {
+		let read = |key: &str, default: u64| -> Result<u64, Error> {
+			Ok(self.store.meta(key)?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(default))
+		};
+		Ok((read(TOWER_DEPOSIT_FEE_CAP, DEFAULT_TOWER_DEPOSIT_FEE_CAP)?, read(TOWER_PASS_FEE_CAP, DEFAULT_TOWER_PASS_FEE_CAP)?))
+	}
+
+	/// [`Self::tower_fee_caps`], as the wallet shows them.
+	pub fn tower_fee_caps_shown(&self) -> Result<Value, Error> {
+		let (deposit, pass) = self.tower_fee_caps()?;
+		Ok(json!({"deposit_fee_cap": deposit.to_string(), "pass_fee_cap": pass.to_string(),
+			"note": "atoms of the node's reference unit, the most the watchtower pays of its own coins in fees for one deposit, and in \
+				one pass over all of them; a step its own reserve pays is counted in neither"}))
+	}
+
+	/// Sets what [`Self::tower_fee_caps`] answers: each of `deposit` and
+	/// `pass` that is given, the other as it stands. At 0 the watchtower
+	/// pays for nothing, and every step is left to its own reserve.
+	pub fn set_tower_fee_caps(&mut self, deposit: Option<u64>, pass: Option<u64>) -> Result<Value, Error> {
+		for (key, v) in [(TOWER_DEPOSIT_FEE_CAP, deposit), (TOWER_PASS_FEE_CAP, pass)] {
+			if let Some(v) = v {
+				self.store.set_meta(key, &v.to_string())?;
+			}
+		}
+		self.tower_fee_caps_shown()
+	}
+
+	/// Sets what [`Self::tower_fee_caps`] answers back to the defaults.
+	pub fn default_tower_fee_caps(&mut self) -> Result<Value, Error> {
+		for key in [TOWER_DEPOSIT_FEE_CAP, TOWER_PASS_FEE_CAP] {
+			self.store.set_meta(key, "")?;
+		}
+		self.tower_fee_caps_shown()
+	}
+
+	/// What the watchtower's own coins have paid in fees for the coin of the
+	/// deposit `row`, in atoms of the reference unit: what the store notes
+	/// for the coin, under whatever deposit it was paid, and no less than the
+	/// deposit's own broadcasts say.
+	fn tower_coin_fees(&self, row: &super::store::TowerRow) -> Result<u64, Error> {
+		let kept = self.store.meta(&format!("{}{}", TOWER_COIN_FEES, row.leaf_id))?.and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+		Ok(kept.max(coin_fees_of(&row.txs)))
+	}
+
+	/// Durably records that a watchtower fee coin is spending `worth` for the
+	/// coin of `row` BEFORE broadcasting `tx`, so a crash or lost RPC response
+	/// after node acceptance cannot leave the expenditure uncharged.
+	fn tower_charge_before_broadcast(&self, row: &super::store::TowerRow, worth: u64, fees: &mut PassFees) -> Result<u64, Error> {
+		let prev = self.tower_coin_fees(row)?;
+		if worth > 0 {
+			let paid = prev.saturating_add(worth);
+			self.store.set_meta(&format!("{}{}", TOWER_COIN_FEES, row.leaf_id), &paid.to_string())?;
+			fees.pay(worth);
+		}
+		Ok(prev)
+	}
+
+	/// Reverses a pre-broadcast charge only if `txid` is confirmed absent from
+	/// both the chain and mempool; if node lookup fails or shows the tx, keep
+	/// the conservative charge intact.
+	fn tower_uncharge_if_absent(&self, row: &super::store::TowerRow, txid: &Txid, prev: u64, worth: u64, fees: &mut PassFees) {
+		if worth > 0 && matches!(self.chain.transaction(txid), Ok(None)) {
+			if self.store.set_meta(&format!("{}{}", TOWER_COIN_FEES, row.leaf_id), &prev.to_string()).is_ok() {
+				fees.refund(worth);
+			}
+		}
+	}
+
+	/// The line of a step the watchtower broadcast, kept in its deposit's
+	/// `txs`: who paid its fee, and for a coin of the watchtower's what the
+	/// fee was worth in the reference unit.
+	fn tower_step(tx: &Transaction, txid: &Txid, payer: &Payer) -> (Value, u64) {
+		let fees: Vec<Value> = tx.output.iter().filter(|o| o.is_fee())
+			.filter_map(|o| Some(json!({"asset": o.asset.explicit()?.to_string(), "amount": o.value.explicit()?.to_string()}))).collect();
+		let worth = payer.ceiling.as_ref().and_then(|c| c.paid.iter().find(|(t, _)| t == txid)).map(|(_, w)| *w);
+		let mut step = json!({"txid": txid.to_string(), "vsize": tx.vsize(), "fee": fees,
+			"paid_by": if worth.is_some() { PAID_BY_COIN } else { PAID_BY_RESERVE }});
+		if let Some(w) = worth {
+			step["fee_value"] = json!(w.to_string());
+		}
+		(step, worth.unwrap_or(0))
+	}
+
+	/// Builds what is left of `coin`'s path from `here` and broadcasts it,
+	/// the watchtower's own coins paying for `row` no more than `fees`
+	/// leaves. A step that needs a fee coin past that is not built, nor any
+	/// step after it, which would spend what it makes; the steps before it
+	/// are broadcast all the same, their own reserves or a coin within the
+	/// ceiling paying, and why the rest waits is said. So is a step the node
+	/// refused, after the ones it took. An error is returned only when
+	/// nothing was broadcast.
+	fn tower_path(&self, row: &super::store::TowerRow, coin: &arca_covenant::ValidCoin, here: &Here, fees: &mut PassFees) -> Result<Brought, Error> {
+		let before = self.tower_coin_fees(row)?;
+		let mut payer = fees.payer(before, coin.asset);
+		let mut built = vec![];
+		let mut leaf = match self.bring(coin, &mut payer, &mut built, here) {
+			Ok(at) => Some(at),
+			Err(_) if payer.over_ceiling() => None,
+			Err(e) => return Err(e),
+		};
+		let (mut steps, mut paid, mut refused) = (vec![], 0u64, None);
+		for u in &built {
+			let expected_txid = u.tx.txid();
+			let (step, worth) = Self::tower_step(&u.tx, &expected_txid, &payer);
+			let prev = self.tower_charge_before_broadcast(row, worth, fees)?;
+			match self.chain.broadcast(&u.tx) {
+				Ok(_txid) => {
+					paid = paid.saturating_add(worth);
+					steps.push(step);
+				},
+				Err(e) => {
+					self.tower_uncharge_if_absent(row, &expected_txid, prev, worth, fees);
+					if steps.is_empty() {
+						return Err(e);
+					}
+					(leaf, refused) = (None, Some(e.to_string()));
+					break;
+				},
+			}
+		}
+		let held = match (leaf, refused) {
+			(Some(_), _) => None,
+			(None, Some(e)) => Some(e),
+			(None, None) => Some(fees.held(before, paid)),
+		};
+		match (steps.is_empty(), held) {
+			(true, Some(why)) => Err(Error::Refused(why)),
+			(_, held) => Ok(Brought { steps, leaf, held }),
+		}
 	}
 
 	/// Brings `row`'s coin on the chain because of `why`, from the lowest
 	/// output of its path the chain holds unspent (`here`): its missing steps
-	/// broadcast, or its state said once its leaf is in a block or nothing of
-	/// its path is left.
-	fn tower_bring(&mut self, row: &super::store::TowerRow, coin: &arca_covenant::ValidCoin, here: &Here, why: &str) -> Result<Option<Value>, Error> {
+	/// broadcast ([`Self::tower_path`]), or its state said once its leaf is in
+	/// a block or nothing of its path is left.
+	fn tower_bring(&mut self, row: &super::store::TowerRow, coin: &arca_covenant::ValidCoin, here: &Here, why: &str, fees: &mut PassFees)
+		-> Result<Option<Value>, Error>
+	{
 		let leaf = coin.output().txout();
 		if let Some(at) = here.outputs.iter().zip(&here.at).find(|(o, _)| **o == leaf).and_then(|(_, a)| *a) {
 			if self.chain.finality(&at.txid)?.in_chain() {
@@ -1423,24 +1680,19 @@ impl Wallet {
 			self.store.tower_set(&row.id, "gone", &note, None)?;
 			return Ok(Some(json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": "gone", "note": note})));
 		}
-		let mut payer = Payer::new(None);
-		payer.moved = Some(coin.asset);
-		let mut built = vec![];
-		let at = self.bring(coin, &mut payer, &mut built, here)?;
-		let mut steps = vec![];
-		for u in &built {
-			let txid = self.chain.broadcast(&u.tx)?;
-			let fees: Vec<Value> = u.tx.output.iter().filter(|o| o.is_fee())
-				.filter_map(|o| Some(json!({"asset": o.asset.explicit()?.to_string(), "amount": o.value.explicit()?.to_string()}))).collect();
-			let by_coin = u.tx.input.len() > 1;
-			steps.push(json!({"txid": txid.to_string(), "vsize": u.tx.vsize(), "fee": fees,
-				"paid_by": if by_coin { "a coin of the watchtower's" } else { "its own reserve" }}));
-		}
+		let b = self.tower_path(row, coin, here, fees)?;
 		let mut all: Vec<Value> = serde_json::from_str::<Value>(&row.txs).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-		all.extend(steps.iter().cloned());
-		let note = format!("{}: its path broadcast, its leaf at {}", why, at);
+		all.extend(b.steps.iter().cloned());
+		let note = match (&b.leaf, &b.held) {
+			(Some(at), _) => format!("{}: its path broadcast, its leaf at {}", why, at),
+			(None, held) => format!("{}: {} step(s) of its path broadcast; {}", why, b.steps.len(), held.as_deref().unwrap_or("")),
+		};
 		self.store.tower_set(&row.id, "brought", &note, Some(&Value::Array(all).to_string()))?;
-		Ok(Some(json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": "brought", "leaf": at.to_string(), "broadcast": steps, "note": note})))
+		let mut v = json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": "brought", "broadcast": b.steps, "note": note});
+		if let Some(at) = b.leaf {
+			v["leaf"] = json!(at.to_string());
+		}
+		Ok(Some(v))
 	}
 
 	/// One pass over the deposit `row` of a coin given up for the offboard
@@ -1449,7 +1701,7 @@ impl Wallet {
 	/// median time the operator's reclaim counts from. From then on the coin
 	/// is brought on the chain, unless an output of the offboard was unlocked:
 	/// the preimage is out then, and the coin rightly the operator's.
-	fn tower_offboard_one(&mut self, row: &super::store::TowerRow, off: &Value) -> Result<Option<Value>, Error> {
+	fn tower_offboard_one(&mut self, row: &super::store::TowerRow, off: &Value, fees: &mut PassFees) -> Result<Option<Value>, Error> {
 		if !matches!(row.state.as_str(), "held" | "brought" | "gone") {
 			return Ok(None);
 		}
@@ -1473,7 +1725,7 @@ impl Wallet {
 		let mut path = vec![];
 		Self::path_outputs(&coin, &mut path);
 		let at = self.chain.locate(&path)?;
-		self.tower_bring(row, &coin, &Here { outputs: path, at }, "the preimage of the offboard it was given up for has not come")
+		self.tower_bring(row, &coin, &Here { outputs: path, at }, "the preimage of the offboard it was given up for has not come", fees)
 	}
 
 	/// Whether an output `record` descends from (a batch output or a board,
@@ -1691,7 +1943,7 @@ impl Wallet {
 	/// and said. Acting is bringing the leaf's path on the chain, as for any
 	/// coin, and once the leaf is in a block, broadcasting the cheapest
 	/// ending the node takes, its time locks permitting.
-	fn tower_lock_one(&mut self, row: &super::store::TowerRow, lk: &mut Value) -> Result<Option<Value>, Error> {
+	fn tower_lock_one(&mut self, row: &super::store::TowerRow, lk: &mut Value, fees: &mut PassFees) -> Result<Option<Value>, Error> {
 		let payee = lk["role"] == "payee";
 		let hash = lk["payment_hash"].as_str().unwrap_or("").to_string();
 		let role = lk["role"].clone();
@@ -1767,22 +2019,19 @@ impl Wallet {
 			if here.at.iter().all(Option::is_none) {
 				return say(self, "gone", "nothing of its path is unspent on the chain: the lock was ended, or a sweep took it".into(), None);
 			}
-			// The path, from the lowest output the chain holds unspent.
-			let mut payer = Payer::new(None);
-			payer.moved = Some(coin.asset);
-			let mut built = vec![];
-			let at = self.bring(&coin, &mut payer, &mut built, &here)?;
-			let mut steps = vec![];
-			for u in &built {
-				let txid = self.chain.broadcast(&u.tx)?;
-				steps.push(json!({"txid": txid.to_string(), "vsize": u.tx.vsize()}));
-			}
+			// The path, from the lowest output the chain holds unspent, as far
+			// as the watchtower's own coins pay for it.
+			let b = self.tower_path(row, &coin, &here, fees)?;
 			let mut all: Vec<Value> = serde_json::from_str::<Value>(&row.txs).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-			all.extend(steps);
-			let note = if !seen.is_empty() {
-				format!("a sender up its lineage took an earlier coin on the chain ({}): its path broadcast, its leaf at {}", seen.join("; "), at)
+			all.extend(b.steps.iter().cloned());
+			let why = if !seen.is_empty() {
+				format!("a sender up its lineage took an earlier coin on the chain ({})", seen.join("; "))
 			} else {
-				format!("the lock is due ({}): its path broadcast, its leaf at {}", if payee { "its home date, the preimage known" } else { "its timeout passed, the lock open" }, at)
+				format!("the lock is due ({})", if payee { "its home date, the preimage known" } else { "its timeout passed, the lock open" })
+			};
+			let note = match (&b.leaf, &b.held) {
+				(Some(at), _) => format!("{}: its path broadcast, its leaf at {}", why, at),
+				(None, held) => format!("{}: {} step(s) of its path broadcast; {}", why, b.steps.len(), held.as_deref().unwrap_or("")),
 			};
 			return say(self, "brought", note, Some(&Value::Array(all).to_string()));
 		};
@@ -1820,28 +2069,38 @@ impl Wallet {
 				Err(e) => why = e.to_string(),
 			}
 		}
+		// The fee coin of an ending is held to what is left for the deposit
+		// and the pass, as a step of its path is.
+		let before = self.tower_coin_fees(row)?;
+		let mut payer = fees.payer(before, coin.asset);
 		if chosen.is_none() {
 			if let Some((out, sig)) = endings.last() {
-				let mut payer = Payer::new(None);
-				payer.moved = Some(coin.asset);
 				match self.with_fee(&mut payer, &|f| build(*out, sig, f)) {
 					Ok(u) => chosen = Some(u),
+					Err(_) if payer.over_ceiling() => why = format!("{}; with a fee coin of its own: {}", why, fees.held(before, 0)),
 					Err(e) => why = format!("{}; with a fee coin of its own: {}", why, e),
 				}
 			}
 		}
 		if let Some(u) = chosen {
 			let tx = u.tx;
+			let expected_txid = tx.txid();
+			let (mut step, worth) = Self::tower_step(&tx, &expected_txid, &payer);
+			let prev = self.tower_charge_before_broadcast(row, worth, fees)?;
 			match self.chain.broadcast(&tx) {
 				Ok(txid) => {
 					lk["ending"] = json!(txid.to_string());
 					self.store.tower_set_lock(&row.id, &lk.to_string())?;
 					let mut all: Vec<Value> = serde_json::from_str::<Value>(&row.txs).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
-					all.push(json!({"txid": txid.to_string(), "vsize": tx.vsize(), "ending": if payee { "CLAIM" } else { "REFUND" }}));
+					step["ending"] = json!(if payee { "CLAIM" } else { "REFUND" });
+					all.push(step);
 					return say(self, "ending", format!("its {} {} is broadcast", if payee { "CLAIM" } else { "REFUND" }, txid),
 						Some(&Value::Array(all).to_string()));
 				},
-				Err(e) => why = e.to_string(),
+				Err(e) => {
+					self.tower_uncharge_if_absent(row, &expected_txid, prev, worth, fees);
+					why = e.to_string();
+				},
 			}
 		}
 		say(self, "on_chain", format!("its leaf is on the chain at {}; its ending waits: {}", at, why), None)
@@ -1912,6 +2171,59 @@ impl Wallet {
 pub(crate) mod tests {
 	use super::*;
 	use elements::hashes::Hash as _;
+
+	/// [`coin_fees_of`], for the tests of other modules.
+	pub(crate) fn coin_fees(txs: &str) -> u64 {
+		coin_fees_of(txs)
+	}
+
+	/// What a deposit's broadcasts say it cost the watchtower's coins is the
+	/// worth of the steps a coin of its paid for, and of no step its own
+	/// reserve paid; what a pass may still pay for a deposit is what its own
+	/// ceiling leaves, or the pass's, the less of the two, and the refusal
+	/// names that one.
+	#[test]
+	fn a_passes_fees_are_held_to_the_deposits_ceiling_and_the_passes() {
+		let txs = json!([
+			{"txid": "a", "vsize": 300, "fee": [{"asset": "x", "amount": "1000"}], "paid_by": "its own reserve"},
+			{"txid": "b", "vsize": 400, "fee": [{"asset": "y", "amount": "501"}], "paid_by": "a coin of the watchtower's", "fee_value": "700"},
+			// A reserve's fee is never counted, whatever is noted beside it.
+			{"txid": "c", "vsize": 300, "fee": [], "paid_by": "its own reserve", "fee_value": "9999"},
+			{"txid": "d", "vsize": 400, "fee": [], "paid_by": "a coin of the watchtower's", "fee_value": "300"},
+			// Noted before the watchtower kept what a fee was worth.
+			{"txid": "e", "vsize": 400, "paid_by": "a coin of the watchtower's"},
+			{"txid": "f", "vsize": 250, "ending": "CLAIM"},
+		]);
+		let spent = coin_fees_of(&txs.to_string());
+		assert_eq!(spent, 1_000);
+		assert_eq!((coin_fees_of("[]"), coin_fees_of(""), coin_fees_of("{}")), (0, 0, 0));
+
+		let mut fees = PassFees::new(1_500, 10_000);
+		assert_eq!((fees.left_for(spent), fees.left_for(0)), (500, 1_500));
+		let payer = fees.payer(spent, AssetId::from_slice(&[1; 32]).unwrap());
+		assert_eq!(payer.ceiling.as_ref().map(|c| (c.left, c.refused)), Some((500, false)));
+		assert!(!payer.over_ceiling());
+		let said = fees.held(spent, 0);
+		assert!(said.contains("have paid 1000 for this deposit, of the 1500 ") && said.contains("for one deposit at most"), "{}", said);
+		// What this pass paid for the deposit counts for it, and against the
+		// pass: 300 now, of the 500 the deposit had left.
+		fees.pay(300);
+		assert_eq!((fees.left, fees.left_for(spent + 300), fees.left_for(0)), (9_700, 200, 1_500));
+		let said = fees.held(spent, 300);
+		assert!(said.contains("have paid 1300 for this deposit, of the 1500 "), "{}", said);
+		// The pass nearly spent: it is what leaves less, for either deposit.
+		fees.pay(9_500);
+		assert_eq!((fees.left_for(spent), fees.left_for(0)), (200, 200));
+		let said = fees.held(spent, 0);
+		assert!(said.contains("too little is left of the 10000 ") && said.contains("waits for the next pass"), "{}", said);
+		fees.pay(u64::MAX);
+		assert_eq!(fees.left_for(0), 0);
+		// A deposit past its ceiling has nothing left, and a ceiling of
+		// nothing leaves nothing.
+		assert_eq!(PassFees::new(999, 10_000).left_for(spent), 0);
+		assert_eq!((PassFees::new(0, 10_000).left_for(0), PassFees::new(1_500, 0).left_for(0)), (0, 0));
+		assert!(Payer::new(None).ceiling.is_none(), "a wallet's own exits are held to none");
+	}
 
 	/// A watchtower on a local port that counts its requests by call. With
 	/// `many`, it answers the many-item calls, each item `ok` but one whose

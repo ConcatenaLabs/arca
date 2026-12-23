@@ -36,8 +36,10 @@ every command as written, with these choices:
   serving (`signer_replaced`) if it finds one under it while it runs.
 - **The record's storage writable.** The signer writes two files beside its
   record, `<record>.acknowledged` and `<record>.keepers-seen`, and releases
-  nothing it cannot write there. Keep the record on a directory the signer
-  can create files in, on the same durable storage as the record.
+  nothing it cannot write there; and a third, `<record>.channel-states`,
+  with the first state of a channel it signs, without which it signs none.
+  Keep the record on a directory the signer can create files in, on the
+  same durable storage as the record.
 - **Every key backed up offline.** The operator key and each keeper's key,
   each on offline media kept apart from the machine that uses it. A key
   file lost without a backup cannot be replaced: the record names the
@@ -116,9 +118,9 @@ paid twice.
   for any other reason. The keepers find two signers on copies of one record
   out: one of them stops, or both, and a stopped signer ends the operator.
 - **Never edit, replace or restore the signer's record, or a file beside
-  it**: `<record>.acknowledged`, `<record>.keepers-seen` and
-  `<record>.stopped`. They are the signer's memory of what it signed and of
-  what its keepers hold.
+  it**: `<record>.acknowledged`, `<record>.keepers-seen`,
+  `<record>.channel-states` and `<record>.stopped`. They are the signer's
+  memory of what it signed and of what its keepers hold.
 - **Never clear a stop to resume service.** A signer that stopped on a
   proof of a rollback (`<record>.stopped`) has shown that its record went
   back. That operator is finished: its holders take their coins home, and
@@ -165,9 +167,10 @@ transactions the operator broadcasts, and watch that they confirm.
   archived WAL segment to the end.
 - **The record and the files beside it** live on durable storage of their
   own, storage that loses no write (a mirror), and are never restored from
-  a copy. A compaction moves the new record and its two side files,
-  `<new file>.acknowledged` and `<new file>.keepers-seen`, into the old
-  ones' places together
+  a copy. A compaction moves the new record and its side files,
+  `<new file>.acknowledged`, `<new file>.keepers-seen` and, where the
+  signer signed states of channels, `<new file>.channel-states`, into the
+  old ones' places together
   ([The signer](../server/README.md#the-signer)). The signer refuses to
   start on a record noted acknowledged whose `<record>.keepers-seen` is
   missing: put the file back from where it lies.
