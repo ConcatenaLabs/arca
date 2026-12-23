@@ -51,7 +51,6 @@ async fn start() -> Running {
 	let x = r.x;
 	r.fund_wallet_in(x, 50_000_000).await;
 	r.fund_wallet_in(x, 50_000_000).await;
-	r.fund_wallet_in(x, 50_000_000).await;
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
@@ -247,7 +246,6 @@ async fn a_struck_coin_runs_alone_and_its_strike_ends_when_it_answers() {
 	// C gives its coin up again, waits, and runs alone, answering this time.
 	let idc2 = submit(&r, &c, &keypair("C 2"), VALUE);
 	// Two rounds held at once take two coins of the operator's wallet.
-	r.fund_wallet_in(x, 50_000_000).await;
 	r.fund_wallet_in(x, 50_000_000).await;
 	r.fund_wallet_in(x, 50_000_000).await;
 	advance_mtp(&r, 700).await;
@@ -499,7 +497,6 @@ async fn a_strike_falls_on_the_droppers_coins_and_never_on_its_payers_change() {
 	assert!(until.saturating_sub(now) > 700, "the wait doubled from M's two strikes");
 	r.fund_wallet_in(x, 50_000_000).await;
 	r.fund_wallet_in(x, 50_000_000).await;
-	r.fund_wallet_in(x, 50_000_000).await;
 	advance_mtp(&r, until.saturating_sub(now) + 1).await;
 	r.bury().await;
 	r.synced().await;
@@ -563,6 +560,11 @@ async fn one_holder_with_three_coins_holds_an_honest_refresh_back_two_windows_at
 			idn = Some(submit(&r, &n, &keypair("N new"), VALUE));
 		}
 	}
+	// Confirm the second dropped round's kill spend so its outputs are
+	// spendable as ties for both isolated rounds built side by side.
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
 	// A and B2 answered in two dropped rounds in a row: each runs alone, in
 	// rounds built side by side, and N, fresh, in a round of its own kind.
 	let (built, failed) = r.server.rounds.run_rounds().await.unwrap();
