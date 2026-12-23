@@ -94,7 +94,8 @@ use elements::secp256k1_zkp::XOnlyPublicKey;
 use elements::{AssetId, Txid};
 use serde_json::{json, Value};
 
-use arca_covenant::{connector_asset, Batch, CoinRecord, Forfeit, LeafId, MedianTime, RelativeTime, Template, TransferPlan, ValidCoin, ValidOrigin};
+use arca_covenant::spend::Pair;
+use arca_covenant::{connector_asset, Batch, CoinRecord, CoinTerms, Forfeit, LeafId, MedianTime, RelativeTime, Template, TransferPlan, ValidCoin, ValidOrigin};
 
 use super::chain::{hex, unhex, unhex32};
 use super::client::{participation_id, Wanted, LEAF_DATA_PAGES, LEAF_PAGE};
@@ -115,14 +116,22 @@ pub(crate) const RESTORED_NOTE: &str = "the wallet was restored from its mnemoni
 
 /// What a restore says of the history it leaves to `sync`.
 pub(crate) const HISTORY_NOTE: &str = "the coins the server serves as given up for good (a transfer the operator co-signed, a \
-	participation it released) are checked a few at a time by each sync after the restore, with every check a restore makes, until \
-	left is 0: they make the wallet's history, and none is counted until it is checked. A coin the server serves as unspent that one of \
-	the records it serves names as spent waits with them";
+	participation it released), each with its owner's own signatures of how, are checked a few at a time by each sync after the \
+	restore, with every check a restore makes, until left is 0: they make the wallet's history, none is counted until it is \
+	checked, and sync is due until none is left. A coin the server serves as unspent that one of the records it serves names as \
+	spent, under the pair that spends it, waits with them. A coin served as given up without such signatures is checked at once";
 
 /// What a restore says of the watchtowers' deposits it leaves owed.
 pub(crate) const DEPOSITS_NOTE: &str = "the coins restored are deposited with the watchtowers right after the restore returns (the \
 	command deposits, which the program runs at once); until they are, a coin rests on this wallet alone to answer anything published \
 	on the chain against it, and every sync makes them first while they are owed";
+
+/// Why a restore takes no part in a participation the server serves as
+/// under way without a forfeit of the coin's owner for its round.
+pub(crate) const STALE_PARTICIPATION_NOTE: &str = "a participation is taken up after a restore only on a forfeit its owner signed \
+	for its round, or on its new leaves held from a final round: its owner's attestation alone may be of one voided long ago, \
+	served again. The coin stays given up to it at the operator until the operator voids it or it expires, or withdraw_participation \
+	takes it back while the operator holds it pending, and goes home at its date if neither comes first";
 
 /// What a restore says of the channel leaves it holds.
 pub(crate) const CHANNELS_NOTE: &str = "a channel leaf restored from the mnemonic stands as the operator serves it: each state of it \
@@ -160,6 +169,46 @@ fn auth_time(first: u32, now: MedianTime) -> Result<MedianTime, String> {
 struct Taken {
 	entry: Value,
 	coin: ValidCoin,
+}
+
+/// A participation as the server serves it, its id recomputed from every
+/// part of it ([`Wallet::served_participation`]).
+struct ServedParticipation {
+	/// The id the server names.
+	pid: String,
+	/// The id its parts make.
+	computed: [u8; 32],
+	inputs: Vec<LeafId>,
+	/// Each leaf it wants: its owner nonce and key, asset and value.
+	nonces: Vec<([u8; 32], XOnlyPublicKey, AssetId, u64)>,
+	/// What the wallet keeps of each output it wants, in order.
+	wanted_json: Vec<Value>,
+}
+
+/// Whether `f`, a forfeit the server serves of the coin of `leaf` (its
+/// asset and value, its id), is its owner's: the owner's half over the
+/// forfeit the coin and the forfeit's own terms (its round and connector,
+/// unlock hash, refund delay and margin) build.
+fn forfeit_by_owner(leaf: &arca_covenant::LeafPolicy, asset: AssetId, value: u64, coin_id: LeafId, f: &Value) -> bool {
+	let (Ok(rtx), Ok(unlock)) = (Txid::from_str(f["round_txid"].as_str().unwrap_or("")), unhex32(f["unlock_hash"].as_str().unwrap_or("")))
+	else { return false };
+	let vout = f["connector_vout"].as_u64().unwrap_or(0) as u32;
+	let Ok(refund) = RelativeTime::from_units(f["refund_delay_units"].as_u64().unwrap_or(0) as u16) else { return false };
+	let margin = amount(&f["margin"], "a forfeit's margin").unwrap_or(0);
+	Forfeit::new(*leaf, (asset, value), coin_id, unlock, connector_asset(rtx, vout), refund, margin).ok()
+		.zip(signature(&f["owner_sig"]))
+		.is_some_and(|(ff, s)| arca_covenant::sign::verify_digest(&s, &ff.message().digest, &leaf.owner))
+}
+
+/// A restore's split of the coins served (`entries`) into those it checks at
+/// once and its history ([`Wallet::split_history`]), held to
+/// [`HISTORY_MOST`]: past it, every coin served is checked at once, and the
+/// number the history would have held is said.
+fn history_at_most(entries: &[Value], split: (Vec<Value>, Vec<Value>)) -> (Vec<Value>, Vec<Value>, Option<usize>) {
+	match split {
+		(_, later) if later.len() > HISTORY_MOST => (entries.to_vec(), vec![], Some(later.len())),
+		(now, later) => (now, later, None),
+	}
 }
 
 /// Why a served coin could not be restored: passing (the chain, node,
@@ -328,6 +377,14 @@ pub(crate) const WAITING_SINCE: &str = "waiting_since";
 /// The most coins of a restore's history one step checks
 /// ([`Wallet::restore_history`]).
 pub const HISTORY_STEP: usize = 20;
+
+/// The most coins a restore leaves to its history
+/// ([`Wallet::restore_history`]): a restore served more coins given up for
+/// good, each with its owner's signatures of how, checks every coin before
+/// it returns, as a restore at once does. The history is drained at every
+/// sync ([`Wallet::sync_schedule`] holds `sync` due while any is left), so
+/// it stays short enough to pass long before any coin's exit date.
+pub const HISTORY_MOST: usize = 5_000;
 
 /// How long a slice of a restore's history `sync` runs, at most, past the
 /// coin it was checking when the time ran out (milliseconds,
@@ -964,7 +1021,12 @@ impl Wallet {
 		// whole restore, whichever coin it comes with.
 		self.keepers_acknowledged(&info, &entries)?;
 		self.no_foreign_acks(&info, &entries)?;
-		let (now_entries, history) = if at_once { (entries.clone(), vec![]) } else { self.split_history(&entries)? };
+		// At most HISTORY_MOST coins are left to the history: past that, every
+		// coin served is checked before the restore returns, as at once.
+		let (now_entries, history, over) = match at_once {
+			true => (entries.clone(), vec![], None),
+			false => history_at_most(&entries, self.split_history(&entries)?),
+		};
 		self.keep_history(&history)?;
 		let TakenServed { mut restored, not_recovered, mut notes, given_elsewhere: _, misses: _, batch_stubs: _, .. } =
 			self.take_served(&info, &now_entries, &served_receives, false, Some(&mut steps))?;
@@ -1039,9 +1101,14 @@ impl Wallet {
 		let sync = self.sync_with(true, at_once, false, None)?;
 		steps.lap(self, "sync");
 		let left = self.history_left()?;
+		let mut history = json!({"left": left, "loading": left > 0, "note": self.spelling.say(HISTORY_NOTE)});
+		if let Some(n) = over {
+			history["checked_at_once"] = json!(n);
+			history["most"] = json!(HISTORY_MOST);
+		}
 		let mut out = json!({
 			"served": entries.len(), "restored": restored, "not_recovered": not_recovered, "notes": notes, "mailbox": mailbox_read,
-			"plans": plans, "history": {"left": left, "loading": left > 0, "note": self.spelling.say(HISTORY_NOTE)},
+			"plans": plans, "history": history,
 			"requests": {"lapses_at": until.max(held_until), "note": self.spelling.say(RESTORED_NOTE)},
 			"sync": sync,
 		});
@@ -3250,32 +3317,122 @@ impl Wallet {
 
 	/// Whether the server serves coin `e` as given up for good: in a
 	/// transfer the operator co-signed, or in a participation it released.
-	/// Its word decides only when the coin is checked, never whether: the
-	/// coin is checked with every other check later
-	/// ([`Self::restore_history`]).
+	/// Its word alone defers no coin to the history: its owner's signatures
+	/// of how must check first ([`Self::given_up_by_owner`]), and the coin is
+	/// checked with every other check later ([`Self::restore_history`]).
 	fn given_for_good(e: &Value) -> bool {
 		e["given"].as_array().into_iter().flatten()
 			.any(|g| g["transfer"]["state"] == "signed" || g["participation"]["state"] == "released")
 	}
 
+	/// Whether the server's word that coin `e` was given up for good is
+	/// backed by its owner's own signatures, checked over the coin's terms
+	/// read from its record alone (`terms`, [`CoinRecord::terms`]) before
+	/// anything of it is read from the chain: a transfer served as co-signed
+	/// whose checkpoint pair, the owner's half and the operator's, spends the
+	/// coin into its checkpoint; or a participation served as released whose
+	/// id its served parts make and which names the coin, with the owner's
+	/// attestation over that id and the owner's forfeit of the coin for its
+	/// current round. The server's word alone, or a signature that does not
+	/// check, is no evidence.
+	fn given_up_by_owner(&self, e: &Value, terms: &CoinTerms) -> bool {
+		e["given"].as_array().into_iter().flatten().any(|g| {
+			if let Some(t) = g.get("transfer") {
+				if t["state"] != "signed" {
+					return false;
+				}
+				let cpv = amount(&t["checkpoint_value"], "a checkpoint value").unwrap_or(0);
+				let (Some(owner), Some(operator)) = (signature(&t["checkpoint_sig"]), signature(&t["checkpoint_operator_sig"])) else {
+					return false;
+				};
+				let pair = Pair { operator, owner };
+				return [false, true].into_iter().any(|exit| terms.checks_checkpoint(None, exit && terms.exit_allowed(), cpv, &pair));
+			}
+			let p = &g["participation"];
+			self.attested_release(p, &terms.leaf.owner, &terms.id).is_some_and(|unlock| p["forfeits"].as_array().into_iter().flatten()
+				.any(|f| unhex32(f["unlock_hash"].as_str().unwrap_or("")).ok() == Some(unlock)
+					&& forfeit_by_owner(&terms.leaf, terms.asset, terms.value, terms.id, f)))
+		})
+	}
+
+	/// [`Self::given_up_by_owner`] for coin `e` served without its record,
+	/// which its step recovers from the published tree: the owner key and
+	/// nonce served with it are the mnemonic's, and a participation served
+	/// as released names it, its id made by its parts and attested by that
+	/// key, with a forfeit for its current round. The forfeit's signature is
+	/// checked over the coin's terms at the coin's step, once the tree gives
+	/// them.
+	fn given_up_unrecorded(&self, e: &Value) -> bool {
+		let owner = unhex(e["owner"].as_str().unwrap_or("")).ok().and_then(|b| XOnlyPublicKey::from_slice(&b).ok());
+		let (Some(owner), Ok(nonce), Ok(leaf)) = (owner, unhex32(e["owner_nonce"].as_str().unwrap_or("")),
+			LeafId::from_str(e["leaf_id"].as_str().unwrap_or(""))) else { return false };
+		if self.keys.leaf_xonly(&nonce).ok() != Some(owner) {
+			return false;
+		}
+		e["given"].as_array().into_iter().flatten().any(|g| {
+			let p = &g["participation"];
+			self.attested_release(p, &owner, &leaf).is_some_and(|unlock| p["forfeits"].as_array().into_iter().flatten()
+				.any(|f| unhex32(f["unlock_hash"].as_str().unwrap_or("")).ok() == Some(unlock)))
+		})
+	}
+
+	/// The current unlock hash of `p`, a participation served as released,
+	/// when its id is the one its served parts make, it names coin `leaf`
+	/// among its inputs, and `owner`'s attestation over that id verifies.
+	fn attested_release(&self, p: &Value, owner: &XOnlyPublicKey, leaf: &LeafId) -> Option<[u8; 32]> {
+		if p["state"] != "released" {
+			return None;
+		}
+		let sp = self.served_participation(p).ok()?;
+		let unlock = unhex32(p["unlock_hash"].as_str().unwrap_or("")).ok()?;
+		(hex(&sp.computed).eq_ignore_ascii_case(&sp.pid) && sp.inputs.contains(leaf)
+			&& signature(&p["attestation"]).is_some_and(|a| arca_covenant::sign::verify_digest(&a, &sp.computed, owner)))
+			.then_some(unlock)
+	}
+
 	/// The coins served (`entries`) split in two: those a restore checks at
-	/// once, and its history, checked a step at each `sync` after. The
-	/// history is every coin the server serves as given up for good, and
-	/// every coin a record it serves names as an input of a transfer (by
-	/// the owner key and nonce of the input, which the wallet's keys use
-	/// once; the coin's own record aside), whatever the server says of it:
-	/// a coin that may be spent is counted only once the records that may
-	/// spend it are checked. A leaf received over Lightning is checked at
-	/// once whatever is served of it: its claim decides where it stands.
+	/// once, and its history, checked a step at each `sync` after. A coin
+	/// goes to the history only on evidence its owner signed, checked first,
+	/// over the coin's terms its record names and with no read of the chain:
+	/// a coin the server serves as given up for good with its owner's own
+	/// signatures of how ([`Self::given_up_by_owner`]); and a coin a
+	/// transfer record served names as an input with the pair that spends
+	/// that very coin into its checkpoint (by the owner key and nonce of the
+	/// input, which the wallet's keys use once, and the coin's terms; the
+	/// coin's own record aside): a coin that may be spent is counted only
+	/// once the records that may spend it are checked. Either is evidence
+	/// only for a record whose owner key is the one the mnemonic derives from
+	/// its nonce; for a coin served without its record, which its step
+	/// recovers from the published tree, the owner key and nonce served with
+	/// it are, and its owner's attestation of a released participation that
+	/// names it, the forfeit being checked at its step
+	/// ([`Self::given_up_unrecorded`]). Any other coin is checked at once,
+	/// whatever the server says of it, so no word of the server's and no
+	/// record it makes up holds a live coin back from the balance, its exit
+	/// and its deposits; and with it the leaves the participation the server
+	/// says it was given up to made, so the coin is not counted beside them.
+	/// A leaf received over Lightning is checked at once whatever is served
+	/// of it: its claim decides where it stands.
 	fn split_history(&self, entries: &[Value]) -> Result<(Vec<Value>, Vec<Value>), Error> {
 		let record = |e: &Value| unhex(e["record"].as_str().unwrap_or("")).ok().filter(|b| !b.is_empty())
 			.and_then(|b| CoinRecord::from_bytes(&b).ok());
-		// Each input key named, with the coins whose records name it.
-		let mut named: BTreeMap<[u8; 32], BTreeSet<String>> = BTreeMap::new();
+		// Whether a record is the wallet's own: its owner key the one the
+		// mnemonic derives from its nonce.
+		let own = |r: &CoinRecord| {
+			let (key, nonce) = owner_of(r);
+			self.keys.leaf_xonly(&nonce).is_ok_and(|k| k == key)
+		};
+		// Each input a transfer record served spends into its checkpoint
+		// with a pair that checks, by the input's owner nonce: the coins whose
+		// records name it, each with the id of the coin it spends.
+		let mut named: BTreeMap<[u8; 32], BTreeSet<(String, LeafId)>> = BTreeMap::new();
 		for e in entries {
-			if let Some(r @ CoinRecord::Transfer(_)) = record(e) {
-				for p in r.parents() {
-					named.entry(owner_of(p).1).or_default().insert(e["leaf_id"].as_str().unwrap_or("").to_string());
+			if let Some(CoinRecord::Transfer(t)) = record(e) {
+				for i in &t.inputs {
+					let Ok(it) = i.coin.terms() else { continue };
+					if own(&i.coin) && it.checks_checkpoint(i.lock, i.exit, i.checkpoint_value, &i.checkpoint) {
+						named.entry(owner_of(&i.coin).1).or_default().insert((e["leaf_id"].as_str().unwrap_or("").to_string(), it.id));
+					}
 				}
 			}
 		}
@@ -3287,14 +3444,50 @@ impl Wallet {
 		// given up ([`Self::settle_held_history`]), never left counted.
 		for e in entries {
 			let id = e["leaf_id"].as_str().unwrap_or("");
-			let by: BTreeSet<String> = record(e).and_then(|r| named.get(&owner_of(&r).1).cloned()).unwrap_or_default()
-				.into_iter().filter(|b| b != id).collect();
-			if !record(e).as_ref().is_some_and(Self::received_htlc) && (Self::given_for_good(e) || !by.is_empty()) {
+			let r = record(e).filter(|r| own(r));
+			let terms = r.as_ref().and_then(|r| r.terms().ok());
+			let by: BTreeSet<String> = match (&r, &terms) {
+				(Some(r), Some(t)) => named.get(&owner_of(r).1).into_iter().flatten()
+					.filter(|(b, spent)| b != id && *spent == t.id).map(|(b, _)| b.clone()).collect(),
+				_ => BTreeSet::new(),
+			};
+			// A coin served without its record is recovered at its step from the
+			// published tree: what can be checked of it before is.
+			let unrecorded = e["record"].as_str().unwrap_or("").is_empty();
+			let given = Self::given_for_good(e) && match &terms {
+				Some(t) => self.given_up_by_owner(e, t),
+				None => unrecorded && self.given_up_unrecorded(e),
+			};
+			if !r.as_ref().is_some_and(Self::received_htlc) && (given || !by.is_empty()) {
 				namers.insert(id.to_string(), by);
 				later.push(e.clone());
 			} else {
 				now.push(e.clone());
 			}
+		}
+		// A coin taken at once that the server serves as given up to a
+		// participation is judged beside the leaves that participation made
+		// (by their owner nonces), and those beside theirs, as a restore that
+		// takes everything at once judges it: held with them, the
+		// participation completes from them, signing nothing, and the coin is
+		// counted no more; left to the history, they would leave the coin
+		// counted beside the leaf it was given up for until their step.
+		let nonce_of = |e: &Value| match record(e) {
+			Some(r) => Some(owner_of(&r).1),
+			None => unhex32(e["owner_nonce"].as_str().unwrap_or("")).ok(),
+		};
+		let mut frontier: Vec<Value> = now.clone();
+		while !frontier.is_empty() && !later.is_empty() {
+			let made: BTreeSet<[u8; 32]> = frontier.iter().flat_map(|e| e["given"].as_array().cloned().unwrap_or_default())
+				.flat_map(|g| g["participation"]["outputs"].as_array().cloned().unwrap_or_default())
+				.filter_map(|o| unhex32(o["leaf"]["owner_nonce"].as_str().unwrap_or("")).ok()).collect();
+			let (more, kept): (Vec<Value>, Vec<Value>) = later.into_iter().partition(|e| nonce_of(e).is_some_and(|n| made.contains(&n)));
+			later = kept;
+			for e in &more {
+				namers.remove(e["leaf_id"].as_str().unwrap_or(""));
+			}
+			now.extend(more.iter().cloned());
+			frontier = more;
 		}
 		// A coin of the history that a record taken at once names as an input
 		// (a transfer's, a fill's) is taken at once with it: a coin is judged
@@ -4514,11 +4707,13 @@ impl Wallet {
 		Ok(notes)
 	}
 
-	/// One participation coin `id` was given up to, as served (`p`): its id
-	/// recomputed from its parts, the coin's attestation over it, and each
-	/// forfeit of the coin checked as its owner's; then the participation
-	/// kept as the wallet kept it, and the coin's state set from it.
-	fn restore_participation(&mut self, id: &str, coin: &ValidCoin, p: &Value, _now: MedianTime) -> Result<Option<Value>, String> {
+	/// Participation `p` as the server serves it, its id recomputed from
+	/// every part of it: its inputs, the outputs it wants (a leaf by its
+	/// owner, nonce, asset, value, template, exit delay, order, landing and
+	/// channel; an offboard by its destination), its fees, its date and, for
+	/// a take, its order. `Err` for a part the wallet cannot read, or a leaf
+	/// landing at another key than the wallet's.
+	fn served_participation(&self, p: &Value) -> Result<ServedParticipation, String> {
 		let pid = p["participation_id"].as_str().unwrap_or("").to_string();
 		let mut inputs = vec![];
 		for i in p["inputs"].as_array().cloned().unwrap_or_default() {
@@ -4615,6 +4810,16 @@ impl Wallet {
 				}.id(&self.genesis, &self.operator)
 			},
 		};
+		Ok(ServedParticipation { pid, computed, inputs, nonces, wanted_json })
+	}
+
+	/// One participation coin `id` was given up to, as served (`p`): its id
+	/// recomputed from its parts, the coin's attestation over it, and each
+	/// forfeit of the coin checked as its owner's; then the participation
+	/// kept as the wallet kept it, and the coin's state set from it.
+	fn restore_participation(&mut self, id: &str, coin: &ValidCoin, p: &Value, _now: MedianTime) -> Result<Option<Value>, String> {
+		let ServedParticipation { pid, computed, inputs, nonces, wanted_json } = self.served_participation(p)?;
+		let fill = p.get("fill").filter(|f| f.is_object());
 		if hex(&computed) != pid {
 			return Err(format!("the server names participation {}, and the parts it serves make {}: the wallet takes coin {} as not given \
 				up to it", pid, hex(&computed), id));
@@ -4631,10 +4836,7 @@ impl Wallet {
 			let vout = f["connector_vout"].as_u64().unwrap_or(0) as u32;
 			let units = f["refund_delay_units"].as_u64().unwrap_or(0) as u16;
 			let margin = amount(&f["margin"], "a forfeit's margin").unwrap_or(0);
-			let Ok(refund) = RelativeTime::from_units(units) else { continue };
-			let ok = Forfeit::new(coin.leaf, (coin.asset, coin.value), coin.id, unlock, connector_asset(rtx, vout), refund, margin).ok()
-				.zip(signature(&f["owner_sig"])).is_some_and(|(ff, s)| arca_covenant::sign::verify_digest(&s, &ff.message().digest, &coin.leaf.owner));
-			if !ok {
+			if !forfeit_by_owner(&coin.leaf, coin.asset, coin.value, coin.id, &f) {
 				continue;
 			}
 			let from_height = self.chain.tx_block(&rtx).ok().flatten().map_or(0, |(_, h)| h).saturating_sub(100);
@@ -4691,6 +4893,10 @@ impl Wallet {
 				return Ok(Err(format!("participation {} is {} at the server: not a state the wallet follows", pid, state)));
 			}
 			let held = s.participations()?.into_iter().any(|q| q.0 == pid);
+			// A participation this store made itself (not one a restore or a
+			// catch-up took from the server): its own state stands.
+			let made_here = s.participation(&pid)?
+				.is_some_and(|q| serde_json::from_str::<Value>(&q.1).map_or(true, |b| b["restored"] != json!(true)));
 			if !held {
 				s.put_participation(&pid, &body.to_string(), &serde_json::to_string(&given).expect("strings"), &Value::Array(wanted_json).to_string())?;
 				// The nonces of the leaves it wants, under the wallet's keys,
@@ -4766,6 +4972,25 @@ impl Wallet {
 				}
 			}
 			Ok(Ok(Some(match state {
+				// Served as under way, with no forfeit of the coin's owner for
+				// its current round: the attestation alone names a
+				// participation its owner once asked for, and its id carries
+				// no end, so an old one, long voided while its coins stayed
+				// unspent (a resting order at an old price, an old offboard),
+				// served again would otherwise be completed by `sync`, which
+				// signs its forfeits. It is kept withdrawn: the wallet signs
+				// nothing for it, and the coin stays given up to it at the
+				// operator until the operator voids it or it expires (or
+				// `withdraw_participation` takes it back), or goes home at its
+				// date. A forfeit of the owner's for its round, or its new
+				// leaves held from a final round, take it up again.
+				"pending" | "issued" | "released" if current.is_empty() && !made_here => {
+					s.set_participation(&pid, "withdrawn", None, None)?;
+					let why = format!("participation {} is served as {} with no forfeit of this coin's owner for its round: the wallet takes \
+						no part in it, and signs nothing for it ({})", pid, state, STALE_PARTICIPATION_NOTE);
+					s.set_coin_state(id, "given", &why)?;
+					json!({"leaf_id": id, "participation": pid, "state": "withdrawn", "served": state, "note": why})
+				},
 				"pending" => {
 					s.set_participation(&pid, "pending", None, None)?;
 					s.set_coin_state(id, "given", &format!("participation {}", pid))?;
@@ -5137,8 +5362,11 @@ impl Wallet {
 		not_recovered: &mut Vec<Value>) -> Result<Vec<Value>, Error>
 	{
 		let mut notes = vec![];
+		// A participation a restore keeps withdrawn ([`Self::restore_participation`])
+		// is completed here too, from new leaves held from a final round: that
+		// signs nothing.
 		let candidates: Vec<_> = self.store.participations()?.into_iter()
-			.filter(|p| matches!(p.4.as_str(), "forfeiting" | "issued")
+			.filter(|p| matches!(p.4.as_str(), "forfeiting" | "issued" | "withdrawn")
 				&& serde_json::from_str::<Value>(&p.1).is_ok_and(|b| b["restored"] == json!(true)))
 			.collect();
 		let mut followed = vec![];
@@ -13173,16 +13401,17 @@ pub(crate) mod tests {
 			let (server_url2, forfeit_calls2, decline_calls2) = fx.start_mock_operator(leaves.clone(), false);
 			let mut w2 = test_wallet(&server_url2, &node_url, fx.genesis, fx.op);
 			w2.restore().unwrap();
+			// The coin whose forfeit is withheld is not given up on its owner's
+			// signatures: it is checked at once, and the kept coin alone waits.
 			let hist = w2.history().unwrap();
-			assert_eq!(hist.len(), 2);
-			// Take one coin at a time via take_served + keep_history, simulating 1-coin steps.
+			assert_eq!(ids_of(&hist), vec![kept.clone()], "strip {}: only the coin with its forfeit waits", &strip[..8]);
+			assert!(w2.store.coin(strip).unwrap().is_some(), "strip {}: the stripped coin is checked at once", &strip[..8]);
+			assert_eq!(w2.balance().unwrap()["held"][&asset_str], json!("4000000"), "split step 0 (strip {})", &strip[..8]);
+			// Its step taken as one coin's.
 			let info = w2.server_info().unwrap();
 			w2.take_served(&info, &hist[0..1], &[], false, None).unwrap();
-			w2.keep_history(&hist[1..]).unwrap();
-			assert_eq!(w2.balance().unwrap()["held"][&asset_str], json!("4000000"), "split step 1 (strip {})", &strip[..8]);
-			w2.take_served(&info, &hist[1..2], &[], false, None).unwrap();
 			w2.keep_history(&[]).unwrap();
-			assert_eq!(w2.balance().unwrap()["held"][&asset_str], json!("4000000"), "split step 2 (strip {})", &strip[..8]);
+			assert_eq!(w2.balance().unwrap()["held"][&asset_str], json!("4000000"), "split step 1 (strip {})", &strip[..8]);
 			for _ in 0..3 {
 				w2.sync().unwrap();
 			}
@@ -13284,6 +13513,10 @@ pub(crate) mod tests {
 			let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
 			w.restore().unwrap();
 			assert_eq!(w.balance().unwrap()["held"][&asset_str], json!("4000000"), "initial restore balance (withheld)");
+			// A coin whose forfeit is withheld is not given up on its owner's
+			// signatures: it is checked at once, with the leaf its refresh made
+			// (`l1a` for `b0`, `l2` for `l1a`), and only `b1` and `l1b` wait.
+			assert_eq!(w.history_ids().unwrap(), BTreeSet::from([b1.clone(), l1b.clone()]), "withheld: only the coins with forfeits wait");
 
 			let mut steps = 0usize;
 			while w.history_left().unwrap() > 0 {
@@ -13295,7 +13528,7 @@ pub(crate) mod tests {
 				assert_eq!(bal, json!("4000000"), "forfeits-withheld step {}: balance overcounted ({})", steps, bal);
 				assert!(steps <= 10, "too many steps");
 			}
-			assert_eq!(steps, 5);
+			assert_eq!(steps, 2);
 			assert_eq!(w.store.coin(&b0).unwrap().unwrap().state, super::super::round::HANDED, "b0 without forfeit must be handed");
 			assert_eq!(w.store.coin(&b1).unwrap().unwrap().state, "spent", "b1 with forfeit must be spent");
 			assert_eq!(w.store.coin(&l1a).unwrap().unwrap().state, super::super::round::HANDED, "l1a without forfeit must be handed");
@@ -15966,5 +16199,199 @@ pub(crate) mod tests {
 		assert!(alone.why.contains("another batch"), "{}", alone.why);
 		assert_eq!(count(&calls.lock().unwrap(), "tree"), 2, "in its batch's place, asked alone; then alone");
 		w.read_ahead.borrow_mut().take();
+	}
+
+	/// The ids of `entries`, in order.
+	fn ids_of(entries: &[Value]) -> Vec<String> {
+		entries.iter().map(|e| e["leaf_id"].as_str().unwrap_or("").to_string()).collect()
+	}
+
+	/// A participation served as under way (`pending` or `issued`), or as
+	/// released, with no forfeit of the coin's owner for its round (an old
+	/// one, voided long ago while its coin stayed unspent, served again) is
+	/// kept withdrawn: the wallet signs nothing for it, and `sync` hands over
+	/// no forfeit, whatever the operator says of it. One served with the
+	/// owner's forfeit for its round is taken up, as before; and one this
+	/// store made itself keeps its own state.
+	#[test]
+	fn a_participation_served_without_its_owners_forfeit_is_not_completed() {
+		let _serial = super::super::chain::gap_serial();
+		use std::sync::atomic::Ordering;
+		let fx = RefreshChainFixture::build_two_boards_one_round();
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let b0 = fx.board_ids[0].clone();
+		let pid = fx.statuses.keys().next().unwrap().clone();
+		for (served, status) in [("issued", "issued"), ("pending", "pending"), ("issued", "released"), ("released", "issued")] {
+			let mut fx = fx.clone();
+			fx.statuses.get_mut(&pid).unwrap()["state"] = json!(status);
+			let mut entry = fx.leaf_entries[0].clone();
+			entry["given"][0]["participation"]["state"] = json!(served);
+			entry["given"][0]["participation"]["forfeits"] = json!([]);
+			let (server_url, forfeit_calls, _) = fx.start_mock_operator(vec![entry.clone()], false);
+			let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+			let info = w.server_info().unwrap();
+			w.take_served(&info, &[entry], &[], false, None).unwrap();
+			let part = w.store.participation(&pid).unwrap().unwrap();
+			assert_eq!(part.4, "withdrawn", "served {}: kept withdrawn", served);
+			let coin = w.store.coin(&b0).unwrap().unwrap();
+			assert_eq!(coin.state, "given", "served {}: the coin stays given up to it at the operator", served);
+			assert!(coin.note.contains("signs nothing"), "{}", coin.note);
+			for _ in 0..2 {
+				let out = w.progress_participations().unwrap();
+				assert!(out.iter().all(|o| o["state"] == "withdrawn" || o["participation"] != json!(pid)), "served {}: {:?}", served, out);
+			}
+			assert_eq!(forfeit_calls.load(Ordering::SeqCst), 0, "served {}, status {}: no forfeit handed over", served, status);
+			assert!(w.store.forfeits_of(&b0).unwrap().is_empty(), "served {}, status {}: no forfeit signed", served, status);
+			assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "withdrawn");
+		}
+
+		// Its owner's forfeit for its round served with it: taken up.
+		let mut entry = fx.leaf_entries[0].clone();
+		entry["given"][0]["participation"]["state"] = json!("issued");
+		let (server_url, _, _) = fx.start_mock_operator(vec![entry.clone()], false);
+		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let info = w.server_info().unwrap();
+		w.take_served(&info, &[entry], &[], false, None).unwrap();
+		let taken = w.store.participation(&pid).unwrap().unwrap().4;
+		assert!(matches!(taken.as_str(), "forfeiting" | "released"), "on its owner's forfeit, taken up: {}", taken);
+		let coin = w.store.coin(&b0).unwrap().unwrap().state;
+		assert!(matches!(coin.as_str(), "forfeited" | "spent"), "given up under its owner's forfeit: {}", coin);
+
+		// A participation this store made, served as pending with no forfeit
+		// (none is signed while it is pending): its own state stands.
+		let mut entry = fx.leaf_entries[0].clone();
+		entry["given"][0]["participation"]["state"] = json!("pending");
+		entry["given"][0]["participation"]["forfeits"] = json!([]);
+		let (server_url, _, _) = fx.start_mock_operator(vec![entry.clone()], false);
+		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let info = w.server_info().unwrap();
+		let given = serde_json::to_string(&fx.board_ids).unwrap();
+		w.store.put_participation(&pid, &json!({"inputs": []}).to_string(), &given, "[]").unwrap();
+		w.store.set_participation(&pid, "pending", None, None).unwrap();
+		w.take_served(&info, &[entry], &[], false, None).unwrap();
+		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "pending", "the store's own participation is not withdrawn");
+	}
+
+	/// A coin the server serves as given up for good goes to the history,
+	/// counted nowhere until its step, only on its owner's own signatures of
+	/// how, checked over its record alone: a participation released whose
+	/// id its parts make, with the owner's attestation and the owner's
+	/// forfeit for its round; or a transfer whose checkpoint pair, the
+	/// owner's half and the operator's, spends it. A live coin the server
+	/// calls given up without them (an attestation or a forfeit of another
+	/// key, none, an id its parts do not make, a pair the operator alone
+	/// signed) is checked at once, among however many made-up entries the
+	/// server serves beside it, and so is every coin of another key.
+	#[test]
+	fn a_coin_goes_to_the_history_only_on_its_owners_signatures() {
+		let _serial = super::super::chain::gap_serial();
+		let fx = RefreshChainFixture::build_two_boards_one_round();
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (server_url, _, _) = fx.start_mock_operator(fx.leaf_entries.clone(), false);
+		let w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let other = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x77; 32]).unwrap();
+		let sign = super::super::wallet::sign;
+		let (b0, b1) = (fx.leaf_entries[0].clone(), fx.leaf_entries[1].clone());
+		let (id0, id1) = (fx.board_ids[0].clone(), fx.board_ids[1].clone());
+		let (now, later) = w.split_history(&[b0.clone(), b1.clone()]).unwrap();
+		assert_eq!((ids_of(&now), ids_of(&later)), (vec![], vec![id0.clone(), id1.clone()]), "both given up on their owners' signatures");
+
+		let pid = unhex32(b0["given"][0]["participation"]["participation_id"].as_str().unwrap()).unwrap();
+		// `b0` with its served participation changed by `f`.
+		let changed = |f: &dyn Fn(&mut Value)| {
+			let mut e = b0.clone();
+			f(&mut e["given"][0]["participation"]);
+			e
+		};
+		let mut cases: Vec<(&str, Value)> = vec![
+			("an attestation of another key", changed(&|p| p["attestation"] = json!(hex(sign(&other, &pid).as_ref())))),
+			("no attestation", changed(&|p| p["attestation"] = Value::Null)),
+			("no forfeit", changed(&|p| p["forfeits"] = json!([]))),
+			("a forfeit of another key", changed(&|p| p["forfeits"][0]["owner_sig"] = json!(hex(sign(&other, &[1; 32]).as_ref())))),
+			("a forfeit for another round", changed(&|p| p["forfeits"][0]["unlock_hash"] = json!(hex(&[0x99; 32])))),
+			("an id its parts do not make", changed(&|p| p["fees"] = json!([{"asset": fx.asset.to_string(), "amount": "1"}]))),
+			("not released", changed(&|p| p["state"] = json!("issued"))),
+		];
+
+		// A transfer: the owner's half and the operator's over the move into
+		// its checkpoint.
+		let terms = CoinRecord::from_bytes(&unhex(b0["record"].as_str().unwrap()).unwrap()).unwrap().terms().unwrap();
+		let cpv = terms.value - 1_000;
+		let d = terms.checkpoint_message(None, false, cpv).unwrap().digest;
+		let owner_key = keys.leaf(&[0x10; 32]).unwrap();
+		let transfer = |owner: &Keypair, operator: &Keypair| json!({"transfer": {"transfer_id": hex(&[5; 32]), "state": "signed",
+			"checkpoint_value": cpv.to_string(), "checkpoint_sig": hex(sign(owner, &d).as_ref()),
+			"checkpoint_operator_sig": hex(sign(operator, &d).as_ref())}});
+		let mut signed = b0.clone();
+		signed["given"] = json!([transfer(&owner_key, &fx.op_kp)]);
+		let (now, later) = w.split_history(std::slice::from_ref(&signed)).unwrap();
+		assert_eq!((now.len(), ids_of(&later)), (0, vec![id0.clone()]), "a transfer both signed");
+		let mut e = b0.clone();
+		e["given"] = json!([transfer(&owner_key, &other)]);
+		cases.push(("a transfer the operator did not sign", e));
+		let mut e = b0.clone();
+		e["given"] = json!([transfer(&other, &fx.op_kp)]);
+		cases.push(("a transfer its owner did not sign", e));
+		let mut e = b0.clone();
+		e["given"] = json!([{"transfer": {"transfer_id": hex(&[5; 32]), "state": "signed", "checkpoint_value": cpv.to_string()}}]);
+		cases.push(("a transfer with no signature", e));
+
+		// Made-up entries served beside it: coins of another key, each
+		// served as given up with its signatures all in order for that key.
+		let mut padding = vec![];
+		for i in 0..64u8 {
+			let foreign = Keypair::from_seckey_slice(&Secp256k1::new(), &[i.wrapping_add(100); 32]).unwrap();
+			let board = arca_covenant::BoardRecord {
+				template: Template::Board1, owner: foreign.x_only_public_key().0, owner_nonce: [i; 32], operator_nonce: [i; 32],
+				exit_delay: RelativeTime::from_units(254).unwrap(), asset: fx.asset, value: 1_000_000, chain: fx.chain, operator: fx.op,
+				landing: None,
+			};
+			let mut e = b0.clone();
+			e["leaf_id"] = json!(board.leaf_id().to_string());
+			e["record"] = json!(hex(&CoinRecord::Board(board).to_bytes().unwrap()));
+			padding.push(e);
+		}
+		for (why, live) in cases {
+			let mut served = padding.clone();
+			served.push(live);
+			served.push(b1.clone());
+			let (now, later) = w.split_history(&served).unwrap();
+			assert_eq!(ids_of(&later), vec![id1.clone()], "{}: only the coin given up on its owner's signatures waits", why);
+			assert!(ids_of(&now).contains(&id0), "{}: the live coin is checked at once", why);
+			assert_eq!(now.len(), padding.len() + 1, "{}: every made-up entry is checked at once", why);
+		}
+	}
+
+	/// A restore leaves at most HISTORY_MOST coins to its history: one more,
+	/// and every coin served is checked before it returns.
+	#[test]
+	fn a_history_past_its_most_is_checked_at_once() {
+		let entries: Vec<Value> = (0..=HISTORY_MOST).map(|i| json!({"leaf_id": format!("{:064x}", i)})).collect();
+		let (now, later, over) = history_at_most(&entries, (vec![], entries.clone()));
+		assert_eq!((now.len(), later.len(), over), (HISTORY_MOST + 1, 0, Some(HISTORY_MOST + 1)), "past the most: all at once");
+		let (now, later, over) = history_at_most(&entries, (entries[..1].to_vec(), entries[1..].to_vec()));
+		assert_eq!((now.len(), later.len(), over), (1, HISTORY_MOST, None), "at the most: left to the history");
+	}
+
+	/// While coins of a restore's history are left to check, `sync` is due at
+	/// once, and says why: none of them is counted, deposited or taken home
+	/// until a sync checks it. Once none is left, it is not.
+	#[test]
+	fn sync_is_due_while_a_restores_history_is_left() {
+		let _serial = super::super::chain::gap_serial();
+		let (w, _, actual, entry) = board_fixture();
+		let now = w.now().unwrap().to_consensus_u32();
+		w.store.set_meta(super::super::wallet::LAST_SYNC, &now.to_string()).unwrap();
+		let quiet = w.sync_schedule().unwrap();
+		assert_eq!(quiet["due"], json!(false), "{}", quiet);
+		w.keep_history(std::slice::from_ref(&entry)).unwrap();
+		assert_eq!(w.history_ids().unwrap(), BTreeSet::from([actual]));
+		let s = w.sync_schedule().unwrap();
+		assert_eq!((&s["due"], &s["history_left"], &s["next_sync_at"]), (&json!(true), &json!(1), &json!(now)), "{}", s);
+		assert_eq!(s["why"], json!(super::super::wallet::HISTORY_DUE_NOTE));
+		w.keep_history(&[]).unwrap();
+		let s = w.sync_schedule().unwrap();
+		assert_eq!((&s["due"], s.get("history_left")), (&json!(false), None), "{}", s);
 	}
 }

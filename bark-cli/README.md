@@ -300,9 +300,19 @@ word for nothing it can check:
 The restore checks first the coins that make the balance now, and leaves the
 wallet's history to the syncs after it, so a wallet with a long history is
 usable as soon as `restore` returns. Its history is every coin the server
-serves as given up for good (in a transfer the operator co-signed, or a
-participation it released), and every coin that a record the server serves
-names as an input of a transfer, whatever the server says of that coin. Those
+serves as given up for good with its owner's own signatures of how (a
+transfer whose checkpoint pair, the owner's half and the operator's, spends
+the coin; a participation released whose id its served parts make, with the
+owner's attestation over it and the owner's forfeit for its round), and every
+coin that a transfer record the server serves names as an input under the pair
+that spends that very coin. Each signature is checked over what the coin's own
+record names of it before the chain is read, and only for a record whose
+owner key the mnemonic derives from its nonce. A coin the server calls given
+up without such signatures is checked at once, whatever else the server
+serves beside it, so no word of the server's holds a live coin back from the
+balance, its exit date and its deposits. A restore served more than 5,000
+such coins (`HISTORY_MOST`) checks every coin before it returns, as
+`--at-once` does, and says how many (`history.checked_at_once`). Those
 coins are kept in the store as served, and each `sync` checks a slice of them
 of about a second (`SYNC_HISTORY_MS`, past it only by the coin it was
 checking) with every check above, the coins whose records spend a coin before
@@ -322,8 +332,20 @@ true, "left": N}`, so an activity view can say the past is still loading;
 the balance itself is whole. The coin a live coin was made from is checked
 with it, at once, and so are the coin a received Lightning leaf's claim made
 and every record that spends a coin taken at once. `restore` says how many are left (`history.left`), and
-each `sync` whose step ran answers it under `history`. A catch-up leaves
-those coins to the steps.
+each `sync` whose step ran answers it under `history`. While any is left, the
+schedule holds `sync` due at once (`history_left`), so a program that sleeps
+until `next_sync_at` drains the history in a few passes, long before any
+coin's exit date. A catch-up leaves those coins to the steps.
+
+A participation the server serves as under way (`pending` or `issued`), or as
+released, with no forfeit of the coin's owner for its round, is kept
+withdrawn: its owner's attestation alone may be of one voided long ago and
+served again (a resting order at an old price, an old offboard), so the wallet
+signs nothing for it and `sync` hands over no forfeit. Its coin stays given up
+to it at the operator until the operator voids it or it expires, or
+`withdraw_participation` takes it back while it is pending, and goes home at
+its date if neither comes first. A forfeit of the owner's for its round, or
+its new leaves held from a final round, take it up as before.
 
 A channel leaf the restore holds is read from the operator before the
 restore's `sync`: every state of it both sides signed, each checked and kept

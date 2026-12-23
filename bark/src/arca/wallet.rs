@@ -486,6 +486,10 @@ pub(crate) const RECEIVES_REBOUND: &str = "receives_rebound";
 pub(crate) const NEVER_SYNCED_NOTE: &str = "the wallet has never synced: what is waiting for it (a payment to a request it handed \
 	out, a coin pending for it, a coin it holds) is read only by sync, so sync runs now";
 
+/// Why the schedule is due at once while a restore's history is left.
+pub(crate) const HISTORY_DUE_NOTE: &str = "coins of a restore's history are left to check (history_left): none of them is \
+	counted, deposited with a watchtower or taken home until a sync checks it, a slice at each, so sync runs now until none is left";
+
 /// How long a receive request lasts, from the median time it was handed
 /// out: the acceptance horizon, 27 days. The request carries the median time
 /// it lapses at (`until`); a sender refuses to pay it from then, and until
@@ -2553,7 +2557,9 @@ impl Wallet {
 	/// being built, by the chain's median time, or the take is void; the
 	/// terms are the operator's `info.fills` as the wallet last read them);
 	/// `null` when nothing waits, and now for a wallet that has never synced
-	/// (`create` leaves it due, so a client's first wake syncs). While the
+	/// (`create` leaves it due, so a client's first wake syncs), and now
+	/// while coins of a restore's history are left to check (`history_left`,
+	/// [`Self::restore_history`]). While the
 	/// preimage of an offboard whose forfeits are handed over has not come,
 	/// an hour at most, and the date its coins go home without it
 	/// (`offboards`: each with `home_from`, and `home_by`, the last one that
@@ -2737,6 +2743,17 @@ impl Wallet {
 		if self.sync_in_slices()? {
 			next = Some(now);
 			out["why"] = json!("a sync in slices is under way: the next call goes on where the last stopped");
+		}
+		// A restore's history left to check is due at once, until none is
+		// left: a coin of it is counted, deposited and taken home only once
+		// its step has checked it, and each sync checks a slice of it
+		// ([`super::restore::HISTORY_STEP`]), so a client that sleeps until
+		// a date drains it promptly, never past any coin's exit date.
+		let history = self.history_left()?;
+		if history > 0 {
+			next = Some(now);
+			out["history_left"] = json!(history);
+			out["why"] = json!(HISTORY_DUE_NOTE);
 		}
 		let plans = self.plans()?["plans"].clone();
 		if plans.as_array().is_some_and(|p| !p.is_empty()) {

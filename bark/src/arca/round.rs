@@ -1402,21 +1402,27 @@ impl Wallet {
 	/// under the lock its round builder holds, so a round either took it
 	/// first or never takes it. Each coin the operator gives back is live
 	/// again. One a round took is answered `in_round`, its coins still given
-	/// up there, and is completed as any other.
+	/// up there, and is completed as any other. A participation a restore
+	/// kept withdrawn, served with no forfeit of its owner's
+	/// ([`super::restore::STALE_PARTICIPATION_NOTE`]), is taken back the same
+	/// way: the withdrawal signs nothing that spends a coin.
 	pub fn withdraw_participation(&self, pid: &str) -> Result<Value, Error> {
 		let Some((_, body, _, _, state, _, _)) = self.store.participation(pid)? else {
 			return Err(Error::Refused(format!("the wallet made no participation {}", pid)));
 		};
-		if state != "pending" {
+		let body: Value = serde_json::from_str(&body).map_err(|e| Error::Store(e.to_string()))?;
+		let restored = state == "withdrawn" && body["restored"] == json!(true);
+		if state != "pending" && !restored {
 			return Err(Error::Refused(format!("participation {} is {}: only one the operator holds pending is withdrawn", pid, state)));
 		}
-		let body: Value = serde_json::from_str(&body).map_err(|e| Error::Store(e.to_string()))?;
 		let id = unhex32(pid).map_err(|e| Error::Store(e.to_string()))?;
 		let digest = withdraw_digest(&self.genesis, &self.operator, &id);
 		let mut sigs = vec![];
 		let mut leaves = vec![];
 		for i in body["inputs"].as_array().into_iter().flatten() {
-			let l = i["leaf_id"].as_str().ok_or_else(|| Error::Store(format!("participation {} names a coin without its id", pid)))?;
+			// A restored participation names its coins by id alone.
+			let l = i["leaf_id"].as_str().or_else(|| i.as_str())
+				.ok_or_else(|| Error::Store(format!("participation {} names a coin without its id", pid)))?;
 			let row = self.store.coin(l)?.ok_or_else(|| Error::Store(format!("no coin {}", l)))?;
 			sigs.push(hex(sign(&self.coin_key(&row.owner_nonce)?, &digest).as_ref()));
 			leaves.push(l.to_string());
@@ -2047,6 +2053,9 @@ impl Wallet {
 			match st["state"].as_str().unwrap_or("") {
 				// The server will not run it, or its forfeit day passed.
 				s @ ("void" | "expired") => out.push(self.give_back(&pid, &given, s, &st)?),
+				_ if state == "withdrawn" && serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true)) =>
+					out.push(json!({"participation": pid, "state": "withdrawn", "served": st["state"],
+						"note": super::restore::STALE_PARTICIPATION_NOTE})),
 				_ if state == "withdrawn" => out.push(json!({"participation": pid, "state": "withdrawn",
 					"note": "the wallet is taking a coin of it on-chain, and signs nothing for it"})),
 				// A refresh of received coins that has waited too long for the
