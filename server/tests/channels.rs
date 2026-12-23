@@ -390,9 +390,8 @@ async fn the_watcher_answers_a_stale_channel_state_under_a_deferred_participatio
 	// `not_before` 6 days in the future: the coin is marked `spent` with no forfeit.
 	let new_key = keypair("eve deferred close");
 	let (w, _) = want_leaf(&new_key, x, c1.owner);
-	let now = r.server.store.tip_block().await.unwrap().unwrap().median_time;
-	let (mut body, pid) = participation_body(&[&c.coin.held], &[w], &[], None, xonly(&r.s), r.chain);
-	body["not_before"] = json!(now + 6 * 86_400);
+	let now = r.server.store.tip_block().await.unwrap().unwrap().median_time as u32;
+	let (body, pid) = participation_body(&[&c.coin.held], &[w], &[], Some(now + 6 * 86_400), xonly(&r.s), r.chain);
 	assert_eq!(r.http.post("submit_participation", &body).ok()["state"], "pending");
 
 	// Eve unrolls her channel leaf on-chain at state 0 (stale).
