@@ -1498,7 +1498,7 @@ impl Wallet {
 		-> Result<Option<RestoredCoin>, CoinMiss>
 	{
 		match self.prepare_restore_coin(e, trees, now)? {
-			Some(prepared) => self.commit_prepared_coin(prepared, now).map(Some),
+			Some(prepared) => self.commit_prepared_coin(prepared, now, false).map(Some),
 			None => Ok(None),
 		}
 	}
@@ -1609,7 +1609,7 @@ impl Wallet {
 	/// held fill already spent it, recording and marking all ancestor fill
 	/// spends `spent`, and marking any superseded `given`/`forfeited`
 	/// predecessor under the same owner key `lost`.
-	fn commit_prepared_coin(&mut self, p: PreparedCoin, now: MedianTime) -> Result<RestoredCoin, CoinMiss> {
+	fn commit_prepared_coin(&mut self, p: PreparedCoin, now: MedianTime, catching_up: bool) -> Result<RestoredCoin, CoinMiss> {
 		self.check_single_use_owner_key(&p.owner, &p.nonce, &p.actual, &p.record, &p.coin).map_err(CoinMiss::permanent)?;
 		if self.store.coin(&p.actual).map_err(CoinMiss::from_error)?.is_some() {
 			return Err(CoinMiss::permanent(format!("coin {} is already held", p.actual)));
@@ -1617,18 +1617,25 @@ impl Wallet {
 		if let Some(c) = self.store.coin_by_salt(&p.coin.leaf.salt).map_err(CoinMiss::from_error)? {
 			return Err(CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
 		}
+		if catching_up && p.record.is_lock() {
+			if let Some(existing) = self.store.nonce(&p.nonce).map_err(CoinMiss::from_error)? {
+				self.check_incoming_lock(&p.nonce, &existing.purpose, &p.record).map_err(CoinMiss::from_error)?;
+			}
+		}
 		let entry_head = p.entry["made_by"]["signer_record"].clone();
 		let batch_head = p.entry["batch"]["signer_record"].clone();
 		let actual = p.actual;
 		let owner = p.owner;
 		let nonce = p.nonce;
+		let is_lock = p.record.is_lock();
 		let mut row = p.row;
 		let fill_spent = p.fill_spent;
 		let prior_fill_spender = self.held_fill_spender(&actual, &nonce, now).map_err(CoinMiss::from_error)?;
 		let spent_prior = self.store.atomically(|s| {
 			let existing = s.nonce(&nonce)?;
 			if existing.is_none() {
-				s.put_nonce(&nonce, &owner.serialize(), "restored")?;
+				let purpose = if catching_up && is_lock { "catchup" } else { "restored" };
+				s.put_nonce(&nonce, &owner.serialize(), purpose)?;
 			}
 			if let Some(by_fill) = prior_fill_spender.clone().or(s.fill_spent_by(&actual)?) {
 				row.state = "spent".to_string();
@@ -1668,7 +1675,7 @@ impl Wallet {
 	/// as `live`. On failure, returns the specific `leaf_id` that caused the
 	/// error along with the remaining `chain` so callers can drop permanently
 	/// failing predecessors without blocking the valid maximum.
-	fn commit_prepared_chain(&mut self, chain: Vec<PreparedCoin>, now: MedianTime)
+	fn commit_prepared_chain(&mut self, chain: Vec<PreparedCoin>, now: MedianTime, catching_up: bool)
 		-> Result<Vec<(Value, RestoredCoin)>, ChainCommitErr>
 	{
 		if chain.is_empty() {
@@ -1728,7 +1735,8 @@ impl Wallet {
 				failing_id = p.actual.clone();
 				let existing = s.nonce(&p.nonce)?;
 				if existing.is_none() {
-					s.put_nonce(&p.nonce, &p.owner.serialize(), "restored")?;
+					let purpose = if catching_up && p.record.is_lock() { "catchup" } else { "restored" };
+					s.put_nonce(&p.nonce, &p.owner.serialize(), purpose)?;
 				}
 				let row = &mut rows[idx];
 				if let Some(by_fill) = prior_spenders[idx].clone().or(s.fill_spent_by(&p.actual)?) {
@@ -1804,7 +1812,7 @@ impl Wallet {
 		};
 		loop {
 			let group_ids: Vec<String> = group.iter().map(|p| p.actual.clone()).collect();
-			match self.commit_prepared_chain(group, now) {
+			match self.commit_prepared_chain(group, now, catching_up) {
 				Ok(committed) => {
 					for (entry, RestoredCoin { state: row_state, coin, spent_prior }) in committed {
 						let actual = coin.id.to_string();
@@ -2224,7 +2232,7 @@ impl Wallet {
 			for p in group {
 				let id = p.actual.clone();
 				let entry = p.entry.clone();
-				match self.commit_prepared_coin(p, now) {
+				match self.commit_prepared_coin(p, now, catching_up) {
 					Ok(RestoredCoin { state: row_state, coin, spent_prior }) => {
 						let actual = coin.id.to_string();
 						restored.push(json!({"leaf_id": actual, "kind": entry["kind"], "asset": coin.asset.to_string(), "value": coin.value.to_string(),
@@ -4151,7 +4159,7 @@ impl Wallet {
 				}
 				let block = info["lightning"]["receive"]["block_seconds"].as_u64().unwrap_or(60).max(1);
 				let timeout = h.timeout.to_consensus_u32() as u64;
-				let (_, a) = self.held(&row)?;
+				let (_, a) = self.held_followed(&row)?;
 				let (home_at, margin) = self.receive_home(coin, &a.bases, timeout, block)?;
 				let at = now.to_consensus_u32() as u64;
 				let late = if at >= timeout {
@@ -10387,7 +10395,7 @@ pub(crate) mod tests {
 		w2.store.put_coin(&decoy_row).unwrap();
 		w2.store.use_nonce(&other_nonce, &decoy_row.leaf_id).unwrap();
 
-		let (failing_id, miss, _) = match w2.commit_prepared_chain(vec![p_order_0, p_rest_1], now_mt) {
+		let (failing_id, miss, _) = match w2.commit_prepared_chain(vec![p_order_0, p_rest_1], now_mt, false) {
 			Err(e) => e,
 			Ok(_) => panic!("ancestor salt collision inside commit_prepared_chain must fail"),
 		};

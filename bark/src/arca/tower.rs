@@ -96,7 +96,7 @@
 //! for it, so its holder deposits it in the clear, with the round's outputs
 //! that pay the offboard and how long after the round's block to wait
 //! (`{"genesis_hash", "record", "bases", "offboard": {"round", "vouts",
-//! "unlock_hash", "slack_seconds"}}`), with each watchtower whose `info` says
+//! "unlock_hash", "slack_seconds", "seq", "signature"}}`), with each watchtower whose `info` says
 //! `offboards`. From that date, unless one of the outputs was unlocked, the
 //! watchtower brings the coin on the chain, where the operator must answer it
 //! with its forfeit. It cannot do more: the forfeit's refund is its holder's
@@ -190,6 +190,37 @@ const MAX_OFFBOARD_VOUTS: usize = 64;
 /// an offboard.
 fn offboard_deposit_id(record: &[u8]) -> [u8; 32] {
 	deposit_id(&[record, b"/offboard/"].concat())
+}
+
+/// What a coin's owner key signs to deposit an offboard watch for `deposit`
+/// with a watchtower:
+/// `SHA256(T ‖ T ‖ genesis ‖ owner ‖ deposit ‖ round ‖ count_u32_le ‖ vouts_u32_le... ‖ unlock_hash ‖ slack_u32_le ‖ seq_u64_le ‖ bases_count_u32_le ‖ (len_u32_le ‖ base_tx)... )`,
+/// `T = SHA256("Arca/watchtower-offboard-deposit")`.
+pub fn offboard_deposit_digest(chain: &Chain, owner: &XOnlyPublicKey, deposit: &[u8; 32], round: &Txid, vouts: &[u32],
+	unlock_hash: &[u8; 32], slack: u32, seq: u64, bases: &[elements::Transaction]) -> [u8; 32]
+{
+	let t = sha256::Hash::hash(b"Arca/watchtower-offboard-deposit");
+	let mut e = sha256::Hash::engine();
+	e.input(t.as_byte_array());
+	e.input(t.as_byte_array());
+	e.input(&chain.genesis_bytes());
+	e.input(&owner.serialize());
+	e.input(deposit);
+	e.input(&round.to_byte_array());
+	e.input(&(vouts.len() as u32).to_le_bytes());
+	for v in vouts {
+		e.input(&v.to_le_bytes());
+	}
+	e.input(unlock_hash);
+	e.input(&slack.to_le_bytes());
+	e.input(&seq.to_le_bytes());
+	e.input(&(bases.len() as u32).to_le_bytes());
+	for tx in bases {
+		let raw = elements::encode::serialize(tx);
+		e.input(&(raw.len() as u32).to_le_bytes());
+		e.input(&raw);
+	}
+	sha256::Hash::from_engine(e).to_byte_array()
 }
 
 /// What a coin's owner key signs to withdraw its deposit `deposit` from a
@@ -903,14 +934,49 @@ impl Wallet {
 				}
 				let key = format!("{}{}", OFFBOARD_KEY, leaf);
 				let bases = self.accepted_bases(&record)?;
-				let body = json!({"genesis_hash": self.genesis.genesis_hash().to_string(), "record": hex(&row.record),
-					"bases": bases.iter().map(|t| hex(&elements::encode::serialize(t))).collect::<Vec<_>>(),
-					"offboard": {"round": w.round.to_string(), "vouts": w.vouts, "unlock_hash": hex(&w.unlock_hash), "slack_seconds": w.slack}});
-				// Another round of the participation: the deposit says so.
-				if self.store.deposit(&key)?.is_none_or(|(_, b)| b != body.to_string()) {
-					self.store.put_deposit(&key, &hex(&offboard_deposit_id(&row.record)), &body.to_string())?;
+				let dep_id = offboard_deposit_id(&row.record);
+				let dep_id_hex = hex(&dep_id);
+				let genesis_str = self.genesis.genesis_hash().to_string();
+				let record_hex = hex(&row.record);
+				let bases_hex: Vec<String> = bases.iter().map(|t| hex(&elements::encode::serialize(t))).collect();
+				let round_str = w.round.to_string();
+				let unlock_hex = hex(&w.unlock_hash);
+				let stored = self.store.deposit(&key)?;
+				let mut prev_seq = 0u64;
+				let existing = stored.and_then(|(id, b)| {
+					if id != dep_id_hex {
+						return None;
+					}
+					let v: Value = serde_json::from_str(&b).ok()?;
+					let o = v.get("offboard")?;
+					prev_seq = o["seq"].as_u64().unwrap_or(0);
+					let same = v["genesis_hash"].as_str() == Some(genesis_str.as_str())
+						&& v["record"].as_str() == Some(record_hex.as_str())
+						&& v["bases"] == json!(bases_hex)
+						&& o["round"].as_str() == Some(round_str.as_str())
+						&& o["vouts"] == json!(w.vouts)
+						&& o["unlock_hash"].as_str() == Some(unlock_hex.as_str())
+						&& o["slack_seconds"].as_u64() == Some(u64::from(w.slack))
+						&& prev_seq >= 1
+						&& o["signature"].as_str().is_some_and(|s| !s.is_empty());
+					same.then_some(v)
+				});
+				let body = if let Some(v) = existing {
+					v
+				} else {
+					let seq = prev_seq.saturating_add(1);
+					let coin_key = self.coin_key(&row.owner_nonce)?;
+					let owner = coin_key.x_only_public_key().0;
+					let sig = sign(&coin_key, &offboard_deposit_digest(&self.genesis, &owner, &dep_id, &w.round, &w.vouts, &w.unlock_hash, w.slack, seq, &bases));
+					let body = json!({"genesis_hash": genesis_str, "record": record_hex,
+						"bases": bases_hex,
+						"offboard": {"round": round_str, "vouts": w.vouts, "unlock_hash": unlock_hex, "slack_seconds": w.slack,
+							"seq": seq, "signature": hex(sig.as_ref())}});
+					// Another round of the participation: the deposit says so.
+					self.store.put_deposit(&key, &dep_id_hex, &body.to_string())?;
 					self.store.delete_deposit_sent_all(&key)?;
-				}
+					body
+				};
 				let sent = self.store.deposit_sent_to(&key)?;
 				for t in named.iter().filter(|t| !sent.contains(t)) {
 					let takes = *infos.entry(t.clone())
@@ -1126,8 +1192,10 @@ impl Wallet {
 
 	/// Takes the deposit of a coin given up for an offboard
 	/// (`{"genesis_hash", "record", "bases", "offboard": {"round", "vouts",
-	/// "unlock_hash", "slack_seconds"}}`): the coin checked as a plain
-	/// deposit's, and when to bring it on the chain ([`Self::tower_offboard_one`]).
+	/// "unlock_hash", "slack_seconds", "seq", "signature"}}`): the coin checked
+	/// as a plain deposit's, authenticated by its owner key with a monotonic
+	/// sequence number binding its bases, and when to bring it on the chain
+	/// ([`Self::tower_offboard_one`]).
 	fn tower_deposit_offboard(&mut self, body: &Value) -> Result<Value, Error> {
 		let bad = |w: &str| Error::Refused(format!("invalid_record: {}", w));
 		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
@@ -1138,6 +1206,9 @@ impl Wallet {
 		let (owner, _) = record.owner().ok_or_else(|| bad("the record names no owner"))?;
 		let bases = txs_of(&body["bases"])?;
 		let coin = self.tower_coin(&record, &bases).map_err(|e| bad(&e.to_string()))?;
+		if coin.leaf.lock.is_some() {
+			return Err(bad("a lock coin is not deposited as an offboard"));
+		}
 		let off = &body["offboard"];
 		let round = Txid::from_str(off["round"].as_str().unwrap_or("")).map_err(|_| bad("the offboard's round"))?;
 		let vouts = off["vouts"].as_array().map(|a| a.iter().filter_map(|v| v.as_u64().and_then(|v| u32::try_from(v).ok())).collect::<Vec<_>>())
@@ -1145,12 +1216,44 @@ impl Wallet {
 			.ok_or_else(|| bad(&format!("1 to {} outputs of the offboard's round", MAX_OFFBOARD_VOUTS)))?;
 		let unlock_hash = unhex32(off["unlock_hash"].as_str().unwrap_or("")).map_err(|_| bad("the offboard's unlock hash"))?;
 		let slack = off["slack_seconds"].as_u64().and_then(|s| u32::try_from(s).ok()).ok_or_else(|| bad("the offboard's slack"))?;
+		let seq = off["seq"].as_u64().filter(|&s| s >= 1).ok_or_else(|| bad("the offboard's sequence"))?;
+		let dep_id = offboard_deposit_id(&bytes);
+		let sig_bytes = unhex(off["signature"].as_str().unwrap_or(""))
+			.map_err(|_| Error::Refused("bad_signature: missing offboard deposit signature".into()))?;
+		let sig = elements::secp256k1_zkp::schnorr::Signature::from_slice(&sig_bytes)
+			.map_err(|e| Error::Refused(format!("bad_signature: {}", e)))?;
+		let digest = offboard_deposit_digest(&self.genesis, &owner, &dep_id, &round, &vouts, &unlock_hash, slack, seq, &bases);
+		if !arca_covenant::sign::verify_digest(&sig, &digest, &owner) {
+			return Err(Error::Refused("bad_signature: the offboard deposit signature does not verify under the coin's owner key".into()));
+		}
+		let id = hex(&dep_id);
+		let bases_text = json!(body["bases"]).to_string();
+		if let Some(prev_lock) = self.store.tower_lock(&id)? {
+			if let Ok(prev_v) = serde_json::from_str::<Value>(&prev_lock) {
+				if let Some(prev_off) = prev_v.get("offboard") {
+					let prev_seq = prev_off["seq"].as_u64().unwrap_or(0);
+					if seq < prev_seq {
+						return Err(Error::Refused("stale_deposit: offboard deposit sequence is older than stored".into()));
+					}
+					if seq == prev_seq {
+						let prev_bases = self.store.tower_get(&id)?.map(|r| r.bases).unwrap_or_default();
+						let same = prev_off["round"].as_str() == Some(round.to_string().as_str())
+							&& prev_off["vouts"] == json!(vouts)
+							&& prev_off["unlock_hash"].as_str() == Some(hex(&unlock_hash).as_str())
+							&& prev_off["slack_seconds"].as_u64() == Some(u64::from(slack))
+							&& prev_bases == bases_text;
+						if !same {
+							return Err(Error::Refused("stale_deposit: conflicting offboard deposit at the same sequence".into()));
+						}
+					}
+				}
+			}
+		}
 		if self.store.tower_count()? >= MAX_DEPOSITS {
 			return Err(Error::Refused("request_too_large: the watchtower holds as many deposits as it takes".into()));
 		}
-		let id = hex(&offboard_deposit_id(&bytes));
-		let kept = json!({"offboard": {"round": round.to_string(), "vouts": vouts, "unlock_hash": hex(&unlock_hash), "slack_seconds": slack}});
-		self.store.tower_put_lock(&id, &owner.to_string(), &coin.id.to_string(), &bytes, &json!(body["bases"]).to_string(), "", &kept.to_string())?;
+		let kept = json!({"offboard": {"round": round.to_string(), "vouts": vouts, "unlock_hash": hex(&unlock_hash), "slack_seconds": slack, "seq": seq}});
+		self.store.tower_put_lock(&id, &owner.to_string(), &coin.id.to_string(), &bytes, &bases_text, "", &kept.to_string())?;
 		Ok(json!({"deposit": id, "leaf_id": coin.id.to_string(), "state": "held", "offboard": round.to_string()}))
 	}
 
@@ -2928,10 +3031,45 @@ pub(crate) mod tests {
 		let (mut w, f, genesis) = tower_with_leaf();
 		let bytes = f.record.to_bytes().unwrap();
 		let bases = json!([hex(&elements::encode::serialize(&f.round))]);
+		let dep_id = offboard_deposit_id(&bytes);
+		let owner_pk = f.owner.x_only_public_key().0;
+		let off_sig = sign(&f.owner, &offboard_deposit_digest(&Chain::new(genesis), &owner_pk, &dep_id, &f.round.txid(), &[0], &[4; 32], 600, 1, std::slice::from_ref(&f.round)));
+		// Unsigned offboard deposit is refused.
+		let unsigned_offboard = json!({"genesis_hash": genesis.to_string(), "record": hex(&bytes), "bases": bases,
+			"offboard": {"round": f.round.txid().to_string(), "vouts": [0], "unlock_hash": hex(&[4; 32]), "slack_seconds": 600, "seq": 1}});
+		assert!(w.tower_deposit(&unsigned_offboard).unwrap_err().to_string().contains("bad_signature"));
 		let offboard = json!({"genesis_hash": genesis.to_string(), "record": hex(&bytes), "bases": bases,
-			"offboard": {"round": f.round.txid().to_string(), "vouts": [0], "unlock_hash": hex(&[4; 32]), "slack_seconds": 600}});
+			"offboard": {"round": f.round.txid().to_string(), "vouts": [0], "unlock_hash": hex(&[4; 32]), "slack_seconds": 600,
+				"seq": 1, "signature": hex(off_sig.as_ref())}});
 		let off_id = w.tower_deposit(&offboard).unwrap()["deposit"].as_str().unwrap().to_string();
 		assert_eq!(off_id, hex(&offboard_deposit_id(&bytes)));
+		// Replay of an older sequence or conflicting payload at the same sequence is refused, while a higher sequence succeeds.
+		let off_sig2 = sign(&f.owner, &offboard_deposit_digest(&Chain::new(genesis), &owner_pk, &dep_id, &f.round.txid(), &[0], &[5; 32], 600, 2, std::slice::from_ref(&f.round)));
+		let offboard2 = json!({"genesis_hash": genesis.to_string(), "record": hex(&bytes), "bases": bases,
+			"offboard": {"round": f.round.txid().to_string(), "vouts": [0], "unlock_hash": hex(&[5; 32]), "slack_seconds": 600,
+				"seq": 2, "signature": hex(off_sig2.as_ref())}});
+		assert_eq!(w.tower_deposit(&offboard2).unwrap()["deposit"].as_str(), Some(off_id.as_str()));
+		assert!(w.tower_deposit(&offboard).unwrap_err().to_string().contains("stale_deposit"), "replay of seq 1 after seq 2 refused");
+		// Conflicting payload at the same sequence is refused.
+		let conflict_sig2 = sign(&f.owner, &offboard_deposit_digest(&Chain::new(genesis), &owner_pk, &dep_id, &f.round.txid(), &[0], &[6; 32], 600, 2, std::slice::from_ref(&f.round)));
+		let conflict2 = json!({"genesis_hash": genesis.to_string(), "record": hex(&bytes), "bases": bases,
+			"offboard": {"round": f.round.txid().to_string(), "vouts": [0], "unlock_hash": hex(&[6; 32]), "slack_seconds": 600,
+				"seq": 2, "signature": hex(conflict_sig2.as_ref())}});
+		assert!(w.tower_deposit(&conflict2).unwrap_err().to_string().contains("stale_deposit"), "conflicting seq 2 refused");
+		// Re-submitting exact seq 2 is idempotent.
+		assert_eq!(w.tower_deposit(&offboard2).unwrap()["deposit"].as_str(), Some(off_id.as_str()));
+		// Wrong-key signature and mutated bases are both refused.
+		let wrong_sig = sign(&f.operator, &offboard_deposit_digest(&Chain::new(genesis), &owner_pk, &dep_id, &f.round.txid(), &[0], &[5; 32], 600, 3, std::slice::from_ref(&f.round)));
+		let wrong_key_dep = json!({"genesis_hash": genesis.to_string(), "record": hex(&bytes), "bases": bases,
+			"offboard": {"round": f.round.txid().to_string(), "vouts": [0], "unlock_hash": hex(&[5; 32]), "slack_seconds": 600,
+				"seq": 3, "signature": hex(wrong_sig.as_ref())}});
+		assert!(w.tower_deposit(&wrong_key_dep).unwrap_err().to_string().contains("bad_signature"), "wrong-key offboard deposit refused");
+		let mut other_tx = f.round.clone();
+		other_tx.lock_time = elements::LockTime::from_consensus(1);
+		let swapped_bases = json!([hex(&elements::encode::serialize(&f.round)), hex(&elements::encode::serialize(&other_tx))]);
+		let mut swapped_dep = offboard2.clone();
+		swapped_dep["bases"] = swapped_bases;
+		assert!(w.tower_deposit(&swapped_dep).unwrap_err().to_string().contains("bad_signature"), "mutated bases refused");
 		let off_before = (w.store.tower_get(&off_id).unwrap().unwrap().record, w.store.tower_lock(&off_id).unwrap().unwrap());
 
 		// The same record, plain: taken under its own id, beside the other.

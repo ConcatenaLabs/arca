@@ -3441,6 +3441,16 @@ impl Wallet {
 		Ok((record, a))
 	}
 
+	/// A held coin, resolved under [`Self::followed_policy`] (no receipt-horizon
+	/// refusal within the exit-deadline window), as needed to end, deposit, or
+	/// home an already-held lock near its batch expiry.
+	pub(crate) fn held_followed(&self, c: &CoinRow) -> Result<(CoinRecord, Assessed), Error> {
+		let record = Self::record_of(c)?;
+		let first = super::pay::first_expiry(&record).unwrap_or(u32::MAX);
+		let a = self.assess(&record, &self.followed_policy(first, self.now()?), None)?;
+		Ok((record, a))
+	}
+
 	// -----------------------------------------------------------------------
 	// The re-check
 	// -----------------------------------------------------------------------
