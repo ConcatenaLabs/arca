@@ -603,11 +603,16 @@ impl Store {
 	}
 
 	/// A sealed deposit opened: its record and bases in its row, held from
-	/// now on as any deposit is, and its body and hints dropped.
-	pub fn tower_opened(&self, id: &str, leaf_id: &str, record: &[u8], bases: &str, note: &str) -> Result<(), Error> {
+	/// now on as any deposit is, and its body and hints dropped. A channel's
+	/// deposit keeps its channel (`kept`, `{"channel": …}`) beside it, where a
+	/// lock's deposit keeps its lock.
+	pub fn tower_opened(&self, id: &str, leaf_id: &str, record: &[u8], bases: &str, note: &str, kept: Option<&str>) -> Result<(), Error> {
 		let tx = self.conn.unchecked_transaction().map_err(db)?;
 		tx.execute("UPDATE tower_deposit SET leaf_id = ?2, record = ?3, bases = ?4, state = 'held', note = ?5, updated_at = ?6 WHERE id = ?1",
 			params![id, leaf_id, record, bases, note, now()]).map_err(db)?;
+		if let Some(k) = kept {
+			tx.execute("INSERT OR REPLACE INTO tower_lock (id, hash, body) VALUES (?1, '', ?2)", params![id, k]).map_err(db)?;
+		}
 		tx.execute("DELETE FROM tower_sealed WHERE id = ?1", params![id]).map_err(db)?;
 		tx.execute("DELETE FROM tower_hint WHERE id = ?1", params![id]).map_err(db)?;
 		tx.commit().map_err(db)

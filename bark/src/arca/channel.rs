@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
 
 use elements::secp256k1_zkp::schnorr::Signature;
+use elements::secp256k1_zkp::XOnlyPublicKey;
 use elements::{AssetId, OutPoint, Transaction, TxOut};
 use serde_json::{json, Value};
 
@@ -163,6 +164,65 @@ impl Kept {
 		self.states.sort_by_key(|k| k.0.number);
 		Ok(())
 	}
+}
+
+/// The most pages of a channel's signed states one read of it takes
+/// ([`Wallet::channel_sync`]): a million states at the operator's page of
+/// 500.
+const STATE_PAGES_MOST: usize = 2_000;
+
+/// One state the operator serves (`{state, owner_sig, operator_sig}`, or a
+/// `channel_state` answer's latest, the same three fields), checked: both
+/// signatures over the state message the wallet builds for `policy`, the
+/// owner's by the channel's owner key and the other by `operator`. `None`
+/// for a state served with no signatures (the opening); `Err` says why one
+/// does not check.
+fn checked_state(policy: &ChannelPolicy, operator: &XOnlyPublicKey, v: &Value) -> Result<Option<(State, String, String)>, String> {
+	let s = state_of(&v["state"]).map_err(|e| e.to_string())?;
+	// The opening is the leaf itself, and needs no signature.
+	if s.number == 0 {
+		return Ok(None);
+	}
+	let (Some(o), Some(p)) = (v["owner_sig"].as_str(), v["operator_sig"].as_str()) else {
+		return Err(format!("state {} is served without both signatures", s.number));
+	};
+	let d = policy.state_message(&s).map_err(|e| format!("state {}: {}", s.number, e))?.digest;
+	let ok = |sig: &str, key: &XOnlyPublicKey| sig_of(sig).is_ok_and(|sig| verify_digest(&sig, &d, key));
+	if !ok(o, &policy.owner) || !ok(p, operator) {
+		return Err(format!("state {} is served with signatures that do not verify", s.number));
+	}
+	Ok(Some((s, o.to_string(), p.to_string())))
+}
+
+/// Takes into `k` what a `channel_state` answer `v` serves of the channel
+/// of `policy`: every state of its `states` and its latest `state` that both
+/// sides signed and that checks ([`checked_state`]), and its note when it is
+/// `operator`'s and higher than the wallet's. Each that does not check is
+/// kept out, and named in the answer. Two states that check under one
+/// number refuse the whole answer: both carry the wallet's own signature.
+fn take_view(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey, v: &Value) -> Result<Vec<String>, Error> {
+	let mut rejected = vec![];
+	let latest = json!({"state": v["state"], "owner_sig": v["owner_sig"], "operator_sig": v["operator_sig"]});
+	for s in v["states"].as_array().into_iter().flatten().chain(std::iter::once(&latest)) {
+		match checked_state(policy, operator, s) {
+			Ok(Some((s, o, p))) => k.adopt(s, o, p)?,
+			Ok(None) => {},
+			Err(why) => rejected.push(why),
+		}
+	}
+	if let (Some(c), Some(sg)) = (v["note"]["credit"].as_str(), v["note"]["signature"].as_str()) {
+		let checked = c.parse::<u64>().ok().filter(|c| policy.note_message(*c).is_ok_and(|m| sig_of(sg).is_ok_and(|sig|
+			verify_digest(&sig, &m.digest, operator))));
+		match checked {
+			Some(c) if c > k.credit => {
+				k.credit = c;
+				k.credit_sig = Some(sg.to_string());
+			},
+			Some(_) => {},
+			None => rejected.push(format!("a note of {} is served that the operator's key did not sign", c)),
+		}
+	}
+	Ok(rejected)
 }
 
 impl Wallet {
@@ -398,6 +458,38 @@ impl Wallet {
 		Ok(Some(latest.owner.saturating_add(unfolded(&k, &latest))))
 	}
 
+	/// What a watchtower deposit of the channel coin `row` carries of its
+	/// channel ([`super::tower`]): its policy, and `{"states", "owner_sig",
+	/// "operator_sig", "note"}`, every state both sides signed, oldest first,
+	/// as `[number, owner, operator, folded]` (decimal strings; the latest
+	/// [`super::tower::CHANNEL_DEPOSIT_STATES`] of them), both signatures of
+	/// the latest, and the latest note (`{"credit", "signature"}`), with what
+	/// it is made of: the latest state's number and the note's credit.
+	/// `None` for a coin that is no channel, and for one with no state past
+	/// its opening and no credit: nothing of it needs an answer on the
+	/// chain, the opening's settle paying the owner its whole side.
+	pub(crate) fn channel_deposit_part(&self, row: &CoinRow) -> Result<Option<(ChannelPolicy, Value, (u64, u64))>, Error> {
+		let Ok(record) = Self::record_of(row) else { return Ok(None) };
+		let policy = match &record {
+			CoinRecord::Leaf { record, .. } => record.leaf().channel_policy(),
+			_ => None,
+		};
+		let Some(policy) = policy else { return Ok(None) };
+		let k = self.kept(&row.leaf_id)?;
+		let note = k.credit_sig.as_ref().filter(|_| k.credit > 0).map(|sg| json!({"credit": k.credit.to_string(), "signature": sg}));
+		let credit = if note.is_some() { k.credit } else { 0 };
+		let Some((latest, owner_sig, operator_sig)) = k.states.last().cloned() else {
+			// A credit and no signed state: the note is claimed against the
+			// opening's credit output.
+			return Ok(note.map(|n| (policy, json!({"states": [], "note": n}), (0, credit))));
+		};
+		let from = k.states.len().saturating_sub(super::tower::CHANNEL_DEPOSIT_STATES);
+		let states: Vec<Value> = k.states[from..].iter().map(|(s, ..)| json!([s.number.to_string(), s.owner.to_string(),
+			s.operator.to_string(), s.folded.to_string()])).collect();
+		Ok(Some((policy, json!({"states": states, "owner_sig": owner_sig, "operator_sig": operator_sig, "note": note}),
+			(latest.number, credit))))
+	}
+
 	/// What the wallet holds of channel `leaf_id`, asking nothing.
 	fn channel_view(&self, leaf_id: &str, policy: &ChannelPolicy, asset: AssetId, k: &Kept) -> Value {
 		let latest = k.latest(policy);
@@ -435,34 +527,39 @@ impl Wallet {
 	/// state both sides signed and every note the operator signed that is
 	/// newer than the wallet's, each checked: the state's signatures by the
 	/// wallet's key and the operator's over the message the wallet builds,
-	/// the note's by the operator's. A state the wallet sent and never saw
-	/// answered is sent again.
+	/// the note's by the operator's. The operator serves every state of the
+	/// channel both sides signed, a page at a time (`states`), not only the
+	/// latest: the wallet keeps each that checks, so that a wallet restored
+	/// from its mnemonic knows whichever of them is published on the chain
+	/// ([`Self::channel_exit`]), and its latest is the highest of them. One
+	/// that does not check is not kept, and said (`rejected`). A state the
+	/// wallet sent and never saw answered is sent again.
 	pub fn channel_sync(&self, leaf_id: &str) -> Result<Value, Error> {
 		let (row, policy, asset) = self.channel_coin(leaf_id)?;
 		let key = self.coin_key(&row.owner_nonce)?;
 		let id = unhex(leaf_id)?;
-		let auth = self.server.auth("channel_state", &key, &self.genesis, &id)?;
-		let v = self.server.post("channel_state", &json!({"auth": auth, "leaf_id": leaf_id}))?;
 		let mut k = self.kept(leaf_id)?;
-		let s = state_of(&v["state"])?;
-		if let (Some(o), Some(p)) = (v["owner_sig"].as_str(), v["operator_sig"].as_str()) {
-			let d = policy.state_message(&s).map_err(|e| Error::Refused(e.to_string()))?.digest;
-			if !verify_digest(&sig_of(o)?, &d, &policy.owner) || !verify_digest(&sig_of(p)?, &d, &self.operator) {
-				return Err(Error::Refused(format!("the operator shows state {} of channel {} with signatures that do not verify", s.number,
-					leaf_id)));
+		let mut rejected = vec![];
+		let mut after: Option<u64> = None;
+		let mut pages = 0;
+		let v = loop {
+			let auth = self.server.auth("channel_state", &key, &self.genesis, &id)?;
+			let mut body = json!({"auth": auth, "leaf_id": leaf_id});
+			if let Some(a) = after {
+				body["states_after"] = json!(a.to_string());
 			}
-			k.adopt(s, o.to_string(), p.to_string())?;
-		}
-		if let (Some(c), Some(sg)) = (v["note"]["credit"].as_str(), v["note"]["signature"].as_str()) {
-			let c: u64 = c.parse().map_err(|_| Error::Refused("a note's credit".into()))?;
-			let d = policy.note_message(c).map_err(|e| Error::Refused(e.to_string()))?.digest;
-			if !verify_digest(&sig_of(sg)?, &d, &self.operator) {
-				return Err(Error::Refused(format!("the operator shows a note of {} for channel {} its key did not sign", c, leaf_id)));
+			let page = self.server.post("channel_state", &body)?;
+			rejected.extend(take_view(&mut k, &policy, &self.operator, &page)?);
+			pages += 1;
+			// The next page, while the operator names one past this one.
+			match page["states_next"].as_str().and_then(|n| n.parse::<u64>().ok()) {
+				Some(n) if after.is_none_or(|a| n > a) && pages < STATE_PAGES_MOST => after = Some(n),
+				_ => break page,
 			}
-			if c > k.credit {
-				k.credit = c;
-				k.credit_sig = Some(sg.to_string());
-			}
+		};
+		if !rejected.is_empty() {
+			self.store.refused(&format!("channel {}", leaf_id), &format!("the operator serves states or notes of the channel that do not \
+				check, and the wallet keeps none of them: {}", rejected.join("; ")))?;
 		}
 		// A state sent and unanswered: answered by now when the operator's
 		// latest is at or past it; else sent again, unchanged.
@@ -479,6 +576,10 @@ impl Wallet {
 		let mut out = self.channel_view(leaf_id, &policy, asset, &k);
 		if v["pending"].as_bool() == Some(true) {
 			out["pending"] = json!(true);
+		}
+		out["states"] = json!(k.states.len());
+		if !rejected.is_empty() {
+			out["rejected"] = json!(rejected);
 		}
 		Ok(out)
 	}
@@ -886,6 +987,87 @@ mod tests {
 		assert_eq!(k2.states.len(), 2);
 		assert_eq!(k2.states[0].0, s1_verified);
 		assert_eq!(k2.states[1].0, s2);
+	}
+
+	/// What a wallet restored from its mnemonic reads of its channel: every
+	/// state the operator serves that both sides signed and that checks is
+	/// kept, the intermediate ones too, lowest number first, and the latest
+	/// is the highest of them, so an exit knows whichever is published. A
+	/// state signed by another key, one served without both signatures and
+	/// one whose balances do not add up are kept out and named, and so is a
+	/// note the operator's key did not sign; a page after fills a gap; two
+	/// states that check under one number refuse the answer.
+	#[test]
+	fn every_signed_state_served_is_kept_and_one_that_does_not_check_is_not() {
+		use arca_covenant::channel::ChannelTerms;
+		use arca_covenant::{Chain, RelativeTime};
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		use elements::hashes::Hash as _;
+		let secp = Secp256k1::new();
+		let (owner, operator, other) = (Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap(),
+			Keypair::from_seckey_slice(&secp, &[2; 32]).unwrap(), Keypair::from_seckey_slice(&secp, &[3; 32]).unwrap());
+		let op = operator.x_only_public_key().0;
+		let policy = ChannelPolicy {
+			owner: owner.x_only_public_key().0, operator: op, salt: [7; 32],
+			chain: Chain::new(elements::BlockHash::from_byte_array([9; 32])), exit_delay: RelativeTime::from_units(1).unwrap(),
+			terms: ChannelTerms { value: 100_000, capacity: 50_000, window: RelativeTime::from_units(2).unwrap() },
+		};
+		let signed_by = |s: &State, o: &Keypair, p: &Keypair| {
+			let d = policy.state_message(s).unwrap().digest;
+			json!({"state": state_json(s), "owner_sig": hex(sign(o, &d).as_ref()), "operator_sig": hex(sign(p, &d).as_ref())})
+		};
+		let note = |c: u64, by: &Keypair| json!({"credit": c.to_string(),
+			"signature": hex(sign(by, &policy.note_message(c).unwrap().digest).as_ref())});
+		let s1 = policy.opening().pay(10_000, 0).unwrap();
+		let s2 = s1.pay(5_000, 0).unwrap();
+		let s3 = s2.pay(1_000, 0).unwrap();
+		let s4 = s3.pay(2_000, 0).unwrap();
+		let off = State { number: 5, owner: 1, operator: 1, folded: 0 };
+		let mut page = signed_by(&s4, &owner, &operator);
+		page["note"] = note(3_000, &operator);
+		page["states"] = json!([
+			signed_by(&s1, &owner, &operator),
+			signed_by(&s2, &owner, &other),
+			{"state": state_json(&s3)},
+			signed_by(&s4, &owner, &operator),
+			{"state": state_json(&off), "owner_sig": "00", "operator_sig": "00"},
+		]);
+		let mut k = kept(0);
+		let rejected = take_view(&mut k, &policy, &op, &page).unwrap();
+		assert_eq!(k.states.iter().map(|s| s.0.number).collect::<Vec<_>>(), vec![1, 4], "the states that check: {:?}", rejected);
+		assert_eq!(k.latest(&policy), s4, "the highest is the latest");
+		assert_eq!(rejected.len(), 3, "{:?}", rejected);
+		assert!(rejected[0].contains("state 2") && rejected[0].contains("do not verify"), "{:?}", rejected);
+		assert!(rejected[1].contains("state 3") && rejected[1].contains("without both signatures"), "{:?}", rejected);
+		assert!(rejected[2].contains("state 5"), "{:?}", rejected);
+		assert_eq!((k.credit, k.credit_sig.is_some()), (3_000, true), "the note taken");
+		assert_eq!(k.state(&policy, 2), None, "a state kept out is not known");
+
+		// The next page brings state 2 signed by both: the gap is filled, and
+		// an exit then knows the coin in state 2.
+		let mut next = signed_by(&s4, &owner, &operator);
+		next["states"] = json!([signed_by(&s2, &owner, &operator), signed_by(&s3, &owner, &operator)]);
+		next["note"] = note(9_000, &other);
+		let rejected = take_view(&mut k, &policy, &op, &next).unwrap();
+		assert_eq!(k.states.iter().map(|s| s.0.number).collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+		assert_eq!(k.state(&policy, 2), Some(s2));
+		assert_eq!(rejected.len(), 1, "the note of another key: {:?}", rejected);
+		assert_eq!(k.credit, 3_000, "a note the operator's key did not sign is not taken");
+		let loaded = Kept::load(Some(k.json().to_string())).unwrap();
+		assert_eq!(loaded.states.len(), 4, "every state kept in the store");
+
+		// A served opening, as a channel with no signed state answers, takes
+		// nothing and refuses nothing.
+		let mut fresh = kept(0);
+		let opening = json!({"state": state_json(&policy.opening()), "owner_sig": null, "operator_sig": null, "note": null});
+		assert!(take_view(&mut fresh, &policy, &op, &opening).unwrap().is_empty());
+		assert!(fresh.states.is_empty());
+
+		// Another state 2 that both signed refuses the answer.
+		let twin = State { number: 2, owner: s1.owner - 1, operator: s1.operator + 1, folded: 0 };
+		let mut conflict = signed_by(&s4, &owner, &operator);
+		conflict["states"] = json!([signed_by(&twin, &owner, &operator)]);
+		assert!(take_view(&mut k, &policy, &op, &conflict).is_err());
 	}
 
 	#[test]

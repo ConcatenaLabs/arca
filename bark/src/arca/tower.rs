@@ -105,6 +105,30 @@
 //! preimage in hand, its coins exited or their holder's again, or its round
 //! unable to return.
 //!
+//! **Channels** ([`super::channel`]). A channel leaf brought on the chain,
+//! by anyone, starts its exit delay, and its settle needs no signature: once
+//! the delay has run on whatever state the channel rests in, anyone settles
+//! it, and once the credit window has run after that, the operator takes
+//! the credit output. A holder away for longer would lose the credit not
+//! folded, or be held to an older state, unless someone holds its latest
+//! state and note. So the holder of a channel with a state past its opening,
+//! or a credit, deposits them, sealed, with each watchtower whose `info` says
+//! `channels` ([`Wallet::progress_channel_deposits`]): the coin's record and
+//! bases, and `channel`: every state both sides signed, oldest first, as
+//! `[number, owner, operator, folded]` (its latest [`CHANNEL_DEPOSIT_STATES`]),
+//! both signatures over the latest, and the latest note. Its one trigger is
+//! the leaf's own output (`"O" ‖ script` of the opening state), which is on
+//! the chain before any other state of the channel can be and which nothing
+//! else names. Opened, it is checked ([`tower_channel_of`]: the balances of
+//! every state, the rising numbers, both signatures of the latest, the
+//! operator's of the note) and kept beside the coin, and each pass follows
+//! the channel through the states published on it ([`Wallet::tower_channel_one`]):
+//! an older state answered by the latest, the latest settled once its exit
+//! delay has run, and the note's credit claimed from the settled state's
+//! credit output. Every one of them pays the owner's key or the channel's
+//! own outputs, so the deposit moves nothing anywhere else. A newer state or
+//! note makes a new deposit, and the holder withdraws the one it replaces.
+//!
 //! A deposit cannot move a coin anywhere else: its signatures authorise the
 //! unroll of the coin's own nodes into their pinned children, its preimage
 //! opens the entry into the coin's own leaf, and the pairs a coin paid out of
@@ -185,6 +209,106 @@ const OFFBOARD_KEY: &str = "offboard:";
 
 /// The most outputs of a round an offboard's deposit names.
 const MAX_OFFBOARD_VOUTS: usize = 64;
+
+/// The store's prefix, before a channel coin's leaf id, of the deposit of
+/// its channel's latest state and note: apart from the coin's own deposit.
+const CHANNEL_KEY: &str = "channel:";
+
+/// The store's prefix of a channel's deposit a newer state or note replaced,
+/// kept until each watchtower it went to has it withdrawn:
+/// `channel-old:<leaf id>:<deposit id>`.
+const CHANNEL_OLD_KEY: &str = "channel-old:";
+
+/// The most states of a channel one deposit carries: its latest ones. A
+/// state older than all of them, published on the chain, is answered by the
+/// wallet alone.
+pub const CHANNEL_DEPOSIT_STATES: usize = 2_000;
+
+/// What a watchtower holds of a channel from a channel's deposit
+/// ([`tower_channel_of`]): every state it was given, lowest number first,
+/// the latest with both signatures, and the latest note.
+#[derive(Debug, Clone)]
+pub(crate) struct TowerChannel {
+	pub(crate) states: Vec<arca_covenant::State>,
+	/// The latest state, and the owner's and the operator's signatures over
+	/// its state message; the opening, with none, when the deposit names no
+	/// state.
+	pub(crate) latest: (arca_covenant::State, Option<(Signature, Signature)>),
+	/// The cumulative credit and the operator's signature over its note.
+	pub(crate) note: Option<(u64, Signature)>,
+}
+
+impl TowerChannel {
+	/// The state of number `n` the deposit names: the opening or one of its
+	/// states.
+	fn state(&self, policy: &arca_covenant::ChannelPolicy, n: u64) -> Option<arca_covenant::State> {
+		if n == 0 {
+			return Some(policy.opening());
+		}
+		self.states.iter().find(|s| s.number == n).copied()
+	}
+}
+
+/// The trigger of a channel's deposit: its leaf's own output, the channel's
+/// opening state, which is on the chain before any other state of it can
+/// be, and which only the coin's record names.
+pub(crate) fn channel_trigger(policy: &arca_covenant::ChannelPolicy) -> Vec<u8> {
+	output_trigger(&policy.script_pubkey(&policy.opening()))
+}
+
+/// The channel of a deposit (`{"states", "owner_sig", "operator_sig",
+/// "note"}`, [`Wallet::channel_deposit_part`]), checked against the coin's
+/// channel `policy`: every state's balances add up to the channel's value,
+/// their numbers rise, both signatures over the latest verify under the
+/// policy's owner and operator keys, and the note under the operator's. A
+/// deposit with no state carries a note: it is claimed against the opening.
+pub(crate) fn tower_channel_of(policy: &arca_covenant::ChannelPolicy, v: &Value) -> Result<TowerChannel, String> {
+	let num = |x: &Value, what: &str| x.as_str().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| format!("the channel's {}", what));
+	let list = v["states"].as_array().ok_or("the channel names no states")?;
+	if list.len() > CHANNEL_DEPOSIT_STATES {
+		return Err(format!("the channel names {} states; a deposit carries {} at most", list.len(), CHANNEL_DEPOSIT_STATES));
+	}
+	let mut states: Vec<arca_covenant::State> = Vec::with_capacity(list.len());
+	for s in list {
+		let s = arca_covenant::State { number: num(&s[0], "state number")?, owner: num(&s[1], "owner balance")?,
+			operator: num(&s[2], "operator balance")?, folded: num(&s[3], "folded credit")? };
+		policy.terms.check_state(&s).map_err(|e| e.to_string())?;
+		if s.number == 0 || states.last().is_some_and(|p| p.number >= s.number) {
+			return Err(format!("state {} does not follow the one before it", s.number));
+		}
+		states.push(s);
+	}
+	let sig = |x: &Value| x.as_str().and_then(|h| unhex(h).ok()).and_then(|b| Signature::from_slice(&b).ok());
+	let latest = match states.last() {
+		Some(s) => {
+			let d = policy.state_message(s).map_err(|e| e.to_string())?.digest;
+			let (Some(o), Some(p)) = (sig(&v["owner_sig"]), sig(&v["operator_sig"])) else {
+				return Err(format!("state {} comes without both signatures", s.number));
+			};
+			if !verify_digest(&o, &d, &policy.owner) || !verify_digest(&p, &d, &policy.operator) {
+				return Err(format!("the signatures over state {} do not verify", s.number));
+			}
+			(*s, Some((o, p)))
+		},
+		None => (policy.opening(), None),
+	};
+	let note = match v.get("note").filter(|n| !n.is_null()) {
+		Some(n) => {
+			let c = num(&n["credit"], "note's credit")?;
+			let s = sig(&n["signature"]).ok_or("the note's signature")?;
+			let d = policy.note_message(c).map_err(|e| e.to_string())?.digest;
+			if !verify_digest(&s, &d, &policy.operator) {
+				return Err(format!("the note of {} is not the operator's", c));
+			}
+			Some((c, s))
+		},
+		None => None,
+	};
+	if states.is_empty() && note.is_none() {
+		return Err("the channel names no state and no note: nothing to answer".into());
+	}
+	Ok(TowerChannel { states, latest, note })
+}
 
 /// The id of the deposit of coin record `record` (binary form) given up for
 /// an offboard.
@@ -765,6 +889,7 @@ impl Wallet {
 		// endings are signed over where its leaf comes on the chain now.
 		let mut out = if named.is_empty() { vec![] } else { self.refresh_lock_deposits()? };
 		out.extend(self.progress_offboard_deposits(&named).unwrap_or_else(|e| vec![json!({"error": e.to_string()})]));
+		out.extend(self.progress_channel_deposits(&named).unwrap_or_else(|e| vec![json!({"error": e.to_string()})]));
 		// Each watchtower's info is read once a sync, and only when a coin
 		// has a deposit still to send it; one that cannot hold the wallet's
 		// deposits is passed over, saying why.
@@ -850,7 +975,7 @@ impl Wallet {
 		let mut withdrawals: BTreeMap<String, Vec<(String, Value)>> = BTreeMap::new();
 		let mut leaves: Vec<String> = vec![];
 		for (leaf, id) in self.store.deposits()? {
-			if leaf.starts_with(OFFBOARD_KEY) {
+			if leaf.starts_with(OFFBOARD_KEY) || leaf.starts_with(CHANNEL_KEY) || leaf.starts_with(CHANNEL_OLD_KEY) {
 				continue;
 			}
 			let row = self.store.coin(&leaf)?;
@@ -1022,6 +1147,134 @@ impl Wallet {
 			}
 		}
 		Ok(out)
+	}
+
+	/// Each channel coin the wallet holds whose channel has a state past its
+	/// opening or a credit, deposited, sealed, with each of the watchtowers
+	/// `named` that takes channel deposits (`info` `channels`): the coin's
+	/// record and bases as its own deposit's, and of its channel every state
+	/// both sides signed, both signatures of the latest and the latest note
+	/// ([`Wallet::channel_deposit_part`]), opened by the leaf's own output on
+	/// the chain ([`channel_trigger`]). Whoever brings the leaf on the chain
+	/// starts its exit delay, and its settle needs no signature, so a holder
+	/// away for longer than the exit delay and the credit window would
+	/// otherwise rest on itself alone to publish its latest state over an
+	/// older one and to claim its credit. A newer state or note makes a new
+	/// deposit, and the one it replaces is withdrawn; so is the deposit of a
+	/// coin no longer the wallet's (spent, exited, lost).
+	fn progress_channel_deposits(&mut self, named: &[String]) -> Result<Vec<Value>, Error> {
+		let mut out = vec![];
+		let mut infos: BTreeMap<String, bool> = BTreeMap::new();
+		let mut current = BTreeSet::new();
+		for row in self.store.coins_not_in(&super::store::GONE)? {
+			let Some((policy, part, made)) = self.channel_deposit_part(&row)? else { continue };
+			let key = format!("{}{}", CHANNEL_KEY, row.leaf_id);
+			current.insert(key.clone());
+			if named.is_empty() {
+				continue;
+			}
+			let made_of = json!([made.0.to_string(), made.1.to_string()]);
+			let body = match self.store.deposit(&key)? {
+				Some((_, b)) if serde_json::from_str::<Value>(&b).is_ok_and(|v| v["made_of"] == made_of) => b,
+				prior => {
+					// A newer state or note: the deposit it replaces waits for
+					// its withdrawal, from each watchtower it went to.
+					if let Some((id, b)) = prior {
+						let old = format!("{}{}:{}", CHANNEL_OLD_KEY, row.leaf_id, id);
+						self.store.put_deposit(&old, &id, &b)?;
+						for t in self.store.deposit_sent_to(&key)? {
+							self.store.put_deposit_sent(&old, &t)?;
+						}
+						self.store.delete_deposit_sent_all(&key)?;
+						self.store.delete_deposit(&key)?;
+					}
+					let (record, bases, _) = match self.deposit_of(&row) {
+						Ok(Some(d)) => d,
+						Ok(None) => continue,
+						Err(e) => {
+							out.push(json!({"leaf_id": row.leaf_id, "channel": made.0, "error": e.to_string()}));
+							continue;
+						},
+					};
+					let (sealed, id) = self.seal_channel(&row, &policy, &record, &bases, &part)?;
+					let body = json!({"genesis_hash": self.genesis.genesis_hash().to_string(), "sealed": sealed, "made_of": made_of})
+						.to_string();
+					self.store.put_deposit(&key, &hex(&id), &body)?;
+					body
+				},
+			};
+			let v: Value = serde_json::from_str(&body).map_err(|e| Error::Store(e.to_string()))?;
+			// What the wallet keeps beside the deposit (what it is made of)
+			// is not sent.
+			let send = json!({"genesis_hash": v["genesis_hash"], "sealed": v["sealed"]});
+			let sent = self.store.deposit_sent_to(&key)?;
+			for t in named.iter().filter(|t| !sent.contains(t)) {
+				let takes = *infos.entry(t.clone())
+					.or_insert_with(|| self.tower_usable(t).is_ok_and(|i| i["channels"].as_u64().unwrap_or(0) >= 1));
+				if !takes {
+					continue;
+				}
+				match self.tower_calls(t, "deposit", std::slice::from_ref(&send)).remove(0) {
+					Ok(a) => {
+						self.store.put_deposit_sent(&key, t)?;
+						out.push(json!({"leaf_id": row.leaf_id, "watchtower": t, "deposited": a["deposit"], "channel": made.0}));
+					},
+					Err(e) => out.push(json!({"leaf_id": row.leaf_id, "watchtower": t, "channel": made.0, "error": e.to_string()})),
+				}
+			}
+		}
+		// Withdrawals: each deposit a newer one replaced, and the deposit of
+		// a channel coin no longer the wallet's.
+		for (key, id) in self.store.deposits()? {
+			let leaf = match (key.strip_prefix(CHANNEL_OLD_KEY), key.strip_prefix(CHANNEL_KEY)) {
+				(Some(rest), _) => rest.split(':').next().unwrap_or("").to_string(),
+				(None, Some(l)) if !current.contains(&key) => l.to_string(),
+				_ => continue,
+			};
+			let salt = self.store.deposit(&key)?.and_then(|(_, b)| serde_json::from_str::<Value>(&b).ok())
+				.and_then(|b| b["sealed"]["salt"].as_str().and_then(|s| unhex32(s).ok()));
+			let mut left = false;
+			match (self.store.coin(&leaf)?, salt) {
+				(Some(row), Some(salt)) => {
+					let wkey = withdraw_key(&self.coin_key(&row.owner_nonce)?, &salt)?;
+					let owner = wkey.x_only_public_key().0;
+					let sig = sign(&wkey, &withdraw_digest(&self.genesis, &owner, &unhex32(&id)?));
+					let body = json!({"deposit": id, "owner": owner.to_string(), "signature": hex(sig.as_ref())});
+					for t in self.store.deposit_sent_to(&key)? {
+						match self.tower_calls(&t, "withdraw", std::slice::from_ref(&body)).remove(0) {
+							Ok(_) | Err(Error::Server { .. }) => {
+								self.store.delete_deposit_sent(&key, &t)?;
+								out.push(json!({"leaf_id": leaf, "watchtower": t, "withdrawn": id, "channel": true}));
+							},
+							Err(e) => {
+								left = true;
+								out.push(json!({"leaf_id": leaf, "watchtower": t, "channel": true, "error": e.to_string()}));
+							},
+						}
+					}
+				},
+				_ => self.store.delete_deposit_sent_all(&key)?,
+			}
+			if !left {
+				self.store.delete_deposit(&key)?;
+			}
+		}
+		Ok(out)
+	}
+
+	/// The sealed deposit of channel coin `row` ([`Self::progress_channel_deposits`]):
+	/// `{"record", "bases", "channel": part}`, sealed under the channel's
+	/// trigger alone, withdrawn with a key derived from the coin's own. The
+	/// body's `sealed` and the deposit's id.
+	pub(crate) fn seal_channel(&self, row: &super::store::CoinRow, policy: &arca_covenant::ChannelPolicy, record: &CoinRecord,
+		bases: &[Transaction], part: &Value) -> Result<(Value, [u8; 32]), Error>
+	{
+		let bytes = record.to_bytes().map_err(|e| Error::Refused(e.to_string()))?;
+		let payload = json!({"record": hex(&bytes), "bases": bases.iter().map(|t| hex(&elements::encode::serialize(t))).collect::<Vec<_>>(),
+			"channel": part}).to_string();
+		let salt = super::random32();
+		let wkey = withdraw_key(&self.coin_key(&row.owner_nonce)?, &salt)?;
+		seal(&self.genesis, payload.as_bytes(), &[channel_trigger(policy)], &wkey.x_only_public_key().0, &salt)
 	}
 
 	/// The answers of watchtower `t` to `call` (`deposit` or `withdraw`) of
@@ -1443,12 +1696,27 @@ impl Wallet {
 						let bytes = unhex(v["record"].as_str().unwrap_or(""))?;
 						let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(format!("invalid_record: {}", e)))?;
 						let coin = self.tower_coin(&record, &txs_of(&v["bases"])?)?;
-						Ok((coin.id.to_string(), bytes, json!(v["bases"]).to_string()))
+						// A channel's deposit: its states and note checked
+						// against the coin's channel now, and kept beside it.
+						let channel = match v.get("channel").filter(|c| !c.is_null()) {
+							Some(c) => {
+								let policy = coin.leaf.channel_policy()
+									.ok_or_else(|| Error::Refused("invalid_record: a channel's deposit of a coin that is no channel".into()))?;
+								tower_channel_of(&policy, c).map_err(|e| Error::Refused(format!("invalid_record: {}", e)))?;
+								Some(json!({"channel": c}).to_string())
+							},
+							None => None,
+						};
+						Ok((coin.id.to_string(), bytes, json!(v["bases"]).to_string(), channel))
 					});
 					match opened {
-						Ok((leaf, bytes, bases)) => {
-							let note = format!("opened: its trigger {} is on the chain", if t[0] == b'R' { "(a release)" } else { "(an output of its lineage)" });
-							self.store.tower_opened(&id, &leaf, &bytes, &bases, &note)?;
+						Ok((leaf, bytes, bases, channel)) => {
+							let note = format!("opened: its trigger {} is on the chain", match (t[0], &channel) {
+								(b'R', _) => "(a release)",
+								(_, Some(_)) => "(its channel's leaf)",
+								_ => "(an output of its lineage)",
+							});
+							self.store.tower_opened(&id, &leaf, &bytes, &bases, &note, channel.as_deref())?;
 							out.push(json!({"deposit": id, "leaf_id": leaf, "state": "held", "note": note}));
 						},
 						Err(e) => {
@@ -1515,6 +1783,14 @@ impl Wallet {
 					out.push(v);
 					continue;
 				}
+				if !l["channel"].is_null() {
+					let states = l["channel"]["states"].as_array();
+					v["channel"] = json!({"states": states.map_or(0, |a| a.len()),
+						"latest": states.and_then(|a| a.last()).and_then(|s| s[0].as_str()).unwrap_or("0"),
+						"credit": l["channel"]["note"]["credit"]});
+					out.push(v);
+					continue;
+				}
 				v["lock"] = json!({"role": l["role"], "payment_hash": l["payment_hash"], "act_from": l["act_from"],
 					"endings": l["endings"].as_array().map_or(0, |e| e.len()), "preimage_known": l["preimage"].is_string(), "ending": l["ending"]});
 			}
@@ -1571,7 +1847,8 @@ impl Wallet {
 			}
 			let r = match lock {
 				Some(l) => serde_json::from_str::<Value>(&l).map_err(|e| Error::Store(e.to_string()))
-					.and_then(|mut l| if l["offboard"].is_null() { self.tower_lock_one(&row, &mut l, &mut fees) }
+					.and_then(|mut l| if !l["channel"].is_null() { self.tower_channel_one(&row, &l["channel"], &mut fees) }
+						else if l["offboard"].is_null() { self.tower_lock_one(&row, &mut l, &mut fees) }
 						else { self.tower_offboard_one(&row, &l["offboard"], &mut fees) }),
 				None => self.tower_one(&row, &mut memo, &mut fees),
 			};
@@ -1831,6 +2108,150 @@ impl Wallet {
 		self.tower_bring(row, &coin, &Here { outputs: path, at }, "the preimage of the offboard it was given up for has not come", fees)
 	}
 
+	/// One pass over the deposit `row` of a channel (`ch`, its states and
+	/// note, [`tower_channel_of`]). Nothing while the channel's leaf is in no
+	/// block: the coin's own deposit brings it once its batch is released.
+	/// Then the channel is followed through the states published on it, as
+	/// its owner's exit follows it ([`Wallet::channel_exit`]): one older than
+	/// the latest is answered by the latest, both signatures in hand, within
+	/// the exit delay that runs from its block; once the delay has run on the
+	/// latest, its settle, which needs no signature; once settled, the credit
+	/// the note gives claimed from the operator's side, before the credit
+	/// window opens that side to the operator. Each of them pays only the
+	/// owner's key or the channel's own outputs, and the watchtower's coins
+	/// pay their fees within its ceilings. A state the deposit does not name,
+	/// or a spend by the collaborative path (a forfeit), is left to its
+	/// owner and the operator, and said.
+	fn tower_channel_one(&mut self, row: &super::store::TowerRow, ch: &Value, fees: &mut PassFees) -> Result<Option<Value>, Error> {
+		if !matches!(row.state.as_str(), "held" | "brought") {
+			return Ok(None);
+		}
+		let record = CoinRecord::from_bytes(&row.record).map_err(|e| Error::Store(e.to_string()))?;
+		let bases = txs_of(&serde_json::from_str::<Value>(&row.bases).map_err(|e| Error::Store(e.to_string()))?)?;
+		let coin = self.tower_coin(&record, &bases)?;
+		let policy = coin.leaf.channel_policy().ok_or_else(|| Error::Store("a channel's deposit of a coin that is no channel".into()))?;
+		let c = tower_channel_of(&policy, ch).map_err(Error::Store)?;
+		let Some(leaf_at) = self.published_leaf(&coin)? else { return Ok(None) };
+		let found = self.chain.finality(&leaf_at.txid)?;
+		if !found.in_chain() {
+			return Ok(None);
+		}
+		let from_height = found.height().unwrap_or(0);
+		let mut at = leaf_at;
+		let mut state = policy.opening();
+		let settled = loop {
+			if self.chain.unspent(&at)? {
+				break None;
+			}
+			let Some((tx, _)) = self.chain.spender(&at, from_height)? else {
+				return self.channel_said(row, "brought", format!("channel output {} is spent by a transaction the watchtower cannot find \
+					yet", at), vec![]);
+			};
+			let i = tx.input.iter().position(|x| x.previous_output == at).expect("it spends the output");
+			match policy.read_spend(&state, &tx.input[i].witness.script_witness).map_err(|e| Error::Refused(e.to_string()))? {
+				arca_covenant::ChannelSpend::Update { to } => {
+					let Some(next) = c.state(&policy, to).filter(|n| tx.output.get(i).map(|o| &o.script_pubkey) == Some(&policy.script_pubkey(n)))
+					else {
+						return self.channel_said(row, "brought", format!("the channel was moved to state {} by {}, which the deposit does not \
+							name: its owner answers it", to, tx.txid()), vec![]);
+					};
+					state = next;
+					at = OutPoint::new(tx.txid(), i as u32);
+				},
+				arca_covenant::ChannelSpend::Settle => break Some((tx, state)),
+				arca_covenant::ChannelSpend::Collab => return self.channel_said(row, "ended", format!("the channel was spent by its \
+					collaborative path ({}): a forfeit, or a spend owner and operator signed together", tx.txid()), vec![]),
+			}
+		};
+		let before = self.tower_coin_fees(row)?;
+		let mut payer = fees.payer(before, coin.asset);
+		let Some((settle, settled)) = settled else {
+			// The channel rests at `at`, in `state`.
+			let (latest, sigs) = c.latest;
+			if state.number < latest.number {
+				let (o, p) = sigs.ok_or_else(|| Error::Store(format!("state {} of the deposit carries no signatures", latest.number)))?;
+				let built = self.with_fee(&mut payer, &|f| policy.update_tx(at, coin.asset, &state, &latest, &p, &o, f)
+					.map_err(|e| Error::Refused(e.to_string())));
+				return self.channel_step(row, built, &payer, fees, before, format!("state {} published over state {}", latest.number,
+					state.number));
+			}
+			let ripe = self.chain.coin_time(&at.txid)?.map(|t| t as u64 + policy.exit_delay.seconds());
+			let now = self.now()?.to_consensus_u32() as u64;
+			if ripe.is_none_or(|r| now < r) {
+				return self.channel_said(row, "brought", format!("the channel rests at its latest state, {}, at {}: its settle waits the \
+					exit delay of {} s from its block", state.number, at, policy.exit_delay.seconds()), vec![]);
+			}
+			let built = self.with_fee(&mut payer, &|f| policy.settle_tx(at, coin.asset, &state, f).map_err(|e| Error::Refused(e.to_string())));
+			return self.channel_step(row, built, &payer, fees, before, format!("the settle of state {}", state.number));
+		};
+		if !self.chain.finality(&settle.txid())?.in_chain() {
+			return self.channel_said(row, "brought", format!("the settle of state {} ({}) is not in a block yet", settled.number, settle.txid()),
+				vec![]);
+		}
+		// The credit not folded, claimed from the operator's side.
+		if let Some((credit, note)) = c.note.filter(|(cr, _)| *cr > settled.folded) {
+			let credit_spk = policy.credit_taproot(&settled).script_pubkey();
+			for (op, out, _) in self.chain.coins_at(std::slice::from_ref(&credit_spk))? {
+				if !self.chain.unspent(&op)? {
+					return self.channel_said(row, "brought", format!("the claim of the credit of {} is out, and waits for its block", credit),
+						vec![]);
+				}
+				let value_in = out.value.explicit().unwrap_or(0);
+				if policy.claim_amounts(&settled, credit, value_in).is_ok() {
+					let built = self.with_fee(&mut payer, &|f| policy.claim_tx(op, coin.asset, &settled, value_in, credit, &note, f)
+						.map_err(|e| Error::Refused(e.to_string())));
+					return self.channel_step(row, built, &payer, fees, before, format!("the claim of the credit of {} from state {}", credit,
+						settled.number));
+				}
+			}
+		}
+		self.channel_said(row, "ended", format!("the channel is settled at state {} by {}: its owner's side is at its key, and no credit is \
+			left to claim", settled.number, settle.txid()), vec![])
+	}
+
+	/// Broadcasts `built`, a step of a channel's deposit `row` the watchtower
+	/// takes (`what`), its fee coin charged to the deposit before it goes
+	/// out ([`Self::tower_charge_before_broadcast`]), and says it.
+	fn channel_step(&self, row: &super::store::TowerRow, built: Result<arca_covenant::UnrollTx, Error>, payer: &Payer, fees: &mut PassFees,
+		before: u64, what: String) -> Result<Option<Value>, Error>
+	{
+		let u = match built {
+			Ok(u) => u,
+			Err(_) if payer.over_ceiling() => return self.channel_said(row, "brought", format!("{}: {}", what, fees.held(before, 0)), vec![]),
+			Err(e) => return self.channel_said(row, "brought", format!("{}: not built: {}", what, e), vec![]),
+		};
+		let txid = u.tx.txid();
+		let (step, worth) = Self::tower_step(&u.tx, &txid, payer);
+		let prev = self.tower_charge_before_broadcast(row, worth, fees)?;
+		match self.chain.broadcast(&u.tx) {
+			Ok(_) => self.channel_said(row, "brought", format!("{}: {}", what, txid), vec![step]),
+			Err(e) => {
+				self.tower_uncharge_if_absent(row, &txid, prev, worth, fees);
+				self.channel_said(row, "brought", format!("{}: the node refused it: {}", what, e), vec![])
+			},
+		}
+	}
+
+	/// Sets the deposit `row` of a channel to `state` with `note`, its
+	/// broadcasts `steps` added to what it broadcast before, and says it;
+	/// nothing when nothing changed.
+	fn channel_said(&self, row: &super::store::TowerRow, state: &str, note: String, steps: Vec<Value>) -> Result<Option<Value>, Error> {
+		if steps.is_empty() && state == row.state && note == row.note {
+			return Ok(None);
+		}
+		let txs = (!steps.is_empty()).then(|| {
+			let mut all: Vec<Value> = serde_json::from_str::<Value>(&row.txs).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
+			all.extend(steps.iter().cloned());
+			Value::Array(all).to_string()
+		});
+		self.store.tower_set(&row.id, state, &note, txs.as_deref())?;
+		let mut v = json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": state, "note": note});
+		if !steps.is_empty() {
+			v["broadcast"] = json!(steps);
+		}
+		Ok(Some(v))
+	}
+
 	/// Whether an output `record` descends from (a batch output or a board,
 	/// read from the deposit's transactions) is spent, in a block or the
 	/// mempool, or cannot be named: only then can anything of its lineage be
@@ -1877,7 +2298,7 @@ impl Wallet {
 	/// watches for, and how many deposits it holds.
 	pub fn tower_info(&self) -> Result<Value, Error> {
 		Ok(json!({"watchtower": true, "genesis_hash": self.genesis.genesis_hash().to_string(), "operator": self.operator.to_string(),
-			"deposits": self.store.tower_count()?, "sealed": 1, "offboards": 1}))
+			"deposits": self.store.tower_count()?, "sealed": 1, "offboards": 1, "channels": 1}))
 	}
 
 	/// A watchtower's answer to `call` (`info`, `deposit`, `withdraw`) with
@@ -3829,5 +4250,292 @@ pub(crate) mod tests {
 		assert_eq!(opened.len(), 1, "same-tip retry must open deposit cleanly: {:?}", opened);
 		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
 		assert_eq!(w.store.meta(SCANNED_META).unwrap().as_deref(), Some(format!("25:{}", tip25).as_str()));
+	}
+
+	/// A channel leaf of a tree of four, its holder the wallet of
+	/// [`TEST_MNEMONIC`]: the coin row it keeps, the coin's record, the round
+	/// that pays its batch, its channel, and the operator's key.
+	struct ChannelFixture {
+		row: super::super::store::CoinRow,
+		record: CoinRecord,
+		round: Transaction,
+		policy: arca_covenant::ChannelPolicy,
+		owner: elements::secp256k1_zkp::Keypair,
+		operator: elements::secp256k1_zkp::Keypair,
+	}
+
+	fn channel_fixture(genesis: elements::BlockHash) -> ChannelFixture {
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let secp = Secp256k1::new();
+		let operator = Keypair::from_seckey_slice(&secp, &[201; 32]).unwrap();
+		let op = operator.x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let nonce = [0x31; 32];
+		let owner_kp = keys.leaf(&nonce).unwrap();
+		let owner = owner_kp.x_only_public_key().0;
+		let chain = Chain::new(genesis);
+		let asset = AssetId::from_slice(&[8; 32]).unwrap();
+		let issuance_in = elements::TxIn {
+			previous_output: OutPoint::new(elements::Txid::from_byte_array([0x45; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x13; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+		let expiry = 1_800_000_000 + 28 * 86_400;
+		let schedule = ClockSchedule::new(token, op, w, vec![MedianTime::from_consensus(expiry).unwrap()]).unwrap();
+		let preimage = [0x56u8; 32];
+		let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+		let leaves: Vec<LeafSpec> = (0..4u8).map(|i| LeafSpec {
+			claim: None,
+			template: if i == 0 { arca_covenant::Template::Channel1 } else { arca_covenant::Template::Vtxo1 },
+			owner: if i == 0 { owner } else { Keypair::from_seckey_slice(&secp, &[i + 30; 32]).unwrap().x_only_public_key().0 },
+			value: 1_000_000,
+			owner_nonce: if i == 0 { nonce } else { [i + 1; 32] },
+			operator_nonce: [i + 111; 32],
+			exit_delay: w,
+			unlock_hash: if i == 0 { unlock_hash } else { [i + 70; 32] },
+			htlc: None,
+			order: None,
+			landing: None,
+			channel: (i == 0).then_some(arca_covenant::Channel { capacity: 400_000, window: w }),
+		}).collect();
+		let params = TreeParams { asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 1, entry: 1 }, min_leaf: 1000 };
+		let tree = Tree::build(params, &leaves).unwrap();
+		let leaf_record = tree.record(0);
+		let round = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let valid_leaf = leaf_record.validate(&round, &WalletPolicy::new(chain, op, now), &owner, &nonce).unwrap();
+		let auth_t = MedianTime::from_consensus(expiry - DEPOSIT_LEAD).unwrap();
+		let auths = NewValid::Tree(valid_leaf.clone()).sign_auths(&owner_kp, auth_t);
+		let policy = leaf_record.leaf().channel_policy().unwrap();
+		let record = CoinRecord::Leaf { record: leaf_record, preimage, auths };
+		let row = super::super::store::CoinRow {
+			leaf_id: valid_leaf.leaf_id.to_string(), owner_nonce: nonce, kind: "leaf".into(), asset: asset.to_string(), value: 1_000_000,
+			record: record.to_bytes().unwrap(), salt: policy.salt, state: "live".into(), note: String::new(), expiry,
+			bases: vec![round.txid().to_string()], spent_by: None,
+		};
+		ChannelFixture { row, record, round, policy, owner: owner_kp, operator }
+	}
+
+	/// The channel's states 1 to `n`, the owner paying 10,000 in each, each
+	/// signed by `owner` and `operator`, as the wallet keeps them.
+	fn signed_states(f: &ChannelFixture, n: u64) -> Vec<(arca_covenant::State, String, String)> {
+		let mut s = f.policy.opening();
+		(1..=n).map(|_| {
+			s = s.pay(10_000, 0).unwrap();
+			let d = f.policy.state_message(&s).unwrap().digest;
+			(s, hex(sign(&f.owner, &d).as_ref()), hex(sign(&f.operator, &d).as_ref()))
+		}).collect()
+	}
+
+	/// What a wallet keeps of a channel ([`super::super::channel`]): its
+	/// `states` and a note of `credit`, the operator's.
+	fn kept_channel(f: &ChannelFixture, states: &[(arca_covenant::State, String, String)], credit: u64) -> String {
+		let sj = |s: &arca_covenant::State| json!({"number": s.number.to_string(), "owner": s.owner.to_string(),
+			"operator": s.operator.to_string(), "folded": s.folded.to_string()});
+		json!({"states": states.iter().map(|(s, o, p)| json!({"state": sj(s), "owner_sig": o, "operator_sig": p})).collect::<Vec<_>>(),
+			"credit": credit.to_string(), "credit_sig": hex(sign(&f.operator, &f.policy.note_message(credit).unwrap().digest).as_ref()),
+			"pending": null, "refused": []}).to_string()
+	}
+
+	/// A wallet holding the channel coin of `f`, its channel as `kept`.
+	fn channel_holder(url: &str, genesis: elements::BlockHash, f: &ChannelFixture, kept: &str) -> Wallet {
+		let w = tower_wallet(url, genesis, f.operator.x_only_public_key().0);
+		w.store.put_nonce(&f.row.owner_nonce, &f.owner.x_only_public_key().0.serialize(), "leaf").unwrap();
+		w.store.use_nonce(&f.row.owner_nonce, &f.row.leaf_id).unwrap();
+		w.store.put_coin(&f.row).unwrap();
+		w.store.put_channel(&f.row.leaf_id, kept).unwrap();
+		w
+	}
+
+	/// What a channel's deposit carries: every state both sides signed,
+	/// oldest first, both signatures of the latest and the latest note, made
+	/// of the latest number and the note's credit; a watchtower checks them
+	/// against the coin's channel and refuses one whose latest signatures,
+	/// note, numbers or balances do not hold. A channel with no state past
+	/// its opening and no credit has nothing to deposit.
+	#[test]
+	fn a_channels_deposit_carries_its_states_and_note_and_is_checked() {
+		let _serial = super::super::chain::gap_serial();
+		let (url, genesis) = {
+			let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+			let common = build_branch(0, 10, elements::BlockHash::all_zeros(), 0, None);
+			let genesis = common[0].1.block_hash();
+			state.lock().unwrap().add_chain(common, true);
+			(mock_reorg_node(state), genesis)
+		};
+		let f = channel_fixture(genesis);
+		let states = signed_states(&f, 3);
+		let h = channel_holder(&url, genesis, &f, &kept_channel(&f, &states, 5_000));
+		let (policy, part, made) = h.channel_deposit_part(&f.row).unwrap().expect("a channel with states");
+		assert_eq!((policy, made), (f.policy, (3, 5_000)));
+		assert_eq!(part["states"], json!([["1", "590000", "410000", "0"], ["2", "580000", "420000", "0"], ["3", "570000", "430000", "0"]]));
+		let c = tower_channel_of(&f.policy, &part).unwrap();
+		assert_eq!(c.states.iter().map(|s| s.number).collect::<Vec<_>>(), vec![1, 2, 3]);
+		assert_eq!(c.latest.0, states[2].0);
+		assert_eq!(c.note.map(|n| n.0), Some(5_000));
+		assert_eq!(c.state(&f.policy, 0), Some(f.policy.opening()));
+		assert_eq!(c.state(&f.policy, 2), Some(states[1].0));
+
+		let refused = |why: &str, v: Value| assert!(tower_channel_of(&f.policy, &v).is_err(), "{}: {}", why, v);
+		let mut v = part.clone();
+		v["operator_sig"] = json!(states[1].2);
+		refused("the latest under another state's signature", v);
+		let mut v = part.clone();
+		v["owner_sig"] = Value::Null;
+		refused("the latest without the owner's signature", v);
+		let mut v = part.clone();
+		v["states"] = json!([part["states"][1], part["states"][0], part["states"][2]]);
+		refused("numbers out of order", v);
+		let mut v = part.clone();
+		v["states"][0][1] = json!("1");
+		refused("balances that do not add up", v);
+		let mut v = part.clone();
+		v["note"]["signature"] = json!(states[0].2);
+		refused("a note the operator did not sign", v);
+		refused("nothing to answer", json!({"states": [], "note": null}));
+		let many: Vec<Value> = (1..=CHANNEL_DEPOSIT_STATES as u64 + 1).map(|n| json!([n.to_string(), "600000", "400000", "0"])).collect();
+		let mut v = part.clone();
+		v["states"] = json!(many);
+		refused("more states than a deposit carries", v);
+
+		// A note alone is claimed against the opening.
+		let h2 = channel_holder(&url, genesis, &f, &kept_channel(&f, &[], 7_000));
+		let (_, part, made) = h2.channel_deposit_part(&f.row).unwrap().unwrap();
+		assert_eq!(made, (0, 7_000));
+		let c = tower_channel_of(&f.policy, &part).unwrap();
+		assert_eq!((c.latest.0, c.latest.1.is_none(), c.note.map(|n| n.0)), (f.policy.opening(), true, Some(7_000)));
+		// No state and no credit: nothing to deposit.
+		let h3 = channel_holder(&url, genesis, &f, &json!({"states": [], "credit": "0", "credit_sig": null}).to_string());
+		assert!(h3.channel_deposit_part(&f.row).unwrap().is_none());
+	}
+
+	/// A channel's deposit, sealed, opens only once the channel's leaf is on
+	/// the chain (its own output, the opening state's), and the watchtower
+	/// keeps its states and note beside the coin, checked; one whose latest
+	/// signatures do not check opens as invalid. A watchtower says it takes
+	/// channel deposits.
+	#[test]
+	fn a_channels_deposit_opens_by_its_leaf_and_is_kept_beside_the_coin() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 10, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		let tip = common[10].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+		let f = channel_fixture(genesis);
+		let states = signed_states(&f, 3);
+		let h = channel_holder(&url, genesis, &f, &kept_channel(&f, &states, 5_000));
+		let (_, part, _) = h.channel_deposit_part(&f.row).unwrap().unwrap();
+		let bases = [f.round.clone()];
+		let (sealed, id) = h.seal_channel(&f.row, &f.policy, &f.record, &bases, &part).unwrap();
+		let mut bad = part.clone();
+		bad["operator_sig"] = json!(states[0].2);
+		let (bad_sealed, bad_id) = h.seal_channel(&f.row, &f.policy, &f.record, &bases, &bad).unwrap();
+		let text = sealed.to_string();
+		assert!(!text.contains("570000") && !text.contains(&f.row.leaf_id), "nothing of the channel in the clear");
+
+		let mut t = tower_wallet(&url, genesis, f.operator.x_only_public_key().0);
+		assert_eq!(t.tower_info().unwrap()["channels"], json!(1));
+		for s in [&sealed, &bad_sealed] {
+			let a = t.tower_deposit(&json!({"genesis_hash": genesis.to_string(), "sealed": s})).unwrap();
+			assert_eq!(a["state"], "sealed");
+		}
+		// Blocks with outputs of other scripts open nothing.
+		let other = elements::TxOut {
+			asset: elements::confidential::Asset::Explicit(AssetId::from_slice(&[8; 32]).unwrap()),
+			value: elements::confidential::Value::Explicit(1), nonce: elements::confidential::Nonce::Null,
+			script_pubkey: elements::Script::from(vec![0x51]), witness: Default::default(),
+		};
+		state.lock().unwrap().replace_from(10, build_branch(11, 14, tip, 1, Some((12, other))));
+		super::super::chain::gap();
+		t.chain.new_command();
+		assert!(t.tower_open().unwrap().is_empty(), "nothing opens it but its leaf");
+		let tip14 = state.lock().unwrap().active.last().copied().unwrap();
+		// The leaf on the chain: its own output opens it.
+		let leaf = elements::TxOut {
+			asset: elements::confidential::Asset::Explicit(AssetId::from_slice(&[8; 32]).unwrap()),
+			value: elements::confidential::Value::Explicit(1_000_000), nonce: elements::confidential::Nonce::Null,
+			script_pubkey: f.policy.script_pubkey(&f.policy.opening()), witness: Default::default(),
+		};
+		state.lock().unwrap().replace_from(14, build_branch(15, 20, tip14, 1, Some((16, leaf))));
+		super::super::chain::gap();
+		t.chain.new_command();
+		let opened = t.tower_open().unwrap();
+		assert_eq!(opened.len(), 2, "{:?}", opened);
+		let row = t.store.tower_get(&hex(&id)).unwrap().unwrap();
+		assert_eq!((row.state.as_str(), row.leaf_id.as_str()), ("held", f.row.leaf_id.as_str()));
+		assert!(row.note.contains("its channel's leaf"), "{}", row.note);
+		let kept: Value = serde_json::from_str(&t.store.tower_lock(&hex(&id)).unwrap().unwrap()).unwrap();
+		assert_eq!(kept["channel"], part);
+		let bad_row = t.store.tower_get(&hex(&bad_id)).unwrap().unwrap();
+		assert_eq!(bad_row.state, "invalid", "{}", bad_row.note);
+		assert!(bad_row.note.contains("do not verify"), "{}", bad_row.note);
+		let listed = t.tower_deposits().unwrap();
+		let mine = listed.as_array().unwrap().iter().find(|d| d["deposit"] == json!(hex(&id))).unwrap();
+		assert_eq!(mine["channel"], json!({"states": 3, "latest": "3", "credit": "5000"}));
+	}
+
+	/// A channel's deposit a newer state replaced, and one of a coin no longer
+	/// the wallet's, is withdrawn from each watchtower it went to, with the
+	/// key derived for it, and forgotten once withdrawn.
+	#[test]
+	fn a_replaced_channel_deposit_is_withdrawn() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 10, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state);
+		let f = channel_fixture(genesis);
+		let states = signed_states(&f, 3);
+		let mut h = channel_holder(&url, genesis, &f, &kept_channel(&f, &states, 5_000));
+		let (tower, counts) = mock_tower(false);
+		let key = format!("{}{}", CHANNEL_KEY, f.row.leaf_id);
+		// A deposit of state 2, sent to the watchtower.
+		let (_, older, _) = channel_holder(&url, genesis, &f, &kept_channel(&f, &states[..2], 5_000)).channel_deposit_part(&f.row).unwrap().unwrap();
+		let (sealed, id) = h.seal_channel(&f.row, &f.policy, &f.record, &[f.round.clone()], &older).unwrap();
+		let body = json!({"genesis_hash": genesis.to_string(), "sealed": sealed, "made_of": ["2", "5000"]});
+		h.store.put_deposit(&key, &hex(&id), &body.to_string()).unwrap();
+		h.store.put_deposit_sent(&key, &tower).unwrap();
+		let out = h.progress_channel_deposits(std::slice::from_ref(&tower)).unwrap();
+		assert!(out.iter().any(|l| l["withdrawn"] == json!(hex(&id))), "{:?}", out);
+		assert_eq!(counts.lock().unwrap().get("withdraw"), Some(&1));
+		assert!(h.store.deposits().unwrap().iter().all(|(k, _)| !k.starts_with(CHANNEL_OLD_KEY)), "the replaced deposit is forgotten");
+
+		// The coin spent: its current deposit is withdrawn too.
+		let body = json!({"genesis_hash": genesis.to_string(), "sealed": sealed, "made_of": ["3", "5000"]});
+		h.store.put_deposit(&key, &hex(&id), &body.to_string()).unwrap();
+		h.store.put_deposit_sent(&key, &tower).unwrap();
+		h.store.set_coin_state(&f.row.leaf_id, "spent", "given up").unwrap();
+		let out = h.progress_channel_deposits(std::slice::from_ref(&tower)).unwrap();
+		assert!(out.iter().any(|l| l["withdrawn"] == json!(hex(&id))), "{:?}", out);
+		assert_eq!(counts.lock().unwrap().get("withdraw"), Some(&2));
+		assert!(h.store.deposit(&key).unwrap().is_none());
 	}
 }

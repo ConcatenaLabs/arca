@@ -45,6 +45,14 @@
 //! spend a coin before the coin. None of them is counted until its step has
 //! checked it.
 //!
+//! A channel leaf the restore holds is read from the operator before the
+//! restore's `sync` ([`Wallet::channel_sync`]): every state of it both sides
+//! signed, each checked and kept, so that the wallet answers whichever of
+//! them is published on the chain, and the latest credit note. A note is
+//! the operator's signature alone, and one it withholds leaves no trace, so
+//! the restore says that the channel's balance rests on the operator's
+//! answer (`channels`).
+//!
 //! What cannot be recovered is said with its reason (`not_recovered`): a
 //! record the server withholds and the published tree does not hold, a coin
 //! failing a check, and receive requests handed out and never paid, which no
@@ -115,6 +123,13 @@ pub(crate) const HISTORY_NOTE: &str = "the coins the server serves as given up f
 pub(crate) const DEPOSITS_NOTE: &str = "the coins restored are deposited with the watchtowers right after the restore returns (the \
 	command deposits, which the program runs at once); until they are, a coin rests on this wallet alone to answer anything published \
 	on the chain against it, and every sync makes them first while they are owed";
+
+/// What a restore says of the channel leaves it holds.
+pub(crate) const CHANNELS_NOTE: &str = "a channel leaf restored from the mnemonic stands as the operator serves it: each state of it \
+	both sides signed is checked and kept, every one of them, but a credit note is signed by the operator alone, and a note it \
+	withholds cannot be found on the chain or anywhere else: the credit the channel was paid and has not folded, and so its balance, \
+	rests on the operator's answer. The wallet deposits the channel's latest state and note with its watchtowers, which answer \
+	an earlier state published on the chain and claim the credit should the wallet be away";
 
 /// What a restore from published trees says of what it took.
 pub(crate) const OFFLINE_NOTE: &str = "restored from published trees, with no word from the operator: every coin is checked against \
@@ -1004,6 +1019,10 @@ impl Wallet {
 				v["state"] = json!(c.state);
 			}
 		}
+		// Each channel leaf held: every state of it both sides signed read and
+		// checked, and its latest note, before the sync deposits it.
+		let channels = self.restore_channels()?;
+		steps.lap(self, "channels");
 		// Offline-refresh plans bound to the mailbox key: kept, their keys
 		// checked against the mnemonic; `sync` takes up each step whose round
 		// is final.
@@ -1029,11 +1048,34 @@ impl Wallet {
 		if !at_once {
 			out["deposits"] = json!({"owed": true, "note": self.spelling.say(DEPOSITS_NOTE)});
 		}
+		if let Some(c) = channels {
+			out["channels"] = c;
+		}
 		if let Some(n) = read_note {
 			out["note"] = json!(n);
 		}
 		out["cost_by_step"] = steps.done();
 		Ok(out)
+	}
+
+	/// What a restore does for the channel leaves it holds: each live one
+	/// read from the operator ([`Wallet::channel_sync`]: every state both
+	/// sides signed, each checked and kept, and the latest note), and the
+	/// note that its balance rests on the operator's answer
+	/// ([`CHANNELS_NOTE`]). `None` when the wallet holds no channel leaf.
+	fn restore_channels(&self) -> Result<Option<Value>, Error> {
+		let mut synced = vec![];
+		let mut held = false;
+		for c in self.store.coins_not_in(&super::store::GONE)? {
+			if self.channel_worth(&c)?.is_none() {
+				continue;
+			}
+			held = true;
+			if c.state == "live" {
+				synced.push(self.channel_sync(&c.leaf_id).unwrap_or_else(|e| json!({"leaf_id": c.leaf_id, "error": e.to_string()})));
+			}
+		}
+		Ok(held.then(|| json!({"synced": synced, "note": self.spelling.say(CHANNELS_NOTE)})))
 	}
 
 	/// Restores the wallet's leaves from published trees alone (`trees`,
