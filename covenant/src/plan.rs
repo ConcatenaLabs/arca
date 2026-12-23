@@ -153,6 +153,34 @@ pub fn key_proof_digest(id: &[u8; 32]) -> [u8; 32] {
 	sha256::Hash::from_engine(e).to_byte_array()
 }
 
+/// The id of a plan of `steps` from the coin `coin`, of `value` in `asset`,
+/// on the chain `chain` under the operator `operator`: see the [module
+/// documentation](self). It names nothing of `L(0)`'s policy but its leaf id,
+/// so a wallet that holds the coin recomputes it from the coin's row and the
+/// steps alone ([`Plan::id`]).
+pub fn plan_id(chain: &Chain, operator: &XOnlyPublicKey, coin: &LeafId, asset: AssetId, value: u64, steps: &[PlanStep]) -> [u8; 32] {
+	let mut e = tagged(PLAN_TAG);
+	e.input(&chain.genesis_bytes());
+	e.input(&operator.serialize());
+	e.input(&coin.0);
+	e.input(&asset.into_inner().to_byte_array());
+	e.input(&value.to_le_bytes());
+	e.input(&[steps.len() as u8]);
+	for s in steps {
+		e.input(&s.value.to_le_bytes());
+		e.input(&s.fee.to_le_bytes());
+		e.input(&s.owner.serialize());
+		e.input(&s.owner_nonce);
+		e.input(&s.operator_nonce);
+		e.input(&s.exit_delay.units().to_le_bytes());
+		e.input(&s.unlock_hash);
+		put_script(&mut e, &s.holder_script);
+		put_script(&mut e, &s.operator_script);
+		e.input(&s.margin.to_le_bytes());
+	}
+	sha256::Hash::from_engine(e).to_byte_array()
+}
+
 impl Plan {
 	/// Checks the plan is well formed: 1 to [`MAX_STEPS`] steps, each leaf
 	/// holding what the coin before it holds less its fee, a margin that
@@ -212,26 +240,7 @@ impl Plan {
 
 	/// The plan's id: see the [module documentation](self).
 	pub fn id(&self) -> [u8; 32] {
-		let mut e = tagged(PLAN_TAG);
-		e.input(&self.chain.genesis_bytes());
-		e.input(&self.operator.serialize());
-		e.input(&self.coin.0);
-		e.input(&self.asset.into_inner().to_byte_array());
-		e.input(&self.value.to_le_bytes());
-		e.input(&[self.steps.len() as u8]);
-		for s in &self.steps {
-			e.input(&s.value.to_le_bytes());
-			e.input(&s.fee.to_le_bytes());
-			e.input(&s.owner.serialize());
-			e.input(&s.owner_nonce);
-			e.input(&s.operator_nonce);
-			e.input(&s.exit_delay.units().to_le_bytes());
-			e.input(&s.unlock_hash);
-			put_script(&mut e, &s.holder_script);
-			put_script(&mut e, &s.operator_script);
-			e.input(&s.margin.to_le_bytes());
-		}
-		sha256::Hash::from_engine(e).to_byte_array()
+		plan_id(&self.chain, &self.operator, &self.coin, self.asset, self.value, &self.steps)
 	}
 
 	/// `L(i)`'s policy, for `i` from 0 (the coin the plan starts from) to the
@@ -405,6 +414,13 @@ mod tests {
 			assert_ne!(q.id(), id);
 		}
 		assert_ne!(key_proof_digest(&id), id);
+		// `L(0)` only by its leaf id: a wallet recomputes the id from its
+		// coin's row and the steps alone.
+		let mut q = p.clone();
+		q.first.owner = key("other");
+		q.first.salt = n("other");
+		assert_eq!(q.id(), id);
+		assert_eq!(plan_id(&p.chain, &p.operator, &p.coin, p.asset, p.value, &p.steps), id);
 	}
 
 	#[test]

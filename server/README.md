@@ -1529,6 +1529,15 @@ schedule, every operator script is the quote's, and no holder's address is a
 script the server knows as an Arca script. A plan submitted again is answered
 with its status.
 
+A plan's status (`plan_status`, `plans`) serves `L(0)`'s owner's attestation
+over the plan's id and, for each step, every field the id commits to (its
+refund's operator script and margin among them). A wallet restored from its
+mnemonic keeps a plan only once it recomputes the id from its own coin's row
+and the steps served and checks the attestation under that coin's own key; a
+coin it does not hold yet is checked so before its plan gives it up. A real
+step of another plan grafted onto a coin of the wallet's makes it mark
+nothing spent.
+
 What the server does with a plan once it holds it:
 
 - A step whose coin is spent otherwise, lost or on the chain is void, and the
