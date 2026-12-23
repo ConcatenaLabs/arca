@@ -3344,7 +3344,10 @@ pub struct PlanStatusRequest {
 }
 
 /// A plan as its holder sees it: `open`, `done`, `cancelled` or `stopped`
-/// (with the reason), and each step.
+/// (with the reason), and each step. With `L(0)`'s owner's signature over
+/// the plan's id, a wallet restored from its mnemonic recomputes the id from
+/// its own coin's row and the steps served, and checks the signature under
+/// that coin's key, before it takes the plan for its own.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PlanStatus {
@@ -3352,6 +3355,8 @@ pub struct PlanStatus {
 	pub coin: String,
 	pub asset: String,
 	pub value: String,
+	/// `L(0)`'s owner's signature over the plan's id.
+	pub attestation: String,
 	pub state: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub reason: Option<String>,
@@ -3371,7 +3376,8 @@ pub struct PlanStepStatus {
 	pub reason: Option<String>,
 	/// The leaf the step makes, as the plan names it: what a wallet restored
 	/// from its mnemonic derives the leaf's key and preimage from, and
-	/// recognises the refund's output by.
+	/// recognises the refund's output by; with the refund's operator script
+	/// and margin, every field the plan's id commits to.
 	pub value: String,
 	pub fee: String,
 	pub owner: String,
@@ -3380,6 +3386,8 @@ pub struct PlanStepStatus {
 	pub exit_delay_units: u16,
 	pub unlock_hash: String,
 	pub holder_script: String,
+	pub operator_script: String,
+	pub margin: String,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub participation_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]

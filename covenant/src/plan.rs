@@ -153,6 +153,93 @@ pub fn key_proof_digest(id: &[u8; 32]) -> [u8; 32] {
 	sha256::Hash::from_engine(e).to_byte_array()
 }
 
+/// The id of a plan of `steps` from the coin `coin`, of `value` in `asset`,
+/// on the chain `chain` under the operator `operator`: see the [module
+/// documentation](self). It names nothing of `L(0)`'s policy but its leaf id,
+/// so a wallet that holds the coin recomputes it from the coin's row and the
+/// steps alone ([`Plan::id`]).
+pub fn plan_id(chain: &Chain, operator: &XOnlyPublicKey, coin: &LeafId, asset: AssetId, value: u64, steps: &[PlanStep]) -> [u8; 32] {
+	let mut e = tagged(PLAN_TAG);
+	e.input(&chain.genesis_bytes());
+	e.input(&operator.serialize());
+	e.input(&coin.0);
+	e.input(&asset.into_inner().to_byte_array());
+	e.input(&value.to_le_bytes());
+	e.input(&[steps.len() as u8]);
+	for s in steps {
+		e.input(&s.value.to_le_bytes());
+		e.input(&s.fee.to_le_bytes());
+		e.input(&s.owner.serialize());
+		e.input(&s.owner_nonce);
+		e.input(&s.operator_nonce);
+		e.input(&s.exit_delay.units().to_le_bytes());
+		e.input(&s.unlock_hash);
+		put_script(&mut e, &s.holder_script);
+		put_script(&mut e, &s.operator_script);
+		e.input(&s.margin.to_le_bytes());
+	}
+	sha256::Hash::from_engine(e).to_byte_array()
+}
+
+/// Checks a plan's steps from a coin of `value`, under the operator
+/// `operator`, are well formed, as [`Plan::check`] does, with nothing of
+/// `L(0)` but the keys `taken` its steps' leaves must not have (`L(0)`'s
+/// owner, where it is known): 1 to [`MAX_STEPS`] steps, each leaf holding
+/// what the coin before it holds less its fee, a margin that leaves
+/// something, a key (not the operator's) and an owner nonce of its own for
+/// every leaf, and a holder's address of its own for every refund, none of
+/// them an operator's script of the plan. A wallet restored from its
+/// mnemonic checks the steps an operator serves so before it holds the coin
+/// the plan starts from.
+pub fn check_steps(operator: &XOnlyPublicKey, value: u64, steps: &[PlanStep], taken: &[XOnlyPublicKey]) -> Result<(), PlanError> {
+	let n = steps.len();
+	if n == 0 || n > MAX_STEPS {
+		return Err(PlanError::StepCount(n));
+	}
+	let mut before = value;
+	let mut keys: Vec<XOnlyPublicKey> = taken.to_vec();
+	keys.push(*operator);
+	let mut nonces: Vec<[u8; 32]> = vec![];
+	let mut holder_scripts: Vec<&Script> = vec![];
+	for (j, s) in steps.iter().enumerate() {
+		let i = j + 1;
+		if s.value == 0 {
+			return Err(PlanError::Empty(i));
+		}
+		if s.value.checked_add(s.fee) != Some(before) {
+			return Err(PlanError::Unbalanced { step: i, before, value: s.value, fee: s.fee });
+		}
+		if s.margin >= before {
+			return Err(PlanError::Margin { step: i, margin: s.margin, before });
+		}
+		if keys.contains(&s.owner) {
+			return Err(PlanError::Key(i));
+		}
+		keys.push(s.owner);
+		if nonces.contains(&s.owner_nonce) {
+			return Err(PlanError::Nonce(i));
+		}
+		nonces.push(s.owner_nonce);
+		for script in [&s.holder_script, &s.operator_script] {
+			if script.is_empty() || script.len() > MAX_SCRIPT {
+				return Err(PlanError::Script(i));
+			}
+		}
+		if s.holder_script == s.operator_script || holder_scripts.contains(&&s.holder_script) {
+			return Err(PlanError::HolderScript(i));
+		}
+		holder_scripts.push(&s.holder_script);
+		before = s.value;
+	}
+	// A holder's address is never the operator's script of any step.
+	for s in steps {
+		if let Some(j) = steps.iter().position(|t| t.operator_script == s.holder_script) {
+			return Err(PlanError::HolderScript(j + 1));
+		}
+	}
+	Ok(())
+}
+
 impl Plan {
 	/// Checks the plan is well formed: 1 to [`MAX_STEPS`] steps, each leaf
 	/// holding what the coin before it holds less its fee, a margin that
@@ -167,71 +254,12 @@ impl Plan {
 		if self.first.htlc.is_some() || self.first.chain != self.chain || self.first.operator != self.operator {
 			return Err(PlanError::First);
 		}
-		let mut before = self.value;
-		let mut keys = vec![self.first.owner, self.operator];
-		let mut nonces: Vec<[u8; 32]> = vec![];
-		let mut holder_scripts: Vec<&Script> = vec![];
-		for (j, s) in self.steps.iter().enumerate() {
-			let i = j + 1;
-			if s.value == 0 {
-				return Err(PlanError::Empty(i));
-			}
-			if s.value.checked_add(s.fee) != Some(before) {
-				return Err(PlanError::Unbalanced { step: i, before, value: s.value, fee: s.fee });
-			}
-			if s.margin >= before {
-				return Err(PlanError::Margin { step: i, margin: s.margin, before });
-			}
-			if keys.contains(&s.owner) {
-				return Err(PlanError::Key(i));
-			}
-			keys.push(s.owner);
-			if nonces.contains(&s.owner_nonce) {
-				return Err(PlanError::Nonce(i));
-			}
-			nonces.push(s.owner_nonce);
-			for script in [&s.holder_script, &s.operator_script] {
-				if script.is_empty() || script.len() > MAX_SCRIPT {
-					return Err(PlanError::Script(i));
-				}
-			}
-			if s.holder_script == s.operator_script || holder_scripts.contains(&&s.holder_script) {
-				return Err(PlanError::HolderScript(i));
-			}
-			holder_scripts.push(&s.holder_script);
-			before = s.value;
-		}
-		// A holder's address is never the operator's script of any step.
-		for s in &self.steps {
-			if let Some(j) = self.steps.iter().position(|t| t.operator_script == s.holder_script) {
-				return Err(PlanError::HolderScript(j + 1));
-			}
-		}
-		Ok(())
+		check_steps(&self.operator, self.value, &self.steps, &[self.first.owner])
 	}
 
 	/// The plan's id: see the [module documentation](self).
 	pub fn id(&self) -> [u8; 32] {
-		let mut e = tagged(PLAN_TAG);
-		e.input(&self.chain.genesis_bytes());
-		e.input(&self.operator.serialize());
-		e.input(&self.coin.0);
-		e.input(&self.asset.into_inner().to_byte_array());
-		e.input(&self.value.to_le_bytes());
-		e.input(&[self.steps.len() as u8]);
-		for s in &self.steps {
-			e.input(&s.value.to_le_bytes());
-			e.input(&s.fee.to_le_bytes());
-			e.input(&s.owner.serialize());
-			e.input(&s.owner_nonce);
-			e.input(&s.operator_nonce);
-			e.input(&s.exit_delay.units().to_le_bytes());
-			e.input(&s.unlock_hash);
-			put_script(&mut e, &s.holder_script);
-			put_script(&mut e, &s.operator_script);
-			e.input(&s.margin.to_le_bytes());
-		}
-		sha256::Hash::from_engine(e).to_byte_array()
+		plan_id(&self.chain, &self.operator, &self.coin, self.asset, self.value, &self.steps)
 	}
 
 	/// `L(i)`'s policy, for `i` from 0 (the coin the plan starts from) to the
@@ -405,6 +433,13 @@ mod tests {
 			assert_ne!(q.id(), id);
 		}
 		assert_ne!(key_proof_digest(&id), id);
+		// `L(0)` only by its leaf id: a wallet recomputes the id from its
+		// coin's row and the steps alone.
+		let mut q = p.clone();
+		q.first.owner = key("other");
+		q.first.salt = n("other");
+		assert_eq!(q.id(), id);
+		assert_eq!(plan_id(&p.chain, &p.operator, &p.coin, p.asset, p.value, &p.steps), id);
 	}
 
 	#[test]
@@ -433,5 +468,26 @@ mod tests {
 		assert_eq!(p.check(), Err(PlanError::First));
 		let mut p = plan(1); p.steps[0].value = 0; p.steps[0].fee = 1_000_000;
 		assert_eq!(p.check(), Err(PlanError::Empty(1)));
+	}
+
+	/// The steps alone, as a wallet restored from its mnemonic checks those
+	/// an operator serves before it holds the coin a plan starts from: what
+	/// the whole plan's check refuses of them, without `L(0)`'s policy.
+	#[test]
+	fn a_plans_steps_are_checked_without_its_first_coin() {
+		let p = plan(2);
+		check_steps(&p.operator, p.value, &p.steps, &[]).unwrap();
+		check_steps(&p.operator, p.value, &p.steps, &[p.first.owner]).unwrap();
+		assert_eq!(check_steps(&p.operator, p.value, &[], &[]), Err(PlanError::StepCount(0)), "no step");
+		let many: Vec<PlanStep> = std::iter::repeat(p.steps[0].clone()).take(2048).collect();
+		assert_eq!(check_steps(&p.operator, p.value, &many, &[]), Err(PlanError::StepCount(2048)), "2048 steps, which a u8 count wraps");
+		assert!(matches!(check_steps(&p.operator, p.value + 1, &p.steps, &[]), Err(PlanError::Unbalanced { step: 1, .. })),
+			"from the coin's own value");
+		let mut q = p.clone(); q.steps[0].owner = q.operator;
+		assert_eq!(check_steps(&q.operator, q.value, &q.steps, &[]), Err(PlanError::Key(1)), "the operator's key");
+		let mut q = p.clone(); q.steps[0].owner = q.first.owner;
+		assert_eq!(check_steps(&q.operator, q.value, &q.steps, &[q.first.owner]), Err(PlanError::Key(1)), "L(0)'s key, where known");
+		let mut q = p.clone(); q.steps[1] = q.steps[0].clone();
+		assert_eq!(check_steps(&q.operator, q.value, &q.steps, &[]), Err(PlanError::Key(2)), "a step repeated");
 	}
 }

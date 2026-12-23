@@ -3,9 +3,14 @@
 //!
 //! - After a drop, the participations that handed their forfeits over run
 //!   again at once, alone: a newcomer that arrived meanwhile waits for the
-//!   next round. The server cannot tell holders apart, so the bound is one
-//!   window per participation that drops: one holder's three coins cost an
-//!   honest refresh three windows, never more.
+//!   next round. The server cannot tell holders apart; one that answered in
+//!   two dropped rounds in a row runs only in a round of its own, so one
+//!   holder's three coins, dropping out one at a time, cost an honest
+//!   refresh two windows, never more.
+//! - A held round built before the server stops gives every participant a
+//!   whole window from when the server serves again: a stop longer than the
+//!   window voids nobody at the restart. A round built while the server runs
+//!   keeps its window from when it was built.
 //! - The coins of a participation voided for its missing forfeits are
 //!   struck: given up again, they wait (the window, doubling with each
 //!   strike) and then run only in a round of their own. A coin paid on out of
@@ -514,12 +519,13 @@ async fn a_strike_falls_on_the_droppers_coins_and_never_on_its_payers_change() {
 
 /// One holder with three coins, B0..B2, each in its own participation beside
 /// an honest A, drops out one at a time: each answers every round until its
-/// turn, then does not. After each drop the answering participations run
-/// again alone, the hostile ones among them. The server cannot tell the
-/// three apart from three holders, so A goes out after one window per
-/// hostile coin, three, and never later: each drop leaves one coin fewer.
+/// turn, then does not. After the first drop the answering participations
+/// run again alone, the hostile ones among them; after the second, each that
+/// answered both runs in a round of its own. The server cannot tell the
+/// three apart from three holders, yet A goes out after two windows, not
+/// three: the last hostile coin, alone, holds back nobody.
 #[tokio::test(flavor = "multi_thread")]
-async fn one_holder_with_three_coins_holds_an_honest_refresh_back_one_window_per_coin() {
+async fn one_holder_with_three_coins_holds_an_honest_refresh_back_two_windows_at_most() {
 	let mut r = start().await;
 	let x = r.x;
 	let (a, _) = credited_board(&mut r, &keypair("A board"), x).await;
@@ -531,44 +537,103 @@ async fn one_holder_with_three_coins_holds_an_honest_refresh_back_one_window_per
 	let t0 = mtp(&r).to_consensus_u32();
 	let ida = submit(&r, &a, &keypair("A new"), VALUE);
 	let idb: Vec<[u8; 32]> = bs.iter().enumerate().map(|(i, b)| submit(&r, b, &keypair(&format!("B{} new", i)), VALUE)).collect();
-	let mut drops = 0;
 	let mut idn = None;
-	loop {
+	for drop in 0..2 {
 		let built = r.server.rounds.run_round().await.unwrap().expect("a round");
 		let ids = members(&r, &built.tx.txid()).await;
 		let hostile: Vec<usize> = (0..3).filter(|i| ids.contains(&idb[*i])).collect();
-		println!("round {} ({}): {} participation(s): A {}, hostile {:?}, N {}", drops, built.tx.txid(), ids.len(), ids.contains(&ida),
+		println!("round {} ({}): {} participation(s): A {}, hostile {:?}, N {}", drop, built.tx.txid(), ids.len(), ids.contains(&ida),
 			hostile, idn.is_some_and(|n| ids.contains(&n)));
 		assert!(ids.contains(&ida));
-		assert_eq!(hostile.len(), 3 - drops, "each drop leaves one hostile coin fewer");
+		assert_eq!(hostile.len(), 3 - drop, "each drop leaves one hostile coin fewer");
 		assert!(idn.is_none_or(|n| !ids.contains(&n)), "the newcomer waits for the re-runs");
 		answer(&r, &ida).await;
 		for i in hostile.iter().skip(1) {
 			answer(&r, &idb[*i]).await;
 		}
 		r.server.rounds.pass().await.unwrap();
-		if hostile.is_empty() {
-			assert_eq!(state_of(&r, &built.tx.txid()).await, RoundState::Broadcast, "A's refresh goes out");
-			break;
-		}
 		window_passes(&r).await;
 		assert_eq!(state_of(&r, &built.tx.txid()).await, RoundState::Lost);
 		assert_eq!(status(&r, &idb[hostile[0]])["state"], "void");
-		drops += 1;
 		if idn.is_none() {
 			let (n, _) = credited_board(&mut r, &keypair("N board"), x).await;
 			idn = Some(submit(&r, &n, &keypair("N new"), VALUE));
 		}
 	}
-	let waited = mtp(&r).to_consensus_u32() - t0;
-	println!("A went out after {} drops, {} s of median time from its submission", drops, waited);
-	assert_eq!(drops, 3, "one window per hostile coin, and no more");
-	// N runs next, and the struck coins never share a round with it.
-	let next = r.server.rounds.run_round().await.unwrap().expect("N's round");
-	assert_eq!(members(&r, &next.tx.txid()).await, vec![idn.unwrap()]);
+	// Confirm the second dropped round's kill spend so its outputs are
+	// spendable as ties for both isolated rounds built side by side.
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	// A and B2 answered in two dropped rounds in a row: each runs alone, in
+	// rounds built side by side, and N, fresh, in a round of its own kind.
+	let (built, failed) = r.server.rounds.run_rounds().await.unwrap();
+	assert!(failed.is_empty(), "{:?}", failed.iter().map(|f| f.1.to_string()).collect::<Vec<_>>());
+	let mut rounds = vec![];
+	for b in &built {
+		let ids = members(&r, &b.tx.txid()).await;
+		println!("round {}: {} participation(s): A {}, B2 {}, N {}", b.tx.txid(), ids.len(), ids.contains(&ida), ids.contains(&idb[2]),
+			ids.contains(&idn.unwrap()));
+		rounds.push((b.tx.txid(), ids));
+	}
+	let alone = |id: [u8; 32]| rounds.iter().find(|(_, ids)| ids.contains(&id)).map(|(t, ids)| (*t, ids.clone()))
+		.unwrap_or_else(|| panic!("a round for {}", common::client::hex(&id)));
+	let (a_round, a_ids) = alone(ida);
+	assert_eq!(a_ids, vec![ida], "A runs alone");
+	assert_eq!(alone(idb[2]).1, vec![idb[2]], "B2 runs alone");
+	assert_eq!(alone(idn.unwrap()).1, vec![idn.unwrap()], "N shares no round with either");
+	answer(&r, &ida).await;
 	answer(&r, &idn.unwrap()).await;
 	r.server.rounds.pass().await.unwrap();
-	assert_eq!(state_of(&r, &next.tx.txid()).await, RoundState::Broadcast, "N's refresh goes out");
+	assert_eq!(state_of(&r, &a_round).await, RoundState::Broadcast, "A's refresh goes out");
+	let waited = mtp(&r).to_consensus_u32() - t0;
+	println!("A went out after two drops, {} s of median time from its submission; B2 still holds its own round", waited);
+	// B2 drops out of its own round: nobody else waits on it.
+	window_passes(&r).await;
+	assert_eq!(state_of(&r, &alone(idb[2]).0).await, RoundState::Lost);
+	assert_eq!(status(&r, &idb[2])["state"], "void");
+}
+
+/// A held round built before the server stops: the server stays down longer
+/// than the window, and at its restart nobody in the round is voided; each
+/// participant has a whole window from then. A round built after the restart
+/// keeps its window from when it was built, and the one held across the stop
+/// is dropped a window after the restart if a forfeit is still missing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_gives_a_held_round_a_whole_window_again() {
+	let mut r = start().await;
+	let x = r.x;
+	let (a, _) = credited_board(&mut r, &keypair("RS A board"), x).await;
+	let (b, _) = credited_board(&mut r, &keypair("RS B board"), x).await;
+	let ida = submit(&r, &a, &keypair("RS A new"), VALUE);
+	let built = r.server.rounds.run_round().await.unwrap().expect("A's held round");
+	let held = built.tx.txid();
+	r.server.rounds.pass().await.unwrap();
+	assert_eq!(state_of(&r, &held).await, RoundState::Built);
+
+	// The server stops for longer than the window.
+	r.server.stop();
+	let window = r.server.params.fill_forfeit_window_seconds;
+	advance_mtp(&r, 2 * window).await;
+	r.restart_server().await;
+	r.synced().await;
+	r.server.rounds.pass().await.unwrap();
+	let st = status(&r, &ida);
+	println!("after a stop of {} s: round {:?}, A {}", 2 * window, state_of(&r, &held).await, st["state"]);
+	assert_eq!(state_of(&r, &held).await, RoundState::Built, "nobody is voided at the restart");
+	assert_eq!(st["state"], "issued", "{}", st);
+
+	// A round built now keeps its window from when it was built.
+	let idb = submit(&r, &b, &keypair("RS B new"), VALUE);
+	let fresh = r.server.rounds.run_round().await.unwrap().expect("B's held round");
+	assert_eq!(members(&r, &fresh.tx.txid()).await, vec![idb]);
+	// A window on: both windows have run, and neither answered.
+	window_passes(&r).await;
+	println!("a window after the restart: A's round {:?}, B's round {:?}", state_of(&r, &held).await, state_of(&r, &fresh.tx.txid()).await);
+	assert_eq!(state_of(&r, &fresh.tx.txid()).await, RoundState::Lost, "a round built while the server serves keeps its window");
+	assert_eq!(state_of(&r, &held).await, RoundState::Lost, "the round held across the stop had a whole window from the restart");
+	assert_eq!(status(&r, &ida)["state"], "void");
+	assert_eq!(status(&r, &idb)["state"], "void");
 }
 
 /// A participation that gives up no coin and wants one leaf of `value` under

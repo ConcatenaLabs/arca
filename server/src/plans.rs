@@ -23,6 +23,9 @@
 //! - its coin passes what a refresh's coins pass, is a leaf of a round, is
 //!   named by no other plan that is open or stopped, and its owner attested
 //!   the plan's id;
+//! - it answers its quote ([`answers_quote`]): the quote was asked for its
+//!   coin, and every step names the margin and the operator's script the
+//!   quote named;
 //! - every step's operator nonce is one the quote drew ([`Plans::quote`]),
 //!   its key owns no leaf and is wanted by nothing else, its salt is new to
 //!   the server (now promised to the step), its key proof, both refund halves
@@ -30,9 +33,8 @@
 //!   opens its unlock hash;
 //! - the plan is well formed ([`arca_covenant::Plan::check`]), every value
 //!   and exit delay is within the operator's bounds, every fee covers the
-//!   asset's schedule at the step's earliest time, every operator script is
-//!   the quote's, and no holder's address is a script the server knows as
-//!   an Arca script.
+//!   asset's schedule at the step's earliest time, and no holder's address
+//!   is a script the server knows as an Arca script.
 //!
 //! Its rules once taken:
 //!
@@ -40,8 +42,15 @@
 //!   round is lost, is void and the plan stopped: the coin it would have
 //!   given up is its holder's again ([`apply`], [`void_rerun`]).
 //! - The watcher releases no batch that holds the current coin of a plan
-//!   that is open or stopped ([`holds_batch`]): a holder away on a plan
-//!   finds its coin unswept, refreshed or not.
+//!   that is open or stopped ([`holds_batch`]) before the plan's own last
+//!   date ([`hold_until`]): a holder away on a plan finds its coin unswept,
+//!   refreshed or not. From that date, by which the holder's wallet has
+//!   synced, no step starts, and the batch is released as any other once no
+//!   step that gives the coin up is in a round: the coin is brought on the
+//!   chain under its holder's key at the release, a leaf a step made by the
+//!   operator's own authorisations where its holder has not handed over its
+//!   own ([`crate::watcher`]). So a holder who stops its own plan holds the
+//!   operator's batch no longer than the plan would have.
 //! - A coin a plan names carries its holder's refund halves while its script
 //!   is unspent, so the operator co-signs no transfer of it
 //!   ([`blocks_transfer`]); a holder gives it up in a round first, by a
@@ -75,7 +84,7 @@ use crate::params::{FeeSchedule, Params};
 use crate::signer::{hex, Signed, SignerClient};
 use crate::store::{
 	LeafRow, LeafState, NewParticipation, NewPlan, NewPlanStep, ParticipationInput, ParticipationOutput, ParticipationRow, ParticipationState,
-	PlanRow, PlanState,
+	PlanRow, PlanState, QuoteTerms,
 	StepState, Store, StoreError, WantedKind,
 };
 use crate::wallet::Wallet;
@@ -439,7 +448,13 @@ impl Plans {
 		} else {
 			self.wallet.receive_script().await.map_err(|e| PlanError::Internal(e.to_string()))?
 		};
-		let operator_script = Script::from(self.store.quote_script_or(&quote_id, fresh.as_bytes()).await?);
+		// The quote names the coin it was asked for and the margin it
+		// quotes: a plan answers it only with both ([`answers_quote`]).
+		let terms = self.store.quote_terms_or(&quote_id, &QuoteTerms {
+			operator_script: fresh.to_bytes(), coin: Some(req.coin.0), margin: Some(margin),
+		}).await?;
+		let operator_script = Script::from(terms.operator_script);
+		let margin = terms.margin.unwrap_or(margin);
 		let steps = nonces.into_iter().map(|operator_nonce| {
 			// Each step runs in the free window of the coin it gives up,
 			// where the schedule asks nothing.
@@ -512,7 +527,7 @@ impl Plans {
 		}
 		p.fresh_rate(&asset).map_err(PlanError::Rate)?;
 		let schedule = p.fees(&asset).map_err(PlanError::OutOfBounds)?;
-		let quoted_script = self.quote_script(&req.quote).await?;
+		answers_quote(self.store.quote_terms(&req.quote).await?.as_ref(), &req.coin, &req.steps)?;
 		let key_digest = key_proof_digest(&id);
 		let mut steps = Vec::with_capacity(n);
 		for (j, s) in req.steps.iter().enumerate() {
@@ -531,9 +546,6 @@ impl Plans {
 			if s.fee < due {
 				return Err(PlanError::OutOfBounds(format!("step {}: a fee of {}; the asset's schedule asks {} in the step's free window", i,
 					s.fee, due)));
-			}
-			if Some(&s.operator_script) != quoted_script.as_ref() {
-				return Err(PlanError::OutOfBounds(format!("step {}: the operator's script is not the one the quote named", i)));
 			}
 			if self.store.arca_script(s.holder_script.as_bytes()).await?.is_some() {
 				return Err(PlanError::OutOfBounds(format!("step {}: the holder's address is a script the server knows as an Arca script: a \
@@ -575,12 +587,6 @@ impl Plans {
 		}
 		log::info!("plan {} accepted: coin {} refreshed by {} step(s) without its holder", hex(&id), req.coin, n);
 		self.status(&id).await
-	}
-
-	/// The script a quote named for the operator's share of every refund.
-	/// `None` when there is no such quote.
-	async fn quote_script(&self, quote: &[u8; 32]) -> Result<Option<Script>, PlanError> {
-		Ok(self.store.quote_script(quote).await?.map(Script::from))
 	}
 
 	/// The plan `id` as its holder sees it.
@@ -687,6 +693,36 @@ impl Plans {
 	}
 }
 
+/// Whether a plan of `steps` from `coin` answers the quote `terms` (`None`
+/// when no such quote is known): the quote was asked for that coin, and
+/// every step names the refund margin and the operator's script the quote
+/// named. A quote's operator nonces are taken by it alone, so a plan answers
+/// one quote; a holder cannot take a quote for one coin, or a margin quoted
+/// for one value, to another.
+pub fn answers_quote(terms: Option<&QuoteTerms>, coin: &LeafId, steps: &[PlanStep]) -> Result<(), PlanError> {
+	let Some(t) = terms else {
+		return Err(PlanError::OutOfBounds("no quote of that id is known: ask for the plan's quote first".into()));
+	};
+	match t.coin {
+		Some(c) if c == coin.0 => {},
+		Some(c) => return Err(PlanError::OutOfBounds(format!("the quote was asked for coin {}, not coin {}: ask for a quote for this coin",
+			LeafId(c), coin))),
+		None => return Err(PlanError::OutOfBounds("the quote names no coin and no margin: ask for the plan's quote again".into())),
+	}
+	let Some(margin) = t.margin else {
+		return Err(PlanError::OutOfBounds("the quote names no margin: ask for the plan's quote again".into()));
+	};
+	for (j, s) in steps.iter().enumerate() {
+		if s.margin != margin {
+			return Err(PlanError::OutOfBounds(format!("step {}: a refund margin of {}; the quote named {}", j + 1, s.margin, margin)));
+		}
+		if s.operator_script.as_bytes() != t.operator_script.as_slice() {
+			return Err(PlanError::OutOfBounds(format!("step {}: the operator's script is not the one the quote named", j + 1)));
+		}
+	}
+	Ok(())
+}
+
 /// The first expiry of the coin `leaf`: from its coin record, or from its
 /// record in the tree for a leaf a step made whose holder has not handed
 /// over its authorisations yet.
@@ -720,6 +756,18 @@ pub async fn apply(store: &Store, params: &Params, now: MedianTime) -> Result<us
 	for id in store.open_plans().await? {
 		let Some(plan) = store.plan(&id).await? else { continue };
 		let Some(next) = plan.next().cloned() else { continue };
+		// A running step whose participation a round's checks voided, or
+		// that no round took before the plan's own last date, is void: it
+		// holds its coin's batch no longer ([`holds_batch`]).
+		if next.state == StepState::Running {
+			let until = plan_hold_until(store, &plan).await?;
+			if let Some(ParticipationState::Void | ParticipationState::Expired) =
+				store.settle_running_step(&id, next.step.idx, past_last_date(now.to_consensus_u32(), until).as_deref()).await?
+			{
+				log::warn!("plan {}: step {} is void and the plan stopped: its participation will not run", hex(&id), next.step.idx);
+			}
+			continue;
+		}
 		if next.state != StepState::Waiting {
 			continue;
 		}
@@ -741,6 +789,15 @@ pub async fn apply(store: &Store, params: &Params, now: MedianTime) -> Result<us
 			}
 			Ok::<_, StoreError>(())
 		};
+		// Past the plan's own last date no step starts: its batch is
+		// released as any other, and the coin goes home on the chain.
+		if let Some(until) = plan_hold_until(store, &plan).await? {
+			if now.to_consensus_u32() >= until {
+				void(format!("the plan is past its own last date, median time {}: coin {} is its holder's, brought on the chain under its \
+					key at its batch's release", until, LeafId(coin))).await?;
+				continue;
+			}
+		}
 		match row.state {
 			LeafState::Live => {},
 			// Its holder's own participation holds it: no step runs from it,
@@ -877,12 +934,65 @@ pub async fn void_rerun(store: &Store, again: &[[u8; 32]], round: &Txid) -> Resu
 	Ok(out)
 }
 
+/// The median time until which the watcher may hold the batch of a plan's
+/// current coin, by the plan's own dates, for a plan of `steps` steps from a
+/// coin whose first expiry is `first_expiry`: the first expiry its last coin
+/// has at the earliest if every step runs (each runs no earlier than
+/// [`FeeSchedule::FREE_FROM`] before its coin's first expiry, and each new
+/// batch expires no sooner than the acceptance horizon after its round), as
+/// the holder's wallet reckons it. The wallet syncs before then, and a coin
+/// whose holder is away past it is as any coin whose holder is away past its
+/// expiry.
+pub fn hold_until(first_expiry: u32, steps: usize) -> u32 {
+	let gain = arca_covenant::WalletPolicy::DEFAULT_HORIZON.saturating_sub(FeeSchedule::FREE_FROM);
+	first_expiry.saturating_add(gain.saturating_mul(steps as u32))
+}
+
+/// [`hold_until`] for the plan `plan`: `None` when the first expiry of the
+/// coin it starts from cannot be read.
+pub async fn plan_hold_until(store: &Store, plan: &PlanRow) -> Result<Option<u32>, StoreError> {
+	Ok(coin_expiry(store, &plan.coin).await?.map(|e| hold_until(e, plan.steps.len())))
+}
+
+/// Whether the batch of a plan's current coin is held at `now`: while a step
+/// that gives the coin up is running (its round decides the coin: released,
+/// the coin is the step's; lost, it is the holder's again, and must not have
+/// been swept meanwhile), and otherwise until the plan's own last date
+/// `until` ([`hold_until`]); held while that date cannot be read.
+pub fn holds_at(running: bool, now: u32, until: Option<u32>) -> bool {
+	running || until.is_none_or(|u| now < u)
+}
+
+/// Whether a running step whose participation stands at `state` (once
+/// [`Store::settle_running_step`] has settled it) is in a round that decides
+/// its coin at `now`, the plan's own last date `until`: an issued one is; a
+/// pending one only before that date (past it, it is voided first); a
+/// released one is the round's already, its step done at the next pass
+/// ([`finish`]); a void or expired one never runs.
+pub fn running_holds(state: ParticipationState, now: u32, until: Option<u32>) -> bool {
+	match state {
+		ParticipationState::Issued => true,
+		ParticipationState::Pending => until.is_none_or(|u| now < u),
+		ParticipationState::Released | ParticipationState::Void | ParticipationState::Expired => false,
+	}
+}
+
+/// Why a running step's participation still pending at `now` is voided:
+/// `now` is at or past the plan's own last date `until`. `None` before it,
+/// or while it cannot be read.
+fn past_last_date(now: u32, until: Option<u32>) -> Option<String> {
+	until.filter(|u| now >= *u).map(|u| format!("no round took the step's participation by the plan's own last date, median time {}: \
+		its coin is its holder's, brought on the chain under its key at its batch's release", u))
+}
+
 /// Why the batch at output `vout` of the round `round_id` must not be
-/// released now, or `None`: it holds the current coin of a plan that is
-/// open or stopped, which is not on the chain. A holder away on a plan
-/// finds that coin unswept, whether the step that gives it up has run or
-/// not.
-pub async fn holds_batch(store: &Store, round_id: i64, vout: u32) -> Result<Option<String>, StoreError> {
+/// released at `now`, or `None`: it holds the current coin of a plan that
+/// is open or stopped, which is not on the chain, while [`holds_at`] says
+/// so. A holder away on a plan finds that coin unswept, whether the step
+/// that gives it up has run or not; past the plan's own last date the batch
+/// is released as any other, the coin brought on the chain under its
+/// holder's key ([`crate::watcher`]).
+pub async fn holds_batch(store: &Store, round_id: i64, vout: u32, now: u32) -> Result<Option<String>, StoreError> {
 	for id in store.unfinished_plans().await? {
 		let Some(plan) = store.plan(&id).await? else { continue };
 		let Some(coin) = plan.current_coin() else { continue };
@@ -894,7 +1004,68 @@ pub async fn holds_batch(store: &Store, round_id: i64, vout: u32) -> Result<Opti
 		if matches!(row.state, LeafState::Lost | LeafState::Expired) || !store.sightings_of(&row.script_pubkey).await?.is_empty() {
 			continue;
 		}
-		return Ok(Some(format!("it holds coin {}, the current coin of plan {} ({})", LeafId(coin), hex(&id), plan.state.as_str())));
+		let until = plan_hold_until(store, &plan).await?;
+		// A step holds the batch past the plan's own last date only while a
+		// round decides its participation: one voided by a round's checks
+		// holds nothing, and one no round took by that date is voided first
+		// ([`Store::settle_running_step`]).
+		let mut running = false;
+		for s in plan.steps.iter().filter(|s| s.state == StepState::Running) {
+			if let Some(state) = store.settle_running_step(&id, s.step.idx, past_last_date(now, until).as_deref()).await? {
+				running |= running_holds(state, now, until);
+			}
+		}
+		if !holds_at(running, now, until) {
+			continue;
+		}
+		let why = match until {
+			Some(u) if running && now >= u => format!("a step that gives it up is in a round, past the plan's own last date {}", u),
+			Some(u) => format!("until the plan's own last date, median time {}", u),
+			None => "the date of the coin it starts from cannot be read".to_string(),
+		};
+		return Ok(Some(format!("it holds coin {}, the current coin of plan {} ({}): {}", LeafId(coin), hex(&id), plan.state.as_str(), why)));
+	}
+	Ok(None)
+}
+
+/// Whether the live coin `leaf` of a released batch is one the watcher brings
+/// on the chain under its holder's key whatever it does with other coins
+/// ([`crate::watcher`]): a leaf a step made whose holder never handed over
+/// its unroll authorisations ([`unhanded_step_leaf`]), or the current coin of
+/// a plan that is open or stopped, whose batch is released past the plan's
+/// own last date ([`holds_batch`]). Either way its holder is away on the
+/// plan.
+pub async fn brought_at_release(store: &Store, leaf: &[u8; 32]) -> Result<bool, StoreError> {
+	if unhanded_step_leaf(store, leaf).await?.is_some() {
+		return Ok(true);
+	}
+	for (id, _) in store.plans_naming(leaf).await? {
+		let Some(plan) = store.plan(&id).await? else { continue };
+		if matches!(plan.state, PlanState::Open | PlanState::Stopped) && plan.current_coin() == Some(*leaf) {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
+/// The preimage of the step of a plan that made the leaf `leaf`, while its
+/// holder has not handed over its unroll authorisations (its record is
+/// empty): with the operator's own authorisations it brings the leaf on the
+/// chain under its holder's key ([`crate::watcher`]). `None` for any other
+/// leaf.
+pub async fn unhanded_step_leaf(store: &Store, leaf: &[u8; 32]) -> Result<Option<[u8; 32]>, StoreError> {
+	let Some(row) = store.leaf(leaf).await? else { return Ok(None) };
+	if !row.record.is_empty() {
+		return Ok(None);
+	}
+	for (id, how) in store.plans_naming(leaf).await? {
+		if how != "made" {
+			continue;
+		}
+		let Some(plan) = store.plan(&id).await? else { continue };
+		if let Some(s) = plan.steps.iter().find(|s| s.leaf_id == Some(*leaf) && s.state == StepState::Done) {
+			return Ok(Some(s.step.preimage));
+		}
 	}
 	Ok(None)
 }
@@ -1068,4 +1239,114 @@ pub async fn refund_for(store: &Store, params: &Params, leaf: &[u8; 32]) -> Resu
 		}
 	}
 	Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+	use elements::secp256k1_zkp::{Keypair, Secp256k1};
+	use elements::Script;
+
+	use arca_covenant::plan::PlanStep;
+	use arca_covenant::{LeafId, RelativeTime, WalletPolicy};
+
+	use super::{answers_quote, hold_until, holds_at, past_last_date, running_holds, PlanError};
+	use crate::params::FeeSchedule;
+	use crate::store::{ParticipationState, QuoteTerms};
+
+	const DAY: u32 = 86_400;
+
+	fn step(margin: u64, operator_script: &[u8]) -> PlanStep {
+		let owner = Keypair::from_seckey_slice(&Secp256k1::new(), &[5; 32]).unwrap().x_only_public_key().0;
+		PlanStep {
+			value: 90_000, fee: 0, owner, owner_nonce: [1; 32], operator_nonce: [2; 32], exit_delay: RelativeTime::from_units(254).unwrap(),
+			unlock_hash: [3; 32], holder_script: Script::from(vec![0x00, 0x14, 4]), operator_script: Script::from(operator_script.to_vec()),
+			margin,
+		}
+	}
+
+	fn refused(r: Result<(), PlanError>) -> String {
+		match r {
+			Err(e @ PlanError::OutOfBounds(_)) => e.to_string(),
+			other => panic!("refused out of bounds: {:?}", other),
+		}
+	}
+
+	/// A plan answers its quote only for the coin it was asked for, with the
+	/// margin and the operator's script it named at every step.
+	#[test]
+	fn a_plan_answers_its_quote_for_its_coin_and_margin() {
+		let coin = LeafId([7; 32]);
+		let quoted = QuoteTerms { operator_script: vec![0x51], coin: Some(coin.0), margin: Some(300) };
+		answers_quote(Some(&quoted), &coin, &[step(300, &[0x51]), step(300, &[0x51])]).expect("as quoted");
+		assert!(refused(answers_quote(None, &coin, &[step(300, &[0x51])])).contains("no quote"));
+		assert!(refused(answers_quote(Some(&quoted), &LeafId([8; 32]), &[step(300, &[0x51])])).contains("was asked for coin"),
+			"a quote for another coin");
+		let m = refused(answers_quote(Some(&quoted), &coin, &[step(300, &[0x51]), step(1, &[0x51])]));
+		assert!(m.contains("step 2") && m.contains("margin of 1"), "{}", m);
+		assert!(refused(answers_quote(Some(&quoted), &coin, &[step(301, &[0x51])])).contains("margin"), "a larger margin");
+		assert!(refused(answers_quote(Some(&quoted), &coin, &[step(300, &[0x52])])).contains("operator's script"));
+		let unbound = QuoteTerms { operator_script: vec![0x51], coin: None, margin: None };
+		assert!(refused(answers_quote(Some(&unbound), &coin, &[step(300, &[0x51])])).contains("ask for the plan's quote again"));
+		let no_margin = QuoteTerms { margin: None, ..quoted.clone() };
+		assert!(refused(answers_quote(Some(&no_margin), &coin, &[step(300, &[0x51])])).contains("no margin"));
+	}
+
+	/// The batch of a plan's current coin is held until the plan's own last
+	/// date, the wallet's reckoning of its last coin's first expiry, and past
+	/// it only while a step that gives the coin up is in a round.
+	#[test]
+	fn a_plans_batch_is_held_no_longer_than_its_own_dates() {
+		assert_eq!(FeeSchedule::FREE_FROM, 5 * DAY);
+		let e0 = 1_800_000_000;
+		let gain = WalletPolicy::DEFAULT_HORIZON - FeeSchedule::FREE_FROM;
+		assert_eq!(hold_until(e0, 1), e0 + gain);
+		assert_eq!(hold_until(e0, 6), e0 + 6 * gain);
+		assert_eq!(hold_until(u32::MAX - 1, 6), u32::MAX, "saturates");
+		// A step runs no earlier than five days before its coin's expiry, and
+		// a batch made then expires no sooner than the horizon after: the last
+		// coin's expiry, at the earliest.
+		let mut e = e0;
+		for _ in 0..3 {
+			e = (e - FeeSchedule::FREE_FROM) + WalletPolicy::DEFAULT_HORIZON;
+		}
+		assert_eq!(hold_until(e0, 3), e);
+		let until = hold_until(e0, 2);
+		assert!(holds_at(false, e0 + DAY, Some(until)), "past the first coin's expiry, within the plan's dates");
+		assert!(holds_at(false, until - 1, Some(until)));
+		assert!(!holds_at(false, until, Some(until)), "released from the plan's last date");
+		assert!(!holds_at(false, until + 30 * DAY, Some(until)));
+		assert!(holds_at(true, until + 30 * DAY, Some(until)), "a step in a round decides the coin first");
+		assert!(holds_at(false, until + 30 * DAY, None), "held while the date cannot be read");
+	}
+
+	/// A running step holds its coin's batch past the plan's own last date
+	/// only while a round decides its participation: not once a round's
+	/// checks voided it, nor while it is still pending past that date (it is
+	/// voided then, and its coin goes home).
+	#[test]
+	fn a_running_step_holds_its_batch_only_while_a_round_decides_it() {
+		use ParticipationState::{Expired, Issued, Pending, Released, Void};
+		let u = 1_800_000_000;
+		let until = Some(u);
+		let (before, past) = (u - 1, u + 30 * DAY);
+		for now in [before, u, past] {
+			assert!(running_holds(Issued, now, until), "in a round that decides the coin");
+			assert!(!running_holds(Void, now, until), "voided by a round's checks");
+			assert!(!running_holds(Expired, now, until));
+			assert!(!running_holds(Released, now, until), "the round's already");
+		}
+		assert!(running_holds(Pending, before, until));
+		assert!(!running_holds(Pending, u, until), "from the plan's last date");
+		assert!(!running_holds(Pending, past, until));
+		assert!(running_holds(Pending, past, None), "held while the date cannot be read");
+		// The batch, as `holds_batch` reads it past the date.
+		assert!(!holds_at(running_holds(Void, past, until), past, until), "a void participation holds nothing");
+		assert!(!holds_at(running_holds(Pending, past, until), past, until), "nor one no round took");
+		assert!(holds_at(running_holds(Issued, past, until), past, until), "an issued one does");
+		assert!(holds_at(running_holds(Void, before, until), before, until), "before the date the plan's own dates hold it");
+		// A pending participation is voided only from that date.
+		assert_eq!(past_last_date(before, until), None);
+		assert!(past_last_date(u, until).is_some_and(|why| why.contains(&u.to_string())));
+		assert_eq!(past_last_date(past, None), None, "nothing is voided while the date cannot be read");
+	}
 }

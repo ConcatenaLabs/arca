@@ -323,6 +323,11 @@ impl Wallet {
 		self.spendable(c).await
 	}
 
+	/// How many of the wallet's coins of `asset` it can spend now.
+	pub async fn spendable_count(&self, asset: AssetId) -> Result<usize, WalletError> {
+		Ok(self.spendable_of(self.store.wallet_coins(Some(&asset.into_inner().to_byte_array())).await?).await?.len())
+	}
+
 	/// What the wallet can spend now, per asset.
 	pub async fn balance(&self) -> Result<BTreeMap<AssetId, u64>, WalletError> {
 		let mut b = BTreeMap::new();
@@ -374,7 +379,7 @@ impl Wallet {
 		// Refuse an asset the node does not accept before anything else.
 		self.fee_for(req.fee_asset, 1).await?;
 		let _one = self.building.lock().await;
-		self.build_locked(&req.outputs, req.connector, req.fee_asset, &[], &[], &[]).await
+		self.build_locked(&req.outputs, req.connector, req.fee_asset, &[], &[], &[], 1).await
 	}
 
 	/// Builds and signs a transaction that spends `coin` back to the wallet,
@@ -385,12 +390,19 @@ impl Wallet {
 	/// unbroadcast) can never confirm. Refused (`Raced`) when `coin` is spent
 	/// or not spendable now.
 	pub async fn spend_back(&self, coin: &WalletCoin, fee_asset: AssetId) -> Result<Built, WalletError> {
+		self.spend_back_split(coin, fee_asset, 1).await
+	}
+
+	/// Like [`Self::spend_back`], splitting the change into at least
+	/// `min_pieces` coins (as long as each piece is at least [`MIN_SHARE`]) so
+	/// parallel re-runs of a dropped held round each have a tie coin of their own.
+	pub async fn spend_back_split(&self, coin: &WalletCoin, fee_asset: AssetId, min_pieces: u32) -> Result<Built, WalletError> {
 		self.fee_for(fee_asset, 1).await?;
 		let _one = self.building.lock().await;
 		if !self.store.wallet_coin_at(&coin.txid, coin.vout).await?.is_some_and(|w| w.spent_by.is_none()) || !self.spendable(coin).await? {
 			return Err(WalletError::Raced);
 		}
-		self.build_locked(&[], None, fee_asset, &[], &[], std::slice::from_ref(coin)).await
+		self.build_locked(&[], None, fee_asset, &[], &[], std::slice::from_ref(coin), min_pieces.max(1)).await
 	}
 
 	/// How many of the wallet's coins can issue a round's sweep token now:
@@ -470,15 +482,16 @@ impl Wallet {
 				return Err(WalletError::Round(format!("the token {} must be paid once, as one atom", t)));
 			}
 		}
-		let built = self.build_locked(&outputs, Some(connector), fee_asset, foreign, &issuers, ties).await?;
+		let built = self.build_locked(&outputs, Some(connector), fee_asset, foreign, &issuers, ties, 1).await?;
 		Ok((built, made))
 	}
 
 	/// Builds and signs, the build lock held: `foreign` are the first inputs,
 	/// each with its own witness, then `issuers`, each issuing one atom of its
 	/// token ([`token_of`]), and `forced` follow them.
+	#[allow(clippy::too_many_arguments)]
 	async fn build_locked(&self, outputs_req: &[ExplicitOutput], connector: Option<AssetAmount>, fee_asset: AssetId,
-		foreign: &[Foreign], issuers: &[WalletCoin], forced: &[WalletCoin]) -> Result<Built, WalletError>
+		foreign: &[Foreign], issuers: &[WalletCoin], forced: &[WalletCoin], mut min_pieces: u32) -> Result<Built, WalletError>
 	{
 		for o in outputs_req {
 			if o.value == 0 {
@@ -565,15 +578,16 @@ impl Wallet {
 				// Change paid in shares makes a larger transaction: when its
 				// fee is more than the fee asset's coins hold, the change
 				// stays whole instead.
-				if matches!(&e, WalletError::Insufficient { asset, .. } if *asset == fee_asset) && !shares.is_empty() {
+				if matches!(&e, WalletError::Insufficient { asset, .. } if *asset == fee_asset) && (!shares.is_empty() || min_pieces > 1) {
 					shares.clear();
+					min_pieces = 1;
 					change_scripts.clear();
 					fee = self.fee_for(fee_asset, 1).await?;
 					continue;
 				}
 				return Err(e);
 			}
-			let (tx, paid) = self.assemble(foreign, &chosen, issuers.len(), &outputs, fee_asset, fee, &shares, &mut change_scripts).await?;
+			let (tx, paid) = self.assemble(foreign, &chosen, issuers.len(), &outputs, fee_asset, fee, &shares, min_pieces, &mut change_scripts).await?;
 			let vsize = Self::signed_vsize(&tx, foreign.len());
 			let needed = self.fee_for(fee_asset, vsize).await?;
 			if needed <= paid {
@@ -617,7 +631,7 @@ impl Wallet {
 	/// than make an output too small to relay. Returns the fee it pays.
 	#[allow(clippy::too_many_arguments)]
 	async fn assemble(&self, foreign: &[Foreign], coins: &[WalletCoin], issuing: usize, outputs: &[TxOut], fee_asset: AssetId, fee: u64,
-		shares: &BTreeMap<AssetId, u64>, change_scripts: &mut BTreeMap<(AssetId, u32), Script>) -> Result<(Transaction, u64), WalletError>
+		shares: &BTreeMap<AssetId, u64>, min_pieces: u32, change_scripts: &mut BTreeMap<(AssetId, u32), Script>) -> Result<(Transaction, u64), WalletError>
 	{
 		let mut held: BTreeMap<AssetId, u64> = BTreeMap::new();
 		for f in foreign {
@@ -649,7 +663,7 @@ impl Wallet {
 				continue;
 			}
 			if left > 0 {
-				let pieces = change_pieces(left, shares.get(&a).copied().unwrap_or(0), self.config.pool_coins);
+				let pieces = change_pieces_min(left, shares.get(&a).copied().unwrap_or(0), self.config.pool_coins, min_pieces);
 				for (k, piece) in pieces.into_iter().enumerate() {
 					let script = match change_scripts.get(&(a, k as u32)) {
 						Some(s) => s.clone(),
@@ -941,10 +955,26 @@ pub const MIN_SHARE: u64 = 100_000;
 /// the first taking what does not divide evenly; else one. A share below
 /// [`MIN_SHARE`] keeps the change whole.
 pub fn change_pieces(left: u64, share: u64, pool_coins: u32) -> Vec<u64> {
-	if share < MIN_SHARE || pool_coins <= 1 || left < share.saturating_mul(2) {
+	change_pieces_min(left, share, pool_coins, 1)
+}
+
+/// Like [`change_pieces`], splitting into at least `min_pieces` outputs when
+/// each output is still at least [`MIN_SHARE`].
+pub fn change_pieces_min(left: u64, share: u64, pool_coins: u32, min_pieces: u32) -> Vec<u64> {
+	let by_share = if share < MIN_SHARE || pool_coins <= 1 || left < share.saturating_mul(2) {
+		1
+	} else {
+		(left / share).min(pool_coins as u64).max(1)
+	};
+	let by_min = if min_pieces <= 1 {
+		1
+	} else {
+		(min_pieces as u64).min(left / MIN_SHARE).min(pool_coins.max(1) as u64).max(1)
+	};
+	let k = by_share.max(by_min);
+	if k <= 1 {
 		return vec![left];
 	}
-	let k = (left / share).min(pool_coins as u64).max(1);
 	let each = left / k;
 	let mut out = vec![each; k as usize];
 	out[0] += left - each * k;
@@ -979,5 +1009,16 @@ mod tests {
 		assert_eq!(change_pieces(1_000_000_000, 2_000_000, 64).len(), 64, "at most pool_coins shares");
 		assert_eq!(change_pieces(5_000, 1_000, 64), vec![5_000], "a share below MIN_SHARE keeps it whole");
 		assert_eq!(change_pieces(500_000_000, 3_000_000, 1), vec![500_000_000], "pool_coins 1 keeps it whole");
+	}
+
+	#[test]
+	fn change_pieces_min_splits_for_parallel_reruns() {
+		let p = change_pieces_min(1_611_000, 1_562_500, 64, 3);
+		assert_eq!((p.len(), p.iter().sum::<u64>()), (3, 1_611_000));
+		assert!(p.iter().all(|&v| v >= MIN_SHARE));
+		// Too small for 3 MIN_SHARE pieces: caps at left / MIN_SHARE = 2.
+		assert_eq!(change_pieces_min(250_000, 1_562_500, 64, 3), vec![125_000, 125_000]);
+		// Below 2 * MIN_SHARE: stays whole.
+		assert_eq!(change_pieces_min(150_000, 1_562_500, 64, 3), vec![150_000]);
 	}
 }

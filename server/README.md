@@ -1526,8 +1526,20 @@ is wanted by nothing else; each step's salt is new to the server (promised to
 the step from then on); every signature verifies, every preimage opens its
 hash, every value and exit delay is within bounds, every fee covers the
 schedule, every operator script is the quote's, and no holder's address is a
-script the server knows as an Arca script. A plan submitted again is answered
-with its status.
+script the server knows as an Arca script. The quote names the coin it was
+asked for and the margin it quotes: a plan answers it only for that coin, with
+that margin and that operator script at every step (`out_of_bounds`
+otherwise; a quote that names neither is answered by no plan, and its holder
+asks again). A plan submitted again is answered with its status.
+
+A plan's status (`plan_status`, `plans`) serves `L(0)`'s owner's attestation
+over the plan's id and, for each step, every field the id commits to (its
+refund's operator script and margin among them). A wallet restored from its
+mnemonic keeps a plan only once it recomputes the id from its own coin's row
+and the steps served and checks the attestation under that coin's own key; a
+coin it does not hold yet is checked so before its plan gives it up. A real
+step of another plan grafted onto a coin of the wallet's makes it mark
+nothing spent.
 
 What the server does with a plan once it holds it:
 
@@ -1536,9 +1548,26 @@ What the server does with a plan once it holds it:
   step whose round is lost: a step runs only under the leaf its plan names, so
   it is not run again.
 - The watcher releases no batch that holds the current coin of a plan that is
-  open or stopped, whether its step has run or not: a holder away on a plan
-  finds that coin unswept. A plan is over once it is done or its holder
-  cancels it (`cancel_plan`, signed by the plan's mailbox key).
+  open or stopped, whether its step has run or not, until the plan's own last
+  date: the first expiry its last coin has at the earliest, the coin it starts
+  from's first expiry plus 22 days a step (the acceptance horizon less the
+  five days before a coin's expiry from which a step runs), as the holder's
+  wallet reckons it. A holder away on a plan finds that coin unswept. From
+  that date no step starts, and once no step that gives the coin up is in a
+  round the batch is released as any other. A step is in a round only while
+  its participation is issued: one a round's checks voided voids the step
+  and stops the plan, and one still pending at that date is voided with it,
+  its coin given back, so no round takes it once the batch is released. The
+  coin is then brought on the chain
+  under its holder's key before any sweep, a leaf a step made by the
+  operator's own unroll authorisations where its holder has not handed over
+  its own. So a holder that stops its own plan holds the operator's batch no
+  longer than the plan would have. A plan is over once it is done or its
+  holder cancels it (`cancel_plan`, signed by the plan's mailbox key).
+- A key a waiting or running step names is that step's alone: a coin paid to
+  it out of round, a board under it, or a resting order's credit to it is
+  refused (`key_reused`), so no one stops a plan by taking its next leaf's
+  key first.
 - A coin a plan names carries its holder's refund halves for as long as its
   script is unspent; with one, the operator alone could void a reassignment of
   it. So no transfer of such a coin is co-signed (`planned`); its holder
@@ -1578,7 +1607,15 @@ Every step is paid from the reserve of the output it spends where the node
 accepts the batch's asset for fees, else from a wallet coin. The operator
 needs no deposit for this: it holds every coin's record, and as a member of
 every node and the maker of every entry it holds the authorisations and the
-preimages. `[watcher] unroll_at_release` (on by default) turns it on.
+preimages. `[watcher] unroll_at_release` (on by default) turns it on. A coin
+an offline-refresh plan names whose holder is away on it (the plan's current
+coin, its batch released past the plan's own last date, or a leaf a step made
+whose unroll authorisations its holder never handed over) is brought so
+whatever that setting, the latter by the operator's own authorisations. On a
+pass on which a coin's step fails (a fee, the signer, the chain), no sweep of
+its batch follows: the sweep would take what that coin rests on. A sweep that
+takes such a leaf all the same owes it to its holder, by the owner nonce its
+batch names.
 
 **Watchtowers.** A watchtower is a wallet run as `arca watchtower serve`
 (the CLI's README): it holds deposits of other wallets' coins and brings each
@@ -1940,9 +1977,12 @@ releases. A forfeit names the round's connector asset, which only that
 transaction issues, so one signed for a round that never confirms spends
 nothing. A participation whose forfeits have not come
 `[fills] forfeit_window_seconds` after its round was built (by the chain's
-median time) is voided, its coins its owner's again; the round is dropped
-unbroadcast, killed on the chain by a spend of one of its own coins, and the
-participations that did hand theirs over run again in the next round. The
+median time), or, for a round built before the server stopped, after the
+server serves again (nobody can hand a forfeit over while it is stopped, so a
+stop longer than the window voids nobody at the restart), is voided, its coins
+its owner's again; the round is dropped unbroadcast, killed on the chain by a
+spend of one of its own coins, and the participations that did hand theirs
+over run again in the next round. The
 signer is asked for its half of a forfeit only once its round meets its chain
 requirement: for a round whose every input is the operator wallet's own coin,
 once the node holds it in its mempool or a block (woken as the pass over the
@@ -1967,17 +2007,26 @@ too):
 
 - After a drop, the participations that handed their forfeits over run
   again at once, alone: while any of them can run, the next round of the
-  asset takes them and no newcomer. An answering participation so goes out
-  at most one window late for each participation that drops out beside it,
-  whoever joins meanwhile. The bound is per participation, not per holder:
-  the server cannot tell holders apart. A wallet draws a fresh key for every
-  coin; anyone can bind its own leaves to another wallet's mailbox key,
-  since only the leaf's key signs that binding; and the payer and the payee
-  of a payment out of round rest on the same board or batch leaf. So one
-  holder that brings several coins, each in a participation of its own, and
-  lets one drop in each round, holds the others back one window per coin.
-  Each such coin costs it a board, and the operator a spend that kills the
-  dropped round.
+  asset takes them and no newcomer. The server cannot tell holders apart. A
+  wallet draws a fresh key for every coin; anyone can bind its own leaves to
+  another wallet's mailbox key, since only the leaf's key signs that
+  binding; and the payer and the payee of a payment out of round rest on the
+  same board or batch leaf. So one holder could bring several coins, each in
+  a participation of its own, and let one drop in each round. A
+  participation that answered in two dropped rounds in a row therefore runs
+  only in a round of its own from then on, unstruck, built beside the
+  others' (up to 32 an asset at each build): an answering participation goes
+  out at most two windows late, however many coins drop out beside it,
+  whoever joins meanwhile, and a hostile coin left alone holds back nobody.
+  Each build makes every asset's shared rounds (and those that give up
+  nothing, and the shared fill rounds) before any round of its own, and a
+  round of its own beyond an asset's first in a build only while the pool
+  keeps a coin it can spend of the asset and of its fee asset beside it.
+- A dropped round is killed on the chain by a spend that costs the operator
+  a small fee; at most 4 are made in any forfeit window of median time. A
+  kill past that waits for a later pass, unless a round built meanwhile
+  spends one of the coins the drop freed and kills it in passing, so one
+  holder's many drops cost the operator no more than that.
 - Each coin a voided participation gave up is struck, and with it every
   coin paid on from it out of round, by its holder or by whoever it paid:
   the server follows each reassignment and fill output back to the coins
@@ -1991,7 +2040,8 @@ too):
   struck through any fill. A participation giving up a struck coin waits (`This waits until
   median time …`), the window at first and doubling with each strike on it
   or on the coins it was paid on from, up to a day, and then runs only in a
-  round of its own, where it holds back nobody. A round that goes out with
+  round of its own, where it holds back nobody, one such round an asset at
+  each build, after the isolated ones. A round that goes out with
   it clears the strike, on it and on the coins it was paid on from. Its void
   reason says so.
 - A wallet that hands over its forfeits before broadcast says so on the
@@ -2262,7 +2312,8 @@ mempool or an unfinalised block, so neither a round dropped unbroadcast nor one
 lost to an order race or shallow reorg before finality leaves anything in the
 signer's record. A take whose
 forfeits have not come `[fills] forfeit_window_seconds` (600 unless set) after
-its round was built, by the chain's median time, is voided, its coins given
+its round was built, by the chain's median time (after the server serves again,
+for a round built before it stopped), is voided, its coins given
 back; the round is dropped unbroadcast, its coins freed, and every take that
 did hand its forfeits over runs again in the round built after it. A take's
 preimage goes out once its round is final, as any participation's:
@@ -2283,10 +2334,10 @@ had handed over stays given up, its owner's on the chain). A round dropped
 unbroadcast is killed on the chain: the server spends one of the round's own
 coins back to its wallet at once, in a transaction of its own (its fee in the
 round's fee asset while the node accepts it, else in another it accepts), and
-tries again at every pass until one is under way, so the dropped round can
-never confirm, whoever holds it, and every wallet that signed a forfeit for it
-sees it gone. That costs the operator one small transaction's fee for each
-round dropped.
+tries again at every pass until one is under way (at most 4 in a forfeit
+window, as above), so the dropped round can never confirm, whoever holds it,
+and every wallet that signed a forfeit for it sees it gone. That costs the
+operator one small transaction's fee for each round dropped.
 
 ### Rollbacks
 
@@ -3302,7 +3353,7 @@ canonical binary form. Every object refuses a field it does not know.
 | `POST owed_claim` | Claims what is owed for a swept coin as one new leaf, signed by the coin's owner key; answered as `participation_status` answers the repayment participation |
 | `POST plan_quote` | A quote for an offline-refresh plan from a coin (see Offline refresh: plans): the quote's id, the coin's asset, value and first expiry, the earliest time of step 1's round, the operator's script for every refund, and for each step its operator nonce, fee and refund margin |
 | `POST submit_plan` | Accepts a plan, answered as `plan_status` answers |
-| `POST plan_status` | A plan by its id: `open`, `done`, `cancelled` or `stopped` (with the reason), and each step: `waiting`, `running`, `done` or `void` (with the reason), the leaf it makes as the plan names it (value, fee, owner key, both nonces, exit delay, unlock hash, the holder's address), the coin it gives up, its participation, its round and the round's state, and its leaf with its place in the tree and, once its round is final, its record. Not authenticated: the id names the plan |
+| `POST plan_status` | A plan by its id: its coin, asset and value, `L(0)`'s owner's attestation over the plan's id, `open`, `done`, `cancelled` or `stopped` (with the reason), and each step: `waiting`, `running`, `done` or `void` (with the reason), the leaf it makes as the plan names it (value, fee, owner key, both nonces, exit delay, unlock hash, the holder's address), its refund's operator script and margin (with those, every field the plan's id commits to), the coin it gives up, its participation, its round and the round's state, and its leaf with its place in the tree and, once its round is final, its record. Not authenticated: the id names the plan |
 | `POST plans` | Every plan whose leaves are bound to the authenticated key (a wallet's mailbox key), the newest first, each as `plan_status` answers it |
 | `POST cancel_plan` | Cancels the steps of a plan that have not started, on the plan's mailbox key's signature over `SHA256(T ‖ T ‖ genesis_hash ‖ S ‖ plan id)`, `T = SHA256("Arca/plan-cancel")`; a plan with a step in a round is cancelled once that round decides it |
 | `POST plan_leaf` | Takes the holder's unroll authorisations for a leaf a step of its plan made, signed by the leaf's key, and keeps the leaf's full record |
@@ -4215,7 +4266,9 @@ and one paid on from it out of round, waiting and then running alone, its
 strike cleared once it answers; a payee that drops out leaving its payer's
 change unstruck, in the next shared round, while the payee's coin and the
 coins it pays on from it wait and run alone; one holder with three coins
-holding an honest refresh back one window per coin, the bound; and a wallet
+holding an honest refresh back two windows at most, the bound; a held round
+built before the server stops for longer than the window, whose participants
+get a whole window from the restart; and a wallet
 that hands over its forfeits
 only after broadcast refused in words, its coin untouched, while an operator
 with a sweep takes it. The collection of the coins whose own paths finish
@@ -4496,15 +4549,21 @@ with no holder present, its participation wanting the plan's leaf, the old
 batch released and swept only after the step, and a coin a step gave up
 brought on the chain answered with that step's refund, which pays the holder
 the step's value at its address. A stopped plan's coin is held, its batch not
-released past its expiry, until the holder cancels the plan. A step whose
+released past its expiry, until the holder cancels the plan, and one whose
+holder never cancels it no longer than the plan's own last date, the coin then
+brought on the chain under its holder's key. A running step whose
+participation a round's checks voided is void and its plan stopped, and one
+still pending at the plan's own last date is voided with its step, its coin
+given back: neither holds its batch past that date. A step whose
 round is lost (its block disconnected and the operator's input taken by
 another transaction, final) is void, the plan stopped, and the holder takes
 the coin the step gave up home with nothing answering it. Every refusal of a
 quote and a plan (an operator script not the quote's, a holder address that
 is an Arca script, a nonce the quote did not draw, an unbalanced step, an
 exit delay above the operator's, a second plan of one coin, seven steps,
-another key's attestation, a board, a key another plan holds) is asserted by
-its code.
+another key's attestation, a board, a key another plan holds, a quote asked
+for another coin, a margin not the quote's, a coin paid out of round to the
+key a waiting step names) is asserted by its code.
 
 `tests/signer_outage.rs` takes a batch to its expiry with the signer
 stopped: the watcher's passes cannot sign its token's release, and the
