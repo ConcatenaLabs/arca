@@ -891,6 +891,15 @@ policy asks that every one of them lie past the exit deadline. The valid coin
 builds every transaction that brings it on-chain: the unroll and entry of each
 batch leaf, each `checkpoint_tx`, each `reassignment_tx`.
 
+`CoinRecord::terms()` reads from the record alone, with none of those checks and
+no transaction, what `resolve` finds of the coin: its id, its leaf, its asset
+and value, and the sweep its checkpoint takes (`CoinTerms`). They are what the
+messages its owner signs to give it up are built over, so a wallet checks such a
+signature before it checks the record (`CoinTerms::checkpoint_message`,
+`CoinTerms::checks_checkpoint` for a reassignment's checkpoint pair): a
+restoring wallet takes a coin the operator serves as spent for its history
+only on that evidence.
+
 The record cannot show what is on-chain. `coin.lineage()` lists every leaf and
 checkpoint the coin descends from, and `coin.check_lineage(on_chain)` refuses the
 coin if an index of the chain reports any of them on-chain; a wallet without such

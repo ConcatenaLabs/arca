@@ -815,20 +815,7 @@ impl ValidCoin {
 	/// of the payer's when refunded ([`crate::lock::LockSpend::signer`]),
 	/// without an exit.
 	pub fn checkpoint_spent(&self, lock: Option<LockSpend>, exit: bool, value: u64) -> CheckpointPolicy {
-		let owner = match (lock, self.leaf.lock_policy()) {
-			(Some(spend), Some(policy)) => spend.signer(&policy),
-			_ => self.leaf.owner,
-		};
-		let exit = exit.then(|| crate::checkpoint::CheckpointExit {
-			delay: self.leaf.exit_delay,
-			landing: self.leaf.landing.map(|l| crate::LandingTerms {
-				min_value: value.saturating_sub(self.value.saturating_sub(l.min_value)), own_index: true, ..l
-			}),
-		});
-		CheckpointPolicy {
-			owner, operator: self.leaf.operator, salt: checkpoint_salt(&self.leaf.salt),
-			chain: self.leaf.chain, sweep: self.sweep, v2: self.leaf.v2, exit,
-		}
+		checkpoint_spent(&self.leaf, self.sweep, self.value, lock, exit, value)
 	}
 
 	/// Whether this coin may move into a checkpoint with its owner's exit:
@@ -1054,6 +1041,81 @@ impl SeenReassignments {
 			self.count += 1;
 		}
 		Ok(())
+	}
+}
+
+/// The checkpoint a coin of `leaf`, of `coin_value`, under `sweep`, moves
+/// into when spent by `lock` (`None` for a coin that is no lock), with its
+/// owner's exit when `exit` is set, keeping `value`
+/// ([`ValidCoin::checkpoint_spent`]).
+fn checkpoint_spent(leaf: &LeafPolicy, sweep: Option<Sweep>, coin_value: u64, lock: Option<LockSpend>, exit: bool, value: u64)
+	-> CheckpointPolicy
+{
+	let owner = match (lock, leaf.lock_policy()) {
+		(Some(spend), Some(policy)) => spend.signer(&policy),
+		_ => leaf.owner,
+	};
+	let exit = exit.then(|| crate::checkpoint::CheckpointExit {
+		delay: leaf.exit_delay,
+		landing: leaf.landing.map(|l| crate::LandingTerms {
+			min_value: value.saturating_sub(coin_value.saturating_sub(l.min_value)), own_index: true, ..l
+		}),
+	});
+	CheckpointPolicy {
+		owner, operator: leaf.operator, salt: checkpoint_salt(&leaf.salt),
+		chain: leaf.chain, sweep, v2: leaf.v2, exit,
+	}
+}
+
+/// What a coin record names of its coin, read from the record alone
+/// ([`CoinRecord::terms`]): its id, its leaf, its asset and value, and the
+/// sweep its checkpoint takes, as [`CoinRecord::resolve`] finds them for a
+/// record that checks. None of the checks against the chain or a policy is
+/// made: these are the terms the messages its owner signs to give it up are
+/// built over (a checkpoint, a forfeit), so a signature of its owner's over
+/// one of them can be checked before the record is, and says the owner gave
+/// up the coin the record names. Whether that coin is real is the record's
+/// checks' to say.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoinTerms {
+	pub id: LeafId,
+	pub leaf: LeafPolicy,
+	pub asset: AssetId,
+	pub value: u64,
+	pub sweep: Option<Sweep>,
+}
+
+impl CoinTerms {
+	/// The checkpoint the coin moves into ([`ValidCoin::checkpoint_spent`]).
+	pub fn checkpoint_spent(&self, lock: Option<LockSpend>, exit: bool, value: u64) -> CheckpointPolicy {
+		checkpoint_spent(&self.leaf, self.sweep, self.value, lock, exit, value)
+	}
+
+	/// Whether the coin may move into a checkpoint with its owner's exit
+	/// ([`ValidCoin::exit_allowed`]).
+	pub fn exit_allowed(&self) -> bool {
+		crate::checkpoint::exit_allowed(&self.leaf)
+	}
+
+	/// What the coin's owner and the operator sign to spend it by `lock` into
+	/// its checkpoint of `value`, with its owner's exit when `exit` is set:
+	/// the message [`TransferPlan::checkpoint_message`] builds for it.
+	pub fn checkpoint_message(&self, lock: Option<LockSpend>, exit: bool, value: u64) -> Result<CsfsMessage, SpendError> {
+		let out = ExplicitOutput::new(self.asset, value, self.checkpoint_spent(lock, exit, value).script_pubkey());
+		Ok(self.leaf.message(self.asset, self.value, &[out])?)
+	}
+
+	/// Whether `pair` is the one that spends the coin by `lock` into its
+	/// checkpoint of `value` (with its owner's exit when `exit` is set): its
+	/// owner's half, or the lock's signer's, and the operator's, as a
+	/// reassignment's record carries it and [`CoinRecord::resolve`] checks
+	/// it.
+	pub fn checks_checkpoint(&self, lock: Option<LockSpend>, exit: bool, value: u64, pair: &Pair) -> bool {
+		let out = ExplicitOutput::new(self.asset, value, self.checkpoint_spent(lock, exit, value).script_pubkey());
+		match (self.leaf.lock_policy(), lock) {
+			(Some(policy), Some(spend)) => LockSpender { policy, spend }.verify(self.asset, self.value, &[out], pair).is_ok(),
+			_ => self.leaf.verify(self.asset, self.value, &[out], pair).is_ok(),
+		}
 	}
 }
 
@@ -1404,6 +1466,68 @@ impl CoinRecord {
 			return Err(TransferError::DepthLimit { hops: coin.hops, limit: DEPTH_LIMIT });
 		}
 		Ok(coin)
+	}
+
+	/// The terms of the coin the record names, read from the record alone
+	/// ([`CoinTerms`]): its leaf id, leaf, asset, value and sweep, as
+	/// [`Self::resolve`] finds them, with none of its checks. An error only
+	/// for a record whose parts cannot name a coin (no input, an index past
+	/// its outputs, a fill of no order).
+	pub fn terms(&self) -> Result<CoinTerms, TransferError> {
+		self.terms_in(0)
+	}
+
+	fn terms_in(&self, depth: usize) -> Result<CoinTerms, TransferError> {
+		if depth > MAX_HOPS {
+			return Err(TransferError::TooDeep);
+		}
+		let spent = |coins: &[CoinTerms], inputs: &[TransferInput]| -> Vec<(LeafId, [u8; 32])> {
+			coins.iter().zip(inputs).map(|(c, i)| (c.id, c.checkpoint_spent(i.lock, i.exit, i.checkpoint_value).taproot().program())).collect()
+		};
+		match self {
+			CoinRecord::Leaf { record, .. } => Ok(CoinTerms {
+				id: record.leaf_id()?, leaf: record.leaf(), asset: record.asset, value: record.value,
+				sweep: record.schedule.sweep_path(true, record.burn),
+			}),
+			CoinRecord::Accumulator { record, .. } => Ok(CoinTerms {
+				id: record.leaf_id()?, leaf: record.leaf(), asset: record.asset, value: record.value,
+				sweep: record.schedule.sweep_path(true, record.burn),
+			}),
+			CoinRecord::Board(record) => Ok(CoinTerms {
+				id: record.leaf_id(), leaf: record.leaf(), asset: record.asset, value: record.value,
+				sweep: Some(board_sweep(record.operator, record.exit_delay)),
+			}),
+			CoinRecord::Transfer(t) => {
+				if t.inputs.is_empty() {
+					return Err(TransferError::Inputs(0));
+				}
+				let mine = t.outputs.get(t.index as usize)
+					.ok_or(TransferError::Index { index: t.index as usize, count: t.outputs.len() })?;
+				let coins = t.inputs.iter().map(|i| i.coin.terms_in(depth + 1)).collect::<Result<Vec<_>, _>>()?;
+				let parts = spent(&coins, &t.inputs);
+				let first = &coins[0];
+				let leaf = t.leaf.policy(first.leaf.operator, first.leaf.chain);
+				Ok(CoinTerms { id: transfer_id(&parts, &t.outputs, t.index, &leaf.program()), leaf, asset: mine.asset, value: mine.value,
+					sweep: first.sweep })
+			},
+			CoinRecord::Fill(f) => {
+				let fill = &f.fill;
+				let index = f.index as usize;
+				let mine = fill.outputs.get(index).ok_or(TransferError::Index { index, count: fill.outputs.len() })?;
+				let order = fill.order.terms_in(depth + 1)?;
+				let op = order.leaf.order_policy().ok_or(TransferError::NotAnOrder)?;
+				let coins = fill.inputs.iter().map(|i| i.coin.terms_in(depth + 1)).collect::<Result<Vec<_>, _>>()?;
+				let hash = fill_hash((order.id, order.leaf.program()), &spent(&coins, &fill.inputs), &fill.outputs);
+				let leaf = match (index, fill.partial, &f.leaf) {
+					(0, _, FillLeaf::Credit { .. }) => op.credit_leaf().ok_or_else(|| TransferError::Fill("the order's credit keys are used up".into()))?,
+					(1, true, FillLeaf::Rest { .. }) => op.next().leaf(),
+					(_, _, FillLeaf::New(l)) => l.policy(op.operator, op.chain),
+					_ => return Err(TransferError::Fill(format!("output {} of a fill is not the coin its record names", index))),
+				};
+				Ok(CoinTerms { id: LeafId::compute(&hash, &[index as u8], &leaf.program()), leaf, asset: mine.asset, value: mine.value,
+					sweep: order.sweep })
+			},
+		}
 	}
 
 	/// Checks the record from the batches up, against `rounds` (the round

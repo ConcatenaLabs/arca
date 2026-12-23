@@ -249,6 +249,45 @@ fn transfer_mut(r: &mut CoinRecord) -> &mut Transfer {
 	}
 }
 
+/// What a record names of its coin, read from the record alone
+/// (`CoinRecord::terms`), is what its checks find: the id, leaf, asset,
+/// value and sweep of a batch leaf, of each hop of a lineage and of a swap.
+/// The checkpoint message built over the terms of each coin a reassignment
+/// spends is the one its owner and the operator signed, so a signature of
+/// the owner's that gives a coin up is checked before its record is. A
+/// record whose parts name no coin has no terms.
+#[test]
+fn a_records_terms_are_what_its_checks_find() {
+	let f = fx();
+	let h = &f.hops;
+	for r in [&h.a_base, &h.c_base, &h.b1_record, &h.a_change_record, &h.c2_record, &h.b2_record, &h.d_record] {
+		let coin = r.resolve(&f.rounds, &f.policy).unwrap();
+		let t = r.terms().unwrap();
+		assert_eq!((t.id, t.leaf, t.asset, t.value, t.sweep), (coin.id, coin.leaf, coin.asset, coin.value, coin.sweep));
+		assert_eq!(t.exit_allowed(), coin.exit_allowed());
+		if let CoinRecord::Transfer(tr) = r {
+			for i in &tr.inputs {
+				let it = i.coin.terms().unwrap();
+				let m = it.checkpoint_message(i.lock, i.exit, i.checkpoint_value).unwrap().digest;
+				assert!(arca_covenant::sign::verify_digest(&i.checkpoint.owner, &m, &it.leaf.owner), "the owner's half checks");
+				assert!(arca_covenant::sign::verify_digest(&i.checkpoint.operator, &m, &it.leaf.operator), "the operator's half checks");
+				let other = it.checkpoint_message(i.lock, i.exit, i.checkpoint_value + 1).unwrap().digest;
+				assert!(!arca_covenant::sign::verify_digest(&i.checkpoint.owner, &other, &it.leaf.owner), "and no other checkpoint's");
+				assert!(it.checks_checkpoint(i.lock, i.exit, i.checkpoint_value, &i.checkpoint), "the pair checks");
+				assert!(!it.checks_checkpoint(i.lock, i.exit, i.checkpoint_value, &i.reassignment), "another pair does not");
+				assert!(!it.checks_checkpoint(i.lock, i.exit, i.checkpoint_value - 1, &i.checkpoint), "nor at another value");
+			}
+		}
+	}
+	let mut none = h.b1_record.clone();
+	transfer_mut(&mut none).inputs.clear();
+	assert!(none.terms().is_err(), "a transfer of no input names no coin");
+	let mut past = h.b1_record.clone();
+	let n = transfer(&past).outputs.len() as u8;
+	transfer_mut(&mut past).index = n;
+	assert!(past.terms().is_err(), "an index past the outputs names no coin");
+}
+
 #[test]
 fn each_bad_record_is_refused() {
 	let f = fx();
