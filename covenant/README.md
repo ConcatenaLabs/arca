@@ -896,9 +896,13 @@ no transaction, what `resolve` finds of the coin: its id, its leaf, its asset
 and value, and the sweep its checkpoint takes (`CoinTerms`). They are what the
 messages its owner signs to give it up are built over, so a wallet checks such a
 signature before it checks the record (`CoinTerms::checkpoint_message`,
-`CoinTerms::checks_checkpoint` for a reassignment's checkpoint pair): a
-restoring wallet takes a coin the operator serves as spent for its history
-only on that evidence.
+`CoinTerms::checks_checkpoint` for a reassignment's checkpoint pair, which
+refuses whatever `resolve` refuses of such an input without a transaction or
+a time: a checkpoint of nothing or of more than the coin, an exit the coin
+does not allow, a lock path named for a coin that is no lock or none for one
+that is, a claim whose preimage does not open the lock's hash): a restoring
+wallet takes a coin the operator serves as spent for its history only on that
+evidence.
 
 The record cannot show what is on-chain. `coin.lineage()` lists every leaf and
 checkpoint the coin descends from, and `coin.check_lineage(on_chain)` refuses the

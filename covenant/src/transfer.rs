@@ -1109,12 +1109,21 @@ impl CoinTerms {
 	/// checkpoint of `value` (with its owner's exit when `exit` is set): its
 	/// owner's half, or the lock's signer's, and the operator's, as a
 	/// reassignment's record carries it and [`CoinRecord::resolve`] checks
-	/// it.
+	/// it. Every check `resolve` makes of such an input that needs no
+	/// transaction and no time is made here too: a checkpoint of nothing or
+	/// of more than the coin holds, an exit the coin does not allow, a lock
+	/// spend of a coin that is no lock or none of one that is, and a claim
+	/// whose preimage does not open the lock's hash, are none.
 	pub fn checks_checkpoint(&self, lock: Option<LockSpend>, exit: bool, value: u64, pair: &Pair) -> bool {
+		if value == 0 || value > self.value || (exit && !self.exit_allowed()) {
+			return false;
+		}
 		let out = ExplicitOutput::new(self.asset, value, self.checkpoint_spent(lock, exit, value).script_pubkey());
 		match (self.leaf.lock_policy(), lock) {
-			(Some(policy), Some(spend)) => LockSpender { policy, spend }.verify(self.asset, self.value, &[out], pair).is_ok(),
-			_ => self.leaf.verify(self.asset, self.value, &[out], pair).is_ok(),
+			(Some(policy), Some(spend)) => spend.check(&policy).is_ok()
+				&& LockSpender { policy, spend }.verify(self.asset, self.value, &[out], pair).is_ok(),
+			(None, None) => self.leaf.verify(self.asset, self.value, &[out], pair).is_ok(),
+			(Some(_), None) | (None, Some(_)) => false,
 		}
 	}
 }
