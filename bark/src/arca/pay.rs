@@ -2598,6 +2598,9 @@ impl Wallet {
 				if row.owner_key != owner_key || self.keys.leaf_xonly(&nonce)? != owner {
 					return Err(Error::Refused("the record's owner key is not the key this wallet derives from its nonce".into()));
 				}
+				if !payer && !self.adopting.get() {
+					self.check_incoming_lock(&nonce, &row.purpose, &record)?;
+				}
 				(false, row.state == "pending")
 			},
 			// A restore takes a coin paid to a key of the mnemonic that the

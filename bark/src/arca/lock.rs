@@ -697,15 +697,94 @@ impl Wallet {
 	/// The coin row of the lock the wallet holds as `role` under `hash`.
 	pub(crate) fn lock_row(&self, role: &str, hash: &str) -> Result<Option<CoinRow>, Error> {
 		let state = if role == "payee" { LOCK_IN } else { LOCK_OUT };
-		for c in self.store.coins_in(state)? {
-			let Ok(record) = CoinRecord::from_bytes(&c.record) else { continue };
-			if let Some((t, ..)) = lock_terms(&record) {
-				if hex(&t.payment_hash) == hash {
-					return Ok(Some(c));
+		self.lock_row_in(&[state], role, hash)
+	}
+
+	/// The coin row of the lock the wallet holds as `role` under `hash` across
+	/// `states`, verifying role ownership when checking shared states like
+	/// `"sending"`.
+	fn lock_row_in(&self, states: &[&str], role: &str, hash: &str) -> Result<Option<CoinRow>, Error> {
+		for state in states {
+			for c in self.store.coins_in(state)? {
+				let Ok(record) = CoinRecord::from_bytes(&c.record) else { continue };
+				let Some((t, owner, ..)) = lock_terms(&record) else { continue };
+				if hex(&t.payment_hash) != hash {
+					continue;
 				}
+				if *state == "sending" {
+					let Ok(my_key) = self.keys.leaf_xonly(&c.owner_nonce) else { continue };
+					let matches_role = if role == "payee" { my_key == owner } else { my_key == t.refunder };
+					if !matches_role {
+						continue;
+					}
+				}
+				return Ok(Some(c));
 			}
 		}
 		Ok(None)
+	}
+
+	/// Validates that an incoming `htlc-2` payee lock under `nonce` (whose local
+	/// nonce record has `purpose`) matches a lock request or open BTC swap offer
+	/// created by this wallet, preventing unsolicited locks from burning nonces
+	/// or occupying instant room.
+	pub(crate) fn check_incoming_lock(&self, nonce: &[u8; 32], purpose: &str, record: &CoinRecord) -> Result<(), Error> {
+		let Some((lt, ..)) = lock_terms(record) else { return Ok(()); };
+		if purpose != "lock" {
+			return Err(Error::Refused(format!(
+				"an htlc-2 lock paid to a nonce drawn for {:?}, not a lock request", purpose
+			)));
+		}
+		let nonce_hex = hex(nonce);
+		let lh = hex(&lt.payment_hash);
+		let locks = self.locks_map()?;
+		for (k, rec) in &locks {
+			let Some(("payee", rec_hash)) = k.split_once('/') else { continue };
+			if rec["nonce"].as_str() == Some(nonce_hex.as_str()) {
+				if rec_hash != lh {
+					return Err(Error::Refused(format!(
+						"the htlc-2 lock for hash {} uses a nonce drawn for lock hash {}", lh, rec_hash
+					)));
+				}
+				return Ok(());
+			}
+		}
+		if let Some(req_rec) = locks.get(&format!("payee/{}", lh)) {
+			if req_rec["nonce"].as_str().is_some_and(|n| n != nonce_hex) {
+				return Err(Error::Refused(format!(
+					"the htlc-2 lock for hash {} uses a different nonce than the wallet's lock request", lh
+				)));
+			}
+			return Ok(());
+		}
+		// A BTC swap maker publishes a `lock_key` before knowing the taker's
+		// hash; accept an early lock only if it matches that open swap's nonce,
+		// asset, and value.
+		let (rec_asset, rec_val) = match record {
+			CoinRecord::Leaf { record: r, .. } => (Some(r.asset), Some(r.value)),
+			CoinRecord::Board(b) => (Some(b.asset), Some(b.value)),
+			CoinRecord::Accumulator { record: r, .. } => (Some(r.asset), Some(r.value)),
+			CoinRecord::Transfer(t) => t.outputs.get(t.index as usize).map(|o| (Some(o.asset), Some(o.value))).unwrap_or((None, None)),
+			CoinRecord::Fill(f) => f.fill.outputs.get(f.index as usize).map(|o| (Some(o.asset), Some(o.value))).unwrap_or((None, None)),
+		};
+		for swap in self.btc_swaps_map()?.values() {
+			if Self::swap_over(swap) {
+				continue;
+			}
+			if swap["lock_key"]["owner_nonce"].as_str() == Some(nonce_hex.as_str()) {
+				let asset_ok = rec_asset.is_some_and(|a| swap["asset"].as_str() == Some(a.to_string().as_str()));
+				let val_ok = rec_val.is_some_and(|v| swap["atoms"].as_str() == Some(v.to_string().as_str()));
+				if asset_ok && val_ok {
+					return Ok(());
+				}
+				return Err(Error::Refused(format!(
+					"the htlc-2 lock for swap nonce {} does not match the open swap's asset and amount", nonce_hex
+				)));
+			}
+		}
+		Err(Error::Refused(format!(
+			"unsolicited htlc-2 lock for hash {} with no matching lock request or open swap", lh
+		)))
 	}
 
 	/// When the payee of a lock must start taking it home on the chain, a
@@ -890,7 +969,7 @@ impl Wallet {
 	/// Gives the lock coin `row` up by `spend` into a leaf of the wallet's
 	/// own, its margins out of it.
 	fn end_lock(&mut self, row: CoinRow, spend: LockSpend, purpose: &str) -> Result<Value, Error> {
-		let (_, a) = self.held(&row)?;
+		let (_, a) = self.held_followed(&row)?;
 		let coin = a.valid;
 		let asset = coin.asset;
 		let info = self.server_info()?;
@@ -953,7 +1032,8 @@ impl Wallet {
 						r["leaf_id"] = json!(row.leaf_id);
 						self.set_lock("payee", &hash, r)?;
 					}
-					let mut pre = rec["preimage"].as_str().map(unhex32).transpose()?;
+					let mut pre = rec["preimage"].as_str().and_then(|p| unhex32(p).ok())
+						.filter(|p| hex(&sha256::Hash::hash(p).to_byte_array()) == hash);
 					let st = self.lock_status(&hash).ok();
 					// Refunded to its payer from its timeout: the lock is gone. The
 					// operator's word is unsigned, so it ends nothing it could not
@@ -974,9 +1054,16 @@ impl Wallet {
 						continue;
 					}
 					if pre.is_none() {
-						pre = st.as_ref().and_then(|s| s["preimage"].as_str()).map(unhex32).transpose()?;
+						pre = st.as_ref().and_then(|s| s["preimage"].as_str()).and_then(|p| unhex32(p).ok())
+							.filter(|p| hex(&sha256::Hash::hash(p).to_byte_array()) == hash);
 					}
 					let Some(p) = pre else { continue };
+					// Once at or past the lock's home date, do not start a new
+					// out-of-round claim (which would set the coin to `sending`);
+					// let `locks_home` take it directly on the chain.
+					if self.held_followed(&row).and_then(|(_, a)| self.lock_home(&a.valid, 60)).is_ok_and(|home| now >= home) {
+						continue;
+					}
 					out.push(match self.lock_claim(&hash, p) {
 						Ok(v) => json!({"payment_hash": hash, "role": "payee", "claimed": v["transfer"]["outputs"]}),
 						Err(e) => json!({"payment_hash": hash, "role": "payee", "error": e.to_string()}),
@@ -1035,6 +1122,29 @@ impl Wallet {
 				_ => {},
 			}
 		}
+		// Close any unmatched `lock_in` coins (e.g. arrived via catch-up) once
+		// the operator reports them refunded after their timeout.
+		for c in self.store.coins_in(LOCK_IN)? {
+			let Ok(record) = CoinRecord::from_bytes(&c.record) else { continue };
+			let Some((t, ..)) = lock_terms(&record) else { continue };
+			let h = hex(&t.payment_hash);
+			if self.lock_rec("payee", &h)?.is_some() {
+				continue;
+			}
+			let timeout = t.timeout.to_consensus_u32() as u64;
+			if now < timeout {
+				continue;
+			}
+			if let Ok(st) = self.lock_status(&h) {
+				let refunded = st["locks"].as_array().is_some_and(|l| {
+					l.iter().any(|x| x["leaf_id"] == c.leaf_id.as_str() && x["state"] == "refunded")
+				});
+				if refunded {
+					self.store.set_coin_spent(&c.leaf_id, "unmatched lock refunded to its payer from its timeout")?;
+					out.push(json!({"payment_hash": h, "role": "payee", "state": "refunded", "unmatched": true}));
+				}
+			}
+		}
 		out.extend(self.locks_home(talk)?);
 		Ok(out)
 	}
@@ -1044,30 +1154,53 @@ impl Wallet {
 	/// keeps: the payee's held, claimed once the preimage is known; the
 	/// payer's locked, refunded from its timeout unless claimed.
 	pub(crate) fn adopt_locks(&mut self) -> Result<(), Error> {
+		let mut candidates: Vec<(String, CoinRow)> = vec![];
 		for (state, role) in [(LOCK_IN, "payee"), (LOCK_OUT, "payer")] {
 			for c in self.store.coins_in(state)? {
-				let Ok(record) = CoinRecord::from_bytes(&c.record) else { continue };
-				let Some((t, owner, ..)) = lock_terms(&record) else { continue };
-				let h = hex(&t.payment_hash);
-				if self.lock_rec(role, &h)?.is_some() {
+				candidates.push((role.to_string(), c));
+			}
+		}
+		for c in self.store.coins_in("sending")? {
+			let Ok(record) = CoinRecord::from_bytes(&c.record) else { continue };
+			let Some((t, owner, ..)) = lock_terms(&record) else { continue };
+			let Ok(my_key) = self.keys.leaf_xonly(&c.owner_nonce) else { continue };
+			if my_key == owner {
+				candidates.push(("payee".to_string(), c));
+			} else if my_key == t.refunder {
+				candidates.push(("payer".to_string(), c));
+			}
+		}
+		for (role, c) in candidates {
+			let Ok(record) = CoinRecord::from_bytes(&c.record) else { continue };
+			let Some((t, owner, ..)) = lock_terms(&record) else { continue };
+			let h = hex(&t.payment_hash);
+			if self.lock_rec(&role, &h)?.is_some() {
+				continue;
+			}
+			let mut rec = json!({"role": role, "hash": h, "asset": c.asset, "value": c.value.to_string(), "leaf_id": c.leaf_id,
+				"timeout": t.timeout.to_consensus_u32(), "restored": true, "created_at": wall_now()});
+			if role == "payee" {
+				// Only auto-adopt an unmatched payee lock as paid during an
+				// explicit restore (nonce marked "restored"): on a live wallet
+				// or catch-up ("catchup"), an unsolicited htlc-2 lock with no
+				// local request must never be marked paid or unrolled at the
+				// wallet's expense.
+				let restored_nonce = self.store.nonce(&c.owner_nonce)?.is_some_and(|n| n.purpose == "restored");
+				if !restored_nonce {
 					continue;
 				}
-				let mut rec = json!({"role": role, "hash": h, "asset": c.asset, "value": c.value.to_string(), "leaf_id": c.leaf_id,
-					"timeout": t.timeout.to_consensus_u32(), "restored": true, "created_at": wall_now()});
-				if role == "payee" {
-					rec["state"] = json!("held");
-					rec["nonce"] = json!(hex(&c.owner_nonce));
-					// A restore cannot tell whether the lost device paid for it:
-					// held as paid, so it is taken on the chain from its home date
-					// unless claimed, and its claim there waits for the preimage.
-					rec["paid"] = json!(true);
-				} else {
-					rec["state"] = json!("locked");
-					rec["refund_nonce"] = json!(hex(&c.owner_nonce));
-					rec["payee"] = json!(hex(&owner.serialize()));
-				}
-				self.set_lock(role, &h, rec)?;
+				rec["state"] = json!("held");
+				rec["nonce"] = json!(hex(&c.owner_nonce));
+				// A restore cannot tell whether the lost device paid for it:
+				// held as paid, so it is taken on the chain from its home date
+				// unless claimed, and its claim there waits for the preimage.
+				rec["paid"] = json!(true);
+			} else {
+				rec["state"] = json!("locked");
+				rec["refund_nonce"] = json!(hex(&c.owner_nonce));
+				rec["payee"] = json!(hex(&owner.serialize()));
 			}
+			self.set_lock(&role, &h, rec)?;
 		}
 		Ok(())
 	}
@@ -1085,16 +1218,25 @@ impl Wallet {
 		let now = self.now()?.to_consensus_u32() as u64;
 		for (k, rec) in self.locks_map()? {
 			let (role, hash) = k.split_once('/').map(|(a, b)| (a.to_string(), b.to_string())).unwrap_or_default();
-			let Some(row) = self.lock_row(&role, &hash)? else { continue };
+			let states: &[&str] = if role == "payee" { &[LOCK_IN, "sending"] } else { &[LOCK_OUT, "sending"] };
+			let Some(row) = self.lock_row_in(states, &role, &hash)? else { continue };
 			if self.store.exit(&row.leaf_id)?.is_some() {
 				continue;
 			}
 			let due = match role.as_str() {
 				"payee" => {
 					let owed = matches!(rec["state"].as_str(), Some("asked" | "held")) && (!rec["preimage"].is_null() || rec["paid"] == true);
-					let (_, a) = self.held(&row)?;
-					let home = self.lock_home(&a.valid, 60)?;
-					owed && now >= home
+					if !owed {
+						false
+					} else {
+						match self.held_followed(&row).and_then(|(_, a)| self.lock_home(&a.valid, 60)) {
+							Ok(home) => now >= home,
+							Err(e) => {
+								out.push(json!({"payment_hash": hash, "role": role, "error": e.to_string()}));
+								continue;
+							},
+						}
+					}
 				},
 				_ => {
 					let refund_home = if talk && record_refund_lag(&rec).is_some() {
@@ -1289,7 +1431,7 @@ impl Wallet {
 		if !open {
 			return Ok(None);
 		}
-		let (_, a) = self.held(row)?;
+		let (_, a) = self.held_followed(row)?;
 		let coin = a.valid;
 		let bytes = record.to_bytes().map_err(|e| Error::Refused(e.to_string()))?;
 		let bases = self.accepted_bases(&record)?;
@@ -2016,5 +2158,53 @@ mod test {
 		w.exited_by_claim(&id, Some(&policy), &claim, leaf_at).unwrap();
 		assert_eq!(state(&w, "payee"), "claimed");
 		assert!(w.lock_rec("payer", &h()).unwrap().is_none());
+	}
+
+	#[test]
+	fn incoming_lock_requires_matching_request_or_open_swap_and_catchup_never_marks_paid() {
+		let timeout = 1_800_050_000u32;
+		let w = wallet_for_tests("http://127.0.0.1:1");
+		let row = payer_lock_coin_row(timeout, 7, timeout + 86_400);
+		let record = CoinRecord::from_bytes(&row.record).unwrap();
+		let nonce = row.owner_nonce;
+		let nonce_hex = hex(&nonce);
+
+		// Wrong nonce purpose is refused.
+		assert!(w.check_incoming_lock(&nonce, "receive", &record).unwrap_err().to_string().contains("not a lock request"));
+		// Unsolicited lock with no request or open swap is refused.
+		assert!(w.check_incoming_lock(&nonce, "lock", &record).unwrap_err().to_string().contains("unsolicited"));
+		// Same nonce drawn for a different hash is refused.
+		let other_hash = hex(&[0xab; 32]);
+		w.set_lock("payee", &other_hash, json!({"role": "payee", "hash": other_hash, "nonce": nonce_hex, "state": "asked"})).unwrap();
+		assert!(w.check_incoming_lock(&nonce, "lock", &record).unwrap_err().to_string().contains("drawn for lock hash"));
+		// Matching payee lock request is accepted.
+		w.set_lock("payee", &other_hash, json!({"role": "payee", "hash": other_hash, "nonce": hex(&[0xcd; 32]), "state": "asked"})).unwrap();
+		w.set_lock("payee", &h(), json!({"role": "payee", "hash": h(), "nonce": nonce_hex, "state": "asked"})).unwrap();
+		w.check_incoming_lock(&nonce, "lock", &record).unwrap();
+
+		// Open BTC swap maker `lock_key`: accepted only when asset and atoms match.
+		let mut w2 = wallet_for_tests("http://127.0.0.1:1");
+		w2.set_btc_swap("s1", json!({"id": "s1", "role": "Q", "state": "offered", "asset": row.asset,
+			"atoms": (row.value + 1).to_string(), "lock_key": {"owner_nonce": nonce_hex}})).unwrap();
+		assert!(w2.check_incoming_lock(&nonce, "lock", &record).unwrap_err().to_string().contains("asset and amount"));
+		w2.set_btc_swap("s1", json!({"id": "s1", "role": "Q", "state": "offered", "asset": row.asset,
+			"atoms": row.value.to_string(), "lock_key": {"owner_nonce": nonce_hex}})).unwrap();
+		w2.check_incoming_lock(&nonce, "lock", &record).unwrap();
+
+		// `adopt_locks` skips a catch-up lock (never marks `paid: true`) while adopting a restored one.
+		let mut row_cu = row.clone();
+		row_cu.state = LOCK_IN.into();
+		w2.store.put_nonce(&row_cu.owner_nonce, &[4; 32], "catchup").unwrap();
+		w2.store.put_coin(&row_cu).unwrap();
+		w2.adopt_locks().unwrap();
+		assert!(w2.lock_rec("payee", &h()).unwrap().is_none(), "catchup lock must not be auto-marked paid");
+
+		let mut w3 = wallet_for_tests("http://127.0.0.1:1");
+		let mut row_rest = row;
+		row_rest.state = LOCK_IN.into();
+		w3.store.put_nonce(&row_rest.owner_nonce, &[4; 32], "restored").unwrap();
+		w3.store.put_coin(&row_rest).unwrap();
+		w3.adopt_locks().unwrap();
+		assert_eq!(w3.lock_rec("payee", &h()).unwrap().unwrap()["paid"], true);
 	}
 }

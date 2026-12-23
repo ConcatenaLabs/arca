@@ -601,7 +601,7 @@ impl Wallet {
 		Ok(out)
 	}
 
-	fn swap_over(r: &Value) -> bool {
+	pub(crate) fn swap_over(r: &Value) -> bool {
 		matches!(r["state"].as_str(), Some("done" | "refunded" | "lapsed" | "cancelled" | "abandoned" | "btc_failed"))
 	}
 

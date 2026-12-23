@@ -1327,7 +1327,8 @@ impl Wallet {
 				home date has come: sync takes it home by its claim"}));
 		}
 		let info = self.server_info()?;
-		let (_, a) = self.held(&row)?;
+		let (_, a) = self.held_followed(&row)?;
+		let all_final = a.all_final();
 		let coin = a.valid;
 		let t = coin.leaf.htlc.ok_or_else(|| Error::Refused("the leaf is no htlc-1 leaf".into()))?;
 		let hash_bytes = super::chain::unhex32(hash)?;
@@ -1348,21 +1349,6 @@ impl Wallet {
 		let block = info["lightning"]["receive"]["block_seconds"].as_u64().unwrap_or(60).max(1);
 		let (home_at, margin) = self.receive_home(&coin, &a.bases, refund_from, block)?;
 		let given = rec["hash_given"] == true;
-		// A leaf whose entry or own output is on the chain is spent there and
-		// nowhere else: the operator co-signs no spend of it, so a preimage
-		// handed over for it would buy no co-signature, and only tell the
-		// operator how to settle the payment. It is kept, and the leaf goes
-		// home by its claim at once, which is the one place its preimage is
-		// then shown.
-		if !handed && !(given && rec["preimage"].is_null()) && self.received_on_chain(&coin)? {
-			rec["state"] = json!("claiming");
-			rec["home_at"] = json!(home_at.min(now));
-			rec["margin"] = json!(margin);
-			rec["kept"] = json!("the leaf is on the chain, where the operator co-signs no spend of it: the preimage is not handed over, \
-				and sync takes the leaf home by its claim");
-			self.set_receive(hash, rec.clone())?;
-			return Ok(json!({"payment_hash": hash, "state": "claiming", "note": rec["kept"], "home_at": rec["home_at"]}));
-		}
 		// A hash the wallet did not make: its preimage comes from elsewhere,
 		// and until it has it the leaf is held as it is. That preimage is no
 		// secret of the wallet's, whose payer may have it already, so it is
@@ -1398,6 +1384,34 @@ impl Wallet {
 			self.store.set_coin_spent(&leaf, &format!("the operator's: the payment of hash {} is failed back to its payer, its preimage \
 				never handed over", hash))?;
 			return Ok(json!({"payment_hash": hash, "state": "failed", "reason": rec["reason"]}));
+		}
+		// Keep the preimage until the received leaf's round is final while this
+		// store has not yet handed the preimage over (including a restored
+		// `claiming` record whose round is unfinalized), arming `home_at` first
+		// for external-hash receives so they still exit if finality lags.
+		if rec["handed_over_at"].is_null() && !all_final {
+			if given && (rec["home_at"].is_null() || rec["margin"].is_null()) {
+				rec["home_at"] = json!(home_at);
+				rec["margin"] = json!(margin);
+				self.set_receive(hash, rec.clone())?;
+			}
+			return Ok(json!({"payment_hash": hash, "state": rec["state"],
+				"note": "the received leaf's round is not final yet: keeping the preimage until finality"}));
+		}
+		// A leaf whose entry or own output is on the chain is spent there and
+		// nowhere else: the operator co-signs no spend of it, so a preimage
+		// handed over for it would buy no co-signature, and only tell the
+		// operator how to settle the payment. It is kept, and the leaf goes
+		// home by its claim at once, which is the one place its preimage is
+		// then shown.
+		if !handed && !(given && rec["preimage"].is_null()) && self.received_on_chain(&coin)? {
+			rec["state"] = json!("claiming");
+			rec["home_at"] = json!(home_at.min(now));
+			rec["margin"] = json!(margin);
+			rec["kept"] = json!("the leaf is on the chain, where the operator co-signs no spend of it: the preimage is not handed over, \
+				and sync takes the leaf home by its claim");
+			self.set_receive(hash, rec.clone())?;
+			return Ok(json!({"payment_hash": hash, "state": "claiming", "note": rec["kept"], "home_at": rec["home_at"]}));
 		}
 		let preimage = self.preimage_for(hash, &rec)?.ok_or_else(|| Error::Store("no preimage for the hash".into()))?;
 		if arca_covenant::script::sha256(&preimage) != hash_bytes {
