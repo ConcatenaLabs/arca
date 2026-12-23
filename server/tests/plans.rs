@@ -581,6 +581,8 @@ async fn a_planned_coin_given_up_by_its_holder_in_a_round_ends_its_plan_and_one_
 	println!("R's participation past R's exit deadline: {}", st["state"]);
 	assert!(matches!(st["state"].as_str(), Some("void") | Some("expired")), "R's participation never completes: {}", st["state"]);
 	assert_eq!(plan_status(&r, &mr.id)["state"], "open", "R's plan stands");
+	advance_mtp(&r, r.server.params.fill_forfeit_window_seconds + 1).await;
+	r.synced().await;
 	let round_r = round(&mut r).await;
 	let st = plan_status(&r, &mr.id);
 	println!("R's plan after its step's round {}: {} step 1 {}", round_r, st["state"], st["steps"][0]["state"]);
