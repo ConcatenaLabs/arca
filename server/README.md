@@ -1603,7 +1603,15 @@ Every step is paid from the reserve of the output it spends where the node
 accepts the batch's asset for fees, else from a wallet coin. The operator
 needs no deposit for this: it holds every coin's record, and as a member of
 every node and the maker of every entry it holds the authorisations and the
-preimages. `[watcher] unroll_at_release` (on by default) turns it on.
+preimages. `[watcher] unroll_at_release` (on by default) turns it on. A coin
+an offline-refresh plan names whose holder is away on it (the plan's current
+coin, its batch released past the plan's own last date, or a leaf a step made
+whose unroll authorisations its holder never handed over) is brought so
+whatever that setting, the latter by the operator's own authorisations. On a
+pass on which a coin's step fails (a fee, the signer, the chain), no sweep of
+its batch follows: the sweep would take what that coin rests on. A sweep that
+takes such a leaf all the same owes it to its holder, by the owner nonce its
+batch names.
 
 **Watchtowers.** A watchtower is a wallet run as `arca watchtower serve`
 (the CLI's README): it holds deposits of other wallets' coins and brings each

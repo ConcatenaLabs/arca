@@ -985,6 +985,26 @@ pub async fn holds_batch(store: &Store, round_id: i64, vout: u32, now: u32) -> R
 	Ok(None)
 }
 
+/// Whether the live coin `leaf` of a released batch is one the watcher brings
+/// on the chain under its holder's key whatever it does with other coins
+/// ([`crate::watcher`]): a leaf a step made whose holder never handed over
+/// its unroll authorisations ([`unhanded_step_leaf`]), or the current coin of
+/// a plan that is open or stopped, whose batch is released past the plan's
+/// own last date ([`holds_batch`]). Either way its holder is away on the
+/// plan.
+pub async fn brought_at_release(store: &Store, leaf: &[u8; 32]) -> Result<bool, StoreError> {
+	if unhanded_step_leaf(store, leaf).await?.is_some() {
+		return Ok(true);
+	}
+	for (id, _) in store.plans_naming(leaf).await? {
+		let Some(plan) = store.plan(&id).await? else { continue };
+		if matches!(plan.state, PlanState::Open | PlanState::Stopped) && plan.current_coin() == Some(*leaf) {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
 /// The preimage of the step of a plan that made the leaf `leaf`, while its
 /// holder has not handed over its unroll authorisations (its record is
 /// empty): with the operator's own authorisations it brings the leaf on the

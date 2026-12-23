@@ -60,7 +60,10 @@
 //!    no participation is giving up is brought on the chain under its
 //!    holder's key, one step a pass, paid from its path's reserves, as a
 //!    watchtower brings a deposited coin (`unroll_at_release`); so a sweep
-//!    takes only what no one could unroll.
+//!    takes only what no one could unroll. A coin an offline-refresh plan
+//!    names whose holder is away on it is brought so whatever that setting
+//!    ([`crate::plans::brought_at_release`]), and no sweep follows on a pass
+//!    on which a coin's step failed.
 //! 6. **Reclaim.** A lowest node every owner of which has released it is
 //!    reclaimed with an atom of each `M` the releases name. With
 //!    `reclaim_early`, the nodes above a released lowest node are unrolled
@@ -195,7 +198,8 @@ pub struct WatcherConfig {
 	/// can be claimed within its refund delay.
 	pub block_interval: Duration,
 	/// Whether every live coin of a released batch is brought on the chain
-	/// under its holder's key before the sweep.
+	/// under its holder's key before the sweep. A coin a plan names whose
+	/// holder is away on it is brought so either way.
 	pub unroll_at_release: bool,
 	/// How long after its round a tree batch without a sweep has the paths
 	/// to the coins the operator is owed collected, before its service
@@ -2733,8 +2737,15 @@ impl Watcher {
 						e.to_consensus_u32())).await?;
 			},
 			TokenPlace::Released => {
-				if self.config.unroll_at_release {
-					self.unroll_live(round, b, now).await?;
+				// Every live coin where the operator unrolls at release, and a
+				// coin a plan names whatever it does: its holder is away on the
+				// plan. A pass on which a coin's step failed sweeps nothing: the
+				// sweep would take the branch that coin is still on.
+				let unrolled = self.unroll_live(round, b, now, !self.config.unroll_at_release).await?;
+				if !unrolled.sweep_may_follow() {
+					log::warn!("watcher: the batch at output {} of round {} is not swept on this pass: the step of {} live coin(s) of it \
+						failed, and a sweep would take what they rest on", b.vout, round.round_id, unrolled.failed);
+					return Ok(());
 				}
 				if !self.confirmed(at).await? || self.spending(&at).await?
 					|| !self.waited(at.txid, schedule.notice).await?
@@ -2797,8 +2808,18 @@ impl Watcher {
 	/// by the operator's own ([`Self::plan_leaf_coin`]). Paid from each
 	/// output's reserve where the node accepts the batch's asset, else from a
 	/// wallet coin.
-	async fn unroll_live(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime) -> Result<(), WatcherError> {
-		let Some((_, leaves)) = self.store.batch(&round.txid, b.vout).await? else { return Ok(()) };
+	///
+	/// With `plans_only` (the operator does not unroll at release), only the
+	/// coins a plan names that way ([`crate::plans::brought_at_release`]):
+	/// a sweep would leave their holders, away on the plan, to claim them as
+	/// owed. Returns how many coins it brought, and how many of those it
+	/// tried failed (a fee, the signer, the chain), for which no sweep
+	/// follows on this pass ([`Unrolled::sweep_may_follow`]).
+	async fn unroll_live(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime, plans_only: bool)
+		-> Result<Unrolled, WatcherError>
+	{
+		let mut unrolled = Unrolled::default();
+		let Some((_, leaves)) = self.store.batch(&round.txid, b.vout).await? else { return Ok(unrolled) };
 		let mut stack = vec![];
 		for bl in leaves {
 			if !self.store.is_distribution(&bl.participation_id).await? {
@@ -2806,7 +2827,6 @@ impl Watcher {
 			}
 		}
 		let mut visited = HashSet::new();
-		let mut brought = 0usize;
 		while let Some(leaf) = stack.pop() {
 			if !visited.insert(leaf) {
 				continue;
@@ -2823,29 +2843,36 @@ impl Watcher {
 			if !self.store.sightings_of(&row.script_pubkey).await?.is_empty() || self.live_forfeit(&leaf).await?.is_some() {
 				continue;
 			}
+			let planned = plans_only && crate::plans::brought_at_release(&self.store, &leaf).await?;
+			if !unrolls_at_release(!plans_only, planned) {
+				continue;
+			}
 			let r = async {
-				// A leaf a plan's step made whose holder has not handed over
-				// its unroll authorisations: by the operator's own.
-				let coin = match crate::plans::unhanded_step_leaf(&self.store, &leaf).await? {
-					Some(preimage) => self.plan_leaf_coin(&leaf, preimage).await?,
-					None => self.coin(&leaf).await?,
-				};
+				let coin = self.coin_or_plan_leaf(&leaf).await?;
 				if coin.leaf.htlc.is_some() {
 					return Ok(false);
 				}
 				self.bring_on_chain(&coin, now).await.map(|_| true)
 			}.await;
-			if Self::item(&format!("the unroll of coin {} of the released batch at output {} of round {}", hex(&leaf), b.vout,
-				round.round_id), r)? == Some(true)
-			{
-				brought += 1;
-			}
+			unrolled.note(Self::item(&format!("the unroll of coin {} of the released batch at output {} of round {}", hex(&leaf), b.vout,
+				round.round_id), r)?);
 		}
-		if brought > 0 {
+		if unrolled.brought > 0 {
 			log::info!("watcher: the batch at output {} of round {} is released: {} live coin(s) brought a step nearer the chain, \
-				each under its holder's key", b.vout, round.round_id, brought);
+				each under its holder's key", b.vout, round.round_id, unrolled.brought);
 		}
-		Ok(())
+		Ok(unrolled)
+	}
+
+	/// The coin `leaf` the server holds, resolved ([`Self::coin`]); a leaf a
+	/// plan's step made whose holder has not handed over its unroll
+	/// authorisations (its record empty) by the operator's own
+	/// ([`Self::plan_leaf_coin`]).
+	async fn coin_or_plan_leaf(&self, leaf: &[u8; 32]) -> Result<ValidCoin, WatcherError> {
+		match crate::plans::unhanded_step_leaf(&self.store, leaf).await? {
+			Some(preimage) => self.plan_leaf_coin(leaf, preimage).await,
+			None => self.coin(leaf).await,
+		}
 	}
 
 	/// The outputs of the batch a sweep can take now: the batch output, and
@@ -3348,7 +3375,7 @@ impl Watcher {
 				continue;
 			}
 			let r = async {
-				let coin = self.coin(&leaf).await?;
+				let coin = self.coin_or_plan_leaf(&leaf).await?;
 				if let Some(terms) = &coin.leaf.htlc {
 					if !self.htlc_decided(&leaf, terms, &paid, now).await? {
 						return Ok(Collected::Left(if self.htlc_waits(terms).await? { Step::Retry } else { Step::Done }));
@@ -3621,4 +3648,76 @@ pub fn round_connector(round: &RoundRow) -> AssetId {
 /// The leaf id of a 32-byte subject.
 pub fn subject_leaf(subject: &[u8]) -> Option<LeafId> {
 	subject.try_into().ok().map(LeafId)
+}
+
+/// Whether the watcher brings a live coin of a released batch a step nearer
+/// the chain under its holder's key: every one where it unrolls at release
+/// (`unroll_at_release`), and otherwise a coin a plan names whose holder is
+/// away on it (`planned`, [`crate::plans::brought_at_release`]).
+fn unrolls_at_release(unroll_at_release: bool, planned: bool) -> bool {
+	unroll_at_release || planned
+}
+
+/// What [`Watcher::unroll_live`] did with the live coins of a released
+/// batch on one pass.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct Unrolled {
+	/// Coins brought a step nearer the chain.
+	brought: usize,
+	/// Coins whose step failed before anything of it was published (a fee,
+	/// the signer, the chain): tried again on the next pass.
+	failed: usize,
+}
+
+impl Unrolled {
+	/// One coin's outcome, as [`Watcher::item`] gives it: brought
+	/// (`Some(true)`), left to its own paths (`Some(false)`, an `htlc-1`
+	/// leaf), or failed (`None`).
+	fn note(&mut self, outcome: Option<bool>) {
+		match outcome {
+			Some(true) => self.brought += 1,
+			Some(false) => {},
+			None => self.failed += 1,
+		}
+	}
+
+	/// Whether a sweep of the batch may follow on this pass: no coin's step
+	/// failed, so none that should have been brought is still where the
+	/// sweep would take it.
+	fn sweep_may_follow(&self) -> bool {
+		self.failed == 0
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::{unrolls_at_release, Unrolled};
+
+	/// A coin a plan names is brought on the chain at its batch's release
+	/// whether or not the operator unrolls every coin there; any other only
+	/// where it does.
+	#[test]
+	fn a_planned_coin_is_brought_at_release_whatever_the_configuration() {
+		assert!(unrolls_at_release(true, false));
+		assert!(unrolls_at_release(true, true));
+		assert!(unrolls_at_release(false, true), "a coin a plan names, its holder away");
+		assert!(!unrolls_at_release(false, false), "any other coin is left to the sweep, owed to its holder");
+	}
+
+	/// A pass on which one live coin's step failed sweeps nothing; one on
+	/// which every coin was brought, or left to its own paths, may.
+	#[test]
+	fn a_failed_unroll_holds_the_sweep_back_for_the_pass() {
+		let mut u = Unrolled::default();
+		assert!(u.sweep_may_follow(), "nothing to bring");
+		u.note(Some(true));
+		u.note(Some(false));
+		assert_eq!(u, Unrolled { brought: 1, failed: 0 });
+		assert!(u.sweep_may_follow());
+		u.note(None);
+		assert_eq!(u, Unrolled { brought: 1, failed: 1 });
+		assert!(!u.sweep_may_follow(), "a coin whose step failed is still where the sweep would take it");
+		u.note(Some(true));
+		assert!(!u.sweep_may_follow(), "however many others were brought");
+	}
 }
