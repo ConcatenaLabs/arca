@@ -354,9 +354,7 @@ impl Store {
 	pub async fn insert_coins(&self, coins: &[NewCoin]) -> Result<(), StoreError> {
 		let mut conn = self.conn().await?;
 		let tx = conn.transaction().await?;
-		if coins.len() > 1 {
-			claim_keys(&tx, coins.iter().map(|c| c.owner_key.to_vec()).collect()).await?;
-		}
+		claim_keys(&tx, coins.iter().map(|c| c.owner_key.to_vec()).collect()).await?;
 		for c in coins {
 			insert_coin(&tx, c).await?;
 		}
