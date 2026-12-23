@@ -23,6 +23,7 @@ fn plan_json(s: &PlanStatus) -> api::PlanStatus {
 		coin: hex(&s.row.coin),
 		asset: AssetId::from_byte_array(s.row.asset).to_string(),
 		value: s.row.value.to_string(),
+		attestation: hex(&s.row.attestation),
 		state: s.row.state.as_str().into(),
 		reason: s.row.reason.clone(),
 		steps: s.steps.iter().zip(&s.row.steps).map(|(st, row)| api::PlanStepStatus {
@@ -37,6 +38,8 @@ fn plan_json(s: &PlanStatus) -> api::PlanStatus {
 			exit_delay_units: row.step.exit_delay_units,
 			unlock_hash: hex(&row.step.unlock_hash),
 			holder_script: hex(&row.step.holder_script),
+			operator_script: hex(&row.step.operator_script),
+			margin: row.step.margin.to_string(),
 			participation_id: st.participation.map(|p| hex(&p)),
 			gives_up: st.gives_up.map(|l| hex(&l)),
 			round_txid: st.round.as_ref().map(|(t, _)| t.to_string()),

@@ -747,6 +747,20 @@ impl Store {
 		rows.iter().map(|r| array32(r.get(0), "participation id")).collect()
 	}
 
+	/// How many participations that were in the lost round `round_id` are
+	/// still pending a re-run.
+	pub async fn pending_reruns_of(&self, round_id: i64) -> Result<u32, StoreError> {
+		let conn = self.conn().await?;
+		let r = conn.query_one(
+			"SELECT count(DISTINCT a.participation_id)
+			 FROM participation_attempt a
+			 JOIN participation p ON p.participation_id = a.participation_id
+			 WHERE a.round_id = $1 AND p.state = 'pending'",
+			&[&round_id],
+		).await?;
+		Ok(r.get::<_, i64>(0).max(0) as u32)
+	}
+
 	/// How many orders the round `round_id` fills: its covenant inputs,
 	/// `0..n`, whatever the number of takes of each.
 	pub async fn round_orders(&self, round_id: i64) -> Result<usize, StoreError> {

@@ -760,8 +760,10 @@ impl Participations {
 			return Err(ParticipationError::Order(format!("output {}: an order whose REFUND time {} is within the operator's order \
 				margin of {} s: it would take no fill", j, o.landed.expiry, p.order_margin_seconds)));
 		}
+		// A credit is a coin of the maker's under its key: a key a plan's step
+		// names is that step's alone.
 		for c in &o.credits {
-			if self.store.key_owns_leaf(c).await? {
+			if self.store.key_owns_leaf(c).await? || self.store.key_of_plan_step(c).await? {
 				return Err(ParticipationError::KeyReused);
 			}
 		}

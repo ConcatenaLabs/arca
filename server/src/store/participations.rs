@@ -1107,15 +1107,9 @@ impl Store {
 	pub async fn void_participation(&self, id: &[u8; 32], why: &str) -> Result<bool, StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
-		let n = t.execute(
-			"UPDATE participation SET state = 'void', void_reason = $2, updated_at = now() WHERE participation_id = $1 AND state = 'pending'",
-			&[&&id[..], &why],
-		).await?;
-		if n != 1 {
+		if !void_participation_in(&t, id, why).await? {
 			return Ok(false);
 		}
-		give_back(&t, id).await?;
-		free_keys(&t, id).await?;
 		t.commit().await?;
 		Ok(true)
 	}
@@ -1312,6 +1306,14 @@ impl Store {
 		Ok(conn.query_opt("SELECT 1 FROM leaf WHERE owner_key = $1 AND state NOT IN ('lost', 'expired')", &[&&key[..]]).await?.is_some())
 	}
 
+	/// Whether a waiting or running step of an offline-refresh plan names
+	/// `key` for its leaf: no other coin takes it.
+	pub async fn key_of_plan_step(&self, key: &[u8; 32]) -> Result<bool, StoreError> {
+		let conn = self.conn().await?;
+		Ok(conn.query_opt("SELECT 1 FROM plan_step WHERE owner_key = $1 AND state IN ('waiting', 'running')", &[&&key[..]]).await?
+			.is_some())
+	}
+
 	/// The ids of the participations in `state`, oldest first.
 	pub async fn participations_in(&self, state: ParticipationState) -> Result<Vec<[u8; 32]>, StoreError> {
 		let conn = self.conn().await?;
@@ -1438,6 +1440,23 @@ async fn lock_in_round(t: &tokio_postgres::Transaction<'_>, id: &[u8; 32], attem
 	Ok(state)
 }
 
+/// [`Store::void_participation`] inside `t`, which the caller commits: the
+/// participation `id` void with `why` if it is pending, each coin it gave up
+/// for which no forfeit was ever signed given back ([`give_back`]) and the
+/// keys it wanted free ([`free_keys`]). Whether it was pending.
+pub(super) async fn void_participation_in(t: &tokio_postgres::Transaction<'_>, id: &[u8; 32], why: &str) -> Result<bool, StoreError> {
+	let n = t.execute(
+		"UPDATE participation SET state = 'void', void_reason = $2, updated_at = now() WHERE participation_id = $1 AND state = 'pending'",
+		&[&&id[..], &why],
+	).await?;
+	if n != 1 {
+		return Ok(false);
+	}
+	give_back(t, id).await?;
+	free_keys(t, id).await?;
+	Ok(true)
+}
+
 /// The keys participation `id` wanted, free again: it is void or expired, and
 /// no leaf of it was ever credited.
 async fn free_keys(t: &tokio_postgres::Transaction<'_>, id: &[u8; 32]) -> Result<u64, StoreError> {
@@ -1478,12 +1497,47 @@ pub(super) async fn credit(t: &tokio_postgres::Transaction<'_>, round_id: i64) -
 	).await?)
 }
 
+/// The keys participation `p` claims before it locks a coin
+/// ([`insert_participation_in`]): the key of every leaf it wants, and every
+/// credit key of an order it wants (a fill makes a leaf under each).
+fn claimed_keys(p: &NewParticipation) -> Vec<Vec<u8>> {
+	let mut keys = vec![];
+	for o in &p.outputs {
+		if let WantedKind::Leaf { owner_key, order, .. } = &o.kind {
+			keys.push(owner_key.to_vec());
+			for c in order.iter().flat_map(|o| o.credits.iter()) {
+				keys.push(c.to_vec());
+			}
+		}
+	}
+	keys
+}
+
 /// Records participation `p` inside `t`, as [`Store::insert_participation`]
 /// does; with `keep_nonces`, each leaf wanted keeps the operator nonce it
 /// names (a plan's step, whose nonces and salts the plan took).
 pub(super) async fn insert_participation_in(t: &tokio_postgres::Transaction<'_>, p: &NewParticipation, keep_nonces: bool)
 	-> Result<(), StoreError>
 {
+	// Every key it wants a leaf under, and every credit key of an order it
+	// wants, claimed before any coin is locked, in the order a plan claims
+	// its step keys before locking its coin (`Store::insert_plan`): a plan
+	// recorded at once that names one of them is read below, or reads this
+	// participation first. A plan's own step keeps the keys its plan claimed.
+	if !keep_nonces {
+		super::coins::claim_keys(t, claimed_keys(p)).await?;
+		for o in &p.outputs {
+			let WantedKind::Leaf { order: Some(order), .. } = &o.kind else { continue };
+			for c in &order.credits {
+				if t.query_opt("SELECT 1 FROM leaf WHERE owner_key = $1 AND state NOT IN ('lost', 'expired')", &[&&c[..]]).await?.is_some()
+					|| t.query_opt("SELECT 1 FROM plan_step WHERE owner_key = $1 AND state IN ('waiting', 'running')", &[&&c[..]]).await?
+						.is_some()
+				{
+					return Err(StoreError::KeyReused);
+				}
+			}
+		}
+	}
 	let r = t.execute(
 		"INSERT INTO participation (participation_id, unlock_hash, preimage, not_before, refund_delay_units, record_formats, arriving)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7)",

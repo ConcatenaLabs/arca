@@ -28,7 +28,7 @@ fn coin(n: u8, nonce: [u8; 32]) -> NewCoin {
 }
 
 /// The newest schema.
-const SCHEMA: i32 = 55;
+const SCHEMA: i32 = 56;
 
 /// What V17 and every migration after it add, taken away again, the latest
 /// first: with it, a test makes a database of an older schema from a new
@@ -121,8 +121,16 @@ async fn a_schema_16_database_moves_in_place_numbering_its_leaves() {
 	assert_eq!(db.store.schema_version().await.unwrap(), 16);
 	let s = &db.store;
 	for n in 1..=3u8 {
-		let nonce = s.issue_nonce().await.unwrap();
-		s.insert_coins(&[coin(n, nonce)]).await.unwrap();
+		let c = coin(n, [n; 32]);
+		client.execute(
+			"INSERT INTO arca_script (script_pubkey, kind, leaf_id) VALUES ($1, 'board', $2)",
+			&[&c.script_pubkey, &&c.leaf_id[..]],
+		).await.unwrap();
+		client.execute(
+			"INSERT INTO leaf (leaf_id, kind, asset, value, owner_key, script_pubkey, hops, record, state, spent_by)
+			 VALUES ($1, 'board', $2, $3, $4, $5, 0, $6, 'pending', NULL)",
+			&[&&c.leaf_id[..], &&c.asset[..], &(c.value as i64), &&c.owner_key[..], &c.script_pubkey, &c.record],
+		).await.unwrap();
 	}
 	s.migrate().await.unwrap();
 	assert_eq!(s.schema_version().await.unwrap(), SCHEMA);

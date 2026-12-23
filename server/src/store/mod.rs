@@ -29,7 +29,8 @@
 //! `schema/V48__offboard_by_participation.sql`, `schema/V49__leaf_made_xid.sql`,
 //! `schema/V50__swap_lock.sql`, `schema/V51__resting_order_refresh.sql`,
 //! `schema/V52__early_lightning_preimage.sql`, `schema/V53__pass_reads.sql`,
-//! `schema/V54__lightning_send_retry.sql`, `schema/V55__round_held.sql`),
+//! `schema/V54__lightning_send_retry.sql`, `schema/V55__round_held.sql`,
+//! `schema/V56__plan_quote_terms.sql`),
 //! built from
 //! nothing by [`Store::connect`] and
 //! applied in order, each once, under a lock. Every
@@ -98,7 +99,7 @@ pub use locks::{LockRow, LockState, NewLock};
 pub(crate) use locks::is_open_lock_on;
 pub use mailbox::MailboxMessage;
 pub use pool::{InFlightSlot, PoolFlow};
-pub use plans::{NewPlan, NewPlanStep, PlanRow, PlanState, PlanStepRow, StepState};
+pub use plans::{NewPlan, NewPlanStep, PlanRow, PlanState, PlanStepRow, QuoteTerms, StepState};
 pub use reserving::{ServedBatch, ServedBoard, ServedForfeit, ServedLeaf, ServedMadeBy, ServedTransferSpend};
 pub use nursery::{NurseryRow, NurseryState};
 pub use orders::{NewOrderFill, OrderFillRow, RestingOrderRow};
@@ -176,6 +177,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
 	(53, include_str!("../../schema/V53__pass_reads.sql")),
 	(54, include_str!("../../schema/V54__lightning_send_retry.sql")),
 	(55, include_str!("../../schema/V55__round_held.sql")),
+	(56, include_str!("../../schema/V56__plan_quote_terms.sql")),
 ];
 
 /// A rebindable message the server asks the signer to sign, recorded before
