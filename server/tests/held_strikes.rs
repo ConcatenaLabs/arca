@@ -650,8 +650,8 @@ async fn an_offboards_only_round_without_a_sweep_is_held_until_forfeits() {
 	let k = keypair("OB held board");
 	let (coin, _) = credited_board(&mut r, &k, x).await;
 	let dest = elements::Script::new_v0_wpkh(&elements::WPubkeyHash::hash(&keypair("OB held dest").public_key().serialize()));
-	let out = server::participations::OutputRequest::Offboard { asset: x, value: VALUE, script: dest };
-	let (body, id) = participation_body(&[&coin], &[out], &[], None, xonly(&r.s), r.chain);
+	let out = server::participations::OutputRequest::Offboard { asset: x, value: VALUE - 1_000, script: dest };
+	let (body, id) = participation_body(&[&coin], &[out], &[(x, 1_000)], None, xonly(&r.s), r.chain);
 	assert_eq!(r.http.post("submit_participation", &body).ok()["state"], "pending");
 
 	let built = r.server.rounds.run_round().await.unwrap().expect("a held offboard round");
