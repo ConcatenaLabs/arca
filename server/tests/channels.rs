@@ -370,3 +370,39 @@ async fn the_watcher_answers_an_older_state_and_a_given_up_channel_at_any_state(
 	assert_eq!(tx.input[0].previous_output, at1, "the forfeit spends D's coin at its state-1 output");
 	println!("the watcher answered D's channel at its state-1 output {} with its forfeit: {} ({} vB)", at1, tx.txid(), tx.vsize());
 }
+
+/// A channel coin held by a deferred pending participation (with no forfeit
+/// yet) must still be answered with its latest co-signed state when unrolled
+/// at a stale state, and its pending participation voided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_watcher_answers_a_stale_channel_state_under_a_deferred_participation() {
+	use common::flow::{drive, has, log};
+	let mut r = start().await;
+	let ch = open(&mut r, &[keypair("eve"), keypair("frank")]).await;
+	let (c, d) = (&ch[0], &ch[1]);
+	let x = r.x;
+
+	// Eve pays Frank 100,000: Eve's latest is state 1.
+	let c1 = c.policy.opening().pay(100_000, 0).unwrap();
+	update(&r, c, &c1, Some((d, 100_000))).ok();
+
+	// Eve registers a deferred participation giving up her channel coin with
+	// `not_before` 6 days in the future: the coin is marked `spent` with no forfeit.
+	let new_key = keypair("eve deferred close");
+	let (w, _) = want_leaf(&new_key, x, c1.owner);
+	let now = r.server.store.tip_block().await.unwrap().unwrap().median_time as u32;
+	let (body, pid) = participation_body(&[&c.coin.held], &[w], &[], Some(now + 6 * 86_400), xonly(&r.s), r.chain);
+	assert_eq!(r.http.post("submit_participation", &body).ok()["state"], "pending");
+
+	// Eve unrolls her channel leaf on-chain at state 0 (stale).
+	let c_leaf = bring(&r, c);
+	r.produce().await;
+	let cid = c.id().0.to_vec();
+	drive(&r, "the answer to Eve's stale state under deferred participation", 6, |l| has(l, "channel_update", &cid)).await;
+	let l = log(&r).await;
+	let wtx = l.iter().find(|w| w.kind == "channel_update" && w.subject == cid).unwrap();
+	let tx: elements::Transaction = elements::encode::deserialize(&wtx.tx).unwrap();
+	assert_eq!(tx.input[0].previous_output, c_leaf, "the update spends Eve's state-0 output");
+	assert_eq!(tx.output[0].script_pubkey, c.policy.script_pubkey(&c1), "the update advances to Eve's latest state 1");
+	assert_eq!(status(&r, &pid)["state"], "void", "the deferred no-forfeit participation is voided");
+}

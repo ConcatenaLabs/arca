@@ -202,23 +202,41 @@ impl Store {
 		rows.iter().map(state_row).collect()
 	}
 
-	/// Every output of a live channel coin's scripts sighted on the chain
-	/// (its leaf, or the output of one of its states), where the channel has
-	/// a state past its opening that both sides signed: `(leaf id, txid,
-	/// vout)`, oldest first. The watcher answers an older state there with the
-	/// latest ([`crate::watcher`]).
+	/// Every output of a channel coin's scripts sighted on the chain
+	/// (its leaf, or the output of one of its states) that has no live forfeit,
+	/// where the channel has a state past its opening that both sides signed:
+	/// `(leaf id, txid, vout)`, oldest first. Includes coins currently marked
+	/// `spent` by a pending participation that has not yet signed a forfeit so
+	/// a deferred participation cannot shield a stale state from the watcher
+	/// ([`crate::watcher`]).
 	pub async fn live_channel_sightings(&self) -> Result<Vec<([u8; 32], [u8; 32], u32)>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(
 			"SELECT a.leaf_id, s.txid, s.vout FROM script_sighting s
 			 JOIN arca_script a ON a.script_pubkey = s.script_pubkey
 			 JOIN leaf l ON l.leaf_id = a.leaf_id
-			 WHERE a.kind = 'leaf' AND l.state = 'live'
+			 WHERE a.kind = 'leaf' AND l.state IN ('live', 'spent')
+			   AND NOT EXISTS (SELECT 1 FROM forfeit f JOIN round r ON r.round_id = f.round_id
+			                   WHERE f.leaf_id = a.leaf_id AND f.operator_sig IS NOT NULL AND r.state <> 'lost')
 			   AND EXISTS (SELECT 1 FROM channel_state c WHERE c.leaf_id = a.leaf_id AND c.operator_sig IS NOT NULL)
 			 ORDER BY s.seen_at, s.txid, s.vout",
 			&[],
 		).await?;
 		rows.iter().map(|r| Ok((array32(r.get(0), "leaf id")?, array32(r.get(1), "txid")?, r.get::<_, i32>(2) as u32))).collect()
+	}
+
+	/// The active pending participation (with no forfeit) currently holding
+	/// `leaf_id`, if any.
+	pub async fn pending_participation_of(&self, leaf_id: &[u8; 32]) -> Result<Option<[u8; 32]>, StoreError> {
+		let conn = self.conn().await?;
+		let row = conn.query_opt(
+			"SELECT pi.participation_id FROM participation_input pi
+			 JOIN participation p ON p.participation_id = pi.participation_id
+			 WHERE pi.leaf_id = $1 AND pi.active AND p.state = 'pending'
+			 LIMIT 1",
+			&[&&leaf_id[..]],
+		).await?;
+		row.map(|r| array32(r.get(0), "participation id")).transpose()
 	}
 
 	/// The highest credit note of channel `leaf`, signed or not.

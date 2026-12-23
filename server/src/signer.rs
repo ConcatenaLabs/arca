@@ -406,25 +406,37 @@ impl WireForfeit {
 
 /// What a coin's collaborative message carries after `K`, as its script
 /// does: a landing coin's landing program, a `vest-1` coin's vest time;
-/// nothing for any other coin, a checkpoint included.
+/// plus, when ending an `htlc-2` lock by refund, the lock's timeout so the
+/// signer refuses pre-timeout refunds on its own clock.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct After {
 	pub landing: Option<[u8; 20]>,
 	pub vest: Option<u32>,
+	pub lock_refund_timeout: Option<u32>,
 }
 
 impl After {
 	/// Nothing after `K`.
-	pub const NONE: After = After { landing: None, vest: None };
+	pub const NONE: After = After { landing: None, vest: None, lock_refund_timeout: None };
 
 	/// What the leaf `leaf`'s message carries after `K`.
 	pub fn of(leaf: &arca_covenant::LeafPolicy) -> After {
-		After { landing: leaf.landing.map(|l| l.program), vest: leaf.vest().map(|v| v.to_consensus_u32()) }
+		After { landing: leaf.landing.map(|l| l.program), vest: leaf.vest().map(|v| v.to_consensus_u32()), lock_refund_timeout: None }
+	}
+
+	/// [`Self::of`], carrying a lock's timeout when `spend` is a refund so the
+	/// signer enforces `now >= timeout` on its own clock.
+	pub fn of_spend(leaf: &arca_covenant::LeafPolicy, spend: Option<arca_covenant::LockSpend>) -> After {
+		let lock_refund_timeout = match (leaf.lock_policy(), spend) {
+			(Some(lp), Some(arca_covenant::LockSpend::Refund)) => Some(lp.terms.timeout.to_consensus_u32()),
+			_ => None,
+		};
+		After { lock_refund_timeout, ..Self::of(leaf) }
 	}
 
 	/// A landing coin's landing program.
 	pub fn landing(program: [u8; 20]) -> After {
-		After { landing: Some(program), vest: None }
+		After { landing: Some(program), vest: None, lock_refund_timeout: None }
 	}
 }
 
@@ -454,6 +466,10 @@ pub enum Request {
 		/// script does ([`arca_covenant::claim`]). Absent for any other coin.
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		vest: Option<u32>,
+		/// The timeout (median time) of an `htlc-2` lock ended by `REFUND-C`:
+		/// the signer refuses to sign before its own clock reaches it.
+		#[serde(default, skip_serializing_if = "Option::is_none")]
+		lock_refund_timeout: Option<u32>,
 		/// A `vtxo-2` coin or its checkpoint: the coin's input index and the
 		/// inputs the spend names. The signer builds `arca/collab-2`'s
 		/// message, which names them, in place of the tapscript path's;
@@ -657,16 +673,7 @@ pub fn is_reclaim(leaf: &Script) -> bool {
 fn lineage_policy(operator: XOnlyPublicKey, chain: arca_covenant::Chain, record: &arca_covenant::CoinRecord)
 	-> Result<arca_covenant::WalletPolicy, String>
 {
-	fn latest(r: &arca_covenant::CoinRecord) -> u32 {
-		use arca_covenant::CoinRecord;
-		match r {
-			CoinRecord::Leaf { auths, .. } => auths.iter().map(|(_, t)| t.to_consensus_u32()).max().unwrap_or(0),
-			CoinRecord::Accumulator { auth, .. } => auth.1.to_consensus_u32(),
-			CoinRecord::Board(_) => 0,
-			CoinRecord::Transfer(_) | CoinRecord::Fill(_) => r.parents().into_iter().map(latest).max().unwrap_or(0),
-		}
-	}
-	let now = MedianTime::from_consensus(latest(record).max(arca_covenant::time::LOCKTIME_THRESHOLD)).map_err(|e| e.to_string())?;
+	let now = MedianTime::from_consensus(record.latest_time().max(arca_covenant::time::LOCKTIME_THRESHOLD)).map_err(|e| e.to_string())?;
 	let one = RelativeTime::from_units(1).map_err(|e| e.to_string())?;
 	Ok(arca_covenant::WalletPolicy {
 		chain, operator, now, min_notice: one, horizon: 0, min_exit_delay: one,
@@ -3201,6 +3208,7 @@ impl SignerClient {
 			value_in: value_in.to_string(), outputs: outputs.iter().map(WireOutput::from_output).collect(), forfeit, known,
 			landing: after.landing.map(|p| hex(&p)),
 			vest: after.vest,
+			lock_refund_timeout: after.lock_refund_timeout,
 			enclave: None, policy_sig: None, named, check,
 		}).await?;
 		if check {

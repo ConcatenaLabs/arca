@@ -889,7 +889,8 @@ impl Cosigner {
 		for (k, (c, i)) in checked.iter().zip(&req.inputs).enumerate() {
 			let cp_out = plan.checkpoint_output(k);
 			let owner = plan.checkpoint(k).owner;
-			let cp = self.signer.rebind_recorded(&owner, &i.checkpoint_sig, &c.coin.leaf.salt, crate::signer::After::of(&c.coin.leaf),
+			let cp = self.signer.rebind_recorded(&owner, &i.checkpoint_sig, &c.coin.leaf.salt,
+				crate::signer::After::of_spend(&c.coin.leaf, plan.lock(k)),
 				c.coin.asset, c.coin.value, std::slice::from_ref(&cp_out), alone(&c.coin)).await;
 			let (cp, h) = match cp {
 				Ok(x) => x,
@@ -1183,7 +1184,7 @@ impl Cosigner {
 			let cp_out = plan.checkpoint_output(k);
 			let checkpoint = plan.checkpoint(k);
 			let cp = self.signer.check_rebind(&checkpoint.owner, &i.checkpoint_sig, &c.coin.leaf.salt,
-				crate::signer::After::of(&c.coin.leaf), c.coin.asset, c.coin.value, std::slice::from_ref(&cp_out), alone(&c.coin)).await;
+				crate::signer::After::of_spend(&c.coin.leaf, plan.lock(k)), c.coin.asset, c.coin.value, std::slice::from_ref(&cp_out), alone(&c.coin)).await;
 			let asked = match cp {
 				Ok(()) => self.signer.check_rebind(&checkpoint.owner, &i.reassignment_sig, &checkpoint.salt, crate::signer::After::NONE, c.coin.asset,
 					plan.inputs[k].1, outputs, named_for(plan, k, n)).await,

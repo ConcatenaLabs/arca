@@ -1180,7 +1180,7 @@ fn spend_hash(inputs: &[(LeafId, [u8; 32])], values: &[u64], outputs: &[Explicit
 /// are the outputs the spend's inputs before them spend (a fill's order
 /// coin), which a `vtxo-2` checkpoint's pair names with the checkpoints.
 fn check_inputs(inputs: &[TransferInput], coins: Vec<ValidCoin>, outputs: &[ExplicitOutput], before: &[TxOut],
-	held: &mut Vec<(AssetId, u64)>) -> Result<Vec<ValidInput>, TransferError>
+	now: MedianTime, held: &mut Vec<(AssetId, u64)>) -> Result<Vec<ValidInput>, TransferError>
 {
 	let first = before.len();
 	let mut named = before.to_vec();
@@ -1189,7 +1189,7 @@ fn check_inputs(inputs: &[TransferInput], coins: Vec<ValidCoin>, outputs: &[Expl
 			return Err(TransferError::CheckpointExit(k + first));
 		}
 		match (coin.leaf.lock_policy(), &input.lock) {
-			(Some(policy), Some(spend)) => spend.check(&policy).map_err(|_| TransferError::LockSpend(k + first))?,
+			(Some(policy), Some(spend)) => spend.check_at(&policy, now).map_err(|_| TransferError::LockSpend(k + first))?,
 			(None, None) => {},
 			_ => return Err(TransferError::LockSpend(k + first)),
 		}
@@ -1271,6 +1271,36 @@ impl CoinRecord {
 			CoinRecord::Leaf { .. } | CoinRecord::Board(_) | CoinRecord::Accumulator { .. } => vec![],
 			CoinRecord::Transfer(t) => t.inputs.iter().map(|i| &i.coin).collect(),
 			CoinRecord::Fill(f) => std::iter::once(&f.fill.order).chain(f.fill.inputs.iter().map(|i| &i.coin)).collect(),
+		}
+	}
+
+	/// The latest consensus time referenced in this coin's lineage: unroll
+	/// authorisations, accumulator exit authorisations, and the timeout of any
+	/// `htlc-2` lock spent via `REFUND-C`. Used by historical resolvers that
+	/// check a coin's structure independent of the current chain tip.
+	pub fn latest_time(&self) -> u32 {
+		let lock_timeout = |coin: &CoinRecord| -> u32 {
+			match coin {
+				CoinRecord::Transfer(t) => t.leaf.lock.map_or(0, |l| l.timeout.to_consensus_u32()),
+				_ => 0,
+			}
+		};
+		match self {
+			CoinRecord::Leaf { auths, .. } => auths.iter().map(|(_, t)| t.to_consensus_u32()).max().unwrap_or(0),
+			CoinRecord::Accumulator { auth, .. } => auth.1.to_consensus_u32(),
+			CoinRecord::Board(_) => 0,
+			CoinRecord::Transfer(t) => t.inputs.iter().map(|i| {
+				let refund_t = if matches!(i.lock, Some(LockSpend::Refund)) { lock_timeout(&i.coin) } else { 0 };
+				i.coin.latest_time().max(refund_t)
+			}).max().unwrap_or(0),
+			CoinRecord::Fill(f) => {
+				let mut m = f.fill.order.latest_time();
+				for i in &f.fill.inputs {
+					let refund_t = if matches!(i.lock, Some(LockSpend::Refund)) { lock_timeout(&i.coin) } else { 0 };
+					m = m.max(i.coin.latest_time()).max(refund_t);
+				}
+				m
+			},
 		}
 	}
 
@@ -1483,7 +1513,7 @@ impl CoinRecord {
 					spent.add(coin, &spend, k)?;
 				}
 				let mut held: Vec<(AssetId, u64)> = vec![];
-				let inputs = check_inputs(&t.inputs, coins, &t.outputs, &[], &mut held)?;
+				let inputs = check_inputs(&t.inputs, coins, &t.outputs, &[], policy.now, &mut held)?;
 				check_overspend(&t.outputs, &held)?;
 				// The new leaf is in the receiver's lineage whoever owns it: a
 				// short exit delay anywhere lets its owner exit before the
@@ -1566,7 +1596,7 @@ impl CoinRecord {
 				}
 				let mut held: Vec<(AssetId, u64)> = vec![];
 				add_held(&mut held, order.asset, order.value)?;
-				let inputs = check_inputs(&fill.inputs, coins, &fill.outputs, &[order.output().txout()], &mut held)?;
+				let inputs = check_inputs(&fill.inputs, coins, &fill.outputs, &[order.output().txout()], policy.now, &mut held)?;
 				check_overspend(&fill.outputs, &held)?;
 				let index = f.index as usize;
 				let leaf = match (index, fill.partial, &f.leaf) {

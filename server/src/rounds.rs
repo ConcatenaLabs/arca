@@ -2130,6 +2130,19 @@ impl Rounds {
 					log::warn!("participation {} can never run: {} (voided: {})", crate::signer::hex(&p.id), why, voided);
 					return Ok(false);
 				},
+				Err(coins::CoinError::OnChain { leaf, what }) => {
+					if self.store.channel_latest_signed(&leaf.0).await?.is_some() {
+						let why = format!("channel coin {} is on the chain ({})", leaf, what);
+						let voided = self.store.void_participation(&p.id, &why).await?;
+						log::warn!("participation {} cannot run: {} (voided: {})", crate::signer::hex(&p.id), why, voided);
+						return Ok(false);
+					}
+					let msg = format!("coin {} is on the chain ({})", leaf, what);
+					log::warn!("participation {} waits: {}", crate::signer::hex(&p.id), msg);
+					self.store.set_waiting(&p.id, Some(&format!("coin {} does not pass the check a round makes now: {}", leaf, msg)))
+						.await?;
+					return Ok(false);
+				},
 				Err(e) => {
 					log::warn!("participation {} waits: {}", crate::signer::hex(&p.id), e);
 					self.store.set_waiting(&p.id, Some(&format!("coin {} does not pass the check a round makes now: {}", LeafId(i.leaf_id), e)))
@@ -4497,6 +4510,7 @@ impl Rounds {
 	/// or another step of its lineage), and where. `None` while every coin it
 	/// gave up is off the chain.
 	async fn coin_on_chain(&self, p: &ParticipationRow) -> Result<Option<String>, RoundError> {
+		use sequentia_ext::TxOutExt;
 		for i in p.inputs.iter().filter(|i| !i.returned) {
 			let leaf = LeafId(i.leaf_id);
 			let c = match coins::resolve_any_time(&self.store, |t| self.params.taken_policy(t), &leaf).await {
@@ -4504,9 +4518,32 @@ impl Rounds {
 				Err(coins::CoinError::Store(e)) => return Err(e.into()),
 				Err(e) => return Ok(Some(format!("coin {} given up cannot be read ({})", leaf, e))),
 			};
-			let script = c.coin.output().script_pubkey.to_bytes();
-			if let Some((t, v)) = self.store.sightings_of(&script).await?.first() {
-				return Ok(Some(format!("coin {}'s own output is on the chain at {}:{}", leaf, Txid::from_byte_array(*t), v)));
+			let expected_out = c.coin.output();
+			let script = expected_out.script_pubkey.to_bytes();
+			for (t, v, seen_in) in self.store.sightings_with_source(&script).await? {
+				let txid = Txid::from_byte_array(t);
+				let tx_opt = self.finality.call(move |cl| cl.transaction(&txid)).await
+					.map_err(|e| RoundError::Chain(e.to_string()))?;
+				match tx_opt {
+					Some(tx) => {
+						let matches = tx.output.get(v as usize).is_some_and(|txout| {
+							txout.is_explicit()
+								&& txout.script_pubkey == expected_out.script_pubkey
+								&& txout.asset_amount().is_some_and(|a| a.asset == c.coin.asset && a.amount == c.coin.value)
+						});
+						// Preserve any matching output whether currently unspent or
+						// already spent on-chain: a spent exit MUST still block
+						// releasing the held round until a forfeit claim lands.
+						if matches {
+							return Ok(Some(format!("coin {}'s own output is on the chain at {}:{}", leaf, txid, v)));
+						}
+					},
+					// A mempool-only sighting whose tx has vanished from both
+					// mempool and chain was evicted; a block sighting whose tx
+					// could not be fetched is treated conservatively as on-chain.
+					None if seen_in == "mempool" => continue,
+					None => return Ok(Some(format!("coin {}'s own output was seen in a block at {}:{}", leaf, txid, v))),
+				}
 			}
 		}
 		Ok(None)

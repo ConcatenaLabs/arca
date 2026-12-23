@@ -589,3 +589,65 @@ async fn mailbox_cursor_follows_commit_order() {
 	assert_eq!(next.len(), 1);
 	assert!(next[0].cursor > first);
 }
+
+/// Sightings require an explicit output matching the watched leaf's asset and
+/// value, and mempool-only sightings expire once evicted from the mempool while
+/// confirmed block sightings remain.
+#[tokio::test]
+async fn script_sightings_require_matching_asset_and_value_and_expire_when_evicted() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let asset_x = [0x11u8; 32];
+	let asset_y = [0x22u8; 32];
+	let value = 100_000u64;
+	let script = vec![0x51, 0x20, 0xaa, 0xbb];
+	let mut leaf = coin(77, s.issue_nonce().await.unwrap());
+	leaf.asset = asset_x;
+	leaf.value = value;
+	leaf.script_pubkey = script.clone();
+	leaf.scripts = vec![NewScript { script_pubkey: script.clone(), kind: ScriptKind::Leaf }];
+	s.insert_coins(&[leaf]).await.unwrap();
+
+	// Dust (1 atom of X), wrong asset (100_000 of Y), and blinded (explicit: None)
+	// outputs paying the leaf script must NOT record any sighting.
+	let mut bad_scan = server::store::Scan::default();
+	bad_scan.outputs.push(server::store::ScannedOutput {
+		txid: [0x81; 32], vout: 0, script_pubkey: script.clone(), explicit: Some((asset_x, 1)),
+	});
+	bad_scan.outputs.push(server::store::ScannedOutput {
+		txid: [0x82; 32], vout: 0, script_pubkey: script.clone(), explicit: Some((asset_y, value)),
+	});
+	bad_scan.outputs.push(server::store::ScannedOutput {
+		txid: [0x83; 32], vout: 0, script_pubkey: script.clone(), explicit: None,
+	});
+	s.record_mempool_scan(&bad_scan).await.unwrap();
+	assert!(s.sighted(&[script.clone()]).await.unwrap().is_empty(), "fake/dust/wrong-asset/blinded outputs must not create sightings");
+
+	// A matching explicit mempool output IS recorded, and lapses once evicted.
+	let mem_txid = [0x84; 32];
+	let mut mem_scan = server::store::Scan::default();
+	mem_scan.outputs.push(server::store::ScannedOutput {
+		txid: mem_txid, vout: 0, script_pubkey: script.clone(), explicit: Some((asset_x, value)),
+	});
+	s.record_mempool_scan(&mem_scan).await.unwrap();
+	assert!(s.sighted(&[script.clone()]).await.unwrap().contains(&script));
+	// Still live in mempool -> kept.
+	s.prune_mempool_sightings(&[mem_txid]).await.unwrap();
+	assert!(s.sighted(&[script.clone()]).await.unwrap().contains(&script));
+	// Evicted from mempool -> pruned.
+	s.prune_mempool_sightings(&[]).await.unwrap();
+	assert!(s.sighted(&[script.clone()]).await.unwrap().is_empty(), "evicted mempool sighting must lapse");
+
+	// A confirmed block sighting survives mempool pruning.
+	let blk_txid = [0x85; 32];
+	let mut blk_scan = server::store::Scan::default();
+	blk_scan.txids.push(blk_txid);
+	blk_scan.outputs.push(server::store::ScannedOutput {
+		txid: blk_txid, vout: 0, script_pubkey: script.clone(), explicit: Some((asset_x, value)),
+	});
+	s.connect_block(&server::store::BlockRow {
+		hash: [0x90; 32], height: 1, prev_hash: [0; 32], anchor_height: 1, anchor_hash: [0x91; 32], median_time: 1_800_000_000, certified: true,
+	}, &blk_scan).await.unwrap();
+	s.prune_mempool_sightings(&[]).await.unwrap();
+	assert!(s.sighted(&[script.clone()]).await.unwrap().contains(&script), "confirmed block sighting must persist");
+}

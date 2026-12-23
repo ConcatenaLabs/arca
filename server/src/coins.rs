@@ -226,11 +226,7 @@ pub async fn board_expiry(store: &Store, record: &CoinRecord) -> Result<Option<u
 /// earlier of its own now and the leaf's first expiry, so this time lies
 /// before each leaf's first expiry.
 pub fn latest_auth_time(record: &CoinRecord) -> u32 {
-	match record {
-		CoinRecord::Leaf { auths, .. } => auths.iter().map(|(_, t)| t.to_consensus_u32()).max().unwrap_or(0),
-		CoinRecord::Accumulator { auth, .. } => auth.1.to_consensus_u32(),
-		_ => record.parents().into_iter().map(latest_auth_time).max().unwrap_or(0),
-	}
+	record.latest_time()
 }
 
 /// The coin `id` resolved for its dates alone, whatever the time: under a

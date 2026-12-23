@@ -132,6 +132,9 @@ pub enum LockError {
 	/// A claim's preimage does not open the lock's hash.
 	#[error("the preimage does not open the lock's payment hash")]
 	Preimage,
+	/// A refund is spent before the lock's timeout has been reached.
+	#[error("the lock refund is not usable until median time {timeout} (now {now})")]
+	RefundBeforeTimeout { timeout: u32, now: u32 },
 }
 
 impl LockPolicy {
@@ -321,6 +324,34 @@ mod tests {
 		assert_eq!(at(254, 254).check_delays(), Err(LockError::RefundDelay { refund: 254, claim: 254, margin: 8 }));
 		assert!(at(254, 127).check_delays().is_err());
 	}
+
+	#[test]
+	fn refund_spend_check_at_enforces_timeout() {
+		let secp = elements::secp256k1_zkp::Secp256k1::new();
+		let key = |b: u8| elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let preimage = [0x42u8; 32];
+		let timeout = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let policy = LockPolicy {
+			owner: key(1), operator: key(2), salt: [3; 32], chain: Chain::new(elements::BlockHash::all_zeros()),
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			terms: LockTerms {
+				payment_hash: crate::script::sha256(&preimage),
+				timeout,
+				refunder: key(4),
+				refund_delay: RelativeTime::from_units(262).unwrap(),
+			},
+		};
+		let before = MedianTime::from_consensus(1_799_999_999).unwrap();
+		let after = MedianTime::from_consensus(1_800_000_001).unwrap();
+		assert_eq!(
+			LockSpend::Refund.check_at(&policy, before),
+			Err(LockError::RefundBeforeTimeout { timeout: 1_800_000_000, now: 1_799_999_999 })
+		);
+		assert_eq!(LockSpend::Refund.check_at(&policy, timeout), Ok(()));
+		assert_eq!(LockSpend::Refund.check_at(&policy, after), Ok(()));
+		assert_eq!(LockSpend::Claim { preimage }.check_at(&policy, before), Ok(()));
+		assert_eq!(LockSpend::Claim { preimage: [0x99; 32] }.check_at(&policy, after), Err(LockError::Preimage));
+	}
 }
 
 /// `htlc-2`'s terms: payment hash (32), timeout (u32), refunder (32), the
@@ -374,6 +405,19 @@ impl LockSpend {
 			LockSpend::Claim { preimage } if crate::script::sha256(preimage) != policy.terms.payment_hash => Err(LockError::Preimage),
 			_ => Ok(()),
 		}
+	}
+
+	/// Refuses a claim whose preimage does not open the lock's hash, or a
+	/// refund before the lock's timeout `T` is reached at `now` (`T > now`).
+	pub fn check_at(&self, policy: &LockPolicy, now: MedianTime) -> Result<(), LockError> {
+		self.check(policy)?;
+		if matches!(self, LockSpend::Refund) && policy.terms.timeout > now {
+			return Err(LockError::RefundBeforeTimeout {
+				timeout: policy.terms.timeout.to_consensus_u32(),
+				now: now.to_consensus_u32(),
+			});
+		}
+		Ok(())
 	}
 }
 

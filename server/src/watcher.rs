@@ -1090,15 +1090,7 @@ impl Watcher {
 	/// ([`Params::taken_policy`]): a coin taken under bounds the operator has
 	/// changed since is answered all the same.
 	fn resolve(&self, record: &CoinRecord, bases: &[Transaction]) -> Result<ValidCoin, WatcherError> {
-		fn latest(r: &CoinRecord) -> u32 {
-			match r {
-				CoinRecord::Leaf { auths, .. } => auths.iter().map(|(_, t)| t.to_consensus_u32()).max().unwrap_or(0),
-				CoinRecord::Accumulator { auth, .. } => auth.1.to_consensus_u32(),
-				CoinRecord::Board(_) => 0,
-				CoinRecord::Transfer(_) | CoinRecord::Fill(_) => r.parents().into_iter().map(latest).max().unwrap_or(0),
-			}
-		}
-		let at = MedianTime::from_consensus(latest(record).max(arca_covenant::time::LOCKTIME_THRESHOLD)).map_err(build("a time"))?;
+		let at = MedianTime::from_consensus(record.latest_time().max(arca_covenant::time::LOCKTIME_THRESHOLD)).map_err(build("a time"))?;
 		let policy = WalletPolicy { horizon: 0, now: at, ..self.params.taken_policy(at) };
 		record.resolve(bases, &policy).map_err(build("the coin record"))
 	}
@@ -1261,8 +1253,21 @@ impl Watcher {
 	}
 
 	async fn answer_channel_state(&self, leaf_id: &[u8; 32], op: OutPoint) -> Result<(), WatcherError> {
+		if self.live_forfeit(leaf_id).await?.is_some() {
+			return Ok(());
+		}
 		let coin = self.coin(leaf_id).await?;
 		let Some(policy) = coin.leaf.channel_policy() else { return Ok(()) };
+		// A channel coin sighted on the chain while held by a pending
+		// participation (with no forfeit) can never complete that round; void
+		// the participation so the coin returns to live alongside the state
+		// update published below.
+		if let Some(pid) = self.store.pending_participation_of(leaf_id).await? {
+			let why = format!("channel coin {} was sighted on the chain at {}", hex(leaf_id), op);
+			if self.store.void_participation(&pid, &why).await? {
+				log::warn!("voided pending participation {} because {}", hex(&pid), why);
+			}
+		}
 		let Some(latest) = self.store.channel_latest_signed(leaf_id).await? else { return Ok(()) };
 		let at = self.channel_state_at(leaf_id, &policy, op).await?;
 		if at.number >= latest.state.number {
@@ -1475,7 +1480,12 @@ impl Watcher {
 			let wallet = fee_coin.map(|c| (u.tx.input.len() - 1, c)).into_iter().collect();
 			self.publish(Ready { tx: u.tx, wallet, fee }, "checkpoint", leaf_id.to_vec(),
 				format!("the checkpoint of coin {}, paid on in transfer {}, its leaf on the chain at {}", hex(leaf_id), hex(&t), op)).await?;
+			return Ok(());
 		}
+		// A spent channel coin with no plan, fill, live forfeit, or transfer
+		// (e.g. held by a pending participation) must still have any stale
+		// on-chain state answered with its latest co-signed state.
+		self.answer_channel_state(leaf_id, op).await?;
 		Ok(())
 	}
 

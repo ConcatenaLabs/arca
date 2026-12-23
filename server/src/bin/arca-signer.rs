@@ -194,6 +194,10 @@ struct Args {
 	/// `--supervision-node <url>` and `--supervision-cookie <file>`: the node
 	/// the signer reads freezes from.
 	supervision: Option<(String, PathBuf)>,
+	/// `--chain-node <url>` and `--chain-cookie <file>`: the node the signer
+	/// reads chain median time from (when set; falls back to `--supervision-node`
+	/// or wall clock).
+	chain_node: Option<(String, PathBuf)>,
 }
 
 fn args() -> Result<Args, String> {
@@ -218,6 +222,8 @@ fn args() -> Result<Args, String> {
 	let mut mint_tool = PathBuf::from("mint-limiter");
 	let mut supervision_node = None;
 	let mut supervision_cookie = None;
+	let mut chain_node = None;
+	let mut chain_cookie = None;
 	let mut it = std::env::args().skip(1);
 	while let Some(a) = it.next() {
 		let mut value = || it.next().ok_or_else(|| format!("{} needs a value", a));
@@ -248,6 +254,8 @@ fn args() -> Result<Args, String> {
 			"--mint-limiter" => mint_tool = PathBuf::from(value()?),
 			"--supervision-node" => supervision_node = Some(value()?),
 			"--supervision-cookie" => supervision_cookie = Some(PathBuf::from(value()?)),
+			"--chain-node" => chain_node = Some(value()?),
+			"--chain-cookie" => chain_cookie = Some(PathBuf::from(value()?)),
 			"--restricted" => {
 				value()?;
 				restricted = true;
@@ -268,7 +276,7 @@ fn args() -> Result<Args, String> {
 			key_file: key_file.ok_or("--key-file is required")?, pubkey: false, sign_record: Some(file),
 			genesis: genesis.ok_or("--genesis is required: the record is signed only for the chain it names")?, socket: None,
 			record: PathBuf::new(), compact: None, clear_stopped: false, keepers: vec![], record_keepers: None, keeper_timeout,
-			start_keepers_seen: false, issuers: vec![], mint_tool, supervision: None,
+			start_keepers_seen: false, issuers: vec![], mint_tool, supervision: None, chain_node: None,
 		});
 	}
 	if pubkey {
@@ -280,7 +288,7 @@ fn args() -> Result<Args, String> {
 		return Ok(Args {
 			key_file: key_file.ok_or("--key-file is required")?, pubkey, sign_record: None, genesis: <BlockHash as elements::hashes::Hash>::all_zeros(), socket: None,
 			record: PathBuf::new(), compact: None, clear_stopped: false, keepers: vec![], record_keepers: None, keeper_timeout,
-			start_keepers_seen: false, issuers: vec![], mint_tool, supervision: None,
+			start_keepers_seen: false, issuers: vec![], mint_tool, supervision: None, chain_node: None,
 		});
 	}
 	let compact = match (compact_into, drop_salts) {
@@ -342,6 +350,11 @@ fn args() -> Result<Args, String> {
 			(Some(n), Some(c)) => Some((n, c)),
 			(None, None) => None,
 			_ => return Err("--supervision-node and --supervision-cookie go together".into()),
+		},
+		chain_node: match (chain_node, chain_cookie) {
+			(Some(n), Some(c)) => Some((n, c)),
+			(None, None) => None,
+			_ => return Err("--chain-node and --chain-cookie go together".into()),
 		},
 	})
 }
@@ -515,6 +528,46 @@ struct State {
 	mint_tool: PathBuf,
 	/// The node the signer reads freezes of supervised assets from.
 	supervision: Option<sequentia_ext::rpc::Client>,
+	/// The node the signer reads chain median time from for time-gated checks
+	/// (such as `htlc-2` lock refunds); falls back to `supervision` or wall clock.
+	chain_node: Option<sequentia_ext::rpc::Client>,
+}
+
+/// Result of checking a lock refund timeout against the signer's own clock.
+/// Distinguishes permanent policy refusals (`BeforeTimeout`) from retryable
+/// clock/node availability errors (`Unavailable`).
+enum RefundTimeError {
+	BeforeTimeout(String),
+	Unavailable(String),
+}
+
+/// Checks that the signer's own clock (its node's `mediantime` when `--chain-node`
+/// or `--supervision-node` is configured, otherwise host wall clock) has reached
+/// `timeout` before co-signing a lock refund.
+///
+/// Note on trust boundary: because `REFUND-C`'s CSFS message commits to the leaf
+/// salt and outputs rather than the spending path, `lock_refund_timeout` is
+/// defense-in-depth metadata supplied by `arcad`; receiver lineage validation
+/// (`arca_covenant::LockSpend::check_at`) independently enforces `timeout <= now`
+/// even against a malicious operator or compromised `arcad`.
+async fn check_lock_refund_time(state: &State, timeout: u32) -> Result<(), RefundTimeError> {
+	let now = if let Some(client) = state.chain_node.clone().or_else(|| state.supervision.clone()) {
+		let answer = tokio::task::spawn_blocking(move || {
+			client.call::<serde_json::Value>("getblockchaininfo", &[])
+		}).await.map_err(|e| RefundTimeError::Unavailable(format!("the signer's node call for median time did not finish: {}", e)))?;
+		let v = answer.map_err(|e| RefundTimeError::Unavailable(format!("the signer's node did not answer getblockchaininfo: {}", e)))?;
+		v["mediantime"].as_u64()
+			.ok_or_else(|| RefundTimeError::Unavailable("the signer's node returned no mediantime".to_string()))?
+	} else {
+		std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map_err(|e| RefundTimeError::Unavailable(format!("system clock error: {}", e)))?
+			.as_secs()
+	};
+	if now < timeout as u64 {
+		return Err(RefundTimeError::BeforeTimeout(format!("lock refund before timeout {} (signer time {})", timeout, now)));
+	}
+	Ok(())
 }
 
 /// Whether `landing`, a landing coin's landing program, is free for
@@ -977,7 +1030,7 @@ async fn answer(state: &State, line: &str) -> Response {
 				Err(e) => Response { error: Some(format!("the record could not be read: {}", e)), ..none },
 			}
 		},
-		Request::Rebind { owner, owner_sig, salt, asset_in, value_in, outputs, forfeit, known, landing, vest, enclave, policy_sig, named, check } => {
+		Request::Rebind { owner, owner_sig, salt, asset_in, value_in, outputs, forfeit, known, landing, vest, lock_refund_timeout, enclave, policy_sig, named, check } => {
 			let parsed = (|| -> Result<_, String> {
 				// Reserved fields of the retired enclave-1: a request naming
 				// either is refused, never signed as an open coin's.
@@ -1086,6 +1139,28 @@ async fn answer(state: &State, line: &str) -> Response {
 			if !verify_digest(&owner_sig, &message.digest, &owner) {
 				return declined(format!("the owner's signature over {} does not verify under the key {}: the signer records a message \
 					only under the key of the owner who signed it", hex(&message.digest), hex(&owner.serialize())));
+			}
+			// A lock refund is never co-signed before its timeout has been
+			// reached on the signer's own clock, unless this exact message is
+			// an idempotent replay of an entry already recorded under `salt`.
+			if let Some(t) = lock_refund_timeout {
+				let is_replay = {
+					let r = record.lock().unwrap_or_else(|e| e.into_inner());
+					matches!(r.admissible(&salt, kind, &message.digest), Ok(Some(_)))
+				};
+				if !is_replay {
+					match check_lock_refund_time(state, t).await {
+						Ok(()) => {},
+						Err(RefundTimeError::BeforeTimeout(e)) => {
+							eprintln!("arca-signer: refused rebind for the leaf of {} under salt {}: {}", hex(&owner.serialize()), hex(&salt), e);
+							return declined(e);
+						},
+						Err(RefundTimeError::Unavailable(e)) => {
+							eprintln!("arca-signer: could not check clock for rebind under salt {}: {}", hex(&salt), e);
+							return failed(e);
+						},
+					}
+				}
 			}
 			// Asked only whether it would sign: what the record holds under
 			// the salt, read and not written.
@@ -1699,8 +1774,12 @@ async fn main() {
 		eprintln!("arca-signer: reads freezes of supervised assets from the node at {}", url);
 		sequentia_ext::rpc::Client::new(url.clone(), sequentia_ext::rpc::Auth::CookieFile(cookie.clone())).with_timeout(30)
 	});
+	let chain_node = args.chain_node.as_ref().map(|(url, cookie)| {
+		eprintln!("arca-signer: reads chain median time from the node at {}", url);
+		sequentia_ext::rpc::Client::new(url.clone(), sequentia_ext::rpc::Auth::CookieFile(cookie.clone())).with_timeout(30)
+	});
 	let state = Arc::new(State { key, chain: Chain::new(args.genesis), genesis: args.genesis, record, keepers, sigs: Default::default(),
-		issuers, mint_tool: args.mint_tool.clone(), supervision });
+		issuers, mint_tool: args.mint_tool.clone(), supervision, chain_node });
 	match &state.keepers {
 		// At start, before anything is served: the keepers' latest heads
 		// against the record. One the record does not hold stops the signer
@@ -1803,7 +1882,7 @@ mod tests {
 		let (record, repaired) = SpendRecord::open(path, &key.x_only_public_key().0, &genesis()).unwrap();
 		assert_eq!(repaired, None);
 		State { key, chain: Chain::new(genesis()), genesis: genesis(), record: Mutex::new(record), keepers: None, sigs: Default::default(),
-			issuers: vec![], mint_tool: PathBuf::from("mint-limiter"), supervision: None }
+			issuers: vec![], mint_tool: PathBuf::from("mint-limiter"), supervision: None, chain_node: None }
 	}
 
 	/// A channel of 1,000,000 under `salt`, 400,000 of it the operator's at
@@ -1978,6 +2057,42 @@ mod tests {
 			owner_sig: owner_sig(&keypair(24), &r, &r1), check: false };
 		refused(&answer(&state, &serde_json::to_string(&req).unwrap()).await, DECLINED, "does not verify");
 		assert_eq!(state.record.lock().unwrap().channel_state(&r.salt), None);
+		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	/// A lock refund `Rebind` naming a future `lock_refund_timeout` is refused
+	/// on the signer's own clock before anything is recorded or signed; once
+	/// the timeout has passed, the signer signs it normally.
+	#[tokio::test]
+	async fn a_lock_refund_before_its_timeout_is_refused_by_the_signer() {
+		let path = new_record("lock-refund-time");
+		let state = start(&path);
+		let owner = keypair(31);
+		let owner_pk = owner.x_only_public_key().0;
+		let salt = [0x6e; 32];
+		let asset = elements::AssetId::from_slice(&[0x11; 32]).unwrap();
+		let out = arca_covenant::ExplicitOutput::new(asset, 99_000, elements::Script::new());
+		let msg = rebind_message(&state.chain.leaf_constant(&salt), asset, 100_000, std::slice::from_ref(&out)).unwrap();
+		let osig = hex(sign_digest(&owner, &msg.digest, &[5; 32]).as_ref());
+		let make_req = |timeout: u32| Request::Rebind {
+			owner: hex(&owner_pk.serialize()), owner_sig: osig.clone(), salt: hex(&salt),
+			asset_in: asset.to_string(), value_in: "100000".into(),
+			outputs: vec![server::signer::WireOutput::from_output(&out)],
+			forfeit: None, known: None, landing: None, vest: None,
+			lock_refund_timeout: Some(timeout), enclave: None, policy_sig: None, named: None, check: false,
+		};
+
+		// Far in the future: refused and nothing recorded under `salt`.
+		let future = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32 + 3_600;
+		let r = answer(&state, &serde_json::to_string(&make_req(future)).unwrap()).await;
+		refused(&r, DECLINED, "lock refund before timeout");
+		assert!(state.record.lock().unwrap().entries_under(&salt).unwrap().is_empty());
+
+		// Already passed: signed and recorded.
+		let past = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as u32 - 60;
+		let r = answer(&state, &serde_json::to_string(&make_req(past)).unwrap()).await;
+		assert!(signed(&state, &r, &msg.digest));
+		assert_eq!(state.record.lock().unwrap().entries_under(&salt).unwrap().len(), 1);
 		let _ = std::fs::remove_dir_all(path.parent().unwrap());
 	}
 }

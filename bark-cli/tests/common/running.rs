@@ -140,7 +140,8 @@ impl Running {
 		}
 		extra.push("--keeper-timeout-ms".into());
 		extra.push("2000".into());
-		let signer = tokio::task::block_in_place(|| SignerProcess::start_with(&s, genesis, create, extra));
+		let node_url = format!("http://127.0.0.1:{}/", rt.node.rpc_port());
+		let signer = tokio::task::block_in_place(|| SignerProcess::start_with_node(&s, genesis, create, extra, Some(node_url)));
 		let mnemonic = signer.dir.join("wallet.mnemonic");
 		std::fs::write(&mnemonic, MNEMONIC).unwrap();
 		let mut config = Config {

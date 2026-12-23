@@ -817,7 +817,12 @@ fn a_lock_between_two_holders_is_claimed_or_refunded_out_of_round() {
 	let rpairs = sign_plan(&rplan, &[&refund_key], s);
 	let refunded = record_for(&rplan, &[&rec], &rpairs, 0, p2.leaf);
 	assert_eq!(CoinRecord::from_bytes(&refunded.to_bytes().unwrap()).unwrap(), refunded);
-	let rcoin = refunded.validate(&f.rounds, &f.policy, &p2.leaf.owner, &p2.leaf.owner_nonce).unwrap();
+	// Before timeout T, lineage validation refuses the refund.
+	let early_err = refunded.validate(&f.rounds, &f.policy, &p2.leaf.owner, &p2.leaf.owner_nonce).unwrap_err();
+	assert!(matches!(early_err, TransferError::LockSpend(0)), "refund before T must be refused: {}", early_err);
+	// At timeout T, lineage validation accepts the refund.
+	let policy_at_t = WalletPolicy { now: timeout, horizon: 0, ..f.policy };
+	let rcoin = refunded.validate(&f.rounds, &policy_at_t, &p2.leaf.owner, &p2.leaf.owner_nonce).unwrap();
 	let mut txs = vec![];
 	bring(&rcoin, &mut txs);
 	for (name, u) in &txs {
@@ -836,17 +841,18 @@ fn a_lock_between_two_holders_is_claimed_or_refunded_out_of_round() {
 
 	// What the records refuse.
 	let refuse = |r: CoinRecord, owner: &Party| r.validate(&f.rounds, &f.policy, &owner.leaf.owner, &owner.leaf.owner_nonce).unwrap_err();
+	let refuse_at_t = |r: CoinRecord, owner: &Party| r.validate(&f.rounds, &policy_at_t, &owner.leaf.owner, &owner.leaf.owner_nonce).unwrap_err();
 	// A preimage that does not open the hash.
 	let wrong = TransferPlan { locks: vec![Some(LockSpend::Claim { preimage: label32("not it") })], ..cplan.clone() };
 	let e = refuse(record_for(&wrong, &[&rec], &cpairs, 0, q2.leaf), &q2);
 	assert!(matches!(e, TransferError::LockSpend(0)), "{}", e);
-	// The claim's pair, the record naming the refund.
+	// The claim's pair, the record naming the refund (checked at T so signature mismatch is reached).
 	let swapped = TransferPlan { locks: vec![Some(LockSpend::Refund)], ..cplan.clone() };
-	let e = refuse(record_for(&swapped, &[&rec], &cpairs, 0, q2.leaf), &q2);
+	let e = refuse_at_t(record_for(&swapped, &[&rec], &cpairs, 0, q2.leaf), &q2);
 	assert!(matches!(e, TransferError::Pair { pair: "checkpoint", .. }), "{}", e);
-	// The payee signing the refund in the payer's place.
+	// The payee signing the refund in the payer's place (checked at T so signature mismatch is reached).
 	let by_q = sign_plan(&rplan, &[&q.key], s);
-	let e = refuse(record_for(&rplan, &[&rec], &by_q, 0, p2.leaf), &p2);
+	let e = refuse_at_t(record_for(&rplan, &[&rec], &by_q, 0, p2.leaf), &p2);
 	assert!(matches!(e, TransferError::Pair { pair: "checkpoint", .. }), "{}", e);
 	// A lock spent with no path named: refused when written and when read.
 	let none = TransferPlan { locks: vec![], ..cplan.clone() };
