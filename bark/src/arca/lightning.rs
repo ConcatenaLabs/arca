@@ -679,11 +679,10 @@ impl Wallet {
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let probe = Out { payer_mailbox: None, asset, value: 1, leaf: own, mailbox, until: None };
 		let re = self.reassignment_margin_of(&coin, &probe, &m)?;
-		let value = coin.value.checked_sub(cp + re).filter(|v| *v > 0)
-			.ok_or_else(|| Error::Refused(format!("the htlc-1 coin's {} atoms do not cover its margins", coin.value)))?;
-		let back = Out { value, ..probe };
+		let checked = self.reclaim_margins_within_bound(&coin, cp, re, &probe)?;
+		let back = Out { value: checked.value(), ..probe };
 		let input = In { lock: None, row, checkpoint_value: coin.value - cp, coin };
-		let answer = self.transfer_back(&[input], &[back])?;
+		let answer = self.transfer_back_checked(&[input], &[back], checked)?;
 		let mut r = rec;
 		r["state"] = json!("returned");
 		r["returned_by"] = answer["transfer_id"].clone();
@@ -798,7 +797,7 @@ impl Wallet {
 	pub fn lightning_receive_under(&mut self, asset: AssetId, amount: u64, description: Option<&str>, max_fee_ppm: Option<u64>,
 		hash: Option<[u8; 32]>) -> Result<Value, Error>
 	{
-		let (info, _, _, bound) = self.receive_checks(asset, amount, max_fee_ppm)?;
+		let (info, _, _, bound, _) = self.receive_checks(asset, amount, max_fee_ppm)?;
 		let recv = &info["lightning"]["receive"];
 		let operator_delay = recv["operator_delay_units"].as_u64().unwrap_or(0);
 		let exit_delay = self.exit_delay();
@@ -859,8 +858,7 @@ impl Wallet {
 	/// leaf, with nothing asked of the operator: its fee, out of the amount,
 	/// and the leaf's value. Refused as [`Self::lightning_receive`] says.
 	pub fn lightning_receive_quote(&mut self, asset: AssetId, amount: u64, max_fee_ppm: Option<u64>) -> Result<Value, Error> {
-		let (info, fee, value, _) = self.receive_checks(asset, amount, max_fee_ppm)?;
-		let claim = self.claim_margins(&info, asset, value)?;
+		let (info, fee, value, _, claim) = self.receive_checks(asset, amount, max_fee_ppm)?;
 		let claimed = value.checked_sub(claim).filter(|v| *v > 0)
 			.ok_or_else(|| Error::Refused(format!("the leaf's {} do not cover the margins of its claim, {}", value, claim)))?;
 		Ok(json!({"asset": asset.to_string(), "amount": amount.to_string(), "fee": fee.to_string(), "value": value.to_string(),
@@ -894,14 +892,19 @@ impl Wallet {
 		let m = self.margins(info, asset)?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let own = Out { payer_mailbox: None, asset, value: 1, leaf: probe_leaf(None)?, mailbox, until: None };
-		Ok(self.checkpoint_margin_of(&coin, &m)? + self.reassignment_margin_of(&coin, &own, &m)?)
+		let cp = self.checkpoint_margin_of(&coin, &m)?;
+		let re = self.reassignment_margin_of(&coin, &own, &m)?;
+		self.reclaim_margins_within_bound(&coin, cp, re, &own)?;
+		cp.checked_add(re).ok_or_else(|| Error::Refused("the claim margins overflow".into()))
 	}
 
 	/// What the wallet checks before it asks to receive: the operator serves
 	/// the asset over Lightning, its node up and receiving, its fee within
-	/// the wallet's bound, the leaf at least the operator's smallest. The
-	/// operator's information, the fee, the leaf's value and the bound.
-	fn receive_checks(&mut self, asset: AssetId, amount: u64, max_fee_ppm: Option<u64>) -> Result<(Value, u64, u64, u64), Error> {
+	/// the wallet's bound, the leaf at least the operator's smallest, and the
+	/// claim's margins within the wallet's own node-floor bound. The
+	/// operator's information, the fee, the leaf's value, the bound and the
+	/// claim margins.
+	fn receive_checks(&mut self, asset: AssetId, amount: u64, max_fee_ppm: Option<u64>) -> Result<(Value, u64, u64, u64, u64), Error> {
 		let info = self.server_info()?;
 		let leg = info["assets"].as_array().into_iter().flatten().find(|a| a["asset"].as_str() == Some(&asset.to_string()))
 			.map(|a| a["lightning"].clone())
@@ -940,7 +943,8 @@ impl Wallet {
 			return Err(Error::Refused(format!("the leaf would hold {} (the {} asked, less the fee of {}), below the operator's smallest \
 				leaf {}", value, amount, fee, min)));
 		}
-		Ok((info, fee, value, bound))
+		let claim = self.claim_margins(&info, asset, value)?;
+		Ok((info, fee, value, bound, claim))
 	}
 
 	/// The preimage of the payment the wallet receives under `hash`, a hash
@@ -1406,9 +1410,23 @@ impl Wallet {
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let probe = Out { payer_mailbox: None, asset, value: 1, leaf: own, mailbox, until: None };
 		let re = self.reassignment_margin_of(&coin, &probe, &m)?;
-		let value = coin.value.checked_sub(cp + re).filter(|v| *v > 0)
-			.ok_or_else(|| Error::Refused(format!("the leaf's {} atoms do not cover its margins", coin.value)))?;
-		let back = Out { value, ..probe };
+		let checked = match self.reclaim_margins_within_bound(&coin, cp, re, &probe) {
+			Ok(v) => v,
+			Err(e) => {
+				// For an externally supplied hash whose preimage is already in
+				// hand (e.g. a cross-chain swap where the counterparty leg is
+				// already paid), keep the on-chain recovery deadline persisted
+				// so `sync` still claims the leaf before the operator's refund
+				// opens if the operator keeps advertising an inflated floor.
+				if given && (rec["home_at"].is_null() || rec["margin"].is_null()) {
+					rec["home_at"] = json!(home_at);
+					rec["margin"] = json!(margin);
+					self.set_receive(hash, rec)?;
+				}
+				return Err(e);
+			},
+		};
+		let back = Out { value: checked.value(), ..probe };
 		let input = In { lock: None, row, checkpoint_value: coin.value - cp, coin };
 		// From here the preimage may be out: the payment is never failed,
 		// and the leaf comes home by its claim at its home date unless the
@@ -1420,7 +1438,7 @@ impl Wallet {
 			rec["handed_over_at"] = json!(now);
 		}
 		self.set_receive(hash, rec.clone())?;
-		let answer = self.transfer_claiming(&[input], &[back], hash, &preimage)?;
+		let answer = self.transfer_claiming_checked(&[input], &[back], hash, &preimage, checked)?;
 		rec["state"] = json!("received");
 		rec["received_by"] = answer["transfer_id"].clone();
 		rec["leaf"] = answer["outputs"][0].clone();
@@ -1488,7 +1506,10 @@ impl Wallet {
 	pub(crate) fn receive_home_dates(&self) -> Result<BTreeMap<String, u32>, Error> {
 		let mut out = BTreeMap::new();
 		for rec in self.receives()?.values() {
-			if rec["state"] != "claiming" {
+			let external_ready = rec["state"] == "issuing"
+				&& rec["hash_given"] == true
+				&& !rec["preimage"].is_null();
+			if rec["state"] != "claiming" && !external_ready {
 				continue;
 			}
 			let (Some(at), Ok(nonce)) = (rec["home_at"].as_u64(), super::chain::unhex32(rec["nonce"].as_str().unwrap_or(""))) else { continue };

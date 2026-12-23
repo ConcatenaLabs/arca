@@ -900,11 +900,10 @@ impl Wallet {
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let probe = Out { asset, value: 1, leaf: own, mailbox, until: None, payer_mailbox: None };
 		let re = self.reassignment_margin_of(&coin, &probe, &m)?;
-		let value = coin.value.checked_sub(cp + re).filter(|v| *v > 0)
-			.ok_or_else(|| Error::Refused(format!("the lock's {} atoms do not cover its margins", coin.value)))?;
-		let back = Out { value, ..probe };
+		let checked = self.reclaim_margins_within_bound(&coin, cp, re, &probe)?;
+		let back = Out { value: checked.value(), ..probe };
 		let input = In { lock: Some(spend), row, checkpoint_value: coin.value - cp, coin };
-		self.transfer_back(&[input], &[back])
+		self.transfer_back_checked(&[input], &[back], checked)
 	}
 
 	/// The operator's word on the locks under `hash` (`lock_status`).
