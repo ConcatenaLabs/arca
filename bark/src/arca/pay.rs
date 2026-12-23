@@ -427,6 +427,24 @@ pub(crate) fn dummy_sig() -> Signature {
 	Signature::from_slice(&[1u8; 64]).expect("64 bytes")
 }
 
+/// Proof that a single-coin self-reclaim's margins passed
+/// [`Wallet::reclaim_margins_within_bound`], binding the exact coin, margins,
+/// and output value so [`Wallet::transfer_with`] does not repeat the node-floor
+/// lookup after caller state transitions.
+#[derive(Debug)]
+pub(crate) struct ValidatedReclaim {
+	leaf: arca_covenant::LeafId,
+	cp: u64,
+	re: u64,
+	value: u64,
+}
+
+impl ValidatedReclaim {
+	pub(crate) fn value(&self) -> u64 {
+		self.value
+	}
+}
+
 impl Wallet {
 	// -----------------------------------------------------------------------
 	// Receive requests
@@ -727,6 +745,12 @@ impl Wallet {
 	/// Transfers `inputs`, all the wallet's own, into `outs`.
 	pub(crate) fn transfer_back(&mut self, inputs: &[In], outs: &[Out]) -> Result<Value, Error> {
 		self.transfer(inputs, outs, &[])
+	}
+
+	/// [`Self::transfer_back`] for a single-coin self-reclaim whose margins
+	/// already passed [`Self::reclaim_margins_within_bound`].
+	pub(crate) fn transfer_back_checked(&mut self, inputs: &[In], outs: &[Out], checked: ValidatedReclaim) -> Result<Value, Error> {
+		self.transfer_with(inputs, outs, &[], None, false, Some(checked))
 	}
 
 	/// The live coins of `asset`, furthest from their exit date first (D58:
@@ -1126,6 +1150,127 @@ impl Wallet {
 		if !super::round::fee_within(margins, value, super::DEFAULT_MAX_FEE_PPM) {
 			return Err(Error::Refused(format!("the operator's floor in asset {} asks margins of {} on coins of {}, above the \
 				wallet's bound of {} ppm: nothing is signed", asset, margins, value, super::DEFAULT_MAX_FEE_PPM)));
+		}
+		Ok(())
+	}
+
+	/// The most atoms the wallet leaves uncommitted across the checkpoints of
+	/// `cp_inputs` and the reassignment of `re_inputs` into `outs` (all priced
+	/// in `asset`), judged solely from the wallet's own node floor:
+	/// - when the node does not accept `asset` for fees: [`MARGIN_HEADROOM`]
+	///   atoms per checkpoint plus [`MARGIN_HEADROOM`] for the reassignment
+	///   (matching [`Margins::margin`] when `floor` is `None`);
+	/// - otherwise: the exact checkpoint + reassignment margins at the node's
+	///   floor with `MARGIN_MULTIPLE * MARGIN_HEADROOM` plus one-third
+	///   headroom.
+	fn own_transfer_margin_ceiling(
+		&self,
+		cp_inputs: &[&ValidCoin],
+		re_inputs: &[&ValidCoin],
+		outs: &[ExplicitOutput],
+		asset: AssetId,
+	) -> Result<u64, Error> {
+		let Some(floor) = self.chain.floor_per_kvb(asset)? else {
+			return Ok((cp_inputs.len() as u64).saturating_add(1).saturating_mul(MARGIN_HEADROOM));
+		};
+		let mut own_need = 0u64;
+		for coin in cp_inputs {
+			let vsize = self.checkpoint_vsize(coin)?;
+			let cp = margin_for(vsize, floor, MARGIN_MULTIPLE).saturating_mul(MARGIN_HEADROOM).max(1);
+			own_need = own_need.saturating_add(cp);
+		}
+		let re_vsize = Self::reassignment_vsize(re_inputs, outs)?;
+		let re = margin_for(re_vsize, floor, MARGIN_MULTIPLE).saturating_mul(MARGIN_HEADROOM).max(1);
+		own_need = own_need.saturating_add(re);
+		Ok(own_need.saturating_add(own_need.div_ceil(3)))
+	}
+
+	/// Refuses operator-priced margins on a single-coin self-reclaim (a lock
+	/// claim or refund, a Lightning receive claim, or a failed send's return)
+	/// whenever `cp + re` exceeds what the wallet's own node floor justifies
+	/// or leaves no positive output value. Must run before signing or
+	/// revealing any preimage.
+	pub(crate) fn reclaim_margins_within_bound(&self, coin: &ValidCoin, cp: u64, re: u64, out: &Out)
+		-> Result<ValidatedReclaim, Error>
+	{
+		let total = cp.checked_add(re)
+			.ok_or_else(|| Error::Refused(format!("the margins of coin {} overflow: nothing is signed", coin.id)))?;
+		let ceiling = self.own_transfer_margin_ceiling(&[coin], &[coin], &[out.explicit(self)], coin.asset)?;
+		if total > ceiling {
+			return Err(Error::Refused(format!(
+				"the operator's floor in asset {} asks margins of {} on a coin of {}, above the wallet's own bound of {}: nothing is signed",
+				coin.asset, total, coin.value, ceiling
+			)));
+		}
+		let value = coin.value.checked_sub(total).filter(|v| *v > 0)
+			.ok_or_else(|| Error::Refused(format!("the coin's {} atoms do not cover its margins of {}", coin.value, total)))?;
+		Ok(ValidatedReclaim { leaf: coin.id, cp, re, value })
+	}
+
+	/// Defense-in-depth check run inside [`Self::transfer_with`] before signing
+	/// any input: for every asset where every input belongs to the wallet, the
+	/// uncommitted margin must stay within either [`super::DEFAULT_MAX_FEE_PPM`]
+	/// (for no-change sends and coin-selected transfers) or the wallet's own
+	/// node-floor ceiling (for small-coin single-leaf reclaims). For
+	/// mixed-owner assets (swaps), every wallet-owned input's checkpoint
+	/// margin is bounded the same way.
+	fn transfer_margins_within_bound(&self, inputs: &[In], outs: &[Out], theirs: &[Theirs]) -> Result<(), Error> {
+		let mut assets: Vec<AssetId> = vec![];
+		for (k, i) in inputs.iter().enumerate() {
+			if theirs.iter().any(|t| t.input == k) {
+				continue;
+			}
+			if !assets.contains(&i.coin.asset) {
+				assets.push(i.coin.asset);
+			}
+		}
+		let all_ins: Vec<&ValidCoin> = inputs.iter().map(|i| &i.coin).collect();
+		let explicit_outs: Vec<ExplicitOutput> = outs.iter().map(|o| o.explicit(self)).collect();
+		for asset in assets {
+			let all_mine = inputs.iter().enumerate()
+				.filter(|(_, i)| i.coin.asset == asset)
+				.all(|(k, _)| !theirs.iter().any(|t| t.input == k));
+			if all_mine {
+				let asset_ins: Vec<&ValidCoin> = inputs.iter().filter(|i| i.coin.asset == asset).map(|i| &i.coin).collect();
+				let in_total: u64 = asset_ins.iter().map(|c| c.value).sum();
+				let out_total: u64 = outs.iter().filter(|o| o.asset == asset).map(|o| o.value).sum();
+				let total_margin = in_total.saturating_sub(out_total);
+				if super::round::fee_within(total_margin, in_total, super::DEFAULT_MAX_FEE_PPM) {
+					continue;
+				}
+				let ceiling = self.own_transfer_margin_ceiling(&asset_ins, &all_ins, &explicit_outs, asset)?;
+				if total_margin > ceiling {
+					return Err(Error::Refused(format!(
+						"the operator's floor in asset {} asks margins of {} on coins of {}, above the wallet's bound ({} ppm / {} own): nothing is signed",
+						asset, total_margin, in_total, super::DEFAULT_MAX_FEE_PPM, ceiling
+					)));
+				}
+			} else {
+				let node_floor = self.chain.floor_per_kvb(asset)?;
+				for (k, i) in inputs.iter().enumerate() {
+					if i.coin.asset != asset || theirs.iter().any(|t| t.input == k) {
+						continue;
+					}
+					let cp_margin = i.coin.value.saturating_sub(i.checkpoint_value);
+					if super::round::fee_within(cp_margin, i.coin.value, super::DEFAULT_MAX_FEE_PPM) {
+						continue;
+					}
+					let cp_ceiling = match node_floor {
+						None => MARGIN_HEADROOM,
+						Some(floor) => {
+							let vsize = self.checkpoint_vsize(&i.coin)?;
+							let need = margin_for(vsize, floor, MARGIN_MULTIPLE).saturating_mul(MARGIN_HEADROOM).max(1);
+							need.saturating_add(need.div_ceil(3))
+						},
+					};
+					if cp_margin > cp_ceiling {
+						return Err(Error::Refused(format!(
+							"the operator's floor in asset {} asks a checkpoint margin of {} on a coin of {}, above the wallet's bound: nothing is signed",
+							asset, cp_margin, i.coin.value
+						)));
+					}
+				}
+			}
 		}
 		Ok(())
 	}
@@ -1943,30 +2088,49 @@ impl Wallet {
 	/// the server to co-sign the whole transfer, and takes the answer. `theirs`
 	/// carries the signatures of inputs another owner signed, by index.
 	fn transfer(&mut self, inputs: &[In], outs: &[Out], theirs: &[Theirs]) -> Result<Value, Error> {
-		self.transfer_with(inputs, outs, theirs, None, false)
+		self.transfer_with(inputs, outs, theirs, None, false, None)
 	}
 
 	/// [`Self::transfer`] paying `invoice` over Lightning: its outputs make
 	/// the `htlc-1` leaf of the payment, and it goes to `lightning_send`.
 	pub(crate) fn transfer_paying(&mut self, inputs: &[In], outs: &[Out], invoice: &str) -> Result<Value, Error> {
-		self.transfer_with(inputs, outs, &[], Some(json!({"invoice": invoice})), false)
+		self.transfer_with(inputs, outs, &[], Some(json!({"invoice": invoice})), false, None)
 	}
 
 	/// [`Self::transfer`] claiming a leaf received over Lightning: the
 	/// payment's preimage goes with it, to `lightning_receive_claim`.
-	pub(crate) fn transfer_claiming(&mut self, inputs: &[In], outs: &[Out], hash: &str, preimage: &[u8; 32]) -> Result<Value, Error> {
-		self.transfer_with(inputs, outs, &[], Some(json!({"payment_hash": hash, "preimage": hex(preimage)})), false)
+	pub(crate) fn transfer_claiming_checked(&mut self, inputs: &[In], outs: &[Out], hash: &str, preimage: &[u8; 32],
+		checked: ValidatedReclaim) -> Result<Value, Error>
+	{
+		self.transfer_with(inputs, outs, &[], Some(json!({"payment_hash": hash, "preimage": hex(preimage)})), false, Some(checked))
 	}
 
 	/// `checkpoint_exit` moves each coin of a plain leaf into a checkpoint
 	/// with its owner's exit, as a swap whose parties both read the record
 	/// format it makes asks ([`Wallet::checkpoint_exit_offered`]).
-	fn transfer_with(&mut self, inputs: &[In], outs: &[Out], theirs: &[Theirs], extra: Option<Value>, checkpoint_exit: bool)
-		-> Result<Value, Error>
+	fn transfer_with(&mut self, inputs: &[In], outs: &[Out], theirs: &[Theirs], extra: Option<Value>, checkpoint_exit: bool,
+		checked_reclaim: Option<ValidatedReclaim>) -> Result<Value, Error>
 	{
 		// Nothing is signed for the operator without a witness of its
 		// signer's record, whatever entry point led here.
 		self.witnessed_now()?;
+		// Never sign a transfer whose operator-priced margins exceed the
+		// wallet's own bound, regardless of which entry point built it.
+		// Reuse a freshly validated single-coin reclaim witness so callers
+		// that already validated before persisting state never trigger a
+		// second floor RPC here.
+		let reclaim_ok = checked_reclaim.is_some_and(|v| {
+			inputs.len() == 1
+				&& outs.len() == 1
+				&& theirs.is_empty()
+				&& inputs[0].coin.id == v.leaf
+				&& inputs[0].coin.value.checked_sub(inputs[0].checkpoint_value) == Some(v.cp)
+				&& inputs[0].checkpoint_value.checked_sub(outs[0].value) == Some(v.re)
+				&& outs[0].value == v.value
+		});
+		if !reclaim_ok {
+			self.transfer_margins_within_bound(inputs, outs, theirs)?;
+		}
 		let plan = TransferPlan { locks: inputs.iter().map(|i| i.lock).collect(), checkpoint_exit,
 			inputs: inputs.iter().map(|i| (i.coin.clone(), i.checkpoint_value)).collect(),
 			outputs: outs.iter().map(|o| o.explicit(self)).collect(),
@@ -4241,6 +4405,21 @@ impl Wallet {
 				out of the {} it gives: pay from fewer coins (a round joins them), or trade more; nothing was signed", mine.len(), top_up,
 				o.give_asset, o.give)));
 		}
+		if top_up > 0 && !super::round::fee_within(top_up, o.give, super::DEFAULT_MAX_FEE_PPM) {
+			let own_top_up = match self.chain.floor_per_kvb(o.give_asset)? {
+				None => 0,
+				Some(floor) => {
+					let delta = margin_for(all, floor, MARGIN_MULTIPLE)
+						.saturating_sub(margin_for(one, floor, MARGIN_MULTIPLE))
+						.saturating_mul(MARGIN_HEADROOM);
+					delta.saturating_add(delta.div_ceil(3))
+				},
+			};
+			if top_up > own_top_up {
+				return Err(Error::Refused(format!("the operator's floor in asset {} asks a swap margin top-up of {} out of {}, above the \
+					wallet's bound ({} ppm / {} own): nothing is signed", o.give_asset, top_up, o.give, super::DEFAULT_MAX_FEE_PPM, own_top_up)));
+			}
+		}
 		Ok(top_up)
 	}
 
@@ -4544,7 +4723,7 @@ impl Wallet {
 		}
 		// Coins of the taker's are not the wallet's to mark: only the maker's
 		// are put to `sending`.
-		let answer = match self.transfer_with(&inputs, &outs, &theirs, None, checkpoint_exit) {
+		let answer = match self.transfer_with(&inputs, &outs, &theirs, None, checkpoint_exit, None) {
 			Ok(a) => a,
 			// The operator refused it: nothing was co-signed, and the maker's
 			// coins are spendable again (`take_transfer_answer`). The offer is
@@ -5275,8 +5454,11 @@ impl Wallet {
 				let margin = self.reassignment_margin(&shallow, &explicit, &margins)?;
 				let kept: u64 = inputs.iter().filter(|i| i.coin.hops < limit).map(|i| i.checkpoint_value).sum();
 				if let Some(value) = kept.checked_sub(margin).filter(|v| *v >= min) {
-					inputs.retain(|i| i.coin.hops < limit);
-					return Ok((asset, inputs, value));
+					let shallow_ins: Vec<In> = inputs.iter().filter(|i| i.coin.hops < limit).cloned().collect();
+					let shallow_out = Out { value, ..probe };
+					if self.transfer_margins_within_bound(&shallow_ins, &[shallow_out], &[]).is_ok() {
+						return Ok((asset, shallow_ins, value));
+					}
 				}
 			}
 		}
@@ -5285,6 +5467,8 @@ impl Wallet {
 		let kept: u64 = inputs.iter().map(|i| i.checkpoint_value).sum();
 		let value = kept.checked_sub(margin).filter(|v| *v > 0)
 			.ok_or_else(|| Error::Refused("the coins do not cover the margins of a transfer to the wallet itself".into()))?;
+		let final_out = Out { value, ..probe };
+		self.transfer_margins_within_bound(&inputs, &[final_out], &[])?;
 		Ok((asset, inputs, value))
 	}
 }
@@ -14082,6 +14266,407 @@ pub(crate) mod tests {
 			let out = w.accept_coin(&p.bytes, &p.id, "mailbox").unwrap();
 			assert_eq!(out["leaf_id"], json!(p.id), "{}", out);
 			(w, out)
+		}
+
+		/// Operator stub that serves `info` and records every HTTP request line.
+		fn recording_operator(p: &Paid, info: Value) -> (String, Arc<Mutex<Vec<String>>>) {
+			use std::io::{Read, Write};
+			let status = json!({"leaf_id": p.board_leaf, "txid": p.board_tx.txid().to_string(), "vout": 0, "state": "credited",
+				"finality": "final"}).to_string();
+			let info = info.to_string();
+			let asked = Arc::new(Mutex::new(vec![]));
+			let asked_srv = asked.clone();
+			let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+			let addr = l.local_addr().unwrap();
+			std::thread::spawn(move || {
+				for c in l.incoming() {
+					let Ok(mut c) = c else { continue };
+					let mut got = vec![];
+					let mut buf = [0u8; 4096];
+					loop {
+						let Ok(n) = c.read(&mut buf) else { break };
+						if n == 0 {
+							break;
+						}
+						got.extend_from_slice(&buf[..n]);
+						let text = String::from_utf8_lossy(&got).to_string();
+						if let Some(end) = text.find("\r\n\r\n") {
+							let len = text[..end].lines().find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:")
+								.map(|v| v.trim().parse::<usize>().unwrap_or(0))).unwrap_or(0);
+							if got.len() >= end + 4 + len {
+								break;
+							}
+						}
+					}
+					let first = String::from_utf8_lossy(&got).lines().next().unwrap_or("").to_string();
+					asked_srv.lock().unwrap().push(first.clone());
+					let b = if first.contains("/v1/board_status") { &status } else { &info };
+					let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						b.len(), b);
+				}
+			});
+			(format!("http://{}", addr), asked)
+		}
+
+		/// Builds a single-transfer coin of `value` with custom `htlc` or `lock` terms.
+		fn paid_custom(
+			owner: XOnlyPublicKey,
+			nonce: [u8; 32],
+			mailbox: XOnlyPublicKey,
+			value: u64,
+			htlc: Option<arca_covenant::HtlcTerms>,
+			lock: Option<arca_covenant::LockTerms>,
+		) -> Paid {
+			let secp = Secp256k1::new();
+			let op_key = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+			let op = op_key.x_only_public_key().0;
+			let sender = Keypair::from_seckey_slice(&secp, &[0x55; 32]).unwrap();
+			let asset = AssetId::from_slice(&[9; 32]).unwrap();
+			let genesis = block(0, BlockHash::all_zeros(), vec![]);
+			let chain = arca_covenant::Chain::new(genesis.block_hash());
+			let board_value = value + 2_000;
+			let board = arca_covenant::BoardRecord {
+				template: arca_covenant::Template::Board1,
+				owner: sender.x_only_public_key().0, owner_nonce: [0x51; 32], operator_nonce: [0x52; 32],
+				exit_delay: RelativeTime::from_units(254).unwrap(),
+				asset, value: board_value, chain, operator: op, landing: None,
+			};
+			let board_tx = Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn::default()],
+				output: vec![board.output().txout()],
+			};
+			let leaf = NewLeaf {
+				lock, v2: false, owner, owner_nonce: nonce, creator_nonce: [0xe2; 32],
+				exit_delay: RelativeTime::from_units(254).unwrap(), htlc, landing: None,
+			};
+			let (_, records) = build_signed_transfer(&[(&board, &board_tx, value + 1_000, &sender)], &[(asset, value, leaf, mailbox)], &op_key,
+				genesis.block_hash());
+			let (id, bytes) = records.into_iter().next().unwrap();
+			let policy = WalletPolicy::new(chain, op, arca_covenant::MedianTime::from_consensus(1_800_000_000).unwrap());
+			let coin = CoinRecord::from_bytes(&bytes).unwrap().resolve(std::slice::from_ref(&board_tx), &policy).unwrap();
+			let ValidOrigin::Transfer { inputs, .. } = &coin.origin else { panic!("a transfer") };
+			let (leaf, checkpoint) = (inputs[0].coin.output().txout(), inputs[0].checkpoint_output().txout());
+			let board_leaf = inputs[0].coin.id.to_string();
+			Paid { board_at: OutPoint::new(board_tx.txid(), 0), genesis, asset, board_tx, leaf, checkpoint, coin, id, bytes, board_leaf }
+		}
+
+		fn wallet_with_info(p: &Paid, n: &Node, owner: XOnlyPublicKey, nonce: [u8; 32], info: Value) -> (Wallet, Arc<Mutex<Vec<String>>>) {
+			let (url, asked) = recording_operator(p, info);
+			let w = wallet_at_for_tests(&url, &n.url);
+			w.store.set_meta("genesis", &p.genesis.block_hash().to_string()).unwrap();
+			w.store.put_nonce(&nonce, &owner.serialize(), "reclaim-test").unwrap();
+			let w = Wallet { genesis: arca_covenant::Chain::new(p.genesis.block_hash()), ..w };
+			*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+			(w, asked)
+		}
+
+		/// An operator that advertises an inflated floor cannot drain a received
+		/// Lightning HTLC leaf during `progress_receives`: the wallet refuses
+		/// before flipping the receive state to `claiming` and before revealing
+		/// the payment preimage.
+		/// - For a wallet-generated hash (`hash_given: false`), `home_at` is
+		///   not armed for on-chain exit (the payment safely fails back if the
+		///   operator never lowers its floor).
+		/// - For an externally supplied hash (`hash_given: true`, e.g. an
+		///   already-paid BTC swap), `home_at` IS persisted and exposed via
+		///   `receive_home_dates()` so `sync` still claims the leaf on-chain
+		///   before the operator's refund opens.
+		#[test]
+		fn claim_received_refuses_inflated_operator_floor_without_leaking_preimage() {
+			let _serial = crate::arca::chain::gap_serial();
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+
+			for (given, nonce_byte, pre_byte) in [(false, 0xd1u8, 0x44u8), (true, 0xd6u8, 0x47u8)] {
+				let nonce = [nonce_byte; 32];
+				let owner = keys.leaf_xonly(&nonce).unwrap();
+				let preimage = if given {
+					[pre_byte; 32]
+				} else {
+					let key = keys.leaf(&nonce).unwrap();
+					let mut b = b"Arca/lightning-receive-preimage".to_vec();
+					b.extend_from_slice(&key.secret_bytes());
+					b.extend_from_slice(&nonce);
+					arca_covenant::script::sha256(&b)
+				};
+				let hash = arca_covenant::script::sha256(&preimage);
+				let hash_hex = hex(&hash);
+				let terms = arca_covenant::HtlcTerms {
+					direction: arca_covenant::HtlcDirection::Receive,
+					payment_hash: hash,
+					timeout: arca_covenant::MedianTime::from_consensus(1_900_000_000).unwrap(),
+					operator_delay: RelativeTime::from_units(100).unwrap(),
+				};
+				let p = paid_custom(owner, nonce, mailbox, 98_000, Some(terms), None);
+				let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone())], true, p.asset);
+				// Node floor is 1,000 sat/kvB; operator advertises 25,000 sat/kvB (~40,000+ sat margin on 98,000).
+				let info = json!({
+					"genesis_hash": p.genesis.block_hash().to_string(),
+					"operator": op.to_string(),
+					"assets": [{"asset": p.asset.to_string(), "min_leaf": "1000", "fees": {"lightning_ppm": 0},
+						"lightning": {"state": "up", "receives": true}}],
+					"fees": {"floors": [{"asset": p.asset.to_string(), "floor_per_kvb": "25000"}], "margin_multiple": 4, "max_margin_multiple": 25},
+					"lightning": {"receive": {"operator_delay_units": 100, "block_seconds": 60}},
+					"depth_limit": 5,
+					"signer_record": Value::Null,
+				});
+				let (mut w, asked) = wallet_with_info(&p, &n, owner, nonce, info);
+				w.store.use_nonce(&nonce, &p.id).unwrap();
+				w.store.put_coin(&CoinRow {
+					leaf_id: p.id.clone(), owner_nonce: nonce, kind: "transfer".into(), asset: p.asset.to_string(),
+					value: 98_000, record: p.bytes.clone(), salt: p.coin.leaf.salt, state: "receiving".into(),
+					note: String::new(), expiry: 1_900_000_000, bases: vec![p.board_tx.txid().to_string()], spent_by: None,
+				}).unwrap();
+				let mut rec_init = json!({"state": "issuing", "nonce": hex(&nonce)});
+				if given {
+					rec_init["hash_given"] = json!(true);
+					rec_init["preimage"] = json!(hex(&preimage));
+				}
+				w.set_receive(&hash_hex, rec_init).unwrap();
+
+				// Quote and invoice creation also refuse the inflated floor upfront.
+				let q_err = w.lightning_receive_quote(p.asset, 98_000, None).unwrap_err();
+				assert!(matches!(q_err, Error::Refused(ref m) if m.contains("nothing is signed")), "given={}: {}", given, q_err);
+
+				let res = w.progress_receives().unwrap();
+				assert_eq!(res.len(), 1, "{:?}", res);
+				assert!(res[0]["error"].as_str().is_some_and(|e| e.contains("nothing is signed")), "{}", res[0]);
+				let rec = w.receives().unwrap().get(&hash_hex).cloned().unwrap();
+				assert_eq!(rec["state"], "issuing", "state must not flip to claiming when margins are refused: {}", rec);
+				assert_eq!(w.store.coin(&p.id).unwrap().unwrap().state, "receiving");
+				let home_dates = w.receive_home_dates().unwrap();
+				if given {
+					assert!(rec["home_at"].as_u64().is_some(), "external-hash receive must persist home_at: {}", rec);
+					assert!(home_dates.contains_key(&p.id), "external-hash receive must stay armed for on-chain claim");
+				} else {
+					assert!(!home_dates.contains_key(&p.id), "own-hash receive must not arm on-chain claim when preimage stays secret");
+				}
+				assert!(asked.lock().unwrap().iter().all(|req| !req.contains("/v1/lightning_receive_claim") && !req.contains("/v1/cosign_transfer")),
+					"must not post claim or leak preimage: {:?}", asked.lock().unwrap());
+			}
+		}
+
+		/// An operator that advertises an inflated floor cannot drain a failed
+		/// Lightning send's `htlc-1` leaf during `progress_lightning` (`take_back`).
+		#[test]
+		fn take_back_refuses_inflated_operator_floor_before_signing() {
+			let _serial = crate::arca::chain::gap_serial();
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let nonce = [0xd2; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let hash = arca_covenant::script::sha256(&[0x45u8; 32]);
+			let hash_hex = hex(&hash);
+			let terms = arca_covenant::HtlcTerms {
+				direction: arca_covenant::HtlcDirection::Send,
+				payment_hash: hash,
+				timeout: arca_covenant::MedianTime::from_consensus(1_900_000_000).unwrap(),
+				operator_delay: RelativeTime::from_units(100).unwrap(),
+			};
+			let p = paid_custom(owner, nonce, mailbox, 98_000, Some(terms), None);
+			let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone())], true, p.asset);
+			let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+			let info = json!({
+				"genesis_hash": p.genesis.block_hash().to_string(),
+				"operator": op.to_string(),
+				"fees": {"floors": [{"asset": p.asset.to_string(), "floor_per_kvb": "25000"}], "margin_multiple": 4, "max_margin_multiple": 25},
+				"depth_limit": 5,
+				"signer_record": Value::Null,
+			});
+			let (mut w, asked) = wallet_with_info(&p, &n, owner, nonce, info);
+			w.store.use_nonce(&nonce, &p.id).unwrap();
+			w.store.put_coin(&CoinRow {
+				leaf_id: p.id.clone(), owner_nonce: nonce, kind: "transfer".into(), asset: p.asset.to_string(),
+				value: 98_000, record: p.bytes.clone(), salt: p.coin.leaf.salt, state: "paying".into(),
+				note: String::new(), expiry: 1_900_000_000, bases: vec![p.board_tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+			w.set_send(&hash_hex, json!({"state": "failed", "htlc_leaf_id": p.id})).unwrap();
+
+			let res = w.progress_lightning().unwrap();
+			assert_eq!(res.len(), 1, "{:?}", res);
+			assert!(res[0]["error"].as_str().is_some_and(|e| e.contains("nothing is signed")), "{}", res[0]);
+			assert_eq!(w.sends().unwrap().get(&hash_hex).unwrap()["state"], "failed");
+			assert_eq!(w.store.coin(&p.id).unwrap().unwrap().state, "paying");
+			assert!(asked.lock().unwrap().iter().all(|req| !req.contains("/v1/cosign_transfer")),
+				"must not post cosign_transfer: {:?}", asked.lock().unwrap());
+		}
+
+		/// An operator that advertises an inflated floor cannot drain a lock
+		/// leaf on either `lock_claim` or `lock_refund`.
+		#[test]
+		fn end_lock_refuses_inflated_operator_floor_before_signing() {
+			let _serial = crate::arca::chain::gap_serial();
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let payee_nonce = [0xd3; 32];
+			let payer_nonce = [0xd4; 32];
+			let payee = keys.leaf_xonly(&payee_nonce).unwrap();
+			let payer = keys.leaf_xonly(&payer_nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let preimage = [0x46u8; 32];
+			let hash = arca_covenant::script::sha256(&preimage);
+			let hash_hex = hex(&hash);
+			// Timeout before chain tip (1_800_000_000 + 6000*60 = 1_800_360_000) so lock_refund is also eligible.
+			let lock_terms = arca_covenant::LockTerms {
+				payment_hash: hash,
+				timeout: arca_covenant::MedianTime::from_consensus(1_800_100_000).unwrap(),
+				refunder: payer,
+				refund_delay: RelativeTime::from_units(262).unwrap(),
+			};
+			let p = paid_custom(payee, payee_nonce, mailbox, 98_000, None, Some(lock_terms));
+			let n = node(&p.genesis, vec![(BOARD_AT, p.board_tx.clone())], true, p.asset);
+			let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+			let info = json!({
+				"genesis_hash": p.genesis.block_hash().to_string(),
+				"operator": op.to_string(),
+				"fees": {"floors": [{"asset": p.asset.to_string(), "floor_per_kvb": "25000"}], "margin_multiple": 4, "max_margin_multiple": 25},
+				"depth_limit": 5,
+				"signer_record": Value::Null,
+			});
+			let (mut w, asked) = wallet_with_info(&p, &n, payee, payee_nonce, info);
+			w.store.use_nonce(&payee_nonce, &p.id).unwrap();
+			w.store.put_nonce(&payer_nonce, &payer.serialize(), "lock refund").unwrap();
+			w.store.put_coin(&CoinRow {
+				leaf_id: p.id.clone(), owner_nonce: payee_nonce, kind: "transfer".into(), asset: p.asset.to_string(),
+				value: 98_000, record: p.bytes.clone(), salt: p.coin.leaf.salt, state: crate::arca::lock::LOCK_IN.into(),
+				note: String::new(), expiry: 1_900_000_000, bases: vec![p.board_tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+			w.set_lock("payee", &hash_hex, json!({"role": "payee", "hash": hash_hex, "leaf_id": p.id, "state": "held"})).unwrap();
+			w.set_lock("payer", &hash_hex, json!({
+				"role": "payer", "hash": hash_hex, "leaf_id": p.id, "state": "locked", "refund_nonce": hex(&payer_nonce),
+			})).unwrap();
+
+			let claim_err = w.lock_claim(&hash_hex, preimage).unwrap_err();
+			assert!(matches!(claim_err, Error::Refused(ref m) if m.contains("nothing is signed")), "{}", claim_err);
+			w.store.set_coin_state(&p.id, crate::arca::lock::LOCK_OUT, "payer lock").unwrap();
+			let refund_err = w.lock_refund(&hash_hex).unwrap_err();
+			assert!(matches!(refund_err, Error::Refused(ref m) if m.contains("nothing is signed")), "{}", refund_err);
+			assert_eq!(w.lock_rec("payee", &hash_hex).unwrap().unwrap()["state"], "held");
+			assert_eq!(w.lock_rec("payer", &hash_hex).unwrap().unwrap()["state"], "locked");
+			assert!(asked.lock().unwrap().iter().all(|req| !req.contains("/v1/cosign_transfer")),
+				"must not post cosign_transfer: {:?}", asked.lock().unwrap());
+		}
+
+		/// `reclaim_margins_within_bound` and `transfer_margins_within_bound`:
+		/// - accept honest node-floor margins even on a small coin (> 1% of value);
+		/// - refuse inflated operator floors even on a large coin (< 1% of value) for reclaims;
+		/// - bound non-fee assets to 1 atom per checkpoint + 1 for reassignment;
+		/// - refuse oversized margins inside `transfer_margins_within_bound` as defense in depth.
+		#[test]
+		fn reclaim_and_transfer_margin_bounds_match_own_node_floor() {
+			let _serial = crate::arca::chain::gap_serial();
+			let keys = crate::arca::keys::Keys::new(
+				"abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+			let nonce = [0xd5; 32];
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+			let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+
+			// 1. Small coin (10,000) at honest node floor (1,000 sat/kvB): honest margins exceed
+			// both 1% and 25% of value yet leave positive spendable output and pass.
+			let p_small = paid_custom(owner, nonce, mailbox, 10_000, None, None);
+			let n_small = node(&p_small.genesis, vec![(BOARD_AT, p_small.board_tx.clone())], true, p_small.asset);
+			let info_honest = json!({
+				"genesis_hash": p_small.genesis.block_hash().to_string(),
+				"operator": op.to_string(),
+				"fees": {"floors": [{"asset": p_small.asset.to_string(), "floor_per_kvb": "1000"}], "margin_multiple": 4, "max_margin_multiple": 25},
+				"signer_record": Value::Null,
+			});
+			let (w_small, _) = wallet_with_info(&p_small, &n_small, owner, nonce, info_honest.clone());
+			let m_honest = Margins::of(&info_honest, p_small.asset).unwrap();
+			let own = w_small.own_leaf_for("test").unwrap();
+			let probe = Out { payer_mailbox: None, asset: p_small.asset, value: 1, leaf: own, mailbox, until: None };
+			let cp = w_small.checkpoint_margin_of(&p_small.coin, &m_honest).unwrap();
+			let re = w_small.reassignment_margin_of(&p_small.coin, &probe, &m_honest).unwrap();
+			assert!(!crate::arca::round::fee_within(cp + re, p_small.coin.value, crate::arca::DEFAULT_MAX_FEE_PPM),
+				"honest small coin margins ({}) should exceed 1% of 10,000", cp + re);
+			assert!(cp + re > p_small.coin.value / 4,
+				"honest small coin margins ({}) should exceed 25% of 10,000", cp + re);
+			let checked = w_small.reclaim_margins_within_bound(&p_small.coin, cp, re, &probe).unwrap();
+			assert_eq!(checked.value(), p_small.coin.value - cp - re);
+
+			// 2. Large coin (10,000,000) with inflated operator floor (10,000 sat/kvB vs node 1,000):
+			// total margin is < 1% of 10,000,000, yet reclaim_margins_within_bound still refuses it.
+			let p_big = paid_custom(owner, nonce, mailbox, 10_000_000, None, None);
+			let n_big = node(&p_big.genesis, vec![(BOARD_AT, p_big.board_tx.clone())], true, p_big.asset);
+			let info_inflated = json!({
+				"genesis_hash": p_big.genesis.block_hash().to_string(),
+				"operator": op.to_string(),
+				"fees": {"floors": [{"asset": p_big.asset.to_string(), "floor_per_kvb": "10000"}], "margin_multiple": 4, "max_margin_multiple": 25},
+				"signer_record": Value::Null,
+			});
+			let (w_big, _) = wallet_with_info(&p_big, &n_big, owner, nonce, info_inflated.clone());
+			let m_inflated = Margins::of(&info_inflated, p_big.asset).unwrap();
+			let probe_big = Out { payer_mailbox: None, asset: p_big.asset, value: 1, leaf: own, mailbox, until: None };
+			let cp_big = w_big.checkpoint_margin_of(&p_big.coin, &m_inflated).unwrap();
+			let re_big = w_big.reassignment_margin_of(&p_big.coin, &probe_big, &m_inflated).unwrap();
+			assert!(crate::arca::round::fee_within(cp_big + re_big, p_big.coin.value, crate::arca::DEFAULT_MAX_FEE_PPM),
+				"sanity: inflated margins ({}) are below 1% of 10,000,000", cp_big + re_big);
+			let err = w_big.reclaim_margins_within_bound(&p_big.coin, cp_big, re_big, &probe_big).unwrap_err();
+			assert!(matches!(err, Error::Refused(ref m) if m.contains("above the wallet's own bound")), "{}", err);
+
+			// 3. Defense-in-depth `transfer_margins_within_bound` refuses an oversized margin (50,000 on 98,000)
+			// and accepts an honest margin.
+			let p_mid = paid_custom(owner, nonce, mailbox, 98_000, None, None);
+			let n_mid = node(&p_mid.genesis, vec![(BOARD_AT, p_mid.board_tx.clone())], true, p_mid.asset);
+			let (w_mid, _) = wallet_with_info(&p_mid, &n_mid, owner, nonce, info_honest.clone());
+			let row = CoinRow {
+				leaf_id: p_mid.id.clone(), owner_nonce: nonce, kind: "transfer".into(), asset: p_mid.asset.to_string(),
+				value: 98_000, record: p_mid.bytes.clone(), salt: p_mid.coin.leaf.salt, state: "live".into(),
+				note: String::new(), expiry: 1_900_000_000, bases: vec![p_mid.board_tx.txid().to_string()], spent_by: None,
+			};
+			let bad_in = In { lock: None, row: row.clone(), checkpoint_value: 73_000, coin: p_mid.coin.clone() };
+			let bad_out = Out { payer_mailbox: None, asset: p_mid.asset, value: 48_000, leaf: own, mailbox, until: None };
+			let err = w_mid.transfer_margins_within_bound(&[bad_in], &[bad_out], &[]).unwrap_err();
+			assert!(matches!(err, Error::Refused(ref m) if m.contains("nothing is signed")), "{}", err);
+
+			let cp_ok = w_mid.checkpoint_margin_of(&p_mid.coin, &m_honest).unwrap();
+			let re_ok = w_mid.reassignment_margin_of(&p_mid.coin, &probe, &m_honest).unwrap();
+			let ok_in = In { lock: None, row, checkpoint_value: 98_000 - cp_ok, coin: p_mid.coin.clone() };
+			let ok_out = Out { payer_mailbox: None, asset: p_mid.asset, value: 98_000 - cp_ok - re_ok, leaf: own, mailbox, until: None };
+			w_mid.transfer_margins_within_bound(&[ok_in], &[ok_out], &[]).unwrap();
+
+			// 4. Non-fee asset (node does not accept p_mid.asset for fees):
+			// production Margins::of with floor_per_kvb=null yields cp=2, re=2 (total=4) which passes;
+			// anything above 4 fails.
+			let other_asset = AssetId::from_slice(&[0xaa; 32]).unwrap();
+			let n_nonfee = node(&p_mid.genesis, vec![(BOARD_AT, p_mid.board_tx.clone())], true, other_asset);
+			let info_nonfee = json!({
+				"genesis_hash": p_mid.genesis.block_hash().to_string(),
+				"operator": op.to_string(),
+				"fees": {"floors": [{"asset": p_mid.asset.to_string(), "floor_per_kvb": Value::Null}], "margin_multiple": 4, "max_margin_multiple": 25},
+				"signer_record": Value::Null,
+			});
+			let (w_nonfee, _) = wallet_with_info(&p_mid, &n_nonfee, owner, nonce, info_nonfee.clone());
+			let m_nonfee = Margins::of(&info_nonfee, p_mid.asset).unwrap();
+			let cp_nf = w_nonfee.checkpoint_margin_of(&p_mid.coin, &m_nonfee).unwrap();
+			let re_nf = w_nonfee.reassignment_margin_of(&p_mid.coin, &probe, &m_nonfee).unwrap();
+			assert_eq!((cp_nf, re_nf), (MARGIN_HEADROOM, MARGIN_HEADROOM));
+			w_nonfee.reclaim_margins_within_bound(&p_mid.coin, cp_nf, re_nf, &probe).unwrap();
+			let err = w_nonfee.reclaim_margins_within_bound(&p_mid.coin, cp_nf + 1, re_nf, &probe).unwrap_err();
+			assert!(matches!(err, Error::Refused(ref m) if m.contains("above the wallet's own bound")), "{}", err);
+
+			// 5. `respend_plan` also refuses an inflated operator floor at planning time
+			// (10,000 sat/kvB leaves positive output on 98,000, yet exceeds node floor of 1,000).
+			let info_predatory = json!({
+				"genesis_hash": p_mid.genesis.block_hash().to_string(),
+				"operator": op.to_string(),
+				"assets": [{"asset": p_mid.asset.to_string(), "min_leaf": "1000"}],
+				"fees": {"floors": [{"asset": p_mid.asset.to_string(), "floor_per_kvb": "10000"}], "margin_multiple": 4, "max_margin_multiple": 25},
+				"signer_record": Value::Null,
+			});
+			let (mut w_pred, _) = wallet_with_info(&p_mid, &n_mid, owner, nonce, info_predatory);
+			let pred_row = CoinRow {
+				leaf_id: p_mid.id.clone(), owner_nonce: nonce, kind: "transfer".into(), asset: p_mid.asset.to_string(),
+				value: 98_000, record: p_mid.bytes.clone(), salt: p_mid.coin.leaf.salt, state: "live".into(),
+				note: String::new(), expiry: 1_900_000_000, bases: vec![p_mid.board_tx.txid().to_string()], spent_by: None,
+			};
+			let plan_err = w_pred.respend_plan(vec![pred_row], &own, false).err().expect("inflated floor must be refused");
+			assert!(matches!(plan_err, Error::Refused(ref m) if m.contains("nothing is signed")), "{}", plan_err);
 		}
 	}
 }

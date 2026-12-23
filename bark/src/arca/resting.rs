@@ -819,6 +819,27 @@ impl Wallet {
 				no earlier than the order's coin (median time {}) keep {} past their checkpoints; the fill of {} costs {} and its fee, with \
 				change of none or at least {}", asset_b, order_expiry, kept, filled, price, min))?);
 		};
+		let in_total: u64 = chosen.iter().map(|c| c.coin.value).sum();
+		let total_margins: u64 = chosen.iter().map(|c| c.coin.value.saturating_sub(c.checkpoint_value)).sum::<u64>().saturating_add(fee);
+		if !fee_within(total_margins, in_total, DEFAULT_MAX_FEE_PPM) {
+			let own_ceiling = match self.chain.floor_per_kvb(asset_b)? {
+				None => (chosen.len() as u64).saturating_add(1).saturating_mul(super::pay::MARGIN_HEADROOM),
+				Some(floor) => {
+					let own_m = Margins { floor: Some(floor), multiple: super::pay::MARGIN_MULTIPLE, max_multiple: super::pay::MARGIN_HEADROOM };
+					let mut need = 0u64;
+					for c in &chosen {
+						need = need.saturating_add(self.checkpoint_margin_of(&c.coin, &own_m)?);
+					}
+					let outs = fill_outputs(&plan, &policy, (got, filled), (change > 0).then_some((change_leaf, asset_b, change)), self);
+					need = need.saturating_add(fill_margin(&oc, &plan, &chosen, &outs, &own_m)?);
+					need.saturating_add(need.div_ceil(3))
+				},
+			};
+			if total_margins > own_ceiling {
+				return Err(Error::Refused(format!("the operator's floor in asset {} asks margins of {} on coins of {}, above the wallet's \
+					bound ({} ppm / {} own): nothing is signed", asset_b, total_margins, in_total, DEFAULT_MAX_FEE_PPM, own_ceiling)));
+			}
+		}
 		Ok(RestingFill { oc, policy, plan, filled, price, fee, change, chosen, asset_a, asset_b })
 	}
 
