@@ -728,13 +728,14 @@ impl Wallet {
 			},
 			"locking" if rec["leg"] == "htlc-2" => {
 				match self.lock_rec("payer", &hash)?.and_then(|l| l["state"].as_str().map(String::from)).as_deref() {
-					Some("locking") => {
-						// Still asked: answered once `sync` posts it again.
+					Some("locking" | "server_refused") => {
+						// Still asked or refused by the server after posting: only
+						// proceed to `locked` if a verified lock row actually exists.
 						if self.lock_row("payer", &hash)?.is_some() {
 							rec["state"] = json!("locked");
 							return self.follow_p_locked(rec);
 						}
-						Self::note(rec, "the lock is asked and not answered yet");
+						Self::note(rec, "the lock was posted and is not confirmed yet");
 						Ok(Value::Null)
 					},
 					Some("refused") | None => {
@@ -917,11 +918,12 @@ impl Wallet {
 				Ok(Some(json!({"action": "claim", "invoice": invoice_btc})))
 			},
 			Err(e) => {
-				let standing = self.lock_rec("payer", &hash)?.is_some_and(|r| r["state"] == "locking");
+				let standing = self.lock_rec("payer", &hash)?
+					.is_some_and(|r| matches!(r["state"].as_str(), Some("locking" | "server_refused")));
 				if standing {
-					// Asked and not answered: the transfer stands, posted again by
-					// `sync`, and nothing else is locked meanwhile.
-					Self::note(rec, &format!("the lock is asked and not answered yet: {}", e));
+					// Asked and not answered, or refused by the operator after
+					// signatures went out: never silently pay again from other coins.
+					Self::note(rec, &format!("the lock stands and was not completed: {}", e));
 					return Ok(Some(Value::Null));
 				}
 				// Refused before anything was signed (no coin shallow enough, a

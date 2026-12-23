@@ -102,8 +102,8 @@ async fn channels_pay_at_once_take_credit_offline_and_close_both_ways() {
 	assert_eq!(paid["receipt"]["leaf_id"], lb.as_str());
 	assert_eq!(paid["receipt"]["credit"], "400000");
 	assert_eq!(num(&paid["balance"]), a0 - 400_000);
-	assert_eq!(paid["state"]["number"], "1");
-	println!("A paid B 400000 at once: state 1 co-signed, B's note of 400000 signed, no round built");
+	assert_eq!(paid["state"]["number"], "3");
+	println!("A paid B 400000 at once: state 3 co-signed (skipping refused states 1 and 2), B's note of 400000 signed, no round built");
 
 	// B was offline: it reads its credit on return, and folds it.
 	let synced = b.ok(&["channel", "sync", &lb]);
@@ -122,7 +122,7 @@ async fn channels_pay_at_once_take_credit_offline_and_close_both_ways() {
 	let back = b.ok(&["channel", "pay", &lb, &la, "150000"]);
 	assert_eq!(back["receipt"]["credit"], "150000");
 	let again = a.ok(&["channel", "pay", &la, &lb, "50000"]);
-	assert_eq!(again["state"]["number"], "2");
+	assert_eq!(again["state"]["number"], "4");
 	assert_eq!(again["state"]["folded"], "150000", "A's credit folded in the payment's state");
 	assert_eq!(again["receipt"]["credit"], "450000");
 	let a_side = num(&again["balance"]);

@@ -57,6 +57,10 @@ struct Kept {
 	/// A state the wallet signed and sent, not yet answered:
 	/// `{state, owner_sig, pay}`.
 	pending: Option<Value>,
+	/// Every state the wallet signed and sent that the operator refused:
+	/// kept so its number is never reused and an exit still recognizes it
+	/// if the operator later co-signs and publishes it.
+	refused: Vec<Value>,
 }
 
 /// The credit of `k` not folded in `latest`, as the chain pays it: a note
@@ -99,6 +103,7 @@ impl Kept {
 			credit: num(&v["credit"], "credit").unwrap_or(0),
 			credit_sig: v["credit_sig"].as_str().map(str::to_string),
 			pending: v.get("pending").filter(|p| !p.is_null()).cloned(),
+			refused: v["refused"].as_array().cloned().unwrap_or_default(),
 		})
 	}
 
@@ -107,6 +112,7 @@ impl Kept {
 			"states": self.states.iter().map(|(s, o, p)| json!({"state": state_json(s), "owner_sig": o, "operator_sig": p}))
 				.collect::<Vec<_>>(),
 			"credit": self.credit.to_string(), "credit_sig": self.credit_sig, "pending": self.pending,
+			"refused": self.refused,
 		})
 	}
 
@@ -115,20 +121,47 @@ impl Kept {
 		self.states.last().map_or(policy.opening(), |s| s.0)
 	}
 
-	/// The state of number `n` the wallet knows: the opening, or one both
-	/// signed.
+	/// Highest state number the wallet has ever signed (co-signed, pending, or
+	/// refused): the next state number always strictly exceeds this so a
+	/// signed state number is never reused.
+	fn max_signed_number(&self, policy: &ChannelPolicy) -> u64 {
+		let mut max_n = self.latest(policy).number;
+		if let Some(p) = &self.pending {
+			if let Ok(s) = state_of(&p["state"]) {
+				max_n = max_n.max(s.number);
+			}
+		}
+		for r in &self.refused {
+			if let Ok(s) = state_of(&r["state"]) {
+				max_n = max_n.max(s.number);
+			}
+		}
+		max_n
+	}
+
+	/// The state of number `n` the wallet knows: the opening, one both
+	/// signed, one pending, or one the wallet signed and the operator refused.
 	fn state(&self, policy: &ChannelPolicy, n: u64) -> Option<State> {
 		if n == 0 {
 			return Some(policy.opening());
 		}
 		let pending = self.pending.as_ref().and_then(|p| state_of(&p["state"]).ok()).filter(|p| p.number == n);
-		self.states.iter().find(|s| s.0.number == n).map(|s| s.0).or(pending)
+		let refused = self.refused.iter().filter_map(|r| state_of(&r["state"]).ok()).find(|s| s.number == n);
+		self.states.iter().find(|s| s.0.number == n).map(|s| s.0).or(pending).or(refused)
 	}
 
-	fn adopt(&mut self, s: State, owner_sig: String, operator_sig: String) {
-		if self.states.iter().all(|k| k.0.number < s.number) {
-			self.states.push((s, owner_sig, operator_sig));
+	fn adopt(&mut self, s: State, owner_sig: String, operator_sig: String) -> Result<(), Error> {
+		if let Some(existing) = self.states.iter().find(|k| k.0.number == s.number) {
+			if existing.0 != s {
+				return Err(Error::Refused(format!(
+					"the operator shows a conflicting state at number {} ({:?} vs {:?})", s.number, s, existing.0
+				)));
+			}
+			return Ok(());
 		}
+		self.states.push((s, owner_sig, operator_sig));
+		self.states.sort_by_key(|k| k.0.number);
+		Ok(())
 	}
 }
 
@@ -339,6 +372,10 @@ impl Wallet {
 		Ok(self.kept(leaf_id)?.pending.is_some())
 	}
 
+	pub(crate) fn channel_refused_count(&self, leaf_id: &str) -> Result<usize, Error> {
+		Ok(self.kept(leaf_id)?.refused.len())
+	}
+
 	fn kept(&self, leaf_id: &str) -> Result<Kept, Error> {
 		Kept::load(self.store.channel(leaf_id)?)
 	}
@@ -414,7 +451,7 @@ impl Wallet {
 				return Err(Error::Refused(format!("the operator shows state {} of channel {} with signatures that do not verify", s.number,
 					leaf_id)));
 			}
-			k.adopt(s, o.to_string(), p.to_string());
+			k.adopt(s, o.to_string(), p.to_string())?;
 		}
 		if let (Some(c), Some(sg)) = (v["note"]["credit"].as_str(), v["note"]["signature"].as_str()) {
 			let c: u64 = c.parse().map_err(|_| Error::Refused("a note's credit".into()))?;
@@ -462,9 +499,12 @@ impl Wallet {
 			Ok(a) => a,
 			// Not answered: the state stands, and is sent again.
 			Err(Error::Unreachable(why)) => return Err(Error::Unreachable(format!("channel {} state {}: {}", leaf_id, s.number, why))),
-			// Refused: the state is dropped, never sent again, and a refusal
-			// of the server's is kept once, beside the others.
+			// Refused: keep the signed state so its number is never reused and
+			// an exit still recognizes it if the operator later publishes it.
 			Err(e) => {
+				if matches!(e, Error::Server { .. }) {
+					k.refused.push(p);
+				}
 				k.pending = None;
 				self.keep(leaf_id, &k)?;
 				if matches!(e, Error::Server { .. }) {
@@ -478,7 +518,7 @@ impl Wallet {
 		if !verify_digest(&sig_of(op)?, &d, &self.operator) {
 			return Err(Error::Refused(format!("the operator's signature on state {} of channel {} does not verify", s.number, leaf_id)));
 		}
-		k.adopt(s, p["owner_sig"].as_str().unwrap_or("").to_string(), op.to_string());
+		k.adopt(s, p["owner_sig"].as_str().unwrap_or("").to_string(), op.to_string())?;
 		k.pending = None;
 		self.keep(leaf_id, &k)?;
 		let mut out = self.channel_view(leaf_id, policy, asset, &k);
@@ -507,8 +547,14 @@ impl Wallet {
 		if pay.is_none() && unfolded == 0 {
 			return Err(Error::Refused(format!("channel {} has no credit to fold", leaf_id)));
 		}
-		let next = latest.pay(amount, latest.folded + unfolded).ok_or_else(|| Error::Refused(format!(
+		let mut next = latest.pay(amount, latest.folded + unfolded).ok_or_else(|| Error::Refused(format!(
 			"channel {} holds {} and {} of credit not folded: less than {}", leaf_id, latest.owner, unfolded, amount)))?;
+		let next_num = k.max_signed_number(&policy).checked_add(1)
+			.ok_or_else(|| Error::Refused("channel state number overflow".into()))?;
+		if next_num > arca_covenant::channel::MAX_NUMBER {
+			return Err(Error::Refused("channel state number exceeds covenant maximum".into()));
+		}
+		next.number = next_num;
 		let key = self.coin_key(&row.owner_nonce)?;
 		let d = policy.state_message(&next).map_err(|e| Error::Refused(e.to_string()))?.digest;
 		let owner_sig = hex(sign(&key, &d).as_ref());
@@ -611,13 +657,46 @@ impl Wallet {
 				"channel {}: transaction {}: {}", leaf_id, tx.txid(), e)))?;
 			match spend {
 				ChannelSpend::Update { to } => {
-					state = k.state(&policy, to).ok_or_else(|| Error::Refused(format!("channel {} was moved to state {}, which the \
-						wallet never signed", leaf_id, to)))?;
-					if tx.output.get(i).map(|o| &o.script_pubkey) != Some(&policy.script_pubkey(&state)) {
-						return Err(Error::Refused(format!("channel {}: transaction {} moved it to state {} at an output other than \
-							that state's", leaf_id, tx.txid(), to)));
+					if let Some(known) = k.state(&policy, to) {
+						state = known;
+						if tx.output.get(i).map(|o| &o.script_pubkey) != Some(&policy.script_pubkey(&state)) {
+							return Err(Error::Refused(format!("channel {}: transaction {} moved it to state {} at an output other than \
+								that state's", leaf_id, tx.txid(), to)));
+						}
+						at = OutPoint::new(tx.txid(), i as u32);
+					} else {
+						// An intermediate state not held locally (e.g. after a restore):
+						// only resume if a subsequent spend lands on a state the wallet
+						// holds and verifies by script; never fabricate a state or treat
+						// an arbitrary owner-key output as a settle.
+						let mut cur = OutPoint::new(tx.txid(), i as u32);
+						let mut recovered: Option<(OutPoint, State)> = None;
+						while !self.chain.unspent(&cur)? {
+							let Some((sp, _)) = self.chain.spender(&cur, from_height)? else {
+								return Ok(json!({"leaf_id": leaf_id, "state": "waiting", "steps": steps,
+									"next": format!("channel output {} is spent by a transaction the wallet cannot find yet", cur)}));
+							};
+							let idx = sp.input.iter().position(|x| x.previous_output == cur).expect("it spends the output");
+							if let Some(found) = k.states.iter().map(|s| s.0)
+								.chain(k.pending.as_ref().and_then(|p| state_of(&p["state"]).ok()))
+								.chain(k.refused.iter().filter_map(|r| state_of(&r["state"]).ok()))
+								.find(|cand| sp.output.get(idx).map(|o| &o.script_pubkey) == Some(&policy.script_pubkey(cand)))
+							{
+								recovered = Some((OutPoint::new(sp.txid(), idx as u32), found));
+								break;
+							}
+							if sp.output.get(idx).is_none() {
+								break;
+							}
+							cur = OutPoint::new(sp.txid(), idx as u32);
+						}
+						if let Some((next_at, found)) = recovered {
+							at = next_at;
+							state = found;
+						} else {
+							return Err(Error::Refused(format!("channel {} was moved to state {}, which the wallet does not hold", leaf_id, to)));
+						}
 					}
-					at = OutPoint::new(tx.txid(), i as u32);
 				},
 				ChannelSpend::Settle => break Some((tx, state)),
 				ChannelSpend::Collab => {
@@ -764,7 +843,49 @@ mod tests {
 	use super::*;
 
 	fn kept(credit: u64) -> Kept {
-		Kept { states: vec![], credit, credit_sig: None, pending: None }
+		Kept { states: vec![], credit, credit_sig: None, pending: None, refused: vec![] }
+	}
+
+	#[test]
+	fn kept_preserves_refused_states_skips_their_numbers_and_flags_conflicts() {
+		use arca_covenant::channel::ChannelTerms;
+		use arca_covenant::{Chain, RelativeTime};
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		use elements::hashes::Hash as _;
+		let secp = Secp256k1::new();
+		let kp1 = Keypair::from_seckey_slice(&secp, &[1u8; 32]).unwrap();
+		let kp2 = Keypair::from_seckey_slice(&secp, &[2u8; 32]).unwrap();
+		let policy = ChannelPolicy {
+			owner: kp1.x_only_public_key().0,
+			operator: kp2.x_only_public_key().0,
+			salt: [7u8; 32],
+			chain: Chain::new(elements::BlockHash::from_byte_array([9u8; 32])),
+			exit_delay: RelativeTime::from_units(1).unwrap(),
+			terms: ChannelTerms { value: 100_000, capacity: 50_000, window: RelativeTime::from_units(2).unwrap() },
+		};
+		let s1 = policy.opening().pay(10_000, 0).unwrap();
+		let mut k = kept(0);
+		k.refused.push(json!({"state": state_json(&s1), "owner_sig": "aa", "pay": null}));
+		assert_eq!(k.max_signed_number(&policy), 1, "refused state number is never reused");
+		assert_eq!(k.state(&policy, 1), Some(s1), "exit still recognizes refused state 1");
+		// Round-trip through JSON keeps refused states.
+		let loaded = Kept::load(Some(k.json().to_string())).unwrap();
+		assert_eq!(loaded.max_signed_number(&policy), 1);
+		assert_eq!(loaded.state(&policy, 1), Some(s1));
+		// Adopting a co-signed state at number 2 succeeds; conflicting state at number 2 fails.
+		let mut k2 = loaded;
+		let s2 = State { number: 2, owner: 45_000, operator: 55_000, folded: 0 };
+		k2.adopt(s2, "o2".into(), "p2".into()).unwrap();
+		assert_eq!(k2.latest(&policy), s2);
+		let conflict = State { number: 2, owner: 30_000, operator: 70_000, folded: 0 };
+		assert!(k2.adopt(conflict, "o2b".into(), "p2b".into()).is_err());
+		// Adopting an earlier verified state (gap fill) inserts sorted without dropping it.
+		let s1_verified = State { number: 1, owner: 48_000, operator: 52_000, folded: 0 };
+		k2.adopt(s1_verified, "o1".into(), "p1".into()).unwrap();
+		assert_eq!(k2.latest(&policy), s2);
+		assert_eq!(k2.states.len(), 2);
+		assert_eq!(k2.states[0].0, s1_verified);
+		assert_eq!(k2.states[1].0, s2);
 	}
 
 	#[test]

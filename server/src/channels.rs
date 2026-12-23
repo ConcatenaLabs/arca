@@ -152,7 +152,7 @@ fn sig(b: &[u8; 64]) -> Result<Signature, ChannelError> {
 /// The state a payment of `amount` and a fold up to `credit` take `from` to,
 /// with what `to` must equal; `Err` says why it does not.
 pub fn follows(from: &State, to: &State, amount: u64, credit: u64) -> Result<(), String> {
-	if to.number != from.number + 1 {
+	if to.number <= from.number {
 		return Err(format!("state {} does not follow the channel's latest, {}", to.number, from.number));
 	}
 	if to.folded < from.folded || to.folded > credit {
@@ -378,7 +378,8 @@ mod test {
 		assert!(follows(&from, &s(4, 50, 50, 10), 10, 10).is_ok());
 		assert!(follows(&from, &s(4, 65, 35, 15), 0, 15).is_ok(), "a fold alone");
 		assert!(follows(&from, &s(4, 55, 45, 15), 10, 15).is_ok(), "a fold and a payment");
-		assert!(follows(&from, &s(5, 50, 50, 10), 10, 10).is_err(), "a number skipped");
+		assert!(follows(&from, &s(5, 50, 50, 10), 10, 10).is_ok(), "a skipped number above latest is accepted");
+		assert!(follows(&from, &s(3, 50, 50, 10), 10, 10).is_err(), "a number not above latest");
 		assert!(follows(&from, &s(4, 60, 40, 10), 0, 10).is_err(), "nothing changes");
 		assert!(follows(&from, &s(4, 70, 30, 20), 0, 15).is_err(), "folding more than the credit");
 		assert!(follows(&from, &s(4, 51, 49, 10), 10, 10).is_err(), "balances off by one");

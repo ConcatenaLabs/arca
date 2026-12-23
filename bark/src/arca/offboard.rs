@@ -1336,7 +1336,10 @@ impl Wallet {
 				continue;
 			}
 			// What the chain cannot show now stops no coin's way home.
-			let Some(preimage) = self.unlocked_with(&w.round, &w.vouts, &w.unlock_hash).unwrap_or(None) else { continue };
+			// Require EVERY offboard output of the participation to be unlocked
+			// with a preimage opening `unlock_hash` before settling the coins
+			// given up.
+			let Some(preimage) = self.all_unlocked_with(&w.round, &w.vouts, &w.unlock_hash, false).unwrap_or(None) else { continue };
 			overdue.retain(|_, (pid, _)| *pid != w.participation);
 			out.push(match self.finish(&w.participation, preimage, "settled") {
 				Ok(super::round::Finish::Settled(kept)) => {
@@ -1371,6 +1374,91 @@ impl Wallet {
 			}
 		}
 		Ok(None)
+	}
+
+	/// The preimage of `unlock_hash` when EVERY output of `round` in `vouts`
+	/// is spent by an unlock publishing a preimage that opens `unlock_hash`
+	/// (and, when `require_final` is true, every spending transaction is final
+	/// on the chain). Returns `None` if `vouts` is empty or any output is
+	/// unspent, reclaimed, or not yet final.
+	pub(crate) fn all_unlocked_with(&self, round: &Txid, vouts: &[u32], unlock_hash: &[u8; 32], require_final: bool)
+		-> Result<Option<[u8; 32]>, Error>
+	{
+		if vouts.is_empty() {
+			return Ok(None);
+		}
+		let from = self.chain.finality(round)?.height().unwrap_or(0);
+		let mut found = None;
+		for vout in vouts {
+			let at = OutPoint::new(*round, *vout);
+			if self.chain.unspent(&at)? {
+				return Ok(None);
+			}
+			let Some((spender, _)) = self.chain.spender(&at, from)? else { return Ok(None) };
+			let Some(preimage) = spender.input.iter().filter(|i| i.previous_output == at)
+				.find_map(|i| arca_covenant::witness::find_preimage(&i.witness.script_witness, unlock_hash)) else
+			{
+				return Ok(None);
+			};
+			if require_final && !self.chain.finality(&spender.txid())?.is_final() {
+				return Ok(None);
+			}
+			found = Some(preimage);
+		}
+		Ok(found)
+	}
+
+	/// Ensures `OFFBOARDS` has an entry for every restored offboard output of
+	/// participation `pid` (updating `at`/`reclaim_units`/`unlock_after` when
+	/// missing), so `progress_offboards` can unlock any still-unspent output
+	/// once the wallet holds the preimage.
+	pub(crate) fn ensure_offboard_entry(&self, pid: &str, asset: AssetId, amount: u64, script: &Script, round: Option<&str>,
+		vout: Option<u32>, reclaim_units: Option<u16>, now: u32, released: bool) -> Result<(), Error>
+	{
+		let mut list: Vec<Value> = self.store.meta(OFFBOARDS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+		let at_str = match (round, vout) {
+			(Some(r), Some(v)) => Some(format!("{}:{}", r, v)),
+			_ => None,
+		};
+		if let Some(existing) = list.iter_mut().find(|e| {
+			e["offboard"].as_str() == Some(pid)
+				&& (at_str.is_none() || e["at"].is_null() || e["at"].as_str() == at_str.as_deref())
+		}) {
+			let mut changed = false;
+			if released && existing["at"].is_null() {
+				if let Some(at) = &at_str {
+					existing["at"] = json!(at);
+					if let Some(u) = reclaim_units {
+						existing["reclaim_units"] = json!(u);
+					}
+					existing["unlock_after"] = json!(now.saturating_add(UNLOCK_GRACE_SECONDS));
+					changed = true;
+				}
+			}
+			if changed {
+				self.store.set_meta(OFFBOARDS, &Value::Array(list).to_string())?;
+			}
+			return Ok(());
+		}
+		let mut entry = json!({
+			"offboard": pid,
+			"asset": asset.to_string(),
+			"amount": amount.to_string(),
+			"script": hex(script.as_bytes()),
+			"of": "amount",
+		});
+		if released {
+			if let Some(at) = &at_str {
+				entry["at"] = json!(at);
+				if let Some(u) = reclaim_units {
+					entry["reclaim_units"] = json!(u);
+				}
+				entry["unlock_after"] = json!(now.saturating_add(UNLOCK_GRACE_SECONDS));
+			}
+		}
+		list.push(entry);
+		self.store.set_meta(OFFBOARDS, &Value::Array(list).to_string())?;
+		Ok(())
 	}
 
 	/// Moves each offboard on as far as `sync` takes it: once its

@@ -192,14 +192,15 @@ pub(crate) fn unpaid_refusal(hash: &str, rec: &Value, known: bool, paying: Optio
 }
 
 /// Whether a lock whose transfer failed with `e` is to be recorded as
-/// refused, nothing locked: the operator's own refusal, or a refusal of the
-/// wallet's while every input is live still (`inputs_back`: nothing was
-/// posted, or the operator's refusal put them back). A refusal of the
-/// wallet's once the request was posted (an answer it does not accept, after
-/// the operator may have co-signed the lock) leaves the request standing.
+/// refused, nothing locked: only a refusal before the signed transfer was
+/// posted (`inputs_back` with a local refusal or a pre-transfer server error).
+/// A server refusal of `cosign_transfer` arrives after the operator holds our
+/// signatures, so it is only the operator's unsigned word and does NOT clear
+/// the lock as refused.
 pub(crate) fn lock_refused(e: &Error, inputs_back: bool) -> bool {
 	match e {
-		Error::Server { .. } => true,
+		Error::Server { call, .. } if call == "cosign_transfer" => false,
+		Error::Server { .. } => inputs_back,
 		Error::Refused(_) => inputs_back,
 		_ => false,
 	}
@@ -640,7 +641,9 @@ impl Wallet {
 		}
 		// Recorded before the transfer is asked, so a restart finds it.
 		let mut rec = json!({"role": "payer", "hash": h, "asset": asset.to_string(), "value": value.to_string(), "timeout": timeout,
-			"refund_nonce": hex(&rn), "payee": hex(&owner.serialize()), "state": "locking", "created_at": wall_now()});
+			"refund_nonce": hex(&rn), "payee": hex(&owner.serialize()),
+			"inputs": inputs.iter().map(|i| i.row.leaf_id.clone()).collect::<Vec<_>>(),
+			"state": "locking", "created_at": wall_now()});
 		self.set_lock("payer", &h, rec.clone())?;
 		match self.transfer_back(&inputs, &outs) {
 			Ok(answer) => {
@@ -655,13 +658,17 @@ impl Wallet {
 					"change": if change > 0 { json!(change.to_string()) } else { Value::Null }, "transfer": answer}))
 			},
 			Err(e) => {
-				// A refusal before anything was posted, or the operator's own,
-				// leaves nothing locked; anything else (no answer, or a refusal
-				// of the wallet's after the operator co-signed) leaves the
-				// request standing, posted again by `sync`.
+				// A refusal before anything was posted leaves nothing locked;
+				// a server refusal of `cosign_transfer` leaves the lock record
+				// standing (`server_refused`) so no second payment from other
+				// coins is made for the same hash.
 				let back = inputs.iter().all(|i| self.store.coin(&i.row.leaf_id).ok().flatten().is_some_and(|c| c.state == "live"));
 				if lock_refused(&e, back) {
 					rec["state"] = json!("refused");
+					rec["why"] = json!(e.to_string());
+					self.set_lock("payer", &h, rec)?;
+				} else if matches!(&e, Error::Server { call, .. } if call == "cosign_transfer") {
+					rec["state"] = json!("server_refused");
 					rec["why"] = json!(e.to_string());
 					self.set_lock("payer", &h, rec)?;
 				}
@@ -1069,10 +1076,11 @@ impl Wallet {
 						Err(e) => json!({"payment_hash": hash, "role": "payee", "error": e.to_string()}),
 					});
 				},
-				("payer", "locked" | "locking") => {
+				("payer", "locked" | "locking" | "server_refused") => {
 					let Some(row) = self.lock_row("payer", &hash)? else { continue };
-					if rec["state"] == "locking" {
-						// The transfer asked was answered by a later post (`sync`).
+					if matches!(rec["state"].as_str(), Some("locking" | "server_refused")) {
+						// The transfer asked was answered by a later post (`sync`) or
+						// co-signed despite a server refusal.
 						let mut r = rec.clone();
 						r["state"] = json!("locked");
 						r["leaf_id"] = json!(row.leaf_id);
@@ -1568,9 +1576,12 @@ mod test {
 
 	#[test]
 	fn a_lock_is_recorded_refused_only_while_nothing_was_posted_or_the_operator_refused() {
-		let server = Error::Server { call: "cosign_transfer".into(), status: 400, code: "refused".into(), message: "no".into() };
-		assert!(lock_refused(&server, false), "the operator's refusal: nothing locked");
-		assert!(lock_refused(&server, true));
+		let server_post = Error::Server { call: "cosign_transfer".into(), status: 400, code: "refused".into(), message: "no".into() };
+		assert!(!lock_refused(&server_post, false), "server refusal after cosign_transfer post leaves lock standing");
+		assert!(!lock_refused(&server_post, true), "server refusal after cosign_transfer post leaves lock standing even if inputs returned");
+		let server_pre = Error::Server { call: "info".into(), status: 500, code: "unavailable".into(), message: "no".into() };
+		assert!(lock_refused(&server_pre, true), "pre-post server error with inputs live: nothing locked");
+		assert!(!lock_refused(&server_pre, false));
 		let mine = Error::Refused("the server's record of output L: bad".into());
 		assert!(lock_refused(&mine, true), "the wallet's refusal before the post: every input live, nothing locked");
 		assert!(!lock_refused(&mine, false), "the wallet's refusal after the post: the lock may stand, the request stands");

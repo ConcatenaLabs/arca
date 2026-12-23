@@ -152,22 +152,23 @@ async fn wallets_open_pay_over_and_fold_channels_by_themselves() {
 	// A channel code is never paid to a leaf, and names its address.
 	a.refused(&["send", &code, "--asset", &x, "--amount", "1000", "--route", "leaf"], "never to a leaf");
 
-	// --- More than B's channel can take: refused there, nothing stands ---
+	// --- More than B's channel can take: refused there, signed state kept ---
 	let room = CAPACITY - 120_000;
 	let too_much = (room + 1).to_string();
 	let why = a.refused(&["send", &code, "--asset", &x, "--amount", &too_much], "not paid over a channel");
 	assert!(why.contains("more at most") && why.contains("tb1qexampleaddressforachainpayment"), "{}", why);
-	assert_eq!(channel(&a)["pending"], false, "the refused state does not stand");
-	// To a request the same payment goes to its leaf instead.
+	assert_eq!(channel(&a)["pending"], false, "not pending, kept as refused");
+	// A subsequent channel payment skips the refused state number and succeeds.
 	let req = b.ok(&["receive", "--asset", &x]);
 	let p = a.ok(&["send", req["request"].as_str().unwrap(), "--amount", "300000", "--route", "channel"]);
 	assert_eq!(p["route"], "channel", "within room: {}", p);
+	// A channel payment signed and refused by the server does not silently fall
+	// back to paying the same request from a plain leaf.
 	let req = b.ok(&["receive", "--asset", &x]);
 	let big = (CAPACITY).to_string();
-	let p = a.ok(&["send", req["request"].as_str().unwrap(), "--amount", &big]);
-	assert_eq!(p["route"], "leaf", "{}", p);
-	println!("past B's room the request's leaf took it: {}", p["not_by_channel"]);
-	// A can still pay over its channel: the refused state left nothing.
+	let why = a.refused(&["send", req["request"].as_str().unwrap(), "--amount", &big], "past B's room: refused, no silent double-pay");
+	assert!(why.contains("more at most"), "{}", why);
+	// A can still explicitly pay over its channel at the next skipped number.
 	let p = a.ok(&["send", &code, "--asset", &x, "--amount", "1000"]);
 	assert_eq!(p["route"], "channel", "{}", p);
 
