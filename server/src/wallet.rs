@@ -323,6 +323,11 @@ impl Wallet {
 		self.spendable(c).await
 	}
 
+	/// How many of the wallet's coins of `asset` it can spend now.
+	pub async fn spendable_count(&self, asset: AssetId) -> Result<usize, WalletError> {
+		Ok(self.spendable_of(self.store.wallet_coins(Some(&asset.into_inner().to_byte_array())).await?).await?.len())
+	}
+
 	/// What the wallet can spend now, per asset.
 	pub async fn balance(&self) -> Result<BTreeMap<AssetId, u64>, WalletError> {
 		let mut b = BTreeMap::new();

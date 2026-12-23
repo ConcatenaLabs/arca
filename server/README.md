@@ -2018,6 +2018,10 @@ too):
   others' (up to 32 an asset at each build): an answering participation goes
   out at most two windows late, however many coins drop out beside it,
   whoever joins meanwhile, and a hostile coin left alone holds back nobody.
+  Each build makes every asset's shared rounds (and those that give up
+  nothing, and the shared fill rounds) before any round of its own, and a
+  round of its own beyond an asset's first in a build only while the pool
+  keeps a coin it can spend of the asset and of its fee asset beside it.
 - A dropped round is killed on the chain by a spend that costs the operator
   a small fee; at most 4 are made in any forfeit window of median time. A
   kill past that waits for a later pass, unless a round built meanwhile
@@ -2036,7 +2040,8 @@ too):
   struck through any fill. A participation giving up a struck coin waits (`This waits until
   median time …`), the window at first and doubling with each strike on it
   or on the coins it was paid on from, up to a day, and then runs only in a
-  round of its own, where it holds back nobody. A round that goes out with
+  round of its own, where it holds back nobody, one such round an asset at
+  each build, after the isolated ones. A round that goes out with
   it clears the strike, on it and on the coins it was paid on from. Its void
   reason says so.
 - A wallet that hands over its forfeits before broadcast says so on the
