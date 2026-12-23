@@ -104,19 +104,32 @@ impl Store {
 		rows.iter().map(row_of).collect()
 	}
 
-	/// Ends lock `leaf_id` as `state` by transfer `transfer`, keeping the
-	/// claim's preimage: only an open lock, or one this same transfer ended
-	/// (a repeated request). Returns whether it is now so ended.
-	pub async fn end_lock(&self, leaf_id: &[u8; 32], state: LockState, preimage: Option<&[u8; 32]>, transfer: &[u8; 32])
-		-> Result<bool, StoreError>
+	/// Ensures every lock in `ended_locks` is marked ended by `transfer` inside
+	/// a single transaction while `transfer` is still `'recorded'`: handles
+	/// replaying a transfer recorded by an earlier binary that crashed between
+	/// `record_transfer` and `end_lock` without ever re-ending a lock on a
+	/// dropped transfer.
+	pub async fn ensure_locks_ended(&self, transfer: &[u8; 32],
+		ended_locks: &[([u8; 32], LockState, Option<[u8; 32]>)]) -> Result<(), StoreError>
 	{
-		let conn = self.conn().await?;
-		let n = conn.execute(
-			"UPDATE swap_lock SET state = $2, ended_by = $3, preimage = COALESCE($4, preimage), updated_at = now()
-			 WHERE leaf_id = $1 AND (state = 'open' OR (state = $2 AND ended_by = $3))",
-			&[&&leaf_id[..], &state.as_str(), &&transfer[..], &preimage.map(|p| p.to_vec())],
-		).await?;
-		Ok(n == 1)
+		if ended_locks.is_empty() {
+			return Ok(());
+		}
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let state = t.query_opt("SELECT state FROM transfer WHERE transfer_id = $1 FOR UPDATE", &[&&transfer[..]]).await?;
+		if state.as_ref().map(|r| r.get::<_, &str>(0)) != Some("recorded") {
+			return Ok(());
+		}
+		let mut sorted: Vec<&([u8; 32], LockState, Option<[u8; 32]>)> = ended_locks.iter().collect();
+		sorted.sort_unstable_by_key(|(id, ..)| *id);
+		for (leaf_id, lock_state, preimage) in sorted {
+			if !end_lock_in(&t, leaf_id, *lock_state, preimage.as_ref(), transfer).await? {
+				return Err(StoreError::LockEnded(super::hex(leaf_id)));
+			}
+		}
+		t.commit().await?;
+		Ok(())
 	}
 
 	/// Keeps `preimage` for every lock under its hash that has none: the
@@ -162,4 +175,16 @@ pub(crate) async fn insert_locks_on(conn: &(impl GenericClient + Sync), made_by:
 pub(crate) async fn is_open_lock_on(conn: &(impl GenericClient + Sync), leaf_id: &[u8; 32]) -> Result<bool, StoreError> {
 	let r = conn.query_one("SELECT EXISTS (SELECT 1 FROM swap_lock WHERE leaf_id = $1 AND state = 'open')", &[&&leaf_id[..]]).await?;
 	Ok(r.get(0))
+}
+
+/// Ends lock `leaf_id` inside transaction `t` as `state` by `transfer`.
+pub(super) async fn end_lock_in(t: &tokio_postgres::Transaction<'_>, leaf_id: &[u8; 32], state: LockState,
+	preimage: Option<&[u8; 32]>, transfer: &[u8; 32]) -> Result<bool, StoreError>
+{
+	let n = t.execute(
+		"UPDATE swap_lock SET state = $2, ended_by = $3, preimage = COALESCE($4, preimage), updated_at = now()
+		 WHERE leaf_id = $1 AND (state = 'open' OR (state = $2 AND ended_by = $3))",
+		&[&&leaf_id[..], &state.as_str(), &&transfer[..], &preimage.map(|p| p.to_vec())],
+	).await?;
+	Ok(n == 1)
 }

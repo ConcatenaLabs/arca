@@ -1075,7 +1075,9 @@ impl Orders {
 		for e in self.signer.under(&op.salt).await? {
 			signed_part = true;
 			if e.digest != fill_digest {
-				let _ = self.store.drop_order_fill(&transfer, "the signer holds another spend of the order's coin").await;
+				if let Err(d) = self.store.drop_order_fill(&transfer, "the signer holds another spend of the order's coin").await {
+					log::error!("the fill {} of order coin {} could not be dropped: {}", hex(&transfer), req.coin, d);
+				}
 				return Err(OrderError::Cosign(CosignError::Signer(SignerError::AlreadySigned(format!("{}: the order's coin {} has \
 					another spend co-signed (entry {}): a fill, a cancel or a forfeit; the signer co-signs one", crate::signer::ALREADY_SIGNED,
 					req.coin, e.n)))));
@@ -1084,7 +1086,9 @@ impl Orders {
 		for (k, c) in checked.iter().enumerate() {
 			for e in self.signer.under(&c.coin.leaf.salt).await? {
 				if !(e.kind == crate::signer::Signed::Spend && e.digest == messages[k].0) {
-					let _ = self.store.drop_order_fill(&transfer, "the signer holds another spend of a taker's coin").await;
+					if let Err(d) = self.store.drop_order_fill(&transfer, "the signer holds another spend of a taker's coin").await {
+						log::error!("the fill {} of order coin {} could not be dropped: {}", hex(&transfer), req.coin, d);
+					}
 					return Err(OrderError::Cosign(cosign::lost_spend(SignerError::AlreadySigned(format!("{}: coin {} has another spend \
 						co-signed (entry {})", crate::signer::ALREADY_SIGNED, c.coin.id, e.n)), &c.coin.id)));
 				}

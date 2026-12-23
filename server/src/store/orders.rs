@@ -294,39 +294,78 @@ impl Store {
 		inputs: &[NewTransferInput], outputs: &[NewTransferOutput], messages: &[super::SignerMessage], fill: &NewOrderFill,
 		delegations: &[([u8; 32], [u8; 64])], steps: &super::ReclaimStepCheck<'_>) -> Result<(), StoreError>
 	where
-		F: FnOnce(&[(Vec<u8>, Vec<u8>)]) -> Result<(), String>,
+		F: Fn(&[(Vec<u8>, Vec<u8>)]) -> Result<(), String>,
 	{
-		let mut conn = self.conn().await?;
-		let t = conn.transaction().await?;
-		super::delegations::lock_reclaim_nodes(&t, steps.lock_nodes).await?;
-		if let Some((coins, cost)) = steps.check {
-			if !coins.is_empty() {
-				if let Some(v) = crate::delegations::check_reclaim_steps_on(&t, coins, cost).await? {
-					return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+		for attempt in 0..2 {
+			let mut conn = self.conn().await?;
+			let t = conn.transaction().await?;
+			let res: Result<(), StoreError> = async {
+				super::delegations::lock_reclaim_nodes(&t, steps.lock_nodes).await?;
+				if let Some((coins, cost)) = steps.check {
+					if !coins.is_empty() {
+						if let Some(v) = crate::delegations::check_reclaim_steps_on(&t, coins, cost).await? {
+							return Err(StoreError::ReclaimSteps { node: v.node, steps: v.steps, limit: v.limit });
+						}
+					}
 				}
+				// Lock the order coin and all taker inputs in canonical leaf_id
+				// order to reduce lock-order deadlocks across concurrent
+				// fills, transfers, and participations, failing fast on any
+				// non-live coin before holding further locks.
+				let mut all_ids: Vec<[u8; 32]> = Vec::with_capacity(inputs.len() + 1);
+				all_ids.push(fill.order_leaf);
+				all_ids.extend(inputs.iter().map(|i| i.leaf_id));
+				all_ids.sort_unstable();
+				all_ids.dedup();
+				for leaf_id in &all_ids {
+					let r = t.query_opt("SELECT state::text FROM leaf WHERE leaf_id = $1 FOR UPDATE", &[&&leaf_id[..]]).await?;
+					match r.as_ref().map(|r| r.get::<_, &str>(0)) {
+						Some("live") => {},
+						Some("spent") => return Err(StoreError::LeafSpent(super::hex(leaf_id))),
+						Some(other) => {
+							let s = match other {
+								"pending" => "pending",
+								"exiting" => "exiting",
+								"exited" => "exited",
+								"lost" => "lost",
+								_ => "not live",
+							};
+							return Err(StoreError::LeafNotLive(super::hex(leaf_id), s));
+						},
+						None => return Err(StoreError::LeafUnknown(super::hex(leaf_id))),
+					}
+				}
+				let spent = t.execute("UPDATE leaf SET state = 'spent', spent_by = $2, updated_at = now() WHERE leaf_id = $1 AND state = 'live'",
+					&[&&fill.order_leaf[..], &&transfer_id[..]]).await?;
+				if spent != 1 {
+					return Err(StoreError::LeafSpent(super::hex(&fill.order_leaf)));
+				}
+				record_transfer_in(&t, transfer_id, reassignment, &admit, inputs, outputs, messages).await?;
+				let r = t.execute(
+					"INSERT INTO order_fill (transfer_id, order_id, order_leaf, seq, filled, credited, partial, m, request)
+					 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+					&[&&transfer_id[..], &&fill.order_id[..], &&fill.order_leaf[..], &(fill.seq as i32), &(fill.filled as i64),
+						&(fill.credited as i64), &fill.partial, &(fill.m as i16), &fill.request],
+				).await;
+				if let Err(e) = r {
+					if StoreError::is_unique(&e, "order_fill_order_leaf_key") || StoreError::is_unique(&e, "order_fill_order_id_seq_key") {
+						return Err(StoreError::LeafSpent(super::hex(&fill.order_leaf)));
+					}
+					return Err(e.into());
+				}
+				super::delegations::insert_delegations_in(&t, transfer_id, delegations).await?;
+				t.commit().await?;
+				Ok(())
+			}.await;
+			match res {
+				Err(e) if attempt == 0 && e.is_deadlock() => {
+					log::warn!("record_order_fill {}: deadlock detected, retrying once", super::hex(transfer_id));
+					continue;
+				},
+				other => return other,
 			}
 		}
-		let spent = t.execute("UPDATE leaf SET state = 'spent', spent_by = $2, updated_at = now() WHERE leaf_id = $1 AND state = 'live'",
-			&[&&fill.order_leaf[..], &&transfer_id[..]]).await?;
-		if spent != 1 {
-			return Err(StoreError::LeafSpent(super::hex(&fill.order_leaf)));
-		}
-		record_transfer_in(&t, transfer_id, reassignment, admit, inputs, outputs, messages).await?;
-		let r = t.execute(
-			"INSERT INTO order_fill (transfer_id, order_id, order_leaf, seq, filled, credited, partial, m, request)
-			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
-			&[&&transfer_id[..], &&fill.order_id[..], &&fill.order_leaf[..], &(fill.seq as i32), &(fill.filled as i64),
-				&(fill.credited as i64), &fill.partial, &(fill.m as i16), &fill.request],
-		).await;
-		if let Err(e) = r {
-			if StoreError::is_unique(&e, "order_fill_order_leaf_key") || StoreError::is_unique(&e, "order_fill_order_id_seq_key") {
-				return Err(StoreError::LeafSpent(super::hex(&fill.order_leaf)));
-			}
-			return Err(e.into());
-		}
-		super::delegations::insert_delegations_in(&t, transfer_id, delegations).await?;
-		t.commit().await?;
-		Ok(())
+		unreachable!()
 	}
 
 	/// The operator's signature over the fill `transfer_id`, once made; the
@@ -361,18 +400,44 @@ impl Store {
 	}
 
 	pub async fn drop_order_fill(&self, transfer_id: &[u8; 32], reason: &str) -> Result<(), StoreError> {
-		let Some(f) = self.order_fill_by_transfer(transfer_id).await? else { return Ok(()) };
-		if f.signature.is_some() {
-			return Ok(());
+		for attempt in 0..2 {
+			let mut conn = self.conn().await?;
+			let t = conn.transaction().await?;
+			let res: Result<(), StoreError> = async {
+				// Lock transfer first (matching `complete_transfer`) so a
+				// concurrent replay cannot delete `order_fill` or revive the
+				// order coin after `complete_transfer` has already committed
+				// `state = 'signed'` before `sign_order_fill` runs.
+				let t_state = t.query_opt("SELECT state FROM transfer WHERE transfer_id = $1 FOR UPDATE", &[&&transfer_id[..]]).await?;
+				if t_state.as_ref().map(|r| r.get::<_, &str>(0)) != Some("recorded") {
+					return Ok(());
+				}
+				let row = t.query_opt(
+					"SELECT order_leaf, signature FROM order_fill WHERE transfer_id = $1 FOR UPDATE",
+					&[&&transfer_id[..]],
+				).await?;
+				let Some(r) = row else { return Ok(()) };
+				let sig: Option<Vec<u8>> = r.get(1);
+				if sig.is_some() {
+					return Ok(());
+				}
+				let order_leaf: Vec<u8> = r.get(0);
+				t.execute("DELETE FROM order_fill WHERE transfer_id = $1 AND signature IS NULL", &[&&transfer_id[..]]).await?;
+				t.execute("UPDATE leaf SET state = 'live', spent_by = NULL, updated_at = now() WHERE leaf_id = $1 AND spent_by = $2",
+					&[&order_leaf, &&transfer_id[..]]).await?;
+				super::transfers::drop_transfer_in(&t, transfer_id, reason).await?;
+				t.commit().await?;
+				Ok(())
+			}.await;
+			match res {
+				Err(e) if attempt == 0 && e.is_deadlock() => {
+					log::warn!("drop_order_fill {}: deadlock detected, retrying once", super::hex(transfer_id));
+					continue;
+				},
+				other => return other,
+			}
 		}
-		{
-			let conn = self.conn().await?;
-			conn.execute("DELETE FROM order_fill WHERE transfer_id = $1 AND signature IS NULL", &[&&transfer_id[..]]).await?;
-			conn.execute("UPDATE leaf SET state = 'live', spent_by = NULL, updated_at = now() WHERE leaf_id = $1 AND spent_by = $2",
-				&[&&f.order_leaf[..], &&transfer_id[..]]).await?;
-		}
-		self.drop_transfer(transfer_id, reason).await?;
-		Ok(())
+		unreachable!()
 	}
 }
 

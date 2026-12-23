@@ -138,7 +138,9 @@ fn hex(b: &[u8]) -> String {
 /// still at the state and note it read, and nothing of it waits for the
 /// signer. Locks each coin row first.
 pub(crate) async fn check_seen<C: GenericClient>(c: &C, seen: &[ChannelSeen]) -> Result<(), StoreError> {
-	for s in seen {
+	let mut ordered: Vec<&ChannelSeen> = seen.iter().collect();
+	ordered.sort_unstable_by_key(|s| s.leaf_id);
+	for s in ordered {
 		c.query_opt("SELECT 1 FROM leaf WHERE leaf_id = $1 FOR UPDATE", &[&&s.leaf_id[..]]).await?;
 		let st = latest_state(c, &s.leaf_id).await?;
 		let note = latest_note(c, &s.leaf_id).await?;
