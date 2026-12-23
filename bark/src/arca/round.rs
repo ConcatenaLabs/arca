@@ -1448,7 +1448,7 @@ impl Wallet {
 		// and no other participation of the wallet's holding it; its mark of
 		// a refused round goes with it.
 		let gb = self.release_given(pid, &leaves, &st)?;
-		write_given_back(&self.store, pid, "void", &gb)?;
+		self.store.all_or_nothing(|s| write_given_back(s, pid, "void", &gb))?;
 		let GivenBack { live_again, held_for_swap, until_gone, held, kept_elsewhere, note, reason, .. } = gb;
 		let mut out = Self::given_back_json(pid, "void", &note, reason, live_again, held_for_swap, &until_gone, &held);
 		if !kept_elsewhere.is_empty() {

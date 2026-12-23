@@ -1701,6 +1701,24 @@ impl Store {
 			},
 		}
 	}
+
+	/// Runs `f` whole or not at all, as [`Self::atomically`] does, for a
+	/// caller that holds the store shared: in a transaction of its own, or
+	/// under a savepoint within one already open.
+	pub fn all_or_nothing<T>(&self, f: impl FnOnce(&Store) -> Result<T, Error>) -> Result<T, Error> {
+		let (begin, commit, rollback) = match self.conn.is_autocommit() {
+			true => ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"),
+			false => ("SAVEPOINT all_or_nothing", "RELEASE all_or_nothing", "ROLLBACK TO all_or_nothing; RELEASE all_or_nothing"),
+		};
+		self.conn.execute_batch(begin).map_err(db)?;
+		match f(self).and_then(|v| self.conn.execute_batch(commit).map_err(db).map(|_| v)) {
+			Ok(v) => Ok(v),
+			Err(e) => {
+				let _ = self.conn.execute_batch(rollback);
+				Err(e)
+			},
+		}
+	}
 }
 
 fn superseded_coin_key(leaf_id: &str) -> String {
@@ -1913,5 +1931,34 @@ mod tests {
 		let s = Store::open(&path).unwrap();
 		assert_eq!(s.coin("old leaf").unwrap().unwrap().state, "live", "done once");
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// What a shared store runs whole or not at all is written whole, or
+	/// not at all when any of it fails: on its own, and within a transaction
+	/// already open, whose own writes it leaves as they are.
+	#[test]
+	fn all_or_nothing_writes_whole_or_not_at_all() {
+		let mut s = Store::open_connection(Connection::open_in_memory().unwrap()).unwrap();
+		let fail = |s: &Store, k: &str| -> Result<(), Error> {
+			s.set_meta(k, "1")?;
+			Err(Error::Store("stopped".into()))
+		};
+		assert!(s.all_or_nothing(|s| fail(s, "a")).is_err());
+		assert_eq!(s.meta("a").unwrap(), None, "nothing of it written");
+		assert!(s.conn.is_autocommit(), "no transaction left open");
+		s.all_or_nothing(|s| {
+			s.set_meta("b", "1")?;
+			s.set_meta("c", "1")
+		}).unwrap();
+		assert_eq!((s.meta("b").unwrap(), s.meta("c").unwrap()), (Some("1".into()), Some("1".into())));
+
+		// Within a transaction: its failure undoes it alone.
+		s.atomically(|s| {
+			s.set_meta("d", "1")?;
+			assert!(s.all_or_nothing(|s| fail(s, "e")).is_err());
+			s.all_or_nothing(|s| s.set_meta("f", "1"))
+		}).unwrap();
+		assert_eq!((s.meta("d").unwrap(), s.meta("e").unwrap(), s.meta("f").unwrap()), (Some("1".into()), None, Some("1".into())));
+		assert!(s.conn.is_autocommit());
 	}
 }

@@ -339,8 +339,9 @@ each `sync` whose step ran answers it under `history`. While any is left, the
 schedule holds `sync` due at once (`history_left`), so a program that sleeps
 until `next_sync_at` drains the history in a few passes, long before any
 coin's exit date. While none of it can be checked (the operator does not
-answer, or every coin left rests on a transaction out of the chain for now),
-`sync` is due a minute after the last one instead, and a wallet stopped by a
+answer, the last step of it stopped at an error, or every coin left rests on
+a transaction out of the chain for now), `sync` is due a minute after the
+last one (or after that step, when later) instead, and a wallet stopped by a
 rollback is not woken for it. A catch-up leaves those coins to the steps.
 
 A participation the server serves as under way (`pending` or `issued`), or as
@@ -2550,15 +2551,17 @@ only by the channel's leaf on the chain. Whoever brings the leaf on the chain
 starts its exit delay, and its settle needs no signature, so while the wallet
 is away the watchtower publishes the latest state over an older one, settles
 it once its delay has run, and claims the credit before the operator's credit
-window opens; each pays only the wallet's key. It follows only what is in a
+window opens (from what a claim of an older note left of it, if one was
+made); each pays only the wallet's key. It follows only what is in a
 block, and ends only on what is final. A newer state or note replaces the
 deposit, and the wallet withdraws the old one from each watchtower once the
 new one is held there. A deposit made once the leaf is in a block names the
 transaction that holds it (`trigger_txid`), so the watchtower opens it at
 once.
 
-`channel exit` runs one step a run, as far as the chain allows: the coin's
-path unrolled as any leaf's, the latest state published over whatever state
+`channel exit` runs one step a run, as far as the chain allows (a channel
+not yet read whole from the operator is read first, on from where its last
+read stopped): the coin's path unrolled as any leaf's, the latest state published over whatever state
 the coin is in, its settle once the exit delay has run from that state's
 block, the credit not folded claimed from the operator's side, and the
 wallet's outputs swept to an address of its own. Fees come from an on-chain

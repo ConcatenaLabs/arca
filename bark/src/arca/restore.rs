@@ -374,6 +374,13 @@ pub const HISTORY_WAIT_MOST: u32 = 6 * 3600;
 /// for a transaction it rests on ([`HISTORY_WAIT_MOST`]).
 pub(crate) const WAITING_SINCE: &str = "waiting_since";
 
+/// Where the wallet keeps the median time the last step of a restore's
+/// history stopped at an error (empty when the time could not be read),
+/// until a step ends without one or the history is done: the schedule is
+/// due again a little after it, not at once over and over
+/// ([`Wallet::sync_schedule`]).
+pub(crate) const HISTORY_FAILED: &str = "restore_history_failed";
+
 /// The most coins of a restore's history one step checks
 /// ([`Wallet::restore_history`]).
 pub const HISTORY_STEP: usize = 20;
@@ -3623,7 +3630,7 @@ impl Wallet {
 		if left.is_empty() {
 			// The list and its ids together, so a program stopped between the
 			// two never leaves ids with no list.
-			self.store.delete_metas(&[RESTORE_HISTORY, RESTORE_HISTORY_IDS])
+			self.store.delete_metas(&[RESTORE_HISTORY, RESTORE_HISTORY_IDS, HISTORY_FAILED])
 		} else {
 			self.store.set_metas(&[(RESTORE_HISTORY, Value::Array(left).to_string()), (RESTORE_HISTORY_IDS, Value::Array(history_ids).to_string())])
 		}
@@ -3688,11 +3695,21 @@ impl Wallet {
 	/// a dear coin waits for a slice of its own rather than end one late, and
 	/// costs a few round trips rather than a few for each new leaf, one after
 	/// another.
+	///
+	/// A step that stops at an error is marked ([`HISTORY_FAILED`]), and the
+	/// schedule waits a little before the next; one that ends without one
+	/// clears the mark.
 	pub fn restore_history_within(&mut self, budget_ms: Option<u64>) -> Result<Option<Value>, Error> {
 		// What the step asks the operator is read ahead for the step alone.
 		*self.read_ahead.borrow_mut() = Some(ReadAhead::default());
 		let out = self.history_step(budget_ms);
 		self.read_ahead.borrow_mut().take();
+		if out.is_err() {
+			let at = self.now().map(|t| t.to_consensus_u32().to_string()).unwrap_or_default();
+			let _ = self.store.set_meta(HISTORY_FAILED, &at);
+		} else if self.store.meta(HISTORY_FAILED)?.is_some() {
+			self.store.delete_meta(HISTORY_FAILED)?;
+		}
 		out
 	}
 
@@ -16810,5 +16827,45 @@ pub(crate) mod tests {
 		assert_eq!(s["history_left"], json!(1), "{}", s);
 		assert_ne!(s["why"], json!(super::super::wallet::HISTORY_DUE_NOTE), "{}", s);
 		assert_ne!(s["next_sync_at"], json!(now), "{}", s);
+	}
+
+	/// A step of a restore's history that stops at an error, the operator
+	/// not held unreachable and no coin of it waiting for its base, is
+	/// marked: the schedule is due again a minute after that step (after
+	/// the last sync, when its time could not be read), not at once over and
+	/// over. A step that ends without one clears the mark, and so does the
+	/// history done.
+	#[test]
+	fn sync_backs_off_after_a_step_of_a_restores_history_fails() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, _, _, entry) = board_fixture();
+		let now = w.now().unwrap().to_consensus_u32();
+		let last = now - 30;
+		w.store.set_meta(super::super::wallet::LAST_SYNC, &last.to_string()).unwrap();
+		w.keep_history(std::slice::from_ref(&entry)).unwrap();
+		assert!(!w.history_all_waiting().unwrap() && w.unreachable().unwrap().is_none());
+		assert_eq!(w.sync_schedule().unwrap()["due"], json!(true), "a coin to check: due at once");
+
+		// The step fails: the operator's answers do not read.
+		assert!(w.restore_history_within(Some(1_000)).is_err());
+		assert!(w.unreachable().unwrap().is_none());
+		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), Some(now.to_string()));
+		let s = w.sync_schedule().unwrap();
+		let retry = now + super::super::wallet::HISTORY_RETRY;
+		assert_eq!((&s["due"], &s["history_left"], &s["next_sync_at"]), (&json!(false), &json!(1), &json!(retry)), "{}", s);
+		assert_eq!(s["why"], json!(super::super::wallet::HISTORY_WAIT_NOTE));
+		w.store.set_meta(HISTORY_FAILED, "").unwrap();
+		assert_eq!(w.sync_schedule().unwrap()["next_sync_at"], json!(last + super::super::wallet::HISTORY_RETRY));
+
+		// A step that ends without one clears the mark.
+		w.store.delete_metas(&[RESTORE_HISTORY, RESTORE_HISTORY_IDS]).unwrap();
+		assert!(w.restore_history_within(Some(1_000)).unwrap().is_none());
+		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), None);
+		w.keep_history(std::slice::from_ref(&entry)).unwrap();
+		assert_eq!(w.sync_schedule().unwrap()["due"], json!(true));
+		// And so does the history done.
+		w.store.set_meta(HISTORY_FAILED, &now.to_string()).unwrap();
+		w.keep_history(&[]).unwrap();
+		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), None);
 	}
 }

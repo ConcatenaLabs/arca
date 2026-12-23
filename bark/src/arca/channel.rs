@@ -138,11 +138,15 @@ impl Kept {
 		self.place(s.number).is_ok_and(|i| self.states[i].0 == *s)
 	}
 
-	/// The next read of the channel goes on from state `n`, one served that
-	/// did not check: every state below it is read, those from it on not.
-	fn resume_from(&mut self, n: u64) {
+	/// Where the next read of the channel goes on from, after one that began
+	/// past `from` and read every state served up to `to`, page by page:
+	/// from `to`, or from just before `lowest`, a state served that did not
+	/// check, when that is lower; never from below `from`, which was read
+	/// before this read began.
+	fn go_on(&mut self, from: u64, to: u64, lowest: Option<u64>) {
+		let at = lowest.map_or(to, |n| to.min(n.saturating_sub(1))).max(from);
 		self.backfilled = false;
-		self.cursor = n.checked_sub(1).filter(|c| *c > 0);
+		self.cursor = (at > 0).then_some(at);
 	}
 
 	/// The latest state both sides signed, or the opening.
@@ -287,8 +291,11 @@ enum StatesRead {
 /// the latest it keeps once it is. Answers the last page served and why
 /// each state or note kept out was. An error stops the read: whether `k`
 /// took anything before it is said beside it, and `k` then goes on from
-/// where the read stopped; two states that check under one number take
-/// nothing.
+/// the end of the last page it took; two states that check under one
+/// number take nothing. A read that does not take every page, or finds a
+/// state that does not check, leaves `k` going on from the end of the
+/// pages it took, or from just before that state; never past a page it
+/// did not take, nor from before where it began.
 fn read_channel(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey, mut ask: impl FnMut(Option<u64>) -> Result<Value, Error>)
 	-> Result<(Value, Vec<String>), (Error, bool)>
 {
@@ -296,7 +303,11 @@ fn read_channel(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey,
 	// The lowest number of a state served that does not check: the next
 	// read goes on from just before it.
 	let mut lowest: Option<u64> = None;
+	// The page to ask for: past the number every state up to which is read,
+	// where the read began, then where each page taken ended. Only the
+	// pages move it, never the latest served beside them.
 	let mut after: Option<u64> = if k.backfilled { k.states.last().map(|s| s.0.number) } else { k.cursor };
+	let mut from = after.unwrap_or(0);
 	// Whether the operator serves the states a page at a time: an older one
 	// serves the latest alone, and refuses `states_after`.
 	let mut paged = false;
@@ -310,22 +321,22 @@ fn read_channel(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey,
 				k.backfilled = false;
 				k.cursor = None;
 				after = None;
+				from = 0;
 				continue;
 			},
 			Err(e) => {
 				if pages > 0 {
-					match lowest {
-						Some(n) => k.resume_from(n),
-						None if !k.backfilled => k.cursor = after,
-						None => {},
-					}
+					k.go_on(from, after.unwrap_or(0), lowest);
 				}
 				return Err((e, pages > 0));
 			},
 		};
 		let (why, low) = take_view(k, policy, operator, &page).map_err(|e| (e, false))?;
 		rejected.extend(why);
-		if let Some(n) = low {
+		// One whose number does not read, or is not past the page asked
+		// for, counts at the page's first: it says nothing of the states
+		// read before.
+		if let Some(n) = low.map(|n| n.max(after.unwrap_or(0).saturating_add(1))) {
 			lowest = Some(lowest.map_or(n, |l| l.min(n)));
 		}
 		paged |= page["states"].is_array() || page["states_next"].is_string();
@@ -338,17 +349,17 @@ fn read_channel(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey,
 			None => break (page, StatesRead::Whole),
 		}
 	};
-	match (lowest, end) {
-		// A state that does not check: read again from just before it.
-		(Some(n), _) => k.resume_from(n),
+	match end {
 		// Every state from the first read, none refused.
-		(None, StatesRead::Whole) if paged => {
+		StatesRead::Whole if paged && lowest.is_none() => {
 			k.backfilled = true;
 			k.cursor = None;
 		},
-		(None, StatesRead::CutAt(n)) if !k.backfilled => k.cursor = Some(n),
-		(None, StatesRead::Stuck) if !k.backfilled => k.cursor = None,
-		_ => {},
+		// An operator that serves its latest alone: nothing to go on from.
+		StatesRead::Whole if lowest.is_none() => {},
+		StatesRead::Whole => k.go_on(from, after.unwrap_or(0).max(k.states.last().map_or(0, |s| s.0.number)), lowest),
+		StatesRead::CutAt(n) => k.go_on(from, n, lowest),
+		StatesRead::Stuck => k.go_on(from, after.unwrap_or(0), lowest),
 	}
 	Ok((v, rejected))
 }
@@ -829,8 +840,9 @@ impl Wallet {
 	/// operator's side; and the wallet's outputs swept to an address of its
 	/// own. Fees come from an on-chain coin in the asset named or chosen.
 	///
-	/// A channel the wallet has never read from the operator (a restore that
-	/// finds its leaf on the chain already) is read first
+	/// A channel the wallet has not read whole from the operator (never read,
+	/// as a restore that finds its leaf on the chain already leaves it, or
+	/// read in part) is read first, on from where its last read stopped
 	/// ([`Self::channel_sync`]), so the exit knows every state both sides
 	/// signed and the latest note; an operator that does not answer leaves
 	/// the exit to go on with what the wallet keeps. A spend by the
@@ -839,7 +851,7 @@ impl Wallet {
 	pub fn channel_exit(&mut self, leaf_id: &str, fee_asset: Option<AssetId>) -> Result<Value, Error> {
 		let (row, policy, asset) = self.channel_coin(leaf_id)?;
 		let key = self.coin_key(&row.owner_nonce)?;
-		if self.store.channel(leaf_id)?.is_none() {
+		if self.store.channel(leaf_id)?.is_none() || !self.kept(leaf_id)?.backfilled {
 			let _ = self.channel_sync(leaf_id);
 		}
 		let k = self.kept(leaf_id)?;
@@ -1305,6 +1317,91 @@ mod tests {
 		read(&mut k, &mut old).unwrap();
 		assert_eq!(old.asked, vec![Some(4), None], "refused past its latest, asked again from the first");
 		assert_eq!((k.backfilled, k.cursor), (false, None));
+	}
+
+	/// The latest state served beside each page moves nothing of where the
+	/// next read goes on: one that does not check, or one taken, with a
+	/// page after it not taken, leaves the next read going on from the end
+	/// of the pages taken, so no state between them is skipped.
+	#[test]
+	fn a_channel_read_goes_on_from_the_pages_it_took_not_from_the_latest() {
+		// The latest, 1,200, does not check, and the second page fails.
+		let mut srv = served(1_200, 500);
+		srv.bad = Some(1_200);
+		srv.fail_at = Some(1);
+		let mut k = kept(0);
+		let (_, took) = read(&mut k, &mut srv).unwrap_err();
+		assert!(took);
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (500, false, Some(500)), "from the end of the first page, not from 1,199");
+		(srv.bad, srv.fail_at) = (None, None);
+		srv.asked.clear();
+		read(&mut k, &mut srv).unwrap();
+		assert_eq!(srv.asked, vec![Some(500), Some(1_000)], "every page past the first");
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (1_200, true, None));
+		assert!(k.states.windows(2).all(|w| w[0].0.number + 1 == w[1].0.number), "none skipped");
+
+		// Backfilled, a read past its latest takes the latest served beside
+		// its first page, and its second fails: it goes on from the end of
+		// that page, not from the latest.
+		let mut s = *srv.states.last().unwrap();
+		for _ in 0..1_000 {
+			s = s.pay(100, 0).unwrap();
+			srv.states.push(s);
+		}
+		srv.fail_at = Some(1);
+		srv.asked.clear();
+		read(&mut k, &mut srv).unwrap_err();
+		assert_eq!(srv.asked, vec![Some(1_200), Some(1_700)]);
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (1_701, false, Some(1_700)));
+		srv.fail_at = None;
+		srv.asked.clear();
+		read(&mut k, &mut srv).unwrap();
+		assert_eq!(srv.asked, vec![Some(1_700)]);
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (2_200, true, None));
+		assert!(k.states.windows(2).all(|w| w[0].0.number + 1 == w[1].0.number), "none skipped");
+	}
+
+	/// A backfilled channel whose read past its latest is served a state
+	/// that does not check, of a low number or of one that does not read,
+	/// in a page or as the latest, goes on from its latest still, never
+	/// from the first; once the operator serves what checks, it is
+	/// backfilled again.
+	#[test]
+	fn a_backfilled_channel_never_reads_again_from_below_its_latest() {
+		let mut srv = served(50, 500);
+		let mut k = kept(0);
+		read(&mut k, &mut srv).unwrap();
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (50, true, None));
+		let (policy, op) = (srv.policy, srv.operator.x_only_public_key().0);
+		let first = srv.states[0];
+		// Another state 1, without the operator's signature.
+		let mut forged = srv.signed(&State { number: 1, owner: first.owner - 1, operator: first.operator + 1, folded: 0 });
+		forged["operator_sig"] = forged["owner_sig"].clone();
+		let mut unread = srv.signed(&first);
+		unread["state"]["number"] = json!("zz");
+		let latest = srv.signed(srv.states.last().unwrap());
+		let in_page = |bad: &Value| {
+			let mut v = latest.clone();
+			v["states"] = json!([bad]);
+			v
+		};
+		for answer in [in_page(&forged), in_page(&unread), unread.clone()] {
+			let mut asked = vec![];
+			let (_, rejected) = read_channel(&mut k, &policy, &op, |after| {
+				asked.push(after);
+				Ok(answer.clone())
+			}).unwrap();
+			assert_eq!((asked, rejected.len()), (vec![Some(50)], 1), "{}", answer);
+			assert_eq!((k.states.len(), k.backfilled, k.cursor), (50, false, Some(50)), "{}", answer);
+		}
+
+		// Mended, with a state more: read past 50, and backfilled again.
+		let s = srv.states.last().unwrap().pay(100, 0).unwrap();
+		srv.states.push(s);
+		srv.asked.clear();
+		read(&mut k, &mut srv).unwrap();
+		assert_eq!(srv.asked, vec![Some(50)]);
+		assert_eq!((k.states.len(), k.backfilled, k.cursor), (51, true, None));
 	}
 
 	#[test]

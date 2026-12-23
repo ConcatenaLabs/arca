@@ -493,10 +493,11 @@ pub(crate) const HISTORY_DUE_NOTE: &str = "coins of a restore's history are left
 /// Why the schedule waits a little while a restore's history is left that
 /// no sync can check now.
 pub(crate) const HISTORY_WAIT_NOTE: &str = "coins of a restore's history are left to check (history_left), and none can be \
-	checked now (the operator does not answer, or every one rests on a transaction out of the chain for now): sync is due again \
-	in a minute, until they can";
+	checked now (the operator does not answer, the last check of them stopped at an error, or every one rests on a transaction out \
+	of the chain for now): sync is due again in a minute, until they can";
 
-/// How long after a sync the schedule is due again while a restore's
+/// How long after a sync (or the check of a restore's history that stopped
+/// at an error, when later) the schedule is due again while a restore's
 /// history is left that no sync can check now (seconds).
 pub(crate) const HISTORY_RETRY: u32 = 60;
 
@@ -2759,16 +2760,19 @@ impl Wallet {
 		// its step has checked it, and each sync checks a slice of it
 		// ([`super::restore::HISTORY_STEP`]), so a client that sleeps until
 		// a date drains it promptly, never past any coin's exit date. One no
-		// sync can check now (the operator unreachable, or every coin of it
-		// waiting for its base to come back to the chain) is due again a
-		// minute after the last sync, not at once over and over; a wallet
-		// stopped by a rollback is not woken for it.
+		// sync can check now (the operator unreachable, its last step stopped
+		// at an error, or every coin of it waiting for its base to come back
+		// to the chain) is due again a minute after the last sync, or after
+		// that step when later, not at once over and over; a wallet stopped
+		// by a rollback is not woken for it.
 		let history = self.history_left()?;
 		if history > 0 {
 			out["history_left"] = json!(history);
 			if !stopped {
-				if self.unreachable()?.is_some() || self.history_all_waiting()? {
-					let retry = base.saturating_add(HISTORY_RETRY);
+				let failed = self.store.meta(super::restore::HISTORY_FAILED)?;
+				if self.unreachable()?.is_some() || failed.is_some() || self.history_all_waiting()? {
+					let from = failed.and_then(|t| t.parse::<u32>().ok()).filter(|t| *t <= now).map_or(base, |t| t.max(base));
+					let retry = from.saturating_add(HISTORY_RETRY);
 					next = Some(next.map_or(retry, |n| n.min(retry)));
 					if out.get("why").is_none() {
 						out["why"] = json!(HISTORY_WAIT_NOTE);

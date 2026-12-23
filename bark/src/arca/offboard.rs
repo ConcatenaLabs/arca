@@ -1851,6 +1851,8 @@ mod test {
 		withdraw_answer: Mutex<Option<Value>>,
 		/// The leaf ids `channel_state` was asked for, in order.
 		channel_states_asked: Mutex<Vec<String>>,
+		/// The `states_after` of each `channel_state` request, in order.
+		channel_states_after: Mutex<Vec<Option<String>>>,
 	}
 
 	fn mock_info(genesis: BlockHash, asset: AssetId, op: elements::secp256k1_zkp::XOnlyPublicKey) -> Value {
@@ -1930,6 +1932,7 @@ mod test {
 						state.channel_state_calls.fetch_add(1, Ordering::SeqCst);
 						let leaf_id = req["leaf_id"].as_str().unwrap_or("");
 						state.channel_states_asked.lock().unwrap().push(leaf_id.to_string());
+						state.channel_states_after.lock().unwrap().push(req["states_after"].as_str().map(str::to_string));
 						state.channel_states.lock().unwrap().get(leaf_id).cloned()
 							.unwrap_or_else(|| (404, json!({"code": "unknown_leaf", "message": format!("unknown {}", leaf_id)})))
 					},
@@ -4590,11 +4593,20 @@ mod test {
 		let _ = std::fs::remove_dir_all(dir);
 	}
 
+	/// A state of `ch` as the operator serves it in a page of its states,
+	/// signed by its owner and by `op_key`.
+	fn served_state(ch: &BuiltChannel, op_key: &Keypair, st: &State) -> Value {
+		let d = ch.policy.state_message(st).unwrap().digest;
+		json!({"state": {"number": st.number.to_string(), "owner": st.owner.to_string(), "operator": st.operator.to_string(),
+			"folded": st.folded.to_string()}, "owner_sig": hex(sign_digest(&ch.owner_key, &d, &[1; 32]).as_ref()),
+			"operator_sig": hex(sign_digest(op_key, &d, &[2; 32]).as_ref())})
+	}
+
 	/// The exit of a channel the wallet has never read from the operator (a
 	/// restore that finds its leaf on the chain already takes it home at
 	/// once) reads it first, so the exit knows every state both sides signed
-	/// and the latest note, not the opening alone; once kept, the exit does
-	/// not read it again.
+	/// and the latest note, not the opening alone; once read whole, the exit
+	/// does not read it again.
 	#[test]
 	fn a_channels_exit_reads_a_channel_never_read_before_it() {
 		let _serial = super::super::chain::gap_serial();
@@ -4606,19 +4618,63 @@ mod test {
 		let genesis = genesis_block().header.block_hash();
 		let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 61, 2_000_000, 1_500_000, TEST_NOW + 20 * 86_400, "exiting");
 		let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
-		let s2 = ch.policy.opening().pay(1_000, 0).unwrap().pay(2_000, 0).unwrap();
+		let s1 = ch.policy.opening().pay(1_000, 0).unwrap();
+		let s2 = s1.pay(2_000, 0).unwrap();
+		let mut reply = channel_state_reply(&ch, &op_key, Some(s2), 3_000, false);
+		reply.1["states"] = json!([served_state(&ch, &op_key, &s1), served_state(&ch, &op_key, &s2)]);
 		let mut cs = HashMap::new();
-		cs.insert(ch.leaf_id.clone(), channel_state_reply(&ch, &op_key, Some(s2), 3_000, false));
+		cs.insert(ch.leaf_id.clone(), reply);
 		let state = Arc::new(MockServerState { channel_states: Mutex::new(cs), ..Default::default() });
 		let server = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, state.clone());
 		let (dir, mut w) = open_test_wallet("exit-reads-channel", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
 		assert!(w.store.channel(&ch.leaf_id).unwrap().is_none());
 		let _ = w.channel_exit(&ch.leaf_id, None);
 		let kept: Value = serde_json::from_str(&w.store.channel(&ch.leaf_id).unwrap().expect("read before the exit went on")).unwrap();
-		assert_eq!((&kept["states"][0]["state"]["number"], &kept["credit"]), (&json!("2"), &json!("3000")), "{}", kept);
-		assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 1);
+		assert_eq!((&kept["states"][1]["state"]["number"], &kept["credit"], &kept["backfilled"]), (&json!("2"), &json!("3000"), &json!(true)),
+			"{}", kept);
+		assert_eq!(*state.channel_states_after.lock().unwrap(), vec![None], "from the first state");
 		let _ = w.channel_exit(&ch.leaf_id, None);
-		assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 1, "kept: not read again for the exit");
+		assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 1, "read whole: not read again for the exit");
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// The exit of a channel whose read from the operator stopped short of
+	/// its later states (a read cut short, or one that found a state that did
+	/// not check) reads it on from where it stopped before it goes on, so the
+	/// exit knows the states past that and the latest note; once read whole,
+	/// the exit does not read it again.
+	#[test]
+	fn a_channels_exit_reads_on_a_channel_read_in_part() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 62, 2_000_000, 1_500_000, TEST_NOW + 20 * 86_400, "exiting");
+		let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+		let s1 = ch.policy.opening().pay(1_000, 0).unwrap();
+		let s2 = s1.pay(2_000, 0).unwrap();
+		// What the operator serves past state 1.
+		let mut reply = channel_state_reply(&ch, &op_key, Some(s2), 3_000, false);
+		reply.1["states"] = json!([served_state(&ch, &op_key, &s2)]);
+		let mut cs = HashMap::new();
+		cs.insert(ch.leaf_id.clone(), reply);
+		let state = Arc::new(MockServerState { channel_states: Mutex::new(cs), ..Default::default() });
+		let server = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, state.clone());
+		let (dir, mut w) = open_test_wallet("exit-reads-on-channel", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+		// Read as far as state 1, to go on past it.
+		w.store.put_channel(&ch.leaf_id, &json!({"states": [served_state(&ch, &op_key, &s1)], "credit": "0", "credit_sig": null,
+			"pending": null, "refused": [], "backfilled": false, "cursor": "1"}).to_string()).unwrap();
+		let _ = w.channel_exit(&ch.leaf_id, None);
+		assert_eq!(*state.channel_states_after.lock().unwrap(), vec![Some("1".to_string())], "on from where it stopped");
+		let kept: Value = serde_json::from_str(&w.store.channel(&ch.leaf_id).unwrap().unwrap()).unwrap();
+		let numbers: Vec<&Value> = kept["states"].as_array().unwrap().iter().map(|s| &s["state"]["number"]).collect();
+		assert_eq!(numbers, vec![&json!("1"), &json!("2")], "{}", kept);
+		assert_eq!((&kept["credit"], &kept["backfilled"]), (&json!("3000"), &json!(true)), "{}", kept);
+		let _ = w.channel_exit(&ch.leaf_id, None);
+		assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 1, "read whole: not read again for the exit");
 		let _ = std::fs::remove_dir_all(dir);
 	}
 
@@ -4684,6 +4740,52 @@ mod test {
 			}
 			let _ = std::fs::remove_dir_all(dir);
 		}
+	}
+
+	/// A withdrawal the operator voids writes how its coins come back whole
+	/// or not at all: one whose record fails part way leaves the coin given
+	/// up, the participation pending and its mark of a refused round, as
+	/// before it; asked again, the coin comes back live and the rest goes.
+	#[test]
+	fn a_withdrawal_writes_its_coins_back_whole_or_not_at_all() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[0x6c; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[0x6c; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let (mut row, batch) = make_plain_leaf(&keys, op, genesis, asset, 0x6c, VALUE, TEST_NOW + 25 * 86_400);
+		row.state = "given".into();
+		let (node, _) = mock_offboard_node(vec![batch], vec![], asset);
+		let pid = hex(&[0xab; 32]);
+		let server = Arc::new(MockServerState::default());
+		*server.withdraw_answer.lock().unwrap() = Some(json!({"participation_id": pid, "state": "void",
+			"inputs": [{"leaf_id": row.leaf_id, "returned": true}]}));
+		let url = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, server.clone());
+		let (dir, w) = open_test_wallet("withdraw-whole", &url, &node, genesis, op, Some(100_000), std::slice::from_ref(&row));
+		w.store.put_participation(&pid, &json!({"inputs": [{"leaf_id": row.leaf_id}]}).to_string(), &json!([row.leaf_id]).to_string(), "[]")
+			.unwrap();
+		w.store.set_participation(&pid, "pending", None, None).unwrap();
+		let mark = super::super::round::round_refused_key(&pid);
+		w.store.set_meta(&mark, &hex(&[0x97; 32])).unwrap();
+
+		// The participation's own state, written last, fails.
+		w.store.conn_for_tests().execute_batch("CREATE TEMP TRIGGER stop_at_void BEFORE UPDATE OF state ON participation \
+			WHEN NEW.state = 'void' BEGIN SELECT RAISE(ABORT, 'stopped'); END;").unwrap();
+		let e = w.withdraw_participation(&pid).unwrap_err();
+		assert!(matches!(e, Error::Store(_)), "{:?}", e);
+		assert_eq!(w.store.coin(&row.leaf_id).unwrap().unwrap().state, "given", "the coin not live beside a pending participation");
+		assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("pending"));
+		assert!(w.store.meta(&mark).unwrap().is_some());
+
+		w.store.conn_for_tests().execute_batch("DROP TRIGGER stop_at_void").unwrap();
+		let out = w.withdraw_participation(&pid).unwrap();
+		assert_eq!((&out["state"], &out["live_again"]), (&json!("void"), &json!([row.leaf_id])), "{}", out);
+		assert_eq!(w.store.coin(&row.leaf_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("void"));
+		assert!(w.store.meta(&mark).unwrap().is_none());
+		let _ = std::fs::remove_dir_all(dir);
 	}
 
 	/// A participation a restore keeps withdrawn that wanted an offboard

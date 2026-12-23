@@ -1280,7 +1280,17 @@ impl Wallet {
 							continue;
 						},
 					};
-					let (sealed, id) = self.seal_channel(&row, &policy, &record, &bases, &part)?;
+					// One that cannot be sealed (too large for a watchtower to
+					// take) is said, and the others go on; the deposit it
+					// replaces stays where it is held.
+					let (sealed, id) = match self.seal_channel(&row, &policy, &record, &bases, &part) {
+						Ok(s) => s,
+						Err(e @ Error::Store(_)) => return Err(e),
+						Err(e) => {
+							out.push(json!({"leaf_id": row.leaf_id, "channel": made.0, "error": e.to_string()}));
+							continue;
+						},
+					};
 					let body = json!({"genesis_hash": self.genesis.genesis_hash().to_string(), "sealed": sealed, "made_of": made_of})
 						.to_string();
 					self.store.put_deposit(&key, &hex(&id), &body)?;
@@ -2285,17 +2295,18 @@ impl Wallet {
 	/// the latest is answered by the latest, both signatures in hand, within
 	/// the exit delay that runs from its block; once the delay has run on the
 	/// latest, its settle, which needs no signature; once settled, the credit
-	/// the note gives claimed from the operator's side, before the credit
-	/// window opens that side to the operator. Each of them pays only the
-	/// owner's key or the channel's own outputs, and the watchtower's coins
-	/// pay their fees within its ceilings. A state the deposit does not name,
-	/// or a spend by the collaborative path (a forfeit), is left to its
-	/// owner and the operator, and said.
+	/// the note gives claimed from the operator's side (from what an earlier
+	/// claim left of it, if one did), before the credit window opens that
+	/// side to the operator. Each of them pays only the owner's key or the
+	/// channel's own outputs, and the watchtower's coins pay their fees
+	/// within its ceilings. A state the deposit does not name, or a spend by
+	/// the collaborative path (a forfeit), is left to its owner and the
+	/// operator, and said.
 	///
 	/// Only what is in a block is followed: a spend in the mempool may be
 	/// replaced, so nothing is built on it and nothing ends by it; the pass
 	/// waits for its block. And the deposit ends only on what is final: a
-	/// collaborative spend, or the settle and the claim of the credit (or
+	/// collaborative spend, or the settle and each claim of the credit (or
 	/// whatever else spent the credit output), each anchored past undoing.
 	/// Until then the deposit stays `brought`, and each pass looks again.
 	fn tower_channel_one(&mut self, row: &super::store::TowerRow, ch: &Value, fees: &mut PassFees) -> Result<Option<Value>, Error> {
@@ -2371,31 +2382,53 @@ impl Wallet {
 			return self.channel_step(row, built, &payer, fees, before, format!("the settle of state {}", state.number));
 		};
 		// The settle is in a block. The credit not folded, claimed from the
-		// operator's side: from the settle's own credit output, once.
+		// operator's side: from the settle's credit output, or from what is
+		// left of it. A claim pays its share at the output of its own index
+		// and returns the rest to the same script at the next, so the credit
+		// is followed through each claim in a block to the output that holds
+		// it now, and the note claimed against that.
 		if let Some((credit, note)) = c.note.filter(|(cr, _)| *cr > settled.folded) {
 			let credit_spk = policy.credit_taproot(&settled).script_pubkey();
 			if let Some(j) = settle.output.iter().position(|o| o.script_pubkey == credit_spk) {
-				let op = OutPoint::new(settle.txid(), j as u32);
-				if self.chain.unspent(&op)? {
-					let value_in = settle.output[j].value.explicit().unwrap_or(0);
-					if policy.claim_amounts(&settled, credit, value_in).is_ok() {
-						let built = self.with_fee(&mut payer, &|f| policy.claim_tx(op, coin.asset, &settled, value_in, credit, &note, f)
-							.map_err(|e| Error::Refused(e.to_string())));
-						return self.channel_step(row, built, &payer, fees, before, format!("the claim of the credit of {} from state {}", credit,
-							settled.number));
+				let mut op = OutPoint::new(settle.txid(), j as u32);
+				let mut value_in = settle.output[j].value.explicit().unwrap_or(0);
+				let mut spenders = vec![];
+				let open = loop {
+					if self.chain.unspent(&op)? {
+						break true;
 					}
-				} else {
-					// Claimed (by the watchtower, its owner, or the operator
-					// once the window ran): ended only once that is final.
-					let by = self.chain.spender(&op, from_height)?;
-					let final_by = match &by {
-						Some((t, Some(_))) => self.chain.finality(&t.txid())?.is_final(),
-						_ => false,
+					let Some((tx, height)) = self.chain.spender(&op, from_height)? else {
+						return self.channel_said(row, "brought", format!("the credit output {} of the settle of state {} is spent by a \
+							transaction the watchtower cannot find yet", op, settled.number), vec![]);
 					};
-					if !final_by {
+					if height.is_none() {
 						return self.channel_said(row, "brought", format!("the credit output {} of the settle of state {} is spent by {}, \
-							not final yet: watched until it is", op, settled.number, by.map_or("a transaction the watchtower cannot find yet"
-							.to_string(), |(t, _)| t.txid().to_string())), vec![]);
+							which is in no block yet: the watchtower waits for its block", op, settled.number, tx.txid()), vec![]);
+					}
+					let i = tx.input.iter().position(|x| x.previous_output == op).expect("it spends the output");
+					spenders.push(tx.txid());
+					match tx.output.get(i + 1).filter(|o| o.script_pubkey == credit_spk) {
+						Some(rest) => {
+							value_in = rest.value.explicit().unwrap_or(0);
+							op = OutPoint::new(tx.txid(), (i + 1) as u32);
+						},
+						None => break false,
+					}
+				};
+				// Claimed at once, whether or not the claims before are final
+				// yet: the window runs from the settle.
+				if open && policy.claim_amounts(&settled, credit, value_in).is_ok() {
+					let built = self.with_fee(&mut payer, &|f| policy.claim_tx(op, coin.asset, &settled, value_in, credit, &note, f)
+						.map_err(|e| Error::Refused(e.to_string())));
+					return self.channel_step(row, built, &payer, fees, before, format!("the claim of the credit of {} from state {}", credit,
+						settled.number));
+				}
+				// Claimed (by the watchtower, its owner, or the operator once
+				// the window ran): ended only once each spend of it is final.
+				for t in &spenders {
+					if !self.chain.finality(t)?.is_final() {
+						return self.channel_said(row, "brought", format!("the credit of the settle of state {} is spent by {}, not final \
+							yet: watched until it is", settled.number, t), vec![]);
 					}
 				}
 			}
@@ -4464,6 +4497,12 @@ pub(crate) mod tests {
 	}
 
 	fn channel_fixture(genesis: elements::BlockHash) -> ChannelFixture {
+		channel_fixture_of(genesis, [0x31; 32], 0)
+	}
+
+	/// [`channel_fixture`], its leaf under owner nonce `nonce`, and its round
+	/// carrying an output of `pad` bytes more when `pad` is not 0.
+	fn channel_fixture_of(genesis: elements::BlockHash, nonce: [u8; 32], pad: usize) -> ChannelFixture {
 		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
 		use elements::confidential;
 		use elements::secp256k1_zkp::{Keypair, Secp256k1};
@@ -4471,7 +4510,6 @@ pub(crate) mod tests {
 		let operator = Keypair::from_seckey_slice(&secp, &[201; 32]).unwrap();
 		let op = operator.x_only_public_key().0;
 		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
-		let nonce = [0x31; 32];
 		let owner_kp = keys.leaf(&nonce).unwrap();
 		let owner = owner_kp.x_only_public_key().0;
 		let chain = Chain::new(genesis);
@@ -4512,7 +4550,7 @@ pub(crate) mod tests {
 			reserve: ReserveRule::Fixed { node: 1, entry: 1 }, min_leaf: 1000 };
 		let tree = Tree::build(params, &leaves).unwrap();
 		let leaf_record = tree.record(0);
-		let round = Transaction {
+		let mut round = Transaction {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
 			input: vec![issuance_in],
@@ -4527,6 +4565,9 @@ pub(crate) mod tests {
 				},
 			],
 		};
+		if pad > 0 {
+			round.output.push(arca_covenant::ExplicitOutput::new(asset, 1, Script::from(vec![0x6a; pad])).txout());
+		}
 		let valid_leaf = leaf_record.validate(&round, &WalletPolicy::new(chain, op, now), &owner, &nonce).unwrap();
 		let auth_t = MedianTime::from_consensus(expiry - DEPOSIT_LEAD).unwrap();
 		let auths = NewValid::Tree(valid_leaf.clone()).sign_auths(&owner_kp, auth_t);
@@ -5133,6 +5174,82 @@ pub(crate) mod tests {
 		assert_eq!(line, Value::Null, "an ended deposit is not looked at again");
 	}
 
+	/// A credit output a claim of an older note spent in part is followed to
+	/// the rest that claim returned to its script: the watchtower claims what
+	/// its own note gives past the older one from there, at once, the older
+	/// claim in a block not final yet; and the deposit ends only once each
+	/// claim is final. A claim in the mempool is waited for.
+	#[test]
+	fn a_watchtower_claims_the_credit_a_partial_claim_left() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[8; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let url = moved_node(moved.clone());
+		let genesis = moved.lock().unwrap().genesis();
+		let f = channel_fixture(genesis);
+		let mut t = tower_wallet(&url, genesis, f.operator.x_only_public_key().0);
+		let leaf_at = channel_on_chain(&f, &moved, &t);
+		let states = signed_states(&f, 3);
+		let id = hold_channel(&t, &url, &f, &states, 5_000);
+		let s3 = states[2].0;
+		let delay = f.policy.exit_delay.seconds() as u32;
+		let credit_spk = f.policy.credit_taproot(&s3).script_pubkey();
+
+		// State 3 published and settled; a claim of a note of 2,000 takes
+		// part of its credit and returns the rest to the credit's script.
+		let upd = update_of(&f, leaf_at, &f.policy.opening(), &s3, 0x74);
+		let settle = f.policy.settle_tx(OutPoint::new(upd.txid(), 0), asset, &s3, &foreign_fee(0x75)).unwrap().tx;
+		let j = settle.output.iter().position(|o| o.script_pubkey == credit_spk).unwrap();
+		let value = settle.output[j].value.explicit().unwrap();
+		let older = sign(&f.operator, &f.policy.note_message(2_000).unwrap().digest);
+		let claim1 = f.policy.claim_tx(OutPoint::new(settle.txid(), j as u32), asset, &s3, value, 2_000, &older, &foreign_fee(0x76))
+			.unwrap().tx;
+		assert_eq!((&claim1.output[1].script_pubkey, claim1.output[1].value.explicit()), (&credit_spk, Some(value - 2_000)));
+		{
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine(vec![upd], t0 + 600, true);
+			m.mine(vec![settle], t0 + 1_200 + delay, true);
+			m.mempool.push(claim1.clone());
+		}
+		let (_, row) = pass_on(&mut t, &id);
+		assert_eq!(row.state, "brought");
+		assert!(row.note.contains("in no block yet"), "{}", row.note);
+		assert!(moved.lock().unwrap().sent.is_empty(), "nothing built on a claim in the mempool");
+
+		// In a block not final: the rest it left claimed at once.
+		{
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine_mempool(t0 + 600, false);
+		}
+		let (_, row) = pass_on(&mut t, &id);
+		let sent = moved.lock().unwrap().sent.clone();
+		assert_eq!((row.state.as_str(), sent.len()), ("brought", 1), "{}", row.note);
+		assert!(row.note.contains("the claim of the credit of 5000 from state 3"), "{}", row.note);
+		let claim2 = &sent[0];
+		assert_eq!(claim2.input[0].previous_output, OutPoint::new(claim1.txid(), 1), "from the rest the older claim left");
+		assert_eq!(claim2.output[0].script_pubkey, arca_covenant::channel::owner_script_pubkey(&f.policy.owner));
+		assert_eq!(claim2.output[0].value.explicit(), Some(3_000), "the note's 5,000 less the 2,000 claimed before");
+		assert_eq!((&claim2.output[1].script_pubkey, claim2.output[1].value.explicit()), (&credit_spk, Some(value - 5_000)));
+
+		// Both in blocks not final: watched, nothing more claimed.
+		let h = {
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine_mempool(t0 + 600, false)
+		};
+		let (_, row) = pass_on(&mut t, &id);
+		assert_eq!(row.state, "brought", "{}", row.note);
+		assert!(row.note.contains("not final yet"), "{}", row.note);
+		assert_eq!(moved.lock().unwrap().sent.len(), 1);
+		// Final: the deposit ends.
+		moved.lock().unwrap().blocks[h as usize].2 = true;
+		let (_, row) = pass_on(&mut t, &id);
+		assert_eq!(row.state, "ended", "{}", row.note);
+		assert_eq!(moved.lock().unwrap().sent.len(), 1);
+	}
+
 	/// A spend in the mempool is waited for: an older state there is not
 	/// answered (nothing is built on it, nothing charged), and a spend by the
 	/// collaborative path there, which may yet be replaced, ends nothing. In
@@ -5321,6 +5438,53 @@ pub(crate) mod tests {
 		let out = h.progress_channel_deposits(named).unwrap();
 		assert_eq!(log.lock().unwrap().withdrawals.len(), 3, "{:?}", out);
 		assert!(h.store.deposit(&key).unwrap().is_none());
+	}
+
+	/// A channel whose deposit cannot be sealed (its round too large for a
+	/// watchtower to take, even beside its latest state alone) is said, and
+	/// holds up no other: the channel beside it is deposited, and the
+	/// deposit that one replaced is withdrawn.
+	#[test]
+	fn a_channel_deposit_that_cannot_be_sealed_holds_up_no_other() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[8; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let url = moved_node(moved.clone());
+		let genesis = moved.lock().unwrap().genesis();
+		let f = channel_fixture(genesis);
+		let g = channel_fixture_of(genesis, [0x32; 32], 300_000);
+		let states = signed_states(&f, 3);
+		let mut h = channel_holder(&url, genesis, &f, &kept_channel(&f, &states, 5_000));
+		// The second channel, its round too large.
+		h.store.put_nonce(&g.row.owner_nonce, &g.owner.x_only_public_key().0.serialize(), "leaf").unwrap();
+		h.store.use_nonce(&g.row.owner_nonce, &g.row.leaf_id).unwrap();
+		h.store.put_coin(&g.row).unwrap();
+		h.store.put_channel(&g.row.leaf_id, &kept_channel(&g, &signed_states(&g, 3), 5_000)).unwrap();
+		for r in [&f.round, &g.round] {
+			h.store.put_tx(&r.txid().to_string(), &elements::encode::serialize(r), "round").unwrap();
+		}
+		let (tower, log) = mock_channel_tower(genesis, f.operator.x_only_public_key().0);
+		log.lock().unwrap().take = true;
+		let named = std::slice::from_ref(&tower);
+		// The first channel's deposit of state 2, held by the watchtower.
+		let key = format!("{}{}", CHANNEL_KEY, f.row.leaf_id);
+		let older = channel_holder(&url, genesis, &f, &kept_channel(&f, &states[..2], 5_000)).channel_deposit_part(&f.row).unwrap().unwrap().1;
+		let (sealed, old_id) = h.seal_channel(&f.row, &f.policy, &f.record, std::slice::from_ref(&f.round), &older).unwrap();
+		h.store.put_deposit(&key, &hex(&old_id), &json!({"genesis_hash": genesis.to_string(), "sealed": sealed, "made_of": ["2", "5000"]})
+			.to_string()).unwrap();
+		h.store.put_deposit_sent(&key, &tower).unwrap();
+
+		let out = h.progress_channel_deposits(named).unwrap();
+		let said = out.iter().find(|l| l["leaf_id"] == json!(g.row.leaf_id)).expect("the channel not sealed is said");
+		assert_eq!(said["channel"], json!(3), "{}", said);
+		assert!(said["error"].as_str().unwrap().contains("with its latest state alone"), "{}", said);
+		assert!(out.iter().any(|l| l["leaf_id"] == json!(f.row.leaf_id) && l["deposited"].is_string()), "{:?}", out);
+		assert!(out.iter().any(|l| l["withdrawn"] == json!(hex(&old_id))), "{:?}", out);
+		{
+			let l = log.lock().unwrap();
+			assert_eq!((l.deposits.len(), l.withdrawals.len()), (1, 1), "{:?}", out);
+		}
+		assert!(h.store.deposit(&format!("{}{}", CHANNEL_KEY, g.row.leaf_id)).unwrap().is_none(), "nothing kept of it");
 	}
 
 	/// A watchtower whose info does not answer is passed over for a channel's
