@@ -432,7 +432,7 @@ async fn finish_unsigned_completes_an_interrupted_channel_update() {
 	// While unsigned, the receiving channel cannot fold/update either.
 	let d1 = d.policy.opening();
 	let busy = update(&r, d, &d1, None);
-	assert_eq!(busy.refusal().0, "channel_busy", "{}", busy.json);
+	assert_eq!(busy.refusal().0, "conflict", "{}", busy.json);
 
 	// The recovery pass completes both the payer's state and the receiver's note.
 	let done = r.server.channels.finish_unsigned().await.unwrap();
