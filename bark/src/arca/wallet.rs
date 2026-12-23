@@ -3549,7 +3549,11 @@ impl Wallet {
 			*at = web_time::Instant::now();
 		};
 		let mut at = phase;
-		let mut changes = self.plan_rounds_gone()?;
+		// A restored plan whose first coin the wallet holds now is checked
+		// against it first, whether or not the operator answers: one the
+		// wallet did not make names that coin no more.
+		let mut changes = self.check_restored_plans()?;
+		changes.extend(self.plan_rounds_gone()?);
 		let revived: Vec<String> = self.lost_boards_credited()?.into_iter().map(|c| c.leaf_id).collect();
 		let mut checked = self.store.coins_in_states(&["pending", "live"])?;
 		let swap_held = self.accepted_swap_coins()?;

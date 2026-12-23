@@ -27,13 +27,17 @@
 //!
 //! A wallet restored from its mnemonic keeps a plan the operator serves only
 //! once it checks the wallet made it ([`Wallet::check_restored_plan`]): the
-//! id served is the id of the coin and steps served, and while the wallet
-//! holds that coin, its asset and value are the plan's and the plan's
-//! attestation is the signature of the coin's own key (the key the mnemonic
-//! derives from the coin's owner nonce) over that id. A coin it does not hold
-//! yet is checked so before its plan gives it up. So an operator that
-//! grafts a real step of another plan onto a coin of the wallet's makes
-//! the wallet mark nothing spent.
+//! plan holds 1 to [`MAX_STEPS`] well-formed steps from its coin's value
+//! ([`check_steps`]), the id served is the id of the coin and steps served,
+//! and while the wallet holds that coin, its asset and value are the plan's
+//! and the plan's attestation is the signature of the coin's own key (the key
+//! the mnemonic derives from the coin's owner nonce) over that id. A coin it
+//! does not hold yet is checked so as soon as it does, before the operator is
+//! asked anything ([`Wallet::check_restored_plans`]), and before its plan
+//! gives it up; until then the plan names it neither planned nor current, and
+//! it is the wallet's as any coin. So an operator that grafts a real step of
+//! another plan onto a coin of the wallet's makes the wallet mark nothing
+//! spent, and holds none of its coins back.
 //!
 //! A coin a plan names is paid out of round by no wallet: its refund halves
 //! are valid while its script is unspent, and with one the operator alone
@@ -58,7 +62,7 @@ use elements::hashes::{sha256, Hash, HashEngine};
 use elements::{AssetId, Script, Txid};
 use serde_json::{json, Value};
 
-use arca_covenant::plan::{key_proof_digest, plan_id, Plan, PlanStep, MAX_STEPS};
+use arca_covenant::plan::{check_steps, key_proof_digest, plan_id, Plan, PlanStep, MAX_STEPS};
 use arca_covenant::sign::verify_digest;
 use arca_covenant::{CoinRecord, LeafId, MedianTime, RelativeTime, WalletPolicy};
 use elements::secp256k1_zkp::schnorr::Signature;
@@ -217,10 +221,17 @@ impl Wallet {
 	/// Every coin a plan names (the coin it starts from, and each leaf a step
 	/// made), whatever the plan's state: each carries refund halves the
 	/// wallet signed, valid while its script is unspent.
+	///
+	/// A restored plan not yet checked against the coin it starts from
+	/// ([`Self::unchecked`]) names only the leaves of the steps the wallet
+	/// took up: the operator served it, and until the wallet has checked it
+	/// made the plan from that coin, the coin is the wallet's as any other.
 	pub(crate) fn planned_coins(&self) -> Result<HashSet<String>, Error> {
 		let mut out = HashSet::new();
 		for (_, coin, body, _, _) in self.plan_rows()? {
-			out.insert(coin);
+			if !Self::unchecked(&body) {
+				out.insert(coin);
+			}
 			for s in body["steps"].as_array().into_iter().flatten() {
 				if let Some(l) = s["leaf_id"].as_str() {
 					out.insert(l.to_string());
@@ -242,7 +253,7 @@ impl Wallet {
 		let mut current: HashSet<String> = HashSet::new();
 		for (_, coin, body, state, _) in self.plan_rows()? {
 			if state == "open" || state == "stopped" {
-				current.insert(Self::current_coin(&coin, &body));
+				current.extend(Self::named_current(&coin, &body));
 			}
 		}
 		let mut held: Vec<(String, u64)> = self.store.coins_in("live")?.into_iter()
@@ -326,17 +337,36 @@ impl Wallet {
 	}
 
 	/// The current coin of each plan that is open: the coin its next step
-	/// gives up, with the plan's id and the date the wallet must sync by.
+	/// gives up, with the plan's id and the date the wallet must sync by. Not
+	/// the coin a restored plan not yet checked against it starts from
+	/// ([`Self::named_current`]).
 	pub(crate) fn plan_currents(&self) -> Result<Vec<(String, String, u32)>, Error> {
 		let mut out = vec![];
 		for (id, coin, body, state, _) in self.plan_rows()? {
 			if state != "open" {
 				continue;
 			}
-			let current = Self::current_coin(&coin, &body);
+			let Some(current) = Self::named_current(&coin, &body) else { continue };
 			out.push((id, current, body["sync_by"].as_u64().unwrap_or(0) as u32));
 		}
 		Ok(out)
+	}
+
+	/// Whether `body` is a plan restored from what the operator served that
+	/// the wallet has not yet checked against the coin it starts from
+	/// ([`Self::check_restored_plan`]).
+	fn unchecked(body: &Value) -> bool {
+		body["restored"].as_bool() == Some(true) && body["first_checked"].as_bool() != Some(true)
+	}
+
+	/// The coin the plan `body` from `coin` stands on ([`Self::current_coin`]),
+	/// as a coin the plan holds: `None` while that is the coin a restored
+	/// plan starts from and the wallet has not yet checked it made the plan
+	/// from it ([`Self::unchecked`]). Such a coin stays the wallet's to spend,
+	/// refresh or take home by its own dates.
+	fn named_current(coin: &str, body: &Value) -> Option<String> {
+		let current = Self::current_coin(coin, body);
+		(!(Self::unchecked(body) && current == coin)).then_some(current)
 	}
 
 	/// The coins a plan may start from: live leaves of a round, `vtxo-1`,
@@ -734,7 +764,10 @@ impl Wallet {
 	/// final taken up ([`Self::take_up_step`]); a plan the operator stopped is
 	/// cancelled, its coin the wallet's to refresh or take home.
 	pub(crate) fn progress_plans(&mut self) -> Result<Vec<Value>, Error> {
-		let mut out = vec![];
+		// A restored plan whose first coin the wallet holds now is checked
+		// against it before the operator is asked anything, whatever it
+		// answers.
+		let mut out = self.check_restored_plans()?;
 		let rows: Vec<_> = self.plan_rows()?.into_iter()
 			.filter(|(_, _, body, state, _)| !(state == "cancelled" || (state == "done" && Self::all_taken(body)))).collect();
 		// Every plan the wallet made is bound to its mailbox key, and the
@@ -984,9 +1017,13 @@ impl Wallet {
 	/// ([`Self::restore_plans`]).
 	fn restore_plan(&mut self, id: &str, st: &Value) -> Result<Value, Error> {
 		let coin = st["coin"].as_str().unwrap_or("").to_string();
+		let served = st["steps"].as_array().cloned().unwrap_or_default();
+		if served.is_empty() || served.len() > MAX_STEPS {
+			return Err(Error::Refused(format!("plan {}: it holds {} steps, and a plan holds 1 to {}", id, served.len(), MAX_STEPS)));
+		}
 		let mut steps = vec![];
 		let mut nonces = vec![];
-		for (j, s) in st["steps"].as_array().cloned().unwrap_or_default().into_iter().enumerate() {
+		for (j, s) in served.into_iter().enumerate() {
 			let nonce = unhex32(s["owner_nonce"].as_str().unwrap_or(""))?;
 			let key = self.keys.leaf(&nonce)?;
 			if Some(hex(&key.x_only_public_key().0.serialize())) != s["owner"].as_str().map(String::from) {
@@ -1051,17 +1088,26 @@ impl Wallet {
 	}
 
 	/// The id of the plan `body` names (its coin, asset, value and steps),
-	/// for the chain `genesis` and the operator `operator`.
-	fn plan_id_of(genesis: arca_covenant::Chain, operator: XOnlyPublicKey, body: &Value) -> Result<[u8; 32], Error> {
+	/// for the chain `genesis` and the operator `operator`, once its steps
+	/// are well formed from the coin's value as a plan's must be
+	/// ([`check_steps`]: 1 to [`MAX_STEPS`] of them, each balanced, each
+	/// leaf's key, owner nonce and holder's address its own, none the
+	/// operator's); the keys of `taken` (the first coin's owner, where it is
+	/// known) are no step's.
+	fn plan_id_of(genesis: arca_covenant::Chain, operator: XOnlyPublicKey, body: &Value, taken: &[XOnlyPublicKey])
+		-> Result<[u8; 32], Error>
+	{
 		let coin = LeafId::from_str(body["coin"].as_str().unwrap_or("")).map_err(|e| Error::Parse(format!("the plan's coin: {}", e)))?;
 		let asset = AssetId::from_str(body["asset"].as_str().unwrap_or("")).map_err(|e| Error::Parse(format!("the plan's asset: {}", e)))?;
 		let value = amount(&body["value"], "value")?;
-		Ok(plan_id(&genesis, &operator, &coin, asset, value, &Self::plan_steps_of(&body["steps"])?))
+		let steps = Self::plan_steps_of(&body["steps"])?;
+		check_steps(&operator, value, &steps, taken).map_err(|e| Error::Refused(format!("the plan's steps: {}", e)))?;
+		Ok(plan_id(&genesis, &operator, &coin, asset, value, &steps))
 	}
 
 	/// Whether `id` is the id of the plan `body` names.
 	fn served_id_holds(genesis: arca_covenant::Chain, operator: XOnlyPublicKey, id: &str, body: &Value) -> Result<(), Error> {
-		if hex(&Self::plan_id_of(genesis, operator, body)?) != id {
+		if hex(&Self::plan_id_of(genesis, operator, body, &[])?) != id {
 			return Err(Error::Refused(format!("plan {}: the id served is not the id of the coin and the steps served", id)));
 		}
 		Ok(())
@@ -1088,7 +1134,10 @@ impl Wallet {
 				return refuse("the coin's record names another owner than the key its owner nonce derives");
 			}
 		}
-		let computed = Self::plan_id_of(self.genesis, self.operator, body)?;
+		let computed = match Self::plan_id_of(self.genesis, self.operator, body, &[owner]) {
+			Ok(c) => c,
+			Err(e) => return refuse(&e.to_string()),
+		};
 		if hex(&computed) != id {
 			return refuse("its id is not the id of the coin and the steps served");
 		}
@@ -1114,11 +1163,12 @@ impl Wallet {
 	/// For `sync`: a restored plan not yet checked against its first coin
 	/// (the wallet did not hold it at the restore, or the restore kept no
 	/// attestation) takes what the status `st` serves of its id's fields
-	/// that it lacks, and is checked once the wallet holds that coin. One the
-	/// wallet did not make is set aside for good: kept as refused, and no
-	/// coin is ever marked spent for it.
+	/// that it lacks, and is checked once the wallet holds that coin
+	/// ([`Self::settle_restored_plan`]). One the wallet did not make is set
+	/// aside for good: kept as refused, and no coin is ever marked spent for
+	/// it.
 	fn recheck_restored_plan(&mut self, id: &str, body: &mut Value, st: &Value) -> Result<(), Error> {
-		if body["restored"].as_bool() != Some(true) || body["first_checked"].as_bool() == Some(true) {
+		if !Self::unchecked(body) {
 			return Ok(());
 		}
 		let mut changed = false;
@@ -1137,24 +1187,75 @@ impl Wallet {
 				}
 			}
 		}
-		let checked = match self.store.coin(body["coin"].as_str().unwrap_or(""))? {
-			Some(row) => match self.check_restored_plan(id, body, &row) {
-				Ok(()) => true,
-				Err(e) => {
-					body["refused"] = json!(e.to_string());
-					self.store.update_plan_body(id, &body.to_string())?;
-					return Err(e);
-				},
-			},
-			None => false,
-		};
-		if checked {
-			body["first_checked"] = json!(true);
+		if let Some(row) = self.store.coin(body["coin"].as_str().unwrap_or(""))? {
+			return self.settle_restored_plan(id, body, &row).map(|_| ());
 		}
-		if changed || checked {
+		if changed {
 			self.store.update_plan_body(id, &body.to_string())?;
 		}
 		Ok(())
+	}
+
+	/// For `sync` and the re-check, before the operator is asked anything,
+	/// whatever it answers: each restored plan not yet checked against its
+	/// first coin ([`Self::unchecked`]), whose body holds the attestation and
+	/// every step's refund terms, and whose coin the wallet holds now, is
+	/// checked against that coin at once ([`Self::settle_restored_plan`]).
+	/// What it did, a line a plan.
+	pub(crate) fn check_restored_plans(&mut self) -> Result<Vec<Value>, Error> {
+		let mut out = vec![];
+		for (id, coin, mut body, _, _) in self.plan_rows()? {
+			if !Self::unchecked(&body) || !Self::check_terms_held(&body) {
+				continue;
+			}
+			let Some(row) = self.store.coin(&coin)? else { continue };
+			match self.settle_restored_plan(&id, &mut body, &row) {
+				Ok(spent) => out.push(json!({"plan_id": id, "coin": coin, "coin_checked": true, "coin_spent_by_step_1": spent})),
+				Err(e) => out.push(json!({"plan_id": id, "coin": coin, "refused": e.to_string(),
+					"note": "the coin it names stays the wallet's"})),
+			}
+		}
+		Ok(out)
+	}
+
+	/// Whether `body` holds what [`Self::check_restored_plan`] reads beside
+	/// the coin: the attestation, and each step's refund operator script and
+	/// margin.
+	fn check_terms_held(body: &Value) -> bool {
+		body["attestation"].is_string()
+			&& body["steps"].as_array().is_some_and(|s| s.iter().all(|x| x["operator_script"].is_string() && x["margin"].is_string()))
+	}
+
+	/// The restored plan `id` (`body`), checked against the coin `row` it
+	/// starts from, which the wallet holds now ([`Self::check_restored_plan`]).
+	/// Made by the wallet: kept as checked, with the dates the restore could
+	/// not read without the coin (its expiry, the date the plan covers it
+	/// until and the date the wallet must sync by), and, when its first
+	/// step's leaf was taken up before the coin was held, the coin marked
+	/// spent by that step with the plan's body, as a take-up marks it.
+	/// Whether it marked the coin spent. Not made by the wallet: kept as
+	/// refused, and no coin is ever marked spent for it.
+	fn settle_restored_plan(&mut self, id: &str, body: &mut Value, row: &CoinRow) -> Result<bool, Error> {
+		if let Err(e) = self.check_restored_plan(id, body, row) {
+			body["refused"] = json!(e.to_string());
+			self.store.update_plan_body(id, &body.to_string())?;
+			return Err(e);
+		}
+		let n = body["steps"].as_array().map_or(0, |s| s.len());
+		body["first_checked"] = json!(true);
+		body["expiry"] = json!(row.expiry);
+		body["covered_until"] = json!(covered_until(row.expiry, n));
+		body["sync_by"] = json!(sync_by(row.expiry, n));
+		let first = &body["steps"][0];
+		let spend = first["leaf_id"].is_string() && first["lost"].as_bool() != Some(true) && matches!(row.state.as_str(), "live" | "pending");
+		let (kept, by, leaf) = (body.to_string(), format!("plan {} step 1", id), row.leaf_id.clone());
+		self.store.atomically(|st| {
+			if spend {
+				st.set_coin_spent(&leaf, &by)?;
+			}
+			st.update_plan_body(id, &kept)
+		})?;
+		Ok(spend)
 	}
 
 	/// The coin a plan stands on as the wallet holds it: the leaf of the last
@@ -1347,6 +1448,7 @@ mod test {
 		use super::super::super::chain::hex;
 		use super::super::super::store::CoinRow;
 		use super::super::super::wallet::{operator_answering, sign, wallet_for_tests, Wallet};
+		use super::super::{covered_until, sync_by};
 
 		/// The coin under the owner nonce `n`: a board of `value` under the
 		/// key the mnemonic derives from it, as the wallet holds it, live.
@@ -1385,6 +1487,16 @@ mod test {
 				"owner_nonce": hex(&nonce), "operator_nonce": hex(&s.operator_nonce), "exit_delay_units": 254, "unlock_hash": hex(&s.unlock_hash),
 				"holder_script": hex(s.holder_script.as_bytes()), "operator_script": hex(s.operator_script.as_bytes()), "margin": "300"});
 			(s, v)
+		}
+
+		/// The step `real` of another plan grafted onto the coin `onto`: its
+		/// leaf as it was, its fee whatever makes the plan add up from
+		/// `onto`'s value, as an operator that grafts it would serve it.
+		fn grafted(real: &(PlanStep, Value), onto: &CoinRow) -> (PlanStep, Value) {
+			let fee = onto.value - real.0.value;
+			let mut v = real.1.clone();
+			v["fee"] = json!(fee.to_string());
+			(PlanStep { fee, ..real.0.clone() }, v)
 		}
 
 		/// The plan of `steps` from `c` as the operator serves it, its id
@@ -1428,10 +1540,11 @@ mod test {
 			let real_step = step(&w0, 0x21, h.value, h.value);
 			let real = served(&w0, &h, std::slice::from_ref(&real_step), by(&w0, &h));
 			let ok = served(&w0, &c, &[step(&w0, 0x22, c.value, c.value)], by(&w0, &c));
-			// The real step replayed under a plan naming V: its id is the
-			// honest id of V and that step, its attestation the real plan's.
+			// The real step replayed under a plan naming V, its fee making it
+			// add up from V's value: its id is the honest id of V and that
+			// step, its attestation the real plan's.
 			let held_attestation = real["attestation"].clone();
-			let graft = served(&w0, &v, std::slice::from_ref(&real_step), |_| held_attestation.as_str().unwrap().to_string());
+			let graft = served(&w0, &v, &[grafted(&real_step, &v)], |_| held_attestation.as_str().unwrap().to_string());
 			let mut wrong_id = ok.clone();
 			wrong_id["plan_id"] = json!("ab".repeat(32));
 			let stranger = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x42; 32]).unwrap();
@@ -1471,7 +1584,7 @@ mod test {
 			let real_step = step(&w0, 0x21, h.value, h.value);
 			let real = served(&w0, &h, std::slice::from_ref(&real_step), by(&w0, &h));
 			let held_attestation = real["attestation"].clone();
-			let graft = served(&w0, &v, std::slice::from_ref(&real_step), |_| held_attestation.as_str().unwrap().to_string());
+			let graft = served(&w0, &v, &[grafted(&real_step, &v)], |_| held_attestation.as_str().unwrap().to_string());
 			let ok = served(&w0, &c, &[step(&w0, 0x22, c.value, c.value)], by(&w0, &c));
 
 			let mut w = wallet_for_tests(&operator(&[&graft, &ok]));
@@ -1506,6 +1619,135 @@ mod test {
 			w.recheck_restored_plan(&oid, &mut b, &ok).expect("C's plan checks out");
 			assert_eq!(body(&w, &oid)["first_checked"], true);
 			assert!(w.planned_coins().unwrap().contains(&c.leaf_id), "C is planned");
+		}
+
+		/// The body the wallet keeps for plan `id`.
+		fn kept(w: &Wallet, id: &str) -> Value {
+			let (_, _, b, _, _) = w.store.plans().unwrap().into_iter().find(|p| p.0 == id).unwrap();
+			serde_json::from_str(&b).unwrap()
+		}
+
+		/// A plan of no step, one of 2048 steps (whose count a byte wraps to
+		/// none in the id), one whose steps do not add up from the coin's
+		/// value, and one that names one step twice are each refused at the
+		/// restore, and nothing of them is kept.
+		#[test]
+		fn a_restore_refuses_a_plan_whose_steps_no_wallet_makes() {
+			let w0 = wallet_for_tests("http://127.0.0.1:1/");
+			let c = coin(&w0, 0x13, 200_000);
+			let none = served(&w0, &c, &[], by(&w0, &c));
+			let one = step(&w0, 0x22, c.value, c.value);
+			let many = served(&w0, &c, &vec![one.clone(); 2048], by(&w0, &c));
+			let unbalanced = served(&w0, &c, &[step(&w0, 0x24, c.value + 1, c.value)], by(&w0, &c));
+			let twice = served(&w0, &c, &[one.clone(), one.clone()], by(&w0, &c));
+
+			let mut w = wallet_for_tests(&operator(&[&none, &unbalanced, &twice]));
+			hold(&w, &c);
+			let out = w.restore_plans().unwrap();
+			println!("the restore: {}", serde_json::to_string_pretty(&out).unwrap());
+			assert!(refused(&out, &none["plan_id"]).contains("holds 0 steps"), "no step");
+			assert!(refused(&out, &unbalanced["plan_id"]).contains("is not what the coin before it holds"), "unbalanced");
+			assert!(refused(&out, &twice["plan_id"]).contains("another leaf of the plan has"), "a step named twice");
+			assert!(w.store.plans().unwrap().is_empty(), "nothing is kept");
+			let mut w = wallet_for_tests(&operator(&[&many]));
+			hold(&w, &c);
+			let out = w.restore_plans().unwrap();
+			assert!(refused(&out, &many["plan_id"]).contains("holds 2048 steps"), "2048 steps");
+			assert!(w.store.plans().unwrap().is_empty(), "nothing is kept");
+			assert!(w.store.nonce(&[0x22; 32]).unwrap().is_none(), "no step's nonce is kept");
+		}
+
+		/// A plan grafted onto V, restored before V is the wallet's and then
+		/// taken up and called done by the operator: while unchecked it does
+		/// not hold V back once V arrives (V is neither planned nor any plan's
+		/// current coin, and no payment is refused for want of releasing it),
+		/// and the wallet checks it against V on its own, before it asks the
+		/// operator anything, and sets it aside: V stays live.
+		#[test]
+		fn an_unchecked_restored_plan_holds_no_coin_back_and_is_checked_without_the_operator() {
+			let w0 = wallet_for_tests("http://127.0.0.1:1/");
+			let (h, v) = (coin(&w0, 0x11, 100_000), coin(&w0, 0x12, 500_000));
+			let real_step = step(&w0, 0x21, h.value, h.value);
+			let real = served(&w0, &h, std::slice::from_ref(&real_step), by(&w0, &h));
+			let held_attestation = real["attestation"].clone();
+			let graft = served(&w0, &v, &[grafted(&real_step, &v)], |_| held_attestation.as_str().unwrap().to_string());
+
+			let mut w = wallet_for_tests(&operator(&[&graft]));
+			let out = w.restore_plans().unwrap();
+			assert_eq!(out[0]["coin_checked"], false, "{:?}", out);
+			let gid = graft["plan_id"].as_str().unwrap().to_string();
+			hold(&w, &v);
+
+			// Before anything checks it: no step taken up, V would be the
+			// plan's current coin.
+			assert!(!w.planned_coins().unwrap().contains(&v.leaf_id), "V is not planned while the plan is unchecked");
+			assert!(w.plan_currents().unwrap().iter().all(|(_, l, _)| *l != v.leaf_id), "V is no plan's current coin");
+			let asset = AssetId::from_str(&v.asset).unwrap();
+			assert!(w.short_of_plans(asset, 1, "refused").unwrap().is_none(), "no payment waits on releasing V");
+			assert_eq!(w.store.coin(&v.leaf_id).unwrap().unwrap().state, "live");
+
+			// The operator says the step is done, and the wallet took its leaf
+			// up while it did not hold V: the plan is done, every step taken,
+			// and never asked about again. The wallet checks it all the same.
+			let mut b = kept(&w, &gid);
+			b["steps"][0]["leaf_id"] = json!("ab".repeat(32));
+			w.store.update_plan_body(&gid, &b.to_string()).unwrap();
+			w.store.set_plan(&gid, "done", None).unwrap();
+			assert!(w.planned_coins().unwrap().contains(&"ab".repeat(32)), "the leaf it took up is planned");
+			assert!(!w.planned_coins().unwrap().contains(&v.leaf_id), "V still is not");
+			let out = w.progress_plans().unwrap();
+			println!("the plans at sync, the operator unreachable: {}", serde_json::to_string_pretty(&out).unwrap());
+			let v_out = out.iter().find(|x| x["plan_id"] == json!(gid)).expect("the plan is answered");
+			assert!(v_out["refused"].as_str().unwrap().contains("attestation"), "{}", v_out);
+			assert!(kept(&w, &gid).get("refused").is_some(), "kept as refused");
+			assert_eq!(w.store.coin(&v.leaf_id).unwrap().unwrap().state, "live", "V is not marked spent");
+			assert!(!w.planned_coins().unwrap().contains(&"ab".repeat(32)), "nothing of the plan is named any more");
+			assert!(w.check_restored_plans().unwrap().is_empty(), "a refused plan is checked no more");
+		}
+
+		/// A real plan of C restored before C is the wallet's, its first step
+		/// taken up meanwhile: once C arrives the wallet checks the plan
+		/// against it, reads the plan's dates from C's expiry (the restore
+		/// had none: a sync_by in 1970 wakes the wallet at once, forever), and
+		/// marks C spent by the step it gave C up to. One whose first step
+		/// is not taken up leaves C live, with its dates read the same.
+		#[test]
+		fn a_restored_plan_whose_coin_comes_later_takes_its_dates_and_spends_it() {
+			let w0 = wallet_for_tests("http://127.0.0.1:1/");
+			let (c, d) = (coin(&w0, 0x13, 200_000), coin(&w0, 0x14, 300_000));
+			let pc = served(&w0, &c, &[step(&w0, 0x22, c.value, c.value)], by(&w0, &c));
+			let pd = served(&w0, &d, &[step(&w0, 0x23, d.value, d.value), step(&w0, 0x25, d.value, d.value)], by(&w0, &d));
+			let mut w = wallet_for_tests(&operator(&[&pc, &pd]));
+			w.restore_plans().unwrap();
+			let (cid, did) = (pc["plan_id"].as_str().unwrap().to_string(), pd["plan_id"].as_str().unwrap().to_string());
+			assert_eq!(kept(&w, &cid)["expiry"], 0, "the restore reads no expiry without the coin");
+			let mut b = kept(&w, &cid);
+			b["steps"][0]["leaf_id"] = json!("cd".repeat(32));
+			w.store.update_plan_body(&cid, &b.to_string()).unwrap();
+			hold(&w, &c);
+			hold(&w, &d);
+
+			let out = w.check_restored_plans().unwrap();
+			println!("the check once C and D arrive: {}", serde_json::to_string_pretty(&out).unwrap());
+			let b = kept(&w, &cid);
+			assert_eq!(b["first_checked"], true);
+			assert_eq!(b["expiry"], c.expiry);
+			assert_eq!(b["covered_until"], covered_until(c.expiry, 1));
+			assert_eq!(b["sync_by"], sync_by(c.expiry, 1));
+			let row = w.store.coin(&c.leaf_id).unwrap().unwrap();
+			assert_eq!(row.state, "spent", "C was given up by the step taken up");
+			assert_eq!(row.spent_by.as_deref(), Some(format!("plan {} step 1", cid).as_str()));
+			assert!(out.iter().any(|x| x["plan_id"] == json!(cid) && x["coin_spent_by_step_1"] == true));
+			let currents = w.plan_currents().unwrap();
+			let (_, current, by_date) = currents.iter().find(|p| p.0 == cid).unwrap();
+			assert_eq!((current.as_str(), *by_date), ("cd".repeat(32).as_str(), sync_by(c.expiry, 1)), "the step's leaf, by C's dates");
+
+			let b = kept(&w, &did);
+			assert_eq!((b["first_checked"].clone(), b["expiry"].clone()), (json!(true), json!(d.expiry)));
+			assert_eq!(b["sync_by"], sync_by(d.expiry, 2));
+			assert_eq!(b["covered_until"], covered_until(d.expiry, 2));
+			assert_eq!(w.store.coin(&d.leaf_id).unwrap().unwrap().state, "live", "no step of D's plan was taken up");
+			assert!(w.planned_coins().unwrap().contains(&d.leaf_id), "D is planned once checked");
 		}
 
 		/// The check itself: a plan names the coin's own asset and value, and
