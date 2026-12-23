@@ -4627,10 +4627,17 @@ impl Rounds {
 		fee_assets.extend(rates.keys().copied());
 		let mut seen = HashSet::new();
 		fee_assets.retain(|a| rates.get(a).is_some_and(|r| *r > 0) && seen.insert(*a));
+		let mut reruns = 0u32;
+		for id in self.store.round_participations(r.round_id).await? {
+			if self.store.participation(&id).await?.is_some_and(|p| p.state == ParticipationState::Pending) {
+				reruns = reruns.saturating_add(1);
+			}
+		}
+		let pieces = if reruns > 1 { reruns.saturating_add(1).min(8) } else { 1 };
 		let mut last = String::from("no coin of the operator's among its inputs");
 		for coin in &coins {
 			for a in &fee_assets {
-				match self.wallet.spend_back(coin, *a).await {
+				match self.wallet.spend_back_split(coin, *a, pieces).await {
 					Ok(built) => {
 						let txid = built.tx.txid();
 						let answer = self.nursery.submit(&built.tx, NurseryKind::Wallet, Some(built.fee)).await
