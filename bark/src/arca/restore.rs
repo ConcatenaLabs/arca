@@ -5431,6 +5431,22 @@ impl Wallet {
 			if let Some(uh) = effective_unlock {
 				news_obj["unlock_hash"] = json!(hex(&uh));
 			}
+			// Rebuild the wallet's `OFFBOARDS` entries so `progress_offboards`
+			// unlocks every still-unspent offboard output once its preimage is
+			// in hand.
+			for (policy, vout) in &validated_offboards {
+				self.ensure_offboard_entry(
+					pid,
+					policy.destination.asset,
+					policy.destination.value,
+					&policy.destination.script_pubkey,
+					Some(&rtx),
+					Some(*vout),
+					Some(policy.reclaim_delay.units()),
+					now.to_consensus_u32(),
+					false,
+				)?;
+			}
 		}
 		if !round_final {
 			notes.push(json!({"participation": pid, "state": "forfeiting", "round": rtx,
@@ -5516,6 +5532,19 @@ impl Wallet {
 								"from": "the published tree"}));
 						}
 					}
+					for (policy, vout) in &validated_offboards {
+						self.ensure_offboard_entry(
+							pid,
+							policy.destination.asset,
+							policy.destination.value,
+							&policy.destination.script_pubkey,
+							Some(&rtx),
+							Some(*vout),
+							Some(policy.reclaim_delay.units()),
+							now.to_consensus_u32(),
+							true,
+						)?;
+					}
 					notes.push(json!({"participation": pid, "state": "released", "round": rtx}));
 				},
 				None => {
@@ -5531,9 +5560,24 @@ impl Wallet {
 				},
 			}
 		} else {
-			// A participation that wanted offboards alone, all validated on
-			// this final round: settle each given coin independently.
+			// A participation that wanted offboards alone: settle only when the
+			// chain itself shows every offboard output unlocked by a FINAL
+			// transaction with a preimage that opens the participation's unlock
+			// hash. Otherwise leave it `forfeiting` so `offboard_waits` follows
+			// the coins on the chain.
 			self.store.set_participation_news(pid, &news_obj.to_string())?;
+			let round_id = Txid::from_str(&rtx).ok();
+			let vouts: Vec<u32> = validated_offboards.iter().map(|(_, v)| *v).collect();
+			let unlocked_preimage = match (round_id, effective_unlock) {
+				(Some(rt), Some(uh)) => self.all_unlocked_with(&rt, &vouts, &uh, true)?,
+				_ => None,
+			};
+			let Some(p) = unlocked_preimage else {
+				notes.push(json!({"participation": pid, "state": "forfeiting", "round": rtx,
+					"note": "offboards-only participation has no verified final on-chain unlock preimage yet: leaving given coins under their forfeits"}));
+				return Ok(());
+			};
+			let pre_hex = hex(&p);
 			let given: Vec<String> = serde_json::from_str(given_json).map_err(|e| Error::Store(e.to_string()))?;
 			let unlock_hex = effective_unlock.map(|u| hex(&u)).unwrap_or_default();
 			let mut own = BTreeSet::new();
@@ -5558,10 +5602,23 @@ impl Wallet {
 						s.set_forfeit_state(l, &rtx, "settled", "")?;
 					}
 				}
-				s.set_participation(pid, "released", None, Some(&rtx))
+				s.set_participation(pid, "released", Some(&pre_hex), Some(&rtx))
 			})?;
+			for (policy, vout) in &validated_offboards {
+				self.ensure_offboard_entry(
+					pid,
+					policy.destination.asset,
+					policy.destination.value,
+					&policy.destination.script_pubkey,
+					Some(&rtx),
+					Some(*vout),
+					Some(policy.reclaim_delay.units()),
+					now.to_consensus_u32(),
+					true,
+				)?;
+			}
 			notes.push(json!({"participation": pid, "state": "released", "round": rtx, "note": "it wanted offboards alone, and its \
-				round is final in the chain: the coins given up for it are settled"}));
+				offboard outputs are unlocked on the chain with the preimage: the coins given up for it are settled"}));
 		}
 		Ok(())
 	}
@@ -5812,6 +5869,9 @@ pub(crate) mod tests {
 		let url = format!("http://{}/", listener.local_addr().unwrap());
 		let tx_map: BTreeMap<String, String> = txs.iter()
 			.map(|t| (t.txid().to_string(), hex(&elements::encode::serialize(t)))).collect();
+		let spent: BTreeSet<(String, u32)> = txs.iter()
+			.flat_map(|t| t.input.iter().map(|i| (i.previous_output.txid.to_string(), i.previous_output.vout)))
+			.collect();
 		let script_utxos: BTreeMap<String, Vec<(String, u32)>> = {
 			let mut m: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
 			for t in &txs {
@@ -5822,10 +5882,33 @@ pub(crate) mod tests {
 			}
 			m
 		};
+		let block_txdata: Vec<elements::Transaction> = txs.iter()
+			.filter(|t| !mempool_txids.contains(&t.txid().to_string()))
+			.cloned()
+			.collect();
+		let merkle_root = {
+			let mut level: Vec<[u8; 32]> = block_txdata.iter().map(|t| t.txid().to_byte_array()).collect();
+			if level.is_empty() {
+				elements::TxMerkleNode::all_zeros()
+			} else {
+				while level.len() > 1 {
+					if level.len() % 2 == 1 {
+						level.push(*level.last().unwrap());
+					}
+					level = level.chunks(2).map(|p| {
+						let mut buf = [0u8; 64];
+						buf[..32].copy_from_slice(&p[0]);
+						buf[32..].copy_from_slice(&p[1]);
+						elements::hashes::sha256d::Hash::hash(&buf).to_byte_array()
+					}).collect();
+				}
+				elements::TxMerkleNode::from_byte_array(level[0])
+			}
+		};
 		let header = elements::BlockHeader {
 			version: 0x20000000,
 			prev_blockhash: elements::BlockHash::all_zeros(),
-			merkle_root: elements::TxMerkleNode::all_zeros(),
+			merkle_root,
 			time: 1_800_000_000,
 			height: 5,
 			ext: Default::default(),
@@ -5834,6 +5917,7 @@ pub(crate) mod tests {
 		};
 		let block_hash = header.block_hash().to_string();
 		let header_hex = hex(&elements::encode::serialize(&header));
+		let block_hex = hex(&elements::encode::serialize(&elements::Block { header, txdata: block_txdata }));
 		let fee_asset_str = fee_asset.to_string();
 		let mempool_list: Vec<String> = mempool_txids.iter().cloned().collect();
 		std::thread::spawn(move || {
@@ -5887,7 +5971,12 @@ pub(crate) mod tests {
 						}
 					},
 					"getblockhash" => json!(block_hash),
-					"gettxout" => json!({"value": 1}),
+					"getblock" => json!(block_hex),
+					"gettxout" => {
+						let qtx = call["params"][0].as_str().unwrap_or("").to_string();
+						let qv = call["params"][1].as_u64().unwrap_or(0) as u32;
+						if spent.contains(&(qtx, qv)) { Value::Null } else { json!({"value": 1}) }
+					},
 					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
 				};
 				json!({"id": id, "result": result, "error": null})
@@ -13657,7 +13746,7 @@ pub(crate) mod tests {
 
 		let mut all_txs = board_txs.clone();
 		all_txs.push(round_tx);
-		let node = mock_multi_tx_node(all_txs, asset);
+		let node = mock_multi_tx_node(all_txs.clone(), asset);
 		let offboard_wanted_entry = json!({"offboard": {
 			"asset": asset.to_string(),
 			"value": "600000",
@@ -13788,9 +13877,37 @@ pub(crate) mod tests {
 				"{}: rejection must preserve existing participation_news", label);
 		}
 
-		// Positive subcase: offboard-only completion on a final round settles
-		// each given coin per its own forfeit (`spent` with forfeit, `handed` without).
-		{
+		// Offboard-only subcases on a final round:
+		// 1) Without an on-chain unlock publishing the preimage, restore must
+		//    NOT settle on the server's bare `released` status; it keeps the
+		//    participation `forfeiting` and rebuilds the `offboards` list.
+		// 2) Once the chain shows the offboard output unlocked with the
+		//    preimage opening `unlock_hash`, restore settles each given coin
+		//    per its own forfeit (`spent` with forfeit, `handed` without) and
+		//    stores the preimage.
+		let unlock_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: elements::OutPoint::new(Txid::from_str(&round_txid).unwrap(), 2),
+				witness: elements::TxInWitness {
+					script_witness: vec![preimage_p.to_vec()],
+					..Default::default()
+				},
+				..Default::default()
+			}],
+			output: vec![arca_covenant::ExplicitOutput::new(asset, 600_000, offboard_script.clone()).txout()],
+		};
+		let unlock_txid_str = unlock_tx.txid().to_string();
+		let mut unlocked_txs = all_txs.clone();
+		unlocked_txs.push(unlock_tx);
+		let node_mempool_unlock = mock_multi_tx_node_with_mempool(unlocked_txs.clone(), asset, BTreeSet::from([unlock_txid_str]));
+		let node_final_unlock = mock_multi_tx_node(unlocked_txs, asset);
+		for (label, should_settle, node_url) in [
+			("unspent", false, &node),
+			("mempool unlock (not final)", false, &node_mempool_unlock),
+			("final on-chain unlock", true, &node_final_unlock),
+		] {
 			let status_json = json!({
 				"state": "released",
 				"unlock_hash": hex(&unlock_hash_p),
@@ -13801,7 +13918,7 @@ pub(crate) mod tests {
 			routes.insert("tree".to_string(), tree_json.clone());
 			routes.insert("participation_status".to_string(), status_json);
 			let server = mock_operator_routes(routes);
-			let mut w = test_wallet(&server, &node, genesis, op);
+			let mut w = test_wallet(&server, node_url, genesis, op);
 
 			let mut given_ids = vec![];
 			for (idx, (b_nonce, b_owner, board)) in board_rows.iter().enumerate() {
@@ -13838,13 +13955,28 @@ pub(crate) mod tests {
 			w.restore_participations(&mut trees, now, &mut restored, &mut not_recovered).unwrap();
 
 			let part = w.store.participation(pid).unwrap().unwrap();
-			assert_eq!(part.4, "released", "offboard-only participation must settle on final round");
-			assert_eq!(part.5, None, "offboard-only participation has no leaf preimage");
-			assert_eq!(part.6.as_deref(), Some(round_txid.as_str()));
-			assert_eq!(w.store.coin(&given_ids[0]).unwrap().unwrap().state, "spent",
-				"forfeited coin of offboard-only participation must be spent");
-			assert_eq!(w.store.coin(&given_ids[1]).unwrap().unwrap().state, super::super::round::HANDED,
-				"no-forfeit sibling of offboard-only participation must be handed");
+			let offboards_meta: Vec<Value> = w.store.meta("offboards").unwrap()
+				.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+			assert!(offboards_meta.iter().any(|e| e["offboard"].as_str() == Some(pid)),
+				"offboards list must be rebuilt on restore ({})", label);
+			if should_settle {
+				assert_eq!(part.4, "released", "offboard-only participation settles once unlocked on chain ({})", label);
+				assert_eq!(part.5.as_deref(), Some(hex(&preimage_p).as_str()), "unlock preimage stored");
+				assert_eq!(part.6.as_deref(), Some(round_txid.as_str()));
+				assert_eq!(w.store.coin(&given_ids[0]).unwrap().unwrap().state, "spent",
+					"forfeited coin of offboard-only participation must be spent");
+				assert_eq!(w.store.coin(&given_ids[1]).unwrap().unwrap().state, super::super::round::HANDED,
+					"no-forfeit sibling of offboard-only participation must be handed");
+				assert!(offboards_meta.iter().any(|e| e["offboard"].as_str() == Some(pid) && e["at"].is_string()),
+					"settled offboard entry must carry `at` for progress_offboards");
+			} else {
+				assert_eq!(part.4, "forfeiting", "offboard-only participation must NOT settle without final unlock ({})", label);
+				assert_eq!(part.5, None);
+				assert_eq!(w.store.coin(&given_ids[0]).unwrap().unwrap().state, "forfeited",
+					"forfeited coin stays under its forfeit ({})", label);
+				assert_eq!(w.store.coin(&given_ids[1]).unwrap().unwrap().state, "given",
+					"sibling coin stays given ({})", label);
+			}
 			let saved_news: Value = serde_json::from_str(&w.store.participation_news(pid).unwrap().expect("news saved")).unwrap();
 			assert_eq!(saved_news["unlock_hash"], json!(hex(&unlock_hash_p)));
 			assert_eq!(saved_news["offboards"].as_array().map(|a| a.len()), Some(1));

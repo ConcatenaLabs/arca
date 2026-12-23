@@ -1839,7 +1839,7 @@ impl Wallet {
 		};
 		match tried {
 			Some(Ok(v)) => Ok(v),
-			Some(Err(why)) if code.is_some() || route == "channel" => {
+			Some(Err((why, _))) if code.is_some() || route == "channel" => {
 				let mut msg = format!("not paid over a channel: {}", why);
 				if let Some(a) = req["address"].as_str() {
 					msg.push_str(&format!("; the code names address {} for a payment on the chain", a));
@@ -1849,13 +1849,17 @@ impl Wallet {
 			// Shown over a channel: a payment to a leaf is another payment,
 			// with a fee, and is not made in its place. The channel's state
 			// may have been signed and refused; the refusal says why.
-			Some(Err(why)) if shown.is_some_and(|s| s["route"] == "channel") => Err(Error::Refused(format!(
+			Some(Err((why, _))) if shown.is_some_and(|s| s["route"] == "channel") => Err(Error::Refused(format!(
 				"not paid over a channel: {}; the payment shown was over a channel, so it is not paid to a leaf instead, and no payment to \
 				a leaf is signed", why))),
+			// A channel state was signed and sent to the operator before the
+			// refusal: never silently pay the same request from other coins.
+			Some(Err((why, true))) => Err(Error::Refused(format!(
+				"not paid over a channel: {}; a channel state was signed and sent, so no payment to a leaf is made from other coins", why))),
 			other => {
 				let mut v = self.send_leaf(text, value, asset, shown, max_fee)?;
 				v["route"] = json!("leaf");
-				if let Some(Err(why)) = other {
+				if let Some(Err((why, _))) = other {
 					v["not_by_channel"] = json!(why);
 				}
 				Ok(v)
@@ -1911,18 +1915,22 @@ impl Wallet {
 	/// answered, which stands. Refused before its state is signed when it
 	/// is not what the program showed ([`Self::send_shown`]).
 	fn by_channel(&mut self, req: &Value, value: Option<u64>, asset: Option<AssetId>, shown: Option<&Value>, max_fee: Option<u64>)
-		-> Result<Result<Value, String>, Error>
+		-> Result<Result<Value, (String, bool)>, Error>
 	{
 		let (leaf, theirs, asset, value) = match self.channel_target(req, value, asset)? {
 			Ok(t) => t,
-			Err(why) => return Ok(Err(why)),
+			Err(why) => return Ok(Err((why, false))),
 		};
 		as_shown(&channel_quote(&theirs, asset, value), 0, shown, max_fee)?;
+		let refused_before = self.channel_refused_count(&leaf)?;
 		match self.channel_pay(&leaf, &theirs, value) {
 			Ok(v) => Ok(Ok(json!({"route": "channel", "sent": {"asset": asset.to_string(), "value": value.to_string(), "to": theirs},
 				"channel": v}))),
 			Err(e) if self.channel_pending(&leaf)? => Err(e),
-			Err(e) => Ok(Err(e.to_string())),
+			Err(e) => {
+				let signed_refused = self.channel_refused_count(&leaf)? > refused_before;
+				Ok(Err((e.to_string(), signed_refused)))
+			},
 		}
 	}
 
