@@ -241,6 +241,23 @@ async fn a_plan_refreshes_a_coin_twice_without_its_holder_and_answers_a_coin_it_
 	let (w, _) = want_leaf(&keypair("P L(2) refreshed"), x, c2.value);
 	let (body, _) = participation_body(&[&held2], &[w], &[], None, xonly(&r.s), r.chain);
 	refused(r.http.post("submit_participation", &body), "planned", "a refresh of L(2) while the coin step 2 gave up is unswept");
+	// A distribution giving up L(2) while L(1) is unswept is also refused.
+	let dist = arca_covenant::Distribution {
+		inputs: vec![held2.id],
+		asset: x,
+		exit_delay: exit_delay(),
+		claims: vec![arca_covenant::Claim { named: xonly(&keypair("P L(2) dist")), nonce: random32(), value: c2.value }],
+		return_script: address("P L(2) dist return"),
+		fees: vec![],
+		not_before: None,
+		lapse: None,
+	};
+	let did = dist.id(&r.chain, &xonly(&r.s));
+	let att = sign_digest(&held2.key, &did, &random32());
+	let dist_err = r.server.participations.distribute(&server::participations::distributions::DistributionRequest {
+		distribution: dist, attestations: vec![att], forfeits_before_broadcast: true,
+	}).await.unwrap_err();
+	assert!(matches!(dist_err, server::participations::ParticipationError::Planned(_)), "distribution refused as planned: {}", dist_err);
 
 	// The holder brings home L(1), which it gave up in step 2: its own
 	// authorisations and preimage. The watcher answers with step 2's refund.

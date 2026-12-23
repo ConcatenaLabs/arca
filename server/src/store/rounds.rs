@@ -187,6 +187,9 @@ pub struct NewRound {
 	pub fills: Vec<NewRoundFill>,
 	/// For a round of an issuer-operated asset, its mint at input 0.
 	pub mint: Option<MintRow>,
+	/// Whether the round is held unbroadcast until every participation in it
+	/// has handed over its forfeits.
+	pub held: bool,
 }
 
 /// A round's mint of an issuer-operated asset: the limiter coin it spends at
@@ -360,10 +363,11 @@ impl Store {
 		let t = conn.transaction().await?;
 		super::coins::claim_keys(&t, r.batches.iter().flat_map(|b| b.leaves.iter().map(|l| l.coin.owner_key.to_vec())).collect()).await?;
 		let row = t.query_one(
-			"INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp, signer_entry, signer_hash, signer_sig)
-			 VALUES ($1, $2, 'built', $3, $4, $5, $6, $7, $8) RETURNING round_id",
+			"INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp, signer_entry, signer_hash, signer_sig, held)
+			 VALUES ($1, $2, 'built', $3, $4, $5, $6, $7, $8, $9) RETURNING round_id",
 			&[&&r.txid[..], &r.tx, &&r.fee_asset[..], &i64_of(r.fee)?, &(r.created_mtp as i64),
-				&r.signer_head.map(|h| h.0 as i64), &r.signer_head.map(|h| h.1.to_vec()), &r.signer_head.and_then(|h| h.2).map(|s| s.to_vec())],
+				&r.signer_head.map(|h| h.0 as i64), &r.signer_head.map(|h| h.1.to_vec()), &r.signer_head.and_then(|h| h.2).map(|s| s.to_vec()),
+				&r.held],
 		).await?;
 		let round_id: i64 = row.get(0);
 		let (cv, ca, cval, cm) = &r.connector;
@@ -545,7 +549,9 @@ impl Store {
 		let conn = self.conn().await?;
 		let token = arca_covenant::clock::no_sweep_token().into_inner().to_byte_array();
 		let r = conn.query_one(
-			"SELECT EXISTS (SELECT 1 FROM round_fill WHERE round_id = $1) OR EXISTS (SELECT 1 FROM batch WHERE round_id = $1 AND token = $2)",
+			"SELECT COALESCE((SELECT held FROM round WHERE round_id = $1), FALSE)
+			    OR EXISTS (SELECT 1 FROM round_fill WHERE round_id = $1)
+			    OR EXISTS (SELECT 1 FROM batch WHERE round_id = $1 AND token = $2)",
 			&[&round_id, &&token[..]]).await?;
 		Ok(r.get(0))
 	}
@@ -579,7 +585,8 @@ impl Store {
 		let r = conn.query_one(
 			"SELECT NOT EXISTS (SELECT 1 FROM round_fill WHERE round_id = $1)
 			    AND NOT EXISTS (SELECT 1 FROM round_mint WHERE round_id = $1)
-			    AND EXISTS (SELECT 1 FROM batch WHERE round_id = $1 AND token = $2)
+			    AND (COALESCE((SELECT held FROM round WHERE round_id = $1), FALSE)
+			         OR EXISTS (SELECT 1 FROM batch WHERE round_id = $1 AND token = $2))
 			    AND $5::bigint > 0
 			    AND (SELECT count(*) FROM unnest($3::bytea[], $4::int[]) o(txid, vout)
 			         WHERE EXISTS (SELECT 1 FROM wallet_coin c WHERE c.txid = o.txid AND c.vout = o.vout)) = $5::bigint",

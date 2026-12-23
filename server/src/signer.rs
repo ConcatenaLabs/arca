@@ -600,6 +600,8 @@ pub enum Request {
 		#[serde(default, skip_serializing_if = "Option::is_none")]
 		owner_sig: Option<String>,
 		credit: String,
+		#[serde(default, skip_serializing_if = "std::ops::Not::not")]
+		check: bool,
 	},
 }
 
@@ -3295,6 +3297,15 @@ impl SignerClient {
 			owner_sig: hex(owner_sig.as_ref()), check: true }).await.map(|_| ())
 	}
 
+	/// Whether the signer would sign what [`Self::channel_note`] asks, with
+	/// nothing signed: a refusal for good is [`SignerError::is_final`].
+	pub async fn check_channel_note(&self, policy: &arca_covenant::ChannelPolicy, state: &arca_covenant::State, owner_sig: Option<&Signature>,
+		credit: u64) -> Result<(), SignerError>
+	{
+		self.ask(&Request::ChannelNote { channel: WireChannel::from_policy(policy), state: WireState::from_state(state),
+			owner_sig: owner_sig.map(|s| hex(s.as_ref())), credit: credit.to_string(), check: true }).await.map(|_| ())
+	}
+
 	/// `S`'s credit note of the cumulative `credit` for the channel `policy`,
 	/// within the cap of `state`, which the owner signed (`owner_sig`), or
 	/// which is the channel's opening.
@@ -3302,7 +3313,7 @@ impl SignerClient {
 		credit: u64) -> Result<Signature, SignerError>
 	{
 		let r = self.ask(&Request::ChannelNote { channel: WireChannel::from_policy(policy), state: WireState::from_state(state),
-			owner_sig: owner_sig.map(|s| hex(s.as_ref())), credit: credit.to_string() }).await?;
+			owner_sig: owner_sig.map(|s| hex(s.as_ref())), credit: credit.to_string(), check: false }).await?;
 		let s = r.signature.ok_or_else(|| SignerError::Answer("no signature".into()))?;
 		Signature::from_slice(&unhex(&s).map_err(SignerError::Answer)?).map_err(|e| SignerError::Answer(e.to_string()))
 	}

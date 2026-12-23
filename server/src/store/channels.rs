@@ -360,15 +360,50 @@ impl Store {
 		Ok(())
 	}
 
-	/// Drops state `number` of channel `leaf` and the note it made, neither
-	/// signed: the signer refused it.
+	/// Every channel state row whose operator signature, or whose linked
+	/// credit note's signature, is still empty, oldest first.
+	pub async fn unsigned_channel_states(&self) -> Result<Vec<(ChannelStateRow, Option<ChannelNoteRow>)>, StoreError> {
+		let conn = self.conn().await?;
+		let rows = conn.query(&format!(
+			"SELECT {} FROM channel_state s
+			 WHERE s.operator_sig IS NULL
+			    OR EXISTS (SELECT 1 FROM channel_note n WHERE n.by_leaf = s.leaf_id AND n.by_number = s.number AND n.signature IS NULL)
+			 ORDER BY s.created_at, s.leaf_id, s.number",
+			STATE_COLUMNS.split(", ").map(|c| format!("s.{}", c)).collect::<Vec<_>>().join(", "),
+		), &[]).await?;
+		let mut out = Vec::with_capacity(rows.len());
+		for r in rows {
+			let st = state_row(&r)?;
+			let note = conn.query_opt(&format!("SELECT {} FROM channel_note WHERE by_leaf = $1 AND by_number = $2", NOTE_COLUMNS),
+				&[&&st.leaf_id[..], &i64_of(st.state.number)?]).await?;
+			out.push((st, note.as_ref().map(note_row).transpose()?));
+		}
+		Ok(out)
+	}
+
+	/// Drops state `number` of channel `leaf` and the note it made, only when
+	/// neither side has been signed by the operator. Locks both rows first so
+	/// a concurrent signature write cannot commit between check and delete.
 	pub async fn drop_channel_state(&self, leaf: &[u8; 32], number: u64) -> Result<(), StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		let n = i64_of(number)?;
+		let state_signed = t.query_opt(
+			"SELECT operator_sig IS NOT NULL FROM channel_state WHERE leaf_id = $1 AND number = $2 FOR UPDATE",
+			&[&&leaf[..], &n],
+		).await?.is_some_and(|r| r.get::<_, bool>(0));
+		let note_signed = t.query_opt(
+			"SELECT signature IS NOT NULL FROM channel_note WHERE by_leaf = $1 AND by_number = $2 FOR UPDATE",
+			&[&&leaf[..], &n],
+		).await?.is_some_and(|r| r.get::<_, bool>(0));
+		if state_signed || note_signed {
+			t.commit().await?;
+			return Ok(());
+		}
 		t.execute("DELETE FROM channel_note WHERE by_leaf = $1 AND by_number = $2 AND signature IS NULL",
-			&[&&leaf[..], &i64_of(number)?]).await?;
+			&[&&leaf[..], &n]).await?;
 		t.execute("DELETE FROM channel_state WHERE leaf_id = $1 AND number = $2 AND operator_sig IS NULL",
-			&[&&leaf[..], &i64_of(number)?]).await?;
+			&[&&leaf[..], &n]).await?;
 		t.commit().await?;
 		Ok(())
 	}

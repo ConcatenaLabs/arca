@@ -1268,6 +1268,22 @@ impl Watcher {
 				log::warn!("voided pending participation {} because {}", hex(&pid), why);
 			}
 		}
+		// Complete any owner-signed state that was waiting on the signer before
+		// judging which signed state is latest.
+		if let Some(row) = self.store.channel_latest(leaf_id).await? {
+			if row.operator_sig.is_none() {
+				let owner_sig = Signature::from_slice(&row.owner_sig).map_err(build("a signature"))?;
+				match self.signer.channel_state(&policy, &row.state, &owner_sig).await {
+					Ok(s) => {
+						self.store.set_channel_state_sig(leaf_id, row.state.number, s.as_ref().try_into().expect("64 bytes")).await?;
+					},
+					Err(e) if e.is_final() => {
+						let _ = self.store.drop_channel_state(leaf_id, row.state.number).await;
+					},
+					Err(e) => return Err(e.into()),
+				}
+			}
+		}
 		let Some(latest) = self.store.channel_latest_signed(leaf_id).await? else { return Ok(()) };
 		let at = self.channel_state_at(leaf_id, &policy, op).await?;
 		if at.number >= latest.state.number {

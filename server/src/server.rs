@@ -1670,6 +1670,7 @@ pub struct Server {
 	pub orders: Arc<crate::orders::Orders>,
 	pub rounds: Arc<Rounds>,
 	pub forfeits: Arc<Forfeits>,
+	pub channels: Arc<crate::channels::Channels>,
 	pub watcher: Arc<Watcher>,
 	pub gateway: Arc<Gateway>,
 	pub sends: Arc<crate::lightning::send::Sends>,
@@ -2188,7 +2189,7 @@ impl Server {
 		let replaced: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
 		let pinned_keepers = Arc::new(std::sync::Mutex::new(keepers.clone()));
 		tasks.push({
-			let (forfeits, orders, rounds) = (forfeits.clone(), orders.clone(), rounds.clone());
+			let (forfeits, orders, channels, rounds) = (forfeits.clone(), orders.clone(), channels.clone(), rounds.clone());
 			let (signer, pinned, replaced) = (cosigner.signer().clone(), pinned_keepers.clone(), replaced.clone());
 			let fill_due = rounds.fill_due();
 			let (store, mut events) = (store.clone(), nursery.subscribe());
@@ -2236,6 +2237,11 @@ impl Server {
 						Ok(n) => log::info!("{} fill(s) of resting orders completed", n),
 						Err(e) => log::warn!("fills of resting orders left unsigned: {}", e),
 					}
+					match channels.finish_unsigned().await {
+						Ok(0) => {},
+						Ok(n) => log::info!("{} channel update(s) left unsigned completed", n),
+						Err(e) => log::warn!("channel updates left unsigned: {}", e),
+					}
 				}
 			})
 		});
@@ -2246,7 +2252,7 @@ impl Server {
 		let app = Arc::new(App {
 			store: store.clone(), params: params.clone(), boards: boards.clone(), cosigner: cosigner.clone(),
 			participations: participations.clone(), plans: plans.clone(), orders: orders.clone(), rounds: rounds.clone(), forfeits: forfeits.clone(),
-			channels, certification, anchor_depth: config.finality.anchor_depth, max_request: config.max_request_bytes,
+			channels: channels.clone(), certification, anchor_depth: config.finality.anchor_depth, max_request: config.max_request_bytes,
 			challenge_ttl: Duration::from_secs(config.challenge_ttl_seconds),
 			holding_back_unauthenticated: config.holding_back_unauthenticated,
 			chain_pool_for: Duration::from_secs(config.limits.chain_pool_seconds),
@@ -2295,7 +2301,7 @@ impl Server {
 		log::info!("arca server on {}: operator {}, genesis {}, assets {}", addr, crate::signer::hex(&operator.serialize()), genesis,
 			params.assets.ids().iter().map(|a| a.to_string()).collect::<Vec<_>>().join(", "));
 		Ok(Server { addr, metrics_addr, store, params, finality, nursery, boards, wallet, cosigner, participations, plans, orders, rounds,
-			forfeits, watcher, gateway, sends, receives, config: std::sync::Mutex::new(config.clone()), tasks })
+			forfeits, channels, watcher, gateway, sends, receives, config: std::sync::Mutex::new(config.clone()), tasks })
 	}
 
 	/// Takes the assets `config` serves, each with its smallest leaf, its
