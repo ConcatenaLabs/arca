@@ -86,7 +86,8 @@ impl Running {
 		node::list_fee_asset(&rt, x, 100_000_000);
 		let s = keypair("operator");
 		let genesis = rt.client().genesis_hash().unwrap();
-		let signer = tokio::task::block_in_place(|| SignerProcess::start(&s, genesis));
+		let node_url = format!("http://127.0.0.1:{}/", rt.node.rpc_port());
+		let signer = tokio::task::block_in_place(|| SignerProcess::start_with_node(&s, genesis, Some(node_url)));
 		let mnemonic = signer.dir.join("wallet.mnemonic");
 		std::fs::write(&mnemonic, MNEMONIC).unwrap();
 		let mut config = Config {

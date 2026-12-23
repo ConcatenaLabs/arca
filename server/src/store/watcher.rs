@@ -277,6 +277,14 @@ impl Store {
 		rows.iter().map(|r| Ok((array32(r.get(0), "txid")?, r.get::<_, i32>(1) as u32))).collect()
 	}
 
+	/// [`Self::sightings_of`], with each row's `seen_in` (`"mempool"` or `"block"`).
+	pub async fn sightings_with_source(&self, script_pubkey: &[u8]) -> Result<Vec<([u8; 32], u32, String)>, StoreError> {
+		let conn = self.conn().await?;
+		let rows = conn.query("SELECT txid, vout, seen_in FROM script_sighting WHERE script_pubkey = $1 ORDER BY seen_at, txid, vout",
+			&[&script_pubkey]).await?;
+		rows.iter().map(|r| Ok((array32(r.get(0), "txid")?, r.get::<_, i32>(1) as u32, r.get(2)))).collect()
+	}
+
 	/// The leaves whose forfeits the database holds whole (the operator's
 	/// half in) for more than one round: each two operator signatures under
 	/// one salt, which a signer that let a lost round's participation run

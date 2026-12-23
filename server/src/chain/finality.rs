@@ -484,7 +484,8 @@ impl FinalityService {
 		}
 		self.anchor_ok.store(anchor.ok(), Ordering::SeqCst);
 
-		let (scanned, left) = self.scan_mempool(&mut seen).await?;
+		let tip_connected = self.store.tip_block().await?.map(|b| b.hash);
+		let (scanned, left) = self.scan_mempool(&mut seen, tip_connected).await?;
 
 		let top = self.store.tip_block().await?;
 		if let Some(top) = &top {
@@ -515,9 +516,20 @@ impl FinalityService {
 	/// Scans transactions new to the mempool for sightings and spends, for at
 	/// most [`MEMPOOL_BUDGET`]: those it does not reach are new on the next
 	/// pass. Returns how many it read and how many it left.
-	async fn scan_mempool(&self, seen: &mut HashSet<Txid>) -> Result<(usize, usize), FinalityError> {
+	async fn scan_mempool(&self, seen: &mut HashSet<Txid>, tip_connected: Option<[u8; 32]>) -> Result<(usize, usize), FinalityError> {
 		let now: HashSet<Txid> = self.call(|c| c.mempool()).await?.into_iter().collect();
 		seen.retain(|t| now.contains(t));
+		// Only prune mempool-only sightings if the node's chain tip did not
+		// advance past the block we just connected: otherwise a tx that
+		// confirmed in the new block left the mempool before connect_block
+		// promoted its sighting to `block`.
+		if let Some(connected) = tip_connected {
+			let tip_now = self.call(|c| c.tip()).await?;
+			if tip_now.to_byte_array() == connected {
+				let live: Vec<[u8; 32]> = now.iter().map(|t| t.to_byte_array()).collect();
+				self.store.prune_mempool_sightings(&live).await?;
+			}
+		}
 		let fresh: Vec<Txid> = now.iter().filter(|t| !seen.contains(*t)).copied().collect();
 		if fresh.is_empty() {
 			return Ok((0, 0));

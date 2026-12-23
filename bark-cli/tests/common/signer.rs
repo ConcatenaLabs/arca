@@ -39,12 +39,24 @@ impl SignerProcess {
 	/// `--no-keepers`), started with `extra` arguments (where each keeper is
 	/// reached): every start and resume passes them.
 	pub fn start_with(key: &Keypair, genesis: BlockHash, create: Vec<String>, extra: Vec<String>) -> SignerProcess {
+		Self::start_with_node(key, genesis, create, extra, None)
+	}
+
+	pub fn start_with_node(key: &Keypair, genesis: BlockHash, create: Vec<String>, mut extra: Vec<String>, node_url: Option<String>) -> SignerProcess {
 		static N: AtomicUsize = AtomicUsize::new(0);
 		// Short: a Unix socket path is limited to about 100 bytes.
 		let dir = PathBuf::from(format!("/tmp/arca-cli-signer-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
 		std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+		if let Some(url) = node_url {
+			let cookie = dir.join("chain.cookie");
+			std::fs::write(&cookie, "arca:arca").unwrap();
+			extra.push("--chain-node".into());
+			extra.push(url);
+			extra.push("--chain-cookie".into());
+			extra.push(cookie.to_str().unwrap().into());
+		}
 		let file = dir.join("operator.key");
 		std::fs::write(&file, key.secret_bytes().iter().map(|b| format!("{:02x}", b)).collect::<String>()).unwrap();
 		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();

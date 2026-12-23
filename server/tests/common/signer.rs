@@ -14,6 +14,7 @@ pub struct SignerProcess {
 	child: Child,
 	pub dir: PathBuf,
 	pub socket: PathBuf,
+	chain_extra: Vec<String>,
 }
 
 fn hex(b: &[u8]) -> String {
@@ -73,14 +74,27 @@ pub fn create_record_with(key_file: &std::path::Path, genesis: BlockHash, record
 
 impl SignerProcess {
 	pub fn start(key: &Keypair, genesis: BlockHash) -> SignerProcess {
+		Self::start_with_node(key, genesis, None)
+	}
+
+	pub fn start_with_node(key: &Keypair, genesis: BlockHash, node_url: Option<String>) -> SignerProcess {
 		let dir = signer_dir();
 		let file = key_file(&dir, key, 0o600);
 		let socket = dir.join("signer.sock");
 		let made = create_record(&file, genesis, &dir.join("signer.record"));
 		assert!(made.status.success(), "the signer's record: {}", String::from_utf8_lossy(&made.stderr));
+		let chain_extra = match node_url {
+			Some(url) => {
+				let cookie = dir.join("chain.cookie");
+				std::fs::write(&cookie, "arca:arca").unwrap();
+				vec!["--chain-node".into(), url, "--chain-cookie".into(), cookie.to_str().unwrap().into()]
+			},
+			None => vec![],
+		};
 		let child = Command::new(env!("CARGO_BIN_EXE_arca-signer"))
 			.args(["--key-file", file.to_str().unwrap(), "--genesis", &genesis.to_string(), "--socket", socket.to_str().unwrap(),
 				"--record", dir.join("signer.record").to_str().unwrap()])
+			.args(&chain_extra)
 			.stdout(Stdio::null()).stderr(Stdio::null())
 			.spawn().unwrap();
 		let start = Instant::now();
@@ -88,7 +102,7 @@ impl SignerProcess {
 			assert!(start.elapsed() < Duration::from_secs(20), "the signer did not open its socket");
 			std::thread::sleep(Duration::from_millis(50));
 		}
-		SignerProcess { child, dir, socket }
+		SignerProcess { child, dir, socket, chain_extra }
 	}
 
 	/// The signer's one-spend record.
@@ -123,6 +137,7 @@ impl SignerProcess {
 		self.child = Command::new(env!("CARGO_BIN_EXE_arca-signer"))
 			.args(["--key-file", file.to_str().unwrap(), "--genesis", &genesis.to_string(), "--socket", self.listens_at().to_str().unwrap(),
 				"--record", self.record().to_str().unwrap()])
+			.args(&self.chain_extra)
 			.args(extra)
 			.stdout(Stdio::null()).stderr(log)
 			.spawn().unwrap();
@@ -147,6 +162,7 @@ impl SignerProcess {
 		self.child = Command::new(env!("CARGO_BIN_EXE_arca-signer"))
 			.args(["--key-file", file.to_str().unwrap(), "--genesis", &genesis.to_string(), "--socket", self.listens_at().to_str().unwrap(),
 				"--record", self.record().to_str().unwrap()])
+			.args(&self.chain_extra)
 			.stdout(Stdio::null()).stderr(Stdio::null())
 			.spawn().unwrap();
 		let start = Instant::now();

@@ -141,13 +141,28 @@ async fn record_scan(tx: &tokio_postgres::Transaction<'_>, scan: &Scan, seen_in:
 	let txids: Vec<Vec<u8>> = scan.outputs.iter().map(|o| o.txid.to_vec()).collect();
 	let vouts: Vec<i32> = scan.outputs.iter().map(|o| o.vout as i32).collect();
 	let scripts: Vec<Vec<u8>> = scan.outputs.iter().map(|o| o.script_pubkey.clone()).collect();
+	let assets: Vec<Option<Vec<u8>>> = scan.outputs.iter().map(|o| o.explicit.map(|(a, _)| a.to_vec())).collect();
+	let values: Vec<Option<i64>> = scan.outputs.iter().map(|o| o.explicit.and_then(|(_, v)| i64::try_from(v).ok())).collect();
+	// Only record a sighting when the output is explicit and matches the
+	// expected asset and value for the watched script, so third-party dust or
+	// wrong-asset sends to public leaf scripts cannot freeze coins or strand
+	// held rounds.
 	tx.execute(
 		"INSERT INTO script_sighting (script_pubkey, txid, vout, seen_in)
-		 SELECT o.s, o.t, o.v, $4 FROM unnest($1::bytea[], $2::bytea[], $3::int4[]) AS o(s, t, v)
+		 SELECT o.s, o.t, o.v, $6
+		 FROM unnest($1::bytea[], $2::bytea[], $3::int4[], $4::bytea[], $5::int8[]) AS o(s, t, v, asset, val)
 		 JOIN arca_script a ON a.script_pubkey = o.s
+		 LEFT JOIN leaf l ON l.leaf_id = a.leaf_id
+		 WHERE o.asset IS NOT NULL AND o.val IS NOT NULL AND o.val > 0
+		   AND (
+		     (a.kind IN ('leaf', 'board') AND l.leaf_id IS NOT NULL AND o.asset = l.asset AND o.val = l.value)
+		     OR (a.kind = 'checkpoint' AND l.leaf_id IS NOT NULL AND o.asset = l.asset
+		         AND EXISTS (SELECT 1 FROM transfer_input ti WHERE ti.leaf_id = a.leaf_id AND ti.checkpoint_value = o.val))
+		     OR a.kind = 'connector'
+		   )
 		 ON CONFLICT (script_pubkey, txid, vout) DO UPDATE SET seen_in = 'block'
 		 WHERE EXCLUDED.seen_in = 'block'",
-		&[&scripts, &txids, &vouts, &seen_in],
+		&[&scripts, &txids, &vouts, &assets, &values, &seen_in],
 	).await?;
 	tx.execute(
 		"INSERT INTO tree_sighting (script_pubkey, txid, vout, seen_in)
@@ -418,6 +433,46 @@ impl Store {
 		record_scan(&tx, scan, "mempool").await?;
 		tx.commit().await?;
 		Ok(())
+	}
+
+	/// Drops sightings that were seen only in the mempool whose transactions
+	/// are no longer present in `live_txids` (evicted or replaced without
+	/// confirming), and notifies affected batches via `watch_touch`. Confirmed
+	/// sightings (`seen_in = 'block'`) and transactions recorded in `tx_block`
+	/// are never removed.
+	pub async fn prune_mempool_sightings(&self, live_txids: &[[u8; 32]]) -> Result<u64, StoreError> {
+		let live: Vec<Vec<u8>> = live_txids.iter().map(|t| t.to_vec()).collect();
+		let mut conn = self.conn().await?;
+		let tx = conn.transaction().await?;
+		let a_rows = tx.query(
+			"WITH del AS (
+			   DELETE FROM script_sighting s
+			   WHERE s.seen_in = 'mempool'
+			     AND NOT (s.txid = ANY($1::bytea[]))
+			     AND NOT EXISTS (SELECT 1 FROM tx_block tb WHERE tb.txid = s.txid)
+			   RETURNING s.script_pubkey
+			 )
+			 SELECT DISTINCT a.leaf_id FROM del d JOIN arca_script a ON a.script_pubkey = d.script_pubkey",
+			&[&live],
+		).await?;
+		let a_leaves: Vec<Vec<u8>> = a_rows.iter().map(|r| r.get(0)).collect();
+		if !a_leaves.is_empty() {
+			tx.execute("SELECT watch_touch_leaves($1::bytea[])", &[&a_leaves]).await?;
+		}
+		let b = tx.execute(
+			"WITH del AS (
+			   DELETE FROM tree_sighting s
+			   WHERE s.seen_in = 'mempool'
+			     AND NOT (s.txid = ANY($1::bytea[]))
+			     AND NOT EXISTS (SELECT 1 FROM tx_block tb WHERE tb.txid = s.txid)
+			   RETURNING s.script_pubkey
+			 )
+			 INSERT INTO watch_touch (round_id, vout)
+			 SELECT DISTINCT ts.round_id, ts.batch_vout FROM del d JOIN tree_script ts ON ts.script_pubkey = d.script_pubkey",
+			&[&live],
+		).await?;
+		tx.commit().await?;
+		Ok(a_leaves.len() as u64 + b)
 	}
 
 	/// Every connection and disconnection, in order: `(kind, height, hash)`.

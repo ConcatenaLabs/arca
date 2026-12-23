@@ -115,3 +115,99 @@ fn the_bond_reads_both_endings_of_a_lock_together() {
 	}
 	println!("CLAIM and REFUND alone: valid, and read as nothing of the operator's");
 }
+
+/// A lineage spending an `htlc-2` lock through `REFUND-C` must be refused by
+/// `CoinRecord::resolve` whenever the policy's `now` has not reached the
+/// lock's timeout `T`, and accepted once `now >= T`.
+#[test]
+fn lineage_refuses_lock_refund_before_timeout() {
+	let genesis = BlockHash::from_byte_array(label32("htlc2 refund timeout genesis"));
+	let chain = Chain::new(genesis);
+	let (s, payer, payee, refunder, next_owner) = (
+		keypair("rt S"), keypair("rt P"), keypair("rt Q"), keypair("rt P refund"), keypair("rt P2"),
+	);
+	let x = asset("rt X");
+	let timeout = MedianTime::from_consensus(1_800_000_000).unwrap();
+	let preimage = label32("rt preimage");
+	let exit_delay = RelativeTime::from_units(254).unwrap();
+	let refund_delay = RelativeTime::from_units(262).unwrap();
+
+	let board = BoardRecord {
+		template: Template::Board1,
+		owner: xonly(&payer), owner_nonce: label32("rt board owner"), operator_nonce: label32("rt board op"),
+		exit_delay, asset: x, value: 1_000_000, chain, operator: xonly(&s), landing: None,
+	};
+	let board_tx = elements::Transaction {
+		version: 2, lock_time: elements::LockTime::ZERO,
+		input: vec![elements::TxIn::default()],
+		output: vec![board.output().txout()],
+	};
+	let board_rec = CoinRecord::Board(board);
+	let policy_at = |t: u32| WalletPolicy::new(chain, xonly(&s), MedianTime::from_consensus(t).unwrap());
+	let board_valid = board_rec.resolve(std::slice::from_ref(&board_tx), &policy_at(1_799_000_000)).unwrap();
+
+	// Transfer 1: payer locks the coin to payee with timeout `T`.
+	let lock_terms = LockTerms { payment_hash: sha256(&preimage), timeout, refunder: xonly(&refunder), refund_delay };
+	let lock_leaf = NewLeaf {
+		owner: xonly(&payee), owner_nonce: label32("rt lock owner"), creator_nonce: label32("rt lock creator"),
+		exit_delay, htlc: None, lock: Some(lock_terms), landing: None, v2: false,
+	};
+	let lock_out = ExplicitOutput::new(x, 998_000, lock_leaf.policy(xonly(&s), chain).script_pubkey());
+	let plan1 = TransferPlan {
+		inputs: vec![(board_valid, 999_000)],
+		outputs: vec![lock_out.clone()],
+		checkpoint_exit: false,
+		locks: vec![None],
+	};
+	let cp1 = plan1.checkpoint_message(0).unwrap().digest;
+	let re1 = plan1.reassignment_message(0).unwrap().digest;
+	let lock_rec = CoinRecord::Transfer(Box::new(Transfer {
+		inputs: vec![TransferInput {
+			coin: board_rec, checkpoint_value: 999_000,
+			checkpoint: Pair { operator: sig(&s, &cp1), owner: sig(&payer, &cp1) },
+			reassignment: Pair { operator: sig(&s, &re1), owner: sig(&payer, &re1) },
+			exit: false, lock: None,
+		}],
+		outputs: vec![lock_out],
+		index: 0,
+		leaf: lock_leaf,
+	}));
+	let lock_valid = lock_rec.resolve(std::slice::from_ref(&board_tx), &policy_at(1_799_000_000)).unwrap();
+
+	// Transfer 2: operator + refunder co-sign REFUND-C into `next_owner`.
+	let next_leaf = NewLeaf {
+		owner: xonly(&next_owner), owner_nonce: label32("rt next owner"), creator_nonce: label32("rt next creator"),
+		exit_delay, htlc: None, lock: None, landing: None, v2: false,
+	};
+	let next_out = ExplicitOutput::new(x, 996_000, next_leaf.policy(xonly(&s), chain).script_pubkey());
+	let plan2 = TransferPlan {
+		inputs: vec![(lock_valid, 997_000)],
+		outputs: vec![next_out.clone()],
+		checkpoint_exit: false,
+		locks: vec![Some(LockSpend::Refund)],
+	};
+	let cp2 = plan2.checkpoint_message(0).unwrap().digest;
+	let re2 = plan2.reassignment_message(0).unwrap().digest;
+	let refunded_rec = CoinRecord::Transfer(Box::new(Transfer {
+		inputs: vec![TransferInput {
+			coin: lock_rec, checkpoint_value: 997_000,
+			checkpoint: Pair { operator: sig(&s, &cp2), owner: sig(&refunder, &cp2) },
+			reassignment: Pair { operator: sig(&s, &re2), owner: sig(&refunder, &re2) },
+			exit: false, lock: Some(LockSpend::Refund),
+		}],
+		outputs: vec![next_out],
+		index: 0,
+		leaf: next_leaf,
+	}));
+
+	// Before timeout T: lineage MUST be refused.
+	let before = refunded_rec.resolve(std::slice::from_ref(&board_tx), &policy_at(1_799_999_999));
+	assert!(matches!(before, Err(TransferError::LockSpend(0))), "refund before T must be refused: {:?}", before);
+
+	// At and after timeout T: lineage is accepted, and latest_time() reports T.
+	assert_eq!(refunded_rec.latest_time(), 1_800_000_000);
+	let at_t = refunded_rec.resolve(std::slice::from_ref(&board_tx), &policy_at(1_800_000_000)).unwrap();
+	assert_eq!(at_t.value, 996_000);
+	let after_t = refunded_rec.resolve(std::slice::from_ref(&board_tx), &policy_at(1_800_000_060)).unwrap();
+	assert_eq!(after_t.value, 996_000);
+}
