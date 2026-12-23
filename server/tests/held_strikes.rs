@@ -51,6 +51,7 @@ async fn start() -> Running {
 	let x = r.x;
 	r.fund_wallet_in(x, 50_000_000).await;
 	r.fund_wallet_in(x, 50_000_000).await;
+	r.fund_wallet_in(x, 50_000_000).await;
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
@@ -246,6 +247,7 @@ async fn a_struck_coin_runs_alone_and_its_strike_ends_when_it_answers() {
 	// C gives its coin up again, waits, and runs alone, answering this time.
 	let idc2 = submit(&r, &c, &keypair("C 2"), VALUE);
 	// Two rounds held at once take two coins of the operator's wallet.
+	r.fund_wallet_in(x, 50_000_000).await;
 	r.fund_wallet_in(x, 50_000_000).await;
 	r.fund_wallet_in(x, 50_000_000).await;
 	advance_mtp(&r, 700).await;
@@ -495,6 +497,7 @@ async fn a_strike_falls_on_the_droppers_coins_and_never_on_its_payers_change() {
 	let now = mtp(&r).to_consensus_u32();
 	println!("they wait {} s from now (the strike counts from M's two)", until.saturating_sub(now));
 	assert!(until.saturating_sub(now) > 700, "the wait doubled from M's two strikes");
+	r.fund_wallet_in(x, 50_000_000).await;
 	r.fund_wallet_in(x, 50_000_000).await;
 	r.fund_wallet_in(x, 50_000_000).await;
 	advance_mtp(&r, until.saturating_sub(now) + 1).await;
