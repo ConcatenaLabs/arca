@@ -45,6 +45,14 @@
 //! spend a coin before the coin. None of them is counted until its step has
 //! checked it.
 //!
+//! A channel leaf the restore holds is read from the operator before the
+//! restore's `sync` ([`Wallet::channel_sync`]): every state of it both sides
+//! signed, each checked and kept, so that the wallet answers whichever of
+//! them is published on the chain, and the latest credit note. A note is
+//! the operator's signature alone, and one it withholds leaves no trace, so
+//! the restore says that the channel's balance rests on the operator's
+//! answer (`channels`).
+//!
 //! What cannot be recovered is said with its reason (`not_recovered`): a
 //! record the server withholds and the published tree does not hold, a coin
 //! failing a check, and receive requests handed out and never paid, which no
@@ -86,7 +94,8 @@ use elements::secp256k1_zkp::XOnlyPublicKey;
 use elements::{AssetId, Txid};
 use serde_json::{json, Value};
 
-use arca_covenant::{connector_asset, Batch, CoinRecord, Forfeit, LeafId, MedianTime, RelativeTime, Template, TransferPlan, ValidCoin, ValidOrigin};
+use arca_covenant::spend::Pair;
+use arca_covenant::{connector_asset, Batch, CoinRecord, CoinTerms, Forfeit, LeafId, MedianTime, RelativeTime, Template, TransferPlan, ValidCoin, ValidOrigin};
 
 use super::chain::{hex, unhex, unhex32};
 use super::client::{participation_id, Wanted, LEAF_DATA_PAGES, LEAF_PAGE};
@@ -107,14 +116,38 @@ pub(crate) const RESTORED_NOTE: &str = "the wallet was restored from its mnemoni
 
 /// What a restore says of the history it leaves to `sync`.
 pub(crate) const HISTORY_NOTE: &str = "the coins the server serves as given up for good (a transfer the operator co-signed, a \
-	participation it released) are checked a few at a time by each sync after the restore, with every check a restore makes, until \
-	left is 0: they make the wallet's history, and none is counted until it is checked. A coin the server serves as unspent that one of \
-	the records it serves names as spent waits with them";
+	participation it released), each with its owner's own signatures of how, are checked a few at a time by each sync after the \
+	restore, with every check a restore makes, until left is 0: they make the wallet's history, none is counted until it is \
+	checked, and sync is due until none is left. A coin the server serves as unspent that one of the records it serves names as \
+	spent, under the pair that spends it, waits with them. A coin served as given up without such signatures is checked at once";
 
 /// What a restore says of the watchtowers' deposits it leaves owed.
 pub(crate) const DEPOSITS_NOTE: &str = "the coins restored are deposited with the watchtowers right after the restore returns (the \
 	command deposits, which the program runs at once); until they are, a coin rests on this wallet alone to answer anything published \
 	on the chain against it, and every sync makes them first while they are owed";
+
+/// Why a restore takes no part in a participation the server serves as
+/// under way without a forfeit of the coin's owner for its round.
+pub(crate) const STALE_PARTICIPATION_NOTE: &str = "a participation is taken up after a restore only on a forfeit its owner signed \
+	for its round, or on its new leaves held from a final round: its owner's attestation alone may be of one voided long ago, \
+	served again. The coin stays given up to it at the operator until the operator voids it or it expires, or withdraw_participation \
+	takes it back while the operator holds it pending, and goes home at its date if neither comes first";
+
+/// What a participation a restore kept withdrawn says once its new leaves
+/// are taken ([`Wallet::rebuild_participation`]), as a take that signs
+/// nothing says it (`unsigned`: each refusal the wallet would make of the
+/// leaves under the bound it signs a forfeit under).
+pub(crate) const WITHDRAWN_TAKEN_NOTE: &str = "taken without signing anything: the participation was served with no forfeit of its coins' \
+	owner for its round, so the wallet took no part in it, and its round is final at the wallet's node with its new leaves opened by \
+	their preimage; a coin given up for them of which the wallet holds no forfeit of its own is held as given (handed): counted \
+	nowhere, and exitable";
+
+/// What a restore says of the channel leaves it holds.
+pub(crate) const CHANNELS_NOTE: &str = "a channel leaf restored from the mnemonic stands as the operator serves it: each state of it \
+	both sides signed is checked and kept, every one of them, but a credit note is signed by the operator alone, and a note it \
+	withholds cannot be found on the chain or anywhere else: the credit the channel was paid and has not folded, and so its balance, \
+	rests on the operator's answer. The wallet deposits the channel's latest state and note with its watchtowers, which answer \
+	an earlier state published on the chain and claim the credit should the wallet be away";
 
 /// What a restore from published trees says of what it took.
 pub(crate) const OFFLINE_NOTE: &str = "restored from published trees, with no word from the operator: every coin is checked against \
@@ -145,6 +178,46 @@ fn auth_time(first: u32, now: MedianTime) -> Result<MedianTime, String> {
 struct Taken {
 	entry: Value,
 	coin: ValidCoin,
+}
+
+/// A participation as the server serves it, its id recomputed from every
+/// part of it ([`Wallet::served_participation`]).
+struct ServedParticipation {
+	/// The id the server names.
+	pid: String,
+	/// The id its parts make.
+	computed: [u8; 32],
+	inputs: Vec<LeafId>,
+	/// Each leaf it wants: its owner nonce and key, asset and value.
+	nonces: Vec<([u8; 32], XOnlyPublicKey, AssetId, u64)>,
+	/// What the wallet keeps of each output it wants, in order.
+	wanted_json: Vec<Value>,
+}
+
+/// Whether `f`, a forfeit the server serves of the coin of `leaf` (its
+/// asset and value, its id), is its owner's: the owner's half over the
+/// forfeit the coin and the forfeit's own terms (its round and connector,
+/// unlock hash, refund delay and margin) build.
+fn forfeit_by_owner(leaf: &arca_covenant::LeafPolicy, asset: AssetId, value: u64, coin_id: LeafId, f: &Value) -> bool {
+	let (Ok(rtx), Ok(unlock)) = (Txid::from_str(f["round_txid"].as_str().unwrap_or("")), unhex32(f["unlock_hash"].as_str().unwrap_or("")))
+	else { return false };
+	let vout = f["connector_vout"].as_u64().unwrap_or(0) as u32;
+	let Ok(refund) = RelativeTime::from_units(f["refund_delay_units"].as_u64().unwrap_or(0) as u16) else { return false };
+	let margin = amount(&f["margin"], "a forfeit's margin").unwrap_or(0);
+	Forfeit::new(*leaf, (asset, value), coin_id, unlock, connector_asset(rtx, vout), refund, margin).ok()
+		.zip(signature(&f["owner_sig"]))
+		.is_some_and(|(ff, s)| arca_covenant::sign::verify_digest(&s, &ff.message().digest, &leaf.owner))
+}
+
+/// A restore's split of the coins served (`entries`) into those it checks at
+/// once and its history ([`Wallet::split_history`]), held to
+/// [`HISTORY_MOST`]: past it, every coin served is checked at once, and the
+/// number the history would have held is said.
+fn history_at_most(entries: &[Value], split: (Vec<Value>, Vec<Value>)) -> (Vec<Value>, Vec<Value>, Option<usize>) {
+	match split {
+		(_, later) if later.len() > HISTORY_MOST => (entries.to_vec(), vec![], Some(later.len())),
+		(now, later) => (now, later, None),
+	}
 }
 
 /// Why a served coin could not be restored: passing (the chain, node,
@@ -310,9 +383,24 @@ pub const HISTORY_WAIT_MOST: u32 = 6 * 3600;
 /// for a transaction it rests on ([`HISTORY_WAIT_MOST`]).
 pub(crate) const WAITING_SINCE: &str = "waiting_since";
 
+/// Where the wallet keeps the median time the last step of a restore's
+/// history stopped at an error (empty when the time could not be read),
+/// until a step ends without one or the history is done: the schedule is
+/// due again a little after it, not at once over and over
+/// ([`Wallet::sync_schedule`]).
+pub(crate) const HISTORY_FAILED: &str = "restore_history_failed";
+
 /// The most coins of a restore's history one step checks
 /// ([`Wallet::restore_history`]).
 pub const HISTORY_STEP: usize = 20;
+
+/// The most coins a restore leaves to its history
+/// ([`Wallet::restore_history`]): a restore served more coins given up for
+/// good, each with its owner's signatures of how, checks every coin before
+/// it returns, as a restore at once does. The history is drained at every
+/// sync ([`Wallet::sync_schedule`] holds `sync` due while any is left), so
+/// it stays short enough to pass long before any coin's exit date.
+pub const HISTORY_MOST: usize = 5_000;
 
 /// How long a slice of a restore's history `sync` runs, at most, past the
 /// coin it was checking when the time ran out (milliseconds,
@@ -949,7 +1037,12 @@ impl Wallet {
 		// whole restore, whichever coin it comes with.
 		self.keepers_acknowledged(&info, &entries)?;
 		self.no_foreign_acks(&info, &entries)?;
-		let (now_entries, history) = if at_once { (entries.clone(), vec![]) } else { self.split_history(&entries)? };
+		// At most HISTORY_MOST coins are left to the history: past that, every
+		// coin served is checked before the restore returns, as at once.
+		let (now_entries, history, over) = match at_once {
+			true => (entries.clone(), vec![], None),
+			false => history_at_most(&entries, self.split_history(&entries)?),
+		};
 		self.keep_history(&history)?;
 		let TakenServed { mut restored, not_recovered, mut notes, given_elsewhere: _, misses: _, batch_stubs: _, .. } =
 			self.take_served(&info, &now_entries, &served_receives, false, Some(&mut steps))?;
@@ -1004,6 +1097,10 @@ impl Wallet {
 				v["state"] = json!(c.state);
 			}
 		}
+		// Each channel leaf held: every state of it both sides signed read and
+		// checked, and its latest note, before the sync deposits it.
+		let channels = self.restore_channels()?;
+		steps.lap(self, "channels");
 		// Offline-refresh plans bound to the mailbox key: kept, their keys
 		// checked against the mnemonic; `sync` takes up each step whose round
 		// is final.
@@ -1020,20 +1117,51 @@ impl Wallet {
 		let sync = self.sync_with(true, at_once, false, None)?;
 		steps.lap(self, "sync");
 		let left = self.history_left()?;
+		let mut history = json!({"left": left, "loading": left > 0, "note": self.spelling.say(HISTORY_NOTE)});
+		if let Some(n) = over {
+			history["checked_at_once"] = json!(n);
+			history["most"] = json!(HISTORY_MOST);
+		}
 		let mut out = json!({
 			"served": entries.len(), "restored": restored, "not_recovered": not_recovered, "notes": notes, "mailbox": mailbox_read,
-			"plans": plans, "history": {"left": left, "loading": left > 0, "note": self.spelling.say(HISTORY_NOTE)},
+			"plans": plans, "history": history,
 			"requests": {"lapses_at": until.max(held_until), "note": self.spelling.say(RESTORED_NOTE)},
 			"sync": sync,
 		});
 		if !at_once {
 			out["deposits"] = json!({"owed": true, "note": self.spelling.say(DEPOSITS_NOTE)});
 		}
+		if let Some(c) = channels {
+			out["channels"] = c;
+		}
 		if let Some(n) = read_note {
 			out["note"] = json!(n);
 		}
 		out["cost_by_step"] = steps.done();
 		Ok(out)
+	}
+
+	/// What a restore does for the channel leaves it holds: each one read
+	/// from the operator ([`Wallet::channel_sync`]: every state both sides
+	/// signed, each checked and kept, and the latest note), whatever it is
+	/// now (live, on its way home on the chain, given up to a participation,
+	/// held under a forfeit, pending its round): any of them may still come
+	/// home by its exit, which answers only from what the wallet keeps. And
+	/// the note that its balance rests on the operator's answer
+	/// ([`CHANNELS_NOTE`]). `None` when the wallet holds no channel leaf.
+	pub(crate) fn restore_channels(&self) -> Result<Option<Value>, Error> {
+		let mut synced = vec![];
+		let mut held = false;
+		for c in self.store.coins_not_in(&super::store::GONE)? {
+			if self.channel_worth(&c)?.is_none() {
+				continue;
+			}
+			held = true;
+			let mut v = self.channel_sync(&c.leaf_id).unwrap_or_else(|e| json!({"leaf_id": c.leaf_id, "error": e.to_string()}));
+			v["coin_state"] = json!(c.state);
+			synced.push(v);
+		}
+		Ok(held.then(|| json!({"synced": synced, "note": self.spelling.say(CHANNELS_NOTE)})))
 	}
 
 	/// Restores the wallet's leaves from published trees alone (`trees`,
@@ -2330,6 +2458,19 @@ impl Wallet {
 		}
 
 		if let Some(st) = steps.as_deref_mut() { st.lap(self, "given"); }
+		// Each channel leaf taken, read from the operator before anything
+		// follows it on the chain ([`Wallet::channel_sync`]): every state both
+		// sides signed, and the latest note. An exit of it (its leaf found on
+		// the chain below, or a coin taken home later) answers whichever state
+		// is published only from what the wallet keeps. An operator that does
+		// not answer leaves the channel to the restore's channels' read, and
+		// to every sync after.
+		for (id, t) in &taken {
+			if t.coin.leaf.channel_policy().is_some() {
+				let _ = self.channel_sync(id);
+			}
+		}
+		if let Some(st) = steps.as_deref_mut() { st.lap(self, "channels"); }
 		// A leaf the lost wallet took home: its own output on the chain, found
 		// and followed as an exit would (its claim, a forfeit or a checkpoint
 		// that took it, or the exit to go on), never held live.
@@ -3208,51 +3349,157 @@ impl Wallet {
 
 	/// Whether the server serves coin `e` as given up for good: in a
 	/// transfer the operator co-signed, or in a participation it released.
-	/// Its word decides only when the coin is checked, never whether: the
-	/// coin is checked with every other check later
-	/// ([`Self::restore_history`]).
+	/// Its word alone defers no coin to the history: its owner's signatures
+	/// of how must check first ([`Self::given_up_by_owner`]), and the coin is
+	/// checked with every other check later ([`Self::restore_history`]).
 	fn given_for_good(e: &Value) -> bool {
 		e["given"].as_array().into_iter().flatten()
 			.any(|g| g["transfer"]["state"] == "signed" || g["participation"]["state"] == "released")
 	}
 
+	/// Whether the server's word that coin `e` was given up for good is
+	/// backed by its owner's own signatures, checked over the coin's terms
+	/// read from its record alone (`terms`, [`CoinRecord::terms`]) before
+	/// anything of it is read from the chain: a transfer served as co-signed
+	/// whose checkpoint pair, the owner's half and the operator's, spends the
+	/// coin into its checkpoint; or a participation served as released whose
+	/// id its served parts make and which names the coin, with the owner's
+	/// attestation over that id and the owner's forfeit of the coin for its
+	/// current round. The server's word alone, or a signature that does not
+	/// check, is no evidence.
+	fn given_up_by_owner(&self, e: &Value, terms: &CoinTerms) -> bool {
+		e["given"].as_array().into_iter().flatten().any(|g| {
+			if let Some(t) = g.get("transfer") {
+				if t["state"] != "signed" {
+					return false;
+				}
+				let cpv = amount(&t["checkpoint_value"], "a checkpoint value").unwrap_or(0);
+				let (Some(owner), Some(operator)) = (signature(&t["checkpoint_sig"]), signature(&t["checkpoint_operator_sig"])) else {
+					return false;
+				};
+				let pair = Pair { operator, owner };
+				return [false, true].into_iter().any(|exit| terms.checks_checkpoint(None, exit && terms.exit_allowed(), cpv, &pair));
+			}
+			let p = &g["participation"];
+			self.attested_release(p, &terms.leaf.owner, &terms.id).is_some_and(|unlock| p["forfeits"].as_array().into_iter().flatten()
+				.any(|f| unhex32(f["unlock_hash"].as_str().unwrap_or("")).ok() == Some(unlock)
+					&& forfeit_by_owner(&terms.leaf, terms.asset, terms.value, terms.id, f)))
+		})
+	}
+
+	/// The current unlock hash of `p`, a participation served as released,
+	/// when its id is the one its served parts make, it names coin `leaf`
+	/// among its inputs, and `owner`'s attestation over that id verifies.
+	fn attested_release(&self, p: &Value, owner: &XOnlyPublicKey, leaf: &LeafId) -> Option<[u8; 32]> {
+		if p["state"] != "released" {
+			return None;
+		}
+		let sp = self.served_participation(p).ok()?;
+		let unlock = unhex32(p["unlock_hash"].as_str().unwrap_or("")).ok()?;
+		(hex(&sp.computed).eq_ignore_ascii_case(&sp.pid) && sp.inputs.contains(leaf)
+			&& signature(&p["attestation"]).is_some_and(|a| arca_covenant::sign::verify_digest(&a, &sp.computed, owner)))
+			.then_some(unlock)
+	}
+
 	/// The coins served (`entries`) split in two: those a restore checks at
-	/// once, and its history, checked a step at each `sync` after. The
-	/// history is every coin the server serves as given up for good, and
-	/// every coin a record it serves names as an input of a transfer (by
-	/// the owner key and nonce of the input, which the wallet's keys use
-	/// once; the coin's own record aside), whatever the server says of it:
-	/// a coin that may be spent is counted only once the records that may
-	/// spend it are checked. A leaf received over Lightning is checked at
-	/// once whatever is served of it: its claim decides where it stands.
+	/// once, and its history, checked a step at each `sync` after. A coin
+	/// goes to the history only on evidence its owner signed, checked first,
+	/// over the coin's terms its record names and with no read of the chain:
+	/// a coin the server serves as given up for good with its owner's own
+	/// signatures of how ([`Self::given_up_by_owner`]); and a coin a
+	/// transfer record served names as an input with the pair that spends
+	/// that very coin into its checkpoint (by the owner key and nonce of the
+	/// input, which the wallet's keys use once, and the coin's terms; the
+	/// coin's own record aside): a coin that may be spent is counted only
+	/// once the records that may spend it are checked. Either is evidence
+	/// only for a record whose owner key is the one the mnemonic derives from
+	/// its nonce. Any other coin is checked at once, whatever the server says
+	/// of it, so no word of the server's and no record it makes up holds a
+	/// live coin back from the balance, its exit and its deposits; and with
+	/// it the leaves the participation the server says it was given up to
+	/// made, so the coin is not counted beside them. So is a coin served
+	/// without its record: nothing of it can be checked before its step.
+	/// A leaf received over Lightning, and a lock between two holders
+	/// (`htlc-2`, whose refund its payer signs, not its owner), are checked
+	/// at once whatever is served of them: their claim decides where they
+	/// stand. And at most one coin of an owner nonce goes to the history, as
+	/// the wallet's keys use each once: a pair its owner signed over one
+	/// coin's terms holds no other coin of the same terms back.
 	fn split_history(&self, entries: &[Value]) -> Result<(Vec<Value>, Vec<Value>), Error> {
 		let record = |e: &Value| unhex(e["record"].as_str().unwrap_or("")).ok().filter(|b| !b.is_empty())
 			.and_then(|b| CoinRecord::from_bytes(&b).ok());
-		// Each input key named, with the coins whose records name it.
-		let mut named: BTreeMap<[u8; 32], BTreeSet<String>> = BTreeMap::new();
+		// Whether a record is the wallet's own: its owner key the one the
+		// mnemonic derives from its nonce.
+		let own = |r: &CoinRecord| {
+			let (key, nonce) = owner_of(r);
+			self.keys.leaf_xonly(&nonce).is_ok_and(|k| k == key)
+		};
+		// Each input a transfer record served spends into its checkpoint
+		// with a pair that checks, by the input's owner nonce: the coins whose
+		// records name it, each with the id of the coin it spends.
+		let mut named: BTreeMap<[u8; 32], BTreeSet<(String, LeafId)>> = BTreeMap::new();
 		for e in entries {
-			if let Some(r @ CoinRecord::Transfer(_)) = record(e) {
-				for p in r.parents() {
-					named.entry(owner_of(p).1).or_default().insert(e["leaf_id"].as_str().unwrap_or("").to_string());
+			if let Some(CoinRecord::Transfer(t)) = record(e) {
+				for i in &t.inputs {
+					let Ok(it) = i.coin.terms() else { continue };
+					if own(&i.coin) && it.checks_checkpoint(i.lock, i.exit, i.checkpoint_value, &i.checkpoint) {
+						named.entry(owner_of(&i.coin).1).or_default().insert((e["leaf_id"].as_str().unwrap_or("").to_string(), it.id));
+					}
 				}
 			}
 		}
 		let (mut now, mut later) = (vec![], vec![]);
 		// The coins of the history whose records name each coin.
 		let mut namers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+		// The owner nonces of the coins left to the history: one coin each.
+		let mut later_nonces: BTreeSet<[u8; 32]> = BTreeSet::new();
 		// A coin held already (a restore run again, after one cut short) is
 		// split as any other: one of the history is settled by how it was
 		// given up ([`Self::settle_held_history`]), never left counted.
 		for e in entries {
 			let id = e["leaf_id"].as_str().unwrap_or("");
-			let by: BTreeSet<String> = record(e).and_then(|r| named.get(&owner_of(&r).1).cloned()).unwrap_or_default()
-				.into_iter().filter(|b| b != id).collect();
-			if !record(e).as_ref().is_some_and(Self::received_htlc) && (Self::given_for_good(e) || !by.is_empty()) {
+			let r = record(e).filter(|r| own(r));
+			let terms = r.as_ref().and_then(|r| r.terms().ok());
+			let by: BTreeSet<String> = match (&r, &terms) {
+				(Some(r), Some(t)) => named.get(&owner_of(r).1).into_iter().flatten()
+					.filter(|(b, spent)| b != id && *spent == t.id).map(|(b, _)| b.clone()).collect(),
+				_ => BTreeSet::new(),
+			};
+			// Only on evidence checked over the coin's own record: one served
+			// without it is checked at once.
+			let given = Self::given_for_good(e) && terms.as_ref().is_some_and(|t| self.given_up_by_owner(e, t));
+			let at_once = r.as_ref().is_none_or(|r| Self::received_htlc(r) || r.is_lock());
+			let nonce = r.as_ref().map(|r| owner_of(r).1);
+			if !at_once && (given || !by.is_empty()) && nonce.is_some_and(|n| later_nonces.insert(n)) {
 				namers.insert(id.to_string(), by);
 				later.push(e.clone());
 			} else {
 				now.push(e.clone());
 			}
+		}
+		// A coin taken at once that the server serves as given up to a
+		// participation is judged beside the leaves that participation made
+		// (by their owner nonces), and those beside theirs, as a restore that
+		// takes everything at once judges it: held with them, the
+		// participation completes from them, signing nothing, and the coin is
+		// counted no more; left to the history, they would leave the coin
+		// counted beside the leaf it was given up for until their step.
+		let nonce_of = |e: &Value| match record(e) {
+			Some(r) => Some(owner_of(&r).1),
+			None => unhex32(e["owner_nonce"].as_str().unwrap_or("")).ok(),
+		};
+		let mut frontier: Vec<Value> = now.clone();
+		while !frontier.is_empty() && !later.is_empty() {
+			let made: BTreeSet<[u8; 32]> = frontier.iter().flat_map(|e| e["given"].as_array().cloned().unwrap_or_default())
+				.flat_map(|g| g["participation"]["outputs"].as_array().cloned().unwrap_or_default())
+				.filter_map(|o| unhex32(o["leaf"]["owner_nonce"].as_str().unwrap_or("")).ok()).collect();
+			let (more, kept): (Vec<Value>, Vec<Value>) = later.into_iter().partition(|e| nonce_of(e).is_some_and(|n| made.contains(&n)));
+			later = kept;
+			for e in &more {
+				namers.remove(e["leaf_id"].as_str().unwrap_or(""));
+			}
+			now.extend(more.iter().cloned());
+			frontier = more;
 		}
 		// A coin of the history that a record taken at once names as an input
 		// (a transfer's, a fill's) is taken at once with it: a coin is judged
@@ -3392,7 +3639,7 @@ impl Wallet {
 		if left.is_empty() {
 			// The list and its ids together, so a program stopped between the
 			// two never leaves ids with no list.
-			self.store.delete_metas(&[RESTORE_HISTORY, RESTORE_HISTORY_IDS])
+			self.store.delete_metas(&[RESTORE_HISTORY, RESTORE_HISTORY_IDS, HISTORY_FAILED])
 		} else {
 			self.store.set_metas(&[(RESTORE_HISTORY, Value::Array(left).to_string()), (RESTORE_HISTORY_IDS, Value::Array(history_ids).to_string())])
 		}
@@ -3408,6 +3655,14 @@ impl Wallet {
 	/// transaction: `balance` asks it at every read.
 	pub(crate) fn history_left(&self) -> Result<usize, Error> {
 		Ok(self.history_ids()?.len())
+	}
+
+	/// Whether every coin a restore left to its history waits for its base
+	/// to come back to the chain ([`WAITING_SINCE`]): no step can check one
+	/// of them now.
+	pub(crate) fn history_all_waiting(&self) -> Result<bool, Error> {
+		let all = self.history()?;
+		Ok(!all.is_empty() && all.iter().all(|e| !e[WAITING_SINCE].is_null()))
 	}
 
 	/// The ids of the coins a restore left to its history's steps.
@@ -3449,11 +3704,21 @@ impl Wallet {
 	/// a dear coin waits for a slice of its own rather than end one late, and
 	/// costs a few round trips rather than a few for each new leaf, one after
 	/// another.
+	///
+	/// A step that stops at an error is marked ([`HISTORY_FAILED`]), and the
+	/// schedule waits a little before the next; one that ends without one
+	/// clears the mark.
 	pub fn restore_history_within(&mut self, budget_ms: Option<u64>) -> Result<Option<Value>, Error> {
 		// What the step asks the operator is read ahead for the step alone.
 		*self.read_ahead.borrow_mut() = Some(ReadAhead::default());
 		let out = self.history_step(budget_ms);
 		self.read_ahead.borrow_mut().take();
+		if out.is_err() {
+			let at = self.now().map(|t| t.to_consensus_u32().to_string()).unwrap_or_default();
+			let _ = self.store.set_meta(HISTORY_FAILED, &at);
+		} else if self.store.meta(HISTORY_FAILED)?.is_some() {
+			self.store.delete_meta(HISTORY_FAILED)?;
+		}
 		out
 	}
 
@@ -4409,8 +4674,15 @@ impl Wallet {
 					self.store.set_coin_spent(id, &format!("fill creating {}", by))?;
 				}
 				let coin_row = self.store.coin(id)?;
+				// A coin lost by its own exit is as done as one exited: its
+				// leaf is spent by its settle, and no transfer makes it spent.
+				let exit_lost = match &coin_row {
+					Some(c) => self.store.is_exit_lost(c)?,
+					None => false,
+				};
 				let dead_terminal = self.store.is_coin_superseded(id)?
 					|| fill_by.is_some()
+					|| exit_lost
 					|| coin_row.as_ref().is_some_and(|c| matches!(c.state.as_str(), "spent" | "exited"));
 				if dead_terminal {
 					continue;
@@ -4472,11 +4744,13 @@ impl Wallet {
 		Ok(notes)
 	}
 
-	/// One participation coin `id` was given up to, as served (`p`): its id
-	/// recomputed from its parts, the coin's attestation over it, and each
-	/// forfeit of the coin checked as its owner's; then the participation
-	/// kept as the wallet kept it, and the coin's state set from it.
-	fn restore_participation(&mut self, id: &str, coin: &ValidCoin, p: &Value, _now: MedianTime) -> Result<Option<Value>, String> {
+	/// Participation `p` as the server serves it, its id recomputed from
+	/// every part of it: its inputs, the outputs it wants (a leaf by its
+	/// owner, nonce, asset, value, template, exit delay, order, landing and
+	/// channel; an offboard by its destination), its fees, its date and, for
+	/// a take, its order. `Err` for a part the wallet cannot read, or a leaf
+	/// landing at another key than the wallet's.
+	fn served_participation(&self, p: &Value) -> Result<ServedParticipation, String> {
 		let pid = p["participation_id"].as_str().unwrap_or("").to_string();
 		let mut inputs = vec![];
 		for i in p["inputs"].as_array().cloned().unwrap_or_default() {
@@ -4573,6 +4847,16 @@ impl Wallet {
 				}.id(&self.genesis, &self.operator)
 			},
 		};
+		Ok(ServedParticipation { pid, computed, inputs, nonces, wanted_json })
+	}
+
+	/// One participation coin `id` was given up to, as served (`p`): its id
+	/// recomputed from its parts, the coin's attestation over it, and each
+	/// forfeit of the coin checked as its owner's; then the participation
+	/// kept as the wallet kept it, and the coin's state set from it.
+	fn restore_participation(&mut self, id: &str, coin: &ValidCoin, p: &Value, _now: MedianTime) -> Result<Option<Value>, String> {
+		let ServedParticipation { pid, computed, inputs, nonces, wanted_json } = self.served_participation(p)?;
+		let fill = p.get("fill").filter(|f| f.is_object());
 		if hex(&computed) != pid {
 			return Err(format!("the server names participation {}, and the parts it serves make {}: the wallet takes coin {} as not given \
 				up to it", pid, hex(&computed), id));
@@ -4589,10 +4873,7 @@ impl Wallet {
 			let vout = f["connector_vout"].as_u64().unwrap_or(0) as u32;
 			let units = f["refund_delay_units"].as_u64().unwrap_or(0) as u16;
 			let margin = amount(&f["margin"], "a forfeit's margin").unwrap_or(0);
-			let Ok(refund) = RelativeTime::from_units(units) else { continue };
-			let ok = Forfeit::new(coin.leaf, (coin.asset, coin.value), coin.id, unlock, connector_asset(rtx, vout), refund, margin).ok()
-				.zip(signature(&f["owner_sig"])).is_some_and(|(ff, s)| arca_covenant::sign::verify_digest(&s, &ff.message().digest, &coin.leaf.owner));
-			if !ok {
+			if !forfeit_by_owner(&coin.leaf, coin.asset, coin.value, coin.id, &f) {
 				continue;
 			}
 			let from_height = self.chain.tx_block(&rtx).ok().flatten().map_or(0, |(_, h)| h).saturating_sub(100);
@@ -4626,11 +4907,17 @@ impl Wallet {
 				s.set_coin_spent(id, &format!("fill creating {}", by))?;
 			}
 			let coin_row = s.coin(id)?;
-			// A coin already in a terminal state (`spent`, `exited`), durably
+			// A coin already in a terminal state (`spent`, `exited`, or `lost`
+			// by its own exit, [`super::store::Store::is_exit_lost`]), durably
 			// superseded under a reopened nonce, or recorded in `fill_spent`
 			// must not create a participation, output nonce, or forfeit row.
+			let exit_lost = match &coin_row {
+				Some(c) => s.is_exit_lost(c)?,
+				None => false,
+			};
 			let dead_terminal = s.is_coin_superseded(id)?
 				|| fill_by.is_some()
+				|| exit_lost
 				|| coin_row.as_ref().is_some_and(|c| matches!(c.state.as_str(), "spent" | "exited"));
 			if dead_terminal {
 				return Ok(Ok(None));
@@ -4649,6 +4936,10 @@ impl Wallet {
 				return Ok(Err(format!("participation {} is {} at the server: not a state the wallet follows", pid, state)));
 			}
 			let held = s.participations()?.into_iter().any(|q| q.0 == pid);
+			// A participation this store made itself (not one a restore or a
+			// catch-up took from the server): its own state stands.
+			let made_here = s.participation(&pid)?
+				.is_some_and(|q| serde_json::from_str::<Value>(&q.1).map_or(true, |b| b["restored"] != json!(true)));
 			if !held {
 				s.put_participation(&pid, &body.to_string(), &serde_json::to_string(&given).expect("strings"), &Value::Array(wanted_json).to_string())?;
 				// The nonces of the leaves it wants, under the wallet's keys,
@@ -4662,6 +4953,9 @@ impl Wallet {
 			for (f, _) in &forfeits {
 				s.put_forfeit(f)?;
 			}
+			// Whether the coin's owner signed a forfeit of it the wallet
+			// follows: one served now (for any round) or kept from before.
+			let has_forfeit = !forfeits.is_empty() || s.forfeits_of(id)?.iter().any(|f| super::round::FOLLOWED.contains(&f.state.as_str()));
 			let round = current.first().map(|(f, _)| f.round.clone());
 			let note = |what: &str| json!({"leaf_id": id, "participation": pid, "state": what});
 			// A participation the wallet completed already (a coin of it taken
@@ -4718,12 +5012,53 @@ impl Wallet {
 					}
 					return Ok(Ok(Some(note("released"))));
 				}
-				if held_state == "forfeiting" && matches!(state, "issued" | "released") && current.is_empty() {
-					s.set_coin_state(id, "given", &format!("participation {}", pid))?;
+				// Whatever the server says of it on this coin (`pending`,
+				// `issued`, `released`, `void`, `expired`) without a forfeit of
+				// this coin's owner for its round, a participation held in its
+				// forfeit step on a sibling coin's verified forfeit stays there:
+				// its round may still confirm and that forfeit be claimed, and
+				// `sync` follows it with the operator ([`Self::give_back`] once
+				// it is void or expired). This coin is held under its own
+				// forfeit when it has one, for any round; else given up to it.
+				if held_state == "forfeiting" && current.is_empty() {
+					if has_forfeit {
+						s.set_coin_state(id, "forfeited", &format!("participation {}: the coin's owner signed a forfeit of it, which may still \
+							be claimed; followed on the chain", pid))?;
+					} else {
+						s.set_coin_state(id, "given", &format!("participation {}", pid))?;
+					}
 					return Ok(Ok(Some(note(state))));
 				}
 			}
 			Ok(Ok(Some(match state {
+				// Served as under way, with no forfeit of the coin's owner for
+				// its current round: the attestation alone names a
+				// participation its owner once asked for, and its id carries
+				// no end, so an old one, long voided while its coins stayed
+				// unspent (a resting order at an old price, an old offboard),
+				// served again would otherwise be completed by `sync`, which
+				// signs its forfeits. It is kept withdrawn: the wallet signs
+				// nothing for it, and the coin stays given up to it at the
+				// operator until the operator voids it or it expires (or
+				// `withdraw_participation` takes it back), or goes home at its
+				// date. A forfeit of the owner's for its round, or its new
+				// leaves held from a final round, take it up again.
+				// A coin whose owner signed a forfeit of it (for an earlier round
+				// of it, served now or kept from before) is never live and is
+				// held under that forfeit, followed on the chain, whatever the
+				// server says of the participation now.
+				"pending" | "issued" | "released" if current.is_empty() && !made_here => {
+					s.set_participation(&pid, "withdrawn", None, None)?;
+					let why = format!("participation {} is served as {} with no forfeit of this coin's owner for its round: the wallet takes \
+						no part in it, and signs nothing for it ({})", pid, state, STALE_PARTICIPATION_NOTE);
+					if has_forfeit {
+						s.set_coin_state(id, "forfeited", &format!("{}; the coin's owner signed a forfeit of it for another round, which may \
+							still be claimed: the coin is held under it, followed on the chain", why))?;
+					} else {
+						s.set_coin_state(id, "given", &why)?;
+					}
+					json!({"leaf_id": id, "participation": pid, "state": "withdrawn", "served": state, "note": why})
+				},
 				"pending" => {
 					s.set_participation(&pid, "pending", None, None)?;
 					s.set_coin_state(id, "given", &format!("participation {}", pid))?;
@@ -4745,8 +5080,7 @@ impl Wallet {
 				"void" | "expired" => {
 					s.set_participation(&pid, state, None, None)?;
 					let returned = p["returned"] == json!(true);
-					let has_stored_forfeit = s.forfeits_of(id)?.iter().any(|f| super::round::FOLLOWED.contains(&f.state.as_str()));
-					if !forfeits.is_empty() || has_stored_forfeit {
+					if has_forfeit {
 						// A coin whose forfeit its owner signed is never live: the
 						// forfeit may be claimed, and is followed on the chain.
 						let why = if returned {
@@ -4776,11 +5110,24 @@ impl Wallet {
 		}).map_err(|e| e.to_string())?
 	}
 
+	/// Whether `row` is held as a new leaf a participation can be settled on:
+	/// not `pending`, not superseded under a reopened nonce, and not `lost`
+	/// unless lost by its own exit ([`super::store::Store::is_exit_lost`]).
+	/// A leaf the wallet took home on the chain (exited, or lost by its own
+	/// exit, its credit taken past its window) was held, and is done; one
+	/// lost with its round is not held.
+	fn held_as_new_leaf(&self, row: &super::store::CoinRow) -> Result<bool, Error> {
+		if row.state == "pending" || (row.state == "lost" && !self.store.is_exit_lost(row)?) {
+			return Ok(false);
+		}
+		Ok(!self.store.is_coin_superseded(&row.leaf_id)?)
+	}
+
 	/// Settles a restored participation `pid` directly from validated new
 	/// leaves the wallet already holds in its store, without waiting on
 	/// `/v1/participation_status`. Succeeds only when `pid` wants leaves alone
 	/// (no offboard or non-leaf outputs), every wanted leaf matches a distinct
-	/// held non-`lost`, non-`pending`, non-superseded batch or accumulator leaf
+	/// batch or accumulator leaf held as a new leaf ([`Self::held_as_new_leaf`])
 	/// carrying every signed output term of `pid` (owner nonce, owner key,
 	/// asset, value, template, exit delay, order, landing, channel), all from
 	/// the same currently final round transaction (matching `existing_round`
@@ -4853,7 +5200,7 @@ impl Wallet {
 					continue;
 				}
 				let Some(row) = self.store.coin(&lid)? else { continue };
-				if matches!(row.state.as_str(), "lost" | "pending") || self.store.is_coin_superseded(&row.leaf_id)? || row.bases.len() != 1 {
+				if !self.held_as_new_leaf(&row)? || row.bases.len() != 1 {
 					continue;
 				}
 				if expected_round.is_some_and(|er| er != row.bases[0]) {
@@ -5016,9 +5363,10 @@ impl Wallet {
 		Ok(true)
 	}
 
-	/// Finds a distinct already-held validated non-`lost`, non-`pending`,
-	/// non-superseded leaf in `rtx` matching the wanted leaf terms in `w` (and
-	/// `body_leaf` when present) and any already-established `expected_preimage`.
+	/// Finds a distinct already-held validated leaf in `rtx`, held as a new
+	/// leaf ([`Self::held_as_new_leaf`]), matching the wanted leaf terms in
+	/// `w` (and `body_leaf` when present) and any already-established
+	/// `expected_preimage`.
 	#[allow(clippy::type_complexity)]
 	fn find_held_leaf_for_wanted(&self, nonce: &[u8; 32], w: &Value, body_leaf: Option<&Value>, rtx: &str,
 		consumed: &BTreeSet<String>, expected_preimage: Option<[u8; 32]>)
@@ -5039,11 +5387,7 @@ impl Wallet {
 				continue;
 			}
 			let Some(row) = self.store.coin(&lid)? else { continue };
-			if matches!(row.state.as_str(), "lost" | "pending")
-				|| self.store.is_coin_superseded(&row.leaf_id)?
-				|| row.bases.len() != 1
-				|| row.bases[0] != rtx
-			{
+			if !self.held_as_new_leaf(&row)? || row.bases.len() != 1 || row.bases[0] != rtx {
 				continue;
 			}
 			let Ok(coin_rec) = Self::record_of(&row) else { continue };
@@ -5095,8 +5439,13 @@ impl Wallet {
 		not_recovered: &mut Vec<Value>) -> Result<Vec<Value>, Error>
 	{
 		let mut notes = vec![];
+		// A participation a restore keeps withdrawn ([`Self::restore_participation`])
+		// is completed here too, signing nothing: from new leaves held from a
+		// final round, or rebuilt from its published tree, or from its
+		// offboards unlocked by a final transaction, on the chain's evidence
+		// alone ([`Self::rebuild_participation`], settling only).
 		let candidates: Vec<_> = self.store.participations()?.into_iter()
-			.filter(|p| matches!(p.4.as_str(), "forfeiting" | "issued")
+			.filter(|p| matches!(p.4.as_str(), "forfeiting" | "issued" | "withdrawn")
 				&& serde_json::from_str::<Value>(&p.1).is_ok_and(|b| b["restored"] == json!(true)))
 			.collect();
 		let mut followed = vec![];
@@ -5105,7 +5454,7 @@ impl Wallet {
 				notes.push(note);
 				continue;
 			}
-			if p.4 == "forfeiting" {
+			if matches!(p.4.as_str(), "forfeiting" | "withdrawn") {
 				followed.push(p);
 			}
 		}
@@ -5146,7 +5495,7 @@ impl Wallet {
 			}
 		}
 		self.chain.read_ahead_of(&rounds.into_iter().collect::<Vec<_>>(), &outputs.into_iter().collect::<Vec<_>>());
-		for (pid, _body, given_json, wanted, _state, _, round) in followed {
+		for (pid, _body, given_json, wanted, state, _, round) in followed {
 			let st = match statuses.remove(&pid).expect("asked for each") {
 				Ok(st) => st,
 				Err(e) => {
@@ -5156,28 +5505,74 @@ impl Wallet {
 			};
 			// One participation that cannot be rebuilt or completed now (its
 			// round not on the chain the node holds, a tree that fails the
-			// checks) stays in its forfeit step, with the reason, and stops no
-			// other: a later pass takes it up again. A store that fails stops
-			// the pass.
-			if let Err(e) = self.rebuild_participation(trees, now, restored, not_recovered, &mut notes, &pid, &given_json, &wanted, round, &st) {
-				if matches!(e, Error::Store(_)) {
-					return Err(e);
-				}
-				notes.push(json!({"participation": pid, "state": "forfeiting", "error": e.to_string()}));
+			// checks) stays in its forfeit step (or withdrawn), with the
+			// reason, and stops no other: a later pass takes it up again. A
+			// store that fails stops the pass.
+			let settle_only = state == "withdrawn";
+			match self.rebuild_participation(trees, now, restored, not_recovered, &mut notes, &pid, &given_json, &wanted, round, &st, settle_only) {
+				Ok(Some(done)) => notes.push(done),
+				Ok(None) => {},
+				Err(e @ Error::Store(_)) => return Err(e),
+				Err(e) => notes.push(json!({"participation": pid, "state": state, "error": e.to_string()})),
 			}
 		}
 		Ok(notes)
+	}
+
+	/// A participation a restore keeps withdrawn ([`Self::restore_participation`]),
+	/// as `sync` finds it (`st`, its status as the operator serves it, which
+	/// decides nothing here): completed, signing nothing, once the chain
+	/// alone shows it ran, as [`Self::restore_participations`] completes one
+	/// (its new leaves held from a final round, or rebuilt from its
+	/// published tree and opened by their preimage; its offboards unlocked by
+	/// a final transaction); each coin it gave up is then `handed`, held as
+	/// given and exitable, as no forfeit of the wallet's own gave it up. What
+	/// it did once completed (for new leaves rebuilt, as
+	/// [`Self::rebuild_participation`] says it); `None` while it stays
+	/// withdrawn.
+	pub(crate) fn settle_withdrawn(&mut self, pid: &str, body: &str, given: &str, wanted: &str, st: &Value) -> Result<Option<Value>, Error> {
+		if let Some(v) = self.try_complete_from_held_leaves(pid, body, given, None)? {
+			return Ok(Some(v));
+		}
+		let (mut restored, mut not_recovered, mut notes) = (vec![], vec![], vec![]);
+		let now = self.now()?;
+		let done = self.rebuild_participation(&mut BTreeMap::new(), now, &mut restored, &mut not_recovered, &mut notes, pid, given, wanted, None,
+			st, true)?;
+		let Some(mut done) = done else { return Ok(None) };
+		if self.store.participation_state(pid)?.as_deref() != Some("released") {
+			return Ok(None);
+		}
+		done["restored"] = json!(restored);
+		done["notes"] = json!(notes);
+		done["not_recovered"] = json!(not_recovered);
+		Ok(Some(done))
 	}
 
 	/// Participation `pid` of [`Self::restore_participations`], `st` its status
 	/// as the operator serves it. Every signed output in `wanted` (both leaves
 	/// and offboards) must be accounted for and verified on the same final
 	/// round with distinct leaf IDs before the participation is settled.
+	///
+	/// With `settle_only`, for a participation kept withdrawn: nothing is
+	/// recorded of it, and its state does not change, unless it is settled
+	/// on the chain's evidence alone, whatever the operator says of it: its
+	/// round final, and its new leaves opened by their preimage or its
+	/// offboards unlocked by a final transaction. It never goes back to its
+	/// forfeit step, and nothing is signed for it: once its new leaves are
+	/// taken, it says so as a take that signs nothing does
+	/// ([`WITHDRAWN_TAKEN_NOTE`]): the leaves taken (`new_leaves`), and each
+	/// refusal the wallet would make of them under the bound it signs a
+	/// forfeit under (`unsigned`).
+	///
+	/// What it did once settled; `None` while it is not (each reason in
+	/// `notes`).
 	#[allow(clippy::too_many_arguments)]
 	fn rebuild_participation(&mut self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime, restored: &mut Vec<Value>,
-		not_recovered: &mut Vec<Value>, notes: &mut Vec<Value>, pid: &str, given_json: &str, wanted: &str, round: Option<String>, st: &Value)
-		-> Result<(), Error>
+		not_recovered: &mut Vec<Value>, notes: &mut Vec<Value>, pid: &str, given_json: &str, wanted: &str, round: Option<String>, st: &Value,
+		settle_only: bool) -> Result<Option<Value>, Error>
 	{
+		// What it waits in while it is not settled.
+		let waits = if settle_only { "withdrawn" } else { "forfeiting" };
 		let rtx = round.clone().or(st["round"]["txid"].as_str().map(str::to_string)).unwrap_or_default();
 		// The round as the node holds it, or, for a take whose round is
 		// held unbroadcast for its takes' forfeits, as the take's status
@@ -5201,6 +5596,10 @@ impl Wallet {
 			let _ = self.hint_base(tx);
 		}
 		let round_final = Txid::from_str(&rtx).ok().is_some_and(|t| matches!(self.chain.finality(&t), Ok(f) if f.is_final()));
+		// Settled only on a final round: until then nothing of it is read.
+		if settle_only && !round_final {
+			return Ok(None);
+		}
 		let released = st["state"] == "released" && st["round"]["txid"].as_str() == Some(rtx.as_str());
 		let wanted_val: Value = serde_json::from_str(wanted).map_err(|e| Error::Store(e.to_string()))?;
 		let wanted_list = wanted_val.as_array().cloned().unwrap_or_default();
@@ -5210,6 +5609,8 @@ impl Wallet {
 			.and_then(|b| b["outputs"].as_array().cloned())
 			.unwrap_or_default();
 		let mut news = vec![];
+		// The batch output each new leaf rebuilt from the published tree is in.
+		let mut batch_vouts: BTreeMap<String, u32> = BTreeMap::new();
 		let mut preimage = None;
 		let mut withheld = vec![];
 		let mut seen_leaf_ids: BTreeSet<String> = BTreeSet::new();
@@ -5288,12 +5689,10 @@ impl Wallet {
 						notes.push(json!({"participation": pid, "leaf_id": actual, "served_leaf_id": leaf_id, "note": why}));
 					}
 					let held = self.store.coin(&actual)?;
-					let held_valid = held.as_ref().is_some_and(|c| {
-						!matches!(c.state.as_str(), "lost" | "pending")
-							&& !self.store.is_coin_superseded(&actual).unwrap_or(true)
-							&& c.bases.len() == 1
-							&& c.bases[0] == rtx
-					});
+					let held_valid = match &held {
+						Some(c) => self.held_as_new_leaf(c)? && c.bases.len() == 1 && c.bases[0] == rtx,
+						None => false,
+					};
 					let served_preimage = match &held {
 						Some(c) => NewRecord::of_coin(&Self::record_of(c)?).map(|(_, p, _)| p),
 						None => None,
@@ -5351,6 +5750,7 @@ impl Wallet {
 							if !held_valid {
 								withheld.push(actual.clone());
 							}
+							batch_vouts.insert(actual.clone(), vout as u32);
 							news.push((actual, held_valid, nonce, record.clone(), auths.clone(),
 								json!({"record": hex(&record.to_bytes()?), "nonce": hex(&nonce),
 								"auths": auths.iter().map(|(s, t)| json!({"signature": hex(s.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()})));
@@ -5422,9 +5822,9 @@ impl Wallet {
 			&& news.len() == wanted_leaf_count
 			&& validated_offboards.len() == wanted_offboard_count;
 		if !all_accounted {
-			notes.push(json!({"participation": pid, "state": "forfeiting", "round": rtx,
+			notes.push(json!({"participation": pid, "state": waits, "round": rtx,
 				"note": "not every signed output of this participation is accounted for and verified; leaving it unsettled"}));
-			return Ok(());
+			return Ok(None);
 		}
 		let all: Vec<Value> = news.iter().map(|n| n.5.clone()).collect();
 		let mut news_obj = json!({"round": rtx, "leaves": all});
@@ -5441,8 +5841,8 @@ impl Wallet {
 			}
 			// Rebuild the wallet's `OFFBOARDS` entries so `progress_offboards`
 			// unlocks every still-unspent offboard output once its preimage is
-			// in hand.
-			for (policy, vout) in &validated_offboards {
+			// in hand (for one kept withdrawn, only once it is settled).
+			for (policy, vout) in validated_offboards.iter().filter(|_| !settle_only) {
 				self.ensure_offboard_entry(
 					pid,
 					policy.destination.asset,
@@ -5457,21 +5857,23 @@ impl Wallet {
 			}
 		}
 		if !round_final {
-			notes.push(json!({"participation": pid, "state": "forfeiting", "round": rtx,
+			notes.push(json!({"participation": pid, "state": waits, "round": rtx,
 				"note": "round is not final in the chain; leaving participation unsettled"}));
-			return Ok(());
+			return Ok(None);
 		}
-		if !released {
+		// One kept withdrawn is settled on the chain's evidence, below,
+		// whatever the operator says of it.
+		if !released && !settle_only {
 			self.store.set_participation_news(pid, &news_obj.to_string())?;
 			notes.push(json!({"participation": pid, "state": "forfeiting", "round": rtx}));
-			return Ok(());
+			return Ok(None);
 		}
 		if wanted_leaf_count > 0 {
 			match preimage {
 				Some(p) => {
 					// Every new leaf the wallet does not already hold as a
-					// validated non-`lost`, non-`pending` leaf of this final
-					// round is checked as any restored coin is before settling.
+					// validated leaf of this final round ([`Self::held_as_new_leaf`])
+					// is checked as any restored coin is before settling.
 					// A leaf whose record validates against the round but whose
 					// path was cut by a final sweep on the chain is accounted
 					// for as a swept historical output (excluded from
@@ -5517,21 +5919,21 @@ impl Wallet {
 						kept_news.push(entry.clone());
 					}
 					if !all_kept {
-						notes.push(json!({"participation": pid, "state": "forfeiting", "round": rtx,
+						notes.push(json!({"participation": pid, "state": waits, "round": rtx,
 							"note": "one or more wanted leaves failed verification; leaving participation unsettled"}));
-						return Ok(());
+						return Ok(None);
 					}
 					news_obj["leaves"] = json!(kept_news);
 					self.store.set_participation_news(pid, &news_obj.to_string())?;
 					let kept = match self.finish(pid, p, "settled")? {
 						super::round::Finish::Settled(kept) => kept,
 						super::round::Finish::Deferred { round, .. } => {
-							notes.push(json!({"participation": pid, "state": "forfeiting", "round": round,
+							notes.push(json!({"participation": pid, "state": waits, "round": round,
 								"note": "round is not final in the chain; leaving participation unsettled"}));
-							return Ok(());
+							return Ok(None);
 						},
 					};
-					for k in kept {
+					for k in &kept {
 						let id = k["leaf_id"].as_str().unwrap_or("").to_string();
 						if withheld.contains(&id) {
 							notes.push(json!({"leaf_id": id, "note": format!("the server does not serve this leaf, which participation {} \
@@ -5553,7 +5955,17 @@ impl Wallet {
 							true,
 						)?;
 					}
-					notes.push(json!({"participation": pid, "state": "released", "round": rtx}));
+					let mut done = json!({"participation": pid, "state": "released", "round": rtx});
+					if settle_only {
+						done["unsigned"] = json!(self.refusals_under_forfeit_bound(trees, &rtx, round_tx.as_ref(), &news, &batch_vouts, &kept, now));
+						done["new_leaves"] = json!(kept);
+						done["note"] = json!(WITHDRAWN_TAKEN_NOTE);
+					}
+					return Ok(Some(done));
+				},
+				None if settle_only => {
+					notes.push(json!({"participation": pid, "state": "withdrawn", "round": rtx, "note": "no preimage of its new leaves is out \
+						on the chain or in its published tree: it stays withdrawn, and nothing is signed for it"}));
 				},
 				None => {
 					self.store.set_participation_news(pid, &news_obj.to_string())?;
@@ -5572,8 +5984,11 @@ impl Wallet {
 			// chain itself shows every offboard output unlocked by a FINAL
 			// transaction with a preimage that opens the participation's unlock
 			// hash. Otherwise leave it `forfeiting` so `offboard_waits` follows
-			// the coins on the chain.
-			self.store.set_participation_news(pid, &news_obj.to_string())?;
+			// the coins on the chain (one kept withdrawn stays so, and nothing
+			// of it is recorded).
+			if !settle_only {
+				self.store.set_participation_news(pid, &news_obj.to_string())?;
+			}
 			let round_id = Txid::from_str(&rtx).ok();
 			let vouts: Vec<u32> = validated_offboards.iter().map(|(_, v)| *v).collect();
 			let unlocked_preimage = match (round_id, effective_unlock) {
@@ -5581,10 +5996,13 @@ impl Wallet {
 				_ => None,
 			};
 			let Some(p) = unlocked_preimage else {
-				notes.push(json!({"participation": pid, "state": "forfeiting", "round": rtx,
+				notes.push(json!({"participation": pid, "state": waits, "round": rtx,
 					"note": "offboards-only participation has no verified final on-chain unlock preimage yet: leaving given coins under their forfeits"}));
-				return Ok(());
+				return Ok(None);
 			};
+			if settle_only {
+				self.store.set_participation_news(pid, &news_obj.to_string())?;
+			}
 			let pre_hex = hex(&p);
 			let given: Vec<String> = serde_json::from_str(given_json).map_err(|e| Error::Store(e.to_string()))?;
 			let unlock_hex = effective_unlock.map(|u| hex(&u)).unwrap_or_default();
@@ -5625,10 +6043,40 @@ impl Wallet {
 					true,
 				)?;
 			}
-			notes.push(json!({"participation": pid, "state": "released", "round": rtx, "note": "it wanted offboards alone, and its \
-				offboard outputs are unlocked on the chain with the preimage: the coins given up for it are settled"}));
+			return Ok(Some(json!({"participation": pid, "state": "released", "round": rtx, "note": "it wanted offboards alone, and its \
+				offboard outputs are unlocked on the chain with the preimage: the coins given up for it are settled"})));
 		}
-		Ok(())
+		Ok(None)
+	}
+
+	/// Each refusal the wallet would make, under the bound it signs a forfeit
+	/// under ([`Wallet::under_forfeit_bound`], as of the block of round `rtx`,
+	/// `round`), of the new leaves of `news` it took (`kept`, as
+	/// [`Wallet::finish`] says them) from the published tree (`batch_vouts`,
+	/// the batch output each is in): what a take that signs nothing says of
+	/// them (`unsigned`). It decides nothing: a leaf whose tree or reserves
+	/// cannot be read now is said of no refusal.
+	#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+	fn refusals_under_forfeit_bound(&self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, rtx: &str, round: Option<&elements::Transaction>,
+		news: &[(String, bool, [u8; 32], NewRecord, Vec<(Signature, MedianTime)>, Value)], batch_vouts: &BTreeMap<String, u32>, kept: &[Value],
+		now: MedianTime) -> Vec<String>
+	{
+		let Some(round) = round else { return vec![] };
+		let as_of = Txid::from_str(rtx).ok().and_then(|t| self.chain.finality(&t).ok())
+			.and_then(|f| self.final_as_of(&f, now).ok()).unwrap_or(now);
+		let mut short = vec![];
+		for (id, _, nonce, record, _, _) in news {
+			let Some(&vout) = batch_vouts.get(id) else { continue };
+			if !kept.iter().any(|k| k["leaf_id"].as_str() == Some(id.as_str())) {
+				continue;
+			}
+			let Ok(owner) = self.keys.leaf_xonly(nonce) else { continue };
+			let Ok((_, batch)) = self.published_tree(trees, rtx, vout) else { continue };
+			if let Ok((_, Err(why))) = self.under_forfeit_bound(batch, record, round, &owner, nonce, as_of) {
+				short.push(why);
+			}
+		}
+		short
 	}
 }
 
@@ -5872,6 +6320,13 @@ pub(crate) mod tests {
 	}
 
 	fn mock_multi_tx_node_with_mempool(txs: Vec<elements::Transaction>, fee_asset: AssetId, mempool_txids: BTreeSet<String>) -> String {
+		mock_multi_tx_node_at_rate(txs, fee_asset, mempool_txids, 100_000_000)
+	}
+
+	/// [`mock_multi_tx_node_with_mempool`], whose node values an atom of
+	/// `fee_asset` at `rate` / 10^8 of its reference unit: below 10^8, its
+	/// floor in the asset is that much higher.
+	fn mock_multi_tx_node_at_rate(txs: Vec<elements::Transaction>, fee_asset: AssetId, mempool_txids: BTreeSet<String>, rate: u64) -> String {
 		use std::io::{BufRead, BufReader, Read, Write};
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -5939,7 +6394,7 @@ pub(crate) mod tests {
 					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
 					"getrawmempool" => json!(mempool_list),
 					"getsupervisedassets" => json!([]),
-					"getfeeexchangerates" => json!({fee_asset_str.clone(): 100_000_000u64}),
+					"getfeeexchangerates" => json!({fee_asset_str.clone(): rate}),
 					"dumpassetlabels" => json!({}),
 					"getmempoolinfo" => json!({"minrelaytxfee": 0.00001}),
 					"scantxoutset" => {
@@ -6434,6 +6889,159 @@ pub(crate) mod tests {
 			"mismatch must be recorded in notes: {:?}", notes);
 		assert!(w.store.refusals().unwrap().iter().any(|(_, _, r)| r.contains(&other_leaf_id) && r.contains(&actual_1)),
 			"mismatch must be recorded in store refusals");
+	}
+
+	/// A channel leaf a restored participation made, held `lost` by its own
+	/// exit (its settle paid its key nothing, and the operator took its credit
+	/// past its window, final), is held as that participation's new leaf, as
+	/// an exited one is: the participation settles on it from the leaves held
+	/// and from its published tree, with no note of a leaf the server withholds,
+	/// no leaf said restored live, and the coin left `lost`. The same leaf
+	/// `lost` with its round is not held so.
+	#[test]
+	fn a_channel_leaf_lost_by_its_own_exit_settles_its_participation_as_held() {
+		let _serial = super::super::chain::gap_serial();
+		use arca_covenant::encode::Encoding;
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap().x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let chain = arca_covenant::Chain::new(genesis);
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w_delay = RelativeTime::from_units(254).unwrap();
+		let expiries = vec![MedianTime::from_consensus(1_800_000_000 + 28 * 86_400).unwrap()];
+
+		// A round whose batch holds the wallet's channel leaf, at index 0.
+		let issuance_in = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x46; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x14; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let schedule = arca_covenant::ClockSchedule::new(token, op, w_delay, expiries).unwrap();
+		let preimage = [0x57u8; 32];
+		let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+		let nonce = [0x21u8; 32];
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		let terms = arca_covenant::Channel { capacity: 200_000, window: w_delay };
+		let other_owner = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let leaves: Vec<LeafSpec> = (0..4u8).map(|i| LeafSpec {
+			claim: None,
+			template: if i == 0 { Template::Channel1 } else { Template::Vtxo1 },
+			owner: if i == 0 { owner } else { other_owner(50 + i) },
+			value: 500_000,
+			owner_nonce: if i == 0 { nonce } else { [0x30 + i; 32] },
+			operator_nonce: [0x40 + i; 32],
+			exit_delay: w_delay,
+			unlock_hash: if i == 0 { unlock_hash } else { [0x50 + i; 32] },
+			htlc: None, order: None, landing: None,
+			channel: (i == 0).then_some(terms),
+		}).collect();
+		let tree = Tree::build(TreeParams {
+			asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+			radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+		}, &leaves).unwrap();
+		let round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let rtx = round_tx.txid().to_string();
+		let leaf_id = tree.record(0).leaf_id().unwrap().to_string();
+		let tree_json = json!({
+			"round_txid": rtx, "batch_vout": 0, "kind": "tree", "asset": asset.to_string(), "genesis_hash": genesis.to_string(),
+			"schedule": hex(&schedule.encode()), "burn": false, "delegated_reclaim": false, "radix": 4,
+			"reserve": {"fixed": {"node": "1000", "entry": "1000"}}, "min_leaf": "1000",
+			"leaves": leaves.iter().enumerate().map(|(i, l)| {
+				let mut v = json!({
+					"template": if i == 0 { "channel-1" } else { "vtxo-1" },
+					"owner": hex(&l.owner.serialize()), "value": l.value.to_string(), "owner_nonce": hex(&l.owner_nonce),
+					"operator_nonce": hex(&l.operator_nonce), "exit_delay_units": l.exit_delay.units(), "unlock_hash": hex(&l.unlock_hash),
+				});
+				if i == 0 {
+					v["channel"] = arca_covenant::record_json::channel_json(&terms);
+					v["preimage"] = json!(hex(&preimage));
+				}
+				v
+			}).collect::<Vec<_>>(),
+		});
+		let mut routes = BTreeMap::new();
+		routes.insert("tree".to_string(), tree_json);
+		routes.insert("participation_status".to_string(), json!({
+			"state": "released", "round": {"txid": rtx}, "outputs": [{"batch_vout": 0, "leaf_index": 0, "leaf_id": leaf_id}],
+		}));
+		let server = mock_operator_routes(routes);
+		let node = mock_multi_tx_node(vec![round_tx.clone()], asset);
+		let mut w = test_wallet(&server, &node, genesis, op);
+
+		// The channel leaf, held, its exit ended lost.
+		w.store.put_tx(&rtx, &elements::encode::serialize(&round_tx), "round").unwrap();
+		let record = tree.record(0);
+		let valid = record.validate(&round_tx, &arca_covenant::WalletPolicy::new(chain, op, now), &owner, &nonce).unwrap();
+		let auths = super::super::round::NewValid::Tree(valid).sign_auths(&keys.leaf(&nonce).unwrap(),
+			auth_time(record.schedule.expiries()[0].to_consensus_u32(), now).unwrap());
+		let coin = CoinRecord::Leaf { record, preimage, auths };
+		let a = w.checked_as_held(&coin, &owner, &nonce, now).unwrap();
+		let row = w.row(&coin, &a, "exiting", "its channel is being closed on the chain").unwrap();
+		assert_eq!(row.leaf_id, leaf_id);
+		w.store.put_nonce(&nonce, &owner.serialize(), "refresh").unwrap();
+		w.store.put_coin(&row).unwrap();
+		w.store.use_nonce(&nonce, &leaf_id).unwrap();
+		w.store.set_coin_state(&leaf_id, "lost", "dropped round").unwrap();
+		let wanted = json!({"nonce": hex(&nonce), "asset": asset.to_string(), "value": "500000",
+			"channel": arca_covenant::record_json::channel_json(&terms)});
+		let found = |w: &Wallet| w.find_held_leaf_for_wanted(&nonce, &wanted, None, &rtx, &BTreeSet::new(), None).unwrap().map(|f| f.0);
+		assert_eq!(found(&w), None, "a leaf lost with its round is not held");
+		w.store.set_exit(&leaf_id, "lost", &json!({"lost": {"amount": "30000"}}).to_string(), None).unwrap();
+		w.store.set_coin_state(&leaf_id, "lost", "its channel was closed on the chain with nothing of its side at its key").unwrap();
+		assert_eq!(found(&w), Some(leaf_id.clone()), "a leaf lost by its own exit is held");
+
+		// Settled from the leaves held: a participation naming the leaf's terms.
+		let body_leaf = json!({"leaf": {"asset": asset.to_string(), "value": "500000", "template": "channel-1",
+			"owner": owner.to_string(), "owner_nonce": hex(&nonce), "exit_delay_units": w_delay.units(),
+			"channel": arca_covenant::record_json::channel_json(&terms)}});
+		let held_body = json!({"restored": true, "outputs": [body_leaf]}).to_string();
+		w.store.put_participation("part-held", &held_body, "[]", &json!([wanted]).to_string()).unwrap();
+		w.store.set_participation("part-held", "forfeiting", None, Some(&rtx)).unwrap();
+		let done = w.try_complete_from_held_leaves("part-held", &held_body, "[]", Some(&rtx)).unwrap();
+		assert_eq!(done, Some(json!({"participation": "part-held", "state": "released", "round": rtx})));
+		assert_eq!(w.store.participation_state("part-held").unwrap().as_deref(), Some("released"));
+		assert_eq!(w.store.coin(&leaf_id).unwrap().unwrap().state, "lost");
+
+		// Settled from its published tree: one whose body names no outputs.
+		w.store.put_participation("part-tree", &json!({"restored": true}).to_string(), "[]", &json!([wanted]).to_string()).unwrap();
+		w.store.set_participation("part-tree", "forfeiting", None, Some(&rtx)).unwrap();
+		let (mut restored, mut not_recovered) = (vec![], vec![]);
+		let notes = w.restore_participations(&mut BTreeMap::new(), now, &mut restored, &mut not_recovered).unwrap();
+		assert!(notes.iter().any(|n| n["participation"] == json!("part-tree") && n["state"] == json!("released")), "{:?}", notes);
+		assert_eq!(w.store.participation_state("part-tree").unwrap().as_deref(), Some("released"));
+		assert!(not_recovered.is_empty(), "{:?}", not_recovered);
+		assert!(restored.iter().all(|r| r["leaf_id"] != json!(leaf_id)), "not said restored live: {:?}", restored);
+		assert!(!notes.iter().any(|n| n["note"].as_str().is_some_and(|t| t.contains("does not serve this leaf"))),
+			"no leaf said withheld: {:?}", notes);
+		let after = w.store.coin(&leaf_id).unwrap().unwrap();
+		assert_eq!(after.state, "lost", "{}", after.note);
+		assert!(w.store.is_exit_lost(&after).unwrap());
 	}
 
 	/// `settle_held_history` must group duplicate matching entries for one held
@@ -10588,7 +11196,8 @@ pub(crate) mod tests {
 
 	/// `restore_given` (`participation` + unsigned `transfer`), `restore_participations`,
 	/// and offboard-only `rebuild_participation` must fully protect `fill_spent` (even
-	/// if still `live` before `restore_given`), `superseded`, `spent`, `exited`, and
+	/// if still `live` before `restore_given`), `superseded`, `spent`, `exited`,
+	/// `lost` by its own exit (held as terminal as `exited`, no forfeit kept), and
 	/// non-superseded `lost` coins.
 	#[test]
 	fn restore_given_and_participations_protect_terminal_superseded_fill_spent_and_lost() {
@@ -10606,9 +11215,10 @@ pub(crate) mod tests {
 		let (spent_id, spent_rec, _spe, spent_tx) = make_board_coin(genesis, op, asset_x, [0xe9; 32], [0xea; 32], 122_000);
 		let (exited_id, exited_rec, _exe, exited_tx) = make_board_coin(genesis, op, asset_x, [0xeb; 32], [0xec; 32], 123_000);
 		let (lost_id, lost_rec, _le, lost_tx) = make_board_coin(genesis, op, asset_x, [0xed; 32], [0xee; 32], 124_000);
+		let (exit_lost_id, exit_lost_rec, _xe, exit_lost_tx) = make_board_coin(genesis, op, asset_x, [0xd1; 32], [0xd2; 32], 125_000);
 
 		let mut txs = fx.txs.clone();
-		txs.extend([sup_tx, repl_tx, spent_tx, exited_tx, lost_tx.clone()]);
+		txs.extend([sup_tx, repl_tx, spent_tx, exited_tx, lost_tx.clone(), exit_lost_tx]);
 		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(txs)), asset_x);
 		let mut st = MockOpState::new(
 			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
@@ -10651,6 +11261,13 @@ pub(crate) mod tests {
 		// 5. Non-superseded, non-fill-spent `lost` coin.
 		accept_board(&mut w, [0xed; 32], &lost_rec, &lost_id);
 		w.store.set_coin_state(&lost_id, "lost", "dropped round").unwrap();
+
+		// 6. A coin `lost` by its own exit, its exit kept as ended so.
+		accept_board(&mut w, [0xd1; 32], &exit_lost_rec, &exit_lost_id);
+		w.store.set_exit(&exit_lost_id, "lost", "{}", None).unwrap();
+		w.store.set_coin_state(&exit_lost_id, "lost", "its channel was closed on the chain with nothing of its side at its key").unwrap();
+		assert!(w.store.is_exit_lost(&w.store.coin(&exit_lost_id).unwrap().unwrap()).unwrap());
+		assert!(!w.store.is_exit_lost(&w.store.coin(&lost_id).unwrap().unwrap()).unwrap());
 
 		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
 		let w_genesis = w.genesis;
@@ -10749,6 +11366,7 @@ pub(crate) mod tests {
 			(sup_id.clone(), [0xe6; 32], "lost", 2u8),
 			(spent_id.clone(), [0xe9; 32], "spent", 3u8),
 			(exited_id.clone(), [0xeb; 32], "exited", 4u8),
+			(exit_lost_id.clone(), [0xd1; 32], "lost", 6u8),
 		];
 		for (cid, nonce, expected_state, tag) in &dead_cases {
 			let (valid, entry, pid_iss, pid_rel, on_iss, on_rel) = build_given_entry(&w, cid, *nonce, *tag);
@@ -10807,7 +11425,8 @@ pub(crate) mod tests {
 		w.store.set_participation(off_pid, "forfeiting", None, Some(&rtx)).unwrap();
 		let st_rel = json!({"state": "released", "round": {"txid": rtx}, "outputs": []});
 		let mut notes = vec![];
-		w.rebuild_participation(&mut trees, now, &mut restored, &mut not_recovered, &mut notes, off_pid, &given_json, &wanted_json, Some(rtx), &st_rel).unwrap();
+		w.rebuild_participation(&mut trees, now, &mut restored, &mut not_recovered, &mut notes, off_pid, &given_json, &wanted_json, Some(rtx), &st_rel,
+			false).unwrap();
 		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost", "offboard rebuild must not overwrite superseded coin");
 		assert_eq!(w.store.coin(&exited_id).unwrap().unwrap().state, "exited", "offboard rebuild must not overwrite exited coin");
 		assert_eq!(w.store.coin(&lost_id).unwrap().unwrap().state, "lost", "offboard rebuild must not overwrite lost coin");
@@ -11436,8 +12055,10 @@ pub(crate) mod tests {
 		let sup_nonce = [0x63; 32];
 		let (sup_id, sup_rec, _se, sup_tx) = make_board_coin(genesis, op, asset, sup_nonce, [0x64; 32], 151_000);
 		let (repl_id, repl_rec, _re, repl_tx) = make_board_coin(genesis, op, asset, sup_nonce, [0x65; 32], 152_000);
+		let exit_lost_nonce = [0x67; 32];
+		let (exit_lost_id, exit_lost_rec, _xe, exit_lost_tx) = make_board_coin(genesis, op, asset, exit_lost_nonce, [0x68; 32], 153_000);
 
-		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![lost_tx, sup_tx, repl_tx])), asset);
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![lost_tx, sup_tx, repl_tx, exit_lost_tx])), asset);
 		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
 			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
 			vec![], 200, json!({}),
@@ -11461,6 +12082,14 @@ pub(crate) mod tests {
 		w.accept_coin(&unhex(&repl_rec).unwrap(), &repl_id, "mailbox").unwrap();
 		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost");
 		assert!(w.store.is_coin_superseded(&sup_id).unwrap());
+
+		// Set up a coin `lost` by its own exit.
+		let exit_lost_pk = w.keys.leaf_xonly(&exit_lost_nonce).unwrap();
+		w.store.put_nonce(&exit_lost_nonce, &exit_lost_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&exit_lost_rec).unwrap(), &exit_lost_id, "mailbox").unwrap();
+		w.store.set_exit(&exit_lost_id, "lost", "{}", None).unwrap();
+		w.store.set_coin_state(&exit_lost_id, "lost", "its channel was closed on the chain with nothing of its side at its key").unwrap();
+		assert!(!w.store.can_revive_lost_coin(&w.store.coin(&exit_lost_id).unwrap().unwrap()).unwrap());
 
 		// A transfer of coin `cid` as the server serves it: its owner's checkpoint
 		// signature, and with `cosigned` the operator's over the same message.
@@ -11519,6 +12148,14 @@ pub(crate) mod tests {
 		w.restore_given(&sup_id, &sup_signed_entry, &sup_valid, now, &BTreeMap::new()).unwrap();
 		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost",
 			"superseded dead terminal coin must skip co-signed transfer arm");
+
+		// Co-signed transfer on a coin `lost` by its own exit leaves it `lost`:
+		// its leaf went home on the chain, and no transfer spent it.
+		let (xl_valid, xl_signed_entry) = build_transfer_entry(&w, &exit_lost_id, exit_lost_nonce, "tr-exit-lost-signed", "signed", true);
+		w.restore_given(&exit_lost_id, &xl_signed_entry, &xl_valid, now, &BTreeMap::new()).unwrap();
+		let xl_after = w.store.coin(&exit_lost_id).unwrap().unwrap();
+		assert_eq!((xl_after.state.as_str(), xl_after.spent_by.as_deref()), ("lost", None),
+			"a coin lost by its own exit must not be made spent by a co-signed transfer");
 
 		// 4. `catch_up_due` ignores a `pass_retry_after` further in the future than
 		//    `CATCH_UP_EVERY` (simulating a backwards wall-clock jump), while still
@@ -12645,6 +13282,12 @@ pub(crate) mod tests {
 		/// every `m_i` too. `board_ids` is `[light, heavy]`; `round_leaf_ids`
 		/// is `[[k0], n, m, o]`; the leaves served without their record are
 		/// those of `n` (and `m` with `deep`).
+		///
+		/// A restore checks a coin served without its record at once, so the
+		/// history whose steps these coins cascade through is the one an
+		/// earlier version of the wallet left, and a store keeps until it is
+		/// checked to its end: [`Self::left_to_history`] is that list, and
+		/// [`Self::checked_at_once`] what the operator serves beside it.
 		fn build_wide_cascade(width: usize, deep: bool) -> Self {
 			assert!((1..=5).contains(&width), "a round's tag stays a byte's worth");
 			use arca_covenant::encode::Encoding;
@@ -12892,6 +13535,22 @@ pub(crate) mod tests {
 			Self { genesis, op_kp, op, chain, asset, txs, trees, statuses, leaf_entries, board_ids, round_leaf_ids }
 		}
 
+		/// The coins of [`Self::build_wide_cascade`] an earlier version of the
+		/// wallet left to a restore's history: the boards, given up for good
+		/// on their owners' signatures, and each leaf served without its
+		/// record.
+		fn left_to_history(&self) -> Vec<Value> {
+			self.leaf_entries.iter().filter(|e| self.board_ids.iter().any(|b| e["leaf_id"] == json!(b)) || e["record"] == json!(""))
+				.cloned().collect()
+		}
+
+		/// The coins of [`Self::build_wide_cascade`] a restore checks at once
+		/// beside the history [`Self::left_to_history`] keeps.
+		fn checked_at_once(&self) -> Vec<Value> {
+			let later = self.left_to_history();
+			self.leaf_entries.iter().filter(|e| !later.contains(e)).cloned().collect()
+		}
+
 		fn start_mock_operator(&self, leaves: Vec<Value>, status_503: bool) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
 			let (url, forfeit_calls, decline_calls, _) = self.start_counted_operator(leaves, status_503);
 			(url, forfeit_calls, decline_calls)
@@ -13131,16 +13790,17 @@ pub(crate) mod tests {
 			let (server_url2, forfeit_calls2, decline_calls2) = fx.start_mock_operator(leaves.clone(), false);
 			let mut w2 = test_wallet(&server_url2, &node_url, fx.genesis, fx.op);
 			w2.restore().unwrap();
+			// The coin whose forfeit is withheld is not given up on its owner's
+			// signatures: it is checked at once, and the kept coin alone waits.
 			let hist = w2.history().unwrap();
-			assert_eq!(hist.len(), 2);
-			// Take one coin at a time via take_served + keep_history, simulating 1-coin steps.
+			assert_eq!(ids_of(&hist), vec![kept.clone()], "strip {}: only the coin with its forfeit waits", &strip[..8]);
+			assert!(w2.store.coin(strip).unwrap().is_some(), "strip {}: the stripped coin is checked at once", &strip[..8]);
+			assert_eq!(w2.balance().unwrap()["held"][&asset_str], json!("4000000"), "split step 0 (strip {})", &strip[..8]);
+			// Its step taken as one coin's.
 			let info = w2.server_info().unwrap();
 			w2.take_served(&info, &hist[0..1], &[], false, None).unwrap();
-			w2.keep_history(&hist[1..]).unwrap();
-			assert_eq!(w2.balance().unwrap()["held"][&asset_str], json!("4000000"), "split step 1 (strip {})", &strip[..8]);
-			w2.take_served(&info, &hist[1..2], &[], false, None).unwrap();
 			w2.keep_history(&[]).unwrap();
-			assert_eq!(w2.balance().unwrap()["held"][&asset_str], json!("4000000"), "split step 2 (strip {})", &strip[..8]);
+			assert_eq!(w2.balance().unwrap()["held"][&asset_str], json!("4000000"), "split step 1 (strip {})", &strip[..8]);
 			for _ in 0..3 {
 				w2.sync().unwrap();
 			}
@@ -13242,6 +13902,10 @@ pub(crate) mod tests {
 			let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
 			w.restore().unwrap();
 			assert_eq!(w.balance().unwrap()["held"][&asset_str], json!("4000000"), "initial restore balance (withheld)");
+			// A coin whose forfeit is withheld is not given up on its owner's
+			// signatures: it is checked at once, with the leaf its refresh made
+			// (`l1a` for `b0`, `l2` for `l1a`), and only `b1` and `l1b` wait.
+			assert_eq!(w.history_ids().unwrap(), BTreeSet::from([b1.clone(), l1b.clone()]), "withheld: only the coins with forfeits wait");
 
 			let mut steps = 0usize;
 			while w.history_left().unwrap() > 0 {
@@ -13253,7 +13917,7 @@ pub(crate) mod tests {
 				assert_eq!(bal, json!("4000000"), "forfeits-withheld step {}: balance overcounted ({})", steps, bal);
 				assert!(steps <= 10, "too many steps");
 			}
-			assert_eq!(steps, 5);
+			assert_eq!(steps, 2);
 			assert_eq!(w.store.coin(&b0).unwrap().unwrap().state, super::super::round::HANDED, "b0 without forfeit must be handed");
 			assert_eq!(w.store.coin(&b1).unwrap().unwrap().state, "spent", "b1 with forfeit must be spent");
 			assert_eq!(w.store.coin(&l1a).unwrap().unwrap().state, super::super::round::HANDED, "l1a without forfeit must be handed");
@@ -14508,9 +15172,18 @@ pub(crate) mod tests {
 		}
 
 		// Negative control: once the stored forfeit is proven dead (`void`),
-		// a `void` history entry omitting `forfeits` may revive `b0` to `live`.
+		// a `void` history entry omitting `forfeits` leaves the participation
+		// in its forfeit step (one coin's entry never demotes it), and the
+		// coin given up to it; `sync` then reads it void and gives `b0` back,
+		// live again, its only forfeit void.
 		{
-			let (server_url, _, _) = fx.start_mock_operator(fx.leaf_entries.clone(), true);
+			let mut fx = fx.clone();
+			let st = fx.statuses.get_mut(&pid).unwrap();
+			st["state"] = json!("void");
+			for i in st["inputs"].as_array_mut().unwrap() {
+				i["returned"] = json!(true);
+			}
+			let (server_url, _, _) = fx.start_mock_operator(fx.leaf_entries.clone(), false);
 			let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
 			let info = w.server_info().unwrap();
 			let mut issued_entry = fx.leaf_entries[0].clone();
@@ -14528,9 +15201,13 @@ pub(crate) mod tests {
 			cancel_p["returned"] = json!(true);
 			cancel_p["forfeits"] = json!([]);
 			w.restore_participation(&b0, &b0_valid.valid, &cancel_p, now).unwrap();
+			assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "forfeiting", "not demoted by one coin's entry");
+			assert_eq!(w.store.coin(&b0).unwrap().unwrap().state, "given", "its only forfeit void: given up, not held under it");
 
+			let out = w.progress_participations().unwrap();
+			assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "void", "{:?}", out);
 			assert_eq!(w.store.coin(&b0).unwrap().unwrap().state, "live",
-				"coin whose only stored forfeit is already void may revive to live");
+				"coin whose only stored forfeit is already void may revive to live: {:?}", out);
 		}
 	}
 
@@ -15465,9 +16142,9 @@ pub(crate) mod tests {
 		for width in [1usize, 4] {
 			let fx = RefreshChainFixture::build_wide_cascade(width, true);
 			let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
-			let (server_url, _, _, calls) = fx.start_counted_operator(fx.leaf_entries.clone(), false);
+			let (server_url, _, _, calls) = fx.start_counted_operator(fx.checked_at_once(), false);
 			let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
-			w.restore().unwrap();
+			restore_kept(&mut w, &fx);
 			let asset = fx.asset.to_string();
 			let whole = json!(((1 + width) * 1_000_000).to_string());
 			assert_eq!(w.balance().unwrap()["held"][&asset], whole, "width {}: after the restore", width);
@@ -15531,20 +16208,20 @@ pub(crate) mod tests {
 		let width = 3;
 		let fx = RefreshChainFixture::build_wide_cascade(width, true);
 		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
-		let (server_url, _, _, calls) = fx.start_counted_operator(fx.leaf_entries.clone(), false);
+		let (server_url, _, _, calls) = fx.start_counted_operator(fx.checked_at_once(), false);
 		let asset = fx.asset.to_string();
 		let whole = json!(((1 + width) * 1_000_000).to_string());
 		let (light, heavy) = (fx.board_ids[0].clone(), fx.board_ids[1].clone());
 
 		let mut reference = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
-		reference.restore().unwrap();
+		restore_kept(&mut reference, &fx);
 		while reference.restore_history().unwrap().is_some() {}
 		let reference = history_end_state(&reference);
 		assert_eq!(reference["left"], json!(0));
 		assert_eq!(reference["held"][&asset], whole);
 
 		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
-		w.restore().unwrap();
+		restore_kept(&mut w, &fx);
 		calls.lock().unwrap().clear();
 		// A pace a dear coin taught: a slice of half a second has room for a
 		// unit, and a coin of five units would overrun it by far.
@@ -15586,12 +16263,12 @@ pub(crate) mod tests {
 		let width = 3;
 		let fx = RefreshChainFixture::build_wide_cascade(width, true);
 		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
-		let (server_url, _, _) = fx.start_mock_operator(fx.leaf_entries.clone(), false);
+		let (server_url, _, _) = fx.start_mock_operator(fx.checked_at_once(), false);
 		let asset = fx.asset.to_string();
 		let whole = json!(((1 + width) * 1_000_000).to_string());
 
 		let mut reference = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
-		reference.restore().unwrap();
+		restore_kept(&mut reference, &fx);
 		while reference.restore_history().unwrap().is_some() {}
 		let reference = history_end_state(&reference);
 
@@ -15599,7 +16276,7 @@ pub(crate) mod tests {
 		let path = dir.path().join("wallet.sqlite");
 		let left = {
 			let mut w = wallet_at(&path, &server_url, &node_url, fx.genesis, fx.op, true);
-			w.restore().unwrap();
+			restore_kept(&mut w, &fx);
 			w.history_left().unwrap()
 		};
 		assert_eq!(left, 2 + 2 * width);
@@ -15637,9 +16314,9 @@ pub(crate) mod tests {
 		let width = 2;
 		let fx = RefreshChainFixture::build_wide_cascade(width, true);
 		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
-		let (server_url, _, _, calls) = fx.start_counted_operator(fx.leaf_entries.clone(), false);
+		let (server_url, _, _, calls) = fx.start_counted_operator(fx.checked_at_once(), false);
 		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
-		w.restore().unwrap();
+		restore_kept(&mut w, &fx);
 		let before = (history_end_state(&w), w.history().unwrap(), w.history_ids().unwrap(), w.store.meta(HISTORY_PACE).unwrap(),
 			w.store.meta(HISTORY_LOOKED).unwrap());
 		calls.lock().unwrap().clear();
@@ -15733,11 +16410,20 @@ pub(crate) mod tests {
 	/// A restore and up to forty steps of its history against `fx`'s
 	/// operator, answering the batched reads as `batches`: how the wallet
 	/// ends, and the requests the operator answered, by call.
+	/// A restore of the coins of `fx` (a wide cascade) its operator serves,
+	/// with the history an earlier version of the wallet left beside them
+	/// kept ([`RefreshChainFixture::left_to_history`]): its steps go on with
+	/// it as they would with one this version left.
+	fn restore_kept(w: &mut Wallet, fx: &RefreshChainFixture) {
+		w.restore().unwrap();
+		w.keep_history(&fx.left_to_history()).unwrap();
+	}
+
 	fn restored_against(fx: &RefreshChainFixture, batches: MockBatches) -> (Value, BTreeMap<String, usize>) {
 		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
-		let (server_url, _, _, calls) = fx.start_operator_with(fx.leaf_entries.clone(), false, batches);
+		let (server_url, _, _, calls) = fx.start_operator_with(fx.checked_at_once(), false, batches);
 		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
-		w.restore().unwrap();
+		restore_kept(&mut w, fx);
 		for _ in 0..40 {
 			if w.restore_history().unwrap().is_none() {
 				break;
@@ -15924,5 +16610,568 @@ pub(crate) mod tests {
 		assert!(alone.why.contains("another batch"), "{}", alone.why);
 		assert_eq!(count(&calls.lock().unwrap(), "tree"), 2, "in its batch's place, asked alone; then alone");
 		w.read_ahead.borrow_mut().take();
+	}
+
+	/// The ids of `entries`, in order.
+	fn ids_of(entries: &[Value]) -> Vec<String> {
+		entries.iter().map(|e| e["leaf_id"].as_str().unwrap_or("").to_string()).collect()
+	}
+
+	/// A participation served as under way (`pending` or `issued`), or as
+	/// released, with no forfeit of the coin's owner for its round (an old
+	/// one, voided long ago while its coin stayed unspent, served again) is
+	/// kept withdrawn: the wallet signs nothing for it, and `sync` hands over
+	/// no forfeit, whatever the operator says of it, while nothing on the
+	/// chain shows it ran (its new leaf's preimage is out nowhere here). One
+	/// served with the owner's forfeit for its round is taken up, as before;
+	/// and one this store made itself keeps its own state.
+	#[test]
+	fn a_participation_served_without_its_owners_forfeit_is_not_completed() {
+		let _serial = super::super::chain::gap_serial();
+		use std::sync::atomic::Ordering;
+		let mut fx = RefreshChainFixture::build_two_boards_one_round();
+		for t in fx.trees.values_mut() {
+			for l in t["leaves"].as_array_mut().unwrap() {
+				l.as_object_mut().unwrap().remove("preimage");
+			}
+		}
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let b0 = fx.board_ids[0].clone();
+		let pid = fx.statuses.keys().next().unwrap().clone();
+		for (served, status) in [("issued", "issued"), ("pending", "pending"), ("issued", "released"), ("released", "issued")] {
+			let mut fx = fx.clone();
+			fx.statuses.get_mut(&pid).unwrap()["state"] = json!(status);
+			let mut entry = fx.leaf_entries[0].clone();
+			entry["given"][0]["participation"]["state"] = json!(served);
+			entry["given"][0]["participation"]["forfeits"] = json!([]);
+			let (server_url, forfeit_calls, _) = fx.start_mock_operator(vec![entry.clone()], false);
+			let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+			let info = w.server_info().unwrap();
+			w.take_served(&info, &[entry], &[], false, None).unwrap();
+			let part = w.store.participation(&pid).unwrap().unwrap();
+			assert_eq!(part.4, "withdrawn", "served {}: kept withdrawn", served);
+			let coin = w.store.coin(&b0).unwrap().unwrap();
+			assert_eq!(coin.state, "given", "served {}: the coin stays given up to it at the operator", served);
+			assert!(coin.note.contains("signs nothing"), "{}", coin.note);
+			for _ in 0..2 {
+				let out = w.progress_participations().unwrap();
+				assert!(out.iter().all(|o| o["state"] == "withdrawn" || o["participation"] != json!(pid)), "served {}: {:?}", served, out);
+			}
+			assert_eq!(forfeit_calls.load(Ordering::SeqCst), 0, "served {}, status {}: no forfeit handed over", served, status);
+			assert!(w.store.forfeits_of(&b0).unwrap().is_empty(), "served {}, status {}: no forfeit signed", served, status);
+			assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "withdrawn");
+		}
+
+		// Its owner's forfeit for its round served with it: taken up.
+		let mut entry = fx.leaf_entries[0].clone();
+		entry["given"][0]["participation"]["state"] = json!("issued");
+		let (server_url, _, _) = fx.start_mock_operator(vec![entry.clone()], false);
+		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let info = w.server_info().unwrap();
+		w.take_served(&info, &[entry], &[], false, None).unwrap();
+		let taken = w.store.participation(&pid).unwrap().unwrap().4;
+		assert!(matches!(taken.as_str(), "forfeiting" | "released"), "on its owner's forfeit, taken up: {}", taken);
+		let coin = w.store.coin(&b0).unwrap().unwrap().state;
+		assert!(matches!(coin.as_str(), "forfeited" | "spent"), "given up under its owner's forfeit: {}", coin);
+
+		// A participation this store made, served as pending with no forfeit
+		// (none is signed while it is pending): its own state stands.
+		let mut entry = fx.leaf_entries[0].clone();
+		entry["given"][0]["participation"]["state"] = json!("pending");
+		entry["given"][0]["participation"]["forfeits"] = json!([]);
+		let (server_url, _, _) = fx.start_mock_operator(vec![entry.clone()], false);
+		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let info = w.server_info().unwrap();
+		let given = serde_json::to_string(&fx.board_ids).unwrap();
+		w.store.put_participation(&pid, &json!({"inputs": []}).to_string(), &given, "[]").unwrap();
+		w.store.set_participation(&pid, "pending", None, None).unwrap();
+		w.take_served(&info, &[entry], &[], false, None).unwrap();
+		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "pending", "the store's own participation is not withdrawn");
+	}
+
+	/// A coin the server serves as given up for good goes to the history,
+	/// counted nowhere until its step, only on its owner's own signatures of
+	/// how, checked over its record alone: a participation released whose
+	/// id its parts make, with the owner's attestation and the owner's
+	/// forfeit for its round; or a transfer whose checkpoint pair, the
+	/// owner's half and the operator's, spends it. A live coin the server
+	/// calls given up without them (an attestation or a forfeit of another
+	/// key, none, an id its parts do not make, a pair the operator alone
+	/// signed) is checked at once, among however many made-up entries the
+	/// server serves beside it, and so is every coin of another key.
+	#[test]
+	fn a_coin_goes_to_the_history_only_on_its_owners_signatures() {
+		let _serial = super::super::chain::gap_serial();
+		let fx = RefreshChainFixture::build_two_boards_one_round();
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (server_url, _, _) = fx.start_mock_operator(fx.leaf_entries.clone(), false);
+		let w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let other = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x77; 32]).unwrap();
+		let sign = super::super::wallet::sign;
+		let (b0, b1) = (fx.leaf_entries[0].clone(), fx.leaf_entries[1].clone());
+		let (id0, id1) = (fx.board_ids[0].clone(), fx.board_ids[1].clone());
+		let (now, later) = w.split_history(&[b0.clone(), b1.clone()]).unwrap();
+		assert_eq!((ids_of(&now), ids_of(&later)), (vec![], vec![id0.clone(), id1.clone()]), "both given up on their owners' signatures");
+
+		let pid = unhex32(b0["given"][0]["participation"]["participation_id"].as_str().unwrap()).unwrap();
+		// `b0` with its served participation changed by `f`.
+		let changed = |f: &dyn Fn(&mut Value)| {
+			let mut e = b0.clone();
+			f(&mut e["given"][0]["participation"]);
+			e
+		};
+		let mut cases: Vec<(&str, Value)> = vec![
+			("an attestation of another key", changed(&|p| p["attestation"] = json!(hex(sign(&other, &pid).as_ref())))),
+			("no attestation", changed(&|p| p["attestation"] = Value::Null)),
+			("no forfeit", changed(&|p| p["forfeits"] = json!([]))),
+			("a forfeit of another key", changed(&|p| p["forfeits"][0]["owner_sig"] = json!(hex(sign(&other, &[1; 32]).as_ref())))),
+			("a forfeit for another round", changed(&|p| p["forfeits"][0]["unlock_hash"] = json!(hex(&[0x99; 32])))),
+			("an id its parts do not make", changed(&|p| p["fees"] = json!([{"asset": fx.asset.to_string(), "amount": "1"}]))),
+			("not released", changed(&|p| p["state"] = json!("issued"))),
+		];
+
+		// A transfer: the owner's half and the operator's over the move into
+		// its checkpoint.
+		let terms = CoinRecord::from_bytes(&unhex(b0["record"].as_str().unwrap()).unwrap()).unwrap().terms().unwrap();
+		let cpv = terms.value - 1_000;
+		let d = terms.checkpoint_message(None, false, cpv).unwrap().digest;
+		let owner_key = keys.leaf(&[0x10; 32]).unwrap();
+		let transfer = |owner: &Keypair, operator: &Keypair| json!({"transfer": {"transfer_id": hex(&[5; 32]), "state": "signed",
+			"checkpoint_value": cpv.to_string(), "checkpoint_sig": hex(sign(owner, &d).as_ref()),
+			"checkpoint_operator_sig": hex(sign(operator, &d).as_ref())}});
+		let mut signed = b0.clone();
+		signed["given"] = json!([transfer(&owner_key, &fx.op_kp)]);
+		let (now, later) = w.split_history(std::slice::from_ref(&signed)).unwrap();
+		assert_eq!((now.len(), ids_of(&later)), (0, vec![id0.clone()]), "a transfer both signed");
+		let mut e = b0.clone();
+		e["given"] = json!([transfer(&owner_key, &other)]);
+		cases.push(("a transfer the operator did not sign", e));
+		let mut e = b0.clone();
+		e["given"] = json!([transfer(&other, &fx.op_kp)]);
+		cases.push(("a transfer its owner did not sign", e));
+		let mut e = b0.clone();
+		e["given"] = json!([{"transfer": {"transfer_id": hex(&[5; 32]), "state": "signed", "checkpoint_value": cpv.to_string()}}]);
+		cases.push(("a transfer with no signature", e));
+
+		// Made-up entries served beside it: coins of another key, each
+		// served as given up with its signatures all in order for that key.
+		let mut padding = vec![];
+		for i in 0..64u8 {
+			let foreign = Keypair::from_seckey_slice(&Secp256k1::new(), &[i.wrapping_add(100); 32]).unwrap();
+			let board = arca_covenant::BoardRecord {
+				template: Template::Board1, owner: foreign.x_only_public_key().0, owner_nonce: [i; 32], operator_nonce: [i; 32],
+				exit_delay: RelativeTime::from_units(254).unwrap(), asset: fx.asset, value: 1_000_000, chain: fx.chain, operator: fx.op,
+				landing: None,
+			};
+			let mut e = b0.clone();
+			e["leaf_id"] = json!(board.leaf_id().to_string());
+			e["record"] = json!(hex(&CoinRecord::Board(board).to_bytes().unwrap()));
+			padding.push(e);
+		}
+		for (why, live) in cases {
+			let mut served = padding.clone();
+			served.push(live);
+			served.push(b1.clone());
+			let (now, later) = w.split_history(&served).unwrap();
+			assert_eq!(ids_of(&later), vec![id1.clone()], "{}: only the coin given up on its owner's signatures waits", why);
+			assert!(ids_of(&now).contains(&id0), "{}: the live coin is checked at once", why);
+			assert_eq!(now.len(), padding.len() + 1, "{}: every made-up entry is checked at once", why);
+		}
+	}
+
+	/// A restore leaves at most HISTORY_MOST coins to its history: one more,
+	/// and every coin served is checked before it returns.
+	#[test]
+	fn a_history_past_its_most_is_checked_at_once() {
+		let entries: Vec<Value> = (0..=HISTORY_MOST).map(|i| json!({"leaf_id": format!("{:064x}", i)})).collect();
+		let (now, later, over) = history_at_most(&entries, (vec![], entries.clone()));
+		assert_eq!((now.len(), later.len(), over), (HISTORY_MOST + 1, 0, Some(HISTORY_MOST + 1)), "past the most: all at once");
+		let (now, later, over) = history_at_most(&entries, (entries[..1].to_vec(), entries[1..].to_vec()));
+		assert_eq!((now.len(), later.len(), over), (1, HISTORY_MOST, None), "at the most: left to the history");
+	}
+
+	/// While coins of a restore's history are left to check, `sync` is due at
+	/// once, and says why: none of them is counted, deposited or taken home
+	/// until a sync checks it. Once none is left, it is not.
+	#[test]
+	fn sync_is_due_while_a_restores_history_is_left() {
+		let _serial = super::super::chain::gap_serial();
+		let (w, _, actual, entry) = board_fixture();
+		let now = w.now().unwrap().to_consensus_u32();
+		w.store.set_meta(super::super::wallet::LAST_SYNC, &now.to_string()).unwrap();
+		let quiet = w.sync_schedule().unwrap();
+		assert_eq!(quiet["due"], json!(false), "{}", quiet);
+		w.keep_history(std::slice::from_ref(&entry)).unwrap();
+		assert_eq!(w.history_ids().unwrap(), BTreeSet::from([actual]));
+		let s = w.sync_schedule().unwrap();
+		assert_eq!((&s["due"], &s["history_left"], &s["next_sync_at"]), (&json!(true), &json!(1), &json!(now)), "{}", s);
+		assert_eq!(s["why"], json!(super::super::wallet::HISTORY_DUE_NOTE));
+		w.keep_history(&[]).unwrap();
+		let s = w.sync_schedule().unwrap();
+		assert_eq!((&s["due"], s.get("history_left")), (&json!(false), None), "{}", s);
+	}
+
+	/// A participation a restore keeps withdrawn, its owner's forfeits and
+	/// its new leaf withheld, is settled once the chain alone shows it ran:
+	/// its round final and its new leaf, rebuilt from the published tree,
+	/// opened by the preimage the tree carries. The leaf is the wallet's,
+	/// each coin it gave up is held as given (`handed`), counted nowhere, and
+	/// nothing is signed or handed over for it. It is said as a take that
+	/// signs nothing says it: its round, the leaf taken, and each refusal the
+	/// wallet would make of the leaf under the bound it signs a forfeit under
+	/// (`unsigned`: none at the node's floor, and the leaf's reserves once the
+	/// node's floor has risen past them, the leaf taken all the same). With
+	/// its round not final it stays withdrawn; once final, `sync` settles it,
+	/// and says it so, so the coin given up is never counted beside the leaf
+	/// it made.
+	#[test]
+	fn a_withdrawn_participation_is_settled_on_the_chain_signing_nothing() {
+		let _serial = super::super::chain::gap_serial();
+		use std::sync::atomic::Ordering;
+		let fx = RefreshChainFixture::build_two_boards_one_round();
+		let (b0, b1) = (fx.board_ids[0].clone(), fx.board_ids[1].clone());
+		let leaf = fx.round_leaf_ids[0][0].clone();
+		let pid = fx.statuses.keys().next().unwrap().clone();
+		let asset = fx.asset.to_string();
+		let withheld = |e: &Value| {
+			let mut e = e.clone();
+			e["given"][0]["participation"]["forfeits"] = json!([]);
+			e
+		};
+		let (e0, e1) = (withheld(&fx.leaf_entries[0]), withheld(&fx.leaf_entries[1]));
+
+		// Its round final: settled at once, the new leaf (not served) rebuilt.
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (server_url, forfeit_calls, _) = fx.start_mock_operator(vec![e0.clone(), e1.clone()], false);
+		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let info = w.server_info().unwrap();
+		let taken = w.take_served(&info, &[e0.clone(), e1.clone()], &[], false, None).unwrap();
+		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "released");
+		for b in [&b0, &b1] {
+			assert_eq!(w.store.coin(b).unwrap().unwrap().state, super::super::round::HANDED, "{}: held as given", b);
+			assert!(w.store.forfeits_of(b).unwrap().is_empty(), "{}: nothing signed", b);
+		}
+		assert_eq!(w.store.coin(&leaf).unwrap().unwrap().state, "live", "the new leaf, from the published tree");
+		assert_eq!(forfeit_calls.load(Ordering::SeqCst), 0, "nothing handed over");
+		assert_eq!(w.balance().unwrap()["held"][&asset], json!("4000000"), "the leaf alone counts");
+		let round = fx.statuses[&pid]["round"]["txid"].clone();
+		let said = |notes: &[Value]| notes.iter().find(|n| n["participation"] == json!(pid) && n["state"] == "released").cloned()
+			.unwrap_or_else(|| panic!("the take not said: {:?}", notes));
+		let done = said(&taken.notes);
+		assert_eq!(done["round"], round, "{}", done);
+		assert_eq!(done["new_leaves"][0]["leaf_id"], json!(leaf), "{}", done);
+		assert_eq!(done["unsigned"], json!([]), "reserves that hold the bound: no refusal: {}", done);
+		assert_eq!(done["note"], json!(WITHDRAWN_TAKEN_NOTE));
+
+		// The node's floor in the asset a hundred times higher, past the
+		// leaf's reserves: taken all the same, nothing signed, and the
+		// refusal said.
+		let dear_node = mock_multi_tx_node_at_rate(fx.txs.clone(), fx.asset, BTreeSet::new(), 1_000_000);
+		let (server_url, forfeit_calls, _) = fx.start_mock_operator(vec![e0.clone(), e1.clone()], false);
+		let mut w = test_wallet(&server_url, &dear_node, fx.genesis, fx.op);
+		let info = w.server_info().unwrap();
+		let taken = w.take_served(&info, &[e0.clone(), e1.clone()], &[], false, None).unwrap();
+		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "released");
+		for b in [&b0, &b1] {
+			assert_eq!(w.store.coin(b).unwrap().unwrap().state, super::super::round::HANDED, "{}: held as given", b);
+			assert!(w.store.forfeits_of(b).unwrap().is_empty(), "{}: nothing signed", b);
+		}
+		assert_eq!(w.store.coin(&leaf).unwrap().unwrap().state, "live");
+		assert_eq!(forfeit_calls.load(Ordering::SeqCst), 0, "nothing handed over");
+		let done = said(&taken.notes);
+		assert_eq!(done["new_leaves"][0]["leaf_id"], json!(leaf), "{}", done);
+		let why = done["unsigned"][0].as_str().unwrap_or_else(|| panic!("no refusal said: {}", done));
+		assert!(super::super::wallet::is_reserve_refusal(why), "{}", why);
+
+		// Its round in the mempool: the leaf taken pending, the participation
+		// withdrawn, its coins given up to it.
+		let mempool: BTreeSet<String> = [fx.txs[2].txid().to_string()].into_iter().collect();
+		let pending_node = mock_multi_tx_node_with_mempool(fx.txs.clone(), fx.asset, mempool);
+		let (server_url, forfeit_calls, _) = fx.start_mock_operator(vec![e0.clone(), e1.clone(), fx.leaf_entries[2].clone()], false);
+		let mut w = test_wallet(&server_url, &pending_node, fx.genesis, fx.op);
+		let info = w.server_info().unwrap();
+		w.take_served(&info, &[e0, e1, fx.leaf_entries[2].clone()], &[], false, None).unwrap();
+		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "withdrawn", "its round not final");
+		assert_eq!(w.store.coin(&b0).unwrap().unwrap().state, "given");
+		assert!(w.store.participation_news(&pid).unwrap().is_none(), "nothing recorded of it");
+
+		// The round final: sync settles it, signing nothing.
+		w.chain = super::super::chain::ChainSource::new(&node_url, Some("u"), None, None);
+		*w.base_index.borrow_mut() = Default::default();
+		let out = w.progress_participations().unwrap();
+		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "released", "{:?}", out);
+		for b in [&b0, &b1] {
+			assert_eq!(w.store.coin(b).unwrap().unwrap().state, super::super::round::HANDED, "{}: {:?}", b, out);
+		}
+		assert!(w.store.coin(&leaf).unwrap().is_some());
+		assert_eq!(forfeit_calls.load(Ordering::SeqCst), 0);
+		assert!(w.store.forfeits_of(&b0).unwrap().is_empty());
+		let done = said(&out);
+		assert_eq!(done["round"], round, "{}", done);
+		assert_eq!(done["new_leaves"][0]["leaf_id"], json!(leaf), "{}", done);
+		assert!(done["unsigned"].is_array(), "{}", done);
+		assert_eq!(done["note"], json!(WITHDRAWN_TAKEN_NOTE));
+	}
+
+	/// A participation held in its forfeit step on one coin's verified
+	/// forfeit stays there whatever the server serves of it on a sibling coin
+	/// without that coin's forfeit (pending, issued, released, void,
+	/// expired): its round may still confirm and the forfeit be claimed, and
+	/// `sync` follows it with the operator. The sibling coin is given up to
+	/// it, or held under a forfeit its owner signed when it has one.
+	#[test]
+	fn a_participation_in_its_forfeit_step_is_not_demoted_by_a_sibling_coins_entry() {
+		let _serial = super::super::chain::gap_serial();
+		use std::sync::atomic::Ordering;
+		let mut fx = RefreshChainFixture::build_two_boards_one_round();
+		// No preimage out: the participation stays in its forfeit step.
+		for t in fx.trees.values_mut() {
+			for l in t["leaves"].as_array_mut().unwrap() {
+				l.as_object_mut().unwrap().remove("preimage");
+			}
+		}
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (b0, b1) = (fx.board_ids[0].clone(), fx.board_ids[1].clone());
+		let pid = fx.statuses.keys().next().unwrap().clone();
+		let round = fx.txs[2].txid().to_string();
+		for served in ["pending", "issued", "released", "void", "expired"] {
+			let (server_url, forfeit_calls, _) = fx.start_mock_operator(fx.leaf_entries.clone(), false);
+			let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+			let info = w.server_info().unwrap();
+			let mut e0 = fx.leaf_entries[0].clone();
+			e0["given"][0]["participation"]["state"] = json!("issued");
+			w.take_served(&info, &[e0], &[], false, None).unwrap();
+			assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "forfeiting", "{}", served);
+			let mut e1 = fx.leaf_entries[1].clone();
+			e1["given"][0]["participation"]["state"] = json!(served);
+			e1["given"][0]["participation"]["forfeits"] = json!([]);
+			w.take_served(&info, &[e1], &[], false, None).unwrap();
+			let p = w.store.participation(&pid).unwrap().unwrap();
+			assert_eq!((p.4.as_str(), p.6.as_deref()), ("forfeiting", Some(round.as_str())), "{}: not demoted", served);
+			assert_eq!(w.store.coin(&b0).unwrap().unwrap().state, "forfeited", "{}", served);
+			assert_eq!(w.store.coin(&b1).unwrap().unwrap().state, "given", "{}: no forfeit of its own", served);
+			assert_eq!(forfeit_calls.load(Ordering::SeqCst), 0, "{}", served);
+		}
+	}
+
+	/// A coin whose owner signed a forfeit of it for an earlier round of a
+	/// participation the server now serves without one for its round is
+	/// never live: the participation is kept withdrawn, the coin held under
+	/// its forfeit, followed on the chain. Taken back from the operator, it
+	/// is held until that forfeit's round is gone, not live.
+	#[test]
+	fn a_coin_under_its_owners_forfeit_is_held_under_it_when_its_participation_is_kept_withdrawn() {
+		let _serial = super::super::chain::gap_serial();
+		let mut fx = RefreshChainFixture::build_two_boards_one_round();
+		// Nothing on the chain shows it ran: no preimage out.
+		for t in fx.trees.values_mut() {
+			for l in t["leaves"].as_array_mut().unwrap() {
+				l.as_object_mut().unwrap().remove("preimage");
+			}
+		}
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let b0 = fx.board_ids[0].clone();
+		let pid = fx.statuses.keys().next().unwrap().clone();
+		let (server_url, _, _) = fx.start_mock_operator(fx.leaf_entries.clone(), false);
+		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let info = w.server_info().unwrap();
+		// Served as issued for another attempt (another unlock hash), with the
+		// forfeit its owner signed for the one before.
+		let mut e0 = fx.leaf_entries[0].clone();
+		e0["given"][0]["participation"]["state"] = json!("issued");
+		e0["given"][0]["participation"]["unlock_hash"] = json!(hex(&[0x5e; 32]));
+		w.take_served(&info, &[e0], &[], false, None).unwrap();
+		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "withdrawn");
+		let coin = w.store.coin(&b0).unwrap().unwrap();
+		assert_eq!(coin.state, "forfeited", "{}", coin.note);
+		assert!(coin.note.contains("signed a forfeit"), "{}", coin.note);
+		assert_eq!(w.store.forfeits_of(&b0).unwrap().iter().map(|f| f.state.as_str()).collect::<Vec<_>>(), vec!["signed"]);
+	}
+
+	/// A coin goes to the history at most once for its owner nonce (the
+	/// wallet's keys use each once): a second record of the same owner key,
+	/// signed away under the same pair, is checked at once. A coin served
+	/// without its record is checked at once, whatever served beside it, and
+	/// so is a lock between two holders, whose refund its payer signs.
+	#[test]
+	fn a_coin_goes_to_the_history_once_per_owner_key_and_never_unrecorded_or_a_lock() {
+		let _serial = super::super::chain::gap_serial();
+		let fx = RefreshChainFixture::build_two_boards_one_round();
+		let node_url = mock_multi_tx_node(fx.txs.clone(), fx.asset);
+		let (server_url, _, _) = fx.start_mock_operator(fx.leaf_entries.clone(), false);
+		let w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let sign = super::super::wallet::sign;
+		let (b0, b1) = (fx.leaf_entries[0].clone(), fx.leaf_entries[1].clone());
+		let id0 = fx.board_ids[0].clone();
+
+		// Served without its record, with every signature of its release: at once.
+		let mut bare = b0.clone();
+		bare["record"] = json!("");
+		let (now, later) = w.split_history(&[bare, b1.clone()]).unwrap();
+		assert!(ids_of(&now).contains(&id0), "unrecorded: at once");
+		assert_eq!(ids_of(&later), vec![fx.board_ids[1].clone()]);
+
+		// Two records of one owner nonce, each given away by a transfer whose
+		// pair checks over its own terms: one waits, the other is checked at once.
+		let nonce = [0x10u8; 32];
+		let owner = keys.leaf(&nonce).unwrap();
+		let given_by_transfer = |e: &Value| {
+			let r = CoinRecord::from_bytes(&unhex(e["record"].as_str().unwrap()).unwrap()).unwrap();
+			let t = r.terms().unwrap();
+			let cpv = t.value - 1_000;
+			let d = t.checkpoint_message(None, false, cpv).unwrap().digest;
+			let mut e = e.clone();
+			e["given"] = json!([{"transfer": {"transfer_id": hex(&[5; 32]), "state": "signed", "checkpoint_value": cpv.to_string(),
+				"checkpoint_sig": hex(sign(&owner, &d).as_ref()), "checkpoint_operator_sig": hex(sign(&fx.op_kp, &d).as_ref())}}]);
+			e
+		};
+		let CoinRecord::Board(board) = CoinRecord::from_bytes(&unhex(b0["record"].as_str().unwrap()).unwrap()).unwrap() else { panic!() };
+		let twin = arca_covenant::BoardRecord { operator_nonce: [0x2e; 32], ..board };
+		let twin_id = twin.leaf_id().to_string();
+		let mut twin_entry = b0.clone();
+		twin_entry["leaf_id"] = json!(twin_id);
+		twin_entry["record"] = json!(hex(&CoinRecord::Board(twin).to_bytes().unwrap()));
+		let (first, second) = (given_by_transfer(&b0), given_by_transfer(&twin_entry));
+		let (now, later) = w.split_history(&[first.clone(), second.clone()]).unwrap();
+		assert_eq!(ids_of(&later), vec![id0.clone()], "one coin of the nonce waits");
+		assert_eq!(ids_of(&now), vec![twin_id.clone()], "the other is checked at once");
+		let (now, later) = w.split_history(&[second, first]).unwrap();
+		assert_eq!((ids_of(&later), ids_of(&now)), (vec![twin_id], vec![id0.clone()]));
+
+		// A lock to the wallet's key, and its refund to its payer, which names
+		// it as an input with a pair the payer and the operator signed: the
+		// lock is checked at once.
+		let (lock, refund) = lock_to_wallet_and_refund(&keys, [0x33; 32]);
+		let entry = |r: &CoinRecord| json!({"leaf_id": r.terms().unwrap().id.to_string(), "record": hex(&r.to_bytes().unwrap()), "given": []});
+		let (now, later) = w.split_history(&[entry(&lock), entry(&refund)]).unwrap();
+		assert!(later.is_empty(), "{:?}", ids_of(&later));
+		assert_eq!(now.len(), 2);
+	}
+
+	/// A lock out of round from a leaf of another holder to the wallet's key
+	/// of `nonce` (its payee), and a reassignment refunding it to its payer,
+	/// signed by the payer and the operator: the lock's record and the
+	/// refund's.
+	fn lock_to_wallet_and_refund(keys: &super::super::keys::Keys, nonce: [u8; 32]) -> (CoinRecord, CoinRecord) {
+		use arca_covenant::{ExplicitOutput, LockSpend, LockTerms, NewLeaf, Pair, Transfer, TransferInput, TransferPlan, WalletPolicy};
+		let genesis = elements::BlockHash::all_zeros();
+		let f = super::super::tower::tests::leaf_fixture(genesis);
+		let chain = arca_covenant::Chain::new(genesis);
+		let op = f.operator.x_only_public_key().0;
+		let now = MedianTime::from_consensus(1_800_000_000 + 28 * 86_400 - super::super::tower::DEPOSIT_LEAD).unwrap();
+		let policy = WalletPolicy { horizon: 0, ..WalletPolicy::new(chain, op, now) };
+		let coin = f.record.resolve(std::slice::from_ref(&f.round), &policy).unwrap();
+		let refunder = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x13; 32]).unwrap();
+		let delay = coin.leaf.exit_delay;
+		let leaf = NewLeaf {
+			lock: Some(LockTerms {
+				payment_hash: sha256::Hash::hash(&[0x77; 32]).to_byte_array(), timeout: MedianTime::from_consensus(1_800_000_000 - 86_400).unwrap(),
+				refunder: refunder.x_only_public_key().0,
+				refund_delay: RelativeTime::from_units(delay.units() + arca_covenant::REFUND_DELAY_MARGIN_UNITS).unwrap(),
+			}),
+			owner: keys.leaf_xonly(&nonce).unwrap(), owner_nonce: nonce, creator_nonce: [0x22; 32], exit_delay: delay, htlc: None,
+			landing: None, v2: false,
+		};
+		let pair = |by: &Keypair, m: arca_covenant::CsfsMessage| Pair { operator: super::super::wallet::sign(&f.operator, &m.digest),
+			owner: super::super::wallet::sign(by, &m.digest) };
+		let outputs = vec![ExplicitOutput::new(coin.asset, 998_000, leaf.policy(op, chain).script_pubkey())];
+		let plan = TransferPlan { inputs: vec![(coin, 999_000)], outputs: outputs.clone(), checkpoint_exit: false, locks: vec![] };
+		let lock = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput { coin: f.record.clone(), checkpoint_value: 999_000, checkpoint: pair(&f.owner, plan.checkpoint_message(0).unwrap()),
+				reassignment: pair(&f.owner, plan.reassignment_message(0).unwrap()), exit: false, lock: None }],
+			outputs, index: 0, leaf,
+		}));
+		let lock_coin = lock.resolve(std::slice::from_ref(&f.round), &policy).unwrap();
+		let back = NewLeaf { lock: None, owner: refunder.x_only_public_key().0, owner_nonce: [0x23; 32], creator_nonce: [0x24; 32],
+			exit_delay: delay, htlc: None, landing: None, v2: false };
+		let outputs = vec![ExplicitOutput::new(lock_coin.asset, 996_000, back.policy(op, chain).script_pubkey())];
+		let plan = TransferPlan { inputs: vec![(lock_coin, 997_000)], outputs: outputs.clone(), checkpoint_exit: false,
+			locks: vec![Some(LockSpend::Refund)] };
+		let refund = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput { coin: lock.clone(), checkpoint_value: 997_000, checkpoint: pair(&refunder, plan.checkpoint_message(0).unwrap()),
+				reassignment: pair(&refunder, plan.reassignment_message(0).unwrap()), exit: false, lock: Some(LockSpend::Refund) }],
+			outputs, index: 0, leaf: back,
+		}));
+		(lock, refund)
+	}
+
+	/// While a restore's history is left that no sync can check now (every
+	/// coin of it waiting for its base to come back to the chain, or the
+	/// operator unreachable), the schedule is due a minute after the last
+	/// sync, not at once over and over, and says so; a wallet stopped by a
+	/// rollback says what is left and is not woken for it.
+	#[test]
+	fn sync_backs_off_while_a_restores_history_can_be_checked_by_no_sync() {
+		let _serial = super::super::chain::gap_serial();
+		let (w, _, _, entry) = board_fixture();
+		let now = w.now().unwrap().to_consensus_u32();
+		let last = now - 30;
+		w.store.set_meta(super::super::wallet::LAST_SYNC, &last.to_string()).unwrap();
+		let mut waiting = entry.clone();
+		waiting[WAITING_SINCE] = json!(now);
+		w.keep_history(std::slice::from_ref(&waiting)).unwrap();
+		assert!(w.history_all_waiting().unwrap());
+		let s = w.sync_schedule().unwrap();
+		let retry = last + super::super::wallet::HISTORY_RETRY;
+		assert_eq!((&s["due"], &s["history_left"], &s["next_sync_at"]), (&json!(false), &json!(1), &json!(retry)), "{}", s);
+		assert_eq!(s["why"], json!(super::super::wallet::HISTORY_WAIT_NOTE));
+
+		// The operator unreachable: the same, whatever the coins.
+		w.keep_history(std::slice::from_ref(&entry)).unwrap();
+		assert!(!w.history_all_waiting().unwrap());
+		assert_eq!(w.sync_schedule().unwrap()["due"], json!(true), "a coin to check: due at once");
+		w.set_unreachable(Some("the operator does not answer")).unwrap();
+		let s = w.sync_schedule().unwrap();
+		assert_eq!((&s["due"], &s["next_sync_at"]), (&json!(false), &json!(retry)), "{}", s);
+		w.set_unreachable(None).unwrap();
+
+		// Stopped by a rollback: what is left is said, and nothing wakes it.
+		w.store.set_meta(super::super::wallet::ROLLED_BACK, &json!({"proven": true, "at": 1, "why": "a rollback"}).to_string()).unwrap();
+		let s = w.sync_schedule().unwrap();
+		assert_eq!(s["history_left"], json!(1), "{}", s);
+		assert_ne!(s["why"], json!(super::super::wallet::HISTORY_DUE_NOTE), "{}", s);
+		assert_ne!(s["next_sync_at"], json!(now), "{}", s);
+	}
+
+	/// A step of a restore's history that stops at an error, the operator
+	/// not held unreachable and no coin of it waiting for its base, is
+	/// marked: the schedule is due again a minute after that step (after
+	/// the last sync, when its time could not be read), not at once over and
+	/// over. A step that ends without one clears the mark, and so does the
+	/// history done.
+	#[test]
+	fn sync_backs_off_after_a_step_of_a_restores_history_fails() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, _, _, entry) = board_fixture();
+		let now = w.now().unwrap().to_consensus_u32();
+		let last = now - 30;
+		w.store.set_meta(super::super::wallet::LAST_SYNC, &last.to_string()).unwrap();
+		w.keep_history(std::slice::from_ref(&entry)).unwrap();
+		assert!(!w.history_all_waiting().unwrap() && w.unreachable().unwrap().is_none());
+		assert_eq!(w.sync_schedule().unwrap()["due"], json!(true), "a coin to check: due at once");
+
+		// The step fails: the operator's answers do not read.
+		assert!(w.restore_history_within(Some(1_000)).is_err());
+		assert!(w.unreachable().unwrap().is_none());
+		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), Some(now.to_string()));
+		let s = w.sync_schedule().unwrap();
+		let retry = now + super::super::wallet::HISTORY_RETRY;
+		assert_eq!((&s["due"], &s["history_left"], &s["next_sync_at"]), (&json!(false), &json!(1), &json!(retry)), "{}", s);
+		assert_eq!(s["why"], json!(super::super::wallet::HISTORY_WAIT_NOTE));
+		w.store.set_meta(HISTORY_FAILED, "").unwrap();
+		assert_eq!(w.sync_schedule().unwrap()["next_sync_at"], json!(last + super::super::wallet::HISTORY_RETRY));
+
+		// A step that ends without one clears the mark.
+		w.store.delete_metas(&[RESTORE_HISTORY, RESTORE_HISTORY_IDS]).unwrap();
+		assert!(w.restore_history_within(Some(1_000)).unwrap().is_none());
+		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), None);
+		w.keep_history(std::slice::from_ref(&entry)).unwrap();
+		assert_eq!(w.sync_schedule().unwrap()["due"], json!(true));
+		// And so does the history done.
+		w.store.set_meta(HISTORY_FAILED, &now.to_string()).unwrap();
+		w.keep_history(&[]).unwrap();
+		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), None);
 	}
 }

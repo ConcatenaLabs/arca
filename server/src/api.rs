@@ -2351,17 +2351,44 @@ pub struct ChannelUpdated {
 
 /// `POST /v1/channel_state`: what the server holds of the channel
 /// `leaf_id`, for its owner's key (`auth`, over the leaf id's 32 bytes).
+/// With `states_after` (a state number, a decimal string), the page of the
+/// channel's signed states that follows that number
+/// ([`ChannelView::states`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelStateRequest {
 	pub auth: Auth,
 	pub leaf_id: String,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub states_after: Option<String>,
+}
+
+/// The most signed states one answer of `channel_state` carries
+/// ([`ChannelView::states`]).
+pub const CHANNEL_STATES_PAGE: usize = 500;
+
+/// A state of a channel both sides signed, with the owner's and the
+/// operator's signatures over its state message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChannelSignedState {
+	pub state: ChannelStateJson,
+	pub owner_sig: String,
+	pub operator_sig: String,
 }
 
 /// What the server holds of a channel: the asset, the terms, the latest
 /// state both sides signed with their signatures (the opening, with none,
 /// until there is one), the latest note, and whether a state or a note of
 /// it waits for the operator's signer.
+///
+/// `states` is every state past the opening both sides signed, lowest
+/// number first, from the first above the request's `states_after` (from
+/// the first state when it names none), at most [`CHANNEL_STATES_PAGE`] of
+/// them: a wallet restored from its mnemonic keeps each, so that it knows
+/// whichever of them is published on the chain. `states_next`, when more
+/// follow, is the number to ask `states_after` next. A server that keeps no
+/// such list answers neither, and the wallet takes `state` alone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChannelView {
@@ -2378,6 +2405,10 @@ pub struct ChannelView {
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub note: Option<ChannelNote>,
 	pub pending: bool,
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub states: Vec<ChannelSignedState>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub states_next: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

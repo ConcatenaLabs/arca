@@ -300,9 +300,22 @@ word for nothing it can check:
 The restore checks first the coins that make the balance now, and leaves the
 wallet's history to the syncs after it, so a wallet with a long history is
 usable as soon as `restore` returns. Its history is every coin the server
-serves as given up for good (in a transfer the operator co-signed, or a
-participation it released), and every coin that a record the server serves
-names as an input of a transfer, whatever the server says of that coin. Those
+serves as given up for good with its owner's own signatures of how (a
+transfer whose checkpoint pair, the owner's half and the operator's, spends
+the coin; a participation released whose id its served parts make, with the
+owner's attestation over it and the owner's forfeit for its round), and every
+coin that a transfer record the server serves names as an input under the pair
+that spends that very coin. Each signature is checked over what the coin's own
+record names of it before the chain is read, and only for a record whose
+owner key the mnemonic derives from its nonce. A coin the server calls given
+up without such signatures is checked at once, whatever else the server
+serves beside it, so no word of the server's holds a live coin back from the
+balance, its exit date and its deposits. So is a coin the server serves
+without its record (nothing of it can be checked before its step), a lock
+between two holders (its refund is its payer's to sign, not its owner's), and
+every coin past the first of one owner nonce (the wallet's keys use each once). A restore served more than 5,000
+such coins (`HISTORY_MOST`) checks every coin before it returns, as
+`--at-once` does, and says how many (`history.checked_at_once`). Those
 coins are kept in the store as served, and each `sync` checks a slice of them
 of about a second (`SYNC_HISTORY_MS`, past it only by the coin it was
 checking) with every check above, the coins whose records spend a coin before
@@ -322,8 +335,48 @@ true, "left": N}`, so an activity view can say the past is still loading;
 the balance itself is whole. The coin a live coin was made from is checked
 with it, at once, and so are the coin a received Lightning leaf's claim made
 and every record that spends a coin taken at once. `restore` says how many are left (`history.left`), and
-each `sync` whose step ran answers it under `history`. A catch-up leaves
-those coins to the steps.
+each `sync` whose step ran answers it under `history`. While any is left, the
+schedule holds `sync` due at once (`history_left`), so a program that sleeps
+until `next_sync_at` drains the history in a few passes, long before any
+coin's exit date. While none of it can be checked (the operator does not
+answer, the last step of it stopped at an error, or every coin left rests on
+a transaction out of the chain for now), `sync` is due a minute after the
+last one (or after that step, when later) instead, and a wallet stopped by a
+rollback is not woken for it. A catch-up leaves those coins to the steps.
+
+A participation the server serves as under way (`pending` or `issued`), or as
+released, with no forfeit of the coin's owner for its round, is kept
+withdrawn: its owner's attestation alone may be of one voided long ago and
+served again (a resting order at an old price, an old offboard), so the wallet
+signs nothing for it and `sync` hands over no forfeit. Its coin stays given up
+to it at the operator until the operator voids it or it expires, or
+`withdraw_participation` takes it back while it is pending, and goes home at
+its date if neither comes first; a coin whose owner signed a forfeit of it
+for an earlier round is held under that forfeit instead, and is never live
+while that round could confirm. A forfeit of the owner's for its round takes
+it up as before; and once the chain alone shows it ran (its round final, and
+its new leaves held, or rebuilt from the published tree and opened by their
+preimage, or its offboard outputs unlocked by a final transaction), the
+restore itself, or `sync` after it, settles it signing nothing: its new leaves
+are the wallet's, and each coin it gave up is held as given (`handed`). It
+says so as any take that signs nothing does, in the restore's `notes` or the
+sync's `participations`: its round, the leaves taken (`new_leaves`), and each
+refusal the wallet would make of them under the bound it signs a forfeit
+under (`unsigned`, such as reserves the node's floor has since risen past;
+empty when they hold it). A participation held in its forfeit step
+on one coin's forfeit stays there whatever the server serves of it on another
+coin without one.
+
+A channel leaf the restore holds is read from the operator before the
+restore's `sync`, whatever it is now (live, on its way home, given up,
+pending), and a channel leaf it takes is read before anything follows it on
+the chain: every state of it both sides signed, each checked and kept (the
+operator serves them a page at a time), so that the wallet answers whichever
+of them is published on the chain, and its latest note. Once every state is
+kept, each read asks only for the states past the latest. A note is
+the operator's signature alone, and one it withholds leaves no trace on the
+chain, so `restore` says under `channels` that a restored channel's balance
+rests on the operator's answer.
 
 The restore and each step of its history ask the operator for every
 published tree and every participation's status they need together: up to 64
@@ -2502,10 +2555,25 @@ value beyond it is the operator's. Paying folds every credit not yet folded in
 the same state. The wallet keeps every state both sides signed, the latest
 note, and a state it sent and never saw answered, which `channel sync` sends
 again; a wallet restored from its mnemonic takes its channel coin as any leaf
-and reads its states and note with `channel sync`.
+and reads every state of it both sides signed, and its note, as `channel
+sync` does. A channel with a state past its opening, or a credit, is
+deposited, sealed, with each watchtower that takes channel deposits: its
+latest state with both signatures, every state before it and its note, opened
+only by the channel's leaf on the chain. Whoever brings the leaf on the chain
+starts its exit delay, and its settle needs no signature, so while the wallet
+is away the watchtower publishes the latest state over an older one, settles
+it once its delay has run, and claims the credit before the operator's credit
+window opens (from what a claim of an older note left of it, if one was
+made); each pays only the wallet's key. It follows only what is in a
+block, and ends only on what is final. A newer state or note replaces the
+deposit, and the wallet withdraws the old one from each watchtower once the
+new one is held there. A deposit made once the leaf is in a block names the
+transaction that holds it (`trigger_txid`), so the watchtower opens it at
+once.
 
-`channel exit` runs one step a run, as far as the chain allows: the coin's
-path unrolled as any leaf's, the latest state published over whatever state
+`channel exit` runs one step a run, as far as the chain allows (a channel
+not yet read whole from the operator is read first, on from where its last
+read stopped): the coin's path unrolled as any leaf's, the latest state published over whatever state
 the coin is in, its settle once the exit delay has run from that state's
 block, the credit not folded claimed from the operator's side, and the
 wallet's outputs swept to an address of its own. Fees come from an on-chain
@@ -2515,7 +2583,24 @@ the latest: the wallet's latest note takes the rest from the operator's side.
 The wallet follows the coin through whatever was published on it, by whom
 and with or without an annex on its witness, by the leaf each spend ran; a
 spend it cannot read as one of the coin's leaves stops the exit with the
-transaction named, and never marks the coin spent.
+transaction named, and never marks the coin spent. The credit and the
+owner's outputs are read only at the outputs the covenant fixes (the settle's
+first two, each claim's own index and its rest at the next): outputs anyone
+adds beside them, to the same scripts or in another asset, are neither
+claimed, nor swept, nor waited for. Another store of the wallet's keys may
+take its side home first, claiming the credit and sweeping what the settle
+and the claim pay the owner's key: once no claim is left to make with the
+note this store holds and each of those outputs is spent in a block, the
+exit ends `exited`, the spends of another store named (`swept_by`); a sweep
+of the wallet's own in a block ends nothing while another's is in the
+mempool alone. Credit the note still claimed that the operator took past
+its credit window is named (`credit_lost`) once that spend is final, and
+never said as swept home; while it is not final the exit waits, as its
+undoing leaves the claim to make. A channel whose settle paid the owner's
+key nothing ends `lost` so. A channel with no state past its opening counts
+as read whole once read; a read answered with a later latest alone, its
+list of states left out or empty, does not, and the next goes on from where
+it began.
 
 Credit not folded has a deadline that a balance does not. Once any state of
 the channel is settled on the chain, by whoever published it, the operator
@@ -2676,7 +2761,7 @@ registry for both commands.
 | `join --from-registry KEY --registry URL --node-url URL …` (`create --from-registry`) | Creates the wallet with the operator the Sequentia registry lists under operator key `KEY`, in place of a server named by address, taking the node, mnemonic and delay options of `create`: the operator's record is read from the registry, its signature by `KEY` checked by the wallet itself, the server's address taken from it, and the wallet created only when that server shows the record's operator key, chain and keepers (see Finding an operator in the registry); a record the registry finds `mismatched` is refused. The answer carries the record's listing under `registry` |
 | `sync-size STORE [--offset N]` | What a pass of `sync` in slices would cost on the store in the SQLite file `STORE`: for each step a slice can stop inside, the items a pass would look at (`items`), the store reads the step makes before its first item, timed (`before_items_ms`; `refresh`'s both as this wallet makes them, once per change of the refused participations and then the live coins alone, and as a wallet that read every refused participation and looked up each coin it names in every slice did), the refused, void and expired participations and the coins they name, and the store's size and rows. The file is opened read-only; with `--offset N` (4096 for a browser's storage file, whose database follows a header) a private copy of what follows the first `N` bytes is read and removed. Needs no wallet or phrase, asks no operator or node, and writes nothing to the store |
 | `operators --registry URL [--genesis G]` | The operators the registry lists, each record's signature checked by the wallet (`signature: "verified"`), with what the registry says of each (`status`: `ok`, `stale` or `mismatched`, and the `differences`); a record whose signature does not verify is listed under `refused` with the reason. With `--genesis`, those of that chain only. Needs no wallet |
-| `restore [--at-once]` | Restores the wallet from what the server serves to its mailbox key, every record checked (see Restoring from the mnemonic), the wallet's history left to the syncs after it (`history.left`; with `--at-once`, checked before it returns) and the watchtowers' deposits made right after it (`deposits.owed`), then reads the mailbox and runs `sync`: what was restored, what was not and why (`not_recovered`), what the checks found (`notes`), and the offline-refresh plans found under the mailbox key, their keys checked against the mnemonic, their ids against the coin and steps served, and their attestation against the coin's own key while the wallet holds that coin (`plans`; one that fails is `refused`, with why); what each of its steps cost in time and in requests of the node and the operator (`cost_by_step`, as `sync` gives it) |
+| `restore [--at-once]` | Restores the wallet from what the server serves to its mailbox key, every record checked (see Restoring from the mnemonic), the wallet's history left to the syncs after it (`history.left`; with `--at-once`, checked before it returns) and the watchtowers' deposits made right after it (`deposits.owed`), then reads the mailbox and runs `sync`: what was restored, what was not and why (`not_recovered`), what the checks found (`notes`), and the offline-refresh plans found under the mailbox key, their keys checked against the mnemonic, their ids against the coin and steps served, and their attestation against the coin's own key while the wallet holds that coin (`plans`; one that fails is `refused`, with why); each channel leaf it holds read with every state both sides signed, and that its balance rests on the operator's answer (`channels`); what each of its steps cost in time and in requests of the node and the operator (`cost_by_step`, as `sync` gives it) |
 | `restore-history` | One step of the history a restore left (see Restoring from the mnemonic): at most twenty of its coins checked as a restore checks a coin, then what the records of the coins taken since the last step say of the coins they spend, and every held record of those coins (every coin held, once the list is done); with `--budget-ms N`, a slice of about N milliseconds; `sync` runs a slice of about a second. How long it ran (`ms`) and where the time went (`parts`: milliseconds settling the list, reading ahead on the chain, taking coins, and after, and the operator's calls), What it took (`restored`), what it could not (`not_recovered`), what the checks found (`notes`), how many wait for a transaction out of the chain (`waiting_for_the_chain`) and how many are left (`left`, `loading`; `{"left": 0}` once none is) |
 | `info` | The wallet's chain, operator, mailbox key and policy, the address every coin of a supervised asset lands at (`landing_address`), and what the server publishes |
 | `supervised-check TXID:VOUT` | Reads the published batch at output `VOUT` of round `TXID` of a supervised asset, from the published tree and the chain alone (see Holding a supervised asset): the asset supervised on the wallet's node, every leaf a landing leaf with the allowance the operator publishes, every output of the round explicit, each leaf's landing and whether the node shows it frozen; `ok` and the `problems` found |
@@ -2725,11 +2810,11 @@ the leaf claimed with the preimage once held), takes on the chain every coin who
 | `recheck` | Re-checks every coin against the chain as it is now (while the chain has only grown since the last complete re-check with unchanged anchor status and finality mode, and on explicit finality a healthy tip and non-decreasing reference `anchordepth`, a live coin without a claim lapse is read again only when an output it descends from no longer stands or its exit date is near). After a rollback, finality-mode change, unresolved conflict, non-standing anchor, unoperational chain, no reference final block recorded, or reference `anchordepth` drop it reads every coin again. It starts the exit of any coin whose round or board the chain holds fails the wallet's checks, whose lineage shows on the chain, or that is past its exit date, and reports what changed and whether the tip it last saw was reorganised away |
 | `channel list` | Every channel leaf the wallet holds: its latest state, its balance (the latest state's and every credit not folded), its credit and what of it is not folded, the operator's side, and whether a state waits for the operator's answer (see Channel leaves) |
 | `channel open [--leaf LEAF]… --capacity N [--keep K] [--max-fee-ppm P]` | Gives up the coins named (every live coin of one asset when none is) in the operator's next round for a channel leaf: what they hold, less the refresh fee (and less `K`, kept in a plain leaf of the wallet's beside it), on the wallet's side and `N` on the operator's, at most the capacity `info` publishes; `sync` takes it once the round is final |
-| `channel sync [LEAF]` | Reads the channel (every live one when none is named) from the operator and takes every newer state and note, each checked by the wallet's and the operator's keys; a state sent and never answered is sent again |
+| `channel sync [LEAF]` | Reads the channel (every live one when none is named) from the operator and takes every state both sides signed (a page at a time) and every newer note, each checked by the wallet's and the operator's keys, one that does not check kept out and named (`rejected`); a state sent and never answered is sent again |
 | `channel code [--address ADDR]` | A channel code: the wallet's channels that can be paid now, one for each asset, and `ADDR` for a payment on the chain instead, for a payer's `send` (see Channel leaves). Refused while the wallet holds none |
 | `channel pay LEAF TO AMOUNT` | Pays `AMOUNT` from the channel `LEAF` into the operator's channel `TO`, in the same asset: the next state signed, every credit not folded folded in it, and the answer the operator's signature and the receiver's note (`receipt`). Refused beyond the wallet's side, beyond what the receiver's operator side can take, or into the channel itself |
 | `channel fold LEAF` | Folds every credit the channel was paid into its balance |
-| `channel exit LEAF [--fee-asset A]` | Closes the channel on the chain, one step a run (see Channel leaves); `exited` once the wallet's side is swept home |
+| `channel exit LEAF [--fee-asset A]` | Closes the channel on the chain, one step a run (see Channel leaves); `exited` once the wallet's side is swept home, `lost` where nothing came to its key and the operator took its credit |
 | `speed-up TXID [--fee-asset A] [--rate R] [--max-fee N]` | Speeds up a transaction of the wallet's waiting in the mempool by a child that pays for it (see Speeding up what waits on the chain): what it spends, its fee, a second input if one paid, the child it replaced |
 | `refresh-received [--max-fee-ppm N] [--leaf LEAF…]` | Gives up every coin received out of round (with `--leaf`, the received coins named alone) in the next round for a leaf of its own (see Refreshing what it receives): the participations, and each coin left as it is with why |
 | `exit LEAF [--fee-asset A] [--quote \| --shown FEES]` | With `--quote`, only says what this run would broadcast (each transaction's size, fee and what pays it, their fees by asset as `unroll`) and the claim's fee at the floor now, broadcasting and writing nothing (for an exit whose claim is out, `state: claimed` with the claim and nothing to pay); with `--shown` (that answer's `unroll`, as JSON) the path is broadcast only on those very fees, nothing broadcast when they changed. Otherwise: takes a coin on-chain from its record alone, without the server, paying what its own reserves cannot with a fee coin in the asset named or, when none is, one the wallet chooses (see Fees), whether it is live, waiting, held for a swap, given to a participation, under a forfeit whose preimage the wallet does not hold, in a transfer the server never answered, or the `htlc-1` leaf of a payment over Lightning the operator has not decided: the unroll and entry of each batch leaf (for a leaf of an accumulator batch, its exit from the batch output where the last exit or release left it, followed from the round through each one's witness, then its entry), a board's conversion, each checkpoint and reassignment; then, once the exit delay has run, the claim to one on-chain address of the wallet's (for a landing leaf, its landing key, the only output its exit can pay; for an `htlc-1` leaf, its refund, which the chain takes once the leaf's timeout has passed too). Each run starts from where the chain holds the coin's path now (whichever round pays its batch output, whatever step someone else published), goes as far as the chain allows, and remembers the fee asset; run it again, or `sync`, to go on. The coin is `exited` once its claim is final; until then the wallet follows the claim, and builds it again should it leave the chain. A coin whose path another spend the operator co-signed has cut (a coin it rests on paid twice) is refused, naming that coin and the transaction that took it |

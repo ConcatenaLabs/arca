@@ -229,6 +229,20 @@ impl Channels {
 		Ok(View { policy, asset: c.coin.asset, state, sigs, note, pending })
 	}
 
+	/// The states of channel `id` both sides signed with a number above
+	/// `after`, lowest first, each with the owner's and the operator's
+	/// signatures: at most `most`, and whether more follow.
+	pub async fn signed_states(&self, id: &LeafId, after: u64, most: usize) -> Result<(Vec<(State, Signature, Signature)>, bool), ChannelError> {
+		let rows = self.store.channel_states_signed(&id.0, after, most.saturating_add(1)).await?;
+		let more = rows.len() > most;
+		let mut out = Vec::with_capacity(rows.len().min(most));
+		for r in rows.into_iter().take(most) {
+			let Some(op) = r.operator_sig.as_ref() else { continue };
+			out.push((r.state, sig(&r.owner_sig)?, sig(op)?));
+		}
+		Ok((out, more))
+	}
+
 	/// Co-signs `u`, a state of a live channel its owner signed, and for a
 	/// payment signs the receiver's next note: see the [module
 	/// documentation](self).

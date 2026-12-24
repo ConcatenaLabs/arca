@@ -249,6 +249,114 @@ fn transfer_mut(r: &mut CoinRecord) -> &mut Transfer {
 	}
 }
 
+/// What a record names of its coin, read from the record alone
+/// (`CoinRecord::terms`), is what its checks find: the id, leaf, asset,
+/// value and sweep of a batch leaf, of each hop of a lineage and of a swap.
+/// The checkpoint message built over the terms of each coin a reassignment
+/// spends is the one its owner and the operator signed, so a signature of
+/// the owner's that gives a coin up is checked before its record is. A
+/// record whose parts name no coin has no terms.
+#[test]
+fn a_records_terms_are_what_its_checks_find() {
+	let f = fx();
+	let h = &f.hops;
+	for r in [&h.a_base, &h.c_base, &h.b1_record, &h.a_change_record, &h.c2_record, &h.b2_record, &h.d_record] {
+		let coin = r.resolve(&f.rounds, &f.policy).unwrap();
+		let t = r.terms().unwrap();
+		assert_eq!((t.id, t.leaf, t.asset, t.value, t.sweep), (coin.id, coin.leaf, coin.asset, coin.value, coin.sweep));
+		assert_eq!(t.exit_allowed(), coin.exit_allowed());
+		if let CoinRecord::Transfer(tr) = r {
+			for i in &tr.inputs {
+				let it = i.coin.terms().unwrap();
+				let m = it.checkpoint_message(i.lock, i.exit, i.checkpoint_value).unwrap().digest;
+				assert!(arca_covenant::sign::verify_digest(&i.checkpoint.owner, &m, &it.leaf.owner), "the owner's half checks");
+				assert!(arca_covenant::sign::verify_digest(&i.checkpoint.operator, &m, &it.leaf.operator), "the operator's half checks");
+				let other = it.checkpoint_message(i.lock, i.exit, i.checkpoint_value + 1).unwrap().digest;
+				assert!(!arca_covenant::sign::verify_digest(&i.checkpoint.owner, &other, &it.leaf.owner), "and no other checkpoint's");
+				assert!(it.checks_checkpoint(i.lock, i.exit, i.checkpoint_value, &i.checkpoint), "the pair checks");
+				assert!(!it.checks_checkpoint(i.lock, i.exit, i.checkpoint_value, &i.reassignment), "another pair does not");
+				assert!(!it.checks_checkpoint(i.lock, i.exit, i.checkpoint_value - 1, &i.checkpoint), "nor at another value");
+			}
+		}
+	}
+	let mut none = h.b1_record.clone();
+	transfer_mut(&mut none).inputs.clear();
+	assert!(none.terms().is_err(), "a transfer of no input names no coin");
+	let mut past = h.b1_record.clone();
+	let n = transfer(&past).outputs.len() as u8;
+	transfer_mut(&mut past).index = n;
+	assert!(past.terms().is_err(), "an index past the outputs names no coin");
+}
+
+/// A checkpoint pair checked over a coin's terms alone is refused wherever
+/// the record's own checks refuse it, though both halves verify over the
+/// message: a checkpoint of nothing or of more than the coin holds, an exit
+/// a lock does not allow, a lock path named for a coin that is no lock or
+/// none named for one that is, and a claim whose preimage does not open the
+/// lock's hash.
+#[test]
+fn a_checkpoint_over_a_coins_terms_is_checked_as_its_record_checks_it() {
+	let f = fx();
+	let s = &f.b.s;
+	let chain = f.policy.chain;
+	let delay = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+	let pair_over = |t: &CoinTerms, owner: &elements::secp256k1_zkp::Keypair, lock: Option<LockSpend>, exit: bool, value: u64| {
+		let d = t.checkpoint_message(lock, exit, value).unwrap().digest;
+		arca_covenant::spend::Pair { operator: sig(s, &d), owner: sig(owner, &d) }
+	};
+
+	// A plain coin: its owner's pair checks, at any value from one atom to
+	// all the coin holds, and with its exit; at nothing or past its value it
+	// does not, and a lock path named for it is refused.
+	let plain = f.hops.a_base.terms().unwrap();
+	assert!(plain.exit_allowed());
+	let v = plain.value - MARGIN;
+	assert!(plain.checks_checkpoint(None, false, v, &pair_over(&plain, &f.b.a, None, false, v)));
+	assert!(plain.checks_checkpoint(None, true, v, &pair_over(&plain, &f.b.a, None, true, v)), "with its exit");
+	assert!(plain.checks_checkpoint(None, false, plain.value, &pair_over(&plain, &f.b.a, None, false, plain.value)), "all it holds");
+	assert!(!plain.checks_checkpoint(None, false, 0, &pair_over(&plain, &f.b.a, None, false, 0)), "a checkpoint of nothing");
+	let over = plain.value + 1;
+	assert!(!plain.checks_checkpoint(None, false, over, &pair_over(&plain, &f.b.a, None, false, over)), "more than the coin holds");
+	let refund = Some(LockSpend::Refund);
+	assert!(!plain.checks_checkpoint(refund, false, v, &pair_over(&plain, &f.b.a, None, false, v)), "a lock path for a coin that is no lock");
+	assert!(!plain.checks_checkpoint(None, false, v, &pair_over(&plain, s, None, false, v)), "a pair the operator signed alone");
+
+	// A lock: its payee's claim with the preimage checks; one whose preimage
+	// does not open the hash, one naming no path, and one with an exit,
+	// signed all the same, do not.
+	let a_coin = f.hops.a_base.resolve(&f.rounds, &f.policy).unwrap();
+	let x = a_coin.asset;
+	let preimage = label32("checked lock payment");
+	let refund_key = keypair("checked lock refund key");
+	let terms = LockTerms {
+		payment_hash: arca_covenant::script::sha256(&preimage), timeout: MedianTime::from_consensus(CREATED + 3 * 86_400).unwrap(),
+		refunder: xonly(&refund_key), refund_delay: RelativeTime::from_units(delay.units() + REFUND_DELAY_MARGIN_UNITS).unwrap(),
+	};
+	let q = Party::new("checked lock payee", delay);
+	let lock = NewLeaf { lock: Some(terms), ..q.leaf };
+	let change = Party::new("checked lock change", delay);
+	let pay = 3_000_000;
+	let plan = TransferPlan { locks: vec![], checkpoint_exit: false, inputs: vec![(a_coin.clone(), a_coin.value - MARGIN)], outputs: vec![
+		ExplicitOutput::new(x, pay, lock.policy(xonly(s), chain).script_pubkey()),
+		ExplicitOutput::new(x, a_coin.value - pay - 2 * MARGIN, change.leaf.policy(xonly(s), chain).script_pubkey()),
+	] };
+	let rec = record_for(&plan, &[&f.hops.a_base], &sign_plan(&plan, &[&f.b.a], s), 0, lock);
+	let lt = rec.terms().unwrap();
+	assert!(!lt.exit_allowed());
+	let claim = Some(LockSpend::Claim { preimage });
+	let cv = lt.value - MARGIN;
+	let cpair = pair_over(&lt, &q.key, claim, false, cv);
+	assert!(lt.checks_checkpoint(claim, false, cv, &cpair), "the payee's claim with the preimage");
+	let bogus = Some(LockSpend::Claim { preimage: label32("not the preimage") });
+	assert!(!lt.checks_checkpoint(bogus, false, cv, &cpair), "a preimage that does not open the hash");
+	assert!(!lt.checks_checkpoint(None, false, cv, &cpair), "a lock with no path named");
+	assert!(!lt.checks_checkpoint(claim, true, cv, &pair_over(&lt, &q.key, claim, true, cv)), "an exit a lock does not allow");
+	// The refund is the payer's: a pair of the payee's does not check, the
+	// payer's does (its timeout is the record's to check, at a time).
+	assert!(!lt.checks_checkpoint(refund, false, cv, &pair_over(&lt, &q.key, refund, false, cv)));
+	assert!(lt.checks_checkpoint(refund, false, cv, &pair_over(&lt, &refund_key, refund, false, cv)));
+}
+
 #[test]
 fn each_bad_record_is_refused() {
 	let f = fx();

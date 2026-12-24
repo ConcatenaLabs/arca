@@ -1847,6 +1847,12 @@ mod test {
 		forfeits: Mutex<Vec<Value>>,
 		/// The path of every request answered, in order.
 		asked: Mutex<Vec<String>>,
+		/// What `withdraw_participation` answers, when set (else void).
+		withdraw_answer: Mutex<Option<Value>>,
+		/// The leaf ids `channel_state` was asked for, in order.
+		channel_states_asked: Mutex<Vec<String>>,
+		/// The `states_after` of each `channel_state` request, in order.
+		channel_states_after: Mutex<Vec<Option<String>>>,
 	}
 
 	fn mock_info(genesis: BlockHash, asset: AssetId, op: elements::secp256k1_zkp::XOnlyPublicKey) -> Value {
@@ -1925,6 +1931,8 @@ mod test {
 					"/v1/channel_state" => {
 						state.channel_state_calls.fetch_add(1, Ordering::SeqCst);
 						let leaf_id = req["leaf_id"].as_str().unwrap_or("");
+						state.channel_states_asked.lock().unwrap().push(leaf_id.to_string());
+						state.channel_states_after.lock().unwrap().push(req["states_after"].as_str().map(str::to_string));
 						state.channel_states.lock().unwrap().get(leaf_id).cloned()
 							.unwrap_or_else(|| (404, json!({"code": "unknown_leaf", "message": format!("unknown {}", leaf_id)})))
 					},
@@ -1955,7 +1963,7 @@ mod test {
 					},
 					"/v1/withdraw_participation" => {
 						state.withdraw_calls.fetch_add(1, Ordering::SeqCst);
-						(200, json!({"state": "void"}))
+						(200, state.withdraw_answer.lock().unwrap().clone().unwrap_or_else(|| json!({"state": "void"})))
 					},
 					_ => (404, json!({"code": "not_found", "message": path})),
 				};
@@ -4541,5 +4549,310 @@ mod test {
 		assert_eq!(offboard_home_dates(1_000, 5_000, day, true).0, 5_000 + PREIMAGE_GRACE_SECONDS, "from the hand-over after it");
 		assert_eq!(offboard_home_dates(1_000, 5_000, 3_600, true), (4_600, 4_600), "a reclaim that leaves less than the grace");
 		assert_eq!(offboard_home_dates(1_000, 500, day, false), (1_000 + day, 1_000 + day), "a round not final owes no preimage yet");
+	}
+
+	/// A restore reads every channel leaf it holds from the operator, whatever
+	/// it is now: live, on its way home on the chain, given up to a
+	/// participation, held under a forfeit, or pending its round, any of
+	/// which may still come home by its exit; a channel spent is not read.
+	#[test]
+	fn a_restore_reads_every_channel_it_holds_whatever_its_state() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let expiry = TEST_NOW + 20 * 86_400;
+		let states = ["live", "exiting", "given", "forfeited", "pending", "spent"];
+		let chs: Vec<BuiltChannel> = states.iter().enumerate()
+			.map(|(i, st)| make_channel_leaf(&keys, &op_key, genesis, asset, 40 + i as u8, 2_000_000, 1_500_000, expiry, st)).collect();
+		let (node, _) = mock_offboard_node(chs.iter().map(|c| c.tx.clone()).collect(), vec![], asset);
+		let mut cs = HashMap::new();
+		for c in &chs {
+			let s1 = c.policy.opening().pay(1_000, 0).unwrap();
+			cs.insert(c.leaf_id.clone(), channel_state_reply(c, &op_key, Some(s1), 2_000, false));
+		}
+		let state = Arc::new(MockServerState { channel_states: Mutex::new(cs), ..Default::default() });
+		let server = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, state.clone());
+		let rows: Vec<CoinRow> = chs.iter().map(|c| c.row.clone()).collect();
+		let (dir, w) = open_test_wallet("restore-every-channel", &server, &node, genesis, op, Some(100_000), &rows);
+		let out = w.restore_channels().unwrap().expect("channels held");
+		let asked: std::collections::BTreeSet<String> = state.channel_states_asked.lock().unwrap().iter().cloned().collect();
+		let held: std::collections::BTreeSet<String> = chs[..5].iter().map(|c| c.leaf_id.clone()).collect();
+		assert_eq!(asked, held, "{}", out);
+		let synced = out["synced"].as_array().unwrap();
+		assert_eq!(synced.len(), 5, "{}", out);
+		for c in &chs[..5] {
+			let v = synced.iter().find(|v| v["leaf_id"] == json!(c.leaf_id)).unwrap();
+			assert_eq!((&v["coin_state"], &v["state"]["number"], &v["credit"]), (&json!(c.row.state), &json!("1"), &json!("2000")), "{}", v);
+			assert!(w.store.channel(&c.leaf_id).unwrap().is_some(), "{} kept", c.row.state);
+		}
+		assert!(w.store.channel(&chs[5].leaf_id).unwrap().is_none(), "a spent channel is not read");
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// A state of `ch` as the operator serves it in a page of its states,
+	/// signed by its owner and by `op_key`.
+	fn served_state(ch: &BuiltChannel, op_key: &Keypair, st: &State) -> Value {
+		let d = ch.policy.state_message(st).unwrap().digest;
+		json!({"state": {"number": st.number.to_string(), "owner": st.owner.to_string(), "operator": st.operator.to_string(),
+			"folded": st.folded.to_string()}, "owner_sig": hex(sign_digest(&ch.owner_key, &d, &[1; 32]).as_ref()),
+			"operator_sig": hex(sign_digest(op_key, &d, &[2; 32]).as_ref())})
+	}
+
+	/// The exit of a channel the wallet has never read from the operator (a
+	/// restore that finds its leaf on the chain already takes it home at
+	/// once) reads it first, so the exit knows every state both sides signed
+	/// and the latest note, not the opening alone; once read whole, the exit
+	/// does not read it again.
+	#[test]
+	fn a_channels_exit_reads_a_channel_never_read_before_it() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 61, 2_000_000, 1_500_000, TEST_NOW + 20 * 86_400, "exiting");
+		let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+		let s1 = ch.policy.opening().pay(1_000, 0).unwrap();
+		let s2 = s1.pay(2_000, 0).unwrap();
+		let mut reply = channel_state_reply(&ch, &op_key, Some(s2), 3_000, false);
+		reply.1["states"] = json!([served_state(&ch, &op_key, &s1), served_state(&ch, &op_key, &s2)]);
+		let mut cs = HashMap::new();
+		cs.insert(ch.leaf_id.clone(), reply);
+		let state = Arc::new(MockServerState { channel_states: Mutex::new(cs), ..Default::default() });
+		let server = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, state.clone());
+		let (dir, mut w) = open_test_wallet("exit-reads-channel", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+		assert!(w.store.channel(&ch.leaf_id).unwrap().is_none());
+		let _ = w.channel_exit(&ch.leaf_id, None);
+		let kept: Value = serde_json::from_str(&w.store.channel(&ch.leaf_id).unwrap().expect("read before the exit went on")).unwrap();
+		assert_eq!((&kept["states"][1]["state"]["number"], &kept["credit"], &kept["backfilled"]), (&json!("2"), &json!("3000"), &json!(true)),
+			"{}", kept);
+		assert_eq!(*state.channel_states_after.lock().unwrap(), vec![None], "from the first state");
+		let _ = w.channel_exit(&ch.leaf_id, None);
+		assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 1, "read whole: not read again for the exit");
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// The exit of a channel whose read from the operator stopped short of
+	/// its later states (a read cut short, or one that found a state that did
+	/// not check) reads it on from where it stopped before it goes on, so the
+	/// exit knows the states past that and the latest note; once read whole,
+	/// the exit does not read it again.
+	#[test]
+	fn a_channels_exit_reads_on_a_channel_read_in_part() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let ch = make_channel_leaf(&keys, &op_key, genesis, asset, 62, 2_000_000, 1_500_000, TEST_NOW + 20 * 86_400, "exiting");
+		let (node, _) = mock_offboard_node(vec![ch.tx.clone()], vec![], asset);
+		let s1 = ch.policy.opening().pay(1_000, 0).unwrap();
+		let s2 = s1.pay(2_000, 0).unwrap();
+		// What the operator serves past state 1.
+		let mut reply = channel_state_reply(&ch, &op_key, Some(s2), 3_000, false);
+		reply.1["states"] = json!([served_state(&ch, &op_key, &s2)]);
+		let mut cs = HashMap::new();
+		cs.insert(ch.leaf_id.clone(), reply);
+		let state = Arc::new(MockServerState { channel_states: Mutex::new(cs), ..Default::default() });
+		let server = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, state.clone());
+		let (dir, mut w) = open_test_wallet("exit-reads-on-channel", &server, &node, genesis, op, Some(100_000), std::slice::from_ref(&ch.row));
+		// Read as far as state 1, to go on past it.
+		w.store.put_channel(&ch.leaf_id, &json!({"states": [served_state(&ch, &op_key, &s1)], "credit": "0", "credit_sig": null,
+			"pending": null, "refused": [], "backfilled": false, "cursor": "1"}).to_string()).unwrap();
+		let _ = w.channel_exit(&ch.leaf_id, None);
+		assert_eq!(*state.channel_states_after.lock().unwrap(), vec![Some("1".to_string())], "on from where it stopped");
+		let kept: Value = serde_json::from_str(&w.store.channel(&ch.leaf_id).unwrap().unwrap()).unwrap();
+		let numbers: Vec<&Value> = kept["states"].as_array().unwrap().iter().map(|s| &s["state"]["number"]).collect();
+		assert_eq!(numbers, vec![&json!("1"), &json!("2")], "{}", kept);
+		assert_eq!((&kept["credit"], &kept["backfilled"]), (&json!("3000"), &json!(true)), "{}", kept);
+		let _ = w.channel_exit(&ch.leaf_id, None);
+		assert_eq!(state.channel_state_calls.load(Ordering::SeqCst), 1, "read whole: not read again for the exit");
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// A coin taken back from a participation the operator voids at the
+	/// wallet's asking comes back as one of any participation it will not
+	/// run: under a forfeit its owner signed for a round that could still
+	/// confirm, it is held until that round is gone, not live; given up to
+	/// another participation of the wallet's still open, it stays given up
+	/// to that one; with neither, it is live again.
+	#[test]
+	fn a_coin_taken_back_under_a_forfeit_or_given_up_elsewhere_is_not_live_again() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[0x6e; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[0x6e; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let (mut row, batch) = make_plain_leaf(&keys, op, genesis, asset, 0x6e, VALUE, TEST_NOW + 25 * 86_400);
+		row.state = "given".into();
+		let (node, _) = mock_offboard_node(vec![batch], vec![], asset);
+		let pid = hex(&[0xaa; 32]);
+		for case in ["forfeit", "elsewhere", "free"] {
+			let server = Arc::new(MockServerState::default());
+			*server.withdraw_answer.lock().unwrap() = Some(json!({"participation_id": pid, "state": "void",
+				"inputs": [{"leaf_id": row.leaf_id, "returned": true}]}));
+			let url = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, server.clone());
+			let (dir, w) = open_test_wallet(&format!("withdraw-{}", case), &url, &node, genesis, op, Some(100_000), std::slice::from_ref(&row));
+			let given = json!([row.leaf_id]).to_string();
+			w.store.put_participation(&pid, &json!({"inputs": [{"leaf_id": row.leaf_id}]}).to_string(), &given, "[]").unwrap();
+			w.store.set_participation(&pid, "pending", None, None).unwrap();
+			match case {
+				"forfeit" => w.store.put_forfeit(&super::super::store::ForfeitRow {
+					leaf_id: row.leaf_id.clone(), participation: hex(&[0xbb; 32]), round: Txid::from_byte_array([0x66; 32]).to_string(),
+					connector_vout: 1, unlock_hash: hex(&[1; 32]), refund_units: 10, margin: 1_000, from_height: 0, state: "signed".into(),
+					note: String::new(),
+				}).unwrap(),
+				"elsewhere" => {
+					w.store.put_participation(&hex(&[0xcc; 32]), "{}", &given, "[]").unwrap();
+					w.store.set_participation(&hex(&[0xcc; 32]), "pending", None, None).unwrap();
+				},
+				_ => {},
+			}
+			let out = w.withdraw_participation(&pid).unwrap();
+			assert_eq!(out["state"], "void", "{}: {}", case, out);
+			assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("void"));
+			let coin = w.store.coin(&row.leaf_id).unwrap().unwrap();
+			match case {
+				"forfeit" => {
+					assert_eq!(coin.state, "forfeited", "{}", out);
+					assert!(w.store.meta(&super::super::round::given_back_key(&row.leaf_id)).unwrap().is_some());
+					assert_eq!(out["held_until_gone"][0]["leaf_id"], json!(row.leaf_id), "{}", out);
+					assert_eq!(out["live_again"], json!([]));
+				},
+				"elsewhere" => {
+					assert_eq!(coin.state, "given", "{}", out);
+					assert_eq!((&out["kept_elsewhere"], &out["live_again"]), (&json!([row.leaf_id]), &json!([])), "{}", out);
+				},
+				_ => {
+					assert_eq!(coin.state, "live", "{}", out);
+					assert_eq!(out["live_again"], json!([row.leaf_id]), "{}", out);
+				},
+			}
+			let _ = std::fs::remove_dir_all(dir);
+		}
+	}
+
+	/// A withdrawal the operator voids writes how its coins come back whole
+	/// or not at all: one whose record fails part way leaves the coin given
+	/// up, the participation pending and its mark of a refused round, as
+	/// before it; asked again, the coin comes back live and the rest goes.
+	#[test]
+	fn a_withdrawal_writes_its_coins_back_whole_or_not_at_all() {
+		let _serial = super::super::chain::gap_serial();
+		let secp = Secp256k1::new();
+		let op_key = Keypair::from_seckey_slice(&secp, &[0x6c; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[0x6c; 32]).unwrap();
+		let genesis = genesis_block().header.block_hash();
+		let (mut row, batch) = make_plain_leaf(&keys, op, genesis, asset, 0x6c, VALUE, TEST_NOW + 25 * 86_400);
+		row.state = "given".into();
+		let (node, _) = mock_offboard_node(vec![batch], vec![], asset);
+		let pid = hex(&[0xab; 32]);
+		let server = Arc::new(MockServerState::default());
+		*server.withdraw_answer.lock().unwrap() = Some(json!({"participation_id": pid, "state": "void",
+			"inputs": [{"leaf_id": row.leaf_id, "returned": true}]}));
+		let url = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, server.clone());
+		let (dir, w) = open_test_wallet("withdraw-whole", &url, &node, genesis, op, Some(100_000), std::slice::from_ref(&row));
+		w.store.put_participation(&pid, &json!({"inputs": [{"leaf_id": row.leaf_id}]}).to_string(), &json!([row.leaf_id]).to_string(), "[]")
+			.unwrap();
+		w.store.set_participation(&pid, "pending", None, None).unwrap();
+		let mark = super::super::round::round_refused_key(&pid);
+		w.store.set_meta(&mark, &hex(&[0x97; 32])).unwrap();
+
+		// The participation's own state, written last, fails.
+		w.store.conn_for_tests().execute_batch("CREATE TEMP TRIGGER stop_at_void BEFORE UPDATE OF state ON participation \
+			WHEN NEW.state = 'void' BEGIN SELECT RAISE(ABORT, 'stopped'); END;").unwrap();
+		let e = w.withdraw_participation(&pid).unwrap_err();
+		assert!(matches!(e, Error::Store(_)), "{:?}", e);
+		assert_eq!(w.store.coin(&row.leaf_id).unwrap().unwrap().state, "given", "the coin not live beside a pending participation");
+		assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("pending"));
+		assert!(w.store.meta(&mark).unwrap().is_some());
+
+		w.store.conn_for_tests().execute_batch("DROP TRIGGER stop_at_void").unwrap();
+		let out = w.withdraw_participation(&pid).unwrap();
+		assert_eq!((&out["state"], &out["live_again"]), (&json!("void"), &json!([row.leaf_id])), "{}", out);
+		assert_eq!(w.store.coin(&row.leaf_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("void"));
+		assert!(w.store.meta(&mark).unwrap().is_none());
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// A participation a restore keeps withdrawn that wanted an offboard
+	/// alone, its owner's forfeit withheld, is settled once a final
+	/// transaction on the chain unlocks its offboard output with the
+	/// preimage: the coin it gave up is held as given (`handed`), the
+	/// offboard is followed as the wallet's, and nothing is signed or handed
+	/// over. Without that unlock it stays withdrawn, and nothing of it is
+	/// recorded.
+	#[test]
+	fn a_withdrawn_offboard_is_settled_by_its_unlock_on_the_chain_signing_nothing() {
+		let _serial = super::super::chain::gap_serial();
+		for unlocked in [false, true] {
+			let key = 0x6d;
+			let secp = Secp256k1::new();
+			let op_key = Keypair::from_seckey_slice(&secp, &[key; 32]).unwrap();
+			let op = op_key.x_only_public_key().0;
+			let keys = Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+			let genesis = genesis_block().header.block_hash();
+			let asset = AssetId::from_slice(&[key; 32]).unwrap();
+			let (mut row, batch) = make_plain_leaf(&keys, op, genesis, asset, key, VALUE, TEST_NOW + 25 * 86_400);
+			row.state = "given".into();
+			let paid = VALUE / 10 * 9;
+			let policy = OffboardPolicy {
+				unlock_hash: sha256::Hash::hash(&SECRET).to_byte_array(),
+				destination: ExplicitOutput::new(asset, paid, offboard_test_script()), operator: op,
+				reclaim_delay: RelativeTime::from_units(RECLAIM_UNITS).unwrap(),
+			};
+			let round = Transaction { version: 2, lock_time: LockTime::ZERO,
+				input: vec![TxIn { previous_output: OutPoint::new(Txid::from_byte_array([key; 32]), 0), ..Default::default() }],
+				output: vec![policy.output(1_000).txout(), ExplicitOutput::new(asset, 1_000, ConnectorPolicy { operator: op }.script_pubkey()).txout()] };
+			let mut finals = vec![batch, round.clone()];
+			if unlocked {
+				finals.push(policy.unlock_tx(OutPoint::new(round.txid(), 0), paid + 1_000, &SECRET, &FeeSource::Reserve).unwrap().tx);
+			}
+			let moving = Arc::new(Moving { now: TEST_NOW.into(), sent: Mutex::new(vec![]) });
+			let (node, _) = mock_moving_node(finals, vec![], asset, Some(moving));
+			let server = Arc::new(MockServerState::default());
+			let url = mock_offboard_server(mock_info(genesis, asset, op), genesis, op_key, server.clone());
+			let (dir, mut w) = open_test_wallet(&format!("withdrawn-offboard-{}", unlocked), &url, &node, genesis, op, Some(100_000),
+				std::slice::from_ref(&row));
+			let pid = hex(&[key; 32]);
+			let wanted = json!([{"offboard": {"asset": asset.to_string(), "value": paid.to_string(), "script": hex(offboard_test_script().as_bytes())}}]);
+			w.store.put_participation(&pid, &json!({"restored": true, "inputs": [row.leaf_id]}).to_string(), &json!([row.leaf_id]).to_string(),
+				&wanted.to_string()).unwrap();
+			w.store.set_participation(&pid, "withdrawn", None, None).unwrap();
+			*server.status.lock().unwrap() = Some((200, json!({"participation_id": pid, "state": "released", "attempt": 0,
+				"round": {"txid": round.txid().to_string(), "connector_vout": 1}, "unlock_hash": hex(&policy.unlock_hash),
+				"refund_delay_units": REFUND_UNITS, "inputs": [{"leaf_id": row.leaf_id, "margin": "700"}],
+				"outputs": [{"kind": "offboard", "asset": asset.to_string(), "value": paid.to_string(),
+					"reclaim_delay_units": policy.reclaim_delay.units(), "offboard_vout": 0}]})));
+			let out = w.progress_participations().unwrap();
+			let offboards: Vec<Value> = w.store.meta(OFFBOARDS).unwrap().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+			let entry = offboards.iter().find(|e| e["offboard"] == json!(pid));
+			assert!(server.forfeits.lock().unwrap().is_empty(), "{}: nothing handed over: {:?}", unlocked, out);
+			assert!(w.store.forfeits_of(&row.leaf_id).unwrap().is_empty(), "nothing signed");
+			if unlocked {
+				assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("released"), "{:?}", out);
+				assert_eq!(w.store.coin(&row.leaf_id).unwrap().unwrap().state, super::super::round::HANDED, "{:?}", out);
+				assert!(entry.is_some_and(|e| e["at"] == json!(format!("{}:0", round.txid()))), "its offboard followed: {:?}", offboards);
+			} else {
+				assert_eq!(w.store.participation_state(&pid).unwrap().as_deref(), Some("withdrawn"), "{:?}", out);
+				assert_eq!(w.store.coin(&row.leaf_id).unwrap().unwrap().state, "given");
+				assert!(w.store.participation_news(&pid).unwrap().is_none(), "nothing recorded of it");
+				assert!(entry.is_none(), "{:?}", offboards);
+			}
+			let _ = std::fs::remove_dir_all(dir);
+		}
 	}
 }

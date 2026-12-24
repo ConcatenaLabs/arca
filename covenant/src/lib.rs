@@ -176,7 +176,7 @@ pub use sweep::{sweep_tx, Sweep, SweepTx, Sweepable};
 pub use taptree::TapOutput;
 pub use time::{MedianTime, RelativeTime};
 pub use transfer::{
-	CoinRecord, LineageKind, LineageOutput, NewLeaf, SeenReassignments, Transfer, TransferError, TransferInput, TransferPlan,
+	CoinRecord, CoinTerms, LineageKind, LineageOutput, NewLeaf, SeenReassignments, Transfer, TransferError, TransferInput, TransferPlan,
 	ValidCoin, ValidInput, ValidOrigin,
 };
 pub use tree::{LeafSpec, ReserveRule, Tree, TreeError, TreeParams};

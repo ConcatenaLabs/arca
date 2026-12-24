@@ -204,6 +204,16 @@ impl Store {
 		rows.iter().map(state_row).collect()
 	}
 
+	/// The states of channel `leaf` both sides signed with a number above
+	/// `after`, lowest first, at most `most` of them.
+	pub async fn channel_states_signed(&self, leaf: &[u8; 32], after: u64, most: usize) -> Result<Vec<ChannelStateRow>, StoreError> {
+		let conn = self.conn().await?;
+		let most = i64::try_from(most).map_err(|_| StoreError::Corrupt(format!("a page of {} states", most)))?;
+		let rows = conn.query(&format!("SELECT {} FROM channel_state WHERE leaf_id = $1 AND operator_sig IS NOT NULL AND number > $2
+			ORDER BY number LIMIT $3", STATE_COLUMNS), &[&&leaf[..], &i64_of(after)?, &most]).await?;
+		rows.iter().map(state_row).collect()
+	}
+
 	/// Every output of a channel coin's scripts sighted on the chain
 	/// (its leaf, or the output of one of its states) that has no live forfeit,
 	/// where the channel has a state past its opening that both sides signed:
