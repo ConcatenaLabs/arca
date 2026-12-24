@@ -356,9 +356,14 @@ for an earlier round is held under that forfeit instead, and is never live
 while that round could confirm. A forfeit of the owner's for its round takes
 it up as before; and once the chain alone shows it ran (its round final, and
 its new leaves held, or rebuilt from the published tree and opened by their
-preimage, or its offboard outputs unlocked by a final transaction), `sync`
-settles it signing nothing: its new leaves are the wallet's, and each coin it
-gave up is held as given (`handed`). A participation held in its forfeit step
+preimage, or its offboard outputs unlocked by a final transaction), the
+restore itself, or `sync` after it, settles it signing nothing: its new leaves
+are the wallet's, and each coin it gave up is held as given (`handed`). It
+says so as any take that signs nothing does, in the restore's `notes` or the
+sync's `participations`: its round, the leaves taken (`new_leaves`), and each
+refusal the wallet would make of them under the bound it signs a forfeit
+under (`unsigned`, such as reserves the node's floor has since risen past;
+empty when they hold it). A participation held in its forfeit step
 on one coin's forfeit stays there whatever the server serves of it on another
 coin without one.
 

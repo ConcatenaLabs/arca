@@ -2327,15 +2327,7 @@ impl Wallet {
 				}
 				let round = self.chain.transaction(&round_txid)?
 					.ok_or_else(|| Error::Node(format!("the node does not have round {}", round_txid)))?;
-				// The acceptance horizon counts from the round's block, not from
-				// this sync: the server takes the forfeits until the later of a
-				// day after the round is final and the coins' exit date, and a
-				// leaf completed then is as long-lived as one completed at once.
-				// The operator cannot date the block.
-				let as_of = match finality.height() {
-					Some(h) => self.chain.median_time_at(h)?.and_then(|t| MedianTime::from_consensus(t).ok()).map_or(now, |t| t.min(now)),
-					None => now,
-				};
+				let as_of = self.final_as_of(&finality, now)?;
 				(round, as_of, Some(finality))
 			},
 		};
@@ -2446,21 +2438,10 @@ impl Wallet {
 			// way at that floor, when the node accepts that asset for fees; one
 			// atom when it does not. That bound is for what the wallet signs.
 			let refused = |why: String| Error::Refused(format!("{}{} fails the wallet's checks: {}", LEAF_REFUSED, round_txid, why));
-			let reserves_short = match self.batch_leaf_policy(batch, record.asset(), as_of) {
-				Ok((accept, fee_coin, floor)) => {
-					if fee_coin {
-						needs_fee_coin.push(record.asset().to_string());
-					}
-					match record.validate(&round, &accept, &owner, &nonce) {
-						Ok(valid) => Ok(valid),
-						Err(e) if super::wallet::is_reserve_refusal(&e) =>
-							Err(format!("{} ({})", e, super::wallet::reserve_context(batch.reserve(), floor))),
-						Err(e) => return Err(refused(e)),
-					}
-				},
-				Err(Error::Refused(m)) if super::wallet::is_reserve_refusal(&m) => Err(m),
-				Err(e) => return Err(refused(match e { Error::Refused(m) => m, e => e.to_string() })),
-			};
+			let (fee_coin, reserves_short) = self.under_forfeit_bound(batch, &record, &round, &owner, &nonce, as_of).map_err(refused)?;
+			if fee_coin {
+				needs_fee_coin.push(record.asset().to_string());
+			}
 			let valid = match reserves_short {
 				Ok(valid) => valid,
 				// Reserves short of the bound: the leaf is checked again with
@@ -3098,6 +3079,43 @@ impl Wallet {
 			"note": "taken without signing anything: the round is final at the wallet's node and the operator released the new leaves, whose \
 				reserves are short of what the wallet signs a forfeit for; a coin given up for them of which the wallet holds no forfeit of its \
 				own is held as given (handed): counted nowhere, and exitable"}))
+	}
+
+	/// New leaf `record` of `batch` in `round`, under `owner` and `nonce`,
+	/// checked against the bound the wallet signs a forfeit under, as of
+	/// `as_of` ([`Self::batch_leaf_policy`]). `Ok` with whether each exit of
+	/// the leaf needs a fee coin, and the leaf validated or, where only its
+	/// reserves fall short of the bound, the refusal it would make, said with
+	/// the batch's rule and the node's floor now; `Err` with any other
+	/// refusal.
+	pub(crate) fn under_forfeit_bound(&self, batch: &Batch, record: &NewRecord, round: &Transaction,
+		owner: &elements::secp256k1_zkp::XOnlyPublicKey, nonce: &[u8; 32], as_of: MedianTime) -> Result<(bool, Result<NewValid, String>), String>
+	{
+		match self.batch_leaf_policy(batch, record.asset(), as_of) {
+			Ok((accept, fee_coin, floor)) => match record.validate(round, &accept, owner, nonce) {
+				Ok(valid) => Ok((fee_coin, Ok(valid))),
+				Err(e) if super::wallet::is_reserve_refusal(&e) =>
+					Ok((fee_coin, Err(format!("{} ({})", e, super::wallet::reserve_context(batch.reserve(), floor))))),
+				Err(e) => Err(e),
+			},
+			Err(Error::Refused(m)) if super::wallet::is_reserve_refusal(&m) => Ok((false, Err(m))),
+			Err(Error::Refused(m)) => Err(m),
+			Err(e) => Err(e.to_string()),
+		}
+	}
+
+	/// The time a new leaf of a round in a block is checked as of: the median
+	/// time of the round's block, or `now` where that is earlier or cannot be
+	/// read. The acceptance horizon counts from the round's block, not from
+	/// this sync: the server takes the forfeits until the later of a day after
+	/// the round is final and the coins' exit date, and a leaf completed then
+	/// is as long-lived as one completed at once. The operator cannot date the
+	/// block.
+	pub(crate) fn final_as_of(&self, finality: &super::chain::Finality, now: MedianTime) -> Result<MedianTime, Error> {
+		Ok(match finality.height() {
+			Some(h) => self.chain.median_time_at(h)?.and_then(|t| MedianTime::from_consensus(t).ok()).map_or(now, |t| t.min(now)),
+			None => now,
+		})
 	}
 }
 

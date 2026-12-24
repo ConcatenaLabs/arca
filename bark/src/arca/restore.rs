@@ -133,6 +133,15 @@ pub(crate) const STALE_PARTICIPATION_NOTE: &str = "a participation is taken up a
 	served again. The coin stays given up to it at the operator until the operator voids it or it expires, or withdraw_participation \
 	takes it back while the operator holds it pending, and goes home at its date if neither comes first";
 
+/// What a participation a restore kept withdrawn says once its new leaves
+/// are taken ([`Wallet::rebuild_participation`]), as a take that signs
+/// nothing says it (`unsigned`: each refusal the wallet would make of the
+/// leaves under the bound it signs a forfeit under).
+pub(crate) const WITHDRAWN_TAKEN_NOTE: &str = "taken without signing anything: the participation was served with no forfeit of its coins' \
+	owner for its round, so the wallet took no part in it, and its round is final at the wallet's node with its new leaves opened by \
+	their preimage; a coin given up for them of which the wallet holds no forfeit of its own is held as given (handed): counted \
+	nowhere, and exitable";
+
 /// What a restore says of the channel leaves it holds.
 pub(crate) const CHANNELS_NOTE: &str = "a channel leaf restored from the mnemonic stands as the operator serves it: each state of it \
 	both sides signed is checked and kept, every one of them, but a credit note is signed by the operator alone, and a note it \
@@ -5477,13 +5486,11 @@ impl Wallet {
 			// reason, and stops no other: a later pass takes it up again. A
 			// store that fails stops the pass.
 			let settle_only = state == "withdrawn";
-			if let Err(e) = self.rebuild_participation(trees, now, restored, not_recovered, &mut notes, &pid, &given_json, &wanted, round, &st,
-				settle_only)
-			{
-				if matches!(e, Error::Store(_)) {
-					return Err(e);
-				}
-				notes.push(json!({"participation": pid, "state": state, "error": e.to_string()}));
+			match self.rebuild_participation(trees, now, restored, not_recovered, &mut notes, &pid, &given_json, &wanted, round, &st, settle_only) {
+				Ok(Some(done)) => notes.push(done),
+				Ok(None) => {},
+				Err(e @ Error::Store(_)) => return Err(e),
+				Err(e) => notes.push(json!({"participation": pid, "state": state, "error": e.to_string()})),
 			}
 		}
 		Ok(notes)
@@ -5497,19 +5504,25 @@ impl Wallet {
 	/// published tree and opened by their preimage; its offboards unlocked by
 	/// a final transaction); each coin it gave up is then `handed`, held as
 	/// given and exitable, as no forfeit of the wallet's own gave it up. What
-	/// it did once completed; `None` while it stays withdrawn.
+	/// it did once completed (for new leaves rebuilt, as
+	/// [`Self::rebuild_participation`] says it); `None` while it stays
+	/// withdrawn.
 	pub(crate) fn settle_withdrawn(&mut self, pid: &str, body: &str, given: &str, wanted: &str, st: &Value) -> Result<Option<Value>, Error> {
 		if let Some(v) = self.try_complete_from_held_leaves(pid, body, given, None)? {
 			return Ok(Some(v));
 		}
 		let (mut restored, mut not_recovered, mut notes) = (vec![], vec![], vec![]);
 		let now = self.now()?;
-		self.rebuild_participation(&mut BTreeMap::new(), now, &mut restored, &mut not_recovered, &mut notes, pid, given, wanted, None, st,
-			true)?;
+		let done = self.rebuild_participation(&mut BTreeMap::new(), now, &mut restored, &mut not_recovered, &mut notes, pid, given, wanted, None,
+			st, true)?;
+		let Some(mut done) = done else { return Ok(None) };
 		if self.store.participation_state(pid)?.as_deref() != Some("released") {
 			return Ok(None);
 		}
-		Ok(Some(json!({"participation": pid, "state": "released", "restored": restored, "notes": notes, "not_recovered": not_recovered})))
+		done["restored"] = json!(restored);
+		done["notes"] = json!(notes);
+		done["not_recovered"] = json!(not_recovered);
+		Ok(Some(done))
 	}
 
 	/// Participation `pid` of [`Self::restore_participations`], `st` its status
@@ -5522,11 +5535,18 @@ impl Wallet {
 	/// on the chain's evidence alone, whatever the operator says of it: its
 	/// round final, and its new leaves opened by their preimage or its
 	/// offboards unlocked by a final transaction. It never goes back to its
-	/// forfeit step, and nothing is signed for it.
+	/// forfeit step, and nothing is signed for it: once its new leaves are
+	/// taken, it says so as a take that signs nothing does
+	/// ([`WITHDRAWN_TAKEN_NOTE`]): the leaves taken (`new_leaves`), and each
+	/// refusal the wallet would make of them under the bound it signs a
+	/// forfeit under (`unsigned`).
+	///
+	/// What it did once settled; `None` while it is not (each reason in
+	/// `notes`).
 	#[allow(clippy::too_many_arguments)]
 	fn rebuild_participation(&mut self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, now: MedianTime, restored: &mut Vec<Value>,
 		not_recovered: &mut Vec<Value>, notes: &mut Vec<Value>, pid: &str, given_json: &str, wanted: &str, round: Option<String>, st: &Value,
-		settle_only: bool) -> Result<(), Error>
+		settle_only: bool) -> Result<Option<Value>, Error>
 	{
 		// What it waits in while it is not settled.
 		let waits = if settle_only { "withdrawn" } else { "forfeiting" };
@@ -5555,7 +5575,7 @@ impl Wallet {
 		let round_final = Txid::from_str(&rtx).ok().is_some_and(|t| matches!(self.chain.finality(&t), Ok(f) if f.is_final()));
 		// Settled only on a final round: until then nothing of it is read.
 		if settle_only && !round_final {
-			return Ok(());
+			return Ok(None);
 		}
 		let released = st["state"] == "released" && st["round"]["txid"].as_str() == Some(rtx.as_str());
 		let wanted_val: Value = serde_json::from_str(wanted).map_err(|e| Error::Store(e.to_string()))?;
@@ -5566,6 +5586,8 @@ impl Wallet {
 			.and_then(|b| b["outputs"].as_array().cloned())
 			.unwrap_or_default();
 		let mut news = vec![];
+		// The batch output each new leaf rebuilt from the published tree is in.
+		let mut batch_vouts: BTreeMap<String, u32> = BTreeMap::new();
 		let mut preimage = None;
 		let mut withheld = vec![];
 		let mut seen_leaf_ids: BTreeSet<String> = BTreeSet::new();
@@ -5707,6 +5729,7 @@ impl Wallet {
 							if !held_valid {
 								withheld.push(actual.clone());
 							}
+							batch_vouts.insert(actual.clone(), vout as u32);
 							news.push((actual, held_valid, nonce, record.clone(), auths.clone(),
 								json!({"record": hex(&record.to_bytes()?), "nonce": hex(&nonce),
 								"auths": auths.iter().map(|(s, t)| json!({"signature": hex(s.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()})));
@@ -5780,7 +5803,7 @@ impl Wallet {
 		if !all_accounted {
 			notes.push(json!({"participation": pid, "state": waits, "round": rtx,
 				"note": "not every signed output of this participation is accounted for and verified; leaving it unsettled"}));
-			return Ok(());
+			return Ok(None);
 		}
 		let all: Vec<Value> = news.iter().map(|n| n.5.clone()).collect();
 		let mut news_obj = json!({"round": rtx, "leaves": all});
@@ -5815,14 +5838,14 @@ impl Wallet {
 		if !round_final {
 			notes.push(json!({"participation": pid, "state": waits, "round": rtx,
 				"note": "round is not final in the chain; leaving participation unsettled"}));
-			return Ok(());
+			return Ok(None);
 		}
 		// One kept withdrawn is settled on the chain's evidence, below,
 		// whatever the operator says of it.
 		if !released && !settle_only {
 			self.store.set_participation_news(pid, &news_obj.to_string())?;
 			notes.push(json!({"participation": pid, "state": "forfeiting", "round": rtx}));
-			return Ok(());
+			return Ok(None);
 		}
 		if wanted_leaf_count > 0 {
 			match preimage {
@@ -5877,7 +5900,7 @@ impl Wallet {
 					if !all_kept {
 						notes.push(json!({"participation": pid, "state": waits, "round": rtx,
 							"note": "one or more wanted leaves failed verification; leaving participation unsettled"}));
-						return Ok(());
+						return Ok(None);
 					}
 					news_obj["leaves"] = json!(kept_news);
 					self.store.set_participation_news(pid, &news_obj.to_string())?;
@@ -5886,10 +5909,10 @@ impl Wallet {
 						super::round::Finish::Deferred { round, .. } => {
 							notes.push(json!({"participation": pid, "state": waits, "round": round,
 								"note": "round is not final in the chain; leaving participation unsettled"}));
-							return Ok(());
+							return Ok(None);
 						},
 					};
-					for k in kept {
+					for k in &kept {
 						let id = k["leaf_id"].as_str().unwrap_or("").to_string();
 						if withheld.contains(&id) {
 							notes.push(json!({"leaf_id": id, "note": format!("the server does not serve this leaf, which participation {} \
@@ -5911,7 +5934,13 @@ impl Wallet {
 							true,
 						)?;
 					}
-					notes.push(json!({"participation": pid, "state": "released", "round": rtx}));
+					let mut done = json!({"participation": pid, "state": "released", "round": rtx});
+					if settle_only {
+						done["unsigned"] = json!(self.refusals_under_forfeit_bound(trees, &rtx, round_tx.as_ref(), &news, &batch_vouts, &kept, now));
+						done["new_leaves"] = json!(kept);
+						done["note"] = json!(WITHDRAWN_TAKEN_NOTE);
+					}
+					return Ok(Some(done));
 				},
 				None if settle_only => {
 					notes.push(json!({"participation": pid, "state": "withdrawn", "round": rtx, "note": "no preimage of its new leaves is out \
@@ -5948,7 +5977,7 @@ impl Wallet {
 			let Some(p) = unlocked_preimage else {
 				notes.push(json!({"participation": pid, "state": waits, "round": rtx,
 					"note": "offboards-only participation has no verified final on-chain unlock preimage yet: leaving given coins under their forfeits"}));
-				return Ok(());
+				return Ok(None);
 			};
 			if settle_only {
 				self.store.set_participation_news(pid, &news_obj.to_string())?;
@@ -5993,10 +6022,40 @@ impl Wallet {
 					true,
 				)?;
 			}
-			notes.push(json!({"participation": pid, "state": "released", "round": rtx, "note": "it wanted offboards alone, and its \
-				offboard outputs are unlocked on the chain with the preimage: the coins given up for it are settled"}));
+			return Ok(Some(json!({"participation": pid, "state": "released", "round": rtx, "note": "it wanted offboards alone, and its \
+				offboard outputs are unlocked on the chain with the preimage: the coins given up for it are settled"})));
 		}
-		Ok(())
+		Ok(None)
+	}
+
+	/// Each refusal the wallet would make, under the bound it signs a forfeit
+	/// under ([`Wallet::under_forfeit_bound`], as of the block of round `rtx`,
+	/// `round`), of the new leaves of `news` it took (`kept`, as
+	/// [`Wallet::finish`] says them) from the published tree (`batch_vouts`,
+	/// the batch output each is in): what a take that signs nothing says of
+	/// them (`unsigned`). It decides nothing: a leaf whose tree or reserves
+	/// cannot be read now is said of no refusal.
+	#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+	fn refusals_under_forfeit_bound(&self, trees: &mut BTreeMap<(String, u32), (Value, Batch)>, rtx: &str, round: Option<&elements::Transaction>,
+		news: &[(String, bool, [u8; 32], NewRecord, Vec<(Signature, MedianTime)>, Value)], batch_vouts: &BTreeMap<String, u32>, kept: &[Value],
+		now: MedianTime) -> Vec<String>
+	{
+		let Some(round) = round else { return vec![] };
+		let as_of = Txid::from_str(rtx).ok().and_then(|t| self.chain.finality(&t).ok())
+			.and_then(|f| self.final_as_of(&f, now).ok()).unwrap_or(now);
+		let mut short = vec![];
+		for (id, _, nonce, record, _, _) in news {
+			let Some(&vout) = batch_vouts.get(id) else { continue };
+			if !kept.iter().any(|k| k["leaf_id"].as_str() == Some(id.as_str())) {
+				continue;
+			}
+			let Ok(owner) = self.keys.leaf_xonly(nonce) else { continue };
+			let Ok((_, batch)) = self.published_tree(trees, rtx, vout) else { continue };
+			if let Ok((_, Err(why))) = self.under_forfeit_bound(batch, record, round, &owner, nonce, as_of) {
+				short.push(why);
+			}
+		}
+		short
 	}
 }
 
@@ -6240,6 +6299,13 @@ pub(crate) mod tests {
 	}
 
 	fn mock_multi_tx_node_with_mempool(txs: Vec<elements::Transaction>, fee_asset: AssetId, mempool_txids: BTreeSet<String>) -> String {
+		mock_multi_tx_node_at_rate(txs, fee_asset, mempool_txids, 100_000_000)
+	}
+
+	/// [`mock_multi_tx_node_with_mempool`], whose node values an atom of
+	/// `fee_asset` at `rate` / 10^8 of its reference unit: below 10^8, its
+	/// floor in the asset is that much higher.
+	fn mock_multi_tx_node_at_rate(txs: Vec<elements::Transaction>, fee_asset: AssetId, mempool_txids: BTreeSet<String>, rate: u64) -> String {
 		use std::io::{BufRead, BufReader, Read, Write};
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -6307,7 +6373,7 @@ pub(crate) mod tests {
 					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
 					"getrawmempool" => json!(mempool_list),
 					"getsupervisedassets" => json!([]),
-					"getfeeexchangerates" => json!({fee_asset_str.clone(): 100_000_000u64}),
+					"getfeeexchangerates" => json!({fee_asset_str.clone(): rate}),
 					"dumpassetlabels" => json!({}),
 					"getmempoolinfo" => json!({"minrelaytxfee": 0.00001}),
 					"scantxoutset" => {
@@ -16549,9 +16615,14 @@ pub(crate) mod tests {
 	/// its round final and its new leaf, rebuilt from the published tree,
 	/// opened by the preimage the tree carries. The leaf is the wallet's,
 	/// each coin it gave up is held as given (`handed`), counted nowhere, and
-	/// nothing is signed or handed over for it. With its round not final it
-	/// stays withdrawn; once final, `sync` settles it, so the coin given up
-	/// is never counted beside the leaf it made.
+	/// nothing is signed or handed over for it. It is said as a take that
+	/// signs nothing says it: its round, the leaf taken, and each refusal the
+	/// wallet would make of the leaf under the bound it signs a forfeit under
+	/// (`unsigned`: none at the node's floor, and the leaf's reserves once the
+	/// node's floor has risen past them, the leaf taken all the same). With
+	/// its round not final it stays withdrawn; once final, `sync` settles it,
+	/// and says it so, so the coin given up is never counted beside the leaf
+	/// it made.
 	#[test]
 	fn a_withdrawn_participation_is_settled_on_the_chain_signing_nothing() {
 		let _serial = super::super::chain::gap_serial();
@@ -16573,7 +16644,7 @@ pub(crate) mod tests {
 		let (server_url, forfeit_calls, _) = fx.start_mock_operator(vec![e0.clone(), e1.clone()], false);
 		let mut w = test_wallet(&server_url, &node_url, fx.genesis, fx.op);
 		let info = w.server_info().unwrap();
-		w.take_served(&info, &[e0.clone(), e1.clone()], &[], false, None).unwrap();
+		let taken = w.take_served(&info, &[e0.clone(), e1.clone()], &[], false, None).unwrap();
 		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "released");
 		for b in [&b0, &b1] {
 			assert_eq!(w.store.coin(b).unwrap().unwrap().state, super::super::round::HANDED, "{}: held as given", b);
@@ -16582,6 +16653,34 @@ pub(crate) mod tests {
 		assert_eq!(w.store.coin(&leaf).unwrap().unwrap().state, "live", "the new leaf, from the published tree");
 		assert_eq!(forfeit_calls.load(Ordering::SeqCst), 0, "nothing handed over");
 		assert_eq!(w.balance().unwrap()["held"][&asset], json!("4000000"), "the leaf alone counts");
+		let round = fx.statuses[&pid]["round"]["txid"].clone();
+		let said = |notes: &[Value]| notes.iter().find(|n| n["participation"] == json!(pid) && n["state"] == "released").cloned()
+			.unwrap_or_else(|| panic!("the take not said: {:?}", notes));
+		let done = said(&taken.notes);
+		assert_eq!(done["round"], round, "{}", done);
+		assert_eq!(done["new_leaves"][0]["leaf_id"], json!(leaf), "{}", done);
+		assert_eq!(done["unsigned"], json!([]), "reserves that hold the bound: no refusal: {}", done);
+		assert_eq!(done["note"], json!(WITHDRAWN_TAKEN_NOTE));
+
+		// The node's floor in the asset a hundred times higher, past the
+		// leaf's reserves: taken all the same, nothing signed, and the
+		// refusal said.
+		let dear_node = mock_multi_tx_node_at_rate(fx.txs.clone(), fx.asset, BTreeSet::new(), 1_000_000);
+		let (server_url, forfeit_calls, _) = fx.start_mock_operator(vec![e0.clone(), e1.clone()], false);
+		let mut w = test_wallet(&server_url, &dear_node, fx.genesis, fx.op);
+		let info = w.server_info().unwrap();
+		let taken = w.take_served(&info, &[e0.clone(), e1.clone()], &[], false, None).unwrap();
+		assert_eq!(w.store.participation(&pid).unwrap().unwrap().4, "released");
+		for b in [&b0, &b1] {
+			assert_eq!(w.store.coin(b).unwrap().unwrap().state, super::super::round::HANDED, "{}: held as given", b);
+			assert!(w.store.forfeits_of(b).unwrap().is_empty(), "{}: nothing signed", b);
+		}
+		assert_eq!(w.store.coin(&leaf).unwrap().unwrap().state, "live");
+		assert_eq!(forfeit_calls.load(Ordering::SeqCst), 0, "nothing handed over");
+		let done = said(&taken.notes);
+		assert_eq!(done["new_leaves"][0]["leaf_id"], json!(leaf), "{}", done);
+		let why = done["unsigned"][0].as_str().unwrap_or_else(|| panic!("no refusal said: {}", done));
+		assert!(super::super::wallet::is_reserve_refusal(why), "{}", why);
 
 		// Its round in the mempool: the leaf taken pending, the participation
 		// withdrawn, its coins given up to it.
@@ -16606,6 +16705,11 @@ pub(crate) mod tests {
 		assert!(w.store.coin(&leaf).unwrap().is_some());
 		assert_eq!(forfeit_calls.load(Ordering::SeqCst), 0);
 		assert!(w.store.forfeits_of(&b0).unwrap().is_empty());
+		let done = said(&out);
+		assert_eq!(done["round"], round, "{}", done);
+		assert_eq!(done["new_leaves"][0]["leaf_id"], json!(leaf), "{}", done);
+		assert!(done["unsigned"].is_array(), "{}", done);
+		assert_eq!(done["note"], json!(WITHDRAWN_TAKEN_NOTE));
 	}
 
 	/// A participation held in its forfeit step on one coin's verified

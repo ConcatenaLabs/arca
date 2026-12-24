@@ -1786,6 +1786,13 @@ async fn an_operator_saying_released_gets_no_forfeit_for_a_refused_tree() {
 	let _ = std::fs::remove_dir_all(&c.dir);
 }
 
+/// The participation in `said` (a restore's notes, or a sync's
+/// participations) whose new leaves were taken signing nothing: it says
+/// why (`unsigned`).
+fn taken_unsigned(said: &Value) -> Option<Value> {
+	said.as_array().into_iter().flatten().find(|p| p["unsigned"].is_array()).cloned()
+}
+
 /// A wallet restored from its mnemonic, served no forfeit of its own for a
 /// refresh the operator released in a round final at its node (the case of
 /// round db07379a on the testnet), whose node's floor in the asset has since
@@ -1826,7 +1833,8 @@ async fn a_restored_wallet_takes_a_released_leaf_of_a_final_round_signing_nothin
 	assert_eq!(honest.count("/v1/forfeit_leaves") + honest.count("/v1/decline_participation"), 0, "nothing signed");
 	// Restored through an operator that serves neither the forfeit nor the
 	// released batch leaf in `leaf_data` (so the leaf must be taken from the
-	// published tree on sync).
+	// published tree: by the restore itself, which checks at once a coin
+	// served as given up without its owner's forfeit, or on sync).
 	let proxy = Proxy::start(&r.url());
 	proxy.rewrite(Some(Arc::new(|path: &str, _: &Value, status: u16, v: &mut Value| {
 		if path == "/v1/leaf_data" && status == 200 {
@@ -1846,16 +1854,16 @@ async fn a_restored_wallet_takes_a_released_leaf_of_a_final_round_signing_nothin
 	let d = Arca::new("F11D2");
 	let mut args = create_args(&proxy.url, &node);
 	args.extend(["--mnemonic", mnemonic.trim()]);
-	d.ok(&args);
-	let mut taken = None;
+	let made = d.ok(&args);
+	let mut taken = taken_unsigned(&made["restore"]["notes"]);
 	for _ in 0..4 {
 		let s = d.ok(&["sync"]);
-		if let Some(p) = s["participations"].as_array().into_iter().flatten().find(|p| p["unsigned"].is_array()) {
-			taken = Some(p.clone());
+		taken = taken.or_else(|| taken_unsigned(&s["participations"]));
+		if taken.is_some() {
 			break;
 		}
 	}
-	let p = taken.unwrap_or_else(|| panic!("the leaf not taken unsigned: {}", d.ok(&["participations"])));
+	let p = taken.unwrap_or_else(|| panic!("the leaf not taken unsigned: {} | restore notes {}", d.ok(&["participations"]), made["restore"]["notes"]));
 	println!("F11D taken unsigned: {}", p);
 	assert_eq!(p["state"], "released");
 	assert_eq!(p["round"], round.txid().to_string());
@@ -1918,12 +1926,12 @@ async fn a_released_leaf_is_taken_unsigned_from_an_operator_without_declines() {
 	let d = Arca::new("F11V2");
 	let mut args = create_args(&proxy.url, &node);
 	args.extend(["--mnemonic", mnemonic.trim()]);
-	d.ok(&args);
-	let mut taken = None;
+	let made = d.ok(&args);
+	let mut taken = taken_unsigned(&made["restore"]["notes"]);
 	for _ in 0..4 {
 		let s = d.ok(&["sync"]);
-		if let Some(p) = s["participations"].as_array().into_iter().flatten().find(|p| p["unsigned"].is_array()) {
-			taken = Some(p.clone());
+		taken = taken.or_else(|| taken_unsigned(&s["participations"]));
+		if taken.is_some() {
 			break;
 		}
 	}
