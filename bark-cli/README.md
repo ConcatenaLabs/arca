@@ -2583,7 +2583,12 @@ the latest: the wallet's latest note takes the rest from the operator's side.
 The wallet follows the coin through whatever was published on it, by whom
 and with or without an annex on its witness, by the leaf each spend ran; a
 spend it cannot read as one of the coin's leaves stops the exit with the
-transaction named, and never marks the coin spent.
+transaction named, and never marks the coin spent. Another store of the
+wallet's keys may take its side home first, claiming the credit and sweeping
+what the settle and the claim pay the owner's key: once no claim is left to
+make with the note this store holds and each of those outputs is spent in a
+block, the exit ends `exited`, the spends named (`swept_by`). A channel with
+no state past its opening counts as read whole once read.
 
 Credit not folded has a deadline that a balance does not. Once any state of
 the channel is settled on the chain, by whoever published it, the operator

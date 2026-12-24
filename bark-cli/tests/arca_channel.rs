@@ -178,10 +178,11 @@ async fn channels_pay_at_once_take_credit_offline_and_close_both_ways() {
 /// A channel closed on the chain by someone else, at a state older than the
 /// credit its owner was paid: the owner's own `sync` takes its credit not
 /// folded by itself, with no `channel exit` asked. Another store of B's
-/// mnemonic, copied before A paid B, stands for whoever closes it (the
-/// operator could do the same): it unrolls B's channel, settles its opening
-/// state after the exit delay and sweeps B's side, knowing nothing of the
-/// note A's payment gave B.
+/// mnemonic, copied before A paid B and after B read its channel whole,
+/// stands for whoever closes it (the operator could do the same): it unrolls
+/// B's channel, settles its opening state after the exit delay and sweeps
+/// B's side, knowing nothing of the note A's payment gave B (an exit reads a
+/// channel first only where its store never read it whole).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_channel_closed_by_someone_else_has_its_credit_claimed_by_sync() {
 	let mut r = Running::start_with(|c, _, _| {
@@ -224,7 +225,11 @@ async fn a_channel_closed_by_someone_else_has_its_credit_claimed_by_sync() {
 	}
 	let (la, lb) = (channel(&a)["leaf_id"].as_str().unwrap().to_string(), channel(&b)["leaf_id"].as_str().unwrap().to_string());
 
-	// Another store of B's mnemonic, as B stood before it was paid.
+	// Another store of B's mnemonic, as B stood before it was paid: B has
+	// read its channel whole (no state past the opening), so the copy's exit
+	// does not read it again, and knows no note.
+	let read = b.ok(&["channel", "sync", &lb]);
+	assert_eq!(read["credit"], "0", "{}", read);
 	let other = Arca::new("closed by another B, elsewhere");
 	std::fs::create_dir_all(&other.dir).unwrap();
 	for e in std::fs::read_dir(&b.dir).unwrap() {
