@@ -203,26 +203,13 @@ impl Client {
 	/// one call at a time) answers something other than a list, which is an
 	/// error of the whole batch: the caller makes the calls one by one.
 	pub fn batch(&self, calls: &[(String, Vec<Json>)]) -> Result<Vec<Result<Json, Error>>, Error> {
+		if calls.is_empty() {
+			return Ok(vec![]);
+		}
 		let body: Vec<Json> = calls.iter().enumerate()
 			.map(|(i, (m, p))| json!({"jsonrpc": "1.0", "id": i, "method": m, "params": p})).collect();
 		let (status, text) = self.post(&Json::Array(body).to_string())?;
-		let reply: Json = serde_json::from_str(&text).map_err(|_| Error::Http { status, body: text.clone() })?;
-		let Some(list) = reply.as_array() else {
-			return Err(Error::Http { status, body: text });
-		};
-		let mut out: Vec<Option<Result<Json, Error>>> = (0..calls.len()).map(|_| None).collect();
-		for r in list {
-			let Some(i) = r["id"].as_u64().map(|i| i as usize).filter(|i| *i < calls.len()) else { continue };
-			out[i] = Some(if r["error"].is_null() {
-				Ok(r["result"].clone())
-			} else {
-				Err(Error::Rpc {
-					code: r["error"]["code"].as_i64().unwrap_or(0),
-					message: r["error"]["message"].as_str().unwrap_or("").to_string(),
-				})
-			});
-		}
-		Ok(out.into_iter().map(|o| o.unwrap_or_else(|| Err(Error::Json("the batch's answer leaves out a call".into())))).collect())
+		parse_batch_reply(status, &text, calls.len())
 	}
 
 	pub fn blockchain_info(&self) -> Result<BlockchainInfo, Error> {
@@ -325,9 +312,65 @@ impl Client {
 	}
 }
 
+fn parse_batch_reply(status: i32, text: &str, count: usize) -> Result<Vec<Result<Json, Error>>, Error> {
+	let reply: Json = serde_json::from_str(text).map_err(|_| Error::Http { status, body: text.to_string() })?;
+	let Some(list) = reply.as_array() else {
+		return Err(Error::Http { status, body: text.to_string() });
+	};
+	let mut out: Vec<Option<Result<Json, Error>>> = (0..count).map(|_| None).collect();
+	for r in list {
+		let Some(i) = r["id"].as_u64().map(|i| i as usize).filter(|i| *i < count) else { continue };
+		if out[i].is_some() {
+			return Err(Error::Json(format!("the batch's answer repeats call {}", i)));
+		}
+		out[i] = Some(if r["error"].is_null() {
+			Ok(r["result"].clone())
+		} else {
+			Err(Error::Rpc {
+				code: r["error"]["code"].as_i64().unwrap_or(0),
+				message: r["error"]["message"].as_str().unwrap_or("").to_string(),
+			})
+		});
+	}
+	Ok(out.into_iter().map(|o| o.unwrap_or_else(|| Err(Error::Json("the batch's answer leaves out a call".into())))).collect())
+}
+
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	#[test]
+	fn empty_batch_makes_no_request() {
+		let client = Client::new("http://127.0.0.1:1/", Auth::UserPass("u".into(), "p".into()));
+		assert!(client.batch(&[]).unwrap().is_empty());
+	}
+
+	#[test]
+	fn batch_reply_reorders_ids_and_preserves_item_errors() {
+		let text = json!([
+			{"id": 2, "result": {"poscertified": true}, "error": null},
+			{"id": 0, "result": {"poscertified": false}, "error": null},
+			{"id": 1, "result": null, "error": {"code": -5, "message": "Block not found"}}
+		]).to_string();
+		let results = parse_batch_reply(200, &text, 3).unwrap();
+		assert_eq!(results.len(), 3);
+		assert_eq!(results[0].as_ref().unwrap(), &json!({"poscertified": false}));
+		assert!(matches!(&results[1], Err(Error::Rpc { code: -5, message }) if message == "Block not found"));
+		assert_eq!(results[2].as_ref().unwrap(), &json!({"poscertified": true}));
+
+		let missing = json!([{"id": 0, "result": {"ok": true}, "error": null}]).to_string();
+		let results = parse_batch_reply(200, &missing, 2).unwrap();
+		assert!(results[0].is_ok());
+		assert!(matches!(&results[1], Err(Error::Json(m)) if m.contains("leaves out")));
+
+		let duplicate = json!([
+			{"id": 0, "result": {"ok": true}, "error": null},
+			{"id": 0, "result": {"ok": false}, "error": null}
+		]).to_string();
+		assert!(matches!(parse_batch_reply(200, &duplicate, 2), Err(Error::Json(m)) if m.contains("repeats")));
+
+		assert!(matches!(parse_batch_reply(500, r#"{"error":{"code":-32600}}"#, 1), Err(Error::Http { status: 500, .. })));
+	}
 
 	#[test]
 	fn explicit_finality_requires_positive_integer_depth() {

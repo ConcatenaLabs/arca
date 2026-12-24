@@ -47,7 +47,7 @@ use std::time::{Duration, Instant};
 
 use elements::hashes::Hash;
 use elements::{BlockHash, Txid};
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{broadcast, Mutex, RwLock};
 
 use super::{ChainError, ChainSource, HeaderFinality, HeaderInfo};
 use crate::store::{BlockRow, Scan, Store, StoreError};
@@ -205,6 +205,15 @@ pub enum FinalityError {
 	Config(String),
 }
 
+#[derive(Debug, Default)]
+struct ChainState {
+	/// Highest stored `certified = true` block height confirmed to still report
+	/// `HeaderFinality::Legacy(_)` during the last completed [`FinalityService::sync`]
+	/// pass. `None` before the first pass or if the node now reports that block
+	/// as `HeaderFinality::Explicit`.
+	verified_legacy: Option<u64>,
+}
+
 /// See the [module documentation](self).
 pub struct FinalityService {
 	store: Store,
@@ -214,10 +223,14 @@ pub struct FinalityService {
 	/// Whether the node last reported its tip's anchor as validated and in
 	/// the parent's active chain.
 	anchor_ok: AtomicBool,
-	/// Held for a whole pass, while a transaction is added to the watch list,
-	/// and while [`Self::latest_final`] snapshots finality, so a pass cannot
-	/// interleave with a watch or split a snapshot across a reorg.
-	pass: Mutex<HashSet<Txid>>,
+	/// Held exclusively for a whole pass and while a transaction is added to
+	/// the watch list, and shared while finality queries inspect the chain, so
+	/// a pass cannot interleave with a watch or split a snapshot across a
+	/// reorg while concurrent readers run in parallel.
+	chain_lock: RwLock<ChainState>,
+	/// Mempool transactions already scanned in recent passes; owned by
+	/// [`Self::sync`].
+	seen: Mutex<HashSet<Txid>>,
 	/// Where the service stands, for [`FinalityService::progress`].
 	progress: std::sync::Mutex<Progress>,
 }
@@ -271,7 +284,8 @@ impl FinalityService {
 			store, source, config,
 			events: broadcast::channel(4096).0,
 			anchor_ok: AtomicBool::new(false),
-			pass: Mutex::new(HashSet::new()),
+			chain_lock: RwLock::new(ChainState::default()),
+			seen: Mutex::new(HashSet::new()),
 			progress: std::sync::Mutex::new(Progress::default()),
 		});
 		let anchor = s.call(|c| c.anchor_status()).await?;
@@ -386,8 +400,11 @@ impl FinalityService {
 	/// connecting as needed, refreshes certificates and the anchor's status,
 	/// and scans the mempool.
 	pub async fn sync(&self) -> Result<(), FinalityError> {
+		let wait_started = Instant::now();
+		let mut seen = self.seen.lock().await;
+		let mut chain = self.chain_lock.write().await;
+		let lock_wait = wait_started.elapsed();
 		let started = Instant::now();
-		let mut seen = self.pass.lock().await;
 		let tip = self.call(|c| c.tip()).await?;
 		let stored = self.store.tip_block().await?;
 
@@ -440,6 +457,7 @@ impl FinalityService {
 			if keep.is_some_and(|k| top.height <= k) {
 				break;
 			}
+			chain.verified_legacy = None;
 			self.anchor_ok.store(false, Ordering::SeqCst);
 			let held = self.store.disconnect_block(&top.hash).await?;
 			let watched = held.into_iter().map(|(t, k)| (Txid::from_byte_array(t), k)).collect::<Vec<_>>();
@@ -476,6 +494,26 @@ impl FinalityService {
 			}
 		}
 
+		// Confirm once per pass that the highest stored legacy certificate is
+		// still reported as a legacy header by the node before allowing
+		// readers to short-circuit blocks at or below it.
+		chain.verified_legacy = match self.config.certification {
+			Certification::NotOnThisChain => None,
+			Certification::Required => match self.store.highest_certified().await? {
+				Some(h) => match self.store.block_at(h).await? {
+					Some(row) => {
+						let bh = BlockHash::from_byte_array(row.hash);
+						match self.call(move |c| c.header_finality(&bh)).await? {
+							HeaderFinality::Legacy(_) => Some(h),
+							HeaderFinality::Explicit { .. } => None,
+						}
+					},
+					None => None,
+				},
+				None => None,
+			},
+		};
+
 		let anchor = self.call(|c| c.anchor_status()).await?;
 		if !anchor.ok() && was_ok {
 			log::warn!("the node reports its tip's anchor as {:?}; nothing becomes final until it is ok", anchor.status);
@@ -492,9 +530,9 @@ impl FinalityService {
 			let _ = self.events.send(ChainEvent::Synced { height: top.height, hash: BlockHash::from_byte_array(top.hash) });
 		}
 		let took = started.elapsed();
-		if took > SLOW_PASS {
-			log::info!("finality service: a pass took {} ms (at height {}, {} block(s) connected; {} mempool transaction(s) read, {} left \
-				for the next pass)", took.as_millis(), top.as_ref().map_or(0, |t| t.height), behind, scanned, left);
+		if took > SLOW_PASS || lock_wait > SLOW_PASS {
+			log::info!("finality service: a pass took {} ms (waited {} ms for lock; at height {}, {} block(s) connected; {} mempool transaction(s) read, {} left \
+				for the next pass)", took.as_millis(), lock_wait.as_millis(), top.as_ref().map_or(0, |t| t.height), behind, scanned, left);
 		}
 		if let Ok(mut p) = self.progress.lock() {
 			let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -556,7 +594,7 @@ impl FinalityService {
 	/// confirms later is found as its block is connected.
 	pub async fn watch(&self, txid: Txid, kind: &str) -> Result<Finality, FinalityError> {
 		{
-			let _pass = self.pass.lock().await;
+			let _chain = self.chain_lock.write().await;
 			self.store.watch_tx(&txid.to_byte_array(), kind).await?;
 			if let Some(block) = self.call(move |c| c.tx_block(&txid)).await? {
 				self.store.record_tx_block(&txid.to_byte_array(), &block.to_byte_array()).await?;
@@ -569,12 +607,12 @@ impl FinalityService {
 	/// its anchor buried, the tip's anchor checked. `None` when the followed
 	/// chain does not hold it.
 	pub async fn block_final(&self, hash: &[u8; 32]) -> Result<Option<bool>, FinalityError> {
-		let _pass = self.pass.lock().await;
+		let chain = self.chain_lock.read().await;
 		let block = match self.store.block_by_hash(hash).await? {
 			Some(b) => b,
 			None => return Ok(None),
 		};
-		Ok(Some(self.block_status(block).await?.is_final()))
+		Ok(Some(self.block_status(block, chain.verified_legacy).await?.is_final()))
 	}
 
 	/// The highest block of the followed chain that is final now: certified,
@@ -582,7 +620,7 @@ impl FinalityService {
 	/// ok. `None` while the anchor is not ok or no followed block meets the
 	/// rule.
 	pub async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, FinalityError> {
-		let _pass = self.pass.lock().await;
+		let _chain = self.chain_lock.read().await;
 		if !self.anchor_ok.load(Ordering::SeqCst) {
 			return Ok(None);
 		}
@@ -644,10 +682,13 @@ impl FinalityService {
 	}
 
 	/// [`Self::status`] for each of `txids`, sharing the location, tip and
-	/// legacy certificate queries. Read each distinct block's proof once
-	/// and share the first explicit descendant's verdict within this call.
+	/// legacy certificate queries. Legacy blocks already covered by a stored
+	/// certificate need no node read; the remaining distinct blocks are read
+	/// in one batched chain call and share the first explicit descendant's
+	/// verdict within this call.
 	pub async fn statuses(&self, txids: &[Txid]) -> Result<std::collections::HashMap<Txid, Finality>, FinalityError> {
-		let _pass = self.pass.lock().await;
+		let chain = self.chain_lock.read().await;
+		let verified_legacy = chain.verified_legacy;
 		let ids: Vec<[u8; 32]> = txids.iter().map(|t| t.to_byte_array()).collect();
 		let located = self.store.tx_locations(&ids).await?;
 		let mut out = std::collections::HashMap::with_capacity(txids.len());
@@ -657,25 +698,46 @@ impl FinalityService {
 			}
 			return Ok(out);
 		}
-		let highest = match self.config.certification {
-			Certification::NotOnThisChain => None,
-			Certification::Required => self.store.highest_certified().await?,
-		};
 		let tip = self.store.tip_block().await?.ok_or_else(|| StoreError::Corrupt("a located block with no tip".into()))?;
 		let mut checked = std::collections::HashMap::new();
-		let mut activation = None;
+		let mut to_fetch = Vec::new();
+		let mut seen_fetch = HashSet::new();
 		for t in txids {
 			let Some(block) = located.get(&t.to_byte_array()) else {
-				out.insert(*t, Finality::NotInChain);
 				continue;
 			};
-			let f = match checked.get(&block.hash) {
-				Some(f) => *f,
-				None => {
-					let f = self.block_status_at(block, &tip, highest, &mut activation).await?;
-					checked.insert(block.hash, f);
-					f
-				},
+			if checked.contains_key(&block.hash) {
+				continue;
+			}
+			if self.covered_by_legacy_cert(block, verified_legacy) {
+				checked.insert(block.hash, self.legacy_certified_finality(block, &tip));
+			} else if seen_fetch.insert(block.hash) {
+				to_fetch.push(block);
+			}
+		}
+		if !to_fetch.is_empty() {
+			let highest = match self.config.certification {
+				Certification::NotOnThisChain => None,
+				Certification::Required => self.store.highest_certified().await?,
+			};
+			let hashes: Vec<BlockHash> = to_fetch.iter().map(|b| BlockHash::from_byte_array(b.hash)).collect();
+			let proofs = self.call(move |c| c.header_finalities(&hashes)).await?;
+			if proofs.len() != to_fetch.len() {
+				return Err(ChainError::Answer(format!(
+					"header_finalities returned {} proof(s) for {} block(s)",
+					proofs.len(), to_fetch.len(),
+				)).into());
+			}
+			let mut activation = None;
+			for (block, proof) in to_fetch.into_iter().zip(proofs) {
+				let f = self.block_status_from_proof(block, proof, &tip, highest, &mut activation).await?;
+				checked.insert(block.hash, f);
+			}
+		}
+		for t in txids {
+			let f = match located.get(&t.to_byte_array()) {
+				Some(block) => checked[&block.hash],
+				None => Finality::NotInChain,
 			};
 			out.insert(*t, f);
 		}
@@ -685,12 +747,12 @@ impl FinalityService {
 	/// Where the watched transaction `txid` stands. A transaction never
 	/// watched is reported as not in the chain.
 	pub async fn status(&self, txid: &Txid) -> Result<Finality, FinalityError> {
-		let _pass = self.pass.lock().await;
+		let chain = self.chain_lock.read().await;
 		let block = match self.store.tx_location(&txid.to_byte_array()).await? {
 			Some(b) => b,
 			None => return Ok(Finality::NotInChain),
 		};
-		self.block_status(block).await
+		self.block_status(block, chain.verified_legacy).await
 	}
 
 	/// Find the first explicit descendant of an uncertified legacy block.
@@ -720,8 +782,30 @@ impl FinalityService {
 		Ok(finalized)
 	}
 
-	async fn block_status(&self, block: BlockRow) -> Result<Finality, FinalityError> {
+	/// Only legacy certificates are stored in `block.certified`, and explicit
+	/// finality activates monotonically once, so any block at or below a
+	/// `verified_legacy` height confirmed as `HeaderFinality::Legacy(_)` on the
+	/// last `sync()` pass is a certified legacy block whose depth is its local
+	/// anchor burial.
+	fn covered_by_legacy_cert(&self, block: &BlockRow, verified_legacy: Option<u64>) -> bool {
+		self.config.certification == Certification::Required && verified_legacy.is_some_and(|h| block.height <= h)
+	}
+
+	fn legacy_certified_finality(&self, block: &BlockRow, tip: &BlockRow) -> Finality {
+		let hash = BlockHash::from_byte_array(block.hash);
+		let depth = tip.anchor_height.saturating_sub(block.anchor_height);
+		if depth >= self.config.anchor_depth as u64 && self.anchor_ok.load(Ordering::SeqCst) {
+			Finality::Final { height: block.height, block: hash, depth }
+		} else {
+			Finality::Settled { height: block.height, block: hash, depth }
+		}
+	}
+
+	async fn block_status(&self, block: BlockRow, verified_legacy: Option<u64>) -> Result<Finality, FinalityError> {
 		let tip = self.store.tip_block().await?.ok_or_else(|| StoreError::Corrupt("a located block with no tip".into()))?;
+		if self.covered_by_legacy_cert(&block, verified_legacy) {
+			return Ok(self.legacy_certified_finality(&block, &tip));
+		}
 		let highest = match self.config.certification {
 			Certification::NotOnThisChain => None,
 			Certification::Required => self.store.highest_certified().await?,
@@ -734,6 +818,13 @@ impl FinalityService {
 	{
 		let hash = BlockHash::from_byte_array(block.hash);
 		let proof = self.call(move |c| c.header_finality(&hash)).await?;
+		self.block_status_from_proof(block, proof, tip, highest, activation).await
+	}
+
+	async fn block_status_from_proof(&self, block: &BlockRow, proof: HeaderFinality, tip: &BlockRow,
+		highest: Option<u64>, activation: &mut Option<bool>) -> Result<Finality, FinalityError>
+	{
+		let hash = BlockHash::from_byte_array(block.hash);
 		let certified = match proof {
 			HeaderFinality::Explicit { finalized, .. } => finalized,
 			HeaderFinality::Legacy(_) => match self.config.certification {
