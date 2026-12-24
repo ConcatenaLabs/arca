@@ -140,6 +140,10 @@ pub trait ChainSource: Send + Sync + 'static {
 	fn header_finality(&self, hash: &BlockHash) -> Result<HeaderFinality, ChainError> {
 		Ok(self.header_with_finality(hash)?.1)
 	}
+	/// Read the current proofs for `hashes`, in the same order.
+	fn header_finalities(&self, hashes: &[BlockHash]) -> Result<Vec<HeaderFinality>, ChainError> {
+		hashes.iter().map(|h| self.header_finality(h)).collect()
+	}
 	/// The block's transactions, in order.
 	fn block_txs(&self, hash: &BlockHash) -> Result<Vec<Transaction>, ChainError>;
 	/// The block the node says holds `txid`, if any. The caller checks it
@@ -209,6 +213,9 @@ impl NodeSource {
 	}
 }
 
+/// Maximum number of `getblockheader` calls per JSON-RPC batch request.
+const HEADER_FINALITY_BATCH: usize = 200;
+
 /// Whether a node's error message means "no such transaction".
 fn is_not_found(e: &RpcError) -> bool {
 	matches!(e, RpcError::Rpc { code: -5, .. })
@@ -225,7 +232,49 @@ impl ChainSource for NodeSource {
 
 	fn header_finality(&self, hash: &BlockHash) -> Result<HeaderFinality, ChainError> {
 		let v: Value = self.client.call("getblockheader", &[json!(hash.to_string()), json!(true)])?;
+		if !v.is_object() {
+			return Err(ChainError::Answer(format!("getblockheader {} gave no header object", hash)));
+		}
 		Ok(HeaderFinality::from_header(&v))
+	}
+
+	fn header_finalities(&self, hashes: &[BlockHash]) -> Result<Vec<HeaderFinality>, ChainError> {
+		if hashes.is_empty() {
+			return Ok(vec![]);
+		}
+		if hashes.len() == 1 {
+			return Ok(vec![self.header_finality(&hashes[0])?]);
+		}
+		let mut out = Vec::with_capacity(hashes.len());
+		for chunk in hashes.chunks(HEADER_FINALITY_BATCH) {
+			if chunk.len() == 1 {
+				out.push(self.header_finality(&chunk[0])?);
+				continue;
+			}
+			let calls: Vec<(String, Vec<Value>)> = chunk.iter()
+				.map(|h| ("getblockheader".to_string(), vec![json!(h.to_string()), json!(true)]))
+				.collect();
+			match self.client.batch(&calls) {
+				Ok(replies) => {
+					for (hash, reply) in chunk.iter().zip(replies) {
+						let v = reply?;
+						if !v.is_object() {
+							return Err(ChainError::Answer(format!("getblockheader {} gave no header object", hash)));
+						}
+						out.push(HeaderFinality::from_header(&v));
+					}
+				},
+				// A proxy that refuses JSON-RPC batch arrays answers with a non-list
+				// or HTTP error; fall back to individual calls for this chunk.
+				Err(RpcError::Http { .. }) => {
+					for hash in chunk {
+						out.push(self.header_finality(hash)?);
+					}
+				},
+				Err(e) => return Err(e.into()),
+			}
+		}
+		Ok(out)
 	}
 
 	fn header_with_finality(&self, hash: &BlockHash) -> Result<(HeaderInfo, HeaderFinality), ChainError> {
@@ -410,5 +459,217 @@ mod test {
 			assert_eq!(proof.certified(), Some(false));
 			assert_eq!(proof.depth(3), None);
 		}
+	}
+
+	fn spawn_mock_rpc_with_status<F>(expected_requests: usize, handler: F) -> (String, std::thread::JoinHandle<usize>)
+	where
+		F: Fn(Value) -> (u16, Value) + Send + 'static,
+	{
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		let handle = std::thread::spawn(move || {
+			let mut count = 0;
+			for _ in 0..expected_requests {
+				let (mut stream, _) = listener.accept().unwrap();
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut content_length = 0usize;
+				loop {
+					let mut line = String::new();
+					reader.read_line(&mut line).unwrap();
+					if line == "\r\n" || line.is_empty() {
+						break;
+					}
+					if let Some((k, v)) = line.split_once(':') {
+						if k.eq_ignore_ascii_case("content-length") {
+							content_length = v.trim().parse().unwrap();
+						}
+					}
+				}
+				let mut body = vec![0u8; content_length];
+				reader.read_exact(&mut body).unwrap();
+				let req: Value = serde_json::from_slice(&body).unwrap();
+				let (status, resp_val) = handler(req);
+				let resp = resp_val.to_string();
+				let reason = if status == 200 { "OK" } else { "Bad Request" };
+				write!(
+					stream,
+					"HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status,
+					reason,
+					resp.len(),
+					resp,
+				).unwrap();
+				stream.flush().unwrap();
+				count += 1;
+			}
+			count
+		});
+		(format!("http://{}/", addr), handle)
+	}
+
+	fn spawn_mock_rpc<F>(expected_requests: usize, handler: F) -> (String, std::thread::JoinHandle<usize>)
+	where
+		F: Fn(Value) -> Value + Send + 'static,
+	{
+		spawn_mock_rpc_with_status(expected_requests, move |req| (200, handler(req)))
+	}
+
+	fn fake_hash(n: u32) -> BlockHash {
+		let mut b = [0u8; 32];
+		b[..4].copy_from_slice(&n.to_le_bytes());
+		BlockHash::from_byte_array(b)
+	}
+
+	#[test]
+	fn node_source_header_finalities_batches_reorders_chunks_and_surfaces_errors() {
+		use sequentia_ext::rpc::Auth;
+
+		// Empty batch makes zero HTTP requests.
+		let empty_source = NodeSource::new(Client::new("http://127.0.0.1:1/", Auth::UserPass("u".into(), "p".into())));
+		assert!(empty_source.header_finalities(&[]).unwrap().is_empty());
+
+		// Multi-hash batch with out-of-order response IDs.
+		let h0 = fake_hash(10);
+		let h1 = fake_hash(11);
+		let h2 = fake_hash(12);
+		let (url, handle) = spawn_mock_rpc(1, move |req| {
+			let arr = req.as_array().expect("batch array");
+			assert_eq!(arr.len(), 3);
+			for item in arr {
+				assert_eq!(item["method"], "getblockheader");
+				assert_eq!(item["params"][1], json!(true));
+			}
+			// Return replies out of order: id 2, id 0, id 1.
+			json!([
+				{
+					"id": 2,
+					"result": {
+						"posfinal": true, "anchorstatus": "standing",
+						"unresolvedconflict": false, "chain_operational": true, "anchordepth": 4
+					},
+					"error": null
+				},
+				{
+					"id": 0,
+					"result": {"poscertified": true},
+					"error": null
+				},
+				{
+					"id": 1,
+					"result": {
+						"posfinal": false, "anchorstatus": "standing",
+						"unresolvedconflict": false, "chain_operational": true, "anchordepth": 2
+					},
+					"error": null
+				}
+			])
+		});
+		let source = NodeSource::new(Client::new(url, Auth::UserPass("u".into(), "p".into())));
+		let proofs = source.header_finalities(&[h0, h1, h2]).unwrap();
+		assert_eq!(handle.join().unwrap(), 1);
+		assert_eq!(proofs, vec![
+			HeaderFinality::Legacy(Some(true)),
+			HeaderFinality::Explicit { finalized: false, anchor_depth: Some(2) },
+			HeaderFinality::Explicit { finalized: true, anchor_depth: Some(4) },
+		]);
+
+		// Chunking splits > HEADER_FINALITY_BATCH hashes across two HTTP requests.
+		let many: Vec<BlockHash> = (0..(HEADER_FINALITY_BATCH + 3) as u32).map(fake_hash).collect();
+		let (url, handle) = spawn_mock_rpc(2, |req| {
+			let arr = req.as_array().expect("batch array");
+			let replies: Vec<Value> = arr.iter().rev().map(|item| {
+				let id = item["id"].as_u64().unwrap();
+				json!({
+					"id": id,
+					"result": {
+						"posfinal": true, "anchorstatus": "standing",
+						"unresolvedconflict": false, "chain_operational": true,
+						"anchordepth": (id + 1) as i64
+					},
+					"error": null
+				})
+			}).collect();
+			Value::Array(replies)
+		});
+		let source = NodeSource::new(Client::new(url, Auth::UserPass("u".into(), "p".into())));
+		let proofs = source.header_finalities(&many).unwrap();
+		assert_eq!(handle.join().unwrap(), 2);
+		assert_eq!(proofs.len(), HEADER_FINALITY_BATCH + 3);
+		assert_eq!(proofs[0], HeaderFinality::Explicit { finalized: true, anchor_depth: Some(1) });
+		assert_eq!(proofs[HEADER_FINALITY_BATCH - 1], HeaderFinality::Explicit { finalized: true, anchor_depth: Some(HEADER_FINALITY_BATCH as i64) });
+		assert_eq!(proofs[HEADER_FINALITY_BATCH], HeaderFinality::Explicit { finalized: true, anchor_depth: Some(1) });
+		assert_eq!(proofs[HEADER_FINALITY_BATCH + 2], HeaderFinality::Explicit { finalized: true, anchor_depth: Some(3) });
+
+		// Per-item RPC error fails the call cleanly.
+		let (url, handle) = spawn_mock_rpc(1, |_req| {
+			json!([
+				{"id": 0, "result": {"poscertified": true}, "error": null},
+				{"id": 1, "result": null, "error": {"code": -5, "message": "Block not found"}}
+			])
+		});
+		let source = NodeSource::new(Client::new(url, Auth::UserPass("u".into(), "p".into())));
+		let err = source.header_finalities(&[h0, h1]).unwrap_err();
+		assert_eq!(handle.join().unwrap(), 1);
+		assert!(matches!(err, ChainError::Refused(m) if m.contains("Block not found")));
+
+		// Non-object result fails with ChainError::Answer instead of silently becoming Legacy(None).
+		let (url, handle) = spawn_mock_rpc(1, |_req| {
+			json!([
+				{"id": 0, "result": {"poscertified": true}, "error": null},
+				{"id": 1, "result": null, "error": null}
+			])
+		});
+		let source = NodeSource::new(Client::new(url, Auth::UserPass("u".into(), "p".into())));
+		let err = source.header_finalities(&[h0, h1]).unwrap_err();
+		assert_eq!(handle.join().unwrap(), 1);
+		assert!(matches!(err, ChainError::Answer(_)));
+
+		// Proxy refusing batch with HTTP 400 falls back to single getblockheader calls.
+		let h0_str = h0.to_string();
+		let (url, handle) = spawn_mock_rpc_with_status(3, move |req| {
+			if req.is_array() {
+				(400, json!({"result": null, "error": {"code": -32600, "message": "batch not supported"}, "id": null}))
+			} else if req["params"][0] == h0_str {
+				(200, json!({"id": "arca", "result": {"poscertified": true}, "error": null}))
+			} else {
+				(200, json!({
+					"id": "arca",
+					"result": {
+						"posfinal": true, "anchorstatus": "standing",
+						"unresolvedconflict": false, "chain_operational": true, "anchordepth": 3
+					},
+					"error": null
+				}))
+			}
+		});
+		let source = NodeSource::new(Client::new(url, Auth::UserPass("u".into(), "p".into())));
+		let proofs = source.header_finalities(&[h0, h1]).unwrap();
+		assert_eq!(handle.join().unwrap(), 3);
+		assert_eq!(proofs, vec![
+			HeaderFinality::Legacy(Some(true)),
+			HeaderFinality::Explicit { finalized: true, anchor_depth: Some(3) },
+		]);
+
+		// Proxy returning HTTP 200 non-array object on batch also falls back cleanly.
+		let h0_str = h0.to_string();
+		let (url, handle) = spawn_mock_rpc_with_status(3, move |req| {
+			if req.is_array() {
+				(200, json!({"result": null, "error": {"code": -32600, "message": "single calls only"}, "id": null}))
+			} else if req["params"][0] == h0_str {
+				(200, json!({"id": "arca", "result": {"poscertified": false}, "error": null}))
+			} else {
+				(200, json!({"id": "arca", "result": {"poscertified": true}, "error": null}))
+			}
+		});
+		let source = NodeSource::new(Client::new(url, Auth::UserPass("u".into(), "p".into())));
+		let proofs = source.header_finalities(&[h0, h1]).unwrap();
+		assert_eq!(handle.join().unwrap(), 3);
+		assert_eq!(proofs, vec![
+			HeaderFinality::Legacy(Some(false)),
+			HeaderFinality::Legacy(Some(true)),
+		]);
 	}
 }

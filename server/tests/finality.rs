@@ -436,3 +436,303 @@ async fn an_anchor_standing_still_is_reported() {
 	assert!(f.progress().anchor_since > first.anchor_since);
 	assert!(f.status(&t.txid()).await.unwrap().is_final());
 }
+
+struct CountingSource {
+	inner: Arc<FakeChain>,
+	single_calls: std::sync::atomic::AtomicUsize,
+	batch_calls: std::sync::atomic::AtomicUsize,
+	batch_sizes: std::sync::Mutex<Vec<usize>>,
+	gate: std::sync::Mutex<Option<Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>>>,
+}
+
+impl CountingSource {
+	fn new(inner: Arc<FakeChain>) -> Arc<Self> {
+		Arc::new(Self {
+			inner,
+			single_calls: std::sync::atomic::AtomicUsize::new(0),
+			batch_calls: std::sync::atomic::AtomicUsize::new(0),
+			batch_sizes: std::sync::Mutex::new(vec![]),
+			gate: std::sync::Mutex::new(None),
+		})
+	}
+
+	fn reset(&self) {
+		self.single_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+		self.batch_calls.store(0, std::sync::atomic::Ordering::SeqCst);
+		self.batch_sizes.lock().unwrap().clear();
+	}
+
+	fn single_calls(&self) -> usize {
+		self.single_calls.load(std::sync::atomic::Ordering::SeqCst)
+	}
+
+	fn batch_calls(&self) -> usize {
+		self.batch_calls.load(std::sync::atomic::Ordering::SeqCst)
+	}
+
+	fn batch_sizes(&self) -> Vec<usize> {
+		self.batch_sizes.lock().unwrap().clone()
+	}
+
+	fn set_gate(&self, gate: Option<Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>>) {
+		*self.gate.lock().unwrap() = gate;
+	}
+
+	/// Waits until two callers arrive concurrently (or times out so a failing
+	/// test never hangs the blocking pool).
+	fn wait_gate(&self) -> Result<(), server::chain::ChainError> {
+		let gate = self.gate.lock().unwrap().clone();
+		if let Some(g) = gate {
+			let (lock, cv) = &*g;
+			let mut arrived = lock.lock().unwrap();
+			*arrived += 1;
+			if *arrived >= 2 {
+				cv.notify_all();
+			} else {
+				let (guard, _) = cv.wait_timeout_while(arrived, Duration::from_secs(3), |n| *n < 2).unwrap();
+				if *guard < 2 {
+					return Err(server::chain::ChainError::Node("timed out waiting for concurrent reader".into()));
+				}
+			}
+		}
+		Ok(())
+	}
+}
+
+impl ChainSource for CountingSource {
+	fn tip(&self) -> Result<elements::BlockHash, server::chain::ChainError> { self.inner.tip() }
+	fn header(&self, hash: &elements::BlockHash) -> Result<server::chain::HeaderInfo, server::chain::ChainError> {
+		self.inner.header(hash)
+	}
+	fn header_with_finality(&self, hash: &elements::BlockHash)
+		-> Result<(server::chain::HeaderInfo, sequentia_ext::rpc::HeaderFinality), server::chain::ChainError>
+	{
+		self.inner.header_with_finality(hash)
+	}
+	fn header_finality(&self, hash: &elements::BlockHash)
+		-> Result<sequentia_ext::rpc::HeaderFinality, server::chain::ChainError>
+	{
+		self.single_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		self.wait_gate()?;
+		self.inner.header_finality(hash)
+	}
+	fn header_finalities(&self, hashes: &[elements::BlockHash])
+		-> Result<Vec<sequentia_ext::rpc::HeaderFinality>, server::chain::ChainError>
+	{
+		self.batch_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		self.batch_sizes.lock().unwrap().push(hashes.len());
+		self.wait_gate()?;
+		hashes.iter().map(|h| self.inner.header_finality(h)).collect()
+	}
+	fn block_txs(&self, hash: &elements::BlockHash) -> Result<Vec<elements::Transaction>, server::chain::ChainError> {
+		self.inner.block_txs(hash)
+	}
+	fn tx_block(&self, txid: &elements::Txid) -> Result<Option<elements::BlockHash>, server::chain::ChainError> {
+		self.inner.tx_block(txid)
+	}
+	fn anchor_status(&self) -> Result<server::chain::AnchorStatus, server::chain::ChainError> {
+		self.inner.anchor_status()
+	}
+	fn mempool(&self) -> Result<Vec<elements::Txid>, server::chain::ChainError> { self.inner.mempool() }
+	fn transaction(&self, txid: &elements::Txid) -> Result<Option<elements::Transaction>, server::chain::ChainError> {
+		self.inner.transaction(txid)
+	}
+	fn broadcast(&self, tx: &elements::Transaction) -> Result<elements::Txid, server::chain::ChainError> {
+		self.inner.broadcast(tx)
+	}
+	fn genesis(&self) -> Result<elements::BlockHash, server::chain::ChainError> { self.inner.genesis() }
+	fn fee_rates(&self) -> Result<std::collections::BTreeMap<elements::AssetId, u64>, server::chain::ChainError> {
+		self.inner.fee_rates()
+	}
+	fn relay_floor_per_kvb(&self) -> Result<u64, server::chain::ChainError> { self.inner.relay_floor_per_kvb() }
+	fn test_accept(&self, tx: &elements::Transaction)
+		-> Result<(bool, Option<String>, Option<u64>), server::chain::ChainError>
+	{
+		self.inner.test_accept(tx)
+	}
+	fn unspent(&self, outpoint: &elements::OutPoint, mempool: bool) -> Result<Option<u64>, server::chain::ChainError> {
+		self.inner.unspent(outpoint, mempool)
+	}
+}
+
+#[tokio::test]
+async fn legacy_certified_blocks_skip_header_finality_rpc() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let counted = CountingSource::new(chain.clone());
+	let f = FinalityService::new(
+		db.store.clone(),
+		counted.clone() as Arc<dyn ChainSource>,
+		config(Certification::Required),
+	).await.unwrap();
+
+	let t1 = tx("legacy-uncertified-ancestor");
+	let t2 = tx("legacy-certified");
+	let t3 = tx("legacy-shallow");
+	f.watch(t1.txid(), "wallet").await.unwrap();
+	f.watch(t2.txid(), "wallet").await.unwrap();
+	f.watch(t3.txid(), "wallet").await.unwrap();
+
+	// Height 1 is uncertified, height 2 is certified (certifies height 1 too),
+	// height 3 is certified with anchor depth 0.
+	let b1 = chain.mine(100, false, vec![t1.clone()]);
+	let b2 = chain.mine(101, true, vec![t2.clone()]);
+	let b3 = chain.mine(103, true, vec![t3.clone()]);
+	f.sync().await.unwrap();
+
+	counted.reset();
+	let all = f.statuses(&[t1.txid(), t2.txid(), t3.txid()]).await.unwrap();
+	assert_eq!(all[&t1.txid()], Finality::Final { height: 1, block: b1, depth: 3 });
+	assert_eq!(all[&t2.txid()], Finality::Final { height: 2, block: b2, depth: 2 });
+	assert_eq!(all[&t3.txid()], Finality::Settled { height: 3, block: b3, depth: 0 });
+	assert_eq!(f.status(&t1.txid()).await.unwrap(), Finality::Final { height: 1, block: b1, depth: 3 });
+	assert_eq!(f.status(&t3.txid()).await.unwrap(), Finality::Settled { height: 3, block: b3, depth: 0 });
+	assert_eq!(f.block_final(&b2.to_byte_array()).await.unwrap(), Some(true));
+	assert_eq!(f.block_final(&b3.to_byte_array()).await.unwrap(), Some(false));
+	assert_eq!(counted.single_calls(), 0, "legacy certified blocks must not call header_finality");
+	assert_eq!(counted.batch_calls(), 0, "legacy certified blocks must not call header_finalities");
+
+	// Stale anchor still downgrades legacy certified blocks to Settled with zero RPCs.
+	chain.set_anchor_status(true, "stale");
+	f.sync().await.unwrap();
+	counted.reset();
+	let stale = f.statuses(&[t1.txid(), t2.txid()]).await.unwrap();
+	assert_eq!(stale[&t1.txid()], Finality::Settled { height: 1, block: b1, depth: 3 });
+	assert_eq!(stale[&t2.txid()], Finality::Settled { height: 2, block: b2, depth: 2 });
+	assert_eq!(f.status(&t1.txid()).await.unwrap(), Finality::Settled { height: 1, block: b1, depth: 3 });
+	assert_eq!(counted.single_calls(), 0);
+	assert_eq!(counted.batch_calls(), 0);
+}
+
+#[tokio::test]
+async fn statuses_batches_explicit_blocks_and_preserves_per_block_proofs() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let counted = CountingSource::new(chain.clone());
+	let f = FinalityService::new(
+		db.store.clone(),
+		counted.clone() as Arc<dyn ChainSource>,
+		config(Certification::Required),
+	).await.unwrap();
+
+	let leg = tx("legacy-cert");
+	let tail_tx = tx("legacy-tail");
+	let e1a = tx("explicit-1a");
+	let e1b = tx("explicit-1b");
+	let e2 = tx("explicit-2");
+	let e3 = tx("explicit-3");
+	for t in [&leg, &tail_tx, &e1a, &e1b, &e2, &e3] {
+		f.watch(t.txid(), "wallet").await.unwrap();
+	}
+
+	let b_leg = chain.mine(100, true, vec![leg.clone()]);
+	let b_tail = chain.mine(101, false, vec![tail_tx.clone()]);
+	let b_e1 = chain.mine(102, false, vec![e1a.clone(), e1b.clone()]);
+	let b_e2 = chain.mine(103, false, vec![e2.clone()]);
+	let b_e3 = chain.mine(105, false, vec![e3.clone()]);
+	chain.set_explicit(&b_e1, true, 5);
+	chain.set_explicit(&b_e2, true, 5);
+	chain.set_explicit(&b_e3, true, 1);
+	f.sync().await.unwrap();
+
+	counted.reset();
+	let res = f.statuses(&[leg.txid(), tail_tx.txid(), e1a.txid(), e1b.txid(), e2.txid(), e3.txid()]).await.unwrap();
+	// Only the 4 distinct blocks above highest_certified (b_tail, b_e1, b_e2, b_e3)
+	// are read in a single batch; b_leg is skipped and b_e1 is deduplicated.
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(counted.batch_sizes(), vec![4]);
+	// Single calls come only from activation_final binary search for b_tail, never per-block.
+	assert!(counted.single_calls() <= 3, "unexpected serial calls: {}", counted.single_calls());
+	assert_eq!(res[&leg.txid()], Finality::Final { height: 1, block: b_leg, depth: 5 });
+	assert_eq!(res[&tail_tx.txid()], Finality::Final { height: 2, block: b_tail, depth: 4 });
+	assert_eq!(res[&e1a.txid()], Finality::Final { height: 3, block: b_e1, depth: 3 });
+	assert_eq!(res[&e1b.txid()], Finality::Final { height: 3, block: b_e1, depth: 3 });
+	assert_eq!(res[&e2.txid()], Finality::Final { height: 4, block: b_e2, depth: 2 });
+	assert_eq!(res[&e3.txid()], Finality::Settled { height: 5, block: b_e3, depth: 0 });
+
+	// Withdrawing b_e1's explicit proof marks b_e1 (and b_tail) Unsettled even
+	// though b_e2 and b_e3 remain finalized; b_leg stays Final.
+	chain.set_explicit(&b_e1, false, 5);
+	counted.reset();
+	let res = f.statuses(&[leg.txid(), e1a.txid(), e2.txid(), e3.txid()]).await.unwrap();
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(counted.batch_sizes(), vec![3]);
+	assert_eq!(counted.single_calls(), 0);
+	assert_eq!(res[&leg.txid()], Finality::Final { height: 1, block: b_leg, depth: 5 });
+	assert_eq!(res[&e1a.txid()], Finality::Unsettled { height: 3, block: b_e1 });
+	assert_eq!(res[&e2.txid()], Finality::Final { height: 4, block: b_e2, depth: 2 });
+	assert_eq!(res[&e3.txid()], Finality::Settled { height: 5, block: b_e3, depth: 0 });
+}
+
+#[tokio::test]
+async fn concurrent_readers_do_not_block_each_other() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let counted = CountingSource::new(chain.clone());
+	let f = FinalityService::new(
+		db.store.clone(),
+		counted.clone() as Arc<dyn ChainSource>,
+		config(Certification::Required),
+	).await.unwrap();
+
+	let ta = tx("reader-a");
+	let tb = tx("reader-b");
+	f.watch(ta.txid(), "wallet").await.unwrap();
+	f.watch(tb.txid(), "wallet").await.unwrap();
+
+	let ba = chain.mine(100, false, vec![ta.clone()]);
+	let bb = chain.mine(103, false, vec![tb.clone()]);
+	chain.set_explicit(&ba, true, 3);
+	chain.set_explicit(&bb, true, 3);
+	f.sync().await.unwrap();
+
+	// Both readers must enter ChainSource concurrently to pass the gate;
+	// an exclusive lock would serialize them and hit the gate timeout.
+	counted.set_gate(Some(Arc::new((std::sync::Mutex::new(0), std::sync::Condvar::new()))));
+	let ta_id = [ta.txid()];
+	let tb_id = tb.txid();
+	let (s_batch, s_one) = tokio::join!(f.statuses(&ta_id), f.status(&tb_id));
+	counted.set_gate(None);
+
+	assert_eq!(s_batch.unwrap()[&ta.txid()], Finality::Final { height: 1, block: ba, depth: 3 });
+	assert_eq!(s_one.unwrap(), Finality::Settled { height: 2, block: bb, depth: 0 });
+}
+
+#[tokio::test]
+async fn stored_legacy_certificate_reverts_when_node_reports_explicit() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let genesis = chain.tip().unwrap();
+	let counted = CountingSource::new(chain.clone());
+	let f = FinalityService::new(
+		db.store.clone(),
+		counted.clone() as Arc<dyn ChainSource>,
+		config(Certification::Required),
+	).await.unwrap();
+
+	let t = tx("formerly-legacy");
+	f.watch(t.txid(), "wallet").await.unwrap();
+	let b = chain.mine(100, true, vec![t.clone()]);
+	let tip = chain.mine(102, false, vec![]);
+	f.sync().await.unwrap();
+
+	// Initially a certified legacy block: Final with zero RPCs on status/statuses/block_final.
+	counted.reset();
+	assert_eq!(f.status(&t.txid()).await.unwrap(), Finality::Final { height: 1, block: b, depth: 2 });
+	assert_eq!(f.statuses(&[t.txid()]).await.unwrap()[&t.txid()], Finality::Final { height: 1, block: b, depth: 2 });
+	assert_eq!(f.block_final(&b.to_byte_array()).await.unwrap(), Some(true));
+	assert_eq!(counted.single_calls(), 0);
+	assert_eq!(counted.batch_calls(), 0);
+	assert_eq!(f.latest_final().await.unwrap(), Some((1, b)));
+
+	// The node restarts with a lowered explicit-finality activation height:
+	// `b` (stored with `certified = true`) now reports an unfinalized explicit proof.
+	chain.set_explicit(&b, false, 1);
+	chain.set_explicit(&tip, false, 1);
+	f.sync().await.unwrap();
+
+	assert_eq!(f.status(&t.txid()).await.unwrap(), Finality::Unsettled { height: 1, block: b });
+	assert_eq!(f.statuses(&[t.txid()]).await.unwrap()[&t.txid()], Finality::Unsettled { height: 1, block: b });
+	assert_eq!(f.block_final(&b.to_byte_array()).await.unwrap(), Some(false));
+	assert_eq!(f.latest_final().await.unwrap(), Some((0, genesis)));
+}
