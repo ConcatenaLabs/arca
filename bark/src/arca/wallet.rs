@@ -83,6 +83,27 @@ const ANCHOR_FLOOR_META: &str = "anchor_depth_floor";
 /// the last complete re-check (a JSON list), not looked at again while the
 /// chain only grows.
 const FINAL_ROUNDS: &str = "final_rounds";
+/// The finality mode at the last complete re-check (`"legacy"` or `"explicit"`,
+/// or empty when the last pass saw unsteady explicit finality).
+const TIP_FINALITY_MODE: &str = "tip_finality_mode";
+/// The reference explicit-final block and its reported `anchordepth` at the
+/// last complete re-check (`"<blockhash>:<anchordepth>"`, or empty when none
+/// was recorded).
+const TIP_FINAL_REF: &str = "tip_final_ref";
+
+fn parse_final_ref(s: &str) -> Option<(elements::BlockHash, u64)> {
+	let (hash, depth) = s.split_once(':')?;
+	let hash = elements::BlockHash::from_str(hash).ok()?;
+	let depth = depth.parse::<u64>().ok().filter(|&d| d >= 1)?;
+	Some((hash, depth))
+}
+
+fn format_final_ref(r: Option<(elements::BlockHash, u64)>) -> String {
+	match r {
+		Some((hash, depth)) => format!("{}:{}", hash, depth),
+		None => String::new(),
+	}
+}
 
 /// How many unused on-chain scripts past the last one in use the wallet looks at.
 const GAP: u32 = 20;
@@ -3464,15 +3485,20 @@ impl Wallet {
 	/// chain first: when another transaction now pays a batch output the
 	/// wallet's coin rests on, the checks run on that one, and a coin that
 	/// fails them on a base the chain holds goes into its exit at once. Run on
-	/// start and after any reorganisation. Explicit proofs can change at a
-	/// fixed tip, so every base is checked each time. On a legacy chain
-	/// that has only grown since the last re-check (the previous tip active,
-	/// the node's anchor status the same), a live coin is read again only when
-	/// an output it descends from no longer stands (one `gettxout` batch for
-	/// every coin) or its exit date is near; every other coin is read again
-	/// every time. Returns what changed, how many coins were read again
-	/// (`read_again`), and whether the tip the wallet last saw has been
-	/// reorganised away.
+	/// start and after any reorganisation. On a chain that has only grown since
+	/// the last complete re-check (the previous tip active, the node's anchor
+	/// status and finality mode unchanged, and on an explicit-finality chain
+	/// the tip healthy with a standing anchor path, operational chain, no
+	/// unresolved conflict, and the reference final block still final with
+	/// non-decreasing `anchordepth`), a live coin without a claim lapse is read
+	/// again only when an output it descends from no longer stands (one
+	/// `gettxout` batch for every coin) or its exit date is near; every other
+	/// coin is read again every time. After a rollback, a finality-mode change,
+	/// an unresolved conflict, a non-standing anchor, an unoperational chain,
+	/// no reference final block recorded, or a drop in the reference block's
+	/// `anchordepth`, every coin and round is read again. Returns what changed,
+	/// how many coins were read again (`read_again`), and whether the tip the
+	/// wallet last saw has been reorganised away.
 	pub fn recheck(&mut self) -> Result<Value, Error> {
 		self.recheck_scope(true)
 	}
@@ -3499,26 +3525,55 @@ impl Wallet {
 			_ => false,
 		};
 		let anchors = self.chain.anchor_word()?;
-		// On a legacy chain, since the last re-check the chain has only
-		// grown: no base left it, no final block stopped being final (its
-		// certificate stands and its anchor only gets deeper while the node's
-		// anchor status is as it was). A live coin can then change only by a
-		// spend of an output it descends from, or by its exit date coming; the
-		// others are read again in full. After a rollback, a changed anchor
-		// status or with no earlier re-check, every coin is.
+		let steady = self.chain.finality_steady(&tip.hash)?;
+		let (steady_ok, kept_ref) = self.finality_steady_since(steady)?;
+		let kept_ref = if !reorg { kept_ref } else { None };
+		// Capture the next pass's finality baseline before checking any coins
+		// or rounds so a mid-pass drop in `anchordepth` cannot be masked by a
+		// lower end-of-pass read.
+		let (next_mode, next_ref) = if all {
+			match steady {
+				super::chain::FinalitySteady::Legacy => ("legacy", None),
+				super::chain::FinalitySteady::Explicit => ("explicit", self.chain.latest_final_ref(&tip)?.or(kept_ref)),
+				super::chain::FinalitySteady::Unsteady => ("", None),
+			}
+		} else {
+			("", None)
+		};
+		// Since the last complete re-check, the chain has only grown: no base
+		// left it, the finality mode did not change, and no final block
+		// stopped being final (on a legacy chain, its certificate stands and
+		// its anchor only gets deeper while the node's anchor status is as it
+		// was; on an explicit-finality chain, the tip reports a standing
+		// anchor path, an operational chain, and no unresolved conflict, and
+		// the stored reference final block still reports a standing final
+		// proof with an `anchordepth` at least as deep as recorded). A live
+		// coin without a claim lapse can then change only by a spend of an
+		// output it descends from, or by its exit date coming; pending coins,
+		// claim-1 coins with a lapse, and rounds not yet final are still read
+		// in full. After a rollback, a mode change, an unresolved conflict, a
+		// changed anchor status, no reference final block recorded, a drop in
+		// reference `anchordepth`, or with no earlier complete re-check, every
+		// coin and round is read again.
 		let grown = last_h.is_some() && !reorg && self.store.meta("tip_anchors")?.as_deref() == Some(anchors.as_str())
-			&& !self.chain.explicit_finality(&tip.hash)?;
+			&& steady_ok;
 		let now_s = tip.median_time;
 		// Only the coins the checks below can concern (a spent coin's record is never read).
 		let coins = self.store.coins_in_states(Self::HOMEWARD)?;
 		let moved = if grown { self.coins_with_moved_roots(&coins.iter().filter(|c| c.state == "live").cloned().collect::<Vec<_>>())? } else { BTreeSet::new() };
-		let settled = |c: &CoinRow| grown && c.state == "live" && !moved.contains(&c.leaf_id)
-			&& (now_s as u64) + WalletPolicy::EXIT_DEADLINE as u64 + 600 < c.expiry as u64;
+		let skip: BTreeSet<String> = if grown {
+			coins.iter().filter(|c| c.state == "live" && !moved.contains(&c.leaf_id)
+				&& (now_s as u64) + WalletPolicy::EXIT_DEADLINE as u64 + 600 < c.expiry as u64
+				&& Self::record_of(c).is_ok_and(|r| r.lapse().is_none()))
+				.map(|c| c.leaf_id.clone()).collect()
+		} else {
+			BTreeSet::new()
+		};
 		// What the checks below read of each coin's rounds and boards, read
 		// ahead in a few requests where the node takes a batch.
 		let mut bases: Vec<Txid> = vec![];
 		for c in &coins {
-			if Self::homeward(&c.state) && !settled(c) {
+			if Self::homeward(&c.state) && !skip.contains(&c.leaf_id) {
 				bases.extend(c.bases.iter().filter_map(|t| Txid::from_str(t).ok()));
 			}
 		}
@@ -3536,7 +3591,6 @@ impl Wallet {
 			}
 		}
 		self.chain.read_ahead_of(&bases, &outpoints);
-		let skip: BTreeSet<String> = coins.iter().filter(|c| settled(c)).map(|c| c.leaf_id.clone()).collect();
 		let now = MedianTime::from_consensus(tip.median_time).map_err(|e| Error::Node(e.to_string()))?;
 		let before: BTreeMap<String, String> = self.store.coin_states()?;
 		// A step of an offline-refresh plan the wallet took up whose round can
@@ -3670,10 +3724,12 @@ impl Wallet {
 		// operator runs the participation again, and the wallet follows it.
 		// Where each such round is, read ahead together. A round found final
 		// at an earlier complete re-check stays final while the chain has
-		// only grown since (`grown`: no rollback, the node's anchor status the
-		// same), so it is not looked at again until one of those changes: a
-		// wallet that releases a participation at every trade holds hundreds
-		// of rounds, each one read of the node a re-check, once a block.
+		// only grown since (`grown`: no rollback, unchanged anchor status and
+		// finality mode, and on explicit finality a healthy tip and
+		// non-decreasing reference `anchordepth`), so it is not looked at
+		// again until one of those changes: a wallet that releases a
+		// participation at every trade holds hundreds of rounds, each one read
+		// of the node a re-check, once a block.
 		let known_final: BTreeSet<String> = if grown {
 			self.store.meta(FINAL_ROUNDS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
 		} else {
@@ -3708,9 +3764,6 @@ impl Wallet {
 				still_final.insert(r);
 			}
 		}
-		// Kept for the next complete re-check: only the rounds of
-		// participations still followed, so the list never outgrows them.
-		self.store.set_meta(FINAL_ROUNDS, &serde_json::to_string(&still_final).map_err(|e| Error::Store(e.to_string()))?)?;
 		lap("participations", &mut at);
 		// Each participation follows the one of its rounds that stands.
 		changes.extend(self.follow_standing_rounds()?);
@@ -3723,9 +3776,19 @@ impl Wallet {
 			changes.push(ch);
 		}
 		lap("lineages", &mut at);
-		self.store.set_meta("tip_height", &tip.height.to_string())?;
-		self.store.set_meta("tip_hash", &tip.hash.to_string())?;
-		self.store.set_meta("tip_anchors", &anchors)?;
+		// Kept atomically for the next complete re-check: only the rounds of
+		// participations still followed, together with the tip, anchor word,
+		// finality mode, and start-of-pass reference explicit-final block.
+		let final_rounds_json = serde_json::to_string(&still_final).map_err(|e| Error::Store(e.to_string()))?;
+		let next_ref_str = format_final_ref(next_ref);
+		self.store.atomically(|s| {
+			s.set_meta(FINAL_ROUNDS, &final_rounds_json)?;
+			s.set_meta("tip_height", &tip.height.to_string())?;
+			s.set_meta("tip_hash", &tip.hash.to_string())?;
+			s.set_meta("tip_anchors", &anchors)?;
+			s.set_meta(TIP_FINALITY_MODE, next_mode)?;
+			s.set_meta(TIP_FINAL_REF, &next_ref_str)
+		})?;
 		*self.rechecked_at.borrow_mut() = Some(tip.hash.to_string());
 		Ok(json!({"tip": {"height": tip.height, "hash": tip.hash.to_string()}, "reorganised": reorg, "changes": changes, "ms": ms,
 			"read_again": if grown { json!(coins.iter().filter(|c| matches!(c.state.as_str(), "pending" | "live")).count() - skip.len()) }
@@ -3733,14 +3796,6 @@ impl Wallet {
 			"rounds_final_skipped": skipped_final}))
 	}
 
-	/// Whether the chain's tip is the one the last complete re-check ran at,
-	/// so a command starting now needs only the lineage watch
-	/// ([`Self::recheck_lineages`]), not every coin's bases read again. A
-	/// rollback or any new block changes the tip, so a coin is never spent on
-	/// a base the chain gave up; a base that became final without a new block
-	/// (its certificate came) is seen at the next block or `sync`. Every
-	/// command otherwise pays a read of every coin's bases, which for a wallet
-	/// of a hundred coins is half a minute. -> the tip when it is, else `None`.
 	/// The part of the re-check that a spend in the mempool can call for,
 	/// run when the tip has not moved since the last complete one: every coin
 	/// the wallet holds against the chain and the mempool for anything of its
@@ -3765,10 +3820,55 @@ impl Wallet {
 		Ok(json!({"lineages_only": "the chain's tip is the one the last complete re-check ran at", "changes": changes}))
 	}
 
+	/// Whether finality has stayed steady since the last complete re-check
+	/// given the tip's current [`super::chain::FinalitySteady`]: both the
+	/// finality mode (`legacy` vs `explicit`) must match and, on an
+	/// explicit-finality chain, the stored reference final block must still
+	/// report a standing final proof with an `anchordepth` at least as deep as
+	/// recorded. When steady on an explicit chain, also returns the reference
+	/// block with its refreshed `anchordepth`.
+	fn finality_steady_since(&self, steady: super::chain::FinalitySteady) -> Result<(bool, Option<(elements::BlockHash, u64)>), Error> {
+		let prev_mode = self.store.meta(TIP_FINALITY_MODE)?;
+		match steady {
+			super::chain::FinalitySteady::Legacy => Ok((prev_mode.as_deref() == Some("legacy"), None)),
+			super::chain::FinalitySteady::Explicit => {
+				if prev_mode.as_deref() != Some("explicit") {
+					return Ok((false, None));
+				}
+				let Some((ref_hash, ref_depth)) = self.store.meta(TIP_FINAL_REF)?.as_deref().and_then(parse_final_ref) else {
+					return Ok((false, None));
+				};
+				match self.chain.final_ref_depth(&ref_hash)? {
+					Some(cur_depth) if cur_depth >= ref_depth => Ok((true, Some((ref_hash, cur_depth)))),
+					_ => Ok((false, None)),
+				}
+			},
+			super::chain::FinalitySteady::Unsteady => Ok((false, None)),
+		}
+	}
+
+	/// Whether the chain's tip is the one the last complete re-check ran at
+	/// and finality has stayed steady since (unchanged anchor word and
+	/// finality mode, and on an explicit-finality chain a healthy tip with
+	/// the reference final block still final at non-decreasing `anchordepth`),
+	/// so a command starting now needs only the lineage watch
+	/// ([`Self::recheck_lineages`]), not every coin's bases read again. A
+	/// rollback, any new block, a finality-mode transition, an unresolved
+	/// conflict, or a drop in reference `anchordepth` invalidates it, returning
+	/// `None`. Every command otherwise pays a read of every coin's bases, which
+	/// for a wallet of a hundred coins is half a minute.
 	pub(crate) fn tip_rechecked(&self) -> Result<Option<String>, Error> {
 		let Some(last) = self.rechecked_at.borrow().clone() else { return Ok(None) };
 		let tip = self.chain.tip()?;
-		Ok((tip.hash.to_string() == last).then_some(last))
+		if tip.hash.to_string() != last {
+			return Ok(None);
+		}
+		let anchors = self.chain.anchor_word()?;
+		if self.store.meta("tip_anchors")?.as_deref() != Some(anchors.as_str()) {
+			return Ok(None);
+		}
+		let steady = self.chain.finality_steady(&tip.hash)?;
+		Ok(self.finality_steady_since(steady)?.0.then_some(last))
 	}
 
 	/// The outputs on the chain coin `c` descends from (its batch outputs
@@ -5946,6 +6046,516 @@ mod tests {
 		assert_eq!(r["refused_participations"]["live_coins_named"], 2);
 		assert_eq!(r["before_items_ms"]["coin_lookups_by_an_older_library"], 3);
 		assert_eq!(v["store"]["live_coins"], 2);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// On an explicit-finality chain, a healthy growing chain skips settled
+	/// live coins and cached final rounds (even when the tip itself is not yet
+	/// final and while an acknowledged finality conflict stands), while
+	/// `claim-1` coins with a lapse still run lapse handling, and a drop in
+	/// the reference final block's `anchordepth`, an unresolved conflict, or a
+	/// legacy/explicit finality-mode transition invalidates both
+	/// `tip_rechecked` and the incremental `recheck` fast path.
+	#[test]
+	fn explicit_finality_recheck_skips_settled_coins_and_final_rounds_while_steady() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use std::sync::{Arc, Mutex};
+		use elements::hashes::{sha256, Hash as _};
+		use elements::BlockHash;
+		use arca_covenant::{ClockSchedule, ExplicitOutput, Lapse, LeafSpec, ReserveRule, Tree, TreeParams};
+
+		struct NodeState {
+			tip_height: u64,
+			tip_hash: BlockHash,
+			blocks: BTreeMap<u64, BlockHash>,
+			headers_hex: BTreeMap<String, String>,
+			headers_verbose: BTreeMap<String, Value>,
+			tx_blocks: BTreeMap<String, String>,
+			tx_hex: BTreeMap<String, String>,
+			unspent: BTreeSet<(String, u32)>,
+			rawtx_calls: u64,
+			drop_depth_on_rawtx: Option<(String, i64)>,
+		}
+
+		let make_hdr = |height: u32, anchor_h: u32, prev: BlockHash| -> elements::BlockHeader {
+			elements::BlockHeader {
+				version: 0x20000000,
+				prev_blockhash: prev,
+				merkle_root: elements::TxMerkleNode::all_zeros(),
+				time: 0,
+				height,
+				bitcoin_anchor: Some((anchor_h, BlockHash::from_byte_array([anchor_h as u8; 32]))),
+				pos_witness: None,
+				ext: elements::BlockExtData::Proof {
+					challenge: elements::Script::new(),
+					solution: elements::Script::new(),
+				},
+			}
+		};
+
+		let h100 = make_hdr(100, 50, BlockHash::all_zeros());
+		let hash100 = h100.block_hash();
+		let h101 = make_hdr(101, 51, hash100);
+		let hash101 = h101.block_hash();
+		let h102 = make_hdr(102, 52, hash101);
+		let hash102 = h102.block_hash();
+		let h103 = make_hdr(103, 53, hash102);
+		let hash103 = h103.block_hash();
+		let h104 = make_hdr(104, 54, hash103);
+		let hash104 = h104.block_hash();
+		let h105 = make_hdr(105, 55, hash104);
+		let hash105 = h105.block_hash();
+		let h106 = make_hdr(106, 56, hash105);
+		let hash106 = h106.block_hash();
+
+		let explicit_v = |h: u64, prev: Option<BlockHash>, posfinal: bool, anchordepth: i64| {
+			let mut v = json!({
+				"height": h, "confirmations": 1, "posfinal": posfinal, "anchordepth": anchordepth,
+				"anchorstatus": "standing", "unresolvedconflict": false, "finalityconflict": false,
+				"chain_operational": true, "mediantime": 1_700_000_000u64 + h * 60
+			});
+			if let Some(p) = prev {
+				v["previousblockhash"] = json!(p.to_string());
+			}
+			v
+		};
+		let legacy_v = |h: u64, prev: Option<BlockHash>| {
+			let mut v = json!({
+				"height": h, "confirmations": 1, "poscertified": true,
+				"mediantime": 1_700_000_000u64 + h * 60
+			});
+			if let Some(p) = prev {
+				v["previousblockhash"] = json!(p.to_string());
+			}
+			v
+		};
+
+		let dir = bare_wallet("explicit-recheck");
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		let url = format!("http://{}/", addr);
+		{
+			let store = Store::open(&dir.join(DB_FILE)).unwrap();
+			store.set_meta("node_url", &url).unwrap();
+		}
+		let mut w = Wallet::open(&dir).unwrap();
+
+		let op = key(9).x_only_public_key().0;
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let delay = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+		let expiry = 1_700_000_000u32 + 30 * 86_400;
+		let build_leaf_coin = |nonce_byte: u8, claim: Option<Lapse>| -> (CoinRow, Transaction) {
+			let owner_nonce = [nonce_byte; 32];
+			let owner = w.keys.leaf(&owner_nonce).unwrap().x_only_public_key().0;
+			let preimage = [nonce_byte.wrapping_add(1); 32];
+			let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+			let template = if claim.is_some() { Template::Claim1 } else { Template::Vtxo1 };
+			let spec = LeafSpec {
+				template, owner, value: 100_000, owner_nonce, operator_nonce: [nonce_byte.wrapping_add(2); 32],
+				exit_delay: delay, unlock_hash, htlc: None, order: None, landing: None, channel: None, claim,
+			};
+			let issuance_in = elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([nonce_byte; 32]), 0),
+				asset_issuance: elements::AssetIssuance {
+					asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+					asset_entropy: [nonce_byte.wrapping_add(33); 32],
+					amount: elements::confidential::Value::Explicit(1),
+					inflation_keys: elements::confidential::Value::Null,
+					..Default::default()
+				},
+				..Default::default()
+			};
+			let token = issuance_in.issuance_ids().0;
+			let schedule = ClockSchedule::new(token, op, delay, vec![MedianTime::from_consensus(expiry).unwrap()]).unwrap();
+			let tree = Tree::build(TreeParams {
+				asset, chain: w.genesis, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+				radix: 4, reserve: ReserveRule::Fixed { node: 1_000, entry: 1_000 }, min_leaf: 1_000,
+			}, &[spec]).unwrap();
+			let tx = Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO, input: vec![issuance_in],
+				output: vec![tree.batch_output().txout(), ExplicitOutput::new(token, 1, schedule.clock0_script_pubkey()).txout()],
+			};
+			let record = tree.record(0);
+			let branch = record.branch().unwrap();
+			let time = MedianTime::from_consensus(1_700_000_000 - 3_600).unwrap();
+			let auths = branch.nodes.iter()
+				.map(|n| (sign(&w.keys.leaf(&owner_nonce).unwrap(), &n.unroll_authorisation(time).digest), time))
+				.collect();
+			let row = CoinRow {
+				leaf_id: branch.leaf_id().to_string(), owner_nonce, kind: "batch".into(), asset: asset.to_string(),
+				value: 100_000, record: CoinRecord::Leaf { record, preimage, auths }.to_bytes().unwrap(),
+				salt: branch.leaf.salt, state: "live".into(), note: String::new(), expiry,
+				bases: vec![tx.txid().to_string()], spent_by: None,
+			};
+			(row, tx)
+		};
+
+		let (normal_coin, normal_tx) = build_leaf_coin(0x11, None);
+		let normal_txid = normal_tx.txid().to_string();
+		let claim_deadline = MedianTime::from_consensus(1_700_000_000 + 102 * 60).unwrap();
+		let (claim_coin, claim_tx) = build_leaf_coin(0x22, Some(Lapse {
+			deadline: claim_deadline, allowance: 1_000,
+			return_script: Script::new_v0_wpkh(&elements::WPubkeyHash::all_zeros()), vest: None,
+		}));
+		let claim_txid = claim_tx.txid().to_string();
+
+		let part_round_tx = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![],
+		};
+		let part_round_txid = part_round_tx.txid().to_string();
+
+		w.store.put_tx(&normal_txid, &elements::encode::serialize(&normal_tx), "base").unwrap();
+		w.store.put_nonce(&normal_coin.owner_nonce, &w.keys.leaf(&normal_coin.owner_nonce).unwrap().x_only_public_key().0.serialize(), "receive").unwrap();
+		w.store.put_coin(&normal_coin).unwrap();
+		w.store.put_tx(&part_round_txid, &elements::encode::serialize(&part_round_tx), "round").unwrap();
+		w.store.put_participation("p-final", "{}", "[]", "[]").unwrap();
+		w.store.set_participation("p-final", "released", None, Some(&part_round_txid)).unwrap();
+
+		let mut blocks = BTreeMap::new();
+		blocks.insert(100, hash100);
+		let mut headers_hex = BTreeMap::new();
+		for hdr in [&h100, &h101, &h102, &h103, &h104, &h105, &h106] {
+			headers_hex.insert(hdr.block_hash().to_string(), hex(&elements::encode::serialize(hdr)));
+		}
+		let mut headers_verbose = BTreeMap::new();
+		headers_verbose.insert(hash100.to_string(), explicit_v(100, None, true, 3));
+		let mut tx_blocks = BTreeMap::new();
+		tx_blocks.insert(normal_txid.clone(), hash100.to_string());
+		tx_blocks.insert(claim_txid.clone(), hash100.to_string());
+		tx_blocks.insert(part_round_txid.clone(), hash100.to_string());
+		let mut tx_hex = BTreeMap::new();
+		tx_hex.insert(normal_txid.clone(), hex(&elements::encode::serialize(&normal_tx)));
+		tx_hex.insert(claim_txid.clone(), hex(&elements::encode::serialize(&claim_tx)));
+		tx_hex.insert(part_round_txid.clone(), hex(&elements::encode::serialize(&part_round_tx)));
+		let mut unspent = BTreeSet::new();
+		unspent.insert((normal_txid.clone(), 0));
+		unspent.insert((claim_txid.clone(), 0));
+
+		let state = Arc::new(Mutex::new(NodeState {
+			tip_height: 100, tip_hash: hash100, blocks, headers_hex, headers_verbose,
+			tx_blocks, tx_hex, unspent, rawtx_calls: 0, drop_depth_on_rawtx: None,
+		}));
+		let stop = Arc::new(AtomicBool::new(false));
+		let st_srv = state.clone();
+		let stop_srv = stop.clone();
+		let server = std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				if stop_srv.load(Ordering::Relaxed) {
+					break;
+				}
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() { continue; }
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let answer = |call: &Value| -> Value {
+					let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+					let mut s = st_srv.lock().unwrap();
+					let result = match method {
+						"getblockchaininfo" => json!({
+							"chain": "test", "blocks": s.tip_height, "headers": s.tip_height,
+							"bestblockhash": s.tip_hash.to_string(), "mediantime": 1_700_000_000u64 + s.tip_height * 60,
+							"initialblockdownload": false
+						}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getrawmempool" => json!([]),
+						"getblockhash" => {
+							let h = call["params"][0].as_u64().unwrap_or(0);
+							match s.blocks.get(&h) {
+								Some(bh) => json!(bh.to_string()),
+								None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
+							}
+						},
+						"getblockheader" => {
+							let hash = call["params"][0].as_str().unwrap_or("").to_string();
+							let verbose = call["params"][1] == json!(true);
+							if verbose {
+								match s.headers_verbose.get(&hash) {
+									Some(v) => v.clone(),
+									None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+								}
+							} else {
+								match s.headers_hex.get(&hash) {
+									Some(h) => json!(h),
+									None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+								}
+							}
+						},
+						"getrawtransaction" => {
+							s.rawtx_calls += 1;
+							if let Some((ref_h, new_depth)) = s.drop_depth_on_rawtx.take() {
+								if let Some(v) = s.headers_verbose.get_mut(&ref_h) {
+									v["anchordepth"] = json!(new_depth);
+								}
+								crate::arca::chain::gap();
+							}
+							let txid = call["params"][0].as_str().unwrap_or("");
+							let verbose = call["params"].as_array().is_some_and(|p| p.len() > 1 && p[1] == json!(true));
+							if verbose {
+								match s.tx_blocks.get(txid) {
+									Some(bh) => json!({"txid": txid, "blockhash": bh, "confirmations": 1}),
+									None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+								}
+							} else {
+								match s.tx_hex.get(txid) {
+									Some(h) => json!(h),
+									None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+								}
+							}
+						},
+						"gettxout" => {
+							let txid = call["params"][0].as_str().unwrap_or("").to_string();
+							let vout = call["params"][1].as_u64().unwrap_or(u64::MAX) as u32;
+							if s.unspent.contains(&(txid, vout)) {
+								json!({"bestblock": s.tip_hash.to_string(), "confirmations": 1, "value": 0.001})
+							} else {
+								Value::Null
+							}
+						},
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+					};
+					json!({"id": id, "result": result, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(|c| answer(c)).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		// 1. First complete recheck on explicit chain: reads coin and round in full,
+		// records TIP_FINALITY_MODE and TIP_FINAL_REF atomically with FINAL_ROUNDS.
+		w.chain.new_command();
+		let r1 = w.recheck().unwrap();
+		assert_eq!(r1["read_again"], json!("all"));
+		assert_eq!(r1["rounds_final_skipped"], 0);
+		assert!(state.lock().unwrap().rawtx_calls >= 2);
+		assert_eq!(w.store.coin(&normal_coin.leaf_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.meta(TIP_FINALITY_MODE).unwrap().as_deref(), Some("explicit"));
+		assert_eq!(w.store.meta(TIP_FINAL_REF).unwrap().as_deref(), Some(format!("{}:3", hash100).as_str()));
+		assert!(w.tip_rechecked().unwrap().is_some());
+
+		// 2. Chain grows to unfinalized block 101 (while tip - 1 = block 100 is final,
+		// and with an acknowledged finality conflict standing): skips settled live coin
+		// and final round with zero getrawtransaction calls.
+		{
+			let mut s = state.lock().unwrap();
+			s.tip_height = 101;
+			s.tip_hash = hash101;
+			s.blocks.insert(101, hash101);
+			let mut v101 = explicit_v(101, Some(hash100), false, 0);
+			v101["finalityconflict"] = json!(true);
+			s.headers_verbose.insert(hash101.to_string(), v101);
+			let mut v100 = explicit_v(100, None, true, 4);
+			v100["finalityconflict"] = json!(true);
+			s.headers_verbose.insert(hash100.to_string(), v100);
+			s.rawtx_calls = 0;
+		}
+		w.chain.new_command();
+		let r2 = w.recheck().unwrap();
+		assert_eq!(r2["read_again"], 0);
+		assert_eq!(r2["rounds_final_skipped"], 1);
+		assert_eq!(state.lock().unwrap().rawtx_calls, 0, "settled coin and final round skipped without getrawtransaction");
+		assert_eq!(w.store.meta(TIP_FINAL_REF).unwrap().as_deref(), Some(format!("{}:4", hash100).as_str()));
+		assert!(w.tip_rechecked().unwrap().is_some());
+
+		// 3. A live claim-1 coin with a lapse is never skipped on a growing chain:
+		// at block 102 (median time == claim_deadline), it transitions to "lapsed"
+		// while the normal settled coin and final round stay skipped.
+		w.store.put_tx(&claim_txid, &elements::encode::serialize(&claim_tx), "base").unwrap();
+		w.store.put_nonce(&claim_coin.owner_nonce, &w.keys.leaf(&claim_coin.owner_nonce).unwrap().x_only_public_key().0.serialize(), "receive").unwrap();
+		w.store.put_coin(&claim_coin).unwrap();
+		{
+			let mut s = state.lock().unwrap();
+			s.tip_height = 102;
+			s.tip_hash = hash102;
+			s.blocks.insert(102, hash102);
+			s.headers_verbose.insert(hash101.to_string(), explicit_v(101, Some(hash100), true, 4));
+			s.headers_verbose.insert(hash102.to_string(), explicit_v(102, Some(hash101), false, 0));
+			s.rawtx_calls = 0;
+		}
+		w.chain.new_command();
+		let r3 = w.recheck().unwrap();
+		assert_eq!(r3["read_again"], 1, "only the claim-1 coin with a lapse is read again");
+		assert_eq!(r3["rounds_final_skipped"], 1);
+		assert_eq!(w.store.coin(&claim_coin.leaf_id).unwrap().unwrap().state, "lapsed");
+		assert_eq!(w.store.coin(&normal_coin.leaf_id).unwrap().unwrap().state, "live");
+		assert_eq!(w.store.meta(TIP_FINAL_REF).unwrap().as_deref(), Some(format!("{}:4", hash101).as_str()));
+		assert!(w.tip_rechecked().unwrap().is_some());
+
+		// 4. anchordepth drop on the reference final block (block 101: 4 -> 2) at the
+		// SAME fixed tip invalidates tip_rechecked and forces a full recheck.
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.get_mut(&hash101.to_string()).unwrap()["anchordepth"] = json!(2);
+		}
+		w.chain.new_command();
+		assert!(w.tip_rechecked().unwrap().is_none(), "anchordepth drop invalidates fixed-tip fast path");
+		let r4 = w.recheck().unwrap();
+		assert_eq!(r4["read_again"], json!("all"));
+		assert_eq!(r4["rounds_final_skipped"], 0);
+		assert_eq!(w.store.meta(TIP_FINAL_REF).unwrap().as_deref(), Some(format!("{}:2", hash101).as_str()));
+		assert!(w.tip_rechecked().unwrap().is_some(), "after full recheck at depth 2, fast path resumes");
+
+		// 5. Unresolved conflict arises at the SAME fixed tip: invalidates tip_rechecked
+		// and forces a full recheck; clearing it requires one full recheck before resuming.
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.get_mut(&hash102.to_string()).unwrap()["unresolvedconflict"] = json!(true);
+			s.headers_verbose.get_mut(&hash102.to_string()).unwrap()["finalityconflict"] = json!(true);
+		}
+		w.chain.new_command();
+		assert!(w.tip_rechecked().unwrap().is_none(), "unresolved conflict invalidates fixed-tip fast path");
+		let r5 = w.recheck().unwrap();
+		assert_eq!(r5["read_again"], json!("all"));
+		assert_eq!(r5["rounds_final_skipped"], 0);
+		assert_eq!(w.store.meta(TIP_FINALITY_MODE).unwrap().as_deref(), Some(""));
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.insert(hash102.to_string(), explicit_v(102, Some(hash101), true, 2));
+		}
+		w.chain.new_command();
+		let r5b = w.recheck().unwrap();
+		assert_eq!(r5b["read_again"], json!("all"), "first pass after unsteady state runs in full");
+		assert_eq!(w.store.meta(TIP_FINALITY_MODE).unwrap().as_deref(), Some("explicit"));
+		assert!(w.tip_rechecked().unwrap().is_some());
+
+		// 6. Explicit -> Legacy transition invalidates tip_rechecked and forces a full
+		// recheck, then a growing legacy chain takes the incremental fast path.
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.insert(hash102.to_string(), legacy_v(102, Some(hash101)));
+		}
+		w.chain.new_command();
+		assert!(w.tip_rechecked().unwrap().is_none(), "explicit -> legacy mode change invalidates tip_rechecked");
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.insert(hash102.to_string(), explicit_v(102, Some(hash101), true, 2));
+			s.tip_height = 103;
+			s.tip_hash = hash103;
+			s.blocks.insert(103, hash103);
+			s.headers_verbose.insert(hash103.to_string(), legacy_v(103, Some(hash102)));
+		}
+		w.chain.new_command();
+		let r6 = w.recheck().unwrap();
+		assert_eq!(r6["read_again"], json!("all"), "explicit -> legacy transition runs in full");
+		assert_eq!(r6["rounds_final_skipped"], 0);
+		assert_eq!(w.store.meta(TIP_FINALITY_MODE).unwrap().as_deref(), Some("legacy"));
+		assert_eq!(w.store.meta(TIP_FINAL_REF).unwrap().as_deref(), Some(""));
+		assert!(w.tip_rechecked().unwrap().is_some());
+		{
+			let mut s = state.lock().unwrap();
+			s.tip_height = 104;
+			s.tip_hash = hash104;
+			s.blocks.insert(104, hash104);
+			s.headers_verbose.insert(hash104.to_string(), legacy_v(104, Some(hash103)));
+			s.rawtx_calls = 0;
+		}
+		w.chain.new_command();
+		let r6b = w.recheck().unwrap();
+		assert_eq!(r6b["read_again"], 0);
+		assert_eq!(r6b["rounds_final_skipped"], 1);
+		assert_eq!(state.lock().unwrap().rawtx_calls, 0);
+
+		// 7. Legacy -> Explicit transition invalidates tip_rechecked and forces a full
+		// recheck, then a growing explicit chain takes the incremental fast path again.
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.insert(hash104.to_string(), explicit_v(104, Some(hash103), true, 3));
+		}
+		w.chain.drop_view();
+		w.chain.new_command();
+		assert!(w.tip_rechecked().unwrap().is_none(), "legacy -> explicit mode change invalidates tip_rechecked");
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.insert(hash104.to_string(), legacy_v(104, Some(hash103)));
+			s.tip_height = 105;
+			s.tip_hash = hash105;
+			s.blocks.insert(105, hash105);
+			s.headers_verbose.insert(hash105.to_string(), explicit_v(105, Some(hash104), true, 3));
+		}
+		w.chain.new_command();
+		let r7 = w.recheck().unwrap();
+		assert_eq!(r7["read_again"], json!("all"), "legacy -> explicit transition runs in full");
+		assert_eq!(r7["rounds_final_skipped"], 0);
+		assert_eq!(w.store.meta(TIP_FINALITY_MODE).unwrap().as_deref(), Some("explicit"));
+		assert_eq!(w.store.meta(TIP_FINAL_REF).unwrap().as_deref(), Some(format!("{}:3", hash105).as_str()));
+		{
+			let mut s = state.lock().unwrap();
+			s.tip_height = 106;
+			s.tip_hash = hash106;
+			s.blocks.insert(106, hash106);
+			s.headers_verbose.insert(hash106.to_string(), explicit_v(106, Some(hash105), false, 0));
+			s.rawtx_calls = 0;
+		}
+		w.chain.new_command();
+		let r7b = w.recheck().unwrap();
+		assert_eq!(r7b["read_again"], 0);
+		assert_eq!(r7b["rounds_final_skipped"], 1);
+		assert_eq!(state.lock().unwrap().rawtx_calls, 0);
+
+		// 8. Empty TIP_FINAL_REF on an explicit chain forces a full recheck and
+		// invalidates tip_rechecked; orphaned reference block (confirmations: -1)
+		// also invalidates tip_rechecked and forces a full recheck.
+		w.store.set_meta(TIP_FINAL_REF, "").unwrap();
+		w.chain.new_command();
+		assert!(w.tip_rechecked().unwrap().is_none(), "empty TIP_FINAL_REF invalidates fixed-tip fast path");
+		let r8a = w.recheck().unwrap();
+		assert_eq!(r8a["read_again"], json!("all"));
+		assert_eq!(r8a["rounds_final_skipped"], 0);
+		assert_eq!(w.store.meta(TIP_FINAL_REF).unwrap().as_deref(), Some(format!("{}:3", hash105).as_str()));
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.get_mut(&hash105.to_string()).unwrap()["confirmations"] = json!(-1);
+		}
+		w.chain.new_command();
+		assert!(w.tip_rechecked().unwrap().is_none(), "orphaned reference block invalidates fixed-tip fast path");
+		let r8b = w.recheck().unwrap();
+		assert_eq!(r8b["read_again"], json!("all"));
+		assert_eq!(r8b["rounds_final_skipped"], 0);
+		// Restore hash105 confirmations so step 9 starts from a healthy explicit baseline.
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.get_mut(&hash105.to_string()).unwrap()["confirmations"] = json!(2);
+		}
+
+		// 9. Mid-pass anchordepth drop: start-of-pass reference depth (3) is saved
+		// even when anchordepth drops to 1 during getrawtransaction, so the next
+		// pass detects the drop (tip_rechecked() is None and read_again == "all").
+		w.store.set_meta(TIP_FINAL_REF, "").unwrap();
+		{
+			let mut s = state.lock().unwrap();
+			s.headers_verbose.get_mut(&hash105.to_string()).unwrap()["anchordepth"] = json!(3);
+			s.drop_depth_on_rawtx = Some((hash105.to_string(), 1));
+		}
+		w.chain.drop_view();
+		w.chain.new_command();
+		let r9a = w.recheck().unwrap();
+		assert_eq!(r9a["read_again"], json!("all"));
+		assert!(state.lock().unwrap().drop_depth_on_rawtx.is_none(), "mid-pass drop fired during getrawtransaction");
+		assert_eq!(w.store.meta(TIP_FINAL_REF).unwrap().as_deref(), Some(format!("{}:3", hash105).as_str()),
+			"start-of-pass depth baseline must be persisted despite mid-pass drop");
+		w.chain.new_command();
+		assert!(w.tip_rechecked().unwrap().is_none(), "mid-pass anchordepth drop invalidates next tip_rechecked");
+		let r9b = w.recheck().unwrap();
+		assert_eq!(r9b["read_again"], json!("all"));
+		assert_eq!(r9b["rounds_final_skipped"], 0);
+		assert_eq!(w.store.meta(TIP_FINAL_REF).unwrap().as_deref(), Some(format!("{}:1", hash105).as_str()));
+
+		stop.store(true, Ordering::Relaxed);
+		let _ = std::net::TcpStream::connect(addr);
+		let _ = server.join();
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
