@@ -2583,12 +2583,24 @@ the latest: the wallet's latest note takes the rest from the operator's side.
 The wallet follows the coin through whatever was published on it, by whom
 and with or without an annex on its witness, by the leaf each spend ran; a
 spend it cannot read as one of the coin's leaves stops the exit with the
-transaction named, and never marks the coin spent. Another store of the
-wallet's keys may take its side home first, claiming the credit and sweeping
-what the settle and the claim pay the owner's key: once no claim is left to
-make with the note this store holds and each of those outputs is spent in a
-block, the exit ends `exited`, the spends named (`swept_by`). A channel with
-no state past its opening counts as read whole once read.
+transaction named, and never marks the coin spent. The credit and the
+owner's outputs are read only at the outputs the covenant fixes (the settle's
+first two, each claim's own index and its rest at the next): outputs anyone
+adds beside them, to the same scripts or in another asset, are neither
+claimed, nor swept, nor waited for. Another store of the wallet's keys may
+take its side home first, claiming the credit and sweeping what the settle
+and the claim pay the owner's key: once no claim is left to make with the
+note this store holds and each of those outputs is spent in a block, the
+exit ends `exited`, the spends of another store named (`swept_by`); a sweep
+of the wallet's own in a block ends nothing while another's is in the
+mempool alone. Credit the note still claimed that the operator took past
+its credit window is named (`credit_lost`) once that spend is final, and
+never said as swept home; while it is not final the exit waits, as its
+undoing leaves the claim to make. A channel whose settle paid the owner's
+key nothing ends `lost` so. A channel with no state past its opening counts
+as read whole once read; a read answered with a later latest alone, its
+list of states left out or empty, does not, and the next goes on from where
+it began.
 
 Credit not folded has a deadline that a balance does not. Once any state of
 the channel is settled on the chain, by whoever published it, the operator
@@ -2802,7 +2814,7 @@ the leaf claimed with the preimage once held), takes on the chain every coin who
 | `channel code [--address ADDR]` | A channel code: the wallet's channels that can be paid now, one for each asset, and `ADDR` for a payment on the chain instead, for a payer's `send` (see Channel leaves). Refused while the wallet holds none |
 | `channel pay LEAF TO AMOUNT` | Pays `AMOUNT` from the channel `LEAF` into the operator's channel `TO`, in the same asset: the next state signed, every credit not folded folded in it, and the answer the operator's signature and the receiver's note (`receipt`). Refused beyond the wallet's side, beyond what the receiver's operator side can take, or into the channel itself |
 | `channel fold LEAF` | Folds every credit the channel was paid into its balance |
-| `channel exit LEAF [--fee-asset A]` | Closes the channel on the chain, one step a run (see Channel leaves); `exited` once the wallet's side is swept home |
+| `channel exit LEAF [--fee-asset A]` | Closes the channel on the chain, one step a run (see Channel leaves); `exited` once the wallet's side is swept home, `lost` where nothing came to its key and the operator took its credit |
 | `speed-up TXID [--fee-asset A] [--rate R] [--max-fee N]` | Speeds up a transaction of the wallet's waiting in the mempool by a child that pays for it (see Speeding up what waits on the chain): what it spends, its fee, a second input if one paid, the child it replaced |
 | `refresh-received [--max-fee-ppm N] [--leaf LEAF…]` | Gives up every coin received out of round (with `--leaf`, the received coins named alone) in the next round for a leaf of its own (see Refreshing what it receives): the participations, and each coin left as it is with why |
 | `exit LEAF [--fee-asset A] [--quote \| --shown FEES]` | With `--quote`, only says what this run would broadcast (each transaction's size, fee and what pays it, their fees by asset as `unroll`) and the claim's fee at the floor now, broadcasting and writing nothing (for an exit whose claim is out, `state: claimed` with the claim and nothing to pay); with `--shown` (that answer's `unroll`, as JSON) the path is broadcast only on those very fees, nothing broadcast when they changed. Otherwise: takes a coin on-chain from its record alone, without the server, paying what its own reserves cannot with a fee coin in the asset named or, when none is, one the wallet chooses (see Fees), whether it is live, waiting, held for a swap, given to a participation, under a forfeit whose preimage the wallet does not hold, in a transfer the server never answered, or the `htlc-1` leaf of a payment over Lightning the operator has not decided: the unroll and entry of each batch leaf (for a leaf of an accumulator batch, its exit from the batch output where the last exit or release left it, followed from the round through each one's witness, then its entry), a board's conversion, each checkpoint and reassignment; then, once the exit delay has run, the claim to one on-chain address of the wallet's (for a landing leaf, its landing key, the only output its exit can pay; for an `htlc-1` leaf, its refund, which the chain takes once the leaf's timeout has passed too). Each run starts from where the chain holds the coin's path now (whichever round pays its batch output, whatever step someone else published), goes as far as the chain allows, and remembers the fee asset; run it again, or `sync`, to go on. The coin is `exited` once its claim is final; until then the wallet follows the claim, and builds it again should it leave the chain. A coin whose path another spend the operator co-signed has cut (a coin it rests on paid twice) is refused, naming that coin and the transaction that took it |

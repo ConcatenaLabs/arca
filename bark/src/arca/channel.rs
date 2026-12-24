@@ -339,7 +339,10 @@ fn read_channel(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey,
 		if let Some(n) = low.map(|n| n.max(after.unwrap_or(0).saturating_add(1))) {
 			lowest = Some(lowest.map_or(n, |l| l.min(n)));
 		}
-		paged |= page["states"].is_array() || page["states_next"].is_string();
+		// Paged only where it served states, or names a page after this one:
+		// an empty list, or none, is what an operator that serves its latest
+		// alone answers as well, and says nothing of the states before it.
+		paged |= page["states"].as_array().is_some_and(|a| !a.is_empty()) || page["states_next"].is_string();
 		pages += 1;
 		// The next page, while the operator names one past this one.
 		match page["states_next"].as_str().and_then(|n| n.parse::<u64>().ok()) {
@@ -349,30 +352,84 @@ fn read_channel(k: &mut Kept, policy: &ChannelPolicy, operator: &XOnlyPublicKey,
 			None => break (page, StatesRead::Whole),
 		}
 	};
-	// A channel with no state both sides signed, read from the first: an
-	// operator that pages leaves its empty list of states out, as one that
-	// serves its latest alone does, and there is no state to read either way.
-	let unsigned = from == 0 && k.states.is_empty() && state_of(&v["state"]).is_ok_and(|s| s.number == 0);
+	// No state past where the read began, served or kept: the operator's
+	// latest is at or below it (the opening, for a channel no state of which
+	// both sides signed, read from the first), and so is every state the
+	// wallet keeps. An operator that pages leaves its empty list of states
+	// out, as one that serves its latest alone does, and there is no state
+	// to read either way.
+	let no_new = state_of(&v["state"]).is_ok_and(|s| s.number <= from) && k.states.last().is_none_or(|s| s.0.number <= from);
 	match end {
-		// Every state from the first read, none refused; or none to read.
-		StatesRead::Whole if (paged || unsigned) && lowest.is_none() => {
+		// Every state from where the read began read, none refused; or none
+		// to read.
+		StatesRead::Whole if (paged || no_new) && lowest.is_none() => {
 			k.backfilled = true;
 			k.cursor = None;
 		},
-		// An operator that serves its latest alone: nothing to go on from.
-		// Read from the first, it serves a state past the opening without
-		// the states before it, so the channel is not read whole, whatever
-		// a read before found.
-		StatesRead::Whole if lowest.is_none() => {
-			if from == 0 {
-				k.backfilled = false;
-			}
-		},
+		// Its latest past where the read began, and none of the states before
+		// it (an operator that serves its latest alone, or one that leaves the
+		// list out or empty): the channel is not read whole, whatever a read
+		// before found, and the next read goes on from where this one began,
+		// never past a state it was not served.
+		StatesRead::Whole if lowest.is_none() => k.go_on(from, from, None),
 		StatesRead::Whole => k.go_on(from, after.unwrap_or(0).max(k.states.last().map_or(0, |s| s.0.number)), lowest),
 		StatesRead::CutAt(n) => k.go_on(from, n, lowest),
 		StatesRead::Stuck => k.go_on(from, after.unwrap_or(0), lowest),
 	}
 	Ok((v, rejected))
+}
+
+/// What the settle of a channel and each claim of its credit in a block paid
+/// the owner's key, and where the credit stands ([`Wallet::credit_trail`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CreditTrail {
+	/// The outputs paid to `OP_1 <A>`: the settle's at 0, when the owner's
+	/// balance is not zero, and each claim's at its own index.
+	pub(crate) owner: Vec<OutPoint>,
+	pub(crate) end: CreditEnd,
+}
+
+/// Where the credit of a settled channel stands ([`CreditTrail`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CreditEnd {
+	/// The settle paid the operator nothing: there is no credit output.
+	None,
+	/// Claimed whole: the last claim left no rest.
+	Claimed,
+	/// Unspent at `at`, holding `value`.
+	Open { at: OutPoint, value: u64 },
+	/// The output `at`, holding `value`, spent by `by` in the mempool alone,
+	/// or by a transaction not found yet.
+	Pending { at: OutPoint, value: u64, by: Option<elements::Txid> },
+	/// The output `at`, holding `value`, taken by the operator past its
+	/// window (`provider`) by `by`, in a block: final once `fin`.
+	Taken { at: OutPoint, value: u64, by: elements::Txid, fin: bool },
+}
+
+/// Whether the wallet's side of a settled channel is home
+/// ([`Wallet::side_swept`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Side {
+	/// Not yet, for the reason given.
+	Waiting(String),
+	Home(Swept),
+}
+
+/// How the wallet's side of a settled channel came home ([`Side::Home`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Swept {
+	/// The transactions, each in a block, that spent what the settle and each
+	/// claim of its credit paid the owner's key, in order; none when nothing
+	/// was paid to it.
+	pub(crate) by: Vec<elements::Txid>,
+	/// What the note the store holds still claimed of the credit when the
+	/// operator took it past its window, and the spend that took it, final.
+	pub(crate) lost: Option<(u64, elements::Txid)>,
+}
+
+/// Who spent an output found spent in no block ([`CreditEnd::Pending`]).
+fn pending_by(by: Option<elements::Txid>) -> String {
+	by.map_or_else(|| "a transaction the wallet cannot find yet".to_string(), |t| format!("{}, in the mempool alone", t))
 }
 
 impl Wallet {
@@ -689,7 +746,10 @@ impl Wallet {
 	/// when the operator served them a page at a time and none was refused,
 	/// or served none past the opening);
 	/// every read after asks only for the states past the latest the wallet
-	/// keeps, and one it keeps already is not checked again. A read cut
+	/// keeps, and one it keeps already is not checked again. One answered
+	/// with a latest past that and no state before it (the list left out or
+	/// empty) takes the latest and is not read whole: the next goes on from
+	/// where it began, so no state between is passed over. A read cut
 	/// short (the operator's bound on reads, the link) keeps what it took and
 	/// goes on from where it stopped at the next; one that finds a state that
 	/// does not check goes on from just before that state at the next, so a
@@ -861,11 +921,18 @@ impl Wallet {
 	/// collaborative path ends the exit only once it is final: one in the
 	/// mempool may be replaced, and one in a block not final may be undone.
 	///
-	/// Another store of the wallet's keys may have taken its side home first,
-	/// claiming a credit and sweeping the owner's outputs with a spend this
-	/// store did not make: once no claim is left to make with the note this
-	/// store holds and every output paid to the owner's key is spent in a
-	/// block, the exit ends as well ([`Self::side_swept`]).
+	/// The credit and the owner's outputs are read only where the covenant
+	/// puts them ([`Self::credit_trail`]): outputs anyone adds beside them, to
+	/// the same scripts or in another asset, are neither claimed, nor swept,
+	/// nor waited for. The exit ends once no claim is left to make with the
+	/// note this store holds and every output the settle and each claim paid
+	/// the owner's key is spent in a block ([`Self::side_swept`]), by this
+	/// store's sweep or by another store of the wallet's keys, which may have
+	/// claimed a credit and swept with spends this store did not make. Credit
+	/// the note claimed that the operator took past its window, by a spend
+	/// that is final, is said as lost (the coin `lost` when nothing was paid
+	/// to the owner's key); while that spend is not final, the exit waits, as
+	/// its undoing leaves the claim to make.
 	pub fn channel_exit(&mut self, leaf_id: &str, fee_asset: Option<AssetId>) -> Result<Value, Error> {
 		let (row, policy, asset) = self.channel_coin(leaf_id)?;
 		let key = self.coin_key(&row.owner_nonce)?;
@@ -876,7 +943,7 @@ impl Wallet {
 		let latest = k.latest(&policy);
 		let record = Self::record_of(&row)?;
 		let now = self.now()?;
-		let prior: Value = match self.store.exit(leaf_id)? {
+		let mut prior: Value = match self.store.exit(leaf_id)? {
 			Some((_, j, _)) => serde_json::from_str(&j).map_err(|e| Error::Store(e.to_string()))?,
 			None => json!({}),
 		};
@@ -909,8 +976,11 @@ impl Wallet {
 						at
 					},
 				};
-				self.store.set_exit(leaf_id, "unrolling", &json!({"leaf": at.to_string(),
-					"fee_asset": payer.asset.map(|a| a.to_string())}).to_string(), None)?;
+				// Kept with what the exit kept before (its sweeps), and kept as
+				// this run goes on: a sweep in the same run keeps the leaf.
+				prior["leaf"] = json!(at.to_string());
+				prior["fee_asset"] = json!(payer.asset.map(|a| a.to_string()));
+				self.store.set_exit(leaf_id, "unrolling", &prior.to_string(), None)?;
 				self.store.set_coin_state(leaf_id, "exiting", "its channel is being closed on the chain")?;
 				at
 			},
@@ -1019,64 +1089,104 @@ impl Wallet {
 		if !self.chain.finality(&settle.txid())?.in_chain() {
 			return Ok(json!({"leaf_id": leaf_id, "state": "settling", "steps": steps, "next": "the settle is not in a block yet"}));
 		}
-		// The credit not folded, claimed from the operator's side.
-		let credit_spk = policy.credit_taproot(&settled_state).script_pubkey();
-		if k.credit > settled_state.folded {
-			if let Some(sg) = &k.credit_sig {
-				for (op, out, _) in self.chain.coins_at(std::slice::from_ref(&credit_spk))? {
-					// A claim already in the mempool (an earlier run's): its block is waited for.
-					if !self.chain.unspent(&op)? {
-						return Ok(json!({"leaf_id": leaf_id, "state": "claiming", "steps": steps,
-							"next": "the credit claim is out; run again once it is in a block to sweep"}));
+		// The credit not folded, claimed from the operator's side: from the
+		// settle's credit output, at the index its script fixes, or from the
+		// rest each claim of it in a block left ([`Self::credit_trail`]); never
+		// from another output paying the credit's script, which anyone can
+		// make, in any asset.
+		if let Some(sg) = k.credit_sig.as_ref().filter(|_| k.credit > settled_state.folded) {
+			match self.credit_trail(&policy, &settle, &settled_state, asset, from_height)?.end {
+				CreditEnd::Open { at, value } if policy.claim_amounts(&settled_state, k.credit, value).is_ok() => {
+					let note = sig_of(sg)?;
+					let tx = self.with_fee(&mut payer, &|f| policy.claim_tx(at, asset, &settled_state, value, k.credit, &note, f)
+						.map_err(|e| Error::Refused(e.to_string())))?.tx;
+					if let Some(e) = self.channel_broadcast(&tx, "credit claim", &mut steps) {
+						return Ok(json!({"leaf_id": leaf_id, "state": "claiming", "steps": steps, "error": e}));
 					}
-					let value_in = out.value.explicit().unwrap_or(0);
-					if policy.claim_amounts(&settled_state, k.credit, value_in).is_ok() {
-						let note = sig_of(sg)?;
-						let tx = self.with_fee(&mut payer, &|f| policy.claim_tx(op, asset, &settled_state, value_in, k.credit, &note, f)
-							.map_err(|e| Error::Refused(e.to_string())))?.tx;
-						if let Some(e) = self.channel_broadcast(&tx, "credit claim", &mut steps) {
-							return Ok(json!({"leaf_id": leaf_id, "state": "claiming", "steps": steps, "error": e}));
-						}
-						return Ok(json!({"leaf_id": leaf_id, "state": "claiming", "steps": steps,
-							"next": "the credit claim is out; run again once it is in a block to sweep"}));
-					}
-				}
+					return Ok(json!({"leaf_id": leaf_id, "state": "claiming", "steps": steps,
+						"next": "the credit claim is out; run again once it is in a block to sweep"}));
+				},
+				// A claim already in the mempool (an earlier run's), or the
+				// operator's spend past its window there: its block is waited
+				// for, and the note claimed from what it leaves.
+				CreditEnd::Pending { at, value, by } if policy.claim_amounts(&settled_state, k.credit, value).is_ok() => {
+					return Ok(json!({"leaf_id": leaf_id, "state": "claiming", "steps": steps,
+						"next": format!("the credit output {} is spent by {}: run again once it is in a block", at, pending_by(by))}));
+				},
+				_ => {},
 			}
 		}
-		// The wallet's outputs at OP_1 <A>, swept home.
+		// The wallet's outputs at OP_1 <A>, swept home: those in the channel's
+		// asset, their amounts explicit, as the settle and each claim pay them.
+		// Anything else paid to that key (anyone can pay it, in any asset) is
+		// left out of the sweep, which balances one asset.
 		// Less those a sweep in the mempool spends already.
 		let mut mine = vec![];
 		for c in self.chain.coins_at(std::slice::from_ref(&owner_script_pubkey(&policy.owner)))? {
-			if self.chain.unspent(&c.0)? {
+			if c.1.asset.explicit() == Some(asset) && c.1.value.explicit().is_some() && self.chain.unspent(&c.0)? {
 				mine.push(c);
 			}
 		}
 		if mine.is_empty() {
-			let swept = prior["swept"].as_str().map(elements::Txid::from_str).transpose().map_err(|e| Error::Store(e.to_string()))?;
-			let own = match swept {
-				Some(t) => self.chain.finality(&t)?.in_chain(),
-				None => false,
-			};
-			// No sweep of its own in a block: its side may have been taken
-			// home by another store of the wallet's keys (a copy of it, or
-			// the wallet before a restore), which read a note this one did
-			// or did not, claimed it, and swept what the settle and the claim
-			// paid the owner's key. Nothing is left to claim with the note
-			// this store holds (the claims above come first), and nothing at
-			// the owner's key is unspent: it ends once each of those outputs
-			// is spent in a block.
+			// Nothing at the owner's key to sweep: its side is home once every
+			// output the settle and each claim of its credit paid that key is
+			// spent in a block and no claim is left to make with the note this
+			// store holds ([`Self::side_swept`]), whoever spent them: this
+			// store, or another store of the wallet's keys (a copy of it, or
+			// the wallet before a restore), which read a note this one did or
+			// did not, claimed it, and swept. Asked whether or not this store
+			// swept: a sweep of its own in a block says nothing of a claim's
+			// output another store's sweep spends in the mempool alone.
 			let note = (k.credit > settled_state.folded && k.credit_sig.is_some()).then_some(k.credit);
-			let elsewhere = if own { None } else { self.side_swept(&policy, &settle, &settled_state, note, from_height)? };
-			if own || elsewhere.as_ref().is_some_and(|by| by.is_empty()) {
-				self.store.set_coin_state(leaf_id, "exited", "its channel was closed on the chain and its side swept home")?;
+			let home = match self.side_swept(&policy, &settle, &settled_state, asset, note, from_height)? {
+				Side::Waiting(why) => return Ok(json!({"leaf_id": leaf_id, "state": "sweeping", "steps": steps, "next": why})),
+				Side::Home(home) => home,
+			};
+			// The credit the note claimed and the operator took past its
+			// window, said as lost: never as swept home.
+			let lost = home.lost.map(|(amount, by)| (format!("the credit of {} not folded that its note claimed was not claimed in its \
+				window, and the operator took it by {}", amount, by), json!({"amount": amount.to_string(), "taken_by": by.to_string()})));
+			if home.by.is_empty() {
+				// Nothing paid to the owner's key: a settle of no balance of its
+				// own, and no claim.
+				if let Some((said, credit)) = lost {
+					// Its exit kept as ended so: the coin is not revived by its
+					// round standing ([`super::store::Store::can_revive_lost_coin`]),
+					// as its leaf is spent by its own settle, past undoing.
+					let mut v = prior.clone();
+					v["lost"] = credit.clone();
+					self.store.set_exit(leaf_id, "lost", &v.to_string(), None)?;
+					self.store.set_coin_state(leaf_id, "lost", &format!("its channel was closed on the chain with nothing of its side at its \
+						key: {}", said))?;
+					return Ok(json!({"leaf_id": leaf_id, "state": "lost", "steps": steps, "credit_lost": credit}));
+				}
+				self.store.set_coin_state(leaf_id, "exited", "its channel was closed on the chain with nothing on its side to take home")?;
 				return Ok(json!({"leaf_id": leaf_id, "state": "exited", "steps": steps}));
 			}
-			if let Some(by) = elsewhere {
-				self.store.set_coin_state(leaf_id, "exited", &format!("its channel was closed on the chain and its side swept by {}, a \
-					spend of its key this store did not make", by.join(", ")))?;
-				return Ok(json!({"leaf_id": leaf_id, "state": "exited", "steps": steps, "swept_by": by}));
+			// The sweeps of this store's own, and those another made.
+			let own: BTreeSet<&str> = prior["sweeps"].as_array().into_iter().flatten().chain([&prior["swept"]]).filter_map(Value::as_str)
+				.collect();
+			let others: Vec<String> = home.by.iter().map(|t| t.to_string()).filter(|t| !own.contains(t.as_str())).collect();
+			let side = if lost.is_some() { "what the settle and its claims paid its key" } else { "its side" };
+			let mut said = if others.is_empty() {
+				format!("its channel was closed on the chain and {} swept home", side)
+			} else if others.len() == home.by.len() {
+				format!("its channel was closed on the chain and {} swept by {}, a spend of its key this store did not make", side,
+					others.join(", "))
+			} else {
+				format!("its channel was closed on the chain and {} swept home, part of it by {}, a spend of its key this store did not \
+					make", side, others.join(", "))
+			};
+			let mut v = json!({"leaf_id": leaf_id, "state": "exited", "steps": steps});
+			if !others.is_empty() {
+				v["swept_by"] = json!(others);
 			}
-			return Ok(json!({"leaf_id": leaf_id, "state": "sweeping", "steps": steps, "next": "the sweep home is not in a block yet"}));
+			if let Some((why, credit)) = lost {
+				said = format!("{}; {}", said, why);
+				v["credit_lost"] = credit;
+			}
+			self.store.set_coin_state(leaf_id, "exited", &said)?;
+			return Ok(v);
 		}
 		let to_wallet = self.new_script(super::keys::RECEIVE)?;
 		let total: u64 = mine.iter().map(|(_, o, _)| o.value.explicit().unwrap_or(0)).sum();
@@ -1093,64 +1203,143 @@ impl Wallet {
 		if let Some(e) = self.channel_broadcast(&tx, "sweep home", &mut steps) {
 			return Ok(json!({"leaf_id": leaf_id, "state": "sweeping", "steps": steps, "error": e}));
 		}
+		// Every sweep it made kept, so that one in a block is known as its own
+		// whichever came after it.
+		let txid = tx.txid().to_string();
 		let mut v = prior.clone();
-		v["swept"] = json!(tx.txid().to_string());
-		self.store.set_exit(leaf_id, "swept", &v.to_string(), Some(&tx.txid().to_string()))?;
-		Ok(json!({"leaf_id": leaf_id, "state": "swept", "steps": steps, "home": {"txid": tx.txid().to_string(),
+		let mut sweeps = prior["sweeps"].as_array().cloned().unwrap_or_default();
+		if !sweeps.contains(&json!(txid)) {
+			sweeps.push(json!(txid));
+		}
+		v["swept"] = json!(txid);
+		v["sweeps"] = json!(sweeps);
+		self.store.set_exit(leaf_id, "swept", &v.to_string(), Some(&txid))?;
+		Ok(json!({"leaf_id": leaf_id, "state": "swept", "steps": steps, "home": {"txid": txid,
 			"amount": total.saturating_sub(fee).to_string(), "to": self.chain.address(&to_wallet)?}}))
 	}
 
-	/// Who took home the wallet's side of a channel settled by `settle`, in
-	/// `state`, without a sweep of the wallet's own ([`Self::channel_exit`]):
-	/// every output the settle and each claim of its credit pay to the
-	/// owner's key `OP_1 <A>` (the claims followed from the settle's credit
-	/// output through each rest one returned to the credit's script), each
-	/// spent by a transaction in a block. Only a holder of the wallet's keys
-	/// spends that key's outputs: another store of its mnemonic, or the
-	/// wallet before a restore. Answers the transactions that spent them, none
-	/// when nothing was paid to that key; `None` while one of them is
-	/// unspent, while one is spent in the mempool alone, or while a spend of
-	/// the credit is, so its outputs are not known yet; and `None` while a
-	/// credit output is unspent that `note`, the credit of the note this
-	/// store holds, still claims something of: the claim is left to make.
-	pub(crate) fn side_swept(&self, policy: &ChannelPolicy, settle: &Transaction, state: &State, note: Option<u64>, from_height: u64)
-		-> Result<Option<Vec<String>>, Error>
+	/// What the settle `settle` of a channel in `state` paid the owner's key,
+	/// with every claim of its credit in a block, and where its credit stands
+	/// now, all in `asset`: read from the outputs at the indices the covenant
+	/// fixes and no other ([`arca_covenant::channel`]). The settle pays the
+	/// owner's balance to `OP_1 <A>` at output 0 when it is not zero, and the
+	/// operator's to the credit output at the next when that is not zero; a
+	/// claim, the spend of the credit at its input `i` by `claim(n)`, pays the
+	/// owner at output `i` and returns its rest, when not zero, to the
+	/// credit's script at `i + 1`. Each is in the channel's asset, at exactly
+	/// its amount. Nothing else a settle or a claim carries is followed:
+	/// anyone may publish a settle (it takes no signature), and any holder of
+	/// a note a claim (the note signs no transaction), with outputs of their
+	/// own beside, paying these scripts in any asset. The credit is followed
+	/// along one line, each step holding less than the one before, to an
+	/// output unspent, a spend in the mempool, a claim that left no rest, or
+	/// the operator's spend past its window (`provider`). An output at an
+	/// index the covenant fixes that does not hold what it fixes, or a spend
+	/// of the credit by neither of its leaves, is refused: no chain carries
+	/// one.
+	pub(crate) fn credit_trail(&self, policy: &ChannelPolicy, settle: &Transaction, state: &State, asset: AssetId, from_height: u64)
+		-> Result<CreditTrail, Error>
 	{
 		let owner_spk = owner_script_pubkey(&policy.owner);
 		let credit_spk = policy.credit_taproot(state).script_pubkey();
-		let paying = |tx: &Transaction, spk: &elements::Script| -> Vec<(OutPoint, u64)> {
-			tx.output.iter().enumerate().filter(|(_, o)| o.script_pubkey == *spk)
-				.map(|(j, o)| (OutPoint::new(tx.txid(), j as u32), o.value.explicit().unwrap_or(0))).collect()
+		let (claim, provider) = (policy.claim_script(state), policy.provider_script());
+		let paid = |tx: &Transaction, j: usize, spk: &elements::Script, value: u64| -> Result<OutPoint, Error> {
+			match tx.output.get(j) {
+				Some(o) if o.script_pubkey == *spk && o.asset.explicit() == Some(asset) && o.value.explicit() == Some(value) =>
+					Ok(OutPoint::new(tx.txid(), j as u32)),
+				_ => Err(Error::Refused(format!("transaction {} of the channel's settle and claims does not pay {} of {} at its output {}, \
+					where the covenant fixes it", tx.txid(), value, asset, j))),
+			}
 		};
-		let mut owner = paying(settle, &owner_spk);
-		let mut credit = paying(settle, &credit_spk);
-		// The credit, through every claim of it: each pays the owner's key,
-		// and returns its rest to the credit's script.
-		while let Some((at, value)) = credit.pop() {
-			if self.chain.unspent(&at)? {
-				if note.is_some_and(|c| policy.claim_amounts(state, c, value).is_ok()) {
-					return Ok(None);
-				}
-				continue;
-			}
-			match self.chain.spender(&at, from_height)? {
-				Some((tx, Some(_))) => {
-					owner.extend(paying(&tx, &owner_spk));
-					credit.extend(paying(&tx, &credit_spk));
-				},
-				_ => return Ok(None),
-			}
+		let mut owner = vec![];
+		if state.owner > 0 {
+			owner.push(paid(settle, 0, &owner_spk, state.owner)?);
 		}
+		if state.operator == 0 {
+			return Ok(CreditTrail { owner, end: CreditEnd::None });
+		}
+		let mut at = paid(settle, (state.owner > 0) as usize, &credit_spk, state.operator)?;
+		let mut value = state.operator;
+		let end = loop {
+			if self.chain.unspent(&at)? {
+				break CreditEnd::Open { at, value };
+			}
+			let tx = match self.chain.spender(&at, from_height)? {
+				Some((tx, Some(_))) => tx,
+				found => break CreditEnd::Pending { at, value, by: found.map(|(tx, _)| tx.txid()) },
+			};
+			let i = tx.input.iter().position(|x| x.previous_output == at).expect("it spends the output");
+			// The leaf the spend ran, read without its annex: whoever relayed
+			// or mined it may have added one, which changes nothing it did.
+			match arca_covenant::witness::without_annex(&tx.input[i].witness.script_witness) {
+				[_, c, leaf, _] if leaf.as_slice() == claim.as_bytes() && c.len() == 8 => {
+					let c = u64::from_le_bytes(c[..].try_into().expect("8 bytes"));
+					let (delta, rest) = policy.claim_amounts(state, c, value).map_err(|e| Error::Refused(format!("the claim {} of the \
+						credit output {}: {}", tx.txid(), at, e)))?;
+					owner.push(paid(&tx, i, &owner_spk, delta)?);
+					if rest == 0 {
+						break CreditEnd::Claimed;
+					}
+					at = paid(&tx, i + 1, &credit_spk, rest)?;
+					value = rest;
+				},
+				[.., leaf, _] if leaf.as_slice() == provider.as_bytes() => {
+					break CreditEnd::Taken { at, value, by: tx.txid(), fin: self.chain.finality(&tx.txid())?.is_final() };
+				},
+				_ => return Err(Error::Refused(format!("the credit output {} is spent by {} by neither of its leaves", at, tx.txid()))),
+			}
+		};
+		Ok(CreditTrail { owner, end })
+	}
+
+	/// Whether the wallet's side of a channel settled by `settle`, in `state`,
+	/// is home ([`Self::channel_exit`]), with or without a sweep of this
+	/// store's own: every output the settle and each claim of its credit paid
+	/// the owner's key `OP_1 <A>` ([`Self::credit_trail`]) spent by a
+	/// transaction in a block. Only a holder of the wallet's keys spends that
+	/// key's outputs: this store, another store of its mnemonic, or the
+	/// wallet before a restore.
+	///
+	/// [`Side::Home`] names the transactions that spent them (none when
+	/// nothing was paid to that key), and what `note`, the credit of the note
+	/// this store holds, still claimed of the credit when the operator took it
+	/// past its window, by a spend that is final. [`Side::Waiting`] says why
+	/// it is not home yet: one of those outputs unspent, or spent in the
+	/// mempool alone; a spend of the credit in the mempool alone, so what it
+	/// pays is not known yet; a credit output unspent that `note` still claims
+	/// something of, the claim left to make; or the operator's spend of the
+	/// credit in a block not final, which may yet be undone and the credit
+	/// claimed.
+	pub(crate) fn side_swept(&self, policy: &ChannelPolicy, settle: &Transaction, state: &State, asset: AssetId, note: Option<u64>,
+		from_height: u64) -> Result<Side, Error>
+	{
+		let trail = self.credit_trail(policy, settle, state, asset, from_height)?;
+		let claims = |value: u64| note.and_then(|c| policy.claim_amounts(state, c, value).ok()).map(|(delta, _)| delta);
+		let lost = match trail.end {
+			CreditEnd::None | CreditEnd::Claimed => None,
+			CreditEnd::Open { at, value } => match claims(value) {
+				Some(d) => return Ok(Side::Waiting(format!("the credit output {} still pays {} to the note this store holds: its claim is \
+					left to make", at, d))),
+				None => None,
+			},
+			CreditEnd::Pending { at, by, .. } => return Ok(Side::Waiting(format!("the credit output {} is spent by {}: run again once it \
+				is in a block", at, pending_by(by)))),
+			CreditEnd::Taken { at, by, fin: false, .. } => return Ok(Side::Waiting(format!("the operator took the credit output {} past its \
+				window by {}, in a block not final yet, which may be undone: run again once it is final", at, by))),
+			CreditEnd::Taken { value, by, fin: true, .. } => claims(value).map(|d| (d, by)),
+		};
 		let mut by = vec![];
-		for (at, _) in owner {
-			match self.chain.spender(&at, from_height)? {
-				Some((tx, Some(_))) => by.push(tx.txid().to_string()),
-				_ => return Ok(None),
+		for at in &trail.owner {
+			match self.chain.spender(at, from_height)? {
+				Some((tx, Some(_))) => by.push(tx.txid()),
+				Some((tx, None)) => return Ok(Side::Waiting(format!("the owner's output {} is swept by {}, in the mempool alone: the sweep \
+					home is not in a block yet", at, tx.txid()))),
+				None => return Ok(Side::Waiting(format!("the owner's output {} is not swept yet", at))),
 			}
 		}
 		by.sort();
 		by.dedup();
-		Ok(Some(by))
+		Ok(Side::Home(Swept { by, lost }))
 	}
 
 	/// Where the leaf output of `coin`, a channel coin of a round, was
@@ -1240,6 +1429,9 @@ mod tests {
 		fail_at: Option<usize>,
 		/// A state served with signatures that do not verify.
 		bad: Option<u64>,
+		/// Asked past a number, the latest alone: its list of states left
+		/// out (`Some(false)`) or served empty (`Some(true)`).
+		alone_past: Option<bool>,
 		asked: Vec<Option<u64>>,
 	}
 
@@ -1262,6 +1454,12 @@ mod tests {
 			let latest = self.states.last().copied().unwrap_or(self.policy.opening());
 			let mut v = self.signed(&latest);
 			v["pending"] = json!(false);
+			if let (Some(empty), Some(_)) = (self.alone_past.filter(|_| self.paged), after) {
+				if empty {
+					v["states"] = json!([]);
+				}
+				return Ok(v);
+			}
 			if self.paged {
 				let from = after.unwrap_or(0);
 				let page: Vec<&State> = self.states.iter().filter(|s| s.number > from).take(self.page + 1).collect();
@@ -1280,7 +1478,7 @@ mod tests {
 
 	fn served(n: u64, page: usize) -> Served {
 		let (policy, owner, operator, states) = signed_channel(n);
-		Served { policy, owner, operator, states, page, paged: true, fail_at: None, bad: None, asked: vec![] }
+		Served { policy, owner, operator, states, page, paged: true, fail_at: None, bad: None, alone_past: None, asked: vec![] }
 	}
 
 	fn read(k: &mut Kept, srv: &mut Served) -> Result<(Value, Vec<String>), (Error, bool)> {
@@ -1433,6 +1631,51 @@ mod tests {
 			assert_eq!(srv.asked, vec![None], "from the first page, no state kept to read past: paged {}", paged);
 			let (n, whole) = if paged { (3, true) } else { (1, false) };
 			assert_eq!((k.states.len(), k.backfilled, k.cursor), (n, whole, None), "paged {}", paged);
+		}
+	}
+
+	/// A read past the latest the wallet keeps, answered with a later latest
+	/// alone, its list of states left out or empty: the latest is taken, and
+	/// the channel is not taken as read whole; the next read goes on from
+	/// where this one began, again and again, until the operator serves the
+	/// states between, so none of them is passed over. With nothing past the
+	/// wallet's latest, a list left out or empty leaves it read whole.
+	#[test]
+	fn a_read_answered_with_a_later_latest_alone_passes_no_state_over() {
+		for empty in [false, true] {
+			let mut srv = served(3, 500);
+			let mut k = kept(0);
+			read(&mut k, &mut srv).unwrap();
+			assert_eq!((k.states.len(), k.backfilled, k.cursor), (3, true, None));
+
+			// Nothing new: read whole still, the list left out or empty.
+			srv.alone_past = Some(empty);
+			srv.asked.clear();
+			read(&mut k, &mut srv).unwrap();
+			assert_eq!((srv.asked.clone(), k.states.len(), k.backfilled, k.cursor), (vec![Some(3)], 3, true, None), "empty {}", empty);
+
+			let mut s = *srv.states.last().unwrap();
+			for _ in 0..3 {
+				s = s.pay(100, 0).unwrap();
+				srv.states.push(s);
+			}
+			for _ in 0..2 {
+				srv.asked.clear();
+				read(&mut k, &mut srv).unwrap();
+				assert_eq!(srv.asked, vec![Some(3)], "from where the read began: empty {}", empty);
+				assert_eq!((k.states.len(), k.latest(&srv.policy).number, k.backfilled, k.cursor), (4, 6, false, Some(3)),
+					"the latest taken, states 4 and 5 still to read: empty {}", empty);
+			}
+			let loaded = Kept::load(Some(k.json().to_string())).unwrap();
+			assert_eq!((loaded.backfilled, loaded.cursor), (false, Some(3)), "kept so in the store");
+
+			// Served a page again: the states between read, the channel whole.
+			srv.alone_past = None;
+			srv.asked.clear();
+			read(&mut k, &mut srv).unwrap();
+			assert_eq!(srv.asked, vec![Some(3)]);
+			assert_eq!((k.states.len(), k.backfilled, k.cursor), (6, true, None), "empty {}", empty);
+			assert!(k.states.windows(2).all(|w| w[0].0.number + 1 == w[1].0.number), "no state passed over");
 		}
 	}
 

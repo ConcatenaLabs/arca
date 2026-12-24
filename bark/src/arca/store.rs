@@ -844,9 +844,16 @@ impl Store {
 
 	/// Whether a `lost` coin may be revived to `live` or `pending` without
 	/// reviving a permanently superseded or fill-spent coin or creating two
-	/// spendable coins under one owner key.
+	/// spendable coins under one owner key. A coin whose own exit ended it
+	/// lost on the chain (a channel settled with nothing at its owner's key,
+	/// its credit taken by the operator, final: [`super::channel`]) is never
+	/// revived: its leaf is spent by its own settle, past undoing, whatever
+	/// its round does.
 	pub fn can_revive_lost_coin(&self, coin: &CoinRow) -> Result<bool, Error> {
 		if coin.state != "lost" || self.is_coin_superseded(&coin.leaf_id)? || self.fill_spent_by(&coin.leaf_id)?.is_some() {
+			return Ok(false);
+		}
+		if self.exit(&coin.leaf_id)?.is_some_and(|(state, ..)| state == "lost") {
 			return Ok(false);
 		}
 		if let Some(n) = self.nonce(&coin.owner_nonce)? {
