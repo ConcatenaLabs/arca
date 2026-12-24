@@ -853,6 +853,24 @@ enum AnchoredWalk<S> {
 	AnchorMismatch,
 }
 
+/// How many blocks below the tip [`ChainSource::latest_final_ref`] looks
+/// for a reference final block when the tip itself is not yet final.
+const FINAL_REF_LOOKBACK: u64 = 16;
+
+/// Finality health of the active chain at its tip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FinalitySteady {
+	/// A legacy chain without explicit finality proofs: monotonicity rests on
+	/// no rollback and an unchanged [`ChainSource::anchor_word`].
+	Legacy,
+	/// An explicit-finality chain whose tip reports a standing anchor path,
+	/// an operational chain, and no unresolved conflict.
+	Explicit,
+	/// An explicit-finality chain with an unresolved conflict, a non-standing
+	/// anchor path, or an unoperational chain: every base must be checked in full.
+	Unsteady,
+}
+
 impl ChainSource {
 	/// The node at `url`, authenticated with `user` and `password`, or with
 	/// its cookie file when `cookie` is given.
@@ -1677,8 +1695,66 @@ impl ChainSource {
 		Ok(proof)
 	}
 
-	pub(super) fn explicit_finality(&self, hash: &BlockHash) -> Result<bool, Error> {
-		Ok(matches!(self.header_finality(hash)?, HeaderFinality::Explicit { .. }))
+	pub(super) fn finality_steady(&self, tip_hash: &BlockHash) -> Result<FinalitySteady, Error> {
+		let v: Value = self.call("getblockheader", &[json!(tip_hash.to_string()), json!(true)]).map_err(node)?;
+		if v["posfinal"].is_null() {
+			return Ok(FinalitySteady::Legacy);
+		}
+		let standing = v["anchorstatus"].as_str() == Some("standing")
+			&& v["unresolvedconflict"].as_bool() == Some(false)
+			&& v["chain_operational"].as_bool() == Some(true);
+		Ok(if standing { FinalitySteady::Explicit } else { FinalitySteady::Unsteady })
+	}
+
+	/// The current `anchordepth` of an active-chain explicit-final reference
+	/// block, or `None` when the block is no longer found, no longer active,
+	/// or no longer reports a valid standing explicit-finality proof.
+	pub(super) fn final_ref_depth(&self, hash: &BlockHash) -> Result<Option<u64>, Error> {
+		let v: Value = match self.call("getblockheader", &[json!(hash.to_string()), json!(true)]) {
+			Ok(v) => v,
+			Err(e) if not_found(&e) => return Ok(None),
+			Err(e) => return Err(node(e)),
+		};
+		if v["confirmations"].as_i64().is_some_and(|c| c < 1) {
+			return Ok(None);
+		}
+		match HeaderFinality::from_header(&v) {
+			HeaderFinality::Explicit { finalized: true, anchor_depth: Some(d) } if d >= 1 => Ok(Some(d as u64)),
+			_ => Ok(None),
+		}
+	}
+
+	/// The highest active-chain block within [`FINAL_REF_LOOKBACK`] blocks of
+	/// `tip` (inclusive) that reports a valid standing explicit-finality proof,
+	/// together with its reported `anchordepth`.
+	pub(super) fn latest_final_ref(&self, tip: &Tip) -> Result<Option<(BlockHash, u64)>, Error> {
+		let mut cur = tip.hash;
+		let floor = tip.height.saturating_sub(FINAL_REF_LOOKBACK);
+		for h in (floor..=tip.height).rev() {
+			let v: Value = match self.call("getblockheader", &[json!(cur.to_string()), json!(true)]) {
+				Ok(v) => v,
+				Err(e) if not_found(&e) => return Ok(None),
+				Err(e) => return Err(node(e)),
+			};
+			if !v["confirmations"].as_i64().is_some_and(|c| c < 1) {
+				if let HeaderFinality::Explicit { finalized: true, anchor_depth: Some(d) } = HeaderFinality::from_header(&v) {
+					if d >= 1 {
+						return Ok(Some((cur, d as u64)));
+					}
+				}
+			}
+			if h == floor || h == 0 {
+				break;
+			}
+			match v["previousblockhash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) {
+				Some(prev) => cur = prev,
+				None => match self.block_hash(h - 1)? {
+					Some(prev) => cur = prev,
+					None => break,
+				},
+			}
+		}
+		Ok(None)
 	}
 
 	fn header(&self, hash: &BlockHash) -> Result<(u64, HeaderFinality), Error> {
@@ -3195,6 +3271,107 @@ mod test {
 		memo.forget_proofs();
 		assert!(memo.view.contains_key("getblockheader legacy"));
 		assert!(!memo.view.contains_key("getblockheader explicit"));
+	}
+
+	#[test]
+	fn finality_steady_tracks_explicit_health_and_ref_depth() {
+		use elements::hashes::Hash as _;
+		let _serial = serial();
+		let h_prev = BlockHeader {
+			version: 0x20000000, prev_blockhash: BlockHash::all_zeros(), merkle_root: elements::TxMerkleNode::all_zeros(),
+			time: 0, height: 9, bitcoin_anchor: Some((41, BlockHash::all_zeros())), pos_witness: None,
+			ext: elements::BlockExtData::Proof { challenge: Script::new(), solution: Script::new() },
+		};
+		let prev_hash = h_prev.block_hash();
+		let h_tip = BlockHeader {
+			version: 0x20000000, prev_blockhash: prev_hash, merkle_root: elements::TxMerkleNode::all_zeros(),
+			time: 0, height: 10, bitcoin_anchor: Some((42, BlockHash::all_zeros())), pos_witness: None,
+			ext: elements::BlockExtData::Proof { challenge: Script::new(), solution: Script::new() },
+		};
+		let hash = h_tip.block_hash();
+		let hash_s = json!(hash.to_string());
+		let prev_s = json!(prev_hash.to_string());
+		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None).held_still();
+		let seed = |tip_verbose: Value, prev_verbose: Option<Value>| {
+			chain.new_command();
+			let mut m = chain.memo.lock().unwrap();
+			m.looked = Some(m.now());
+			m.looked_this_command = true;
+			m.gaps = m.gaps_now();
+			m.view.insert(ChainSource::read_key("getblockchaininfo", &[]), Ok(json!({
+				"chain": "test", "blocks": 10, "headers": 10, "bestblockhash": hash_s, "mediantime": 0,
+				"initialblockdownload": false
+			})));
+			m.view.insert(ChainSource::read_key("getblockhash", &[json!(9)]), Ok(prev_s.clone()));
+			m.view.insert(ChainSource::read_key("getblockheader", &[hash_s.clone(), json!(true)]), Ok(tip_verbose));
+			if let Some(pv) = prev_verbose {
+				m.view.insert(ChainSource::read_key("getblockheader", &[prev_s.clone(), json!(true)]), Ok(pv));
+			}
+		};
+
+		// Legacy chain: always Legacy.
+		seed(json!({"height": 10, "confirmations": 1, "poscertified": true}), None);
+		assert_eq!(chain.finality_steady(&hash).unwrap(), FinalitySteady::Legacy);
+
+		// Healthy explicit finality chain (even before tip itself gets posfinal: true).
+		seed(json!({"height": 10, "confirmations": 1, "posfinal": false, "anchorstatus": "standing",
+			"unresolvedconflict": false, "finalityconflict": false, "chain_operational": true}), None);
+		assert_eq!(chain.finality_steady(&hash).unwrap(), FinalitySteady::Explicit);
+
+		// An acknowledged finality conflict (finalityconflict: true, unresolvedconflict: false)
+		// stays steady and keeps its reference depth.
+		seed(json!({"height": 10, "confirmations": 1, "posfinal": true, "anchordepth": 3,
+			"anchorstatus": "standing", "unresolvedconflict": false, "finalityconflict": true,
+			"chain_operational": true}), None);
+		assert_eq!(chain.finality_steady(&hash).unwrap(), FinalitySteady::Explicit);
+		assert_eq!(chain.final_ref_depth(&hash).unwrap(), Some(3));
+
+		// Unresolved conflict, non-standing anchor, unoperational chain, or missing/wrong-typed
+		// health fields are Unsteady.
+		for (label, verbose) in [
+			("unresolved conflict", json!({"posfinal": true, "anchorstatus": "standing", "unresolvedconflict": true, "finalityconflict": true, "chain_operational": true})),
+			("missing unresolvedconflict", json!({"posfinal": true, "anchorstatus": "standing", "chain_operational": true})),
+			("wrong-type unresolvedconflict", json!({"posfinal": true, "anchorstatus": "standing", "unresolvedconflict": 0, "chain_operational": true})),
+			("non-standing anchor", json!({"posfinal": true, "anchorstatus": "replaced", "unresolvedconflict": false, "chain_operational": true})),
+			("undecided anchor", json!({"posfinal": true, "anchorstatus": "undecided", "unresolvedconflict": false, "chain_operational": true})),
+			("missing anchorstatus", json!({"posfinal": true, "unresolvedconflict": false, "chain_operational": true})),
+			("not operational", json!({"posfinal": true, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": false})),
+			("missing chain_operational", json!({"posfinal": true, "anchorstatus": "standing", "unresolvedconflict": false})),
+			("wrong-type chain_operational", json!({"posfinal": true, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": 1})),
+		] {
+			seed(verbose, None);
+			assert_eq!(chain.finality_steady(&hash).unwrap(), FinalitySteady::Unsteady, "{label}");
+		}
+
+		// final_ref_depth requires an active explicit-final header with anchordepth >= 1.
+		for (label, verbose, expected) in [
+			("final depth 4", json!({"confirmations": 1, "posfinal": true, "anchordepth": 4, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": true}), Some(4)),
+			("posfinal false", json!({"confirmations": 1, "posfinal": false, "anchordepth": 4, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": true}), None),
+			("anchordepth 0", json!({"confirmations": 1, "posfinal": true, "anchordepth": 0, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": true}), None),
+			("anchordepth -1", json!({"confirmations": 1, "posfinal": true, "anchordepth": -1, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": true}), None),
+			("missing anchordepth", json!({"confirmations": 1, "posfinal": true, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": true}), None),
+			("orphaned confirmations -1", json!({"confirmations": -1, "posfinal": true, "anchordepth": 4, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": true}), None),
+			("unresolved conflict", json!({"confirmations": 1, "posfinal": true, "anchordepth": 4, "anchorstatus": "standing", "unresolvedconflict": true, "chain_operational": true}), None),
+			("non-standing anchor", json!({"confirmations": 1, "posfinal": true, "anchordepth": 4, "anchorstatus": "replaced", "unresolvedconflict": false, "chain_operational": true}), None),
+			("not operational", json!({"confirmations": 1, "posfinal": true, "anchordepth": 4, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": false}), None),
+		] {
+			seed(verbose, None);
+			assert_eq!(chain.final_ref_depth(&hash).unwrap(), expected, "{label}");
+		}
+
+		// latest_final_ref prefers tip when final and otherwise walks back to tip - 1.
+		let tip = Tip { height: 10, hash, median_time: 0 };
+		seed(
+			json!({"height": 10, "confirmations": 1, "posfinal": true, "anchordepth": 5, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": true}),
+			None,
+		);
+		assert_eq!(chain.latest_final_ref(&tip).unwrap(), Some((hash, 5)));
+
+		seed(
+			json!({"height": 10, "confirmations": 1, "previousblockhash": prev_hash.to_string(), "posfinal": false, "anchordepth": 0, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": true}),
+			Some(json!({"height": 9, "confirmations": 2, "posfinal": true, "anchordepth": 2, "anchorstatus": "standing", "unresolvedconflict": false, "chain_operational": true})),
+		);
+		assert_eq!(chain.latest_final_ref(&tip).unwrap(), Some((prev_hash, 2)));
 	}
 
 	#[test]
