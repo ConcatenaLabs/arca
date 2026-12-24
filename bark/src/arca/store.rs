@@ -842,18 +842,25 @@ impl Store {
 		Ok(self.meta(&superseded_coin_key(leaf_id))?.is_some())
 	}
 
+	/// Whether `coin` is `lost` by its own exit: a channel settled on the
+	/// chain with nothing at its owner's key, its credit taken by the
+	/// operator, final ([`super::channel`]). Its leaf is spent by its own
+	/// settle, past undoing, whatever its round does: it is as done as a coin
+	/// `exited` or `spent`, unlike a coin `lost` with its round, which comes
+	/// back with it.
+	pub fn is_exit_lost(&self, coin: &CoinRow) -> Result<bool, Error> {
+		Ok(coin.state == "lost" && self.exit(&coin.leaf_id)?.is_some_and(|(state, ..)| state == "lost"))
+	}
+
 	/// Whether a `lost` coin may be revived to `live` or `pending` without
 	/// reviving a permanently superseded or fill-spent coin or creating two
 	/// spendable coins under one owner key. A coin whose own exit ended it
-	/// lost on the chain (a channel settled with nothing at its owner's key,
-	/// its credit taken by the operator, final: [`super::channel`]) is never
-	/// revived: its leaf is spent by its own settle, past undoing, whatever
-	/// its round does.
+	/// lost on the chain ([`Self::is_exit_lost`]) is never revived.
 	pub fn can_revive_lost_coin(&self, coin: &CoinRow) -> Result<bool, Error> {
 		if coin.state != "lost" || self.is_coin_superseded(&coin.leaf_id)? || self.fill_spent_by(&coin.leaf_id)?.is_some() {
 			return Ok(false);
 		}
-		if self.exit(&coin.leaf_id)?.is_some_and(|(state, ..)| state == "lost") {
+		if self.is_exit_lost(coin)? {
 			return Ok(false);
 		}
 		if let Some(n) = self.nonce(&coin.owner_nonce)? {

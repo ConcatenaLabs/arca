@@ -4674,8 +4674,15 @@ impl Wallet {
 					self.store.set_coin_spent(id, &format!("fill creating {}", by))?;
 				}
 				let coin_row = self.store.coin(id)?;
+				// A coin lost by its own exit is as done as one exited: its
+				// leaf is spent by its settle, and no transfer makes it spent.
+				let exit_lost = match &coin_row {
+					Some(c) => self.store.is_exit_lost(c)?,
+					None => false,
+				};
 				let dead_terminal = self.store.is_coin_superseded(id)?
 					|| fill_by.is_some()
+					|| exit_lost
 					|| coin_row.as_ref().is_some_and(|c| matches!(c.state.as_str(), "spent" | "exited"));
 				if dead_terminal {
 					continue;
@@ -4900,11 +4907,17 @@ impl Wallet {
 				s.set_coin_spent(id, &format!("fill creating {}", by))?;
 			}
 			let coin_row = s.coin(id)?;
-			// A coin already in a terminal state (`spent`, `exited`), durably
+			// A coin already in a terminal state (`spent`, `exited`, or `lost`
+			// by its own exit, [`super::store::Store::is_exit_lost`]), durably
 			// superseded under a reopened nonce, or recorded in `fill_spent`
 			// must not create a participation, output nonce, or forfeit row.
+			let exit_lost = match &coin_row {
+				Some(c) => s.is_exit_lost(c)?,
+				None => false,
+			};
 			let dead_terminal = s.is_coin_superseded(id)?
 				|| fill_by.is_some()
+				|| exit_lost
 				|| coin_row.as_ref().is_some_and(|c| matches!(c.state.as_str(), "spent" | "exited"));
 			if dead_terminal {
 				return Ok(Ok(None));
@@ -5097,11 +5110,24 @@ impl Wallet {
 		}).map_err(|e| e.to_string())?
 	}
 
+	/// Whether `row` is held as a new leaf a participation can be settled on:
+	/// not `pending`, not superseded under a reopened nonce, and not `lost`
+	/// unless lost by its own exit ([`super::store::Store::is_exit_lost`]).
+	/// A leaf the wallet took home on the chain (exited, or lost by its own
+	/// exit, its credit taken past its window) was held, and is done; one
+	/// lost with its round is not held.
+	fn held_as_new_leaf(&self, row: &super::store::CoinRow) -> Result<bool, Error> {
+		if row.state == "pending" || (row.state == "lost" && !self.store.is_exit_lost(row)?) {
+			return Ok(false);
+		}
+		Ok(!self.store.is_coin_superseded(&row.leaf_id)?)
+	}
+
 	/// Settles a restored participation `pid` directly from validated new
 	/// leaves the wallet already holds in its store, without waiting on
 	/// `/v1/participation_status`. Succeeds only when `pid` wants leaves alone
 	/// (no offboard or non-leaf outputs), every wanted leaf matches a distinct
-	/// held non-`lost`, non-`pending`, non-superseded batch or accumulator leaf
+	/// batch or accumulator leaf held as a new leaf ([`Self::held_as_new_leaf`])
 	/// carrying every signed output term of `pid` (owner nonce, owner key,
 	/// asset, value, template, exit delay, order, landing, channel), all from
 	/// the same currently final round transaction (matching `existing_round`
@@ -5174,7 +5200,7 @@ impl Wallet {
 					continue;
 				}
 				let Some(row) = self.store.coin(&lid)? else { continue };
-				if matches!(row.state.as_str(), "lost" | "pending") || self.store.is_coin_superseded(&row.leaf_id)? || row.bases.len() != 1 {
+				if !self.held_as_new_leaf(&row)? || row.bases.len() != 1 {
 					continue;
 				}
 				if expected_round.is_some_and(|er| er != row.bases[0]) {
@@ -5337,9 +5363,10 @@ impl Wallet {
 		Ok(true)
 	}
 
-	/// Finds a distinct already-held validated non-`lost`, non-`pending`,
-	/// non-superseded leaf in `rtx` matching the wanted leaf terms in `w` (and
-	/// `body_leaf` when present) and any already-established `expected_preimage`.
+	/// Finds a distinct already-held validated leaf in `rtx`, held as a new
+	/// leaf ([`Self::held_as_new_leaf`]), matching the wanted leaf terms in
+	/// `w` (and `body_leaf` when present) and any already-established
+	/// `expected_preimage`.
 	#[allow(clippy::type_complexity)]
 	fn find_held_leaf_for_wanted(&self, nonce: &[u8; 32], w: &Value, body_leaf: Option<&Value>, rtx: &str,
 		consumed: &BTreeSet<String>, expected_preimage: Option<[u8; 32]>)
@@ -5360,11 +5387,7 @@ impl Wallet {
 				continue;
 			}
 			let Some(row) = self.store.coin(&lid)? else { continue };
-			if matches!(row.state.as_str(), "lost" | "pending")
-				|| self.store.is_coin_superseded(&row.leaf_id)?
-				|| row.bases.len() != 1
-				|| row.bases[0] != rtx
-			{
+			if !self.held_as_new_leaf(&row)? || row.bases.len() != 1 || row.bases[0] != rtx {
 				continue;
 			}
 			let Ok(coin_rec) = Self::record_of(&row) else { continue };
@@ -5666,12 +5689,10 @@ impl Wallet {
 						notes.push(json!({"participation": pid, "leaf_id": actual, "served_leaf_id": leaf_id, "note": why}));
 					}
 					let held = self.store.coin(&actual)?;
-					let held_valid = held.as_ref().is_some_and(|c| {
-						!matches!(c.state.as_str(), "lost" | "pending")
-							&& !self.store.is_coin_superseded(&actual).unwrap_or(true)
-							&& c.bases.len() == 1
-							&& c.bases[0] == rtx
-					});
+					let held_valid = match &held {
+						Some(c) => self.held_as_new_leaf(c)? && c.bases.len() == 1 && c.bases[0] == rtx,
+						None => false,
+					};
 					let served_preimage = match &held {
 						Some(c) => NewRecord::of_coin(&Self::record_of(c)?).map(|(_, p, _)| p),
 						None => None,
@@ -5851,8 +5872,8 @@ impl Wallet {
 			match preimage {
 				Some(p) => {
 					// Every new leaf the wallet does not already hold as a
-					// validated non-`lost`, non-`pending` leaf of this final
-					// round is checked as any restored coin is before settling.
+					// validated leaf of this final round ([`Self::held_as_new_leaf`])
+					// is checked as any restored coin is before settling.
 					// A leaf whose record validates against the round but whose
 					// path was cut by a final sweep on the chain is accounted
 					// for as a swept historical output (excluded from
@@ -6868,6 +6889,159 @@ pub(crate) mod tests {
 			"mismatch must be recorded in notes: {:?}", notes);
 		assert!(w.store.refusals().unwrap().iter().any(|(_, _, r)| r.contains(&other_leaf_id) && r.contains(&actual_1)),
 			"mismatch must be recorded in store refusals");
+	}
+
+	/// A channel leaf a restored participation made, held `lost` by its own
+	/// exit (its settle paid its key nothing, and the operator took its credit
+	/// past its window, final), is held as that participation's new leaf, as
+	/// an exited one is: the participation settles on it from the leaves held
+	/// and from its published tree, with no note of a leaf the server withholds,
+	/// no leaf said restored live, and the coin left `lost`. The same leaf
+	/// `lost` with its round is not held so.
+	#[test]
+	fn a_channel_leaf_lost_by_its_own_exit_settles_its_participation_as_held() {
+		let _serial = super::super::chain::gap_serial();
+		use arca_covenant::encode::Encoding;
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+
+		let genesis = elements::BlockHash::all_zeros();
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap().x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let chain = arca_covenant::Chain::new(genesis);
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w_delay = RelativeTime::from_units(254).unwrap();
+		let expiries = vec![MedianTime::from_consensus(1_800_000_000 + 28 * 86_400).unwrap()];
+
+		// A round whose batch holds the wallet's channel leaf, at index 0.
+		let issuance_in = elements::TxIn {
+			previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0x46; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x14; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let schedule = arca_covenant::ClockSchedule::new(token, op, w_delay, expiries).unwrap();
+		let preimage = [0x57u8; 32];
+		let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+		let nonce = [0x21u8; 32];
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		let terms = arca_covenant::Channel { capacity: 200_000, window: w_delay };
+		let other_owner = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let leaves: Vec<LeafSpec> = (0..4u8).map(|i| LeafSpec {
+			claim: None,
+			template: if i == 0 { Template::Channel1 } else { Template::Vtxo1 },
+			owner: if i == 0 { owner } else { other_owner(50 + i) },
+			value: 500_000,
+			owner_nonce: if i == 0 { nonce } else { [0x30 + i; 32] },
+			operator_nonce: [0x40 + i; 32],
+			exit_delay: w_delay,
+			unlock_hash: if i == 0 { unlock_hash } else { [0x50 + i; 32] },
+			htlc: None, order: None, landing: None,
+			channel: (i == 0).then_some(terms),
+		}).collect();
+		let tree = Tree::build(TreeParams {
+			asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+			radix: 4, reserve: ReserveRule::Fixed { node: 1000, entry: 1000 }, min_leaf: 1000,
+		}, &leaves).unwrap();
+		let round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let rtx = round_tx.txid().to_string();
+		let leaf_id = tree.record(0).leaf_id().unwrap().to_string();
+		let tree_json = json!({
+			"round_txid": rtx, "batch_vout": 0, "kind": "tree", "asset": asset.to_string(), "genesis_hash": genesis.to_string(),
+			"schedule": hex(&schedule.encode()), "burn": false, "delegated_reclaim": false, "radix": 4,
+			"reserve": {"fixed": {"node": "1000", "entry": "1000"}}, "min_leaf": "1000",
+			"leaves": leaves.iter().enumerate().map(|(i, l)| {
+				let mut v = json!({
+					"template": if i == 0 { "channel-1" } else { "vtxo-1" },
+					"owner": hex(&l.owner.serialize()), "value": l.value.to_string(), "owner_nonce": hex(&l.owner_nonce),
+					"operator_nonce": hex(&l.operator_nonce), "exit_delay_units": l.exit_delay.units(), "unlock_hash": hex(&l.unlock_hash),
+				});
+				if i == 0 {
+					v["channel"] = arca_covenant::record_json::channel_json(&terms);
+					v["preimage"] = json!(hex(&preimage));
+				}
+				v
+			}).collect::<Vec<_>>(),
+		});
+		let mut routes = BTreeMap::new();
+		routes.insert("tree".to_string(), tree_json);
+		routes.insert("participation_status".to_string(), json!({
+			"state": "released", "round": {"txid": rtx}, "outputs": [{"batch_vout": 0, "leaf_index": 0, "leaf_id": leaf_id}],
+		}));
+		let server = mock_operator_routes(routes);
+		let node = mock_multi_tx_node(vec![round_tx.clone()], asset);
+		let mut w = test_wallet(&server, &node, genesis, op);
+
+		// The channel leaf, held, its exit ended lost.
+		w.store.put_tx(&rtx, &elements::encode::serialize(&round_tx), "round").unwrap();
+		let record = tree.record(0);
+		let valid = record.validate(&round_tx, &arca_covenant::WalletPolicy::new(chain, op, now), &owner, &nonce).unwrap();
+		let auths = super::super::round::NewValid::Tree(valid).sign_auths(&keys.leaf(&nonce).unwrap(),
+			auth_time(record.schedule.expiries()[0].to_consensus_u32(), now).unwrap());
+		let coin = CoinRecord::Leaf { record, preimage, auths };
+		let a = w.checked_as_held(&coin, &owner, &nonce, now).unwrap();
+		let row = w.row(&coin, &a, "exiting", "its channel is being closed on the chain").unwrap();
+		assert_eq!(row.leaf_id, leaf_id);
+		w.store.put_nonce(&nonce, &owner.serialize(), "refresh").unwrap();
+		w.store.put_coin(&row).unwrap();
+		w.store.use_nonce(&nonce, &leaf_id).unwrap();
+		w.store.set_coin_state(&leaf_id, "lost", "dropped round").unwrap();
+		let wanted = json!({"nonce": hex(&nonce), "asset": asset.to_string(), "value": "500000",
+			"channel": arca_covenant::record_json::channel_json(&terms)});
+		let found = |w: &Wallet| w.find_held_leaf_for_wanted(&nonce, &wanted, None, &rtx, &BTreeSet::new(), None).unwrap().map(|f| f.0);
+		assert_eq!(found(&w), None, "a leaf lost with its round is not held");
+		w.store.set_exit(&leaf_id, "lost", &json!({"lost": {"amount": "30000"}}).to_string(), None).unwrap();
+		w.store.set_coin_state(&leaf_id, "lost", "its channel was closed on the chain with nothing of its side at its key").unwrap();
+		assert_eq!(found(&w), Some(leaf_id.clone()), "a leaf lost by its own exit is held");
+
+		// Settled from the leaves held: a participation naming the leaf's terms.
+		let body_leaf = json!({"leaf": {"asset": asset.to_string(), "value": "500000", "template": "channel-1",
+			"owner": owner.to_string(), "owner_nonce": hex(&nonce), "exit_delay_units": w_delay.units(),
+			"channel": arca_covenant::record_json::channel_json(&terms)}});
+		let held_body = json!({"restored": true, "outputs": [body_leaf]}).to_string();
+		w.store.put_participation("part-held", &held_body, "[]", &json!([wanted]).to_string()).unwrap();
+		w.store.set_participation("part-held", "forfeiting", None, Some(&rtx)).unwrap();
+		let done = w.try_complete_from_held_leaves("part-held", &held_body, "[]", Some(&rtx)).unwrap();
+		assert_eq!(done, Some(json!({"participation": "part-held", "state": "released", "round": rtx})));
+		assert_eq!(w.store.participation_state("part-held").unwrap().as_deref(), Some("released"));
+		assert_eq!(w.store.coin(&leaf_id).unwrap().unwrap().state, "lost");
+
+		// Settled from its published tree: one whose body names no outputs.
+		w.store.put_participation("part-tree", &json!({"restored": true}).to_string(), "[]", &json!([wanted]).to_string()).unwrap();
+		w.store.set_participation("part-tree", "forfeiting", None, Some(&rtx)).unwrap();
+		let (mut restored, mut not_recovered) = (vec![], vec![]);
+		let notes = w.restore_participations(&mut BTreeMap::new(), now, &mut restored, &mut not_recovered).unwrap();
+		assert!(notes.iter().any(|n| n["participation"] == json!("part-tree") && n["state"] == json!("released")), "{:?}", notes);
+		assert_eq!(w.store.participation_state("part-tree").unwrap().as_deref(), Some("released"));
+		assert!(not_recovered.is_empty(), "{:?}", not_recovered);
+		assert!(restored.iter().all(|r| r["leaf_id"] != json!(leaf_id)), "not said restored live: {:?}", restored);
+		assert!(!notes.iter().any(|n| n["note"].as_str().is_some_and(|t| t.contains("does not serve this leaf"))),
+			"no leaf said withheld: {:?}", notes);
+		let after = w.store.coin(&leaf_id).unwrap().unwrap();
+		assert_eq!(after.state, "lost", "{}", after.note);
+		assert!(w.store.is_exit_lost(&after).unwrap());
 	}
 
 	/// `settle_held_history` must group duplicate matching entries for one held
@@ -11022,7 +11196,8 @@ pub(crate) mod tests {
 
 	/// `restore_given` (`participation` + unsigned `transfer`), `restore_participations`,
 	/// and offboard-only `rebuild_participation` must fully protect `fill_spent` (even
-	/// if still `live` before `restore_given`), `superseded`, `spent`, `exited`, and
+	/// if still `live` before `restore_given`), `superseded`, `spent`, `exited`,
+	/// `lost` by its own exit (held as terminal as `exited`, no forfeit kept), and
 	/// non-superseded `lost` coins.
 	#[test]
 	fn restore_given_and_participations_protect_terminal_superseded_fill_spent_and_lost() {
@@ -11040,9 +11215,10 @@ pub(crate) mod tests {
 		let (spent_id, spent_rec, _spe, spent_tx) = make_board_coin(genesis, op, asset_x, [0xe9; 32], [0xea; 32], 122_000);
 		let (exited_id, exited_rec, _exe, exited_tx) = make_board_coin(genesis, op, asset_x, [0xeb; 32], [0xec; 32], 123_000);
 		let (lost_id, lost_rec, _le, lost_tx) = make_board_coin(genesis, op, asset_x, [0xed; 32], [0xee; 32], 124_000);
+		let (exit_lost_id, exit_lost_rec, _xe, exit_lost_tx) = make_board_coin(genesis, op, asset_x, [0xd1; 32], [0xd2; 32], 125_000);
 
 		let mut txs = fx.txs.clone();
-		txs.extend([sup_tx, repl_tx, spent_tx, exited_tx, lost_tx.clone()]);
+		txs.extend([sup_tx, repl_tx, spent_tx, exited_tx, lost_tx.clone(), exit_lost_tx]);
 		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(txs)), asset_x);
 		let mut st = MockOpState::new(
 			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
@@ -11085,6 +11261,13 @@ pub(crate) mod tests {
 		// 5. Non-superseded, non-fill-spent `lost` coin.
 		accept_board(&mut w, [0xed; 32], &lost_rec, &lost_id);
 		w.store.set_coin_state(&lost_id, "lost", "dropped round").unwrap();
+
+		// 6. A coin `lost` by its own exit, its exit kept as ended so.
+		accept_board(&mut w, [0xd1; 32], &exit_lost_rec, &exit_lost_id);
+		w.store.set_exit(&exit_lost_id, "lost", "{}", None).unwrap();
+		w.store.set_coin_state(&exit_lost_id, "lost", "its channel was closed on the chain with nothing of its side at its key").unwrap();
+		assert!(w.store.is_exit_lost(&w.store.coin(&exit_lost_id).unwrap().unwrap()).unwrap());
+		assert!(!w.store.is_exit_lost(&w.store.coin(&lost_id).unwrap().unwrap()).unwrap());
 
 		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
 		let w_genesis = w.genesis;
@@ -11183,6 +11366,7 @@ pub(crate) mod tests {
 			(sup_id.clone(), [0xe6; 32], "lost", 2u8),
 			(spent_id.clone(), [0xe9; 32], "spent", 3u8),
 			(exited_id.clone(), [0xeb; 32], "exited", 4u8),
+			(exit_lost_id.clone(), [0xd1; 32], "lost", 6u8),
 		];
 		for (cid, nonce, expected_state, tag) in &dead_cases {
 			let (valid, entry, pid_iss, pid_rel, on_iss, on_rel) = build_given_entry(&w, cid, *nonce, *tag);
@@ -11871,8 +12055,10 @@ pub(crate) mod tests {
 		let sup_nonce = [0x63; 32];
 		let (sup_id, sup_rec, _se, sup_tx) = make_board_coin(genesis, op, asset, sup_nonce, [0x64; 32], 151_000);
 		let (repl_id, repl_rec, _re, repl_tx) = make_board_coin(genesis, op, asset, sup_nonce, [0x65; 32], 152_000);
+		let exit_lost_nonce = [0x67; 32];
+		let (exit_lost_id, exit_lost_rec, _xe, exit_lost_tx) = make_board_coin(genesis, op, asset, exit_lost_nonce, [0x68; 32], 153_000);
 
-		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![lost_tx, sup_tx, repl_tx])), asset);
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![lost_tx, sup_tx, repl_tx, exit_lost_tx])), asset);
 		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(MockOpState::new(
 			json!({"genesis_hash": genesis.to_string(), "operator": op.to_string(), "keepers": {"keys": [], "required": 0}}),
 			vec![], 200, json!({}),
@@ -11896,6 +12082,14 @@ pub(crate) mod tests {
 		w.accept_coin(&unhex(&repl_rec).unwrap(), &repl_id, "mailbox").unwrap();
 		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost");
 		assert!(w.store.is_coin_superseded(&sup_id).unwrap());
+
+		// Set up a coin `lost` by its own exit.
+		let exit_lost_pk = w.keys.leaf_xonly(&exit_lost_nonce).unwrap();
+		w.store.put_nonce(&exit_lost_nonce, &exit_lost_pk.serialize(), "board").unwrap();
+		w.accept_coin(&unhex(&exit_lost_rec).unwrap(), &exit_lost_id, "mailbox").unwrap();
+		w.store.set_exit(&exit_lost_id, "lost", "{}", None).unwrap();
+		w.store.set_coin_state(&exit_lost_id, "lost", "its channel was closed on the chain with nothing of its side at its key").unwrap();
+		assert!(!w.store.can_revive_lost_coin(&w.store.coin(&exit_lost_id).unwrap().unwrap()).unwrap());
 
 		// A transfer of coin `cid` as the server serves it: its owner's checkpoint
 		// signature, and with `cosigned` the operator's over the same message.
@@ -11954,6 +12148,14 @@ pub(crate) mod tests {
 		w.restore_given(&sup_id, &sup_signed_entry, &sup_valid, now, &BTreeMap::new()).unwrap();
 		assert_eq!(w.store.coin(&sup_id).unwrap().unwrap().state, "lost",
 			"superseded dead terminal coin must skip co-signed transfer arm");
+
+		// Co-signed transfer on a coin `lost` by its own exit leaves it `lost`:
+		// its leaf went home on the chain, and no transfer spent it.
+		let (xl_valid, xl_signed_entry) = build_transfer_entry(&w, &exit_lost_id, exit_lost_nonce, "tr-exit-lost-signed", "signed", true);
+		w.restore_given(&exit_lost_id, &xl_signed_entry, &xl_valid, now, &BTreeMap::new()).unwrap();
+		let xl_after = w.store.coin(&exit_lost_id).unwrap().unwrap();
+		assert_eq!((xl_after.state.as_str(), xl_after.spent_by.as_deref()), ("lost", None),
+			"a coin lost by its own exit must not be made spent by a co-signed transfer");
 
 		// 4. `catch_up_due` ignores a `pass_retry_after` further in the future than
 		//    `CATCH_UP_EVERY` (simulating a backwards wall-clock jump), while still
