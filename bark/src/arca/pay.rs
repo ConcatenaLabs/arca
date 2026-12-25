@@ -14728,9 +14728,9 @@ pub(crate) mod tests {
 		}
 	}
 
-	/// [Medium-3] `swaps_listed(None, true)` (`swaps {open: true}`) matches
-	/// multi-coin partial returns and anchor-reorged returns back to their
-	/// swap row instead of emitting `swap: null`, never leaks `"returned"` (or
+	/// `swaps_listed(None, true)` (`swaps {open: true}`) matches multi-coin
+	/// partial returns and anchor-reorged returns back to their swap row
+	/// instead of emitting `swap: null`, never leaks `"returned"` (or
 	/// `"cancelled"` / `"done"`) swaps, and still emits genuine swap-less
 	/// returns as `swap: null`.
 	#[test]
