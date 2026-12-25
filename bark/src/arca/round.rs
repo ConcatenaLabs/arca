@@ -3217,13 +3217,16 @@ impl Wallet {
 				let Some(news) = self.store.participation_news(pid)? else { return Ok(false) };
 				let news: Value = serde_json::from_str(&news).map_err(|e| Error::Store(e.to_string()))?;
 				let mut last = 0u32;
-				for n in news["leaves"].as_array().cloned().unwrap_or_default() {
+				for n in news["leaves"].as_array().cloned().unwrap_or_default().into_iter()
+					.chain(news["claims"].as_array().cloned().unwrap_or_default())
+				{
 					let record = NewRecord::from_bytes(&unhex(n["record"].as_str().unwrap_or(""))?).map_err(Error::Store)?;
 					last = last.max(record.schedule().expiries().last().map(|e| e.to_consensus_u32()).unwrap_or(u32::MAX));
 				}
 				// Kept once the news names the round its leaves are of.
 				if !key.1.is_empty() && news["round"].as_str() == Some(key.1.as_str()) {
 					self.expiry_cache.borrow_mut().insert(key, last);
+					let _ = self.store.set_participation_news_expiry(pid, last);
 				}
 				last
 			},
@@ -3467,183 +3470,214 @@ impl Wallet {
 	/// and board it rests on is final again. Returns what changed.
 	pub(crate) fn follow_standing_rounds(&mut self) -> Result<Vec<Value>, Error> {
 		let mut changes = vec![];
-		let coins = self.store.coins()?;
-		// Each batch coin's unlock hash, read from its record once a process
-		// (a record never changes), and the coins each round and unlock hash
-		// open, indexed once: a participation's rounds are matched against
-		// every coin, and a wallet that trades all day holds thousands of both.
-		let mut opening: std::collections::HashMap<(&str, String), Vec<usize>> = std::collections::HashMap::new();
-		{
-			let mut memo = self.unlock_cache.borrow_mut();
-			for (i, c) in coins.iter().enumerate() {
-				if c.kind != "batch" {
+		// Read lost coins once: their `batch` bases identify any single-round
+		// released participation whose leaves might be revived, and their
+		// `transfer` coins are checked for revival below.
+		let lost_coins = self.store.coins_in("lost")?;
+		let mut lost_batch_rounds = BTreeSet::new();
+		for c in &lost_coins {
+			if c.kind == "batch" {
+				lost_batch_rounds.extend(c.bases.iter().cloned());
+			}
+		}
+		// Only participations that can actually act: non-single-round-released
+		// participations with a forfeit whose round has a batch coin, plus
+		// released participations whose round has a lost batch coin.
+		let candidates = self.store.standing_round_candidates(&lost_batch_rounds)?;
+		if !candidates.is_empty() {
+			let mut candidate_forfeits: Vec<(super::store::ParticipationRow, Vec<String>, BTreeMap<String, String>, Vec<ForfeitRow>)> =
+				Vec::with_capacity(candidates.len());
+			let mut needed_rounds = BTreeSet::new();
+			for p in candidates {
+				let (pid, _, given_json, _, state, _, _) = &p;
+				if matches!(state.as_str(), "submitting" | "withdrawn" | "refused") {
 					continue;
 				}
-				let unlock = memo.entry(c.leaf_id.clone()).or_insert_with(|| Self::record_of(c).ok().and_then(|r| NewRecord::of_coin(&r))
-					.map(|(record, _, _)| hex(&record.unlock_hash()))).clone();
-				let Some(unlock) = unlock else { continue };
-				for b in &c.bases {
-					let at = opening.entry((b.as_str(), unlock.clone())).or_default();
-					if at.last() != Some(&i) {
-						at.push(i);
+				let given: Vec<String> = serde_json::from_str(given_json).map_err(|e| Error::Store(e.to_string()))?;
+				let mut rounds: BTreeMap<String, String> = BTreeMap::new();
+				let mut forfeits: Vec<ForfeitRow> = vec![];
+				for f in self.store.forfeits_for(pid)? {
+					if given.contains(&f.leaf_id) {
+						needed_rounds.insert(f.round.clone());
+						rounds.insert(f.round.clone(), f.unlock_hash.clone());
+						forfeits.push(f);
+					}
+				}
+				if !rounds.is_empty() {
+					candidate_forfeits.push((p, given, rounds, forfeits));
+				}
+			}
+			// Load ONLY batch coins resting on the candidate participations' rounds
+			// via `batch_coin_base`, rather than scanning every historical coin.
+			let coins = self.store.batch_coins_for_bases(&needed_rounds)?;
+			let mut opening: std::collections::HashMap<(&str, String), Vec<usize>> = std::collections::HashMap::new();
+			{
+				let mut memo = self.unlock_cache.borrow_mut();
+				for (i, c) in coins.iter().enumerate() {
+					if c.kind != "batch" {
+						continue;
+					}
+					let unlock = memo.entry(c.leaf_id.clone()).or_insert_with(|| Self::record_of(c).ok().and_then(|r| NewRecord::of_coin(&r))
+						.map(|(record, _, _)| hex(&record.unlock_hash()))).clone();
+					let Some(unlock) = unlock else { continue };
+					for b in &c.bases {
+						let at = opening.entry((b.as_str(), unlock.clone())).or_default();
+						if at.last() != Some(&i) {
+							at.push(i);
+						}
 					}
 				}
 			}
-		}
-		let opened = |round: &str, h: &str| -> Vec<usize> { opening.get(&(round, h.to_string())).cloned().unwrap_or_default() };
-		let state_of: std::collections::HashMap<&str, &str> = coins.iter().map(|c| (c.leaf_id.as_str(), c.state.as_str())).collect();
-		for (pid, body, given, _, state, _, pround) in self.store.participations_not_in(&["submitting", "withdrawn", "refused"])? {
-			if matches!(state.as_str(), "submitting" | "withdrawn" | "refused") {
-				continue;
-			}
-			let is_restored = serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true));
-			let given: Vec<String> = serde_json::from_str(&given).map_err(|e| Error::Store(e.to_string()))?;
-			// Its rounds, each with the unlock hash its forfeits name.
-			let mut rounds: BTreeMap<String, String> = BTreeMap::new();
-			let mut forfeits: Vec<ForfeitRow> = vec![];
-			for f in self.store.forfeits_for(&pid)? {
-				if given.contains(&f.leaf_id) {
-					rounds.insert(f.round.clone(), f.unlock_hash.clone());
-					forfeits.push(f);
+			let opened = |round: &str, h: &str| -> Vec<usize> { opening.get(&(round, h.to_string())).cloned().unwrap_or_default() };
+			for ((pid, body, _, _, state, _, pround), given, rounds, forfeits) in candidate_forfeits {
+				let is_restored = serde_json::from_str::<Value>(&body).is_ok_and(|b| b["restored"] == json!(true));
+				let held_of = |k: &str| -> Vec<&super::store::CoinRow> { opened(k, &rounds[k]).into_iter().map(|i| &coins[i]).collect() };
+				// One round, released in it, its leaves not lost: nothing to follow.
+				if rounds.len() == 1 && state == "released" && pround.as_deref().is_some_and(|r| rounds.contains_key(r))
+					&& held_of(pround.as_deref().unwrap_or("")).iter().all(|c| c.state != "lost")
+				{
+					continue;
 				}
-			}
-			let held_of = |k: &str| -> Vec<&super::store::CoinRow> { opened(k, &rounds[k]).into_iter().map(|i| &coins[i]).collect() };
-			// One round, released in it, its leaves not lost: nothing to follow.
-			if rounds.len() == 1 && state == "released" && pround.as_deref().is_some_and(|r| rounds.contains_key(r))
-				&& held_of(pround.as_deref().unwrap_or("")).iter().all(|c| c.state != "lost")
-			{
-				continue;
-			}
-			let mut standing = vec![];
-			for k in rounds.keys() {
-				let txid = Txid::from_str(k).map_err(|e| Error::Store(e.to_string()))?;
-				if !held_of(k).is_empty() && self.chain.finality(&txid)?.is_final() {
-					standing.push(k.clone());
+				let mut standing = vec![];
+				for k in rounds.keys() {
+					let txid = Txid::from_str(k).map_err(|e| Error::Store(e.to_string()))?;
+					if !held_of(k).is_empty() && self.chain.finality(&txid)?.is_final() {
+						standing.push(k.clone());
+					}
 				}
-			}
-			let [k] = standing.as_slice() else { continue };
-			let leaves = held_of(k);
-			let already = state == "released" && pround.as_deref() == Some(k.as_str());
-			if !already || leaves.iter().any(|c| c.state == "lost") {
-				// A coin given up for this round that came back to the wallet on
-				// the chain while the round was out leaves its leaves to the
-				// operator.
-				let refunded = forfeits.iter().any(|f| &f.round == k && matches!(f.state.as_str(), "refunded" | "refunding"));
-				let exited = given.iter().any(|l| state_of.get(l.as_str()) == Some(&"exited"));
-				if refunded || exited {
-					let why = format!("round {} is in the chain again, but the coin given up for this leaf came back to the wallet on \
-						the chain while it was out (by {}): the leaf is the operator's, who sweeps it with its batch", k,
-						if refunded { "its forfeit's refund" } else { "its exit" });
-					for c in leaves.iter().filter(|c| matches!(c.state.as_str(), "live" | "pending" | "lost") && c.note != why) {
+				let [k] = standing.as_slice() else { continue };
+				let leaves = held_of(k);
+				let already = state == "released" && pround.as_deref() == Some(k.as_str());
+				if !already || leaves.iter().any(|c| c.state == "lost") {
+					// A coin given up for this round that came back to the wallet on
+					// the chain while the round was out leaves its leaves to the
+					// operator.
+					let refunded = forfeits.iter().any(|f| &f.round == k && matches!(f.state.as_str(), "refunded" | "refunding"));
+					let mut exited = false;
+					for l in &given {
+						if self.store.coin_state(l)?.as_deref() == Some("exited") {
+							exited = true;
+							break;
+						}
+					}
+					if refunded || exited {
+						let why = format!("round {} is in the chain again, but the coin given up for this leaf came back to the wallet on \
+							the chain while it was out (by {}): the leaf is the operator's, who sweeps it with its batch", k,
+							if refunded { "its forfeit's refund" } else { "its exit" });
+						for c in leaves.iter().filter(|c| matches!(c.state.as_str(), "live" | "pending" | "lost") && c.note != why) {
+							self.store.set_coin_state(&c.leaf_id, "lost", &why)?;
+							changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "lost", "why": why}));
+						}
+						continue;
+					}
+				}
+				if !already && is_restored {
+					// Restored participations settle only through paths that verify
+					// every wanted leaf and offboard and apply per-coin `spent` /
+					// `handed` rules (`try_complete_from_held_leaves`,
+					// `rebuild_participation`).
+					continue;
+				}
+				let Some((_, preimage, _)) = NewRecord::of_coin(&Self::record_of(leaves[0])?) else { continue };
+				let other_round_leaves: BTreeSet<String> = rounds.iter().filter(|(j, _)| *j != k)
+					.flat_map(|(j, h)| opened(j, h).into_iter().map(|i| coins[i].leaf_id.clone()))
+					.collect();
+				if !already {
+					let mut news = vec![];
+					for c in &leaves {
+						let Some((record, _, auths)) = NewRecord::of_coin(&Self::record_of(c)?) else { continue };
+						news.push(json!({"record": hex(&record.to_bytes()?), "nonce": hex(&c.owner_nonce),
+							"auths": auths.iter().map(|(s, t)| json!({"signature": hex(s.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()}));
+					}
+					let news = json!({"round": k, "leaves": news});
+					let why = format!("round {} of participation {} is final in the chain: the participation stands in it, and its leaves of \
+						any other round it was in are out of the chain", k, pid);
+					let given = given.clone();
+					let unlock = hex(&sha256::Hash::hash(&preimage).to_byte_array());
+					let leaves_ids: Vec<(String, [u8; 32])> = leaves.iter().map(|c| (c.leaf_id.clone(), c.owner_nonce)).collect();
+					self.store.atomically(|s| {
+						s.set_participation_news(&pid, &news.to_string())?;
+						s.set_participation(&pid, "released", Some(&hex(&preimage)), Some(k))?;
+						for l in &given {
+							let own = s.forfeits_of(l)?.iter().any(|f| f.participation == pid && &f.round == k && f.unlock_hash == unlock);
+							if !s.is_coin_superseded(l)? && s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
+								if own {
+									s.set_coin_spent(l, &format!("participation {}", pid))?;
+								} else {
+									s.set_coin_state(l, HANDED, &format!("participation {}: its new leaves in round {} stand without a forfeit of the \
+										wallet's own of this coin; held as given, and exitable", pid, k))?;
+								}
+							}
+							for f in s.forfeits_of(l)? {
+								if f.participation == pid && &f.round == k && f.state == "void" {
+									s.set_forfeit_state(l, k, "signed", &why)?;
+								}
+							}
+						}
+						for (leaf, nonce) in &leaves_ids {
+							if s.is_coin_superseded(leaf)? {
+								continue;
+							}
+							if s.nonce(nonce)?.and_then(|n| n.leaf_id).is_some_and(|cur| cur != *leaf && !other_round_leaves.contains(&cur)) {
+								continue;
+							}
+							s.wait_on_nonce(nonce)?;
+							s.use_nonce(nonce, leaf)?;
+						}
+						Ok(())
+					})?;
+					changes.push(json!({"participation": pid, "from": state, "to": "released", "round": k, "why": why}));
+				}
+				// Mark leaves of every other round out of the chain FIRST so the
+				// standing round's revival check never sees an out-of-chain sibling
+				// as live under the same owner key.
+				for (j, h) in rounds.iter().filter(|(j, _)| *j != k) {
+					for c in opened(j, h).into_iter().map(|i| &coins[i]).filter(|c| matches!(c.state.as_str(), "live" | "pending")) {
+						let why = format!("round {} is out of the chain: round {} of the same participation stands, and the wallet holds its \
+							leaves in their place", j, k);
 						self.store.set_coin_state(&c.leaf_id, "lost", &why)?;
 						changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "lost", "why": why}));
 					}
-					continue;
 				}
-			}
-			if !already && is_restored {
-				// Restored participations settle only through paths that verify
-				// every wanted leaf and offboard and apply per-coin `spent` /
-				// `handed` rules (`try_complete_from_held_leaves`,
-				// `rebuild_participation`).
-				continue;
-			}
-			let Some((_, preimage, _)) = NewRecord::of_coin(&Self::record_of(leaves[0])?) else { continue };
-			let other_round_leaves: BTreeSet<String> = rounds.iter().filter(|(j, _)| *j != k)
-				.flat_map(|(j, h)| opened(j, h).into_iter().map(|i| coins[i].leaf_id.clone()))
-				.collect();
-			if !already {
-				let mut news = vec![];
-				for c in &leaves {
-					let Some((record, _, auths)) = NewRecord::of_coin(&Self::record_of(c)?) else { continue };
-					news.push(json!({"record": hex(&record.to_bytes()?), "nonce": hex(&c.owner_nonce),
-						"auths": auths.iter().map(|(s, t)| json!({"signature": hex(s.as_ref()), "time": t.to_consensus_u32()})).collect::<Vec<_>>()}));
-				}
-				let news = json!({"round": k, "leaves": news});
-				let why = format!("round {} of participation {} is final in the chain: the participation stands in it, and its leaves of \
-					any other round it was in are out of the chain", k, pid);
-				let given = given.clone();
-				let unlock = hex(&sha256::Hash::hash(&preimage).to_byte_array());
-				let leaves_ids: Vec<(String, [u8; 32])> = leaves.iter().map(|c| (c.leaf_id.clone(), c.owner_nonce)).collect();
-				self.store.atomically(|s| {
-					s.set_participation_news(&pid, &news.to_string())?;
-					s.set_participation(&pid, "released", Some(&hex(&preimage)), Some(k))?;
-					for l in &given {
-						let own = s.forfeits_of(l)?.iter().any(|f| f.participation == pid && &f.round == k && f.unlock_hash == unlock);
-						if !s.is_coin_superseded(l)? && s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "given" | "forfeited")) {
-							if own {
-								s.set_coin_spent(l, &format!("participation {}", pid))?;
+				// Its leaves of the round that stands, the wallet's again; of every
+				// other round, out of the chain. A leaf read again past its expiry
+				// is checked as of that expiry: the round that stands holds its
+				// path, and its exit goes on until a sweep is final. One whose
+				// path a final sweep, or another spend, has cut — or one
+				// superseded under a reopened nonce — stays lost.
+				let lost_leaves: Vec<&super::store::CoinRow> = leaves.iter().copied().filter(|c| c.state == "lost").collect();
+				if !lost_leaves.is_empty() {
+					let now = self.now()?;
+					let swap_held = self.accepted_swap_coins()?;
+					for c in lost_leaves {
+						if !self.store.can_revive_lost_coin(c)? {
+							continue;
+						}
+						let record = Self::record_of(c)?;
+						let Ok(bases) = self.accepted_bases(&record) else { continue };
+						let Ok(valid) = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now)) else { continue };
+						if self.cut_by_final_spend(&valid)? {
+							continue;
+						}
+						let mut fin = true;
+						for t in &bases {
+							fin &= self.chain.finality(&t.txid())?.is_final();
+						}
+						let (to, note, why) = if fin {
+							if let Some(sid) = swap_held.get(&c.leaf_id) {
+								("offered", format!("swap {}", sid), format!("round {} is final in the chain again; coin stays held for swap {}", k, sid))
 							} else {
-								s.set_coin_state(l, HANDED, &format!("participation {}: its new leaves in round {} stand without a forfeit of the \
-									wallet's own of this coin; held as given, and exitable", pid, k))?;
+								let why = format!("round {} is final in the chain again", k);
+								("live", why.clone(), why)
 							}
-						}
-						for f in s.forfeits_of(l)? {
-							if f.participation == pid && &f.round == k && f.state == "void" {
-								s.set_forfeit_state(l, k, "signed", &why)?;
-							}
-						}
+						} else {
+							let why = format!("round {} is in the chain again, not yet final", k);
+							("pending", why.clone(), why)
+						};
+						self.store.set_coin_state(&c.leaf_id, to, &note)?;
+						changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": to, "why": why}));
 					}
-					for (leaf, nonce) in &leaves_ids {
-						if s.is_coin_superseded(leaf)? {
-							continue;
-						}
-						if s.nonce(nonce)?.and_then(|n| n.leaf_id).is_some_and(|cur| cur != *leaf && !other_round_leaves.contains(&cur)) {
-							continue;
-						}
-						s.wait_on_nonce(nonce)?;
-						s.use_nonce(nonce, leaf)?;
-					}
-					Ok(())
-				})?;
-				changes.push(json!({"participation": pid, "from": state, "to": "released", "round": k, "why": why}));
-			}
-			// Mark leaves of every other round out of the chain FIRST so the
-			// standing round's revival check never sees an out-of-chain sibling
-			// as live under the same owner key.
-			for (j, h) in rounds.iter().filter(|(j, _)| *j != k) {
-				for c in opened(j, h).into_iter().map(|i| &coins[i]).filter(|c| matches!(c.state.as_str(), "live" | "pending")) {
-					let why = format!("round {} is out of the chain: round {} of the same participation stands, and the wallet holds its \
-						leaves in their place", j, k);
-					self.store.set_coin_state(&c.leaf_id, "lost", &why)?;
-					changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "lost", "why": why}));
 				}
-			}
-			// Its leaves of the round that stands, the wallet's again; of every
-			// other round, out of the chain. A leaf read again past its expiry
-			// is checked as of that expiry: the round that stands holds its
-			// path, and its exit goes on until a sweep is final. One whose
-			// path a final sweep, or another spend, has cut — or one
-			// superseded under a reopened nonce — stays lost.
-			let now = self.now()?;
-			let swap_held = self.accepted_swap_coins()?;
-			for c in leaves.iter().filter(|c| c.state == "lost") {
-				if !self.store.can_revive_lost_coin(c)? {
-					continue;
-				}
-				let record = Self::record_of(c)?;
-				let Ok(bases) = self.accepted_bases(&record) else { continue };
-				let Ok(valid) = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now)) else { continue };
-				if self.cut_by_final_spend(&valid)? {
-					continue;
-				}
-				let mut fin = true;
-				for t in &bases {
-					fin &= self.chain.finality(&t.txid())?.is_final();
-				}
-				let (to, note, why) = if fin {
-					if let Some(sid) = swap_held.get(&c.leaf_id) {
-						("offered", format!("swap {}", sid), format!("round {} is final in the chain again; coin stays held for swap {}", k, sid))
-					} else {
-						let why = format!("round {} is final in the chain again", k);
-						("live", why.clone(), why)
-					}
-				} else {
-					let why = format!("round {} is in the chain again, not yet final", k);
-					("pending", why.clone(), why)
-				};
-				self.store.set_coin_state(&c.leaf_id, to, &note)?;
-				changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": to, "why": why}));
 			}
 		}
 		// A coin paid out of a leaf of a round that went out of the chain is
@@ -3652,30 +3686,33 @@ impl Wallet {
 		// expiry as before it (checked as of that expiry), unless a final
 		// sweep, another spend, or supersession under a reopened nonce blocks
 		// its revival.
-		let now = self.now()?;
-		let swap_held = self.accepted_swap_coins()?;
-		for c in self.store.coins_in("lost")?.into_iter().filter(|c| c.kind == "transfer") {
-			if !self.store.can_revive_lost_coin(&c)? {
-				continue;
+		let lost_transfers: Vec<super::store::CoinRow> = lost_coins.into_iter().filter(|c| c.kind == "transfer").collect();
+		if !lost_transfers.is_empty() {
+			let now = self.now()?;
+			let swap_held = self.accepted_swap_coins()?;
+			for c in lost_transfers {
+				if !self.store.can_revive_lost_coin(&c)? {
+					continue;
+				}
+				let record = Self::record_of(&c)?;
+				let Ok(bases) = self.accepted_bases(&record) else { continue };
+				let Ok(valid) = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now)) else { continue };
+				let mut fin = true;
+				for t in &bases {
+					fin &= self.chain.finality(&t.txid())?.is_final();
+				}
+				if !fin || valid.check_boards(|op| self.chain.unspent(op).unwrap_or(false)).is_err() || self.cut_by_final_spend(&valid)? {
+					continue;
+				}
+				let (to, note, why) = if let Some(sid) = swap_held.get(&c.leaf_id) {
+					("offered", format!("swap {}", sid), format!("every round and board it rests on is final in the chain again; coin stays held for swap {}", sid))
+				} else {
+					let why = "every round and board it rests on is final in the chain again".to_string();
+					("live", why.clone(), why)
+				};
+				self.store.set_coin_state(&c.leaf_id, to, &note)?;
+				changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": to, "why": why}));
 			}
-			let record = Self::record_of(&c)?;
-			let Ok(bases) = self.accepted_bases(&record) else { continue };
-			let Ok(valid) = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now)) else { continue };
-			let mut fin = true;
-			for t in &bases {
-				fin &= self.chain.finality(&t.txid())?.is_final();
-			}
-			if !fin || valid.check_boards(|op| self.chain.unspent(op).unwrap_or(false)).is_err() || self.cut_by_final_spend(&valid)? {
-				continue;
-			}
-			let (to, note, why) = if let Some(sid) = swap_held.get(&c.leaf_id) {
-				("offered", format!("swap {}", sid), format!("every round and board it rests on is final in the chain again; coin stays held for swap {}", sid))
-			} else {
-				let why = "every round and board it rests on is final in the chain again".to_string();
-				("live", why.clone(), why)
-			};
-			self.store.set_coin_state(&c.leaf_id, to, &note)?;
-			changes.push(json!({"leaf_id": c.leaf_id, "from": "lost", "to": to, "why": why}));
 		}
 		Ok(changes)
 	}

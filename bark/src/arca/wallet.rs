@@ -79,10 +79,6 @@ const ANCHOR_DEPTH_META: &str = "anchor_depth";
 /// Bitcoin blocks ([`Wallet::anchor_depth_floor`]); absent, the chain's own
 /// ([`super::chain::anchor_floor_of`]).
 const ANCHOR_FLOOR_META: &str = "anchor_depth_floor";
-/// The store's key for the rounds of released participations found final at
-/// the last complete re-check (a JSON list), not looked at again while the
-/// chain only grows.
-const FINAL_ROUNDS: &str = "final_rounds";
 /// The finality mode at the last complete re-check (`"legacy"` or `"explicit"`,
 /// or empty when the last pass saw unsteady explicit finality).
 const TIP_FINALITY_MODE: &str = "tip_finality_mode";
@@ -2082,7 +2078,7 @@ impl Wallet {
 		if forfeited.is_empty() {
 			return Ok(out);
 		}
-		for (_, _, given, wanted, state, _, _) in self.store.participations_in(&["released"])? {
+		for (_, _, given, wanted, state, _, _) in self.store.released_participations_for_leaves(&forfeited)? {
 			if state != "released" || !forfeited.iter().any(|l| given.contains(l.as_str())) {
 				continue;
 			}
@@ -3637,7 +3633,7 @@ impl Wallet {
 		}
 		self.chain.read_ahead_of(&bases, &outpoints);
 		let now = MedianTime::from_consensus(tip.median_time).map_err(|e| Error::Node(e.to_string()))?;
-		let before: BTreeMap<String, String> = self.store.coin_states()?;
+		let mut before: BTreeMap<String, String> = self.store.active_coin_states()?;
 		// A step of an offline-refresh plan the wallet took up whose round can
 		// never return did not happen: the coin it gave up is the wallet's
 		// again, and is checked with the others below.
@@ -3701,7 +3697,7 @@ impl Wallet {
 					let why = format!("rests on {}, which is out of the chain while a coin it spends is spent by another transaction that is \
 						final: the coin is worth nothing while that stands, and the wallet follows it should the parent chain bring {} back", base, base);
 					self.store.set_coin_state(&c.leaf_id, "lost", &why)?;
-					let back = self.round_lost(&base)?;
+					let back = self.round_lost(&base, &mut before)?;
 					changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "lost", "why": why, "given_back": back}));
 					continue;
 				},
@@ -3754,8 +3750,9 @@ impl Wallet {
 		if !all {
 			for mut ch in self.watch_lineages()? {
 				let id = ch["leaf_id"].as_str().unwrap_or("").to_string();
+				let prev_from = changes.iter().find(|c| c["leaf_id"].as_str() == Some(id.as_str())).and_then(|c| c.get("from").cloned());
 				changes.retain(|c| c["leaf_id"].as_str() != Some(id.as_str()));
-				ch["from"] = json!(before.get(&id));
+				ch["from"] = before.get(&id).map(|s| json!(s)).or(prev_from).unwrap_or_else(|| ch["from"].clone());
 				changes.push(ch);
 			}
 			lap("lineages", &mut at);
@@ -3772,41 +3769,48 @@ impl Wallet {
 		// only grown since (`grown`: no rollback, unchanged anchor status and
 		// finality mode, and on explicit finality a healthy tip and
 		// non-decreasing reference `anchordepth`), so it is not looked at
-		// again until one of those changes: a wallet that releases a
-		// participation at every trade holds hundreds of rounds, each one read
-		// of the node a re-check, once a block.
-		let known_final: BTreeSet<String> = if grown {
-			self.store.meta(FINAL_ROUNDS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
-		} else {
-			BTreeSet::new()
-		};
-		let mut parts = vec![];
-		let mut still_final: BTreeSet<String> = BTreeSet::new();
-		for p in self.store.participations_in(&["released"])? {
-			if p.4 == "released" && p.6.is_some() && !self.new_leaves_expired(&p.0)? {
-				if let Some(r) = p.6.as_deref().filter(|r| known_final.contains(*r)) {
-					still_final.insert(r.to_string());
+		// again until one of those changes: only unexpired released
+		// participations not yet recorded in `final_round` are read.
+		let mut parts: Vec<(String, String)> = vec![];
+		let mut legacy_skipped_final: BTreeSet<String> = BTreeSet::new();
+		for (pid, r, news_expiry) in self.store.released_unexpired_rounds(now_s, grown)? {
+			if news_expiry.is_none() {
+				if self.new_leaves_expired(&pid)? && !self.store.participation_has_board_coin(&pid)? {
 					continue;
 				}
-				parts.push(p);
+				if grown && self.store.is_final_round(&r)? {
+					legacy_skipped_final.insert(r);
+					continue;
+				}
 			}
+			parts.push((pid, r));
 		}
-		let skipped_final = still_final.len();
-		let released: Vec<Txid> = parts.iter().filter_map(|p| p.6.as_deref()).filter_map(|r| Txid::from_str(r).ok())
+		let skipped_final = if grown {
+			if legacy_skipped_final.is_empty() {
+				self.store.count_final_unexpired_released_rounds(now_s)?
+			} else {
+				let mut skipped = self.store.final_unexpired_released_rounds(now_s)?;
+				skipped.extend(legacy_skipped_final);
+				skipped.len()
+			}
+		} else {
+			0
+		};
+		let released: Vec<Txid> = parts.iter().filter_map(|(_, r)| Txid::from_str(r).ok())
 			.collect::<BTreeSet<_>>().into_iter().collect();
 		self.chain.read_ahead_of(&released, &[]);
-		for (pid, _, _, _, state, _, pround) in parts {
-			let Some(r) = pround.filter(|_| state == "released") else { continue };
-			if self.new_leaves_expired(&pid)? {
+		let mut confirmed_final: BTreeSet<String> = BTreeSet::new();
+		for (pid, r) in parts {
+			if self.store.participation_state(&pid)?.as_deref() != Some("released") {
 				continue;
 			}
 			let Some(raw) = self.store.tx(&r)? else { continue };
 			let round: Transaction = elements::encode::deserialize(&raw).map_err(|e| Error::Store(e.to_string()))?;
 			if self.chain.gone(&round)? {
-				let back = self.round_lost(&round.txid())?;
+				let back = self.round_lost(&round.txid(), &mut before)?;
 				changes.push(json!({"round": r, "can_never_return": true, "participations": back}));
 			} else if self.chain.finality(&round.txid())?.is_final() {
-				still_final.insert(r);
+				confirmed_final.insert(r);
 			}
 		}
 		lap("participations", &mut at);
@@ -3816,18 +3820,23 @@ impl Wallet {
 		// What the lineage watch does to a coin is the coin's one change.
 		for mut ch in self.watch_lineages()? {
 			let id = ch["leaf_id"].as_str().unwrap_or("").to_string();
+			let prev_from = changes.iter().find(|c| c["leaf_id"].as_str() == Some(id.as_str())).and_then(|c| c.get("from").cloned());
 			changes.retain(|c| c["leaf_id"].as_str() != Some(id.as_str()));
-			ch["from"] = json!(before.get(&id));
+			ch["from"] = before.get(&id).map(|s| json!(s)).or(prev_from).unwrap_or_else(|| ch["from"].clone());
 			changes.push(ch);
 		}
 		lap("lineages", &mut at);
-		// Kept atomically for the next complete re-check: only the rounds of
-		// participations still followed, together with the tip, anchor word,
-		// finality mode, and start-of-pass reference explicit-final block.
-		let final_rounds_json = serde_json::to_string(&still_final).map_err(|e| Error::Store(e.to_string()))?;
+		// Kept atomically for the next complete re-check: final rounds updated
+		// incrementally when steady (or replaced on full re-check), together
+		// with the tip, anchor word, finality mode, and start-of-pass
+		// reference explicit-final block.
 		let next_ref_str = format_final_ref(next_ref);
 		self.store.atomically(|s| {
-			s.set_meta(FINAL_ROUNDS, &final_rounds_json)?;
+			if grown {
+				s.add_final_rounds(&confirmed_final)?;
+			} else {
+				s.replace_final_rounds(&confirmed_final)?;
+			}
 			s.set_meta("tip_height", &tip.height.to_string())?;
 			s.set_meta("tip_hash", &tip.hash.to_string())?;
 			s.set_meta("tip_anchors", &anchors)?;
@@ -4200,10 +4209,10 @@ impl Wallet {
 	/// [`super::round::HANDED`]) is given up to the next run as well, as it
 	/// was before the round took its place: given back or brought home as
 	/// any coin of the participation is.
-	fn round_lost(&mut self, round: &Txid) -> Result<Vec<Value>, Error> {
+	fn round_lost(&mut self, round: &Txid, before: &mut BTreeMap<String, String>) -> Result<Vec<Value>, Error> {
 		let r = round.to_string();
 		let mut back = vec![];
-		for (pid, _, given, wanted, state, _, pround) in self.store.participations_in(&["released", "forfeiting"])? {
+		for (pid, _, given, wanted, state, _, pround) in self.store.participations_in_round(&r, &["released", "forfeiting"])? {
 			if pround.as_deref() != Some(r.as_str()) || !matches!(state.as_str(), "released" | "forfeiting") {
 				continue;
 			}
@@ -4212,29 +4221,132 @@ impl Wallet {
 			let nonces: Vec<[u8; 32]> = wanted.as_array().cloned().unwrap_or_default().iter()
 				.filter_map(|w| w["nonce"].as_str().and_then(|n| unhex32(n).ok())).collect();
 			let why = format!("round {} of participation {} can never return: the coin is given up to the participation's next run", r, pid);
-			self.store.atomically(|s| {
+			let transitioned: Vec<(String, String)> = self.store.atomically(|s| {
 				// The next run wants its leaves under the same owner nonces.
 				for n in &nonces {
 					s.wait_on_nonce(n)?;
 				}
+				let mut moved = vec![];
 				for l in &given {
 					for f in s.forfeits_of(l)? {
 						if f.round == r && matches!(f.state.as_str(), "settled" | "claimed" | "claiming") {
 							s.set_forfeit_state(l, &r, "signed", &why)?;
 						}
 					}
-					if s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "spent" | "forfeited" | super::round::HANDED)) {
+					if let Some(c) = s.coin(l)? && matches!(c.state.as_str(), "spent" | "forfeited" | super::round::HANDED) {
+						moved.push((l.clone(), c.state));
 						s.set_coin_state(l, "given", &why)?;
 					}
 				}
-				s.set_participation(&pid, "pending", None, None)
+				s.set_participation(&pid, "pending", None, None)?;
+				Ok(moved)
 			})?;
+			for (lid, prev_state) in transitioned {
+				before.entry(lid).or_insert(prev_state);
+			}
 			for f in self.store.forfeits_in("signed")?.into_iter().filter(|f| f.round == r) {
 				back.push(self.watch_forfeit_now(&f));
 			}
 			back.push(json!({"participation": pid, "state": "pending", "note": why}));
 		}
 		Ok(back)
+	}
+
+	/// Whether the chain has only grown steadily since the last complete
+	/// re-check (no rollback, unchanged anchor word and finality mode, and
+	/// healthy non-decreasing explicit reference depth), along with the
+	/// current finality steadiness and reference explicit-final block (if any).
+	fn chain_grown_since_recheck(&self, tip: &super::chain::Tip)
+		-> Result<(bool, super::chain::FinalitySteady, Option<(elements::BlockHash, u64)>), Error>
+	{
+		let last_h: Option<u64> = self.store.meta("tip_height")?.and_then(|v| v.parse().ok());
+		let last_hash = self.store.meta("tip_hash")?;
+		let reorg = match (last_h, &last_hash) {
+			(Some(h), Some(hash)) => self.chain.block_hash(h)?.map(|b| b.to_string()).as_ref() != Some(hash),
+			_ => false,
+		};
+		let anchors = self.chain.anchor_word()?;
+		let steady = self.chain.finality_steady(&tip.hash)?;
+		let (steady_ok, kept_ref) = self.finality_steady_since(steady)?;
+		let grown = last_h.is_some() && !reorg && self.store.meta("tip_anchors")?.as_deref() == Some(anchors.as_str()) && steady_ok;
+		let ref_block = match steady {
+			super::chain::FinalitySteady::Explicit => kept_ref.or_else(|| self.chain.latest_final_ref(tip).ok().flatten()),
+			_ => None,
+		};
+		Ok((grown, steady, ref_block))
+	}
+
+	/// Safely prunes terminal historical records older than `retain_seconds`
+	/// (default 48 hours) and past chain expiry, preserving all nonces, active
+	/// state, lineage parents, witness heads, and referenced transactions, and
+	/// optionally compacts the SQLite file with `VACUUM`.
+	pub fn compact(&mut self, retain_seconds: Option<u64>, vacuum: bool) -> Result<Value, Error> {
+		self.chain.new_command();
+		let tip = self.chain.tip().ok();
+		let now_chain = tip.as_ref().map(|t| t.median_time);
+		// Only trust cached `final_round` rows without a live node finality check
+		// when the chain has steadily grown since the last complete re-check.
+		// After any rollback or finality drop — or for offline-expired rounds
+		// absent from `final_round` — verify round finality live against the node.
+		let (grown, start_steady, start_ref) = match &tip {
+			Some(t) => self.chain_grown_since_recheck(t).unwrap_or((false, super::chain::FinalitySteady::Unsteady, None)),
+			None => (false, super::chain::FinalitySteady::Unsteady, None),
+		};
+		let opts = super::store::CompactOptions {
+			retain_seconds: retain_seconds.unwrap_or(super::store::DEFAULT_COMPACT_RETAIN_SECONDS),
+			now_chain,
+			vacuum,
+			..Default::default()
+		};
+		let report = if let Some(start_tip) = tip {
+			let start_anchors = self.chain.anchor_word().ok();
+			let chain = &self.chain;
+			let mut check_final = |round: &str, cached_final: bool| -> Result<bool, Error> {
+				if chain.tip().ok().map(|t| t.hash) != Some(start_tip.hash)
+					|| chain.anchor_word().ok() != start_anchors
+				{
+					return Ok(false);
+				}
+				if grown && cached_final {
+					return Ok(true);
+				}
+				let Ok(txid) = Txid::from_str(round) else { return Ok(false) };
+				Ok(chain.finality(&txid).map(|f| f.is_final()).unwrap_or(false))
+			};
+			let mut view_consistent = || -> Result<bool, Error> {
+				chain.new_command();
+				if chain.tip().ok().map(|t| t.hash) != Some(start_tip.hash)
+					|| chain.anchor_word().ok() != start_anchors
+				{
+					return Ok(false);
+				}
+				let Ok(cur_steady) = chain.finality_steady(&start_tip.hash) else { return Ok(false) };
+				let same_steady = matches!(
+					(start_steady, cur_steady),
+					(super::chain::FinalitySteady::Legacy, super::chain::FinalitySteady::Legacy)
+					| (super::chain::FinalitySteady::Explicit, super::chain::FinalitySteady::Explicit)
+					| (super::chain::FinalitySteady::Unsteady, super::chain::FinalitySteady::Unsteady)
+				);
+				if !same_steady {
+					return Ok(false);
+				}
+				if let Some((ref_hash, ref_depth)) = start_ref {
+					if !chain.final_ref_depth(&ref_hash).ok().flatten().is_some_and(|d| d >= ref_depth) {
+						return Ok(false);
+					}
+				}
+				Ok(true)
+			};
+			self.store.compact_with_finality(&opts, Some(&mut check_final), Some(&mut view_consistent))?
+		} else {
+			self.store.compact(&opts)?
+		};
+		self.unlock_cache.borrow_mut().clear();
+		self.expiry_cache.borrow_mut().clear();
+		self.resolved.borrow_mut().clear();
+		*self.base_index.borrow_mut() = Default::default();
+		self.roots_cache.borrow_mut().clear();
+		serde_json::to_value(report).map_err(|e| Error::Store(e.to_string()))
 	}
 
 	// -----------------------------------------------------------------------
@@ -6601,6 +6713,670 @@ mod tests {
 		stop.store(true, Ordering::Relaxed);
 		let _ = std::net::TcpStream::connect(addr);
 		let _ = server.join();
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `compact` via `Wallet::compact` / `command::run("compact", ...)` preserves
+	/// a spent expired parent `Board` coin referenced inside an active `Transfer`
+	/// coin's `CoinRecord::parents()` lineage, preserves nonces and `used_salt`,
+	/// and `swaps_listed(..., true)` returns only open swaps without scanning
+	/// terminal history.
+	#[test]
+	fn wallet_compact_preserves_transfer_parent_lineage_and_open_swaps_filter() {
+		use arca_covenant::spend::Pair;
+		use arca_covenant::transfer::{NewLeaf, Transfer, TransferInput};
+		use arca_covenant::{BoardRecord, ExplicitOutput, Template};
+
+		let dir = bare_wallet("wallet-compact-lineage");
+		let mut w = Wallet::open(&dir).unwrap();
+		let op = key(9).x_only_public_key().0;
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let delay = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+
+		let now_wall = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs() as i64;
+		let old_wall = now_wall - 7 * 86_400;
+		let old_exp = 1_700_000_000u32;
+		let now_chain = old_exp + 7 * 86_400;
+
+		// Build a real BoardRecord (parent) and a Transfer CoinRecord spending it (child).
+		let parent_nonce = [0x11u8; 32];
+		let parent_owner = w.keys.leaf(&parent_nonce).unwrap().x_only_public_key().0;
+		let board_rec = BoardRecord {
+			template: Template::Board1,
+			owner: parent_owner,
+			owner_nonce: parent_nonce,
+			operator_nonce: [0x22u8; 32],
+			exit_delay: delay,
+			asset,
+			value: 50_000,
+			chain: w.genesis,
+			operator: op,
+			landing: None,
+		};
+		let parent_leaf_id = board_rec.leaf_id().to_string();
+		let parent_salt = board_rec.salt();
+		let parent_tx = format!("{:064x}", 12345u32);
+		w.store.put_tx(&parent_tx, &[0xde, 0xad], "base").unwrap();
+		w.store.put_nonce(&parent_nonce, &parent_owner.serialize(), "board").unwrap();
+		w.store.use_nonce(&parent_nonce, &parent_leaf_id).unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: parent_leaf_id.clone(),
+			owner_nonce: parent_nonce,
+			kind: "board".into(),
+			asset: asset.to_string(),
+			value: 50_000,
+			record: CoinRecord::Board(board_rec).to_bytes().unwrap(),
+			salt: parent_salt,
+			state: "spent".into(),
+			note: String::new(),
+			expiry: old_exp,
+			bases: vec![parent_tx.clone()],
+			spent_by: Some("child".into()),
+		}).unwrap();
+		w.store.conn_for_tests().execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1",
+			rusqlite::params![parent_leaf_id, old_wall]).unwrap();
+
+		let child_nonce = [0x33u8; 32];
+		let child_owner = w.keys.leaf(&child_nonce).unwrap().x_only_public_key().0;
+		let child_leaf = NewLeaf {
+			owner: child_owner,
+			owner_nonce: child_nonce,
+			creator_nonce: [0x44u8; 32],
+			exit_delay: delay,
+			htlc: None,
+			landing: None,
+			v2: false,
+			lock: None,
+		};
+		let child_salt = child_leaf.salt();
+		let dummy_sig = elements::secp256k1_zkp::schnorr::Signature::from_slice(&[1u8; 64]).unwrap();
+		let child_record = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: CoinRecord::Board(board_rec),
+				checkpoint_value: 50_000,
+				checkpoint: Pair { owner: dummy_sig, operator: dummy_sig },
+				reassignment: Pair { owner: dummy_sig, operator: dummy_sig },
+				exit: true,
+				lock: None,
+			}],
+			outputs: vec![ExplicitOutput::new(asset, 50_000, elements::Script::new())],
+			index: 0,
+			leaf: child_leaf,
+		}));
+		let child_id = format!("{:064x}", 99999u32);
+		w.store.put_nonce(&child_nonce, &child_owner.serialize(), "transfer").unwrap();
+		w.store.use_nonce(&child_nonce, &child_id).unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: child_id.clone(),
+			owner_nonce: child_nonce,
+			kind: "transfer".into(),
+			asset: asset.to_string(),
+			value: 50_000,
+			record: child_record.to_bytes().unwrap(),
+			salt: child_salt,
+			state: "live".into(),
+			note: String::new(),
+			expiry: old_exp, // even past expiry, active live child protects spent parent!
+			bases: vec![parent_tx.clone()],
+			spent_by: None,
+		}).unwrap();
+
+		// Also seed an unrelated expired spent coin + 200 done/cancelled swaps + 1 open swap.
+		let unref_nonce = [0x55u8; 32];
+		let unref_owner = w.keys.leaf(&unref_nonce).unwrap().x_only_public_key().0;
+		let unref_salt = [0x66u8; 32];
+		let unref_id = format!("{:064x}", 77777u32);
+		let unref_tx = format!("{:064x}", 77778u32);
+		w.store.put_tx(&unref_tx, &[1, 2], "base").unwrap();
+		w.store.put_nonce(&unref_nonce, &unref_owner.serialize(), "board").unwrap();
+		w.store.use_nonce(&unref_nonce, &unref_id).unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: unref_id.clone(),
+			owner_nonce: unref_nonce,
+			kind: "board".into(),
+			asset: asset.to_string(),
+			value: 1000,
+			record: vec![0; 64],
+			salt: unref_salt,
+			state: "spent".into(),
+			note: String::new(),
+			expiry: old_exp,
+			bases: vec![unref_tx.clone()],
+			spent_by: Some("gone".into()),
+		}).unwrap();
+		w.store.conn_for_tests().execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1",
+			rusqlite::params![unref_id, old_wall]).unwrap();
+
+		for i in 0..200 {
+			let sid = format!("s-term-{:04}", i);
+			w.store.put_swap(&sid, "maker", r#"{"give":{"asset":"aa","value":"1"},"want":{"asset":"bb","value":"1"}}"#).unwrap();
+			w.store.set_swap(&sid, if i % 2 == 0 { "done" } else { "cancelled" }, None).unwrap();
+			w.store.conn_for_tests().execute("UPDATE swap SET created_at = ?2 WHERE id = ?1",
+				rusqlite::params![sid, old_wall]).unwrap();
+		}
+		w.store.put_swap("s-open", "maker", r#"{"give":{"asset":"aa","value":"1"},"want":{"asset":"bb","value":"1"}}"#).unwrap();
+
+		// `swaps_listed(None, true)` returns ONLY the 1 open swap; `swaps()` returns all 201.
+		assert_eq!(w.swaps_listed(None, true).unwrap().as_array().unwrap().len(), 1);
+		assert_eq!(w.swaps().unwrap().as_array().unwrap().len(), 201);
+
+		// Compact with known chain median time.
+		let rep = w.store.compact(&crate::arca::store::CompactOptions {
+			retain_seconds: crate::arca::store::DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: true,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+
+		assert_eq!(rep.deleted.coin, 1, "only unrelated expired spent coin pruned");
+		assert_eq!(rep.deleted.tx, 1, "only unrelated tx pruned");
+		assert_eq!(rep.deleted.swap, 200);
+		assert!(w.store.coin(&child_id).unwrap().is_some());
+		assert!(w.store.coin(&parent_leaf_id).unwrap().is_some(),
+			"spent expired parent coin in active Transfer lineage MUST be preserved");
+		assert!(w.store.tx(&parent_tx).unwrap().is_some(), "parent base tx MUST be preserved");
+		assert!(w.store.coin(&unref_id).unwrap().is_none());
+		assert_eq!(w.store.salt_used(&unref_salt).unwrap().as_deref(), Some(unref_id.as_str()));
+		assert_eq!(w.store.nonces().unwrap().len(), 3, "all nonces preserved");
+		assert_eq!(w.swaps().unwrap().as_array().unwrap().len(), 1);
+
+		// Verify `command::run(..., "compact", ...)` dispatches cleanly without needing witness/recheck.
+		let cmd_out = crate::arca::command::run(&mut w, "compact", &json!({"retain_seconds": 0, "vacuum": false})).unwrap();
+		assert_eq!(cmd_out["result"]["vacuumed"], json!(false));
+		assert_eq!(cmd_out["result"]["preserved"]["nonces"], json!(3));
+
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `Wallet::compact` clears `base_index` and `roots_cache` alongside
+	/// `unlock_cache`, `expiry_cache`, and `resolved`.
+	#[test]
+	fn wallet_compact_clears_base_index_and_roots_cache() {
+		let dir = bare_wallet("wallet-compact-caches");
+		let mut w = Wallet::open(&dir).unwrap();
+		w.unlock_cache.borrow_mut().insert("p1".into(), Some("r1".into()));
+		w.expiry_cache.borrow_mut().insert(("p1".into(), "r1".into()), 123);
+		w.roots_cache.borrow_mut().insert("l1".into(), (vec!["b1".into()], vec![]));
+		w.base_index.borrow_mut().txs.insert(Txid::all_zeros().to_string(), Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![],
+		});
+
+		let _ = w.compact(None, false).unwrap();
+		assert!(w.unlock_cache.borrow().is_empty());
+		assert!(w.expiry_cache.borrow().is_empty());
+		assert!(w.resolved.borrow().is_empty());
+		assert!(w.roots_cache.borrow().is_empty(), "roots_cache must be cleared on compact");
+		assert!(w.base_index.borrow().txs.is_empty() && w.base_index.borrow().by_output.is_empty(),
+			"base_index must be cleared on compact");
+
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `recheck_scope` counts the exact distinct union of indexed and legacy
+	/// final unexpired released rounds (`rounds_final_skipped`), and preserves
+	/// `"from": "spent"` when `round_lost` + `watch_lineages` act on the same
+	/// coin in one pass.
+	#[test]
+	fn recheck_scope_skipped_final_union_and_round_lost_lineage_from_spent() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+		use elements::BlockHash;
+		use elements::hashes::sha256d;
+
+		let _serial = super::super::chain::gap_serial();
+		let dir = bare_wallet("recheck-union-from-spent");
+
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		let url = format!("http://{}/", addr);
+
+		{
+			let store = Store::open(&dir.join(DB_FILE)).unwrap();
+			store.set_meta("node_url", &url).unwrap();
+		}
+		let mut w = Wallet::open(&dir).unwrap();
+
+		let op_kp = key(9);
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+
+		// 1. Seed two distinct final unexpired released rounds:
+		//    - `r1` has an indexed participation (`news_expiry` cached > now) AND an uncacheable legacy participation (`news = None`).
+		//    - `r2` has ONLY an uncacheable legacy participation (`news = None`).
+		//    The exact distinct union `{r1, r2}` has size 2 (neither `1.max(2)` accidentally nor `1 + 2 = 3`).
+		let r1 = "11".repeat(32);
+		let r2 = "22".repeat(32);
+		w.store.put_participation("p-idx-r1", "{}", "[]", "[]").unwrap();
+		w.store.set_participation("p-idx-r1", "released", None, Some(&r1)).unwrap();
+		w.store.set_participation_news_expiry("p-idx-r1", 1_900_000_000).unwrap();
+		w.store.put_participation("p-leg-r1", "{}", "[]", "[]").unwrap();
+		w.store.set_participation("p-leg-r1", "released", None, Some(&r1)).unwrap();
+		w.store.put_participation("p-leg-r2", "{}", "[]", "[]").unwrap();
+		w.store.set_participation("p-leg-r2", "released", None, Some(&r2)).unwrap();
+		w.store.add_final_rounds(&BTreeSet::from([r1.clone(), r2.clone()])).unwrap();
+
+		// 2. Build a real Transfer coin `C` resting on a `Board` tx, starting in `"spent"`,
+		//    given to a `"released"` participation `p-lost` in round `round_gone` whose input
+		//    is spent by a final tx (`conflict_tx`), AND whose board output is ALSO spent on
+		//    chain so `watch_lineages()` triggers on `C` right after `round_lost` moves it
+		//    from `"spent"` -> `"given"`.
+		let (transfer_rec, transfer_valid, board_tx, c_nonce) =
+			super::super::pay::tests::make_coin_at_depth(&w.keys, &op_kp, w.genesis.genesis_hash(), asset, 49_000, 1, 0x31);
+		let board_txid = board_tx.txid().to_string();
+		let board_outpoint = OutPoint::new(board_tx.txid(), 0);
+		let c_owner = w.keys.leaf(&c_nonce).unwrap().x_only_public_key().0;
+		let transfer_leaf_id = transfer_valid.id.to_string();
+
+		// Competing transaction spending `board_outpoint` in block 101 (so `watch_lineages` sees board spent).
+		let board_spender_tx = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: board_outpoint, ..Default::default() }],
+			output: vec![TxOut::default()],
+		};
+		let board_spender_txid = board_spender_tx.txid().to_string();
+
+		// Funding tx in block 100 whose output `shared_in` is spent by `conflict_tx` in block 101,
+		// making `round_gone` permanently gone (`chain.gone(&round_gone) == true`).
+		let shared_funding_tx = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([0x82; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![TxOut { value: elements::confidential::Value::Explicit(5), ..Default::default() }],
+		};
+		let shared_funding_txid = shared_funding_tx.txid().to_string();
+		let shared_in = OutPoint::new(shared_funding_tx.txid(), 0);
+		let round_gone = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: shared_in, ..Default::default() }],
+			output: vec![TxOut::default()],
+		};
+		let round_gone_id = round_gone.txid().to_string();
+		let conflict_tx = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: shared_in, ..Default::default() }],
+			output: vec![TxOut { value: elements::confidential::Value::Explicit(1), ..Default::default() }],
+		};
+		let conflict_txid = conflict_tx.txid().to_string();
+
+		let compute_mr = |txs: &[Transaction]| -> elements::TxMerkleNode {
+			let mut level: Vec<[u8; 32]> = txs.iter().map(|t| t.txid().to_byte_array()).collect();
+			while level.len() > 1 {
+				if level.len() % 2 == 1 {
+					level.push(*level.last().unwrap());
+				}
+				level = level.chunks(2).map(|p| {
+					let mut buf = [0u8; 64];
+					buf[..32].copy_from_slice(&p[0]);
+					buf[32..].copy_from_slice(&p[1]);
+					sha256d::Hash::hash(&buf).to_byte_array()
+				}).collect();
+			}
+			elements::TxMerkleNode::from_byte_array(level[0])
+		};
+		let make_block = |height: u32, prev: BlockHash, time: u32, txs: Vec<Transaction>| -> elements::Block {
+			let merkle_root = compute_mr(&txs);
+			elements::Block {
+				header: elements::BlockHeader {
+					version: 4,
+					prev_blockhash: prev,
+					merkle_root,
+					time,
+					height,
+					bitcoin_anchor: Some((height, BlockHash::from_byte_array([height as u8; 32]))),
+					pos_witness: None,
+					ext: elements::BlockExtData::Proof {
+						challenge: elements::Script::new(),
+						solution: elements::Script::new(),
+					},
+				},
+				txdata: txs,
+			}
+		};
+		let b100 = make_block(100, BlockHash::all_zeros(), 1_700_000_000, vec![board_tx.clone(), shared_funding_tx.clone()]);
+		let hash100 = b100.block_hash();
+		let b101 = make_block(101, hash100, 1_700_000_060, vec![conflict_tx.clone(), board_spender_tx.clone()]);
+		let hash101 = b101.block_hash();
+
+		// Mark previous complete recheck steady at height 100 on legacy finality mode
+		// (`tip_anchors` is populated from `w.chain.anchor_word()` once the server starts).
+		w.store.set_meta("tip_height", "100").unwrap();
+		w.store.set_meta("tip_hash", &hash100.to_string()).unwrap();
+		w.store.set_meta(TIP_FINALITY_MODE, "legacy").unwrap();
+
+		w.store.put_tx(&board_txid, &elements::encode::serialize(&board_tx), "base").unwrap();
+		w.store.put_tx(&round_gone_id, &elements::encode::serialize(&round_gone), "round").unwrap();
+		w.store.put_nonce(&c_nonce, &c_owner.serialize(), "transfer").unwrap();
+		w.store.use_nonce(&c_nonce, &transfer_leaf_id).unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: transfer_leaf_id.clone(), owner_nonce: c_nonce, kind: "transfer".into(), asset: asset.to_string(),
+			value: 49_000, record: transfer_rec.to_bytes().unwrap(), salt: transfer_valid.leaf.salt,
+			state: "spent".into(), note: String::new(), expiry: 1_900_000_000,
+			bases: vec![board_txid.clone()], spent_by: Some("participation p-lost".into()),
+		}).unwrap();
+		w.store.put_participation("p-lost", "{}", &json!([transfer_leaf_id]).to_string(), "[]").unwrap();
+		w.store.set_participation("p-lost", "released", None, Some(&round_gone_id)).unwrap();
+		w.store.set_participation_news_expiry("p-lost", 1_900_000_000).unwrap();
+
+		let stop = Arc::new(AtomicBool::new(false));
+		let stop_srv = stop.clone();
+		let srv_data = Arc::new(Mutex::new((
+			hash100, hash101,
+			hex(&elements::encode::serialize(&b100.header)),
+			hex(&elements::encode::serialize(&b101.header)),
+			hex(&elements::encode::serialize(&b100)),
+			hex(&elements::encode::serialize(&b101)),
+			BTreeMap::from([
+				(board_txid.clone(), (hash100.to_string(), hex(&elements::encode::serialize(&board_tx)))),
+				(shared_funding_txid.clone(), (hash100.to_string(), hex(&elements::encode::serialize(&shared_funding_tx)))),
+				(conflict_txid.clone(), (hash101.to_string(), hex(&elements::encode::serialize(&conflict_tx)))),
+				(board_spender_txid.clone(), (hash101.to_string(), hex(&elements::encode::serialize(&board_spender_tx)))),
+			]),
+		)));
+		let server = std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				if stop_srv.load(Ordering::Relaxed) { break; }
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() { continue; }
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let d = srv_data.lock().unwrap();
+				let answer = |call: &Value| -> Value {
+					let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+					let result = match method {
+						"getblockchaininfo" => json!({
+							"chain": "test", "blocks": 101, "headers": 101,
+							"bestblockhash": d.1.to_string(), "mediantime": 1_700_000_060u64,
+							"initialblockdownload": false
+						}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok", "anchordepth": 6}),
+						"getrawmempool" => json!([]),
+						"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not in mempool"}}),
+						"getblockhash" => {
+							match call["params"][0].as_u64() {
+								Some(100) => json!(d.0.to_string()),
+								Some(101) => json!(d.1.to_string()),
+								_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
+							}
+						},
+						"getblockheader" => {
+							let hash = call["params"][0].as_str().unwrap_or("");
+							let verbose = call["params"][1] == json!(true);
+							if verbose {
+								if hash == d.0.to_string() {
+									json!({"hash": d.0.to_string(), "height": 100, "confirmations": 2, "poscertified": true, "mediantime": 1_700_000_000u64})
+								} else if hash == d.1.to_string() {
+									json!({"hash": d.1.to_string(), "height": 101, "confirmations": 1, "poscertified": true, "mediantime": 1_700_000_060u64})
+								} else {
+									return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+								}
+							} else if hash == d.0.to_string() {
+								json!(d.2)
+							} else if hash == d.1.to_string() {
+								json!(d.3)
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getblock" => {
+							let hash = call["params"][0].as_str().unwrap_or("");
+							if hash == d.0.to_string() {
+								json!(d.4)
+							} else if hash == d.1.to_string() {
+								json!(d.5)
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getrawtransaction" => {
+							let txid = call["params"][0].as_str().unwrap_or("");
+							let verbose = call["params"].as_array().is_some_and(|p| p.len() > 1 && p[1] == json!(true));
+							let Some((bh, raw)) = d.6.get(txid) else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							};
+							if verbose {
+								json!({"txid": txid, "blockhash": bh, "confirmations": 2})
+							} else {
+								json!(raw)
+							}
+						},
+						"gettxout" => Value::Null,
+						"scantxoutset" => json!({"success": true, "unspents": []}),
+						"getmempoolinfo" => json!({"loaded": true, "size": 0, "bytes": 0, "mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}),
+						"getfeeexchangerates" => json!({}),
+						"dumpassetlabels" => json!({}),
+						"getsupervisedassets" => json!([]),
+						"sendrawtransaction" => json!("00".repeat(32)),
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", method)}}),
+					};
+					json!({"id": id, "result": result, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(|c| answer(c)).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		w.chain.new_command();
+		let anchor_word = w.chain.anchor_word().unwrap();
+		w.store.set_meta("tip_anchors", &anchor_word).unwrap();
+		let res = w.recheck().unwrap();
+		assert_eq!(res["rounds_final_skipped"], json!(2),
+			"skipped_final must count distinct union of indexed + legacy final rounds: {:?}", res);
+		let coin_ch = res["changes"].as_array().unwrap().iter()
+			.find(|c| c["leaf_id"] == json!(transfer_leaf_id))
+			.expect("watch_lineages must report change for transfer coin after round_lost");
+		assert_eq!(coin_ch["from"], json!("spent"),
+			"changes[].from must report start-of-pass 'spent', not intermediate 'given': {:?}", coin_ch);
+
+		stop.store(true, Ordering::Relaxed);
+		let _ = std::net::TcpStream::connect(addr);
+		let _ = server.join();
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `Wallet::compact` verifies round finality live against the node whenever
+	/// a reorg/finality change occurred (refusing to trust stale `final_round`
+	/// rows) OR when an expired round is absent from `final_round` (allowing
+	/// offline-expired confirmed-final rounds and their spent `Board` coins to
+	/// compact cleanly).
+	#[test]
+	fn wallet_compact_verifies_live_finality_on_reorg_and_offline_expired_rounds() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+		use elements::BlockHash;
+
+		let _serial = super::super::chain::gap_serial();
+		let dir = bare_wallet("wallet-compact-live-finality");
+
+		let make_hdr = |height: u32, prev: BlockHash, time: u32, tag: u8| elements::BlockHeader {
+			version: 4,
+			prev_blockhash: prev,
+			merkle_root: elements::TxMerkleNode::from_byte_array([tag; 32]),
+			time,
+			height,
+			bitcoin_anchor: Some((height, BlockHash::from_byte_array([tag; 32]))),
+			pos_witness: None,
+			ext: elements::BlockExtData::Proof {
+				challenge: elements::Script::new(),
+				solution: elements::Script::new(),
+			},
+		};
+		let now_wall = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs() as i64;
+		let old_wall = now_wall - 7 * 86_400;
+		let now_chain = 1_800_500_000u32;
+		let old_exp = now_chain - 7 * 86_400;
+
+		let h100_old = make_hdr(100, BlockHash::all_zeros(), now_chain - 60, 0x01);
+		let hash100_old = h100_old.block_hash();
+		let h100_new = make_hdr(100, BlockHash::all_zeros(), now_chain, 0x02);
+		let hash100_new = h100_new.block_hash();
+
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		let url = format!("http://{}/", addr);
+		{
+			let store = Store::open(&dir.join(DB_FILE)).unwrap();
+			store.set_meta("node_url", &url).unwrap();
+		}
+		let mut w = Wallet::open(&dir).unwrap();
+
+		// Store remembers pre-reorg tip `hash100_old`, while the node has reorged to `hash100_new`.
+		// `tip_anchors` is set from `w.chain.anchor_word()` once the server starts so ONLY the
+		// block-hash mismatch at height 100 triggers `!grown`.
+		w.store.set_meta("tip_height", "100").unwrap();
+		w.store.set_meta("tip_hash", &hash100_old.to_string()).unwrap();
+		w.store.set_meta(TIP_FINALITY_MODE, "legacy").unwrap();
+
+		let seed_board = |w: &Wallet, idx: u8, pid: &str| -> String {
+			let n = [idx; 32];
+			let lid = format!("{:064x}", idx as u32);
+			w.store.put_nonce(&n, &[idx + 100; 32], "board").unwrap();
+			w.store.use_nonce(&n, &lid).unwrap();
+			w.store.put_coin(&CoinRow {
+				leaf_id: lid.clone(), owner_nonce: n, kind: "board".into(), asset: "aa".repeat(32), value: 50_000,
+				record: vec![1; 64], salt: [idx + 50; 32], state: "spent".into(), note: String::new(), expiry: old_exp,
+				bases: vec![], spent_by: Some(format!("participation {}", pid)),
+			}).unwrap();
+			w.store.conn_for_tests().execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1",
+				rusqlite::params![lid, old_wall]).unwrap();
+			lid
+		};
+
+		// 1. Reorged round: present in STALE `final_round`, NOT in the new chain!
+		let r_reorged = "aa".repeat(32);
+		let b_reorged = seed_board(&w, 1, "p-reorged");
+		w.store.put_participation("p-reorged", "{}", &json!([b_reorged]).to_string(), "[]").unwrap();
+		w.store.set_participation("p-reorged", "released", Some(&"e1".repeat(32)), Some(&r_reorged)).unwrap();
+		w.store.set_participation_news_expiry("p-reorged", old_exp).unwrap();
+		w.store.conn_for_tests().execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-reorged'",
+			rusqlite::params![old_wall]).unwrap();
+		w.store.add_final_rounds(&BTreeSet::from([r_reorged.clone()])).unwrap();
+
+		// 2. Offline-expired confirmed-final round: ABSENT from `final_round`, confirmed final on the live node!
+		let r_offline_final = "bb".repeat(32);
+		let b_offline_final = seed_board(&w, 2, "p-offline-final");
+		w.store.put_participation("p-offline-final", "{}", &json!([b_offline_final]).to_string(), "[]").unwrap();
+		w.store.set_participation("p-offline-final", "released", Some(&"e2".repeat(32)), Some(&r_offline_final)).unwrap();
+		w.store.set_participation_news_expiry("p-offline-final", old_exp).unwrap();
+		w.store.conn_for_tests().execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-offline-final'",
+			rusqlite::params![old_wall]).unwrap();
+
+		let stop = Arc::new(AtomicBool::new(false));
+		let stop_srv = stop.clone();
+		let srv_data = Arc::new(Mutex::new((
+			hash100_new,
+			hex(&elements::encode::serialize(&h100_new)),
+			r_offline_final.clone(),
+			now_chain,
+		)));
+		let server = std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				if stop_srv.load(Ordering::Relaxed) { break; }
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() { continue; }
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let d = srv_data.lock().unwrap();
+				let answer = |call: &Value| -> Value {
+					let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+					let result = match method {
+						"getblockchaininfo" => json!({
+							"chain": "test", "blocks": 100, "headers": 100,
+							"bestblockhash": d.0.to_string(), "mediantime": d.3 as u64,
+							"initialblockdownload": false
+						}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok", "anchordepth": 6}),
+						"getrawmempool" => json!([]),
+						"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not in mempool"}}),
+						"getblockhash" => match call["params"][0].as_u64() {
+							Some(100) => json!(d.0.to_string()),
+							_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
+						},
+						"getblockheader" => {
+							let hash = call["params"][0].as_str().unwrap_or("");
+							let verbose = call["params"][1] == json!(true);
+							if hash == d.0.to_string() {
+								if verbose {
+									json!({"hash": d.0.to_string(), "height": 100, "confirmations": 1, "poscertified": true, "mediantime": d.3 as u64})
+								} else {
+									json!(d.1)
+								}
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getrawtransaction" => {
+							let txid = call["params"][0].as_str().unwrap_or("");
+							let verbose = call["params"].as_array().is_some_and(|p| p.len() > 1 && p[1] == json!(true));
+							if txid == d.2 {
+								if verbose {
+									json!({"txid": txid, "blockhash": d.0.to_string(), "confirmations": 1})
+								} else {
+									json!("00")
+								}
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", method)}}),
+					};
+					json!({"id": id, "result": result, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(|c| answer(c)).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		let anchor_word = w.chain.anchor_word().unwrap();
+		w.store.set_meta("tip_anchors", &anchor_word).unwrap();
+		let rep = w.compact(Some(crate::arca::store::DEFAULT_COMPACT_RETAIN_SECONDS), false).unwrap();
+		assert_eq!(rep["deleted"]["participation"], json!(1), "only offline-expired confirmed-final participation should prune: {}", rep);
+		assert_eq!(rep["deleted"]["coin"], json!(1), "only offline-expired confirmed-final board coin should prune: {}", rep);
+		assert!(w.store.participation("p-reorged").unwrap().is_some(),
+			"stale final_round MUST NOT allow pruning reorged participation");
+		assert!(w.store.coin(&b_reorged).unwrap().is_some(),
+			"stale final_round MUST NOT allow pruning reorged board coin");
+		assert!(w.store.participation("p-offline-final").unwrap().is_none(),
+			"live finality check should allow pruning offline-expired confirmed-final participation");
+		assert!(w.store.coin(&b_offline_final).unwrap().is_none(),
+			"live finality check should allow pruning offline-expired confirmed-final board coin");
+
+		stop.store(true, Ordering::Relaxed);
+		let _ = std::net::TcpStream::connect(addr);
+		let _ = server.join();
+		drop(w);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

@@ -1250,8 +1250,8 @@ impl Wallet {
 	{
 		let id = a.valid.id.to_string();
 		self.check_single_use_owner_key(owner, nonce, &id, record, &a.valid)?;
-		if let Some(c) = self.store.coin_by_salt(&a.valid.leaf.salt).map_err(|e| e.to_string())? {
-			return Err(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id));
+		if let Some(prev_id) = self.store.salt_used(&a.valid.leaf.salt).map_err(|e| e.to_string())? {
+			return Err(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", prev_id));
 		}
 		let (state, note) = if a.all_final() { ("live", String::new()) } else { ("pending", format!("waiting: {}", a.waiting())) };
 		let mut row = self.row(record, a, state, &note).map_err(|e| e.to_string())?;
@@ -1696,8 +1696,8 @@ impl Wallet {
 		if self.store.coin(&actual).map_err(CoinMiss::from_error)?.is_some() {
 			return Err(CoinMiss::permanent(format!("coin {} is already held", actual)));
 		}
-		if let Some(c) = self.store.coin_by_salt(&a.valid.leaf.salt).map_err(CoinMiss::from_error)? {
-			return Err(CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
+		if let Some(prev_id) = self.store.salt_used(&a.valid.leaf.salt).map_err(CoinMiss::from_error)? {
+			return Err(CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", prev_id)));
 		}
 		let (mut state, mut note) = if a.all_final() { ("live", String::new()) } else { ("pending", format!("waiting: {}", a.waiting())) };
 		// A lock served to its payee is held apart from the spendable coins,
@@ -1742,8 +1742,8 @@ impl Wallet {
 		if self.store.coin(&p.actual).map_err(CoinMiss::from_error)?.is_some() {
 			return Err(CoinMiss::permanent(format!("coin {} is already held", p.actual)));
 		}
-		if let Some(c) = self.store.coin_by_salt(&p.coin.leaf.salt).map_err(CoinMiss::from_error)? {
-			return Err(CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
+		if let Some(prev_id) = self.store.salt_used(&p.coin.leaf.salt).map_err(CoinMiss::from_error)? {
+			return Err(CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", prev_id)));
 		}
 		if catching_up && p.record.is_lock() {
 			if let Some(existing) = self.store.nonce(&p.nonce).map_err(CoinMiss::from_error)? {
@@ -1828,11 +1828,11 @@ impl Wallet {
 				pre_err = Some((p.actual.clone(), CoinMiss::permanent(format!("duplicate salt within same-key chain for {}", p.actual))));
 				break;
 			}
-			match self.store.coin_by_salt(&p.coin.leaf.salt) {
-				Ok(Some(c)) => {
+			match self.store.salt_used(&p.coin.leaf.salt) {
+				Ok(Some(prev_id)) => {
 					pre_err = Some((
 						p.actual.clone(),
-						CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)),
+						CoinMiss::permanent(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", prev_id)),
 					));
 					break;
 				},

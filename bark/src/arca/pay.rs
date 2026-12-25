@@ -2686,8 +2686,8 @@ impl Wallet {
 		// spendable coin per owner key.
 		let rest = matches!(&record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
 		self.check_single_use_owner_key(&owner, &nonce, &id, &record, &a.valid).map_err(Error::Refused)?;
-		if let Some(c) = self.store.coin_by_salt(&a.valid.leaf.salt)? {
-			return Err(Error::Refused(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
+		if let Some(prev_id) = self.store.salt_used(&a.valid.leaf.salt)? {
+			return Err(Error::Refused(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", prev_id)));
 		}
 		// A coin of a supervised asset lands at the wallet's own key, as the
 		// wallet's node says the asset is; a landing elsewhere would put the
@@ -4081,7 +4081,16 @@ impl Wallet {
 	/// open offers among the thousands it made, each of whose rows holds its
 	/// coins' records.
 	pub fn swaps_of(&self, ids: Option<&[String]>) -> Result<Value, Error> {
+		self.swaps_listed(ids, false)
+	}
+
+	/// [`Self::swaps_of`]; with `open` (when `ids` is `None`), reads only
+	/// non-terminal swaps (`state NOT IN ('done', 'cancelled', 'returned')`)
+	/// through the `swap_state` index so hot paths skip completed/cancelled
+	/// history.
+	pub fn swaps_listed(&self, ids: Option<&[String]>, open: bool) -> Result<Value, Error> {
 		let rows = match ids {
+			None if open => self.store.open_swaps()?,
 			None => self.store.swaps()?,
 			Some(ids) => {
 				let mut rows = vec![];
@@ -4098,29 +4107,69 @@ impl Wallet {
 		// home and when (`return`), and `returned` once the claim is final.
 		let mut returns = self.returns_of()?;
 		let mut out = vec![];
-		for (id, role, offer_json, state) in rows {
+		let mut seen_ids = BTreeSet::new();
+		let emit_swap = |id: String, role: String, offer_json: String, state: String, returns: &mut Vec<Value>, out: &mut Vec<Value>|
+			-> Result<(), Error>
+		{
 			let offer: Value = serde_json::from_str(&offer_json).map_err(|e| Error::Store(e.to_string()))?;
 			let (gives, gets) = if role == "maker" { (&offer["give"], &offer["want"]) } else { (&offer["want"], &offer["give"]) };
 			let mut v = json!({"swap": id, "role": role, "state": state, "gives": gives, "gets": gets});
 			if role == "maker" && state == "open" {
 				v["offer"] = json!(encode(&self.spelling.offer, &offer));
 			}
-			let accept = self.store.swap(&id)?.and_then(|s| s.2).unwrap_or_default();
-			let (mine, rest): (Vec<Value>, Vec<Value>) = returns.into_iter().partition(|r| {
-				let l = r["leaf_id"].as_str().unwrap_or("-");
-				offer_json.contains(l) || accept.contains(l)
-			});
-			returns = rest;
-			if !mine.is_empty() {
-				v["state"] = json!(if mine.iter().all(|r| r["state"] == "returned") { "returned" } else { "returning" });
-				v["return"] = Self::return_summary(&mine);
+			if !returns.is_empty() {
+				let accept = self.store.swap(&id)?.and_then(|s| s.2).unwrap_or_default();
+				let (mine, rest): (Vec<Value>, Vec<Value>) = std::mem::take(returns).into_iter().partition(|r| {
+					let l = r["leaf_id"].as_str().unwrap_or("-");
+					offer_json.contains(l) || accept.contains(l)
+				});
+				*returns = rest;
+				if !mine.is_empty() {
+					v["state"] = json!(if mine.iter().all(|r| r["state"] == "returned") { "returned" } else { "returning" });
+					v["return"] = Self::return_summary(&mine);
+				}
+			}
+			if ids.is_none() && open && matches!(v["state"].as_str(), Some("done" | "cancelled" | "returned")) {
+				return Ok(());
 			}
 			out.push(v);
+			Ok(())
+		};
+		for (id, role, offer_json, state) in rows {
+			if ids.is_none() && open {
+				seen_ids.insert(id.clone());
+			}
+			emit_swap(id, role, offer_json, state, &mut returns, &mut out)?;
+		}
+		// When `open == true`, a multi-coin partial return (where one coin's
+		// final claim marked the swap `returned` while another coin is still
+		// returning) or an anchor-reorged return can leave a `"returning"`
+		// entry unmatched by `open_swaps()`. Look up any terminal swap row
+		// referencing that leaf before falling back to `swap: null`.
+		if ids.is_none() && open && returns.iter().any(|r| r["state"] != "returned") {
+			let returning_leaves: Vec<String> = returns.iter()
+				.filter(|r| r["state"] != "returned")
+				.filter_map(|r| r["leaf_id"].as_str().map(String::from))
+				.collect();
+			let mut extra_rows = vec![];
+			for leaf_id in returning_leaves {
+				for row in self.store.swaps_referencing_leaf_all(&leaf_id)? {
+					if seen_ids.insert(row.0.clone()) {
+						extra_rows.push(row);
+					}
+				}
+			}
+			for (id, role, offer_json, state) in extra_rows {
+				emit_swap(id, role, offer_json, state, &mut returns, &mut out)?;
+			}
 		}
 		// Returns of trades the wallet holds no swap of (a wallet restored
 		// from its mnemonic, or a fill): each shown on its own.
 		if ids.is_none() {
 			for r in returns {
+				if open && r["state"] == "returned" {
+					continue;
+				}
 				let state = r["state"].clone();
 				out.push(json!({"swap": null, "role": null, "state": state, "gives": {"asset": r["asset"], "value": r["value"]}, "gets": null,
 					"return": Self::return_summary(std::slice::from_ref(&r))}));
@@ -4946,7 +4995,7 @@ impl Wallet {
 		let mut out = vec![];
 		for i in accept["inputs"].as_array().into_iter().flatten().skip(n_in) {
 			let l = i["leaf_id"].as_str().unwrap_or("");
-			if self.store.coin(l)?.is_some() {
+			if self.store.coin_state(l)?.is_some() {
 				out.push(l.to_string());
 			}
 		}
@@ -4959,11 +5008,9 @@ impl Wallet {
 	/// as the maker can complete the acceptance while the coin is unspent.
 	pub(crate) fn accepted_swap_coins(&self) -> Result<BTreeMap<String, String>, Error> {
 		let mut out = BTreeMap::new();
-		for (sid, role, _, state) in self.store.swaps()? {
-			if role == "taker" && state == "accepted" {
-				for l in self.acceptance_coins(&sid)? {
-					out.insert(l, sid.clone());
-				}
+		for (sid, _) in self.store.accepted_taker_swaps()? {
+			for l in self.acceptance_coins(&sid)? {
+				out.insert(l, sid.clone());
 			}
 		}
 		Ok(out)
@@ -14679,6 +14726,123 @@ pub(crate) mod tests {
 			let plan_err = w_pred.respend_plan(vec![pred_row], &own, false).err().expect("inflated floor must be refused");
 			assert!(matches!(plan_err, Error::Refused(ref m) if m.contains("nothing is signed")), "{}", plan_err);
 		}
+	}
+
+	/// `swaps_listed(None, true)` (`swaps {open: true}`) matches multi-coin
+	/// partial returns and anchor-reorged returns back to their swap row
+	/// instead of emitting `swap: null`, never leaks `"returned"` (or
+	/// `"cancelled"` / `"done"`) swaps, and still emits genuine swap-less
+	/// returns as `swap: null`.
+	#[test]
+	fn swaps_listed_open_handles_partial_and_reorged_returns_without_leaking_returned() {
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+
+		let dir = std::env::temp_dir().join(format!("arca-swaps-open-returns-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let (url, genesis) = mock_pay_node(vec![], None);
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7u8; 32]).unwrap().x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		{
+			let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+			for (k, v) in [
+				("server", "http://127.0.0.1:1"), ("node_url", url.as_str()), ("account", "0"),
+				("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+				("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+			] {
+				store.set_meta(k, v).unwrap();
+			}
+		}
+		let w = Wallet::open(&dir).unwrap();
+
+		let seed_coin = |w: &Wallet, idx: u8, state: &str| -> String {
+			let n = [idx; 32];
+			let lid = format!("{:064x}", idx as u32);
+			w.store.put_nonce(&n, &[idx + 100; 32], "leaf").unwrap();
+			w.store.use_nonce(&n, &lid).unwrap();
+			w.store.put_coin(&CoinRow {
+				leaf_id: lid.clone(), owner_nonce: n, kind: "batch".into(), asset: "aa".repeat(32), value: 1000,
+				record: vec![1; 32], salt: [idx + 50; 32], state: state.into(), note: String::new(), expiry: 2_000_000_000,
+				bases: vec![], spent_by: None,
+			}).unwrap();
+			lid
+		};
+		let return_exit = |via: &str| -> String {
+			json!({"via": via, "asset": "aa".repeat(32), "value": "1000", "exit_delay_seconds": 3600, "claim_from": 1_800_000_000u64}).to_string()
+		};
+
+		// 1. Multi-coin partial return: `S_partial` was marked `returned` when `leaf_a` exited,
+		//    while `leaf_b` is still `exiting` (`returning`).
+		let leaf_a = seed_coin(&w, 1, "exited");
+		let leaf_b = seed_coin(&w, 2, "exiting");
+		w.store.set_exit(&leaf_a, "claimed", &return_exit("via-partial"), Some(&"f1".repeat(32))).unwrap();
+		w.store.set_exit(&leaf_b, "unrolling", &return_exit("via-partial"), None).unwrap();
+		let offer_partial = json!({
+			"give": {"asset": "aa".repeat(32), "value": "2000", "inputs": [leaf_a, leaf_b]},
+			"want": {"asset": "bb".repeat(32), "value": "500"},
+		}).to_string();
+		w.store.put_swap("S_partial", "maker", &offer_partial).unwrap();
+		w.store.set_swap("S_partial", "returned", None).unwrap();
+
+		// 2. Anchor-reorged return (plus an older cancelled swap referencing the same coin):
+		//    `S_reorg` is still marked `returned` in DB, while `leaf_c` reverted to `exiting`.
+		let leaf_c = seed_coin(&w, 3, "exiting");
+		w.store.set_exit(&leaf_c, "unrolling", &return_exit("via-reorg"), None).unwrap();
+		let offer_reorg = json!({
+			"give": {"asset": "aa".repeat(32), "value": "1000", "inputs": [leaf_c]},
+			"want": {"asset": "bb".repeat(32), "value": "250"},
+		}).to_string();
+		w.store.put_swap("S_cancelled_prior", "maker", &offer_reorg).unwrap();
+		w.store.set_swap("S_cancelled_prior", "cancelled", None).unwrap();
+		w.store.put_swap("S_reorg", "maker", &offer_reorg).unwrap();
+		w.store.set_swap("S_reorg", "returned", None).unwrap();
+
+		// 3. Swap still marked `returning` in DB whose coin is now `exited` (`returned`):
+		//    MUST NOT leak into `swaps_listed(None, true)`.
+		let leaf_d = seed_coin(&w, 4, "exited");
+		w.store.set_exit(&leaf_d, "claimed", &return_exit("via-done"), Some(&"f2".repeat(32))).unwrap();
+		let offer_done_ret = json!({
+			"give": {"asset": "aa".repeat(32), "value": "1000", "inputs": [leaf_d]},
+			"want": {"asset": "bb".repeat(32), "value": "250"},
+		}).to_string();
+		w.store.put_swap("S_done_ret", "maker", &offer_done_ret).unwrap();
+		w.store.set_swap("S_done_ret", "returning", None).unwrap();
+
+		// 4. Genuine swap-less return (`leaf_orphan` still returning, no swap row in DB).
+		let leaf_orphan = seed_coin(&w, 5, "exiting");
+		w.store.set_exit(&leaf_orphan, "unrolling", &return_exit("via-orphan"), None).unwrap();
+
+		let listed = w.swaps_listed(None, true).unwrap();
+		let arr = listed.as_array().unwrap();
+		assert_eq!(arr.len(), 3, "expected S_partial, S_reorg, and orphan return only: {:?}", arr);
+
+		let partial = arr.iter().find(|v| v["swap"] == json!("S_partial")).expect("S_partial must be matched");
+		assert_eq!(partial["state"], json!("returning"));
+		assert_eq!(partial["return"]["coins"].as_array().unwrap().len(), 2,
+			"multi-coin partial return must aggregate both returned and returning coins");
+
+		let reorg = arr.iter().find(|v| v["swap"] == json!("S_reorg")).expect("S_reorg must be matched");
+		assert_eq!(reorg["state"], json!("returning"));
+		assert_eq!(reorg["return"]["coins"].as_array().unwrap().len(), 1);
+
+		assert!(arr.iter().all(|v| v["swap"] != json!("S_cancelled_prior")),
+			"prior cancelled swap must not leak into open swaps");
+		assert!(arr.iter().all(|v| v["swap"] != json!("S_done_ret")),
+			"returned swap must not leak into open swaps");
+
+		let orphan = arr.iter().find(|v| v["swap"].is_null()).expect("genuine swap-less return must remain");
+		assert_eq!(orphan["state"], json!("returning"));
+		assert_eq!(orphan["return"]["coins"][0]["leaf_id"], json!(leaf_orphan));
+
+		// Explicit `ids: Some(...)` must still return the requested terminal swap even when `open == true`.
+		let explicit = w.swaps_listed(Some(&["S_done_ret".to_string()]), true).unwrap();
+		assert_eq!(explicit.as_array().unwrap().len(), 1);
+		assert_eq!(explicit[0]["swap"], json!("S_done_ret"));
+		assert_eq!(explicit[0]["state"], json!("returned"));
+
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
 
