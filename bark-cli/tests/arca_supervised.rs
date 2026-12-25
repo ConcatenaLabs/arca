@@ -1140,7 +1140,7 @@ async fn supervised_htlc4_locks_watchtower_and_restore_end_to_end() {
 	let (p, q) = (Arca::new("H4P"), Arca::new("H4Q"));
 	for w in [&p, &q] {
 		w.ok(&create_args(&url, &node_url));
-		w.ok(&["watchtower", "add", &t_url]);
+		w.ok(&["watchtowers", &t_url]);
 		for (asset, v) in [(iss.z, 3_000_000), (r.x, 3_000_000)] {
 			r.pay_to(script(&w.ok(&["address"])), asset, v);
 		}
