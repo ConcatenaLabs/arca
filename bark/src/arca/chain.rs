@@ -1227,6 +1227,11 @@ impl ChainSource {
 		self.memo.lock().expect("the chain memo").also = scripts;
 	}
 
+	/// Whether `script` already has a cached scan result in the current view.
+	pub fn is_scanned(&self, script: &Script) -> bool {
+		self.memo.lock().expect("the chain memo").scanned.contains_key(script)
+	}
+
 	/// How many scans of the set of unspent outputs this source made (a scan
 	/// in parts counts each part), and how many scripts' answers it carried
 	/// into a later view instead of scanning for them again.

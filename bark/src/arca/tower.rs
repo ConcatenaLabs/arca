@@ -808,6 +808,100 @@ impl TowerGuard {
 	}
 }
 
+/// Ordered, deduplicated script plan for rolling-window `scan_also` batching.
+/// Tracks the full deduplicated script-index list for every deposit row and
+/// checks actual [`super::chain::ChainSource::is_scanned`] state before each
+/// row, so shared prefix scripts (such as a round's batch root), window-
+/// straddling deposits, out-of-order active rows, and mid-pass view drops
+/// always fill every bounded `scantxoutset` window with unscanned scripts.
+#[derive(Default)]
+struct ScanPlan {
+	scripts: Vec<Script>,
+	index_of: BTreeMap<Script, usize>,
+	row_indices: BTreeMap<String, Vec<usize>>,
+}
+
+impl ScanPlan {
+	fn is_empty(&self) -> bool {
+		self.scripts.is_empty()
+	}
+
+	fn push_for(&mut self, row_id: &str, s: Script) {
+		let idx = match self.index_of.get(&s) {
+			Some(&i) => i,
+			None => {
+				let i = self.scripts.len();
+				self.index_of.insert(s.clone(), i);
+				self.scripts.push(s);
+				i
+			},
+		};
+		let list = self.row_indices.entry(row_id.to_string()).or_default();
+		if !list.contains(&idx) {
+			list.push(idx);
+		}
+	}
+
+	fn extend_from(&mut self, other: &ScanPlan) {
+		for s in &other.scripts {
+			if !self.index_of.contains_key(s) {
+				let i = self.scripts.len();
+				self.index_of.insert(s.clone(), i);
+				self.scripts.push(s.clone());
+			}
+		}
+		for (id, indices) in &other.row_indices {
+			let list = self.row_indices.entry(id.clone()).or_default();
+			for &old_idx in indices {
+				if let Some(script) = other.scripts.get(old_idx) {
+					if let Some(&new_idx) = self.index_of.get(script) {
+						if !list.contains(&new_idx) {
+							list.push(new_idx);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// If `row_id` has any scripts not yet cached in `chain`'s current view,
+	/// populates `chain.scan_also(...)` with those unscanned scripts plus up
+	/// to `scan_most - reserve` additional unscanned scripts from this plan so
+	/// the upcoming `coins_at` call batches a full bounded window.
+	fn ensure_row(&self, chain: &super::chain::ChainSource, row_id: &str, reserve: usize) {
+		let Some(indices) = self.row_indices.get(row_id) else { return };
+		let uncovered: Vec<usize> = indices.iter().copied()
+			.filter(|&i| i < self.scripts.len() && !chain.is_scanned(&self.scripts[i]))
+			.collect();
+		if uncovered.is_empty() {
+			return;
+		}
+		let cap = (chain.scan_most() as usize).saturating_sub(reserve).max(1);
+		let mut batch = Vec::with_capacity(cap.min(self.scripts.len()));
+		let mut in_batch = BTreeSet::new();
+		for &i in &uncovered {
+			if in_batch.insert(i) {
+				batch.push(self.scripts[i].clone());
+				if batch.len() >= cap {
+					break;
+				}
+			}
+		}
+		if batch.len() < cap {
+			let start = uncovered.iter().copied().min().unwrap_or(0);
+			for i in (start..self.scripts.len()).chain(0..start) {
+				if !chain.is_scanned(&self.scripts[i]) && in_batch.insert(i) {
+					batch.push(self.scripts[i].clone());
+					if batch.len() >= cap {
+						break;
+					}
+				}
+			}
+		}
+		chain.scan_also(batch);
+	}
+}
+
 /// What [`Wallet::tower_path`] did of a deposit's path.
 struct Brought {
 	/// A line a step broadcast, in order.
@@ -2111,48 +2205,19 @@ impl Wallet {
 		Ok(false)
 	}
 
-	/// Advances a rolling `scan_also` window over `scripts` whenever `offset`
-	/// has not yet been covered, bounding each window to fit cleanly within a
-	/// single `scantxoutset` part (`scan_most - reserve`) on the current node
-	/// route. If the total script list exceeds one proxy part, subsequent
-	/// windows batch the remaining scripts instead of falling back to one scan
-	/// per deposit.
-	fn register_scan_window(&self, scripts: &[Script], start: usize, reserve: usize) -> usize {
-		if start >= scripts.len() {
-			return scripts.len();
-		}
-		let cap = (self.chain.scan_most() as usize).saturating_sub(reserve).max(1);
-		let end = (start + cap).min(scripts.len());
-		self.chain.scan_also(scripts[start..end].to_vec());
-		end
-	}
-
 	/// Phase 1 scan registration: collects `R` scripts of `held` plain
-	/// deposits plus path scripts of already-active (`brought`/`gone` plain or
-	/// offboard, and open lock) deposits so `coins_at` batches them into
-	/// bounded `scantxoutset` windows instead of scanning per deposit.
-	/// Channel deposits follow spenders via `published_leaf` and do not call
-	/// `coins_at`, so they are omitted.
+	/// deposits separately from path scripts of already-active (`brought`/`gone`
+	/// plain or offboard, and open lock) deposits so Phase 2 can carry only
+	/// unscanned active paths without crowding windows with already-scanned `R`
+	/// scripts. Channel deposits follow spenders via `published_leaf` and do
+	/// not call `coins_at`, so they are omitted.
 	fn tower_scan_watched(
 		&self,
 		rows: &[super::store::TowerRow],
 		stop: Option<&std::sync::atomic::AtomicBool>,
-	) -> (Vec<Script>, BTreeMap<String, usize>) {
-		let mut scripts: Vec<Script> = Vec::new();
-		let mut index_of: BTreeMap<Script, usize> = BTreeMap::new();
-		let mut row_start: BTreeMap<String, usize> = BTreeMap::new();
-		let mut push_for = |row_id: &str, s: Script| {
-			let idx = match index_of.get(&s) {
-				Some(&i) => i,
-				None => {
-					let i = scripts.len();
-					index_of.insert(s.clone(), i);
-					scripts.push(s);
-					i
-				},
-			};
-			row_start.entry(row_id.to_string()).or_insert(idx);
-		};
+	) -> (ScanPlan, ScanPlan) {
+		let mut phase1 = ScanPlan::default();
+		let mut active_paths = ScanPlan::default();
 		for row in rows {
 			if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
 				break;
@@ -2173,7 +2238,7 @@ impl Wallet {
 						let mut sch = vec![];
 						schedules(&record, &mut sch);
 						for s in sch {
-							push_for(&row.id, s.r().script_pubkey());
+							phase1.push_for(&row.id, s.r().script_pubkey());
 						}
 					} else if let Some(coin) = serde_json::from_str::<Value>(&row.bases).ok()
 						.and_then(|v| txs_of(&v).ok())
@@ -2182,7 +2247,7 @@ impl Wallet {
 						let mut path = vec![];
 						Self::path_outputs(&coin, &mut path);
 						for o in path {
-							push_for(&row.id, o.script_pubkey);
+							active_paths.push_for(&row.id, o.script_pubkey);
 						}
 					}
 				},
@@ -2199,7 +2264,7 @@ impl Wallet {
 								let mut path = vec![];
 								Self::path_outputs(&coin, &mut path);
 								for o in path {
-									push_for(&row.id, o.script_pubkey);
+									active_paths.push_for(&row.id, o.script_pubkey);
 								}
 							}
 						}
@@ -2210,46 +2275,44 @@ impl Wallet {
 						let mut path = vec![];
 						Self::path_outputs(&coin, &mut path);
 						for o in path {
-							push_for(&row.id, o.script_pubkey);
+							active_paths.push_for(&row.id, o.script_pubkey);
 						}
 					}
 				},
 			}
 		}
-		(scripts, row_start)
+		// Append active path scripts after `held` R scripts in `phase1` so small
+		// towers scan both in one `scantxoutset`, while `active_paths` stays
+		// clean of `held` R scripts for Phase 2.
+		phase1.extend_from(&active_paths);
+		(phase1, active_paths)
 	}
 
 	/// Phase 2 scan registration: once `R` scripts are scanned in bounded
 	/// windows, checks which `held` plain deposits are newly released (or have
 	/// moved lineage roots) and which `held` offboards are past their slack,
-	/// collecting their path scripts (plus any remaining Phase 1 scripts) with
-	/// exact deduplicated row-start indices for rolling-window batching before
-	/// the loop calls `locate(&path)`.
+	/// collecting their path scripts plus only unscanned active non-`held` /
+	/// lock path scripts (excluding already-scanned `held` `R` scripts) with
+	/// full deduplicated per-row script index lists for rolling-window
+	/// batching before the loop calls `locate(&path)`.
 	fn tower_scan_actionable_paths(
 		&self,
 		rows: &[super::store::TowerRow],
-		phase1: &[Script],
-		phase1_row_start: &BTreeMap<String, usize>,
-		phase1_window_end: &mut usize,
+		phase1: &ScanPlan,
+		active_paths: &ScanPlan,
 		memo: &mut BTreeMap<Vec<u8>, bool>,
 		stop: Option<&std::sync::atomic::AtomicBool>,
-	) -> (Vec<Script>, BTreeMap<String, usize>) {
-		let mut combined: Vec<Script> = Vec::new();
-		let mut index_of: BTreeMap<Script, usize> = BTreeMap::new();
-		let mut row_start: BTreeMap<String, usize> = BTreeMap::new();
+	) -> ScanPlan {
+		let mut phase2 = ScanPlan::default();
 		let now = self.now().ok().map(|t| t.to_consensus_u32() as u64);
 		for row in rows {
 			if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
-				return (vec![], BTreeMap::new());
+				return ScanPlan::default();
 			}
 			if row.state != "held" {
 				continue;
 			}
-			if let Some(&idx) = phase1_row_start.get(&row.id) {
-				if idx >= *phase1_window_end {
-					*phase1_window_end = self.register_scan_window(phase1, idx, 8);
-				}
-			}
+			phase1.ensure_row(&self.chain, &row.id, 8);
 			let Ok(Some((row, lock))) = self.store.tower_get_with_lock(&row.id) else { continue };
 			if row.state != "held" {
 				continue;
@@ -2294,41 +2357,19 @@ impl Wallet {
 					let mut path = vec![];
 					Self::path_outputs(&coin, &mut path);
 					for o in path {
-						let s = o.script_pubkey;
-						let idx = match index_of.get(&s) {
-							Some(&i) => i,
-							None => {
-								let i = combined.len();
-								index_of.insert(s.clone(), i);
-								combined.push(s);
-								i
-							},
-						};
-						row_start.entry(row.id.clone()).or_insert(idx);
+						phase2.push_for(&row.id, o.script_pubkey);
 					}
 				}
 			}
 		}
-		if combined.is_empty() {
-			return (vec![], BTreeMap::new());
+		if phase2.is_empty() {
+			return phase2;
 		}
-		for s in phase1 {
-			if !index_of.contains_key(s) {
-				let i = combined.len();
-				index_of.insert(s.clone(), i);
-				combined.push(s.clone());
-			}
-		}
-		// Retain exact deduplicated indices for Phase 1 rows (brought, gone, locks)
-		// alongside newly actionable Phase 2 rows.
-		for (id, &p1_idx) in phase1_row_start {
-			if let Some(script) = phase1.get(p1_idx) {
-				if let Some(&comb_idx) = index_of.get(script) {
-					row_start.entry(id.clone()).or_insert(comb_idx);
-				}
-			}
-		}
-		(combined, row_start)
+		// Carry active non-held / lock path scripts (and their full per-row
+		// index mappings) into Phase 2, omitting already-scanned `held` R
+		// scripts so they do not crowd bounded descriptor windows.
+		phase2.extend_from(active_paths);
+		phase2
 	}
 
 	/// One pass over the deposits: each coin a batch it rests on has
@@ -2363,27 +2404,17 @@ impl Wallet {
 			}
 		}
 		let _clear_scan_also = ClearScanAlso(self.chain.clone());
-		let (phase1, phase1_row_start) = self.tower_scan_watched(&rows, stop);
+		let (phase1, active_paths) = self.tower_scan_watched(&rows, stop);
 		if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
 			return Ok(json!({"acted": out}));
 		}
-		let mut phase1_window_end = self.register_scan_window(&phase1, 0, 8);
-		let (phase2, phase2_row_start) = self.tower_scan_actionable_paths(&rows, &phase1, &phase1_row_start, &mut phase1_window_end, &mut memo, stop);
-		let (active_scripts, active_row_start, mut active_window_end) = if !phase2.is_empty() {
-			let end = self.register_scan_window(&phase2, 0, 16);
-			(phase2, phase2_row_start, end)
-		} else {
-			(phase1, phase1_row_start, phase1_window_end)
-		};
+		let phase2 = self.tower_scan_actionable_paths(&rows, &phase1, &active_paths, &mut memo, stop);
+		let active_plan = if !phase2.is_empty() { phase2 } else { phase1 };
 		for row in rows {
 			if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
 				break;
 			}
-			if let Some(&idx) = active_row_start.get(&row.id) {
-				if idx >= active_window_end {
-					active_window_end = self.register_scan_window(&active_scripts, idx, 16);
-				}
-			}
+			active_plan.ensure_row(&self.chain, &row.id, 16);
 			// Re-read the deposit and its lock metadata in a single consistent
 			// SQL snapshot so a deposit withdrawn or replaced while an earlier
 			// step or RPC scan ran is never processed from a stale incarnation.
@@ -7416,5 +7447,242 @@ pub(crate) mod tests {
 		assert!(rev2 > rev1);
 		assert!(!w.store.tower_set_if_state_rev(&dep_id, rev1, "sealed", "invalid", "stale error", None).unwrap());
 		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "sealed");
+	}
+
+	/// Many deposits sharing the same round batch root script (exceeding
+	/// `SCAN_MOST` = 256 so multiple rolling windows are required, including
+	/// deposits straddling a window boundary) must execute only
+	/// `O(unique_scripts / window)` batched `scantxoutset` calls — never
+	/// degenerating to `O(N)` per-deposit scans.
+	#[test]
+	fn tower_pass_rolling_windows_batch_shared_root_deposits_above_scan_cap() {
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let genesis = moved.lock().unwrap().genesis();
+
+		// Mock node enforcing the proxy's `SCAN_MOST` (256) descriptor cap.
+		let scan_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+		let scan_calls_srv = scan_calls.clone();
+		let moved_srv = moved.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			use std::io::{BufRead, BufReader, Read, Write};
+			for stream in listener.incoming().flatten() {
+				let moved_srv = moved_srv.clone();
+				let scan_calls_srv = scan_calls_srv.clone();
+				std::thread::spawn(move || {
+					let mut stream = stream;
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						return;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let mut handle_call = |call: &Value| -> Value {
+						if call["method"] == "scantxoutset" {
+							let n = call["params"][1].as_array().map(Vec::len).unwrap_or(0);
+							if n > super::super::chain::SCAN_MOST {
+								return json!({
+									"id": call["id"],
+									"result": null,
+									"error": {"code": -32602, "message": "scantxoutset: too many descriptors"},
+								});
+							}
+							scan_calls_srv.lock().unwrap().push(n);
+						}
+						moved_srv.lock().unwrap().answer(call)
+					};
+					let resp = match req.as_array() {
+						Some(batch) => Value::Array(batch.iter().map(&mut handle_call).collect()),
+						None => handle_call(&req),
+					};
+					let out = resp.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				});
+			}
+		});
+
+		// Build a single 256-leaf radix-4 batch tree so every leaf shares the
+		// exact same batch root (`nodes[0]`), while 140 leaves span > 350
+		// unique path scripts (forcing >= 2 rolling windows at cap = 240).
+		let secp = Secp256k1::new();
+		let operator = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap();
+		let op = operator.x_only_public_key().0;
+		let leaf_key = |i: u16| -> Keypair {
+			let sk = sha256::Hash::hash(&[b"leaf-key".as_slice(), &i.to_le_bytes()].concat()).to_byte_array();
+			Keypair::from_seckey_slice(&secp, &sk).unwrap()
+		};
+		let chain = Chain::new(genesis);
+		let issuance_in = elements::TxIn {
+			previous_output: OutPoint::new(elements::Txid::from_byte_array([0x44; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x33; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w = RelativeTime::from_units(254).unwrap();
+		let expiry = 1_800_000_000 + 28 * 86_400;
+		let schedule = ClockSchedule::new(token, op, w, vec![MedianTime::from_consensus(expiry).unwrap()]).unwrap();
+		let leaves: Vec<LeafSpec> = (0..256u16).map(|i| {
+			let mut on = [0u8; 32];
+			on[..2].copy_from_slice(&i.to_le_bytes());
+			let mut opn = [1u8; 32];
+			opn[..2].copy_from_slice(&i.to_le_bytes());
+			let preimage = {
+				let mut p = [0x55u8; 32];
+				p[..2].copy_from_slice(&i.to_le_bytes());
+				p
+			};
+			LeafSpec {
+				claim: None,
+				template: arca_covenant::Template::Vtxo1,
+				owner: leaf_key(i).x_only_public_key().0,
+				value: 1_000_000,
+				owner_nonce: on,
+				operator_nonce: opn,
+				exit_delay: w,
+				unlock_hash: sha256::Hash::hash(&preimage).to_byte_array(),
+				htlc: None,
+				order: None,
+				landing: None,
+				channel: None,
+			}
+		}).collect();
+		let params = TreeParams { asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 100_000, entry: 100_000 }, min_leaf: 1000 };
+		let tree = Tree::build(params, &leaves).unwrap();
+		let round_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+
+		let mut tower = tower_wallet(&url, genesis, op);
+		let bases_hex = [hex(&elements::encode::serialize(&round_tx))];
+		let auth_t = MedianTime::from_consensus(expiry - DEPOSIT_LEAD).unwrap();
+		let policy = WalletPolicy::new(chain, op, now);
+		for i in 0..140u16 {
+			let kp = leaf_key(i);
+			let owner = kp.x_only_public_key().0;
+			let leaf_record = tree.record(i as usize);
+			let mut on = [0u8; 32];
+			on[..2].copy_from_slice(&i.to_le_bytes());
+			let mut preimage = [0x55u8; 32];
+			preimage[..2].copy_from_slice(&i.to_le_bytes());
+			let valid_leaf = leaf_record.validate(&round_tx, &policy, &owner, &on).unwrap();
+			let auths = NewValid::Tree(valid_leaf).sign_auths(&kp, auth_t);
+			let record = CoinRecord::Leaf { record: leaf_record, preimage, auths };
+			let rec_bytes = record.to_bytes().unwrap();
+			let res = tower.tower_deposit(&json!({
+				"genesis_hash": genesis.to_string(),
+				"record": hex(&rec_bytes),
+				"bases": bases_hex,
+			})).unwrap();
+			let dep_id = res["deposit"].as_str().unwrap();
+			tower.store.tower_set(dep_id, "gone", "test gone", None).unwrap();
+		}
+
+		// Prime `ChainSource` so it learns the proxy's `SCAN_MOST` (256) limit.
+		let dummy: Vec<Script> = (0..260u16).map(|i| {
+			let mut b = vec![0x51, 0x20];
+			b.extend_from_slice(&sha256::Hash::hash(&i.to_le_bytes()).to_byte_array());
+			Script::from(b)
+		}).collect();
+		let _ = tower.chain.coins_at(&dummy).unwrap();
+		assert_eq!(tower.chain.scan_most(), super::super::chain::SCAN_MOST as u64);
+
+		// Fresh view after proxy cap is learned: all 140 shared-root deposits
+		// (> 350 unique scripts, straddling the 240-script window boundary)
+		// must scan in O(unique_scripts / 240) = 2 rolling batches, NOT 80+!
+		tower.chain.drop_view();
+		scan_calls.lock().unwrap().clear();
+		let pass = tower.tower_pass().unwrap();
+		assert_eq!(pass["acted"], json!([]));
+		let calls = scan_calls.lock().unwrap().clone();
+		assert!(calls.len() <= 3, "expected <= 3 rolling-window scantxoutset calls for 140 shared-root deposits at SCAN_MOST=256, got {} calls: {:?}", calls.len(), calls);
+		assert!(calls.len() >= 2, "test must span at least 2 rolling windows, got {:?}", calls);
+		assert!(calls.iter().all(|&n| n <= super::super::chain::SCAN_MOST), "every scan must fit within SCAN_MOST: {:?}", calls);
+
+		// Part 2: keep the first 5 rows as active `gone` deposits (so active
+		// rows precede newly-released rows in processing order), reset the
+		// remaining 135 shared-root deposits to `held`, add 50 unreleased
+		// `held` deposits (whose R scripts are scanned in Phase 1 and must NOT
+		// pad Phase 2 windows), release the shared round, and verify Phase 2
+		// scans all 140 mixed active + newly-released shared-root paths in
+		// O(unique/window) calls without skipping uncovered scripts.
+		for (idx, row) in tower.store.tower_all().unwrap().into_iter().enumerate() {
+			if idx >= 5 {
+				tower.store.tower_set(&row.id, "held", "", None).unwrap();
+			}
+		}
+		for tag in 1..=50u8 {
+			let f = leaf_fixture_tagged(genesis, tag);
+			let rec = f.record.to_bytes().unwrap();
+			tower.tower_deposit(&json!({
+				"genesis_hash": genesis.to_string(),
+				"record": hex(&rec),
+				"bases": [hex(&elements::encode::serialize(&f.round))],
+			})).unwrap();
+		}
+		let release_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([0x99; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![elements::TxOut {
+				asset: confidential::Asset::Explicit(token),
+				value: confidential::Value::Explicit(1),
+				nonce: confidential::Nonce::Null,
+				script_pubkey: schedule.r().script_pubkey(),
+				witness: Default::default(),
+			}],
+		};
+		{
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine(vec![round_tx.clone(), release_tx], t0 + 60, true);
+		}
+		tower.chain.drop_view();
+		scan_calls.lock().unwrap().clear();
+		let pass2 = tower.tower_pass().unwrap();
+		assert_eq!(pass2["acted"].as_array().unwrap().len(), 140, "all 140 released deposits must be brought");
+		let calls2 = scan_calls.lock().unwrap().clone();
+		assert!(calls2.len() <= 4, "expected <= 4 batched scantxoutset calls for 140 released shared-root deposits + 50 held R scripts at SCAN_MOST=256, got {} calls: {:?}", calls2.len(), calls2);
+		assert!(calls2.iter().all(|&n| n <= super::super::chain::SCAN_MOST), "every Phase 2 scan must fit within SCAN_MOST: {:?}", calls2);
 	}
 }

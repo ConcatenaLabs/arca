@@ -382,6 +382,14 @@ pub fn serve_split(
 		}
 	});
 
+	struct TriggerOnDrop(Shutdown);
+	impl Drop for TriggerOnDrop {
+		fn drop(&mut self) {
+			self.0.trigger();
+		}
+	}
+	let _shutdown_guard = TriggerOnDrop(shutdown.clone());
+
 	loop {
 		match rx.recv() {
 			Ok(HttpEvent::Call(r)) => {
