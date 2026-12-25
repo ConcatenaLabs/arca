@@ -1071,17 +1071,20 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 	r.synced().await;
 	refused("CLAIM-C while bob unfreeze is non-final (lifting)", r.http.post("cosign_transfer", &claim_body), "frozen");
 
-	// Orphan the parent block so the unfreeze block disconnects: bob remains frozen!
+	// Orphan the parent block so the unfreeze block disconnects: mine an empty
+	// block so the disconnected unfreeze tx stays in the mempool and bob is
+	// frozen again on-chain!
 	let _ = tokio::task::block_in_place(|| r.rt.orphan_parent_from(parent_h)).unwrap();
-	r.produce().await;
+	tokio::task::block_in_place(|| r.rt.client().generate_block("raw(51)", &[]).unwrap());
 	r.synced().await;
+	assert_eq!(iss.status(&r, &bob.script())["frozen"], json!(true), "unfreeze block reorged out: bob must be frozen again");
 	refused("CLAIM-C after unfreeze block reorged out", r.http.post("cosign_transfer", &claim_body), "frozen");
 
-	// Re-lift bob's freeze and bury to finality: bob's CLAIM-C now succeeds!
-	tokio::task::block_in_place(|| iss.lift(&mut r, freeze_op, &freeze_target));
+	// Mine the mempool unfreeze tx and bury it to finality: bob's CLAIM-C now succeeds!
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
+	assert_eq!(iss.status(&r, &bob.script())["frozen"], json!(false), "unfreeze mined and final");
 	let claimed_ok = r.http.post("cosign_transfer", &claim_body).ok();
 	let bob_claimed = coin_from(&r, &claimed_ok, 0, &bob_claim_key, bob_claim_leaf.owner_nonce, lock_coin.bases.clone());
 	assert_eq!(bob_claimed.valid(&r).leaf.template(), Template::Landing2);

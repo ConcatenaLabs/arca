@@ -1175,7 +1175,7 @@ async fn supervised_htlc4_locks_watchtower_and_restore_end_to_end() {
 	q2.ok(&["sync"]);
 	assert!(q2.ok(&["coins"]).as_array().unwrap().iter().any(|c| c["leaf_id"] == lock1_id && c["template"] == "htlc-4"));
 
-	let p_landing = script(&r.rt.client().call::<Value>("validateaddress", &[p.ok(&["info"])["landing_address"].clone()]).unwrap());
+	let p_landing = script_of(&r, p.ok(&["info"])["landing_address"].as_str().unwrap());
 	let (p_frz_at, p_frz_target) = tokio::task::block_in_place(|| iss.freeze(&mut r, &p_landing));
 	r.produce().await;
 	r.synced().await;
@@ -1194,7 +1194,7 @@ async fn supervised_htlc4_locks_watchtower_and_restore_end_to_end() {
 	let locked2 = p.ok(&["lock", "to", &req2.to_string(), "--timeout-in", "5000"]);
 	let t2: u32 = locked2["timeout"].as_u64().or_else(|| locked2["timeout"].as_str().and_then(|s| s.parse().ok())).unwrap() as u32;
 	q2.ok(&["sync"]);
-	let q_landing = script(&r.rt.client().call::<Value>("validateaddress", &[q2.ok(&["info"])["landing_address"].clone()]).unwrap());
+	let q_landing = script_of(&r, q2.ok(&["info"])["landing_address"].as_str().unwrap());
 	let (q_frz_at, q_frz_target) = tokio::task::block_in_place(|| iss.freeze(&mut r, &q_landing));
 	r.produce().await;
 	r.synced().await;
@@ -1279,7 +1279,7 @@ async fn supervised_htlc3_lightning_pay_and_receive_end_to_end() {
 
 	// External invoice payment (`htlc-3` Send) + freeze refusal check.
 	let (ext_inv, _) = common::lightning::invoice(&pz, z, 100_000, "supervised-ext");
-	let a_landing = script(&r.rt.client().call::<Value>("validateaddress", &[a.ok(&["info"])["landing_address"].clone()]).unwrap());
+	let a_landing = script_of(&r, a.ok(&["info"])["landing_address"].as_str().unwrap());
 	let (frz_at, frz_target) = tokio::task::block_in_place(|| iss.freeze(&mut r, &a_landing));
 	r.produce().await;
 	r.synced().await;
