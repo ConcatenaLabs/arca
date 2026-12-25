@@ -187,7 +187,8 @@ CREATE TABLE IF NOT EXISTS tower_deposit (
 	note TEXT NOT NULL DEFAULT '',
 	txs TEXT NOT NULL DEFAULT '[]',
 	created_at INTEGER NOT NULL,
-	updated_at INTEGER NOT NULL
+	updated_at INTEGER NOT NULL,
+	rev INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS tower_deposit_owner ON tower_deposit(owner);
 CREATE INDEX IF NOT EXISTS forfeit_participation ON forfeit(participation);
@@ -233,6 +234,10 @@ pub struct TowerRow {
 	pub note: String,
 	/// What the watchtower broadcast for it, a JSON array.
 	pub txs: String,
+	/// Monotonic durable incarnation/revision counter bumped on every insert
+	/// and replacement so pass-side actions and state transitions can require
+	/// the exact incarnation they inspected.
+	pub rev: i64,
 }
 
 /// A resting order the wallet made ([`super::resting`]), as the store holds it.
@@ -357,6 +362,7 @@ impl Store {
 	pub fn open_read_only(path: &std::path::Path) -> Result<Store, Error> {
 		let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI
 			| rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(db)?;
+		conn.execute_batch("PRAGMA busy_timeout = 30000;").map_err(db)?;
 		Ok(Store { conn })
 	}
 
@@ -385,7 +391,9 @@ impl Store {
 	pub fn open_connection(conn: Connection) -> Result<Store, Error> {
 		// A page cache of 32 MiB (the default is 2 MiB): a wallet's commands read its coins again and
 		// again, and in a browser worker every page missing from the cache is a read through script.
-		conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -32768;")
+		// A 30 s busy timeout lets concurrent WAL readers and writers (such as `arca watchtower serve`
+		// handling HTTP requests alongside a background pass) wait cleanly instead of failing with SQLITE_BUSY.
+		conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -32768;")
 			.map_err(db)?;
 		conn.execute_batch(SCHEMA).map_err(db)?;
 		let mut store = Store { conn };
@@ -395,6 +403,7 @@ impl Store {
 		store.add_column("mailbox_retry", "head", "TEXT")?;
 		store.add_column("coin", "bound", "INTEGER")?;
 		store.add_column("forfeit", "searched", "TEXT")?;
+		store.add_column("tower_deposit", "rev", "INTEGER NOT NULL DEFAULT 1")?;
 		store.conn.execute_batch(
 			"CREATE INDEX IF NOT EXISTS participation_released_expiry ON participation(news_expiry, round, id) WHERE state = 'released';"
 		).map_err(db)?;
@@ -702,6 +711,20 @@ impl Store {
 		self.conn.query_row("SELECT COUNT(*) FROM tower_deposit", [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(db)
 	}
 
+	/// Allocates a strictly increasing durable revision for a watchtower
+	/// deposit incarnation. Must be called inside a `BEGIN IMMEDIATE`
+	/// transaction; starts at 2 so every post-migration insert or replacement
+	/// is strictly greater than migrated rows defaulting to 1.
+	fn next_tower_rev(&self) -> Result<i64, Error> {
+		self.conn.execute(
+			"INSERT INTO meta (key, value) VALUES ('tower_rev', '2') \
+				ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(value AS INTEGER) + 1 AS TEXT)",
+			[],
+		).map_err(db)?;
+		let raw: String = self.conn.query_row("SELECT value FROM meta WHERE key = 'tower_rev'", [], |r| r.get(0)).map_err(db)?;
+		raw.parse::<i64>().map_err(|e| Error::Store(e.to_string()))
+	}
+
 	/// Takes a plain deposit under its id, and touches no other: a deposit
 	/// leaves a watchtower only by its own withdrawal, signed by its owner
 	/// key ([`Self::tower_delete`]). A plain deposit asks for no signature,
@@ -711,51 +734,79 @@ impl Store {
 	/// or an earlier one of the same coin. One already held under the id
 	/// stays as it is.
 	pub fn tower_put(&self, id: &str, owner: &str, leaf_id: &str, record: &[u8], bases: &str) -> Result<(), Error> {
-		self.conn.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at) \
-			VALUES (?1, ?2, ?3, ?4, ?5, 'held', '', '[]', ?6, ?6) ON CONFLICT(id) DO NOTHING", params![id, owner, leaf_id, record, bases, now()])
-			.map_err(db)?;
-		Ok(())
+		self.all_or_nothing(|s| {
+			let rev = s.next_tower_rev()?;
+			s.conn.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at, rev) \
+				VALUES (?1, ?2, ?3, ?4, ?5, 'held', '', '[]', ?6, ?6, ?7) ON CONFLICT(id) DO NOTHING", params![id, owner, leaf_id, record, bases, now(), rev])
+				.map_err(db)?;
+			Ok(())
+		})
 	}
 
 	fn tower_row(r: &rusqlite::Row) -> rusqlite::Result<TowerRow> {
 		Ok(TowerRow { id: r.get(0)?, owner: r.get(1)?, leaf_id: r.get(2)?, record: r.get(3)?, bases: r.get(4)?, state: r.get(5)?,
-			note: r.get(6)?, txs: r.get(7)? })
+			note: r.get(6)?, txs: r.get(7)?, rev: r.get(8)? })
 	}
 
 	pub fn tower_get(&self, id: &str) -> Result<Option<TowerRow>, Error> {
-		self.conn.query_row("SELECT id, owner, leaf_id, record, bases, state, note, txs FROM tower_deposit WHERE id = ?1", params![id],
+		self.conn.query_row("SELECT id, owner, leaf_id, record, bases, state, note, txs, rev FROM tower_deposit WHERE id = ?1", params![id],
 			Self::tower_row).optional().map_err(db)
 	}
 
+	/// Reads a deposit and its optional `tower_lock` JSON in a single
+	/// consistent SQL snapshot so callers always observe matching `rev` and
+	/// lock metadata.
+	pub fn tower_get_with_lock(&self, id: &str) -> Result<Option<(TowerRow, Option<String>)>, Error> {
+		self.conn.query_row(
+			"SELECT d.id, d.owner, d.leaf_id, d.record, d.bases, d.state, d.note, d.txs, d.rev, l.body \
+				FROM tower_deposit d LEFT JOIN tower_lock l ON l.id = d.id WHERE d.id = ?1",
+			params![id],
+			|r| Ok((Self::tower_row(r)?, r.get(9)?)),
+		).optional().map_err(db)
+	}
+
+	/// Returns whether deposit `id` currently exists with revision `rev`.
+	pub fn tower_has_rev(&self, id: &str, rev: i64) -> Result<bool, Error> {
+		let exists: Option<i64> = self.conn.query_row(
+			"SELECT 1 FROM tower_deposit WHERE id = ?1 AND rev = ?2",
+			params![id, rev],
+			|r| r.get(0),
+		).optional().map_err(db)?;
+		Ok(exists.is_some())
+	}
+
 	pub fn tower_all(&self) -> Result<Vec<TowerRow>, Error> {
-		let mut st = self.conn.prepare("SELECT id, owner, leaf_id, record, bases, state, note, txs FROM tower_deposit ORDER BY created_at, id")
+		let mut st = self.conn.prepare("SELECT id, owner, leaf_id, record, bases, state, note, txs, rev FROM tower_deposit ORDER BY created_at, id")
 			.map_err(db)?;
 		let rows = st.query_map([], Self::tower_row).map_err(db)?;
 		rows.collect::<Result<Vec<_>, _>>().map_err(db)
 	}
 
 	pub fn tower_delete(&self, id: &str) -> Result<(), Error> {
-		let tx = self.conn.unchecked_transaction().map_err(db)?;
-		tx.execute("DELETE FROM tower_deposit WHERE id = ?1", params![id]).map_err(db)?;
-		tx.execute("DELETE FROM tower_sealed WHERE id = ?1", params![id]).map_err(db)?;
-		tx.execute("DELETE FROM tower_hint WHERE id = ?1", params![id]).map_err(db)?;
-		tx.execute("DELETE FROM tower_lock WHERE id = ?1", params![id]).map_err(db)?;
-		tx.commit().map_err(db)
+		self.all_or_nothing(|s| {
+			s.conn.execute("DELETE FROM tower_deposit WHERE id = ?1", params![id]).map_err(db)?;
+			s.conn.execute("DELETE FROM tower_sealed WHERE id = ?1", params![id]).map_err(db)?;
+			s.conn.execute("DELETE FROM tower_hint WHERE id = ?1", params![id]).map_err(db)?;
+			s.conn.execute("DELETE FROM tower_lock WHERE id = ?1", params![id]).map_err(db)?;
+			Ok(())
+		})
 	}
 
 	/// Takes a sealed deposit: its row (`sealed`, no record yet, its owner
 	/// the withdrawal key), its body, and one hint row per hint it carries.
 	pub fn tower_put_sealed(&self, id: &str, withdraw: &str, body: &str, hints: &[String]) -> Result<(), Error> {
-		let tx = self.conn.unchecked_transaction().map_err(db)?;
-		let fresh = tx.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at) \
-			VALUES (?1, ?2, '', x'', '[]', 'sealed', '', '[]', ?3, ?3) ON CONFLICT(id) DO NOTHING", params![id, withdraw, now()]).map_err(db)?;
-		if fresh > 0 {
-			tx.execute("INSERT OR REPLACE INTO tower_sealed (id, body) VALUES (?1, ?2)", params![id, body]).map_err(db)?;
-			for (k, h) in hints.iter().enumerate() {
-				tx.execute("INSERT OR IGNORE INTO tower_hint (hint, id, k) VALUES (?1, ?2, ?3)", params![h, id, k as i64]).map_err(db)?;
+		self.all_or_nothing(|s| {
+			let rev = s.next_tower_rev()?;
+			let fresh = s.conn.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at, rev) \
+				VALUES (?1, ?2, '', x'', '[]', 'sealed', '', '[]', ?3, ?3, ?4) ON CONFLICT(id) DO NOTHING", params![id, withdraw, now(), rev]).map_err(db)?;
+			if fresh > 0 {
+				s.conn.execute("INSERT OR REPLACE INTO tower_sealed (id, body) VALUES (?1, ?2)", params![id, body]).map_err(db)?;
+				for (k, h) in hints.iter().enumerate() {
+					s.conn.execute("INSERT OR IGNORE INTO tower_hint (hint, id, k) VALUES (?1, ?2, ?3)", params![h, id, k as i64]).map_err(db)?;
+				}
 			}
-		}
-		tx.commit().map_err(db)
+			Ok(())
+		})
 	}
 
 	/// The sealed deposits a hint names, each with the index of its hint.
@@ -769,6 +820,17 @@ impl Store {
 		self.conn.query_row("SELECT body FROM tower_sealed WHERE id = ?1", params![id], |r| r.get(0)).optional().map_err(db)
 	}
 
+	/// Reads a sealed deposit's body and its durable revision in a single
+	/// consistent SQL snapshot so opening or invalidating it can require the
+	/// exact incarnation inspected.
+	pub fn tower_sealed_with_rev(&self, id: &str) -> Result<Option<(String, i64)>, Error> {
+		self.conn.query_row(
+			"SELECT s.body, d.rev FROM tower_sealed s JOIN tower_deposit d ON d.id = s.id WHERE s.id = ?1",
+			params![id],
+			|r| Ok((r.get(0)?, r.get(1)?)),
+		).optional().map_err(db)
+	}
+
 	pub fn tower_sealed_count(&self) -> Result<u64, Error> {
 		self.conn.query_row("SELECT COUNT(*) FROM tower_sealed", [], |r| r.get::<_, i64>(0)).map(|n| n as u64).map_err(db)
 	}
@@ -776,29 +838,94 @@ impl Store {
 	/// A sealed deposit opened: its record and bases in its row, held from
 	/// now on as any deposit is, and its body and hints dropped. A channel's
 	/// deposit keeps its channel (`kept`, `{"channel": …}`) beside it, where a
-	/// lock's deposit keeps its lock.
-	pub fn tower_opened(&self, id: &str, leaf_id: &str, record: &[u8], bases: &str, note: &str, kept: Option<&str>) -> Result<(), Error> {
-		let tx = self.conn.unchecked_transaction().map_err(db)?;
-		tx.execute("UPDATE tower_deposit SET leaf_id = ?2, record = ?3, bases = ?4, state = 'held', note = ?5, updated_at = ?6 WHERE id = ?1",
-			params![id, leaf_id, record, bases, note, now()]).map_err(db)?;
-		if let Some(k) = kept {
-			tx.execute("INSERT OR REPLACE INTO tower_lock (id, hash, body) VALUES (?1, '', ?2)", params![id, k]).map_err(db)?;
-		}
-		tx.execute("DELETE FROM tower_sealed WHERE id = ?1", params![id]).map_err(db)?;
-		tx.execute("DELETE FROM tower_hint WHERE id = ?1", params![id]).map_err(db)?;
-		tx.commit().map_err(db)
+	/// lock's deposit keeps its lock. Only transitions a row currently in
+	/// `sealed` or `invalid` state (allowing prior invalid rows whose sealed
+	/// body remains to recover on a later trigger) while matching
+	/// `expected_rev` when given; returns `false` if the deposit was withdrawn,
+	/// replaced, or already opened concurrently so no orphan `tower_lock` row
+	/// is ever created.
+	pub fn tower_opened(&self, id: &str, leaf_id: &str, record: &[u8], bases: &str, note: &str, kept: Option<&str>) -> Result<bool, Error> {
+		self.tower_opened_rev(id, None, leaf_id, record, bases, note, kept)
+	}
+
+	pub fn tower_opened_rev(
+		&self,
+		id: &str,
+		expected_rev: Option<i64>,
+		leaf_id: &str,
+		record: &[u8],
+		bases: &str,
+		note: &str,
+		kept: Option<&str>,
+	) -> Result<bool, Error> {
+		self.all_or_nothing(|s| {
+			let changed = match expected_rev {
+				Some(rev) => s.conn.execute(
+					"UPDATE tower_deposit SET leaf_id = ?2, record = ?3, bases = ?4, state = 'held', note = ?5, updated_at = ?6 \
+						WHERE id = ?1 AND rev = ?7 AND state IN ('sealed', 'invalid')",
+					params![id, leaf_id, record, bases, note, now(), rev],
+				).map_err(db)?,
+				None => s.conn.execute(
+					"UPDATE tower_deposit SET leaf_id = ?2, record = ?3, bases = ?4, state = 'held', note = ?5, updated_at = ?6 \
+						WHERE id = ?1 AND state IN ('sealed', 'invalid')",
+					params![id, leaf_id, record, bases, note, now()],
+				).map_err(db)?,
+			};
+			if changed == 0 {
+				return Ok(false);
+			}
+			if let Some(k) = kept {
+				s.conn.execute("INSERT OR REPLACE INTO tower_lock (id, hash, body) VALUES (?1, '', ?2)", params![id, k]).map_err(db)?;
+			}
+			s.conn.execute("DELETE FROM tower_sealed WHERE id = ?1", params![id]).map_err(db)?;
+			s.conn.execute("DELETE FROM tower_hint WHERE id = ?1", params![id]).map_err(db)?;
+			Ok(true)
+		})
 	}
 
 	/// Sets a deposit's state and note, and what was broadcast for it when
-	/// given.
-	pub fn tower_set(&self, id: &str, state: &str, note: &str, txs: Option<&str>) -> Result<(), Error> {
-		match txs {
+	/// given. Returns `true` if the deposit row existed and was updated.
+	pub fn tower_set(&self, id: &str, state: &str, note: &str, txs: Option<&str>) -> Result<bool, Error> {
+		let changed = match txs {
 			Some(t) => self.conn.execute("UPDATE tower_deposit SET state = ?2, note = ?3, txs = ?4, updated_at = ?5 WHERE id = ?1",
 				params![id, state, note, t, now()]),
 			None => self.conn.execute("UPDATE tower_deposit SET state = ?2, note = ?3, updated_at = ?4 WHERE id = ?1",
 				params![id, state, note, now()]),
 		}.map_err(db)?;
-		Ok(())
+		Ok(changed > 0)
+	}
+
+	/// Sets a deposit's state and note only if its current revision matches
+	/// `expected_rev`. Returns `true` if updated, `false` if the deposit was
+	/// withdrawn or replaced by a newer incarnation concurrently.
+	pub fn tower_set_rev(&self, id: &str, expected_rev: i64, state: &str, note: &str, txs: Option<&str>) -> Result<bool, Error> {
+		let changed = match txs {
+			Some(t) => self.conn.execute("UPDATE tower_deposit SET state = ?2, note = ?3, txs = ?4, updated_at = ?5 WHERE id = ?1 AND rev = ?6",
+				params![id, state, note, t, now(), expected_rev]),
+			None => self.conn.execute("UPDATE tower_deposit SET state = ?2, note = ?3, updated_at = ?4 WHERE id = ?1 AND rev = ?5",
+				params![id, state, note, now(), expected_rev]),
+		}.map_err(db)?;
+		Ok(changed > 0)
+	}
+
+	/// Sets a deposit's state and note only if its current state and revision
+	/// match `expected_state` and `expected_rev`. Returns `true` if updated.
+	pub fn tower_set_if_state_rev(
+		&self,
+		id: &str,
+		expected_rev: i64,
+		expected_state: &str,
+		state: &str,
+		note: &str,
+		txs: Option<&str>,
+	) -> Result<bool, Error> {
+		let changed = match txs {
+			Some(t) => self.conn.execute("UPDATE tower_deposit SET state = ?2, note = ?3, txs = ?4, updated_at = ?5 WHERE id = ?1 AND rev = ?6 AND state = ?7",
+				params![id, state, note, t, now(), expected_rev, expected_state]),
+			None => self.conn.execute("UPDATE tower_deposit SET state = ?2, note = ?3, updated_at = ?4 WHERE id = ?1 AND rev = ?5 AND state = ?6",
+				params![id, state, note, now(), expected_rev, expected_state]),
+		}.map_err(db)?;
+		Ok(changed > 0)
 	}
 
 	/// Takes or replaces a lock's deposit ([`super::tower`]): the coin as a
@@ -811,21 +938,121 @@ impl Store {
 	/// plain or a sealed one, or another key's) is refused, so no deposit is
 	/// ever written over by one of another kind.
 	pub fn tower_put_lock(&self, id: &str, owner: &str, leaf_id: &str, record: &[u8], bases: &str, hash: &str, lock: &str) -> Result<(), Error> {
-		let tx = self.conn.unchecked_transaction().map_err(db)?;
-		let held: Option<(String, Vec<u8>, bool)> = tx.query_row(
-			"SELECT owner, record, EXISTS (SELECT 1 FROM tower_lock WHERE tower_lock.id = tower_deposit.id) FROM tower_deposit WHERE id = ?1",
-			params![id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(db)?;
-		if held.is_some_and(|(o, r, timed)| !timed || o != owner || r != record) {
-			return Err(Error::Refused(format!("invalid_record: deposit {} is held as another kind of deposit, or for another key: it is \
-				not replaced", id)));
-		}
-		let t = now();
-		tx.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at) \
-			VALUES (?1, ?2, ?3, ?4, ?5, 'held', '', '[]', ?6, ?6) ON CONFLICT(id) DO UPDATE SET bases = ?5, updated_at = ?6",
-			params![id, owner, leaf_id, record, bases, t]).map_err(db)?;
-		tx.execute("INSERT OR REPLACE INTO tower_lock (id, hash, body) VALUES (?1, ?2, ?3)", params![id, hash, lock]).map_err(db)?;
-		tx.commit().map_err(db)?;
+		let lock_str = lock.to_string();
+		self.tower_upsert_lock_with(id, owner, leaf_id, record, bases, hash, None, |_, _| Ok((lock_str, false, ())))?;
 		Ok(())
+	}
+
+	/// Atomically inserts or replaces a lock/offboard deposit inside a single
+	/// `BEGIN IMMEDIATE` transaction, passing the current stored `(lock_json,
+	/// bases)` (if the deposit already exists) to `build_lock` so concurrent
+	/// updates to `preimage`, `ending`, `act_from`, or offboard `seq` are
+	/// merged without lost writes.
+	///
+	/// `build_lock` returns `(kept_json, bump_rev_on_update, out)`. Fresh
+	/// inserts always allocate a new durable `rev` (so withdraw + redeposit
+	/// always invalidates stale passes); updates to an existing row bump `rev`
+	/// only when `bump_rev_on_update` is `true` (e.g. a strictly higher
+	/// owner-signed offboard `seq`), preventing replayed identical deposits
+	/// from stalling an active pass. When `max_deposits` is `Some(cap)`, new
+	/// inserts are refused once the table reaches `cap`.
+	pub fn tower_upsert_lock_with<T, F>(
+		&self,
+		id: &str,
+		owner: &str,
+		leaf_id: &str,
+		record: &[u8],
+		bases: &str,
+		hash: &str,
+		max_deposits: Option<u64>,
+		build_lock: F,
+	) -> Result<T, Error>
+	where
+		F: FnOnce(Option<&str>, Option<&str>) -> Result<(String, bool, T), Error>,
+	{
+		self.all_or_nothing(|s| {
+			let held: Option<(String, Vec<u8>, String, Option<String>)> = s.conn.query_row(
+				"SELECT owner, record, bases, (SELECT body FROM tower_lock WHERE tower_lock.id = tower_deposit.id) \
+					FROM tower_deposit WHERE id = ?1",
+				params![id],
+				|r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+			).optional().map_err(db)?;
+			let is_update = held.is_some();
+			let (existing_lock, existing_bases) = match held {
+				Some((o, r, b, lock_body)) => {
+					if lock_body.is_none() || o != owner || r != record {
+						return Err(Error::Refused(format!("invalid_record: deposit {} is held as another kind of deposit, or for another key: it is \
+							not replaced", id)));
+					}
+					(lock_body, Some(b))
+				},
+				None => {
+					if let Some(cap) = max_deposits {
+						if s.tower_count()? >= cap {
+							return Err(Error::Refused("request_too_large: the watchtower holds as many deposits as it takes".into()));
+						}
+					}
+					(None, None)
+				},
+			};
+			let (kept_str, bump_rev_on_update, out) = build_lock(existing_lock.as_deref(), existing_bases.as_deref())?;
+			let t = now();
+			if !is_update {
+				let rev = s.next_tower_rev()?;
+				s.conn.execute("INSERT INTO tower_deposit (id, owner, leaf_id, record, bases, state, note, txs, created_at, updated_at, rev) \
+					VALUES (?1, ?2, ?3, ?4, ?5, 'held', '', '[]', ?6, ?6, ?7)",
+					params![id, owner, leaf_id, record, bases, t, rev]).map_err(db)?;
+			} else if bump_rev_on_update {
+				let rev = s.next_tower_rev()?;
+				s.conn.execute("UPDATE tower_deposit SET bases = ?2, updated_at = ?3, rev = ?4 WHERE id = ?1",
+					params![id, bases, t, rev]).map_err(db)?;
+			} else {
+				s.conn.execute("UPDATE tower_deposit SET bases = ?2, updated_at = ?3 WHERE id = ?1",
+					params![id, bases, t]).map_err(db)?;
+			}
+			s.conn.execute("INSERT OR REPLACE INTO tower_lock (id, hash, body) VALUES (?1, ?2, ?3)", params![id, hash, kept_str]).map_err(db)?;
+			Ok(out)
+		})
+	}
+
+	/// Atomically reads, mutates, and writes back the `tower_lock` JSON for
+	/// `id` inside a `BEGIN IMMEDIATE` transaction. Returns `Ok(false)` if
+	/// the deposit was withdrawn or `f` returned `Ok(false)`.
+	pub fn tower_update_lock<F>(&self, id: &str, f: F) -> Result<bool, Error>
+	where
+		F: FnOnce(&mut serde_json::Value) -> Result<bool, Error>,
+	{
+		self.all_or_nothing(|s| {
+			let Some(raw) = s.tower_lock(id)? else { return Ok(false) };
+			let mut v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| Error::Store(e.to_string()))?;
+			if !f(&mut v)? {
+				return Ok(false);
+			}
+			let changed = s.conn.execute("UPDATE tower_lock SET body = ?2 WHERE id = ?1", params![id, v.to_string()]).map_err(db)?;
+			Ok(changed > 0)
+		})
+	}
+
+	/// Like [`Self::tower_update_lock`], but requires the deposit's durable
+	/// revision to match `expected_rev` inside the same `BEGIN IMMEDIATE`
+	/// transaction so a stale pass cannot mutate a replaced or redeposited
+	/// incarnation.
+	pub fn tower_update_lock_rev<F>(&self, id: &str, expected_rev: i64, f: F) -> Result<bool, Error>
+	where
+		F: FnOnce(&mut serde_json::Value) -> Result<bool, Error>,
+	{
+		self.all_or_nothing(|s| {
+			if !s.tower_has_rev(id, expected_rev)? {
+				return Ok(false);
+			}
+			let Some(raw) = s.tower_lock(id)? else { return Ok(false) };
+			let mut v: serde_json::Value = serde_json::from_str(&raw).map_err(|e| Error::Store(e.to_string()))?;
+			if !f(&mut v)? {
+				return Ok(false);
+			}
+			let changed = s.conn.execute("UPDATE tower_lock SET body = ?2 WHERE id = ?1", params![id, v.to_string()]).map_err(db)?;
+			Ok(changed > 0)
+		})
 	}
 
 	/// The lock JSON of deposit `id`, when it is a lock's.
@@ -903,12 +1130,28 @@ impl Store {
 	/// Sets every `(key, value)` of `entries` in one transaction: all of them or,
 	/// should any write fail or the program stop part way, none.
 	pub fn set_metas(&self, entries: &[(&str, String)]) -> Result<(), Error> {
-		let tx = self.conn.unchecked_transaction().map_err(db)?;
-		for (k, v) in entries {
-			tx.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", params![k, v])
-				.map_err(db)?;
-		}
-		tx.commit().map_err(db)
+		self.all_or_nothing(|s| {
+			for (k, v) in entries {
+				s.conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", params![k, v])
+					.map_err(db)?;
+			}
+			Ok(())
+		})
+	}
+
+	/// Sets every `(key, value)` of `entries` atomically only when `check_key`
+	/// is absent from `meta`. Returns `true` if inserted, `false` if already set.
+	pub fn set_metas_if_absent(&self, check_key: &str, entries: &[(&str, String)]) -> Result<bool, Error> {
+		self.all_or_nothing(|s| {
+			if s.meta(check_key)?.is_some() {
+				return Ok(false);
+			}
+			for (k, v) in entries {
+				s.conn.execute("INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = ?2", params![k, v])
+					.map_err(db)?;
+			}
+			Ok(true)
+		})
 	}
 
 	#[cfg(test)]

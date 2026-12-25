@@ -311,6 +311,10 @@ pub struct Wallet {
 	/// When [`Wallet::margins`] last checked for a live fee floor after
 	/// reading `floor_per_kvb: null` for an asset, bounding refresh rate.
 	pub(crate) floor_rechecked: std::cell::RefCell<BTreeMap<AssetId, web_time::Instant>>,
+	/// Per-deposit synchronization shared with sibling watchtower handles
+	/// opened via [`Wallet::open_sibling`], ordering irreversible broadcast
+	/// initiation against concurrent withdrawal or deposit replacement.
+	pub(crate) tower_guard: std::sync::Arc<super::tower::TowerGuard>,
 }
 
 /// How many reassignments a coin's record has made since a round, board or
@@ -1072,6 +1076,22 @@ impl Wallet {
 		Self::assemble(datadir.to_path_buf(), store, mnemonic.trim(), node_password)
 	}
 
+	/// Opens another handle to this wallet's store on disk, with its own SQLite
+	/// connection and chain source, keeping this wallet's spelling and witness
+	/// patience. Used by `arca watchtower serve` so periodic passes run alongside
+	/// HTTP requests without sharing a store connection or blocking them on node
+	/// RPC scans.
+	pub fn open_sibling(&self) -> Result<Wallet, Error> {
+		if self.datadir.as_os_str().is_empty() {
+			return Err(Error::Store("cannot open a sibling handle for an in-memory wallet".into()));
+		}
+		let mut w = Wallet::open(&self.datadir)?;
+		w.spell(self.spelling.clone());
+		w.witness_patience = self.witness_patience;
+		w.tower_guard = self.tower_guard.clone();
+		Ok(w)
+	}
+
 	/// Opens the wallet a store holds ([`Wallet::create_in`]), with the
 	/// mnemonic the program holds and the node's password, if the node needs
 	/// one. Refuses a store that holds no wallet, and a mnemonic whose
@@ -1123,7 +1143,8 @@ impl Wallet {
 			witnessed: std::cell::RefCell::new(None), witness_patience: WITNESS_PATIENCE, pass: Default::default(), change_in_flight: Default::default(),
 			spelling: Spelling::default(), adopting: std::cell::Cell::new(false), locking: std::cell::Cell::new(false), quoting: Default::default(), quote_frees: Default::default(), pay_from: Default::default(), lock_until: Default::default(), exit_watch: Default::default(),
 			exits_done: Default::default(), slice: Default::default(), statuses_read: Default::default(), trees_read: Default::default(), read_ahead: Default::default(), resolved: Default::default(), rechecked_at: Default::default(), refused_cache: Default::default(), floor_rechecked: Default::default(), base_index: Default::default(), roots_cache: Default::default(),
-			unlock_cache: Default::default(), expiry_cache: Default::default(), towers_one_at_a_time: Default::default() })
+			unlock_cache: Default::default(), expiry_cache: Default::default(), towers_one_at_a_time: Default::default(),
+			tower_guard: Default::default() })
 	}
 
 	/// Keeps in the store the blocks the chain's searches read since it last
