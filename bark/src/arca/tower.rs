@@ -748,6 +748,160 @@ impl PassFees {
 	}
 }
 
+/// Per-deposit mutex map shared between a watchtower's HTTP wallet and its
+/// sibling background-pass wallet ([`Wallet::open_sibling`]). Serializes
+/// irreversible broadcast initiation against concurrent withdrawal or deposit
+/// replacement for the same deposit ID without holding any SQLite write
+/// transaction or global lock across node RPCs.
+#[derive(Default)]
+pub(crate) struct TowerGuard {
+	locks: std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+}
+
+impl TowerGuard {
+	fn entry(&self, id: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+		let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+		map.entry(id.to_string()).or_default().clone()
+	}
+
+	fn cleanup(&self, id: &str) {
+		let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+		if let Some(arc) = map.get(id) {
+			if std::sync::Arc::strong_count(arc) <= 2 {
+				map.remove(id);
+			}
+		}
+	}
+
+	pub(crate) fn with_lock<T>(&self, id: &str, f: impl FnOnce() -> T) -> T {
+		let entry = self.entry(id);
+		struct Cleanup<'a>(&'a TowerGuard, &'a str);
+		impl Drop for Cleanup<'_> {
+			fn drop(&mut self) {
+				self.0.cleanup(self.1);
+			}
+		}
+		let _cleanup = Cleanup(self, id);
+		let _guard = entry.lock().unwrap_or_else(|e| e.into_inner());
+		f()
+	}
+
+	/// Non-blocking acquire for HTTP handlers: returns `None` immediately if
+	/// the background pass is mid-broadcast on `id`, preventing head-of-line
+	/// blocking of unrelated HTTP calls while preserving strict
+	/// broadcast-vs-withdrawal ordering.
+	pub(crate) fn try_with_lock<T>(&self, id: &str, f: impl FnOnce() -> T) -> Option<T> {
+		let entry = self.entry(id);
+		struct Cleanup<'a>(&'a TowerGuard, &'a str);
+		impl Drop for Cleanup<'_> {
+			fn drop(&mut self) {
+				self.0.cleanup(self.1);
+			}
+		}
+		let _cleanup = Cleanup(self, id);
+		let _guard = match entry.try_lock() {
+			Ok(g) => g,
+			Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+			Err(std::sync::TryLockError::WouldBlock) => return None,
+		};
+		Some(f())
+	}
+}
+
+/// Ordered, deduplicated script plan for rolling-window `scan_also` batching.
+/// Tracks the full deduplicated script-index list for every deposit row and
+/// checks actual [`super::chain::ChainSource::is_scanned`] state before each
+/// row, so shared prefix scripts (such as a round's batch root), window-
+/// straddling deposits, out-of-order active rows, and mid-pass view drops
+/// always fill every bounded `scantxoutset` window with unscanned scripts.
+#[derive(Default)]
+struct ScanPlan {
+	scripts: Vec<Script>,
+	index_of: BTreeMap<Script, usize>,
+	row_indices: BTreeMap<String, Vec<usize>>,
+}
+
+impl ScanPlan {
+	fn is_empty(&self) -> bool {
+		self.scripts.is_empty()
+	}
+
+	fn push_for(&mut self, row_id: &str, s: Script) {
+		let idx = match self.index_of.get(&s) {
+			Some(&i) => i,
+			None => {
+				let i = self.scripts.len();
+				self.index_of.insert(s.clone(), i);
+				self.scripts.push(s);
+				i
+			},
+		};
+		let list = self.row_indices.entry(row_id.to_string()).or_default();
+		if !list.contains(&idx) {
+			list.push(idx);
+		}
+	}
+
+	fn extend_from(&mut self, other: &ScanPlan) {
+		for s in &other.scripts {
+			if !self.index_of.contains_key(s) {
+				let i = self.scripts.len();
+				self.index_of.insert(s.clone(), i);
+				self.scripts.push(s.clone());
+			}
+		}
+		for (id, indices) in &other.row_indices {
+			let list = self.row_indices.entry(id.clone()).or_default();
+			for &old_idx in indices {
+				if let Some(script) = other.scripts.get(old_idx) {
+					if let Some(&new_idx) = self.index_of.get(script) {
+						if !list.contains(&new_idx) {
+							list.push(new_idx);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	/// If `row_id` has any scripts not yet cached in `chain`'s current view,
+	/// populates `chain.scan_also(...)` with those unscanned scripts plus up
+	/// to `scan_most - reserve` additional unscanned scripts from this plan so
+	/// the upcoming `coins_at` call batches a full bounded window.
+	fn ensure_row(&self, chain: &super::chain::ChainSource, row_id: &str, reserve: usize) {
+		let Some(indices) = self.row_indices.get(row_id) else { return };
+		let uncovered: Vec<usize> = indices.iter().copied()
+			.filter(|&i| i < self.scripts.len() && !chain.is_scanned(&self.scripts[i]))
+			.collect();
+		if uncovered.is_empty() {
+			return;
+		}
+		let cap = (chain.scan_most() as usize).saturating_sub(reserve).max(1);
+		let mut batch = Vec::with_capacity(cap.min(self.scripts.len()));
+		let mut in_batch = BTreeSet::new();
+		for &i in &uncovered {
+			if in_batch.insert(i) {
+				batch.push(self.scripts[i].clone());
+				if batch.len() >= cap {
+					break;
+				}
+			}
+		}
+		if batch.len() < cap {
+			let start = uncovered.iter().copied().min().unwrap_or(0);
+			for i in (start..self.scripts.len()).chain(0..start) {
+				if !chain.is_scanned(&self.scripts[i]) && in_batch.insert(i) {
+					batch.push(self.scripts[i].clone());
+					if batch.len() >= cap {
+						break;
+					}
+				}
+			}
+		}
+		chain.scan_also(batch);
+	}
+}
+
 /// What [`Wallet::tower_path`] did of a deposit's path.
 struct Brought {
 	/// A line a step broadcast, in order.
@@ -757,6 +911,8 @@ struct Brought {
 	/// Why the rest of the path is not out, when it is not: a step past
 	/// what the watchtower's coins may pay, or one the node refused.
 	held: Option<String>,
+	/// Whether the deposit was withdrawn concurrently before the path finished.
+	withdrawn: bool,
 }
 
 fn txs_of(v: &Value) -> Result<Vec<Transaction>, Error> {
@@ -1620,32 +1776,36 @@ impl Wallet {
 		}
 		let id = hex(&dep_id);
 		let bases_text = json!(body["bases"]).to_string();
-		if let Some(prev_lock) = self.store.tower_lock(&id)? {
-			if let Ok(prev_v) = serde_json::from_str::<Value>(&prev_lock) {
-				if let Some(prev_off) = prev_v.get("offboard") {
-					let prev_seq = prev_off["seq"].as_u64().unwrap_or(0);
-					if seq < prev_seq {
-						return Err(Error::Refused("stale_deposit: offboard deposit sequence is older than stored".into()));
-					}
-					if seq == prev_seq {
-						let prev_bases = self.store.tower_get(&id)?.map(|r| r.bases).unwrap_or_default();
-						let same = prev_off["round"].as_str() == Some(round.to_string().as_str())
-							&& prev_off["vouts"] == json!(vouts)
-							&& prev_off["unlock_hash"].as_str() == Some(hex(&unlock_hash).as_str())
-							&& prev_off["slack_seconds"].as_u64() == Some(u64::from(slack))
-							&& prev_bases == bases_text;
-						if !same {
-							return Err(Error::Refused("stale_deposit: conflicting offboard deposit at the same sequence".into()));
+		let round_str = round.to_string();
+		let unlock_hex = hex(&unlock_hash);
+		self.tower_guard.try_with_lock(&id, || {
+			self.store.tower_upsert_lock_with(&id, &owner.to_string(), &coin.id.to_string(), &bytes, &bases_text, "", Some(MAX_DEPOSITS), |prev_lock, prev_bases| {
+				let mut bump_rev = false;
+				if let Some(prev_lock) = prev_lock {
+					if let Ok(prev_v) = serde_json::from_str::<Value>(prev_lock) {
+						if let Some(prev_off) = prev_v.get("offboard") {
+							let prev_seq = prev_off["seq"].as_u64().unwrap_or(0);
+							if seq < prev_seq {
+								return Err(Error::Refused("stale_deposit: offboard deposit sequence is older than stored".into()));
+							}
+							if seq == prev_seq {
+								let same = prev_off["round"].as_str() == Some(round_str.as_str())
+									&& prev_off["vouts"] == json!(vouts)
+									&& prev_off["unlock_hash"].as_str() == Some(unlock_hex.as_str())
+									&& prev_off["slack_seconds"].as_u64() == Some(u64::from(slack))
+									&& prev_bases == Some(bases_text.as_str());
+								if !same {
+									return Err(Error::Refused("stale_deposit: conflicting offboard deposit at the same sequence".into()));
+								}
+							} else {
+								bump_rev = true;
+							}
 						}
 					}
 				}
-			}
-		}
-		if self.store.tower_count()? >= MAX_DEPOSITS {
-			return Err(Error::Refused("request_too_large: the watchtower holds as many deposits as it takes".into()));
-		}
-		let kept = json!({"offboard": {"round": round.to_string(), "vouts": vouts, "unlock_hash": hex(&unlock_hash), "slack_seconds": slack, "seq": seq}});
-		self.store.tower_put_lock(&id, &owner.to_string(), &coin.id.to_string(), &bytes, &bases_text, "", &kept.to_string())?;
+				Ok((json!({"offboard": {"round": round_str, "vouts": vouts, "unlock_hash": unlock_hex, "slack_seconds": slack, "seq": seq}}).to_string(), bump_rev, ()))
+			})
+		}).ok_or_else(|| Error::Io("busy: deposit is currently being broadcast, retry shortly".into()))??;
 		Ok(json!({"deposit": id, "leaf_id": coin.id.to_string(), "state": "held", "offboard": round.to_string()}))
 	}
 
@@ -1691,13 +1851,14 @@ impl Wallet {
 		if self.store.tower_count()? >= MAX_DEPOSITS {
 			return Err(Error::Refused("request_too_large: the watchtower holds as many deposits as it takes".into()));
 		}
-		let id = hex(&sealed_id(&withdraw, &salt, &blob));
-		self.store.tower_put_sealed(&id, &withdraw.to_string(), &sealed.to_string(), &hs)?;
 		if self.store.meta(SCANNED_META)?.is_none() {
 			let tip = self.chain.tip()?;
 			let locator = compact_locator(vec![(tip.height, tip.hash.to_string())]);
-			self.set_scanned_state(tip.height, &tip.hash, &locator)?;
+			let loc = serde_json::to_string(&locator).map_err(|e| Error::Store(e.to_string()))?;
+			self.store.set_metas_if_absent(SCANNED_META, &[(SCANNED_META, format!("{}:{}", tip.height, tip.hash)), (SCANNED_LOCATOR_META, loc)])?;
 		}
+		let id = hex(&sealed_id(&withdraw, &salt, &blob));
+		self.store.tower_put_sealed(&id, &withdraw.to_string(), &sealed.to_string(), &hs)?;
 		if let Some(txid) = trigger_txid.and_then(|t| Txid::from_str(t).ok()) {
 			if let Ok(Some(opened)) = self.open_by_txid(&id, sealed, &hs, &txid) {
 				return Ok(opened);
@@ -1713,7 +1874,10 @@ impl Wallet {
 	fn open_by_txid(&mut self, id: &str, sealed: &Value, hints: &[String], txid: &Txid) -> Result<Option<Value>, Error> {
 		// Only a deposit still sealed: one taken again after it opened keeps
 		// what its passes made of it.
-		if !self.store.tower_get(id)?.is_some_and(|r| r.state == "sealed") || self.chain.tx_block(txid)?.is_none() {
+		let Some(row) = self.store.tower_get(id)?.filter(|r| r.state == "sealed") else {
+			return Ok(None);
+		};
+		if self.chain.tx_block(txid)?.is_none() {
 			return Ok(None);
 		}
 		let Some(tx) = self.chain.transaction(txid)? else { return Ok(None) };
@@ -1721,19 +1885,29 @@ impl Wallet {
 			for t in output_triggers(o) {
 				let h = hex(&hint_of(&self.genesis, &t));
 				if let Some(k) = hints.iter().position(|x| *x == h) {
-					return Ok(Some(self.open_sealed(id, sealed, &t, k)?));
+					if let Some(v) = self.open_sealed(id, row.rev, sealed, &t, k)? {
+						return Ok(Some(v));
+					}
+					// A concurrent pass may have already opened the deposit.
+					if let Some(r) = self.store.tower_get(id)?.filter(|r| r.state == "held") {
+						return Ok(Some(json!({"deposit": id, "leaf_id": r.leaf_id, "state": r.state, "note": r.note})));
+					}
+					return Ok(None);
 				}
 			}
 		}
 		Ok(None)
 	}
 
-	/// Opens sealed deposit `id` (`sealed`) by trigger `t`, seen on the
-	/// chain, its hint at index `k`: checked as a plain deposit is and held
-	/// from then on, a channel's states and note checked against the coin's
-	/// channel and kept beside it; one that does not open or check is kept
-	/// as `invalid`, with why. What it did.
-	fn open_sealed(&mut self, id: &str, sealed: &Value, t: &[u8], k: usize) -> Result<Value, Error> {
+	/// Opens sealed deposit `id` at durable revision `rev` (`sealed`) by
+	/// trigger `t`, seen on the chain, its hint at index `k`: checked as a
+	/// plain deposit is and held from then on, a channel's states and note
+	/// checked against the coin's channel and kept beside it; a deterministic
+	/// validation/seal error marks that revision `invalid`, while transient
+	/// node/store errors are returned as `Err` so the scan cursor does not
+	/// advance and the next pass retries. Returns `Ok(None)` if the deposit
+	/// was withdrawn, replaced, or already opened concurrently.
+	fn open_sealed(&mut self, id: &str, rev: i64, sealed: &Value, t: &[u8], k: usize) -> Result<Option<Value>, Error> {
 		let opened = open(&self.genesis, sealed, t, k).and_then(|p| {
 			let v: Value = serde_json::from_slice(&p).map_err(|e| Error::Refused(format!("bad_seal: {}", e)))?;
 			let bytes = unhex(v["record"].as_str().unwrap_or(""))?;
@@ -1752,21 +1926,28 @@ impl Wallet {
 			};
 			Ok((coin.id.to_string(), bytes, json!(v["bases"]).to_string(), channel))
 		});
-		Ok(match opened {
+		match opened {
 			Ok((leaf, bytes, bases, channel)) => {
 				let note = format!("opened: its trigger {} is on the chain", match (t[0], &channel) {
 					(b'R', _) => "(a release)",
 					(_, Some(_)) => "(its channel's leaf)",
 					_ => "(an output of its lineage)",
 				});
-				self.store.tower_opened(id, &leaf, &bytes, &bases, &note, channel.as_deref())?;
-				json!({"deposit": id, "leaf_id": leaf, "state": "held", "note": note})
+				if self.store.tower_opened_rev(id, Some(rev), &leaf, &bytes, &bases, &note, channel.as_deref())? {
+					Ok(Some(json!({"deposit": id, "leaf_id": leaf, "state": "held", "note": note})))
+				} else {
+					Ok(None)
+				}
 			},
-			Err(e) => {
-				self.store.tower_set(id, "invalid", &e.to_string(), None)?;
-				json!({"deposit": id, "state": "invalid", "error": e.to_string()})
+			Err(e @ (Error::Refused(_) | Error::Parse(_))) => {
+				if self.store.tower_set_if_state_rev(id, rev, "sealed", "invalid", &e.to_string(), None)? {
+					Ok(Some(json!({"deposit": id, "state": "invalid", "error": e.to_string()})))
+				} else {
+					Ok(None)
+				}
 			},
-		})
+			Err(e) => Err(e),
+		}
 	}
 
 	fn scanned_locator(&self) -> Result<Vec<(u64, String)>, Error> {
@@ -1789,17 +1970,22 @@ impl Wallet {
 	/// advancing the scanned marker. An opened deposit is checked as a plain
 	/// one is and held from then on; one that does not open or check is kept
 	/// as `invalid`, with why.
+	#[cfg(test)]
 	fn tower_open(&mut self) -> Result<Vec<Value>, Error> {
-		let res = self.tower_open_inner();
+		self.tower_open_until(None)
+	}
+
+	fn tower_open_until(&mut self, stop: Option<&std::sync::atomic::AtomicBool>) -> Result<Vec<Value>, Error> {
+		let res = self.tower_open_inner(stop);
 		if res.is_err() {
 			self.chain.drop_view();
 		}
 		res
 	}
 
-	fn tower_open_inner(&mut self) -> Result<Vec<Value>, Error> {
+	fn tower_open_inner(&mut self, stop: Option<&std::sync::atomic::AtomicBool>) -> Result<Vec<Value>, Error> {
 		let mut out = vec![];
-		if self.store.tower_sealed_count()? == 0 {
+		if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) || self.store.tower_sealed_count()? == 0 {
 			return Ok(out);
 		}
 		super::chain::gap();
@@ -1860,7 +2046,12 @@ impl Wallet {
 		let mut first_prev: Option<elements::BlockHash> = None;
 		let mut prev_hash: Option<elements::BlockHash> = None;
 		let mut contiguous = true;
+		let mut cancelled = false;
 		self.chain.each_block_to(from, tip.height, |height, b| {
+			if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+				cancelled = true;
+				return Ok(true);
+			}
 			let hash = b.block_hash();
 			if first_prev.is_none() {
 				first_prev = Some(b.header.prev_blockhash);
@@ -1875,6 +2066,9 @@ impl Wallet {
 			seen.extend(b.txdata.into_iter().flat_map(|t| t.output));
 			Ok(false)
 		})?;
+		if cancelled {
+			return Ok(vec![]);
+		}
 		let scan_complete = if from <= tip.height {
 			contiguous
 				&& scanned_blocks.len() as u64 == tip.height - from + 1
@@ -1899,11 +2093,16 @@ impl Wallet {
 			return Ok(vec![]);
 		}
 		for o in seen {
+			if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+				return Ok(out);
+			}
 			for t in output_triggers(&o) {
 				for (id, k) in self.store.tower_hinted(&hex(&hint_of(&self.genesis, &t)))? {
-					let Some(body) = self.store.tower_sealed_body(&id)? else { continue };
+					let Some((body, rev)) = self.store.tower_sealed_with_rev(&id)? else { continue };
 					let sealed: Value = serde_json::from_str(&body).map_err(|e| Error::Store(e.to_string()))?;
-					out.push(self.open_sealed(&id, &sealed, &t, k)?);
+					if let Some(v) = self.open_sealed(&id, rev, &sealed, &t, k)? {
+						out.push(v);
+					}
 				}
 			}
 		}
@@ -1932,17 +2131,19 @@ impl Wallet {
 	pub fn tower_withdraw(&mut self, body: &Value) -> Result<Value, Error> {
 		let id = body["deposit"].as_str().unwrap_or("").to_string();
 		let did = unhex32(&id)?;
-		let Some(row) = self.store.tower_get(&id)? else {
-			return Ok(json!({"deposit": id, "withdrawn": true, "held": false}));
-		};
-		let owner = XOnlyPublicKey::from_str(&row.owner).map_err(|e| Error::Store(e.to_string()))?;
 		let sig = Signature::from_slice(&unhex(body["signature"].as_str().unwrap_or(""))?)
 			.map_err(|e| Error::Refused(format!("bad_signature: {}", e)))?;
-		if !verify_digest(&sig, &withdraw_digest(&self.genesis, &owner, &did), &owner) {
-			return Err(Error::Refused("bad_signature: the withdrawal is not signed by the deposit's owner key".into()));
-		}
-		self.store.tower_delete(&id)?;
-		Ok(json!({"deposit": id, "withdrawn": true, "held": true}))
+		self.tower_guard.try_with_lock(&id, || {
+			let Some(row) = self.store.tower_get(&id)? else {
+				return Ok(json!({"deposit": id, "withdrawn": true, "held": false}));
+			};
+			let owner = XOnlyPublicKey::from_str(&row.owner).map_err(|e| Error::Store(e.to_string()))?;
+			if !verify_digest(&sig, &withdraw_digest(&self.genesis, &owner, &did), &owner) {
+				return Err(Error::Refused("bad_signature: the withdrawal is not signed by the deposit's owner key".into()));
+			}
+			self.store.tower_delete(&id)?;
+			Ok(json!({"deposit": id, "withdrawn": true, "held": true}))
+		}).ok_or_else(|| Error::Io("busy: deposit is currently being broadcast, retry shortly".into()))?
 	}
 
 	/// The deposits the watchtower holds, each with its state: `held`
@@ -2004,6 +2205,173 @@ impl Wallet {
 		Ok(false)
 	}
 
+	/// Phase 1 scan registration: collects `R` scripts of `held` plain
+	/// deposits separately from path scripts of already-active (`brought`/`gone`
+	/// plain or offboard, and open lock) deposits so Phase 2 can carry only
+	/// unscanned active paths without crowding windows with already-scanned `R`
+	/// scripts. Channel deposits follow spenders via `published_leaf` and do
+	/// not call `coins_at`, so they are omitted.
+	fn tower_scan_watched(
+		&self,
+		rows: &[super::store::TowerRow],
+		stop: Option<&std::sync::atomic::AtomicBool>,
+	) -> (ScanPlan, ScanPlan) {
+		let mut phase1 = ScanPlan::default();
+		let mut active_paths = ScanPlan::default();
+		for row in rows {
+			if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+				break;
+			}
+			let lock = self.store.tower_lock(&row.id).ok().flatten();
+			let open = if lock.is_some() {
+				matches!(row.state.as_str(), "held" | "brought" | "on_chain" | "ending" | "gone")
+			} else {
+				matches!(row.state.as_str(), "held" | "brought" | "gone")
+			};
+			if !open {
+				continue;
+			}
+			let Ok(record) = CoinRecord::from_bytes(&row.record) else { continue };
+			match lock {
+				None => {
+					if row.state == "held" {
+						let mut sch = vec![];
+						schedules(&record, &mut sch);
+						for s in sch {
+							phase1.push_for(&row.id, s.r().script_pubkey());
+						}
+					} else if let Some(coin) = serde_json::from_str::<Value>(&row.bases).ok()
+						.and_then(|v| txs_of(&v).ok())
+						.and_then(|bases| self.tower_coin(&record, &bases).ok())
+					{
+						let mut path = vec![];
+						Self::path_outputs(&coin, &mut path);
+						for o in path {
+							active_paths.push_for(&row.id, o.script_pubkey);
+						}
+					}
+				},
+				Some(l) => {
+					let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+					if !v["channel"].is_null() {
+						continue;
+					} else if !v["offboard"].is_null() {
+						if matches!(row.state.as_str(), "brought" | "gone") {
+							if let Some(coin) = serde_json::from_str::<Value>(&row.bases).ok()
+								.and_then(|bv| txs_of(&bv).ok())
+								.and_then(|bases| self.tower_coin(&record, &bases).ok())
+							{
+								let mut path = vec![];
+								Self::path_outputs(&coin, &mut path);
+								for o in path {
+									active_paths.push_for(&row.id, o.script_pubkey);
+								}
+							}
+						}
+					} else if let Some(coin) = serde_json::from_str::<Value>(&row.bases).ok()
+						.and_then(|bv| txs_of(&bv).ok())
+						.and_then(|bases| self.tower_coin(&record, &bases).ok())
+					{
+						let mut path = vec![];
+						Self::path_outputs(&coin, &mut path);
+						for o in path {
+							active_paths.push_for(&row.id, o.script_pubkey);
+						}
+					}
+				},
+			}
+		}
+		// Append active path scripts after `held` R scripts in `phase1` so small
+		// towers scan both in one `scantxoutset`, while `active_paths` stays
+		// clean of `held` R scripts for Phase 2.
+		phase1.extend_from(&active_paths);
+		(phase1, active_paths)
+	}
+
+	/// Phase 2 scan registration: once `R` scripts are scanned in bounded
+	/// windows, checks which `held` plain deposits are newly released (or have
+	/// moved lineage roots) and which `held` offboards are past their slack,
+	/// collecting their path scripts plus only unscanned active non-`held` /
+	/// lock path scripts (excluding already-scanned `held` `R` scripts) with
+	/// full deduplicated per-row script index lists for rolling-window
+	/// batching before the loop calls `locate(&path)`.
+	fn tower_scan_actionable_paths(
+		&self,
+		rows: &[super::store::TowerRow],
+		phase1: &ScanPlan,
+		active_paths: &ScanPlan,
+		memo: &mut BTreeMap<Vec<u8>, bool>,
+		stop: Option<&std::sync::atomic::AtomicBool>,
+	) -> ScanPlan {
+		let mut phase2 = ScanPlan::default();
+		let now = self.now().ok().map(|t| t.to_consensus_u32() as u64);
+		for row in rows {
+			if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+				return ScanPlan::default();
+			}
+			if row.state != "held" {
+				continue;
+			}
+			phase1.ensure_row(&self.chain, &row.id, 8);
+			let Ok(Some((row, lock))) = self.store.tower_get_with_lock(&row.id) else { continue };
+			if row.state != "held" {
+				continue;
+			}
+			let Ok(record) = CoinRecord::from_bytes(&row.record) else { continue };
+			let Ok(bases) = serde_json::from_str::<Value>(&row.bases).ok().and_then(|v| txs_of(&v).ok()).ok_or(()) else { continue };
+			let actionable = match lock {
+				None => {
+					let mut sch = vec![];
+					schedules(&record, &mut sch);
+					let released = match self.released(&sch, memo) {
+						Ok(r) => r,
+						Err(_) => break,
+					};
+					if released {
+						true
+					} else if has_lineage(&record) {
+						match self.roots_moved(&record, &bases, memo) {
+							Ok(m) => m,
+							Err(_) => break,
+						}
+					} else {
+						false
+					}
+				},
+				Some(l) => {
+					let Ok(v) = serde_json::from_str::<Value>(&l) else { continue };
+					if let Some(off) = v.get("offboard").filter(|o| !o.is_null()) {
+						let round = off["round"].as_str().and_then(|r| Txid::from_str(r).ok());
+						let slack = off["slack_seconds"].as_u64().unwrap_or(0);
+						match (now, round.and_then(|r| self.chain.coin_time(&r).ok().flatten())) {
+							(Some(n), Some(from)) => n >= from as u64 + slack,
+							_ => false,
+						}
+					} else {
+						false
+					}
+				},
+			};
+			if actionable {
+				if let Ok(coin) = self.tower_coin(&record, &bases) {
+					let mut path = vec![];
+					Self::path_outputs(&coin, &mut path);
+					for o in path {
+						phase2.push_for(&row.id, o.script_pubkey);
+					}
+				}
+			}
+		}
+		if phase2.is_empty() {
+			return phase2;
+		}
+		// Carry active non-held / lock path scripts (and their full per-row
+		// index mappings) into Phase 2, omitting already-scanned `held` R
+		// scripts so they do not crowd bounded descriptor windows.
+		phase2.extend_from(active_paths);
+		phase2
+	}
+
 	/// One pass over the deposits: each coin a batch it rests on has
 	/// released, or an offboard's preimage was not given for in time,
 	/// brought on the chain, as far as the chain allows now, and as far as
@@ -2012,15 +2380,48 @@ impl Wallet {
 	/// pays for one deposit and in one pass ([`Self::tower_fee_caps`]). What
 	/// it did, a line a deposit it acted on or found changed.
 	pub fn tower_pass(&mut self) -> Result<Value, Error> {
+		self.tower_pass_until(None)
+	}
+
+	/// Like [`Self::tower_pass`], stopping cleanly between blocks and deposits
+	/// once `stop` becomes `true`.
+	pub fn tower_pass_until(&mut self, stop: Option<&std::sync::atomic::AtomicBool>) -> Result<Value, Error> {
 		let mut memo = BTreeMap::new();
-		let mut out = self.tower_open()?;
+		if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+			return Ok(json!({"acted": []}));
+		}
+		let mut out = self.tower_open_until(stop)?;
+		if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+			return Ok(json!({"acted": out}));
+		}
 		let (deposit, pass) = self.tower_fee_caps()?;
 		let mut fees = PassFees::new(deposit, pass);
-		for row in self.store.tower_all()? {
+		let rows = self.store.tower_all()?;
+		struct ClearScanAlso(super::chain::ChainSource);
+		impl Drop for ClearScanAlso {
+			fn drop(&mut self) {
+				self.0.scan_also(vec![]);
+			}
+		}
+		let _clear_scan_also = ClearScanAlso(self.chain.clone());
+		let (phase1, active_paths) = self.tower_scan_watched(&rows, stop);
+		if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+			return Ok(json!({"acted": out}));
+		}
+		let phase2 = self.tower_scan_actionable_paths(&rows, &phase1, &active_paths, &mut memo, stop);
+		let active_plan = if !phase2.is_empty() { phase2 } else { phase1 };
+		for row in rows {
+			if stop.is_some_and(|s| s.load(std::sync::atomic::Ordering::Acquire)) {
+				break;
+			}
+			active_plan.ensure_row(&self.chain, &row.id, 16);
+			// Re-read the deposit and its lock metadata in a single consistent
+			// SQL snapshot so a deposit withdrawn or replaced while an earlier
+			// step or RPC scan ran is never processed from a stale incarnation.
+			let Some((row, lock)) = self.store.tower_get_with_lock(&row.id)? else { continue };
 			// A coin read as gone is looked at again: the chain is read in two
 			// steps (its set of unspent outputs, then the mempool), and a
 			// transaction mined between them is seen in neither.
-			let lock = self.store.tower_lock(&row.id)?;
 			let open = if lock.is_some() { &["held", "brought", "on_chain", "ending", "gone"][..] } else { &["held", "brought", "gone"][..] };
 			if !open.contains(&row.state.as_str()) {
 				continue;
@@ -2037,8 +2438,7 @@ impl Wallet {
 				Ok(None) => {},
 				Err(e) => {
 					let note = e.to_string();
-					if note != row.note {
-						self.store.tower_set(&row.id, &row.state, &note, None)?;
+					if note != row.note && self.store.tower_set_rev(&row.id, row.rev, &row.state, &note, None)? {
 						out.push(json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": row.state, "error": note}));
 					}
 				},
@@ -2185,18 +2585,39 @@ impl Wallet {
 			Err(_) if payer.over_ceiling() => None,
 			Err(e) => return Err(e),
 		};
-		let (mut steps, mut paid, mut refused) = (vec![], 0u64, None);
+		let (mut steps, mut paid, mut refused, mut withdrawn) = (vec![], 0u64, None, false);
 		for u in &built {
 			let expected_txid = u.tx.txid();
 			let (step, worth) = Self::tower_step(&u.tx, &expected_txid, &payer);
-			let prev = self.tower_charge_before_broadcast(row, worth, fees)?;
-			match self.chain.broadcast(&u.tx) {
-				Ok(_txid) => {
+			enum StepOutcome {
+				Withdrawn,
+				Sent,
+				Refused(Error),
+			}
+			let outcome = self.tower_guard.with_lock(&row.id, || -> Result<StepOutcome, Error> {
+				if !self.store.tower_has_rev(&row.id, row.rev)? {
+					return Ok(StepOutcome::Withdrawn);
+				}
+				let prev = self.tower_charge_before_broadcast(row, worth, fees)?;
+				match self.chain.broadcast(&u.tx) {
+					Ok(_txid) => Ok(StepOutcome::Sent),
+					Err(e) => {
+						self.tower_uncharge_if_absent(row, &expected_txid, prev, worth, fees);
+						Ok(StepOutcome::Refused(e))
+					},
+				}
+			})?;
+			match outcome {
+				StepOutcome::Withdrawn => {
+					withdrawn = true;
+					leaf = None;
+					break;
+				},
+				StepOutcome::Sent => {
 					paid = paid.saturating_add(worth);
 					steps.push(step);
 				},
-				Err(e) => {
-					self.tower_uncharge_if_absent(row, &expected_txid, prev, worth, fees);
+				StepOutcome::Refused(e) => {
 					if steps.is_empty() {
 						return Err(e);
 					}
@@ -2205,6 +2626,9 @@ impl Wallet {
 				},
 			}
 		}
+		if withdrawn {
+			return Ok(Brought { steps, leaf: None, held: None, withdrawn: true });
+		}
 		let held = match (leaf, refused) {
 			(Some(_), _) => None,
 			(None, Some(e)) => Some(e),
@@ -2212,7 +2636,7 @@ impl Wallet {
 		};
 		match (steps.is_empty(), held) {
 			(true, Some(why)) => Err(Error::Refused(why)),
-			(_, held) => Ok(Brought { steps, leaf, held }),
+			(_, held) => Ok(Brought { steps, leaf, held, withdrawn: false }),
 		}
 	}
 
@@ -2227,7 +2651,9 @@ impl Wallet {
 		if let Some(at) = here.outputs.iter().zip(&here.at).find(|(o, _)| **o == leaf).and_then(|(_, a)| *a) {
 			if self.chain.finality(&at.txid)?.in_chain() {
 				let note = format!("its leaf is on the chain at {}, its owner's", at);
-				self.store.tower_set(&row.id, "on_chain", &note, None)?;
+				if !self.store.tower_set_rev(&row.id, row.rev, "on_chain", &note, None)? {
+					return Ok(None);
+				}
 				return Ok(Some(json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": "on_chain", "leaf": at.to_string()})));
 			}
 			return Ok(None);
@@ -2237,17 +2663,27 @@ impl Wallet {
 				return Ok(None);
 			}
 			let note = "nothing of its path is unspent on the chain: its holder spent it, or a sweep took it".to_string();
-			self.store.tower_set(&row.id, "gone", &note, None)?;
+			if !self.store.tower_set_rev(&row.id, row.rev, "gone", &note, None)? {
+				return Ok(None);
+			}
 			return Ok(Some(json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": "gone", "note": note})));
 		}
 		let b = self.tower_path(row, coin, here, fees)?;
+		if b.withdrawn && b.steps.is_empty() {
+			return Ok(None);
+		}
 		let mut all: Vec<Value> = serde_json::from_str::<Value>(&row.txs).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
 		all.extend(b.steps.iter().cloned());
 		let note = match (&b.leaf, &b.held) {
 			(Some(at), _) => format!("{}: its path broadcast, its leaf at {}", why, at),
 			(None, held) => format!("{}: {} step(s) of its path broadcast; {}", why, b.steps.len(), held.as_deref().unwrap_or("")),
 		};
-		self.store.tower_set(&row.id, "brought", &note, Some(&Value::Array(all).to_string()))?;
+		if !self.store.tower_set_rev(&row.id, row.rev, "brought", &note, Some(&Value::Array(all).to_string()))? {
+			if !b.steps.is_empty() {
+				eprintln!("arca watchtower: deposit {} changed concurrently after {} step(s) were broadcast", row.id, b.steps.len());
+			}
+			return Ok(None);
+		}
 		let mut v = json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": "brought", "broadcast": b.steps, "note": note});
 		if let Some(at) = b.leaf {
 			v["leaf"] = json!(at.to_string());
@@ -2275,7 +2711,9 @@ impl Wallet {
 			let unlock_hash = unhex32(off["unlock_hash"].as_str().unwrap_or(""))?;
 			if self.unlocked_with(&round, &vouts, &unlock_hash)?.is_some() {
 				let note = "its offboard is unlocked on the chain: nothing to do";
-				self.store.tower_set(&row.id, "ended", note, None)?;
+				if !self.store.tower_set_rev(&row.id, row.rev, "ended", note, None)? {
+					return Ok(None);
+				}
 				return Ok(Some(json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": "ended", "note": note})));
 			}
 		}
@@ -2285,6 +2723,9 @@ impl Wallet {
 		let mut path = vec![];
 		Self::path_outputs(&coin, &mut path);
 		let at = self.chain.locate(&path)?;
+		if !self.store.tower_has_rev(&row.id, row.rev)? {
+			return Ok(None);
+		}
 		self.tower_bring(row, &coin, &Here { outputs: path, at }, "the preimage of the offboard it was given up for has not come", fees)
 	}
 
@@ -2453,19 +2894,34 @@ impl Wallet {
 		};
 		let txid = u.tx.txid();
 		let (step, worth) = Self::tower_step(&u.tx, &txid, payer);
-		let prev = self.tower_charge_before_broadcast(row, worth, fees)?;
-		match self.chain.broadcast(&u.tx) {
-			Ok(_) => self.channel_said(row, "brought", format!("{}: {}", what, txid), vec![step]),
-			Err(e) => {
-				self.tower_uncharge_if_absent(row, &txid, prev, worth, fees);
-				self.channel_said(row, "brought", format!("{}: the node refused it: {}", what, e), vec![])
-			},
+		enum BroadcastRes {
+			Withdrawn,
+			Sent,
+			Refused(Error),
+		}
+		let res = self.tower_guard.with_lock(&row.id, || -> Result<BroadcastRes, Error> {
+			if !self.store.tower_has_rev(&row.id, row.rev)? {
+				return Ok(BroadcastRes::Withdrawn);
+			}
+			let prev = self.tower_charge_before_broadcast(row, worth, fees)?;
+			match self.chain.broadcast(&u.tx) {
+				Ok(_) => Ok(BroadcastRes::Sent),
+				Err(e) => {
+					self.tower_uncharge_if_absent(row, &txid, prev, worth, fees);
+					Ok(BroadcastRes::Refused(e))
+				},
+			}
+		})?;
+		match res {
+			BroadcastRes::Withdrawn => Ok(None),
+			BroadcastRes::Sent => self.channel_said(row, "brought", format!("{}: {}", what, txid), vec![step]),
+			BroadcastRes::Refused(e) => self.channel_said(row, "brought", format!("{}: the node refused it: {}", what, e), vec![]),
 		}
 	}
 
 	/// Sets the deposit `row` of a channel to `state` with `note`, its
 	/// broadcasts `steps` added to what it broadcast before, and says it;
-	/// nothing when nothing changed.
+	/// nothing when nothing changed or the deposit was withdrawn concurrently.
 	fn channel_said(&self, row: &super::store::TowerRow, state: &str, note: String, steps: Vec<Value>) -> Result<Option<Value>, Error> {
 		if steps.is_empty() && state == row.state && note == row.note {
 			return Ok(None);
@@ -2475,7 +2931,12 @@ impl Wallet {
 			all.extend(steps.iter().cloned());
 			Value::Array(all).to_string()
 		});
-		self.store.tower_set(&row.id, state, &note, txs.as_deref())?;
+		if !self.store.tower_set_rev(&row.id, row.rev, state, &note, txs.as_deref())? {
+			if !steps.is_empty() {
+				eprintln!("arca watchtower: channel deposit {} changed concurrently after {} step(s) were broadcast", row.id, steps.len());
+			}
+			return Ok(None);
+		}
 		let mut v = json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": state, "note": note});
 		if !steps.is_empty() {
 			v["broadcast"] = json!(steps);
@@ -2648,16 +3109,45 @@ impl Wallet {
 			},
 			None => None,
 		};
-		if self.store.tower_count()? >= MAX_DEPOSITS {
-			return Err(Error::Refused("request_too_large: the watchtower holds as many deposits as it takes".into()));
-		}
 		let id = hex(&super::lock::lock_deposit_id(&bytes, role));
-		let before: Value = self.store.tower_lock(&id)?.and_then(|l| serde_json::from_str(&l).ok()).unwrap_or(Value::Null);
-		let act_from = before["act_from"].as_u64().or_else(|| lock["act_from"].as_u64()).unwrap_or(0);
-		let kept = json!({"role": role, "payment_hash": hash, "holder": holder.to_string(), "act_from": act_from,
-			"to": hex(to.as_bytes()), "endings": endings, "preimage": preimage.map(Value::from).unwrap_or(before["preimage"].clone()),
-			"ending": before["ending"]});
-		self.store.tower_put_lock(&id, &holder.to_string(), &coin.id.to_string(), &bytes, &json!(body["bases"]).to_string(), &hash, &kept.to_string())?;
+		let incoming_act_from = lock["act_from"].as_u64();
+		let to_hex = hex(to.as_bytes());
+		let bases_text = json!(body["bases"]).to_string();
+		let act_from = self.tower_guard.try_with_lock(&id, || {
+			self.store.tower_upsert_lock_with(
+				&id,
+				&holder.to_string(),
+				&coin.id.to_string(),
+				&bytes,
+				&bases_text,
+				&hash,
+				Some(MAX_DEPOSITS),
+				|before_raw, before_bases| {
+					let before: Value = before_raw.and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
+					let act_from = before["act_from"].as_u64().or(incoming_act_from).unwrap_or(0);
+					let changed = before_raw.is_some() && (
+						before["to"].as_str() != Some(to_hex.as_str())
+						|| before["endings"] != json!(endings)
+						|| before_bases != Some(bases_text.as_str())
+					);
+					let kept = json!({
+						"role": role,
+						"payment_hash": hash,
+						"holder": holder.to_string(),
+						"act_from": act_from,
+						"to": to_hex,
+						"endings": endings,
+						"preimage": preimage.as_deref().map(Value::from).unwrap_or_else(|| before["preimage"].clone()),
+						"ending": before["ending"],
+					});
+					// Replaying an identical lock keeps `rev` unchanged so a
+					// replayed deposit cannot stall an active pass; replacing
+					// destination, endings, or bases bumps `rev` so a stale
+					// pass cannot broadcast superseded endings.
+					Ok((kept.to_string(), changed, act_from))
+				},
+			)
+		}).ok_or_else(|| Error::Io("busy: deposit is currently being broadcast, retry shortly".into()))??;
 		Ok(json!({"deposit": id, "leaf_id": coin.id.to_string(), "state": "held", "lock": role, "act_from": act_from}))
 	}
 
@@ -2671,12 +3161,17 @@ impl Wallet {
 		if hex(&sha256::Hash::hash(&pre).to_byte_array()) != hash {
 			return Err(Error::Refused("malformed: the preimage does not open the hash".into()));
 		}
+		let pre_hex = hex(&pre);
 		let mut n = 0;
-		for (id, l) in self.store.tower_locks_of(&hash)? {
-			let mut l: Value = serde_json::from_str(&l).map_err(|e| Error::Store(e.to_string()))?;
-			if l["role"] == "payee" {
-				l["preimage"] = json!(hex(&pre));
-				self.store.tower_set_lock(&id, &l.to_string())?;
+		for (id, _) in self.store.tower_locks_of(&hash)? {
+			if self.store.tower_update_lock(&id, |l| {
+				if l["role"] == "payee" {
+					l["preimage"] = json!(pre_hex);
+					Ok(true)
+				} else {
+					Ok(false)
+				}
+			})? {
 				n += 1;
 			}
 		}
@@ -2706,7 +3201,9 @@ impl Wallet {
 			if state == row.state && note == row.note && txs.is_none() {
 				return Ok(None);
 			}
-			s.store.tower_set(&row.id, state, &note, txs)?;
+			if !s.store.tower_set_rev(&row.id, row.rev, state, &note, txs)? {
+				return Ok(None);
+			}
 			Ok(Some(json!({"deposit": row.id, "leaf_id": row.leaf_id, "state": state, "note": note, "lock": role})))
 		};
 		// The ending, once out, followed to its block.
@@ -2751,8 +3248,14 @@ impl Wallet {
 		if payee && pre.is_none() {
 			if let Some(p) = st.as_ref().and_then(|s| s["preimage"].as_str()).and_then(|p| unhex32(p).ok()) {
 				if hex(&sha256::Hash::hash(&p).to_byte_array()) == hash {
-					lk["preimage"] = json!(hex(&p));
-					self.store.tower_set_lock(&row.id, &lk.to_string())?;
+					let p_hex = hex(&p);
+					lk["preimage"] = json!(p_hex);
+					if !self.store.tower_update_lock_rev(&row.id, row.rev, |l| {
+						l["preimage"] = json!(p_hex);
+						Ok(true)
+					})? {
+						return Ok(None);
+					}
 					pre = Some(p);
 				}
 			}
@@ -2777,6 +3280,9 @@ impl Wallet {
 			// The path, from the lowest output the chain holds unspent, as far
 			// as the watchtower's own coins pay for it.
 			let b = self.tower_path(row, &coin, &here, fees)?;
+			if b.withdrawn && b.steps.is_empty() {
+				return Ok(None);
+			}
 			let mut all: Vec<Value> = serde_json::from_str::<Value>(&row.txs).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
 			all.extend(b.steps.iter().cloned());
 			let why = if !seen.is_empty() {
@@ -2841,19 +3347,42 @@ impl Wallet {
 			let tx = u.tx;
 			let expected_txid = tx.txid();
 			let (mut step, worth) = Self::tower_step(&tx, &expected_txid, &payer);
-			let prev = self.tower_charge_before_broadcast(row, worth, fees)?;
-			match self.chain.broadcast(&tx) {
-				Ok(txid) => {
-					lk["ending"] = json!(txid.to_string());
-					self.store.tower_set_lock(&row.id, &lk.to_string())?;
+			enum EndingRes {
+				Changed,
+				Sent(Txid),
+				Refused(Error),
+			}
+			let res = self.tower_guard.with_lock(&row.id, || -> Result<EndingRes, Error> {
+				if !self.store.tower_has_rev(&row.id, row.rev)? {
+					return Ok(EndingRes::Changed);
+				}
+				let prev = self.tower_charge_before_broadcast(row, worth, fees)?;
+				match self.chain.broadcast(&tx) {
+					Ok(txid) => {
+						let txid_str = txid.to_string();
+						lk["ending"] = json!(txid_str);
+						let _ = self.store.tower_update_lock_rev(&row.id, row.rev, |l| {
+							l["ending"] = json!(txid_str);
+							Ok(true)
+						})?;
+						Ok(EndingRes::Sent(txid))
+					},
+					Err(e) => {
+						self.tower_uncharge_if_absent(row, &expected_txid, prev, worth, fees);
+						Ok(EndingRes::Refused(e))
+					},
+				}
+			})?;
+			match res {
+				EndingRes::Changed => return Ok(None),
+				EndingRes::Sent(txid) => {
 					let mut all: Vec<Value> = serde_json::from_str::<Value>(&row.txs).ok().and_then(|v| v.as_array().cloned()).unwrap_or_default();
 					step["ending"] = json!(if payee { "CLAIM" } else { "REFUND" });
 					all.push(step);
 					return say(self, "ending", format!("its {} {} is broadcast", if payee { "CLAIM" } else { "REFUND" }, txid),
 						Some(&Value::Array(all).to_string()));
 				},
-				Err(e) => {
-					self.tower_uncharge_if_absent(row, &expected_txid, prev, worth, fees);
+				EndingRes::Refused(e) => {
 					why = e.to_string();
 				},
 			}
@@ -6088,5 +6617,1072 @@ pub(crate) mod tests {
 		// A round too large even for the latest state alone: refused.
 		assert!(channel_payload(&f.record, &[f.round.clone(), big(300_000)], &part).is_err());
 		assert!(h.seal_channel(&f.row, &f.policy, &f.record, &[f.round.clone(), big(300_000)], &part).is_err());
+	}
+
+	/// Builds a distinct batch leaf fixture for batch `tag` (distinct token,
+	/// distinct `R` script, distinct tree outputs).
+	fn leaf_fixture_tagged(genesis: elements::BlockHash, tag: u8) -> LeafFixture {
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let secp = Secp256k1::new();
+		let operator = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap();
+		let op = operator.x_only_public_key().0;
+		let owner_kp = Keypair::from_seckey_slice(&secp, &[11; 32]).unwrap();
+		let owner = owner_kp.x_only_public_key().0;
+		let chain = Chain::new(genesis);
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let issuance_in = elements::TxIn {
+			previous_output: OutPoint::new(elements::Txid::from_byte_array([tag.wrapping_add(0x40); 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [tag.wrapping_add(0x10); 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w = RelativeTime::from_units(254 + tag as u16).unwrap();
+		let expiry = 1_800_000_000 + 28 * 86_400;
+		let expiries = vec![MedianTime::from_consensus(expiry).unwrap()];
+		let schedule = ClockSchedule::new(token, op, w, expiries).unwrap();
+		let preimage = [tag.wrapping_add(0x50); 32];
+		let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+		let leaves: Vec<LeafSpec> = (0..4u8).map(|i| LeafSpec {
+			claim: None,
+			template: arca_covenant::Template::Vtxo1,
+			owner: if i == 0 { owner } else { Keypair::from_seckey_slice(&secp, &[i + 20; 32]).unwrap().x_only_public_key().0 },
+			value: 1_000_000,
+			owner_nonce: [i + 1; 32],
+			operator_nonce: [i + 101; 32],
+			exit_delay: w,
+			unlock_hash: if i == 0 { unlock_hash } else { [i + 60; 32] },
+			htlc: None,
+			order: None,
+			landing: None,
+			channel: None,
+		}).collect();
+		let params = TreeParams { asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 100_000, entry: 100_000 }, min_leaf: 1000 };
+		let tree = Tree::build(params, &leaves).unwrap();
+		let leaf_record = tree.record(0);
+		let round_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+		let valid_leaf = leaf_record.validate(&round_tx, &WalletPolicy::new(chain, op, now), &owner, &[1; 32]).unwrap();
+		let auth_t = MedianTime::from_consensus(expiry - DEPOSIT_LEAD).unwrap();
+		let auths = NewValid::Tree(valid_leaf).sign_auths(&owner_kp, auth_t);
+		let record = CoinRecord::Leaf { record: leaf_record, preimage, auths };
+		LeafFixture { operator, owner: owner_kp, record, round: round_tx, schedule }
+	}
+
+	/// Creates a file-backed watchtower wallet in a temporary directory so
+	/// `Wallet::open_sibling` can open a second independent SQLite + ChainSource
+	/// handle against the same WAL database.
+	fn file_tower_wallet(tag: &str, node_url: &str, genesis: elements::BlockHash, operator: XOnlyPublicKey) -> (std::path::PathBuf, Wallet) {
+		let dir = std::env::temp_dir().join(format!("arca-tower-{}-{}-{}", tag, std::process::id(), hex(&super::super::random32()[..6])));
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), TEST_MNEMONIC).unwrap();
+		std::fs::write(dir.join(super::super::wallet::NODE_PASSWORD_FILE), "p").unwrap();
+		let s = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let meta = [
+			("server", "http://127.0.0.1:1".to_string()),
+			("node_url", node_url.to_string()),
+			("node_user", "u".to_string()),
+			("node_cookie", String::new()),
+			("account", "0".to_string()),
+			("exit_delay_units", "254".to_string()),
+			("min_exit_delay_units", "254".to_string()),
+			("max_exit_delay_units", "338".to_string()),
+			("chain_name", "elementsregtest".to_string()),
+			("operator", operator.to_string()),
+			("keepers", json!({"keys": [], "required": 0}).to_string()),
+			("anchor_depth", String::new()),
+			("birthday", "0".to_string()),
+			("tip_height", "1".to_string()),
+			("tip_hash", genesis.to_string()),
+			("genesis", genesis.to_string()),
+			("mailbox_key", keys.mailbox().unwrap().x_only_public_key().0.to_string()),
+		];
+		s.set_metas(&meta).unwrap();
+		drop(s);
+		let w = Wallet::open(&dir).unwrap();
+		(dir, w)
+	}
+
+	/// `tower_pass()` batches all watched `R` scripts (for `held` deposits)
+	/// and path scripts (for `gone` deposits) into a single `scantxoutset`
+	/// RPC call instead of issuing one `scantxoutset` per deposit.
+	#[test]
+	fn tower_pass_batches_scantxoutset_across_held_and_gone_deposits() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let genesis = moved.lock().unwrap().genesis();
+		let scan_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+		let scan_calls_srv = scan_calls.clone();
+		let moved_srv = moved.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			use std::io::{BufRead, BufReader, Read, Write};
+			for stream in listener.incoming().flatten() {
+				let moved_srv = moved_srv.clone();
+				let scan_calls_srv = scan_calls_srv.clone();
+				std::thread::spawn(move || {
+					let mut stream = stream;
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						return;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let mut handle_call = |call: &Value| -> Value {
+						if call["method"] == "scantxoutset" {
+							let n = call["params"][1].as_array().map(Vec::len).unwrap_or(0);
+							scan_calls_srv.lock().unwrap().push(n);
+						}
+						moved_srv.lock().unwrap().answer(call)
+					};
+					let resp = match req.as_array() {
+						Some(batch) => Value::Array(batch.iter().map(&mut handle_call).collect()),
+						None => handle_call(&req),
+					};
+					let out = resp.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				});
+			}
+		});
+
+		let f0 = leaf_fixture_tagged(genesis, 1);
+		let mut tower = tower_wallet(&url, genesis, f0.operator.x_only_public_key().0);
+
+		// 12 distinct held batches + 4 distinct gone batches (16 deposits total).
+		for tag in 1..=16u8 {
+			let f = leaf_fixture_tagged(genesis, tag);
+			let rec = f.record.to_bytes().unwrap();
+			let body = json!({
+				"genesis_hash": genesis.to_string(),
+				"record": hex(&rec),
+				"bases": [hex(&elements::encode::serialize(&f.round))],
+			});
+			let res = tower.tower_deposit(&body).unwrap();
+			let dep_id = res["deposit"].as_str().unwrap();
+			if tag > 12 {
+				tower.store.tower_set(dep_id, "gone", "test gone", None).unwrap();
+			}
+		}
+
+		scan_calls.lock().unwrap().clear();
+		let pass = tower.tower_pass().unwrap();
+		assert_eq!(pass["acted"], json!([]));
+		let calls = scan_calls.lock().unwrap().clone();
+		assert_eq!(calls.len(), 1, "expected 1 batched scantxoutset for 12 held + 4 gone deposits, got {:?}", calls);
+		assert!(calls[0] >= 16, "expected batched descriptors to include all held R scripts and gone path scripts, got {}", calls[0]);
+	}
+
+	/// Concurrent `tower_call` (info, new deposit, withdrawal of a released
+	/// deposit, and lock preimage) arriving while `tower_pass()` is blocked
+	/// inside a slow `scantxoutset` must never be clobbered or lost when
+	/// `tower_pass()` resumes and commits, and the withdrawn released deposit
+	/// must not be resurrected or broadcast.
+	#[test]
+	fn concurrent_pass_preserves_mid_pass_deposits_withdrawals_and_lock_updates() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let genesis = moved.lock().unwrap().genesis();
+
+		// Synchronisation hooks: pause the first `scantxoutset` until HTTP
+		// mutations have all completed against the same SQLite WAL store.
+		let (scan_entered_tx, scan_entered_rx) = std::sync::mpsc::channel::<()>();
+		let (scan_release_tx, scan_release_rx) = std::sync::mpsc::channel::<()>();
+		let scan_entered = std::sync::Arc::new(std::sync::Mutex::new(Some(scan_entered_tx)));
+		let scan_release = std::sync::Arc::new(std::sync::Mutex::new(Some(scan_release_rx)));
+		let moved_srv = moved.clone();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			use std::io::{BufRead, BufReader, Read, Write};
+			for stream in listener.incoming().flatten() {
+				let moved_srv = moved_srv.clone();
+				let scan_entered = scan_entered.clone();
+				let scan_release = scan_release.clone();
+				std::thread::spawn(move || {
+					let mut stream = stream;
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						return;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let mut handle_call = |call: &Value| -> Value {
+						if call["method"] == "scantxoutset" {
+							if let Some(tx) = scan_entered.lock().unwrap().take() {
+								let _ = tx.send(());
+								if let Some(rx) = scan_release.lock().unwrap().take() {
+									let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+								}
+							}
+						}
+						moved_srv.lock().unwrap().answer(call)
+					};
+					let resp = match req.as_array() {
+						Some(batch) => Value::Array(batch.iter().map(&mut handle_call).collect()),
+						None => handle_call(&req),
+					};
+					let out = resp.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				});
+			}
+		});
+
+		let f_a = leaf_fixture_tagged(genesis, 1);
+		let f_b = leaf_fixture_tagged(genesis, 2);
+		let op_pk = f_a.operator.x_only_public_key().0;
+		let (dir, mut http_w) = file_tower_wallet("concurrent-pass", &url, genesis, op_pk);
+		let mut pass_w = http_w.open_sibling().unwrap();
+
+		// Mine batch A's round AND release output on chain so `tower_pass`
+		// would bring A unless withdrawn concurrently!
+		{
+			let mut m = moved.lock().unwrap();
+			let release_tx = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn::default()],
+				output: vec![elements::TxOut {
+					asset: elements::confidential::Asset::Explicit(f_a.schedule.token),
+					value: elements::confidential::Value::Explicit(1),
+					nonce: elements::confidential::Nonce::Null,
+					script_pubkey: f_a.schedule.r().script_pubkey(),
+					witness: Default::default(),
+				}],
+			};
+			let t0 = m.tip_time();
+			m.mine(vec![f_a.round.clone(), release_tx], t0 + 60, true);
+		}
+
+		// Deposit A (released), Deposit B (unreleased), and Lock C (payee without preimage).
+		let rec_a = f_a.record.to_bytes().unwrap();
+		let dep_a = http_w.tower_call("deposit", &json!({
+			"genesis_hash": genesis.to_string(),
+			"record": hex(&rec_a),
+			"bases": [hex(&elements::encode::serialize(&f_a.round))],
+		})).unwrap();
+		let id_a = dep_a["deposit"].as_str().unwrap().to_string();
+
+		let rec_b = f_b.record.to_bytes().unwrap();
+		let dep_b = http_w.tower_call("deposit", &json!({
+			"genesis_hash": genesis.to_string(),
+			"record": hex(&rec_b),
+			"bases": [hex(&elements::encode::serialize(&f_b.round))],
+		})).unwrap();
+		let id_b = dep_b["deposit"].as_str().unwrap().to_string();
+
+		let preimage_c = [0x77u8; 32];
+		let lock_rec = lock_of(&f_b, genesis);
+		let lock_body = payee_lock_deposit(&lock_rec, &f_b, genesis, 500);
+		let dep_c = http_w.tower_call("deposit", &lock_body).unwrap();
+		let id_c = dep_c["deposit"].as_str().unwrap().to_string();
+
+		// Start `tower_pass()` on background thread; wait until blocked in `scantxoutset`.
+		let pass_thread = std::thread::spawn(move || pass_w.tower_pass());
+		scan_entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("pass entered scantxoutset");
+
+		// While `tower_pass()` is blocked mid-scan:
+		// 1) GET /v1/info succeeds immediately without blocking.
+		let info = http_w.tower_call("info", &Value::Null).unwrap();
+		assert_eq!(info["deposits"], 3);
+
+		// 2) Add a brand-new sealed deposit D mid-pass.
+		let (_, sealed_d_body, id_d, _) = sealed_deposit_fixture(genesis);
+		let dep_d = http_w.tower_call("deposit", &sealed_d_body).unwrap();
+		assert_eq!(dep_d["deposit"], id_d);
+
+		// 3) Withdraw released deposit A mid-pass.
+		let owner_a = f_a.owner.x_only_public_key().0;
+		let sig_a = sign(&f_a.owner, &withdraw_digest(&Chain::new(genesis), &owner_a, &unhex32(&id_a).unwrap()));
+		let wd_a = http_w.tower_call("withdraw", &json!({
+			"deposit": id_a, "owner": owner_a.to_string(), "signature": hex(sig_a.as_ref()),
+		})).unwrap();
+		assert_eq!(wd_a["withdrawn"], true);
+
+		// 4) Deliver preimage for lock C mid-pass.
+		let lp = http_w.tower_call("lock_preimage", &json!({
+			"payment_hash": lock_body["lock"]["payment_hash"],
+			"preimage": hex(&preimage_c),
+		})).unwrap();
+		assert_eq!(lp["locks"], 1);
+
+		// Resume `scantxoutset` and wait for `tower_pass()` to finish.
+		scan_release_tx.send(()).unwrap();
+		let pass_res = pass_thread.join().unwrap().unwrap();
+		let acted = pass_res["acted"].as_array().unwrap();
+		assert!(!acted.iter().any(|a| a["deposit"] == id_a), "withdrawn deposit A must not be reported as acted: {:?}", acted);
+		assert!(moved.lock().unwrap().sent.is_empty(), "withdrawn deposit A must not be broadcast");
+
+		// Verify store state: A is gone, B is held, D is sealed, C kept its preimage.
+		assert!(http_w.store.tower_get(&id_a).unwrap().is_none(), "withdrawn deposit A must stay deleted");
+		assert_eq!(http_w.store.tower_get(&id_b).unwrap().unwrap().state, "held");
+		assert_eq!(http_w.store.tower_get(&id_d).unwrap().unwrap().state, "sealed");
+		let lock_c: Value = serde_json::from_str(&http_w.store.tower_lock(&id_c).unwrap().unwrap()).unwrap();
+		assert_eq!(lock_c["preimage"].as_str(), Some(hex(&preimage_c).as_str()), "mid-pass preimage must not be clobbered");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// When many `held` deposits are released simultaneously, `tower_pass()`
+	/// batches BOTH their release checks AND their path `locate` scans rather
+	/// than issuing one `scantxoutset` per deposit.
+	#[test]
+	fn tower_pass_batches_scantxoutset_across_many_released_deposits() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let genesis = moved.lock().unwrap().genesis();
+		let scan_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+		let scan_calls_srv = scan_calls.clone();
+		let moved_srv = moved.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			use std::io::{BufRead, BufReader, Read, Write};
+			for stream in listener.incoming().flatten() {
+				let moved_srv = moved_srv.clone();
+				let scan_calls_srv = scan_calls_srv.clone();
+				std::thread::spawn(move || {
+					let mut stream = stream;
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						return;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let mut handle_call = |call: &Value| -> Value {
+						if call["method"] == "scantxoutset" {
+							let n = call["params"][1].as_array().map(Vec::len).unwrap_or(0);
+							scan_calls_srv.lock().unwrap().push(n);
+						}
+						moved_srv.lock().unwrap().answer(call)
+					};
+					let resp = match req.as_array() {
+						Some(batch) => Value::Array(batch.iter().map(&mut handle_call).collect()),
+						None => handle_call(&req),
+					};
+					let out = resp.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				});
+			}
+		});
+
+		let f0 = leaf_fixture_tagged(genesis, 1);
+		let mut tower = tower_wallet(&url, genesis, f0.operator.x_only_public_key().0);
+		let mut block_txs = Vec::new();
+		for tag in 1..=8u8 {
+			let f = leaf_fixture_tagged(genesis, tag);
+			let rec = f.record.to_bytes().unwrap();
+			tower.tower_deposit(&json!({
+				"genesis_hash": genesis.to_string(),
+				"record": hex(&rec),
+				"bases": [hex(&elements::encode::serialize(&f.round))],
+			})).unwrap();
+			let release_tx = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([tag + 0x80; 32]), 0),
+					..Default::default()
+				}],
+				output: vec![elements::TxOut {
+					asset: elements::confidential::Asset::Explicit(f.schedule.token),
+					value: elements::confidential::Value::Explicit(1),
+					nonce: elements::confidential::Nonce::Null,
+					script_pubkey: f.schedule.r().script_pubkey(),
+					witness: Default::default(),
+				}],
+			};
+			block_txs.push(f.round);
+			block_txs.push(release_tx);
+		}
+		{
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine(block_txs, t0 + 60, true);
+		}
+		tower.chain.drop_view();
+
+		scan_calls.lock().unwrap().clear();
+		let pass = tower.tower_pass().unwrap();
+		assert_eq!(pass["acted"].as_array().unwrap().len(), 8, "all 8 released deposits must be brought: {}", pass);
+		let calls = scan_calls.lock().unwrap().clone();
+		assert!(calls.len() <= 2, "expected <= 2 batched scantxoutset calls for 8 released deposits (R scan + path scan), got {:?}", calls);
+	}
+
+	/// Withdrawing a lock and redepositing the exact same deterministic lock ID
+	/// with a later `act_from` while a pass is blocked in `locate` must NOT let
+	/// the stale pass act under the old `act_from` or overwrite the new
+	/// incarnation's lock state.
+	#[test]
+	fn lock_withdraw_and_redeposit_with_later_act_from_is_not_bypassed_by_inflight_pass() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let genesis = moved.lock().unwrap().genesis();
+
+		let (scan_entered_tx, scan_entered_rx) = std::sync::mpsc::channel::<()>();
+		let (scan_release_tx, scan_release_rx) = std::sync::mpsc::channel::<()>();
+		let scan_entered = std::sync::Arc::new(std::sync::Mutex::new(Some(scan_entered_tx)));
+		let scan_release = std::sync::Arc::new(std::sync::Mutex::new(Some(scan_release_rx)));
+		let moved_srv = moved.clone();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			use std::io::{BufRead, BufReader, Read, Write};
+			for stream in listener.incoming().flatten() {
+				let moved_srv = moved_srv.clone();
+				let scan_entered = scan_entered.clone();
+				let scan_release = scan_release.clone();
+				std::thread::spawn(move || {
+					let mut stream = stream;
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						return;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let mut handle_call = |call: &Value| -> Value {
+						if call["method"] == "scantxoutset" {
+							if let Some(tx) = scan_entered.lock().unwrap().take() {
+								let _ = tx.send(());
+								if let Some(rx) = scan_release.lock().unwrap().take() {
+									let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+								}
+							}
+						}
+						moved_srv.lock().unwrap().answer(call)
+					};
+					let resp = match req.as_array() {
+						Some(batch) => Value::Array(batch.iter().map(&mut handle_call).collect()),
+						None => handle_call(&req),
+					};
+					let out = resp.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				});
+			}
+		});
+
+		let f = leaf_fixture_tagged(genesis, 1);
+		let op_pk = f.operator.x_only_public_key().0;
+		{
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine(vec![f.round.clone()], t0 + 60, true);
+		}
+		let (dir, mut http_w) = file_tower_wallet("lock-redeposit-rev", &url, genesis, op_pk);
+		let mut pass_w = http_w.open_sibling().unwrap();
+
+		let (payee, _) = lock_keys();
+		let lock_rec = lock_of(&f, genesis);
+		let mut early_body = payee_lock_deposit(&lock_rec, &f, genesis, 500);
+		early_body["lock"]["act_from"] = json!(1_700_000_000u64); // due now!
+		early_body["lock"]["preimage"] = json!(hex(&[0x77; 32]));
+		let dep = http_w.tower_call("deposit", &early_body).unwrap();
+		let lock_id = dep["deposit"].as_str().unwrap().to_string();
+		let rev1 = http_w.store.tower_get(&lock_id).unwrap().unwrap().rev;
+
+		// Start pass; pause inside `scantxoutset` (`locate`).
+		let pass_thread = std::thread::spawn(move || pass_w.tower_pass());
+		scan_entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("pass entered scantxoutset");
+
+		// Withdraw and redeposit the SAME lock ID with a far-future `act_from`.
+		let payee_pk = payee.x_only_public_key().0;
+		let sig = sign(&payee, &withdraw_digest(&Chain::new(genesis), &payee_pk, &unhex32(&lock_id).unwrap()));
+		http_w.tower_call("withdraw", &json!({
+			"deposit": lock_id, "owner": payee_pk.to_string(), "signature": hex(sig.as_ref()),
+		})).unwrap();
+		let mut later_body = early_body.clone();
+		later_body["lock"]["act_from"] = json!(2_000_000_000u64); // far future!
+		let redep = http_w.tower_call("deposit", &later_body).unwrap();
+		assert_eq!(redep["deposit"], lock_id);
+		assert_eq!(redep["act_from"], 2_000_000_000u64);
+		let rev2 = http_w.store.tower_get(&lock_id).unwrap().unwrap().rev;
+		assert!(rev2 > rev1, "redeposit must allocate a strictly newer revision");
+
+		// Resume pass and confirm it does NOT broadcast or mutate the new incarnation!
+		scan_release_tx.send(()).unwrap();
+		let pass_res = pass_thread.join().unwrap().unwrap();
+		assert_eq!(pass_res["acted"], json!([]), "stale pass must not act on redeposited lock: {}", pass_res);
+		assert!(moved.lock().unwrap().sent.is_empty(), "stale pass must not broadcast under old act_from");
+		let row = http_w.store.tower_get(&lock_id).unwrap().unwrap();
+		assert_eq!(row.state, "held");
+		assert_eq!(row.rev, rev2);
+		let lk: Value = serde_json::from_str(&http_w.store.tower_lock(&lock_id).unwrap().unwrap()).unwrap();
+		assert_eq!(lk["act_from"], 2_000_000_000u64);
+		assert!(lk["ending"].is_null());
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Replacing an offboard deposit with a higher `seq` while `tower_pass()` is
+	/// mid-flight on the older `seq` must not let the stale pass mark the newer
+	/// offboard `ended` or broadcast using obsolete instructions.
+	#[test]
+	fn superseded_offboard_is_not_marked_ended_by_stale_pass() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let genesis = moved.lock().unwrap().genesis();
+
+		let (scan_entered_tx, scan_entered_rx) = std::sync::mpsc::channel::<()>();
+		let (scan_release_tx, scan_release_rx) = std::sync::mpsc::channel::<()>();
+		let scan_entered = std::sync::Arc::new(std::sync::Mutex::new(Some(scan_entered_tx)));
+		let scan_release = std::sync::Arc::new(std::sync::Mutex::new(Some(scan_release_rx)));
+		let moved_srv = moved.clone();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			use std::io::{BufRead, BufReader, Read, Write};
+			for stream in listener.incoming().flatten() {
+				let moved_srv = moved_srv.clone();
+				let scan_entered = scan_entered.clone();
+				let scan_release = scan_release.clone();
+				std::thread::spawn(move || {
+					let mut stream = stream;
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						return;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let mut handle_call = |call: &Value| -> Value {
+						if call["method"] == "scantxoutset" {
+							if let Some(tx) = scan_entered.lock().unwrap().take() {
+								let _ = tx.send(());
+								if let Some(rx) = scan_release.lock().unwrap().take() {
+									let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+								}
+							}
+						}
+						moved_srv.lock().unwrap().answer(call)
+					};
+					let resp = match req.as_array() {
+						Some(batch) => Value::Array(batch.iter().map(&mut handle_call).collect()),
+						None => handle_call(&req),
+					};
+					let out = resp.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				});
+			}
+		});
+
+		let f = leaf_fixture_tagged(genesis, 1);
+		let op_pk = f.operator.x_only_public_key().0;
+		{
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine(vec![f.round.clone()], t0 + 60, true);
+			// Advance chain time past slack = 10s.
+			m.mine(vec![], t0 + 120, true);
+		}
+		let (dir, mut http_w) = file_tower_wallet("offboard-rev", &url, genesis, op_pk);
+		let mut pass_w = http_w.open_sibling().unwrap();
+
+		let rec_bytes = f.record.to_bytes().unwrap();
+		let dep_id = offboard_deposit_id(&rec_bytes);
+		let owner_pk = f.owner.x_only_public_key().0;
+		let unlock_hash = [0xaa; 32];
+		let round1 = f.round.txid();
+		let sig1 = sign(&f.owner, &offboard_deposit_digest(&Chain::new(genesis), &owner_pk, &dep_id, &round1, &[0], &unlock_hash, 10, 1, std::slice::from_ref(&f.round)));
+		let body1 = json!({
+			"genesis_hash": genesis.to_string(),
+			"record": hex(&rec_bytes),
+			"bases": [hex(&elements::encode::serialize(&f.round))],
+			"offboard": {"round": round1.to_string(), "vouts": [0], "unlock_hash": hex(&unlock_hash), "slack_seconds": 10, "seq": 1, "signature": hex(sig1.as_ref())},
+		});
+		let d1 = http_w.tower_call("deposit", &body1).unwrap();
+		let id = d1["deposit"].as_str().unwrap().to_string();
+		let rev1 = http_w.store.tower_get(&id).unwrap().unwrap().rev;
+
+		// Start pass; pause inside `scantxoutset` (`locate` for seq=1).
+		let pass_thread = std::thread::spawn(move || pass_w.tower_pass());
+		scan_entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("pass entered scantxoutset");
+
+		// Replace with seq=2 targeting a different round while pass is mid-flight.
+		let round2 = Txid::from_byte_array([0xbb; 32]);
+		let sig2 = sign(&f.owner, &offboard_deposit_digest(&Chain::new(genesis), &owner_pk, &dep_id, &round2, &[0], &unlock_hash, 3600, 2, std::slice::from_ref(&f.round)));
+		let body2 = json!({
+			"genesis_hash": genesis.to_string(),
+			"record": hex(&rec_bytes),
+			"bases": [hex(&elements::encode::serialize(&f.round))],
+			"offboard": {"round": round2.to_string(), "vouts": [0], "unlock_hash": hex(&unlock_hash), "slack_seconds": 3600, "seq": 2, "signature": hex(sig2.as_ref())},
+		});
+		http_w.tower_call("deposit", &body2).unwrap();
+		let rev2 = http_w.store.tower_get(&id).unwrap().unwrap().rev;
+		assert!(rev2 > rev1);
+
+		// Resume pass: must NOT broadcast seq=1 path or mutate seq=2 state!
+		scan_release_tx.send(()).unwrap();
+		let pass_res = pass_thread.join().unwrap().unwrap();
+		assert_eq!(pass_res["acted"], json!([]), "stale seq=1 pass must not act on seq=2 offboard: {}", pass_res);
+		assert!(moved.lock().unwrap().sent.is_empty(), "stale seq=1 pass must not broadcast");
+		let row = http_w.store.tower_get(&id).unwrap().unwrap();
+		assert_eq!(row.state, "held");
+		assert_eq!(row.rev, rev2);
+		let lk: Value = serde_json::from_str(&http_w.store.tower_lock(&id).unwrap().unwrap()).unwrap();
+		assert_eq!(lk["offboard"]["seq"], 2);
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Replaying an identical lock deposit (or identical offboard seq) while a
+	/// pass is mid-flight must NOT bump `rev` or prevent the watchtower from
+	/// broadcasting the due coin.
+	#[test]
+	fn replaying_identical_lock_deposit_mid_pass_does_not_block_broadcast() {
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let genesis = moved.lock().unwrap().genesis();
+
+		let (scan_entered_tx, scan_entered_rx) = std::sync::mpsc::channel::<()>();
+		let (scan_release_tx, scan_release_rx) = std::sync::mpsc::channel::<()>();
+		let scan_entered = std::sync::Arc::new(std::sync::Mutex::new(Some(scan_entered_tx)));
+		let scan_release = std::sync::Arc::new(std::sync::Mutex::new(Some(scan_release_rx)));
+		let moved_srv = moved.clone();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			use std::io::{BufRead, BufReader, Read, Write};
+			for stream in listener.incoming().flatten() {
+				let moved_srv = moved_srv.clone();
+				let scan_entered = scan_entered.clone();
+				let scan_release = scan_release.clone();
+				std::thread::spawn(move || {
+					let mut stream = stream;
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						return;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let mut handle_call = |call: &Value| -> Value {
+						if call["method"] == "scantxoutset" {
+							if let Some(tx) = scan_entered.lock().unwrap().take() {
+								let _ = tx.send(());
+								if let Some(rx) = scan_release.lock().unwrap().take() {
+									let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+								}
+							}
+						}
+						moved_srv.lock().unwrap().answer(call)
+					};
+					let resp = match req.as_array() {
+						Some(batch) => Value::Array(batch.iter().map(&mut handle_call).collect()),
+						None => handle_call(&req),
+					};
+					let out = resp.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				});
+			}
+		});
+
+		let f = leaf_fixture_tagged(genesis, 1);
+		let op_pk = f.operator.x_only_public_key().0;
+		{
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine(vec![f.round.clone()], t0 + 60, true);
+		}
+		let (dir, mut http_w) = file_tower_wallet("lock-replay-dos", &url, genesis, op_pk);
+		let mut pass_w = http_w.open_sibling().unwrap();
+
+		let lock_rec = lock_of(&f, genesis);
+		let mut body = payee_lock_deposit(&lock_rec, &f, genesis, 500);
+		body["lock"]["act_from"] = json!(1_700_000_000u64);
+		body["lock"]["preimage"] = json!(hex(&[0x77; 32]));
+		let dep = http_w.tower_call("deposit", &body).unwrap();
+		let lock_id = dep["deposit"].as_str().unwrap().to_string();
+		let rev_before = http_w.store.tower_get(&lock_id).unwrap().unwrap().rev;
+
+		let pass_thread = std::thread::spawn(move || pass_w.tower_pass());
+		scan_entered_rx.recv_timeout(std::time::Duration::from_secs(5)).expect("pass entered scantxoutset");
+
+		// Replay the exact same lock deposit mid-pass (e.g. adversary or client retry).
+		http_w.tower_call("deposit", &body).unwrap();
+		assert_eq!(http_w.store.tower_get(&lock_id).unwrap().unwrap().rev, rev_before, "replayed lock must not bump rev");
+
+		scan_release_tx.send(()).unwrap();
+		let pass_res = pass_thread.join().unwrap().unwrap();
+		assert!(!pass_res["acted"].as_array().unwrap().is_empty(), "due lock must still be acted on despite mid-pass replay: {}", pass_res);
+		assert!(!moved.lock().unwrap().sent.is_empty(), "due lock path must still be broadcast");
+		assert_eq!(http_w.store.tower_get(&lock_id).unwrap().unwrap().state, "brought");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A previously `invalid` sealed deposit whose sealed body still exists
+	/// recovers to `held` on a subsequent trigger, and withdrawing +
+	/// redepositing a sealed deposit with a higher revision prevents a stale
+	/// revision from invalidating the replacement.
+	#[test]
+	fn sealed_invalid_recovers_and_stale_rev_cannot_invalidate_replacement() {
+		let _serial = super::super::chain::gap_serial();
+		let state = std::sync::Arc::new(std::sync::Mutex::new(MockChainState::default()));
+		let common = build_branch(0, 5, elements::BlockHash::all_zeros(), 0, None);
+		let genesis = common[0].1.block_hash();
+		state.lock().unwrap().add_chain(common, true);
+		let url = mock_reorg_node(state.clone());
+
+		let (op, sealed_body, dep_id, trigger_out) = sealed_deposit_fixture(genesis);
+		let mut w = tower_wallet(&url, genesis, op);
+		w.tower_deposit(&sealed_body).unwrap();
+		let rev1 = w.store.tower_get(&dep_id).unwrap().unwrap().rev;
+
+		// Simulate a legacy row marked `invalid` whose sealed body & hints remain.
+		w.store.tower_set(&dep_id, "invalid", "transient prior error", None).unwrap();
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "invalid");
+
+		// Mine the trigger on block 6 and run `tower_open`: must recover to `held`!
+		let tip5 = state.lock().unwrap().tip().1;
+		let b6 = build_branch(6, 6, tip5, 0, Some((6, trigger_out)));
+		state.lock().unwrap().add_chain(b6, true);
+		w.chain.drop_view();
+		let opened = w.tower_open().unwrap();
+		assert_eq!(opened.len(), 1, "{:?}", opened);
+		assert_eq!(opened[0]["state"], "held");
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "held");
+
+		// Withdraw + redeposit a fresh sealed deposit -> strictly higher rev;
+		// attempting `tower_set_if_state_rev` with stale `rev1` must be a no-op.
+		w.store.tower_delete(&dep_id).unwrap();
+		w.tower_deposit(&sealed_body).unwrap();
+		let rev2 = w.store.tower_get(&dep_id).unwrap().unwrap().rev;
+		assert!(rev2 > rev1);
+		assert!(!w.store.tower_set_if_state_rev(&dep_id, rev1, "sealed", "invalid", "stale error", None).unwrap());
+		assert_eq!(w.store.tower_get(&dep_id).unwrap().unwrap().state, "sealed");
+	}
+
+	/// Many deposits sharing the same round batch root script (exceeding
+	/// `SCAN_MOST` = 256 so multiple rolling windows are required, including
+	/// deposits straddling a window boundary) must execute only
+	/// `O(unique_scripts / window)` batched `scantxoutset` calls — never
+	/// degenerating to `O(N)` per-deposit scans.
+	#[test]
+	fn tower_pass_rolling_windows_batch_shared_root_deposits_above_scan_cap() {
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::confidential;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(asset)));
+		let genesis = moved.lock().unwrap().genesis();
+
+		// Mock node enforcing the proxy's `SCAN_MOST` (256) descriptor cap.
+		let scan_calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+		let scan_calls_srv = scan_calls.clone();
+		let moved_srv = moved.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			use std::io::{BufRead, BufReader, Read, Write};
+			for stream in listener.incoming().flatten() {
+				let moved_srv = moved_srv.clone();
+				let scan_calls_srv = scan_calls_srv.clone();
+				std::thread::spawn(move || {
+					let mut stream = stream;
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						return;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let mut handle_call = |call: &Value| -> Value {
+						if call["method"] == "scantxoutset" {
+							let n = call["params"][1].as_array().map(Vec::len).unwrap_or(0);
+							if n > super::super::chain::SCAN_MOST {
+								return json!({
+									"id": call["id"],
+									"result": null,
+									"error": {"code": -32602, "message": "scantxoutset: too many descriptors"},
+								});
+							}
+							scan_calls_srv.lock().unwrap().push(n);
+						}
+						moved_srv.lock().unwrap().answer(call)
+					};
+					let resp = match req.as_array() {
+						Some(batch) => Value::Array(batch.iter().map(&mut handle_call).collect()),
+						None => handle_call(&req),
+					};
+					let out = resp.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				});
+			}
+		});
+
+		// Build a single 256-leaf radix-4 batch tree so every leaf shares the
+		// exact same batch root (`nodes[0]`), while 140 leaves span > 350
+		// unique path scripts (forcing >= 2 rolling windows at cap = 240).
+		let secp = Secp256k1::new();
+		let operator = Keypair::from_seckey_slice(&secp, &[200; 32]).unwrap();
+		let op = operator.x_only_public_key().0;
+		let leaf_key = |i: u16| -> Keypair {
+			let sk = sha256::Hash::hash(&[b"leaf-key".as_slice(), &i.to_le_bytes()].concat()).to_byte_array();
+			Keypair::from_seckey_slice(&secp, &sk).unwrap()
+		};
+		let chain = Chain::new(genesis);
+		let issuance_in = elements::TxIn {
+			previous_output: OutPoint::new(elements::Txid::from_byte_array([0x44; 32]), 0),
+			asset_issuance: elements::AssetIssuance {
+				asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+				asset_entropy: [0x33; 32],
+				amount: confidential::Value::Explicit(1),
+				inflation_keys: confidential::Value::Null,
+				..Default::default()
+			},
+			..Default::default()
+		};
+		let token = issuance_in.issuance_ids().0;
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let w = RelativeTime::from_units(254).unwrap();
+		let expiry = 1_800_000_000 + 28 * 86_400;
+		let schedule = ClockSchedule::new(token, op, w, vec![MedianTime::from_consensus(expiry).unwrap()]).unwrap();
+		let leaves: Vec<LeafSpec> = (0..256u16).map(|i| {
+			let mut on = [0u8; 32];
+			on[..2].copy_from_slice(&i.to_le_bytes());
+			let mut opn = [1u8; 32];
+			opn[..2].copy_from_slice(&i.to_le_bytes());
+			let preimage = {
+				let mut p = [0x55u8; 32];
+				p[..2].copy_from_slice(&i.to_le_bytes());
+				p
+			};
+			LeafSpec {
+				claim: None,
+				template: arca_covenant::Template::Vtxo1,
+				owner: leaf_key(i).x_only_public_key().0,
+				value: 1_000_000,
+				owner_nonce: on,
+				operator_nonce: opn,
+				exit_delay: w,
+				unlock_hash: sha256::Hash::hash(&preimage).to_byte_array(),
+				htlc: None,
+				order: None,
+				landing: None,
+				channel: None,
+			}
+		}).collect();
+		let params = TreeParams { asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 100_000, entry: 100_000 }, min_leaf: 1000 };
+		let tree = Tree::build(params, &leaves).unwrap();
+		let round_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![issuance_in],
+			output: vec![
+				tree.batch_output().txout(),
+				elements::TxOut {
+					asset: confidential::Asset::Explicit(token),
+					value: confidential::Value::Explicit(1),
+					nonce: confidential::Nonce::Null,
+					script_pubkey: schedule.clock0_script_pubkey(),
+					witness: Default::default(),
+				},
+			],
+		};
+
+		let mut tower = tower_wallet(&url, genesis, op);
+		let bases_hex = [hex(&elements::encode::serialize(&round_tx))];
+		let auth_t = MedianTime::from_consensus(expiry - DEPOSIT_LEAD).unwrap();
+		let policy = WalletPolicy::new(chain, op, now);
+		for i in 0..140u16 {
+			let kp = leaf_key(i);
+			let owner = kp.x_only_public_key().0;
+			let leaf_record = tree.record(i as usize);
+			let mut on = [0u8; 32];
+			on[..2].copy_from_slice(&i.to_le_bytes());
+			let mut preimage = [0x55u8; 32];
+			preimage[..2].copy_from_slice(&i.to_le_bytes());
+			let valid_leaf = leaf_record.validate(&round_tx, &policy, &owner, &on).unwrap();
+			let auths = NewValid::Tree(valid_leaf).sign_auths(&kp, auth_t);
+			let record = CoinRecord::Leaf { record: leaf_record, preimage, auths };
+			let rec_bytes = record.to_bytes().unwrap();
+			let res = tower.tower_deposit(&json!({
+				"genesis_hash": genesis.to_string(),
+				"record": hex(&rec_bytes),
+				"bases": bases_hex,
+			})).unwrap();
+			let dep_id = res["deposit"].as_str().unwrap();
+			tower.store.tower_set(dep_id, "gone", "test gone", None).unwrap();
+		}
+
+		// Prime `ChainSource` so it learns the proxy's `SCAN_MOST` (256) limit.
+		let dummy: Vec<Script> = (0..260u16).map(|i| {
+			let mut b = vec![0x51, 0x20];
+			b.extend_from_slice(&sha256::Hash::hash(&i.to_le_bytes()).to_byte_array());
+			Script::from(b)
+		}).collect();
+		let _ = tower.chain.coins_at(&dummy).unwrap();
+		assert_eq!(tower.chain.scan_most(), super::super::chain::SCAN_MOST as u64);
+
+		// Fresh view after proxy cap is learned: all 140 shared-root deposits
+		// (> 350 unique scripts, straddling the 240-script window boundary)
+		// must scan in O(unique_scripts / 240) = 2 rolling batches, NOT 80+!
+		tower.chain.drop_view();
+		scan_calls.lock().unwrap().clear();
+		let pass = tower.tower_pass().unwrap();
+		assert_eq!(pass["acted"], json!([]));
+		let calls = scan_calls.lock().unwrap().clone();
+		assert!(calls.len() <= 3, "expected <= 3 rolling-window scantxoutset calls for 140 shared-root deposits at SCAN_MOST=256, got {} calls: {:?}", calls.len(), calls);
+		assert!(calls.len() >= 2, "test must span at least 2 rolling windows, got {:?}", calls);
+		assert!(calls.iter().all(|&n| n <= super::super::chain::SCAN_MOST), "every scan must fit within SCAN_MOST: {:?}", calls);
+
+		// Part 2: keep the first 5 rows as active `gone` deposits (so active
+		// rows precede newly-released rows in processing order), reset the
+		// remaining 135 shared-root deposits to `held`, add 50 unreleased
+		// `held` deposits (whose R scripts are scanned in Phase 1 and must NOT
+		// pad Phase 2 windows), release the shared round, and verify Phase 2
+		// scans all 140 mixed active + newly-released shared-root paths in
+		// O(unique/window) calls without skipping uncovered scripts.
+		for (idx, row) in tower.store.tower_all().unwrap().into_iter().enumerate() {
+			if idx >= 5 {
+				tower.store.tower_set(&row.id, "held", "", None).unwrap();
+			}
+		}
+		for tag in 1..=50u8 {
+			let f = leaf_fixture_tagged(genesis, tag);
+			let rec = f.record.to_bytes().unwrap();
+			tower.tower_deposit(&json!({
+				"genesis_hash": genesis.to_string(),
+				"record": hex(&rec),
+				"bases": [hex(&elements::encode::serialize(&f.round))],
+			})).unwrap();
+		}
+		let release_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([0x99; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![elements::TxOut {
+				asset: confidential::Asset::Explicit(token),
+				value: confidential::Value::Explicit(1),
+				nonce: confidential::Nonce::Null,
+				script_pubkey: schedule.r().script_pubkey(),
+				witness: Default::default(),
+			}],
+		};
+		{
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine(vec![round_tx.clone(), release_tx], t0 + 60, true);
+		}
+		tower.chain.drop_view();
+		scan_calls.lock().unwrap().clear();
+		let pass2 = tower.tower_pass().unwrap();
+		assert_eq!(pass2["acted"].as_array().unwrap().len(), 140, "all 140 released deposits must be brought");
+		let calls2 = scan_calls.lock().unwrap().clone();
+		assert!(calls2.len() <= 4, "expected <= 4 batched scantxoutset calls for 140 released shared-root deposits + 50 held R scripts at SCAN_MOST=256, got {} calls: {:?}", calls2.len(), calls2);
+		assert!(calls2.iter().all(|&n| n <= super::super::chain::SCAN_MOST), "every Phase 2 scan must fit within SCAN_MOST: {:?}", calls2);
 	}
 }
