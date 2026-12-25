@@ -691,7 +691,8 @@ fn published_parts(t: &Value) -> Result<(TreeParams, Vec<LeafSpec>), Error> {
 			htlc: super::lightning::htlc_terms_of(&l["htlc"])?,
 			order,
 			landing: match l.get("landing").filter(|g| !g.is_null()) {
-				Some(g) => Some(Landing { own_index: l["template"].as_str() == Some(arca_covenant::LANDING_2),
+				Some(g) => Some(Landing {
+					own_index: matches!(l["template"].as_str(), Some(arca_covenant::LANDING_2 | arca_covenant::HTLC_3)),
 					..arca_covenant::record_json::landing_from_json(g)
 						.map_err(|e| Error::Parse(format!("a published leaf's landing: {}", e)))? }),
 				None => None,
@@ -743,7 +744,8 @@ pub(crate) fn leaf_as_asked<R: LeafTerms>(w: &Value, record: &R, receive: Option
 		};
 	}
 	let want = match (receive, asked_order, asked_landing, asked_channel) {
-		(Some(_), ..) => Template::Htlc1,
+		(Some(_), _, true, _) => Template::Htlc3,
+		(Some(_), _, false, _) => Template::Htlc1,
 		// The terms name their version: order-3, or order-2 for a leaf from
 		// before it, restored or taken up as it is.
 		(None, true, ..) => w.get("order").and_then(|o| arca_covenant::record_json::order_terms_from_json(o, record.asset()).ok())
@@ -766,13 +768,13 @@ pub(crate) fn leaf_as_asked<R: LeafTerms>(w: &Value, record: &R, receive: Option
 			coin is, and the wallet signs nothing for a leaf of another template than it asked", record.template(), want));
 	}
 	match want {
-		Template::Htlc1 => {
+		Template::Htlc1 | Template::Htlc3 => {
 			let hash = receive.expect("asked");
 			match record.htlc() {
 				Some(h) if h.direction == arca_covenant::HtlcDirection::Receive && &h.payment_hash == hash && record.order().is_none() => Ok(()),
-				Some(h) => Err(format!("it is an htlc-1 leaf {} under hash {}, and the wallet asked for the leaf receiving payment hash {}",
-					h.direction.name(), hex(&h.payment_hash), hex(hash))),
-				None => Err("it is an htlc-1 leaf with no terms".into()),
+				Some(h) => Err(format!("it is an {} leaf {} under hash {}, and the wallet asked for the leaf receiving payment hash {}",
+					want, h.direction.name(), hex(&h.payment_hash), hex(hash))),
+				None => Err(format!("it is an {} leaf with no terms", want)),
 			}
 		},
 		_ if record.htlc().is_some() => Err(format!("it carries htlc-1 terms, and the wallet asked for a leaf of template {}", want)),
@@ -2478,7 +2480,8 @@ impl Wallet {
 			// round keeps every output explicit. No other asset's leaf is a
 			// landing leaf, and a claim's leaf names no landing.
 			let asked = match w.get("landing").filter(|l| !l.is_null()) {
-				Some(l) => Some(Landing { own_index: w["template"].as_str() == Some(arca_covenant::LANDING_2),
+				Some(l) => Some(Landing {
+					own_index: matches!(w["template"].as_str(), Some(arca_covenant::LANDING_2 | arca_covenant::HTLC_3)),
 					..arca_covenant::record_json::landing_from_json(l).map_err(|e| Error::Store(format!("a wanted landing: {}", e)))? }),
 				None => None,
 			};

@@ -1652,9 +1652,6 @@ impl Wallet {
 		} else {
 			CoinMiss::permanent(format!("the record does not decode: {}", e))
 		})?;
-		if served.has_htlc_3_or_4() {
-			return Err(CoinMiss::passing(Error::Unread("htlc-3 and htlc-4 are not enabled in this wallet build".into()).to_string()));
-		}
 		let (owner, nonce) = owner_of(&served);
 		if e["owner"].as_str().is_some_and(|o| o != hex(&owner.serialize())) || e["owner_nonce"].as_str().is_some_and(|n| n != hex(&nonce)) {
 			return Err(CoinMiss::permanent("the server names another owner key or nonce than the record does"));
@@ -1691,6 +1688,26 @@ impl Wallet {
 		}
 		self.take_served_bases(e);
 		let a = self.checked_as_held(&record, &owner, &nonce, now)?;
+		let my_landing = match (&a.valid.leaf.landing, &a.valid.leaf.lock_landing) {
+			(Some(t), _) => Some(*t),
+			(None, Some(ll)) => Some(ll.payee_landing()),
+			(None, None) => None,
+		};
+		let chain_supervised = self.chain.supervised_assets().map_err(CoinMiss::from_error)?.contains(&a.valid.asset);
+		if let Some(t) = my_landing {
+			if !chain_supervised {
+				return Err(CoinMiss::permanent(format!("the coin is of asset {}, which is not supervised on the chain, and carries a landing",
+					a.valid.asset)));
+			}
+			let own_prog = self.keys.landing_program().map_err(CoinMiss::from_error)?;
+			if t.program != own_prog {
+				return Err(CoinMiss::permanent(format!("the coin lands at P2WPKH {}, which is not this wallet's landing key: its exit would \
+					pay another", hex(&t.program))));
+			}
+		} else if chain_supervised {
+			return Err(CoinMiss::permanent(format!("the coin is of asset {}, which is supervised on the chain, and it is no landing leaf: its \
+				exit would pay where a freeze of the asset does not follow", a.valid.asset)));
+		}
 		let actual = a.valid.id.to_string();
 		if id != actual {
 			let served_id = if id.is_empty() { "<empty>" } else { &id };
@@ -4367,22 +4384,83 @@ impl Wallet {
 		let mut prior = json!({"txs": [], "leaf": leaf.to_string()});
 		let mut claim = None;
 		if let Some((sp, _)) = self.chain.spender(&leaf, h)? {
-			// The mnemonic's receive addresses, as far as the wallet has used
-			// them and a gap beyond.
-			let _ = self.onchain_coins()?;
-			let end = self.store.indices(super::keys::RECEIVE)? + 20;
-			for i in 0..end {
-				let to = self.keys.onchain_script(super::keys::RECEIVE, i)?;
-				if sp.output.iter().any(|o| o.script_pubkey == to) {
-					prior["claim_index"] = json!(i);
-					claim = Some(sp.txid().to_string());
-					break;
+			if coin.leaf.landing.is_some() || coin.leaf.lock_landing.is_some() {
+				if let Some(row) = self.store.coin(id)? {
+					let holder = self.coin_key(&row.owner_nonce)?.x_only_public_key().0;
+					let to = self.claim_script(coin, &holder, 0)?;
+					let witness_matches_role = if let Some(p) = coin.leaf.lock_policy() {
+						match super::lock::lock_ending(&p, &sp, leaf) {
+							Some(super::lock::LockEnding::Refund) => holder == p.terms.refunder,
+							Some(super::lock::LockEnding::Claim(_)) => holder != p.terms.refunder,
+							None => false,
+						}
+					} else if let Some(t) = coin.leaf.htlc {
+						let has_pre = sp.input.iter()
+							.find(|inp| inp.previous_output == leaf)
+							.is_some_and(|inp| arca_covenant::witness::find_preimage(&inp.witness.script_witness, &t.payment_hash).is_some());
+						match t.direction {
+							arca_covenant::HtlcDirection::Receive => has_pre,
+							arca_covenant::HtlcDirection::Send => !has_pre,
+						}
+					} else {
+						true
+					};
+					if witness_matches_role && sp.output.iter().any(|o| o.script_pubkey == to) {
+						prior["claim_index"] = json!(0);
+						claim = Some(sp.txid().to_string());
+					}
+				}
+			} else {
+				// The mnemonic's receive addresses, as far as the wallet has used
+				// them and a gap beyond.
+				let _ = self.onchain_coins()?;
+				let end = self.store.indices(super::keys::RECEIVE)? + 20;
+				for i in 0..end {
+					let to = self.keys.onchain_script(super::keys::RECEIVE, i)?;
+					if sp.output.iter().any(|o| o.script_pubkey == to) {
+						prior["claim_index"] = json!(i);
+						claim = Some(sp.txid().to_string());
+						break;
+					}
 				}
 			}
 		}
 		self.store.set_exit(id, if claim.is_some() { "claimed" } else { "unrolling" }, &prior.to_string(), claim.as_deref())?;
 		self.store.set_coin_state(id, "exiting", "its leaf is on the chain, taken home before the restore: the exit is followed where the \
 			chain has it")?;
+		// Reconstruct externally supplied `hash_given` receive metadata before
+		// attempting to claim an on-chain `htlc-1` or `htlc-3` receive leaf, and
+		// fetch any preimage the operator already serves on `lightning_receive_status`.
+		if let Some(ht) = coin.leaf.htlc.filter(|ht| ht.direction == arca_covenant::HtlcDirection::Receive) {
+			if let Some(row) = self.store.coin(id)? {
+				let hash_hex = hex(&ht.payment_hash);
+				if let Ok(derived) = self.receive_preimage(&row.owner_nonce) {
+					if arca_covenant::script::sha256(&derived) != ht.payment_hash && !self.receives()?.contains_key(&hash_hex) {
+						let mut rec = json!({
+							"state": "issuing",
+							"nonce": hex(&row.owner_nonce),
+							"asset": coin.asset.to_string(),
+							"value": coin.value.to_string(),
+							"participation": hex(&super::lightning::receive_participation_id(&ht.payment_hash)),
+							"timeout": ht.timeout.to_consensus_u32(),
+							"hash_given": true,
+							"restored": true,
+							"window": 6 * 3600u64,
+						});
+						if let Ok(st) = self.server.post("lightning_receive_status", &json!({"payment_hash": hash_hex})) {
+							if let Some(p) = st["preimage"].as_str() {
+								if let Ok(bytes) = unhex32(p) {
+									if arca_covenant::script::sha256(&bytes) == ht.payment_hash {
+										rec["preimage"] = json!(p);
+									}
+								}
+							}
+						}
+						let _ = self.set_receive(&hash_hex, rec);
+					}
+				}
+			}
+		}
 		let followed = self.exit(id, None).unwrap_or_else(|e| json!({"leaf_id": id, "error": e.to_string()}));
 		let state = self.store.coin(id)?.map(|c| c.state).unwrap_or_default();
 		Ok(json!({"leaf_id": id, "state": state, "note": format!("its leaf {} is on the chain: the lost wallet took it home; {}", leaf,
@@ -4576,6 +4654,10 @@ impl Wallet {
 		let mut rec = json!({"state": "waiting", "nonce": hex(&nonce), "asset": asset.to_string(), "amount": asked.to_string(),
 			"fee": fee.to_string(), "value": (asked - fee).to_string(), "invoice": invoice, "max_fee_ppm": super::DEFAULT_MAX_FEE_PPM,
 			"window": window, "restored": true});
+		let fallback_rule = self.landing_rule(info, asset).map_err(|e| e.to_string())?;
+		if let Some(lj) = self.checked_receive_landing(r, asset, asked - fee, fallback_rule).map_err(|e| e.to_string())? {
+			rec["landing"] = lj;
+		}
 		if given {
 			rec["hash_given"] = json!(true);
 			if let Some(p) = r["preimage"].as_str().filter(|p| unhex32(p).is_ok_and(|b| hex(&arca_covenant::script::sha256(&b)) == hash)) {
@@ -4793,7 +4875,7 @@ impl Wallet {
 			// template names it: the wallet's own landing key, or the
 			// participation is not its own.
 			let landing = match l.get("landing").filter(|g| !g.is_null()) {
-				Some(g) => Some(arca_covenant::Landing { own_index: template == Template::Landing2,
+				Some(g) => Some(arca_covenant::Landing { own_index: matches!(template, Template::Landing2 | Template::Htlc3),
 					..arca_covenant::record_json::landing_from_json(g).map_err(|e| e.to_string())? }),
 				None => None,
 			};
@@ -4817,7 +4899,9 @@ impl Wallet {
 			}
 			if let Some(g) = &landing {
 				w["landing"] = arca_covenant::record_json::landing_json(g);
-				if g.own_index {
+				if template == Template::Htlc3 {
+					w["template"] = json!(arca_covenant::HTLC_3);
+				} else if g.own_index {
 					w["template"] = json!(arca_covenant::LANDING_2);
 				}
 			}
@@ -5170,7 +5254,7 @@ impl Wallet {
 			};
 			let exp_landing = match l.get("landing").filter(|v| !v.is_null()) {
 				Some(v) => match arca_covenant::record_json::landing_from_json(v) {
-					Ok(g) => Some(arca_covenant::Landing { own_index: exp_template == Template::Landing2, ..g }),
+					Ok(g) => Some(arca_covenant::Landing { own_index: matches!(exp_template, Template::Landing2 | Template::Htlc3), ..g }),
 					Err(_) => return Ok(None),
 				},
 				None => None,
@@ -5310,7 +5394,9 @@ impl Wallet {
 		}
 		if let Some(v) = w.get("landing").filter(|v| !v.is_null()) {
 			let Ok(g) = arca_covenant::record_json::landing_from_json(v) else { return Ok(false) };
-			let exp_landing = arca_covenant::Landing { own_index: w["template"].as_str() == Some(arca_covenant::LANDING_2), ..g };
+			let exp_landing = arca_covenant::Landing {
+				own_index: matches!(w["template"].as_str(), Some(arca_covenant::LANDING_2 | arca_covenant::HTLC_3)), ..g
+			};
 			if record.landing() != Some(&exp_landing) {
 				return Ok(false);
 			}
@@ -5337,7 +5423,7 @@ impl Wallet {
 			};
 			let exp_landing = match l.get("landing").filter(|v| !v.is_null()) {
 				Some(v) => match arca_covenant::record_json::landing_from_json(v) {
-					Ok(g) => Some(arca_covenant::Landing { own_index: exp_template == Template::Landing2, ..g }),
+					Ok(g) => Some(arca_covenant::Landing { own_index: matches!(exp_template, Template::Landing2 | Template::Htlc3), ..g }),
 					Err(_) => return Ok(false),
 				},
 				None => None,

@@ -201,13 +201,15 @@ pub const LIGHTNING_RECEIVE_TAG: &[u8] = b"Arca/lightning-receive";
 
 /// What the key a wallet wants its received leaf under signs to ask for it
 /// (`lightning_receive`): `SHA256(T ‖ T ‖ genesis_hash ‖ S ‖ asset ‖ amount
-/// ‖ payment_hash ‖ owner ‖ owner_nonce ‖ exit_delay_units)`, amount eight
-/// bytes and the exit delay two, little-endian, `T =
+/// ‖ payment_hash ‖ owner ‖ owner_nonce ‖ exit_delay_units [‖ landing])`,
+/// amount eight bytes, the exit delay two, little-endian, and for an `htlc-3`
+/// leaf of a supervised asset its 20-byte landing program, `T =
 /// SHA256("Arca/lightning-receive")`. It proves the leaf's key is the
-/// requester's, so no one asks for a leaf under a key that is not theirs.
+/// requester's, so no one asks for a leaf under a key that is not theirs, or
+/// swaps the landing program it asks under.
 #[allow(clippy::too_many_arguments)]
 pub fn lightning_receive_digest(chain: &Chain, operator: &XOnlyPublicKey, asset: &elements::AssetId, amount: u64, payment_hash: &[u8; 32],
-	owner: &XOnlyPublicKey, owner_nonce: &[u8; 32], exit_delay_units: u16) -> [u8; 32]
+	owner: &XOnlyPublicKey, owner_nonce: &[u8; 32], exit_delay_units: u16, landing: Option<&[u8; 20]>) -> [u8; 32]
 {
 	let tag = sha256::Hash::hash(LIGHTNING_RECEIVE_TAG);
 	let mut e = sha256::Hash::engine();
@@ -221,5 +223,8 @@ pub fn lightning_receive_digest(chain: &Chain, operator: &XOnlyPublicKey, asset:
 	e.input(&owner.serialize());
 	e.input(owner_nonce);
 	e.input(&exit_delay_units.to_le_bytes());
+	if let Some(program) = landing {
+		e.input(program);
+	}
 	sha256::Hash::from_engine(e).to_byte_array()
 }

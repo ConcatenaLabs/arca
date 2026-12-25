@@ -159,7 +159,7 @@ pub use fill::{FillError, FillOrder, FillPlan, Filled, RefundLock, Take, TakeLea
 pub use forfeit::{batch_claim_tx, connector_asset, ClaimTx, ConnectorPolicy, Forfeit, ForfeitPolicy};
 pub use gate::{GateCommitment, MemberProof, Members};
 pub use htlc::{HtlcDirection, HtlcPath, HtlcTerms};
-pub use landing::{is_p2wpkh, push_landing_check, push_p2wpkh_landing_check, Landing, LandingError, LandingTerms};
+pub use landing::{has_p2wpkh_landing_check, is_p2wpkh, push_landing_check, push_p2wpkh_landing_check, Landing, LandingError, LandingTerms};
 pub use leaf::LeafPolicy;
 pub use lock::{LockError, LockLanding, LockPath, LockPolicy, LockSpend, LockSpender, LockTerms, REFUND_DELAY_MARGIN_UNITS};
 pub use limiter::{LimiterError, LimiterParams, LimiterSpend, LimiterState};

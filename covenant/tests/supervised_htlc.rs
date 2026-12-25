@@ -717,7 +717,7 @@ fn htlc3_and_htlc4_coin_records_and_bond_equivocation_slashing() {
 	};
 	assert_eq!(bad_plan_no_lock.checkpoint_message(0).unwrap_err(), SpendError::LockSpend);
 	let bad_plan_extra_lock = TransferPlan {
-		inputs: vec![(h3_valid, htlc3_val - 1_000)],
+		inputs: vec![(h3_valid.clone(), htlc3_val - 1_000)],
 		outputs: vec![ExplicitOutput::new(z, htlc3_val - 2_000, p2wpkh(&p_q))],
 		checkpoint_exit: false,
 		locks: vec![Some(LockSpend::Refund)],
@@ -753,11 +753,26 @@ fn htlc3_and_htlc4_coin_records_and_bond_equivocation_slashing() {
 	let ar_err = AccumulatorRecord::from_bytes(&[arca_covenant::accumulator::ACCUMULATOR_RECORD_VERSION, Template::HTLC, 4]).unwrap_err();
 	assert!(!TransferError::Accumulator(ar_err).is_unknown_format());
 
-	// RECORD_FORMATS does not advertise htlc-3/htlc-4 yet, while the constants are exported.
+	// RECORD_FORMATS advertises htlc-3 and htlc-4, and checkpoints of HTLC/lock
+	// spends carry no unilateral checkpoint exit (exit_allowed() is false).
 	assert_eq!(HTLC_3, "htlc-3");
 	assert_eq!(HTLC_4, "htlc-4");
-	assert!(!RECORD_FORMATS.contains(&HTLC_3));
-	assert!(!RECORD_FORMATS.contains(&HTLC_4));
+	assert!(RECORD_FORMATS.contains(&HTLC_3));
+	assert!(RECORD_FORMATS.contains(&HTLC_4));
+	assert!(!htlc3_rec.terms().unwrap().exit_allowed());
+	assert!(!htlc4_rec.terms().unwrap().exit_allowed());
+	assert!(arca_covenant::has_p2wpkh_landing_check(&h3_valid.leaf.claim_script().unwrap()));
+	assert!(!arca_covenant::has_p2wpkh_landing_check(&h3_valid.leaf.refund_script().unwrap()));
+	let landing_check_bytes = arca_covenant::landing::push_p2wpkh_landing_check(
+		elements::script::Builder::new(), z, 1,
+	).into_script();
+	let pushed_data_script = elements::script::Builder::new()
+		.push_slice(landing_check_bytes.as_bytes())
+		.push_opcode(elements::opcodes::all::OP_DROP)
+		.push_int(1)
+		.into_script();
+	assert!(!arca_covenant::has_p2wpkh_landing_check(&pushed_data_script),
+		"pushed data containing landing-check bytes must not match instruction check");
 
 	// Equal landing programs on htlc-4 are permitted and remain separated by holder keys and branch tags.
 	let eq_lock = LockPolicy {

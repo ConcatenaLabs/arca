@@ -155,14 +155,37 @@ pub(crate) fn reads_landing_2(v: &Value) -> bool {
 	v["reads"].as_array().is_some_and(|r| r.iter().any(|f| f.as_str() == Some(arca_covenant::LANDING_2)))
 }
 
+/// Whether the operator makes `htlc-3` leaves (`info.templates.list`).
+pub(crate) fn makes_htlc_3(info: &Value) -> bool {
+	info["templates"]["list"].as_array().is_some_and(|l| l.iter().any(|t| t.as_str() == Some(arca_covenant::HTLC_3)))
+}
+
+/// Whether the operator makes `htlc-4` leaves (`info.templates.list`).
+pub(crate) fn makes_htlc_4(info: &Value) -> bool {
+	info["templates"]["list"].as_array().is_some_and(|l| l.iter().any(|t| t.as_str() == Some(arca_covenant::HTLC_4)))
+}
+
+/// Whether the party that wrote `v` names `htlc-3` among the formats it reads.
+pub(crate) fn reads_htlc_3(v: &Value) -> bool {
+	v["reads"].as_array().is_some_and(|r| r.iter().any(|f| f.as_str() == Some(arca_covenant::HTLC_3)))
+}
+
+/// Whether the party that wrote `v` names `htlc-4` among the formats it reads.
+pub(crate) fn reads_htlc_4(v: &Value) -> bool {
+	v["reads"].as_array().is_some_and(|r| r.iter().any(|f| f.as_str() == Some(arca_covenant::HTLC_4)))
+}
+
 /// The template of the leaf a coin record names: what `coins` shows of it.
-fn template_of(r: &CoinRecord) -> Option<Template> {
+pub(crate) fn template_of(r: &CoinRecord) -> Option<Template> {
 	// A leaf made by a transfer or a fill, by its terms.
-	let new_leaf = |l: &arca_covenant::NewLeaf| match (&l.htlc, &l.landing, l.v2) {
-		(Some(_), ..) => Template::Htlc1,
-		(None, Some(l), _) => if l.own_index { Template::Landing2 } else { Template::Landing1 },
-		(None, None, true) => Template::Vtxo2,
-		(None, None, false) => Template::Vtxo1,
+	let new_leaf = |l: &arca_covenant::NewLeaf| match (&l.lock, &l.lock_landing, &l.htlc, &l.landing, l.v2) {
+		(Some(_), Some(_), ..) => Template::Htlc4,
+		(Some(_), None, ..) => Template::Htlc2,
+		(None, _, Some(_), Some(_), _) => Template::Htlc3,
+		(None, _, Some(_), None, _) => Template::Htlc1,
+		(None, _, None, Some(l), _) => if l.own_index { Template::Landing2 } else { Template::Landing1 },
+		(None, _, None, None, true) => Template::Vtxo2,
+		(None, _, None, None, false) => Template::Vtxo1,
 	};
 	Some(match r {
 		CoinRecord::Leaf { record, .. } => record.template,
@@ -3103,7 +3126,9 @@ impl Wallet {
 		let mut leaves = vec![];
 		use super::round::{LeafTerms, NewRecord};
 		for (i, r) in (0..tree.len()).map(|i| NewRecord::of(&tree, i)).enumerate() {
-			let Some(l) = r.landing().copied().filter(|l| r.template() == l.template()) else {
+			let Some(l) = r.landing().copied().filter(|l| {
+				r.template() == l.template() || (r.template() == Template::Htlc3 && l.own_index)
+			}) else {
 				problems.push(format!("leaf {} is {}, not a landing leaf", i, r.template()));
 				leaves.push(json!({"index": i, "template": r.template().to_string(), "value": r.value().to_string()}));
 				continue;
@@ -4501,8 +4526,12 @@ impl Wallet {
 			// A coin of a supervised asset: where it lands, and whether its
 			// issuer has frozen it, read from the wallet's own node at the
 			// landing, never at the coin's own Arca script.
-			if Self::homeward(&c.state) {
-				if let Some(l) = CoinRecord::from_bytes(&c.record).ok().and_then(|r| r.landing()) {
+			if Self::WATCHED.contains(&c.state.as_str()) {
+				let coin_landing = CoinRecord::from_bytes(&c.record).ok().and_then(|r| {
+					let is_payer_lock = self.holder_of(&r).is_ok_and(|(_, _, payer)| payer);
+					if is_payer_lock { r.refund_landing().or_else(|| r.landing()) } else { r.landing() }
+				});
+				if let Some(l) = coin_landing {
 					v["landing"] = json!(self.chain.address(&l.script_pubkey())?.unwrap_or_else(|| hex(l.script_pubkey().as_bytes())));
 					let (frozen, paused) = self.landing_frozen(l.asset, &l.program)?;
 					v["frozen"] = json!({"frozen": frozen, "paused": paused});
@@ -4515,6 +4544,7 @@ impl Wallet {
 					}
 				}
 			}
+			let is_lock_state = matches!(c.state.as_str(), super::lock::LOCK_IN | super::lock::LOCK_OUT);
 			if Self::homeward(&c.state) && !(c.state == "forfeited" && given_up.contains(&c.leaf_id)) {
 				if let Some(d) = CoinDates::of(c.expiry) {
 					v["sync_daily_from"] = json!(d.sync_daily_from);
@@ -4536,6 +4566,10 @@ impl Wallet {
 				if let Some(note) = home {
 					v["home"] = json!(note);
 				}
+				if let Some(f) = self.exit_fee(&c, &mut fee_view)? {
+					v["exit_fee"] = f;
+				}
+			} else if is_lock_state {
 				if let Some(f) = self.exit_fee(&c, &mut fee_view)? {
 					v["exit_fee"] = f;
 				}
@@ -4567,13 +4601,104 @@ impl Wallet {
 
 	/// The wallet's on-chain coins an exit may pay fees with: those in a
 	/// block, and the change an earlier exit of this process made from one,
-	/// while unspent.
+	/// while unspent and unfrozen.
 	pub(crate) fn fee_candidates(&self) -> Result<Vec<(OutPoint, TxOut, Keypair)>, Error> {
 		let mut out: Vec<(OutPoint, TxOut, Keypair)> = self.spendable_onchain_coins()?.into_iter().map(|(op, o, k, _)| (op, o, k)).collect();
+		let mut pending: Vec<(OutPoint, TxOut, Keypair)> = vec![];
 		for (op, o, k) in self.change_in_flight.borrow().iter() {
-			if !out.iter().any(|c| c.0 == *op) && self.chain.unspent(op)? {
-				out.push((*op, o.clone(), *k));
+			if !out.iter().any(|c| c.0 == *op) && !pending.iter().any(|c| c.0 == *op) && self.chain.unspent(op)? {
+				pending.push((*op, o.clone(), *k));
 			}
+		}
+		if !pending.is_empty() {
+			let frozen = self.frozen_onchain(&pending.iter().map(|(op, o, _)| (*op, o.clone())).collect::<Vec<_>>())?;
+			out.extend(pending.into_iter().filter(|(op, _, _)| !frozen.contains(op)));
+		}
+		Ok(out)
+	}
+
+	/// [`Self::fee_candidates`] when building a replacement of `replacing`:
+	/// excludes unconfirmed outputs created by `replacing` or any mempool
+	/// descendant of `replacing`, and re-admits any unfrozen wallet P2WPKH
+	/// input (confirmed or unconfirmed parent) that `replacing` spent.
+	pub(crate) fn fee_candidates_replacing(&self, replacing: Option<&Transaction>) -> Result<Vec<(OutPoint, TxOut, Keypair)>, Error> {
+		let mut out = self.fee_candidates()?;
+		let Some(old) = replacing else { return Ok(out) };
+		let old_txid = old.txid();
+		let mp_txs = self.chain.mempool_txs().unwrap_or_default();
+		let mut invalidated: std::collections::HashSet<Txid> = std::collections::HashSet::from([old_txid]);
+		loop {
+			let mut added = false;
+			for t in &mp_txs {
+				let id = t.txid();
+				if !invalidated.contains(&id) && t.input.iter().any(|i| invalidated.contains(&i.previous_output.txid)) {
+					invalidated.insert(id);
+					added = true;
+				}
+			}
+			for (op, _, _) in self.change_in_flight.borrow().iter() {
+				if !invalidated.contains(&op.txid) {
+					if let Ok(Some(t)) = self.chain.transaction(&op.txid) {
+						if t.input.iter().any(|i| invalidated.contains(&i.previous_output.txid)) {
+							invalidated.insert(op.txid);
+							added = true;
+						}
+					}
+				}
+			}
+			if !added {
+				break;
+			}
+		}
+		out.retain(|(op, _, _)| !invalidated.contains(&op.txid));
+		if old.input.len() <= 1 {
+			return Ok(out);
+		}
+		let mut key_by_script: HashMap<Script, Keypair> = HashMap::new();
+		for chain in [RECEIVE, CHANGE] {
+			for i in 0..self.store.indices(chain)? + GAP {
+				let k = self.keys.onchain(chain, i)?;
+				key_by_script.insert(p2wpkh(&k), k);
+			}
+		}
+		let in_flight_snapshot = self.change_in_flight.borrow().clone();
+		let mut extra = vec![];
+		for inp in old.input.iter().skip(1) {
+			let op = inp.previous_output;
+			if invalidated.contains(&op.txid)
+				|| out.iter().any(|(c, _, _)| *c == op)
+				|| extra.iter().any(|(c, _, _): &(OutPoint, TxOut, Keypair)| *c == op)
+			{
+				continue;
+			}
+			// Must not be spent in the mempool by any transaction outside `invalidated`.
+			let spent_elsewhere = mp_txs.iter().any(|t| {
+				!invalidated.contains(&t.txid()) && t.input.iter().any(|i| i.previous_output == op)
+			});
+			if spent_elsewhere {
+				continue;
+			}
+			let in_flight_entry = in_flight_snapshot.iter().find(|(c, _, _)| *c == op).cloned();
+			let confirmed_parent = self.chain.unspent_in_chain(&op).unwrap_or(false);
+			let unconfirmed_parent = !confirmed_parent
+				&& (in_flight_entry.is_some() || mp_txs.iter().any(|t| t.txid() == op.txid));
+			if !confirmed_parent && !unconfirmed_parent {
+				continue;
+			}
+			if let Some((_, txout, k)) = in_flight_entry {
+				extra.push((op, txout, k));
+				continue;
+			}
+			let prev_tx = mp_txs.iter().find(|t| t.txid() == op.txid).cloned()
+				.or_else(|| self.chain.transaction(&op.txid).ok().flatten());
+			let Some(prev_tx) = prev_tx else { continue };
+			let Some(txout) = prev_tx.output.get(op.vout as usize) else { continue };
+			let Some(k) = key_by_script.get(&txout.script_pubkey).copied() else { continue };
+			extra.push((op, txout.clone(), k));
+		}
+		if !extra.is_empty() {
+			let frozen = self.frozen_onchain(&extra.iter().map(|(op, o, _)| (*op, o.clone())).collect::<Vec<_>>())?;
+			out.extend(extra.into_iter().filter(|(op, _, _)| !frozen.contains(op)));
 		}
 		Ok(out)
 	}
@@ -4605,14 +4730,33 @@ impl Wallet {
 	pub(crate) fn exit_fee(&self, c: &CoinRow, view: &mut Option<Vec<FeeHolding>>) -> Result<Option<Value>, Error> {
 		let asset = AssetId::from_str(&c.asset).map_err(|e| Error::Store(e.to_string()))?;
 		let accepted = self.chain.floor_per_kvb(asset)?.is_some();
-		if accepted && c.kind != "board" {
+		let landing_short = if accepted && c.kind != "board" {
+			let decoded = CoinRecord::from_bytes(&c.record).ok();
+			let is_htlc_landing = decoded.as_ref().is_some_and(|r| r.has_htlc_3_or_4());
+			let est_vsize = if is_htlc_landing { super::exit::LOCK_ENDING_VSIZE } else { 240 };
+			let coin_landing = decoded.and_then(|r| {
+				let is_payer_lock = self.holder_of(&r).is_ok_and(|(_, _, payer)| payer);
+				if is_payer_lock { r.refund_landing().or_else(|| r.landing()) } else { r.landing() }
+			});
+			match coin_landing {
+				Some(l) => c.value.saturating_sub(l.min_value) < self.fee_for(asset, est_vsize)?,
+				None => false,
+			}
+		} else {
+			false
+		};
+		if accepted && c.kind != "board" && !landing_short {
 			return Ok(None);
 		}
 		if view.is_none() {
 			*view = Some(self.fee_holdings()?);
 		}
-		let why = if accepted { "the coin is a board, whose conversion carries no reserve" } else {
+		let why = if !accepted {
 			"the node does not accept the coin's asset for fees now"
+		} else if c.kind == "board" {
+			"the coin is a board, whose conversion carries no reserve"
+		} else {
+			"the coin's landing allowance does not cover its claim's fee now"
 		};
 		Ok(Some(match self.choose_fee_asset(asset, view.as_deref().unwrap_or(&[])) {
 			Ok(a) => json!({"fee_coin": "needed", "asset": a.to_string(), "note": format!("{}: its exit takes a fee coin of the wallet's, in \

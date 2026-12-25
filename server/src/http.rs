@@ -1210,7 +1210,7 @@ async fn info(State(app): State<Arc<App>>) -> Json<api::Info> {
 		// before order-3 is still filled.
 		// landing-1 is left out once the operator makes landing-2 only.
 		templates: api::TemplatesInfo { version: 1, list: arca_covenant::Template::ALL.iter()
-			.filter(|t| !matches!(**t, arca_covenant::Template::Order2 | arca_covenant::Template::Htlc3 | arca_covenant::Template::Htlc4))
+			.filter(|t| **t != arca_covenant::Template::Order2)
 			.filter(|t| **t != arca_covenant::Template::Landing1 || !p.landing_2_only)
 			.filter(|t| **t != arca_covenant::Template::Channel1
 				|| p.assets.all().iter().any(|(a, _)| p.channel_capacity(a).is_ok_and(|c| c > 0)))
@@ -1404,29 +1404,63 @@ fn transfer_request(inputs: &[api::TransferInput], outs: &[api::TransferOutput])
 					.map_err(|e| Refusal::malformed(format!("lock refund delay: {}", e)))?,
 			}),
 		};
-		// A landing leaf is named by its terms, landing-2 by its template too.
-		let (v2, own_index) = match o.template.as_deref() {
-			Some("htlc-2") if lock.is_some() => (false, false),
-			None | Some("vtxo-1") => (false, false),
-			Some("vtxo-2") if o.htlc.is_none() && o.landing.is_none() => (true, false),
-			Some("landing-1") if o.landing.is_some() => (false, false),
-			Some("landing-2") if o.landing.is_some() => (false, true),
-			Some(t) => return Err(Refusal::malformed(format!("template {:?}: a transfer creates vtxo-1 or vtxo-2 leaves, htlc-1 and \
-				landing-1 by their terms, and landing-2 by its terms and its template", t))),
+		let out_asset = asset(&o.asset)?;
+		let out_value = amount(&o.value)?;
+		let payer_hex = o.lock.as_ref().and_then(|l| l.payer_landing.as_deref());
+		// A landing leaf is named by its terms, landing-2, htlc-3 and htlc-4
+		// by their template too.
+		let (v2, landing, lock_landing) = match (o.template.as_deref(), htlc.is_some(), lock.is_some(), o.landing.is_some(), payer_hex) {
+			(Some("htlc-4"), false, true, true, Some(ph)) => {
+				let payee_l = landing_of(&o.landing, true)?.expect("some");
+				let terms = payee_l.terms(out_asset, out_value)
+					.map_err(|e| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "out_of_bounds", format!("landing: {}", e)))?;
+				let payer_program: [u8; 20] = unhex(ph).ok().and_then(|b| b.try_into().ok())
+					.ok_or_else(|| Refusal::malformed("payer_landing: 20 bytes in hex"))?;
+				(false, None, Some(arca_covenant::LockLanding {
+					payee_program: payee_l.program,
+					payer_program,
+					asset: out_asset,
+					min_value: terms.min_value,
+				}))
+			},
+			// Legacy clients omit `template` on unsupervised `htlc-2` lock outputs,
+			// whereas supervised `htlc-3` and `htlc-4` outputs name their template explicitly.
+			(None | Some("htlc-2"), false, true, false, None) => (false, None, None),
+			(Some("htlc-3"), true, false, true, None) => {
+				let terms = landing_of(&o.landing, true)?.map(|l| l.terms(out_asset, out_value)
+					.map_err(|e| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "out_of_bounds", format!("landing: {}", e))))
+					.transpose()?;
+				(false, terms, None)
+			},
+			(None | Some("htlc-1"), true, false, false, None) => (false, None, None),
+			(Some("landing-2"), false, false, true, None) => {
+				let terms = landing_of(&o.landing, true)?.map(|l| l.terms(out_asset, out_value)
+					.map_err(|e| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "out_of_bounds", format!("landing: {}", e))))
+					.transpose()?;
+				(false, terms, None)
+			},
+			(None | Some("landing-1"), false, false, true, None) => {
+				let terms = landing_of(&o.landing, false)?.map(|l| l.terms(out_asset, out_value)
+					.map_err(|e| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "out_of_bounds", format!("landing: {}", e))))
+					.transpose()?;
+				(false, terms, None)
+			},
+			(Some("vtxo-2"), false, false, false, None) => (true, None, None),
+			(None | Some("vtxo-1"), false, false, false, None) => (false, None, None),
+			_ => return Err(Refusal::malformed(format!("template {:?}: a transfer creates vtxo-1, vtxo-2, landing-1, landing-2, htlc-1, \
+				htlc-2, htlc-3 or htlc-4 leaves with matching terms", o.template))),
 		};
 		outputs.push(OutputRequest {
-			asset: asset(&o.asset)?,
-			value: amount(&o.value)?,
-			leaf: NewLeaf { lock_landing: None, lock,
+			asset: out_asset,
+			value: out_value,
+			leaf: NewLeaf { lock_landing, lock,
 				owner: key(&o.owner)?,
 				owner_nonce: unhex32(&o.owner_nonce).map_err(Refusal::malformed)?,
 				creator_nonce: unhex32(&o.creator_nonce).map_err(Refusal::malformed)?,
 				exit_delay: RelativeTime::from_units(o.exit_delay_units)
 					.map_err(|e| Refusal::malformed(format!("exit delay: {}", e)))?,
 				htlc,
-				landing: landing_of(&o.landing, own_index)?.map(|l| l.terms(asset(&o.asset)?, amount(&o.value)?)
-					.map_err(|e| Refusal::new(StatusCode::UNPROCESSABLE_ENTITY, "out_of_bounds", format!("landing: {}", e))))
-					.transpose()?, v2,
+				landing, v2,
 			},
 			mailbox: o.mailbox.as_deref().map(key).transpose()?,
 			until: o.until,
@@ -1476,6 +1510,18 @@ fn received(r: &crate::store::ReceiveRow) -> api::LightningReceived {
 	serde_json::from_value(crate::lightning::receive::receive_json(r)).expect("the receive's JSON")
 }
 
+fn received_for_owner(r: &crate::store::ReceiveRow) -> api::LightningReceived {
+	let mut out = received(r);
+	if let (Some(program), Some(allowance)) = (r.new.landing, r.new.landing_allowance) {
+		out.landing = Some(arca_covenant::record_json::landing_json(&arca_covenant::Landing {
+			program,
+			allowance,
+			own_index: true,
+		}));
+	}
+	out
+}
+
 async fn lightning_receive(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap,
 	body: Result<Bytes, BytesRejection>) -> Result<Json<api::LightningReceived>, Refusal>
 {
@@ -1490,9 +1536,16 @@ async fn lightning_receive(State(app): State<Arc<App>>, ConnectInfo(peer): Conne
 	let exit_delay = RelativeTime::from_units(req.exit_delay_units).map_err(|e| Refusal::malformed(format!("exit delay: {}", e)))?;
 	let owner_sig = Signature::from_slice(&unhex(&req.owner_sig).map_err(Refusal::malformed)?)
 		.map_err(|e| Refusal::malformed(format!("owner_sig: {}", e)))?;
+	let landing: Option<[u8; 20]> = req.landing.as_deref()
+		.map(|h| unhex(h).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| Refusal::malformed("landing: 20 bytes in hex")))
+		.transpose()?;
+	if req.record_formats.len() > MAX_RECORD_FORMATS || req.record_formats.iter().any(|f| f.is_empty() || f.len() > 32) {
+		return Err(Refusal::malformed(format!("record_formats: at most {} names, each of 1 to 32 bytes", MAX_RECORD_FORMATS)));
+	}
 	let bound = binding(&app, &owner, req.mailbox.as_deref(), req.mailbox_proof.as_deref())?;
 	let r = app.receives.receive(&crate::lightning::receive::ReceiveRequest {
-		asset, amount, owner, exit_delay, owner_sig,
+		asset, amount, owner, exit_delay, owner_sig, landing,
+		record_formats: req.record_formats,
 		payment_hash: unhex32(&req.payment_hash).map_err(Refusal::malformed)?,
 		owner_nonce: unhex32(&req.owner_nonce).map_err(Refusal::malformed)?,
 		description: req.description.unwrap_or_default(),
@@ -1501,7 +1554,7 @@ async fn lightning_receive(State(app): State<Arc<App>>, ConnectInfo(peer): Conne
 	if let Some((mailbox, proof)) = bound {
 		app.store.bind_mailbox(&owner.serialize(), &mailbox.serialize(), proof.as_ref()).await?;
 	}
-	Ok(Json(received(&r)))
+	Ok(Json(received_for_owner(&r)))
 }
 
 async fn lightning_receive_status(State(app): State<Arc<App>>, body: Result<Bytes, BytesRejection>)
@@ -1524,7 +1577,7 @@ async fn lightning_receive_claim(State(app): State<Arc<App>>, body: Result<Bytes
 	let preimage = unhex32(&req.preimage).map_err(Refusal::malformed)?;
 	let transfer = transfer_request(&req.inputs, &req.outputs)?;
 	let c = app.receives.claim(&hash, &preimage, &transfer).await?;
-	Ok(Json(api::LightningClaimed { cosigned: cosigned_json(&app, &c.cosigned).await?, receive: received(&c.receive) }))
+	Ok(Json(api::LightningClaimed { cosigned: cosigned_json(&app, &c.cosigned).await?, receive: received_for_owner(&c.receive) }))
 }
 
 async fn lightning_preimage(State(app): State<Arc<App>>, body: Result<Bytes, BytesRejection>)
@@ -1727,7 +1780,7 @@ async fn submit_participation(State(app): State<Arc<App>>, body: Result<Bytes, B
 						.map_err(|e| Refusal::malformed(format!("order: {}", e)))?),
 					None => None,
 				},
-				landing: landing_of(&l.landing, l.template == arca_covenant::LANDING_2)?,
+				landing: landing_of(&l.landing, matches!(l.template.as_str(), arca_covenant::LANDING_2 | arca_covenant::HTLC_3))?,
 				channel: l.channel.as_ref().map(|v| arca_covenant::record_json::channel_from_json(v)
 					.map_err(|e| Refusal::malformed(format!("channel: {}", e)))).transpose()?,
 			},
@@ -1885,7 +1938,7 @@ async fn take_order(State(app): State<Arc<App>>, body: Result<Bytes, BytesReject
 		owner_nonce: unhex32(&l.owner_nonce).map_err(Refusal::malformed)?,
 		exit_delay: RelativeTime::from_units(l.exit_delay_units).map_err(|e| Refusal::malformed(format!("exit delay: {}", e)))?,
 		order: None,
-		landing: landing_of(&l.landing, l.template == arca_covenant::LANDING_2)?,
+		landing: landing_of(&l.landing, matches!(l.template.as_str(), arca_covenant::LANDING_2 | arca_covenant::HTLC_3))?,
 		channel: None,
 	};
 	let not_before = req.not_before.map(|t| MedianTime::from_consensus(t).map_err(|e| Refusal::malformed(format!("not_before: {}", e))))
@@ -2822,6 +2875,12 @@ async fn served_receives(app: &App, k: &XOnlyPublicKey) -> Result<Vec<api::Serve
 			state: r.state.name().into(),
 			participation_id: r.participation_id.map(|p| hex(&p)),
 			timeout: r.timeout,
+			landing: r.new.landing.map(|program| {
+				let allowance = r.new.landing_allowance
+					.or_else(|| app.params.supervised(&AssetId::from_byte_array(r.new.asset)).map(|s| s.landing_allowance))
+					.unwrap_or(0);
+				arca_covenant::record_json::landing_json(&arca_covenant::Landing { program, allowance, own_index: true })
+			}),
 		}).collect())
 }
 
@@ -4057,5 +4116,124 @@ mod tests {
 			assert_eq!(st, 404, "a route the server does not have");
 		}).await.unwrap();
 		assert_eq!(trees.reads.lock().unwrap().len(), 3, "each batch asked read once, the 65 refused before any read");
+	}
+
+	#[test]
+	fn transfer_request_and_receive_digest_handle_htlc3_and_htlc4() {
+		use elements::hashes::Hash as _;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let secp = Secp256k1::new();
+		let kp = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let z = AssetId::from_slice(&[7; 32]).unwrap();
+		let payee = kp(2);
+		let payer = kp(3);
+		let op = kp(4);
+		let p_q = [0x11u8; 20];
+		let p_p = [0x22u8; 20];
+
+		let input = api::TransferInput {
+			leaf_id: arca_covenant::LeafId([1; 32]).to_string(),
+			checkpoint_value: "99000".into(),
+			checkpoint_sig: hex(&[2; 64]),
+			reassignment_sig: hex(&[3; 64]),
+			delegation_sig: None,
+			lock: None,
+		};
+
+		// 1. htlc-3 transfer output parses with own_index == true and lock_landing == None.
+		let h3_out = api::TransferOutput {
+			asset: z.to_string(),
+			value: "98000".into(),
+			owner: hex(&payee.serialize()),
+			owner_nonce: hex(&[5; 32]),
+			creator_nonce: hex(&[6; 32]),
+			exit_delay_units: 20,
+			mailbox: None,
+			until: None,
+			htlc: Some(api::HtlcTermsJson {
+				direction: "send".into(),
+				payment_hash: hex(&[7; 32]),
+				timeout: 1_900_000_000,
+				operator_delay_units: 4,
+			}),
+			landing: Some(serde_json::json!({"program": hex(&p_q), "allowance": "1000"})),
+			template: Some("htlc-3".into()),
+			lock: None,
+			enclave: None,
+		};
+		let parsed_h3 = transfer_request(std::slice::from_ref(&input), std::slice::from_ref(&h3_out)).unwrap();
+		let l3 = &parsed_h3.outputs[0].leaf;
+		assert!(l3.htlc.is_some() && l3.lock.is_none() && l3.lock_landing.is_none());
+		assert_eq!(l3.landing, Some(arca_covenant::LandingTerms { program: p_q, asset: z, min_value: 97_000, own_index: true }));
+		assert_eq!(l3.policy(op, arca_covenant::Chain::new(elements::BlockHash::all_zeros())).template(), arca_covenant::Template::Htlc3);
+
+		// htlc-3 without landing or with template omitted when landing+htlc present is refused as malformed.
+		let mut bad_h3 = h3_out.clone();
+		bad_h3.template = None;
+		assert!(transfer_request(std::slice::from_ref(&input), &[bad_h3]).is_err());
+
+		// 2. htlc-4 transfer output parses with lock_landing = Some(...) and landing = None.
+		let h4_out = api::TransferOutput {
+			asset: z.to_string(),
+			value: "98000".into(),
+			owner: hex(&payee.serialize()),
+			owner_nonce: hex(&[5; 32]),
+			creator_nonce: hex(&[6; 32]),
+			exit_delay_units: 20,
+			mailbox: None,
+			until: None,
+			htlc: None,
+			landing: Some(serde_json::json!({"program": hex(&p_q), "allowance": "1000"})),
+			template: Some("htlc-4".into()),
+			lock: Some(api::LockTermsJson {
+				payment_hash: hex(&[8; 32]),
+				timeout: 1_900_000_000,
+				refunder: hex(&payer.serialize()),
+				refund_delay_units: 40,
+				payer_mailbox: None,
+				payer_landing: Some(hex(&p_p)),
+			}),
+			enclave: None,
+		};
+		let parsed_h4 = transfer_request(std::slice::from_ref(&input), std::slice::from_ref(&h4_out)).unwrap();
+		let l4 = &parsed_h4.outputs[0].leaf;
+		assert!(l4.landing.is_none() && l4.lock.is_some());
+		assert_eq!(l4.lock_landing, Some(arca_covenant::LockLanding {
+			payee_program: p_q, payer_program: p_p, asset: z, min_value: 97_000,
+		}));
+		assert_eq!(l4.policy(op, arca_covenant::Chain::new(elements::BlockHash::all_zeros())).template(), arca_covenant::Template::Htlc4);
+
+		// Missing payer_landing on htlc-4 or stray payer_landing on htlc-2 is refused as malformed.
+		let mut missing_payer = h4_out.clone();
+		missing_payer.lock.as_mut().unwrap().payer_landing = None;
+		assert!(transfer_request(std::slice::from_ref(&input), &[missing_payer]).is_err());
+		let mut stray_payer = h4_out;
+		stray_payer.template = Some("htlc-2".into());
+		stray_payer.landing = None;
+		assert!(transfer_request(std::slice::from_ref(&input), &[stray_payer]).is_err());
+
+		// 3. lightning_receive_digest matches the legacy unsupervised hash byte-for-byte
+		// when landing == None, and commits to the 20-byte landing program when Some.
+		let chain = arca_covenant::Chain::new(elements::BlockHash::all_zeros());
+		let d_none = auth::lightning_receive_digest(&chain, &op, &z, 100_000, &[9; 32], &payee, &[5; 32], 20, None);
+		use elements::hashes::{sha256, HashEngine as _};
+		let tag = sha256::Hash::hash(auth::LIGHTNING_RECEIVE_TAG);
+		let mut eng = sha256::Hash::engine();
+		eng.input(tag.as_byte_array());
+		eng.input(tag.as_byte_array());
+		eng.input(&chain.genesis_bytes());
+		eng.input(&op.serialize());
+		eng.input(&z.into_inner().to_byte_array());
+		eng.input(&100_000u64.to_le_bytes());
+		eng.input(&[9u8; 32]);
+		eng.input(&payee.serialize());
+		eng.input(&[5u8; 32]);
+		eng.input(&20u16.to_le_bytes());
+		let legacy_expected = sha256::Hash::from_engine(eng).to_byte_array();
+		assert_eq!(d_none, legacy_expected, "unsupervised digest must stay byte-for-byte unchanged");
+		let d_q = auth::lightning_receive_digest(&chain, &op, &z, 100_000, &[9; 32], &payee, &[5; 32], 20, Some(&p_q));
+		let d_p = auth::lightning_receive_digest(&chain, &op, &z, 100_000, &[9; 32], &payee, &[5; 32], 20, Some(&p_p));
+		assert_ne!(d_none, d_q);
+		assert_ne!(d_q, d_p);
 	}
 }

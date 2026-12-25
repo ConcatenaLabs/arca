@@ -89,7 +89,7 @@ impl Receiving {
 
 	fn ask(&self, g: &Gateway) -> Answer {
 		let digest = server::auth::lightning_receive_digest(&g.r.chain, &xonly(&g.r.s), &self.asset, self.amount, &self.hash,
-			&xonly(&self.key), &self.nonce, EXIT_UNITS);
+			&xonly(&self.key), &self.nonce, EXIT_UNITS, None);
 		g.r.http.post("lightning_receive", &json!({
 			"asset": self.asset.to_string(), "amount": self.amount.to_string(), "payment_hash": hex(&self.hash),
 			"owner": hex(&xonly(&self.key).serialize()), "owner_nonce": hex(&self.nonce), "exit_delay_units": EXIT_UNITS,

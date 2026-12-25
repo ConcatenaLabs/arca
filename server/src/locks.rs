@@ -1,14 +1,15 @@
-//! The operator's rules for `htlc-2` locks between two holders
+//! The operator's rules for `htlc-2` and `htlc-4` locks between two holders
 //! ([`arca_covenant::lock`]), which [`crate::cosign`] applies.
 //!
 //! A payer `P` locks a coin to a payee `Q` by an ordinary transfer whose
-//! output is an `htlc-2` leaf; the payee holds it at once, as any coin
-//! received out of round. The operator co-signs the lock when:
+//! output is an `htlc-2` leaf (or `htlc-4` on a supervised asset); the payee
+//! holds it at once, as any coin received out of round. The operator co-signs
+//! the lock when:
 //!
 //! - payee, payer and operator are three keys, and the payer's key owns no
 //!   leaf and refunds no other lock (a key the payer draws for this lock);
-//! - the leaf is no other template's too, and its asset is not supervised
-//!   (its paths pay keys a freeze cannot follow);
+//! - the leaf is no other template's too, and carries `htlc-4` landing terms
+//!   with the published allowance iff its asset is supervised;
 //! - both delays lie within the exit-delay bounds, the payer's at least the
 //!   payee's and [`arca_covenant::REFUND_DELAY_MARGIN_UNITS`] more, so that
 //!   on the chain the payee's claim opens before the payer's refund however
@@ -61,18 +62,43 @@ fn refuse(m: String) -> CosignError {
 	CosignError::Lock(m)
 }
 
-/// The rules on an `htlc-2` output that need nothing but the output.
-pub fn check_output(params: &Params, leaf: &NewLeaf, asset: &elements::AssetId) -> Result<(), CosignError> {
-	if leaf.lock_landing.is_some() {
-		return Err(refuse("htlc-4 is not enabled in this server build".into()));
+/// The rules on an `htlc-2` or `htlc-4` lock output that need nothing but
+/// the output.
+pub fn check_output(params: &Params, leaf: &NewLeaf, value: u64, asset: &elements::AssetId) -> Result<(), CosignError> {
+	check_output_for_transfer(params, leaf, value, asset, false)
+}
+
+/// [`check_output`], skipping only the exact comparison against the currently
+/// published `landing_allowance` when `recorded` is true (a previously
+/// recorded unsigned transfer replayed after an operator allowance reload).
+pub fn check_output_for_transfer(
+	params: &Params,
+	leaf: &NewLeaf,
+	value: u64,
+	asset: &elements::AssetId,
+	recorded: bool,
+) -> Result<(), CosignError> {
+	if leaf.lock_landing.is_some() && leaf.lock.is_none() {
+		return Err(refuse("lock landing terms without a lock".into()));
 	}
 	let Some(terms) = leaf.lock else { return Ok(()) };
 	if leaf.htlc.is_some() || leaf.landing.is_some() || leaf.v2 {
-		return Err(refuse("an htlc-2 leaf carries no other template's terms".into()));
+		return Err(refuse("a lock leaf carries no other template's terms".into()));
 	}
-	if params.supervised(asset).is_some() {
-		return Err(CosignError::OutOfBounds(format!("asset {} is supervised: no htlc-2 leaf holds it, as its paths pay keys a freeze \
-			cannot follow", asset)));
+	match (params.supervised(asset), &leaf.lock_landing) {
+		(None, Some(_)) => return Err(CosignError::OutOfBounds(format!(
+			"asset {} is not supervised: its locks are htlc-2, without landing terms", asset))),
+		(Some(_), None) => return Err(CosignError::OutOfBounds(format!(
+			"asset {} is supervised: its locks are htlc-4, naming both the payee's and the payer's landing programs", asset))),
+		(Some(sup), Some(ll)) => {
+			let allowance = ll.check(*asset, value).map_err(|e| CosignError::OutOfBounds(e.to_string()))?;
+			if !recorded && allowance != sup.landing_allowance {
+				return Err(CosignError::OutOfBounds(format!(
+					"an htlc-4 leaf of asset {} carries the published allowance, {}, not {}",
+					asset, sup.landing_allowance, allowance)));
+			}
+		},
+		(None, None) => {},
 	}
 	let lock = leaf.policy(params.operator, params.chain).lock_policy().expect("a lock");
 	lock.check_purchase().map_err(|e| refuse(e.to_string()))?;
@@ -164,5 +190,91 @@ pub fn ending(spend: LockSpend) -> (LockState, Option<[u8; 32]>) {
 	match spend {
 		LockSpend::Claim { preimage } => (LockState::Claimed, Some(preimage)),
 		LockSpend::Refund => (LockState::Refunded, None),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::params::{AssetParams, Assets, Supervised};
+	use crate::rates::Rates;
+	use arca_covenant::{Chain, LockLanding, LockTerms, RelativeTime};
+	use elements::hashes::Hash;
+	use elements::secp256k1_zkp::{Keypair, Secp256k1};
+
+	#[test]
+	fn check_output_enforces_htlc4_on_supervised_and_htlc2_on_unsupervised() {
+		let secp = Secp256k1::new();
+		let key = |s: u8| Keypair::from_seckey_slice(&secp, &[s; 32]).unwrap().x_only_public_key().0;
+		let x = elements::AssetId::from_byte_array([1; 32]);
+		let z = elements::AssetId::from_byte_array([2; 32]);
+		let assets = Assets::new(
+			vec![
+				(x, AssetParams { min_leaf: 1_000, ..Default::default() }),
+				(z, AssetParams { min_leaf: 1_000, supervised: Some(Supervised { landing_allowance: 500 }), ..Default::default() }),
+			],
+			None,
+		);
+		let params = Params {
+			chain: Chain::new(elements::BlockHash::from_byte_array([7; 32])),
+			operator: key(1),
+			min_exit_delay: RelativeTime::from_units(1).unwrap(),
+			max_exit_delay: RelativeTime::from_units(500).unwrap(),
+			assets,
+			rates: Rates::default(),
+			depth_limit: 24,
+			refund_delay: RelativeTime::from_units(144).unwrap(),
+			offboard_reclaim_delay: RelativeTime::from_units(288).unwrap(),
+			max_margin_multiple: 4,
+			order_margin_seconds: 21_600,
+			order_block_seconds: 60,
+			fill_forfeit_window_seconds: 600,
+			round_interval_seconds: 0,
+			channel_window: RelativeTime::from_units(288).unwrap(),
+			watchtowers: vec![],
+			no_sweep: false,
+			collect_after_seconds: 28 * 86_400,
+			checkpoint_exit: true,
+			landing_2_only: false,
+		};
+		let exit_delay = RelativeTime::from_units(10).unwrap();
+		let refund_delay = RelativeTime::from_units(10 + arca_covenant::REFUND_DELAY_MARGIN_UNITS).unwrap();
+		let terms = LockTerms {
+			payment_hash: [9; 32],
+			timeout: MedianTime::from_consensus(1_800_000_000).unwrap(),
+			refunder: key(3),
+			refund_delay,
+		};
+		let htlc2 = NewLeaf {
+			owner: key(2),
+			owner_nonce: [11; 32],
+			creator_nonce: [12; 32],
+			exit_delay,
+			htlc: None,
+			landing: None,
+			v2: false,
+			lock: Some(terms),
+			lock_landing: None,
+		};
+		let htlc4_ok = NewLeaf {
+			lock_landing: Some(LockLanding { payer_program: [0xaa; 20], payee_program: [0xbb; 20], asset: z, min_value: 10_000 - 500 }),
+			..htlc2
+		};
+		let htlc4_wrong_allowance = NewLeaf {
+			lock_landing: Some(LockLanding { payer_program: [0xaa; 20], payee_program: [0xbb; 20], asset: z, min_value: 10_000 - 499 }),
+			..htlc2
+		};
+
+		// Unsupervised X accepts htlc-2 and refuses htlc-4.
+		check_output(&params, &htlc2, 10_000, &x).expect("htlc-2 on unsupervised X");
+		assert!(matches!(check_output(&params, &htlc4_ok, 10_000, &x), Err(CosignError::OutOfBounds(_))));
+
+		// Supervised Z accepts htlc-4 with published allowance, refuses htlc-2, wrong allowance, and landing + lock_landing mix.
+		check_output(&params, &htlc4_ok, 10_000, &z).expect("htlc-4 on supervised Z");
+		assert!(matches!(check_output(&params, &htlc2, 10_000, &z), Err(CosignError::OutOfBounds(_))));
+		assert!(matches!(check_output(&params, &htlc4_wrong_allowance, 10_000, &z), Err(CosignError::OutOfBounds(_))));
+		let mut mixed = htlc4_ok;
+		mixed.landing = Some(arca_covenant::Landing { program: [0xbb; 20], allowance: 500, own_index: true }.terms(z, 10_000).unwrap());
+		assert!(matches!(check_output(&params, &mixed, 10_000, &z), Err(CosignError::Lock(_))));
 	}
 }

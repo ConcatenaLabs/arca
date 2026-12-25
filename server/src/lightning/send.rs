@@ -306,8 +306,9 @@ impl Sends {
 		// A coin whose holder is frozen is refused before anything else
 		// about the payment.
 		if !cosigned {
-			let given: Vec<arca_covenant::LeafId> = req.transfer.inputs.iter().map(|i| i.leaf_id).collect();
-			self.cosigner.gate(&given).await?;
+			let given: Vec<(arca_covenant::LeafId, Option<arca_covenant::LockSpend>)> =
+				req.transfer.inputs.iter().map(|i| (i.leaf_id, i.lock)).collect();
+			self.cosigner.gate_inputs(&given).await?;
 		}
 		if terms.direction != HtlcDirection::Send {
 			return Err(SendError::Htlc("the htlc-1 leaf of a payment out of the tree is one the operator claims (direction send)".into()));

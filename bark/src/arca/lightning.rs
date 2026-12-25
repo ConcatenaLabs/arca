@@ -309,10 +309,14 @@ impl Wallet {
 		let terms = HtlcTerms { direction: HtlcDirection::Send, payment_hash: p.inv.payment_hash,
 			timeout: MedianTime::from_consensus(at).map_err(|e| Error::Refused(e.to_string()))?, operator_delay: p.operator_delay };
 		let exit_delay = self.exit_delay().max(p.owner_delay);
-		let leaf = NewLeaf { lock_landing: None, lock: None, v2: false, owner, owner_nonce: nonce, creator_nonce: random32(), exit_delay, htlc: Some(terms), landing: None };
+		let landing = p.landing_rule.map(|l| arca_covenant::Landing { own_index: true, ..l }.terms(p.asset, p.value + p.fee))
+			.transpose().map_err(|e| Error::Refused(e.to_string()))?;
+		let leaf = NewLeaf { lock_landing: None, lock: None, v2: false, owner, owner_nonce: nonce, creator_nonce: random32(), exit_delay, htlc: Some(terms), landing };
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let htlc = Out { payer_mailbox: None, asset: p.asset, value: p.value + p.fee, leaf, mailbox, until: None };
-		let min = Self::min_leaf(&p.info, p.asset)?;
+		let base_min = Self::min_leaf(&p.info, p.asset)?;
+		self.check_send_return_room(&p.info, p.asset, p.value + p.fee, &leaf, base_min, p.landing_rule)?;
+		let min = base_min.max(p.landing_rule.map_or(0, |l| l.allowance.saturating_add(1)));
 		let htlc_out = ExplicitOutputOf::explicit_of(&htlc, self);
 		let bound = max_fee_ppm.unwrap_or(super::DEFAULT_MAX_FEE_PPM);
 		let outlive = super::pay::lock_outlives(at, exit_delay);
@@ -382,11 +386,15 @@ impl Wallet {
 		let owner = self.keys.leaf_xonly(&nonce)?;
 		let terms = HtlcTerms { direction: HtlcDirection::Send, payment_hash: inv.payment_hash, timeout, operator_delay };
 		let exit_delay = self.exit_delay().max(owner_delay);
-		let leaf = NewLeaf { lock_landing: None, lock: None, v2: false, owner, owner_nonce: nonce, creator_nonce: random32(), exit_delay, htlc: Some(terms), landing: None };
+		let landing = p.landing_rule.map(|l| arca_covenant::Landing { own_index: true, ..l }.terms(asset, value + fee))
+			.transpose().map_err(|e| Error::Refused(e.to_string()))?;
+		let leaf = NewLeaf { lock_landing: None, lock: None, v2: false, owner, owner_nonce: nonce, creator_nonce: random32(), exit_delay, htlc: Some(terms), landing };
 		terms.check(exit_delay).map_err(|e| Error::Refused(e.to_string()))?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let htlc = Out { payer_mailbox: None, asset, value: value + fee, leaf, mailbox, until: None };
-		let min = Self::min_leaf(info, asset)?;
+		let base_min = Self::min_leaf(info, asset)?;
+		self.check_send_return_room(info, asset, value + fee, &leaf, base_min, p.landing_rule)?;
+		let min = base_min.max(p.landing_rule.map_or(0, |l| l.allowance.saturating_add(1)));
 		let htlc_out = ExplicitOutputOf::explicit_of(&htlc, self);
 		// Every coin taken outlives the lock: its timeout, the leaf's exit
 		// delay and the unroll, the figure the quote counted.
@@ -429,7 +437,7 @@ impl Wallet {
 		let hash = hash.clone();
 		let mut outs = vec![htlc];
 		if change > 0 {
-			let leaf = self.own_leaf_for("change")?;
+			let leaf = self.own_leaf_of("change", info, asset, change)?;
 			outs.push(Out { payer_mailbox: None, asset, value: change, leaf, mailbox, until: None });
 		}
 		self.set_send(&hash, json!({"invoice": invoice, "asset": asset.to_string(), "amount": value.to_string(), "fee": fee.to_string(),
@@ -455,6 +463,69 @@ impl Wallet {
 			"change": if change > 0 { json!(change.to_string()) } else { Value::Null },
 			"transfer": answer,
 		}))
+	}
+
+	/// Verifies before signing or quoting an outgoing Lightning payment that,
+	/// should the payment fail, a cooperative `take_back` of its HTLC leaf
+	/// leaves at least `min_leaf` and satisfies any supervised landing
+	/// allowance after checkpoint and reassignment margins.
+	fn check_send_return_room(
+		&self,
+		info: &Value,
+		asset: AssetId,
+		htlc_value: u64,
+		htlc_leaf: &NewLeaf,
+		min_leaf: u64,
+		rule: Option<arca_covenant::Landing>,
+	) -> Result<(), Error> {
+		let timeout = htlc_leaf.htlc.map_or_else(
+			|| MedianTime::from_consensus(1_900_000_000).expect("valid median time"),
+			|t| t.timeout,
+		);
+		let coin = ValidCoin {
+			id: LeafId([0; 32]),
+			leaf: htlc_leaf.policy(self.operator, self.genesis),
+			asset,
+			value: htlc_value,
+			sweep: None,
+			expiry: timeout,
+			hops: 1,
+			origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 },
+		};
+		let m = self.margins(info, asset)?;
+		let cp = self.checkpoint_margin_of(&coin, &m)?;
+		let probe_leaf = NewLeaf {
+			lock_landing: None,
+			lock: None,
+			owner: self.operator,
+			owner_nonce: [0; 32],
+			creator_nonce: [0; 32],
+			exit_delay: self.exit_delay(),
+			htlc: None,
+			landing: rule.map(|l| arca_covenant::LandingTerms {
+				program: l.program,
+				asset,
+				min_value: 1,
+				own_index: true,
+			}),
+			v2: rule.is_none() && self.asks_vtxo2(),
+		};
+		let probe_val = rule.map_or(1, |l| l.allowance.saturating_add(1));
+		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
+		let probe = Out { payer_mailbox: None, asset, value: probe_val, leaf: probe_leaf, mailbox, until: None };
+		let re = self.reassignment_margin_of(&coin, &probe, &m)?;
+		let checked = self.reclaim_margins_within_bound(&coin, cp, re, &probe)?;
+		let final_val = checked.value();
+		if final_val < min_leaf {
+			return Err(Error::Refused(format!(
+				"if this payment failed, taking its leaf of {} back after margins of {} would leave {}, below the operator's smallest leaf in asset {}, {}",
+				htlc_value, cp.saturating_add(re), final_val, asset, min_leaf,
+			)));
+		}
+		if let Some(l) = rule {
+			arca_covenant::Landing { own_index: true, ..l }.terms(asset, final_val).map_err(|e| Error::Refused(e.to_string()))?;
+		}
+		Ok(())
 	}
 
 	/// What the wallet reads of an invoice before paying it, and the terms
@@ -500,8 +571,16 @@ impl Wallet {
 		let leg = info["assets"].as_array().into_iter().flatten().find(|a| a["asset"].as_str() == Some(&asset.to_string()))
 			.map(|a| a["lightning"].clone())
 			.ok_or_else(|| Error::Refused(format!("the operator does not serve asset {}; nothing is signed", asset)))?;
-		if self.landing_rule(&info, asset)?.is_some() {
-			return Err(Self::supervised_refusal(asset, "no Lightning payment carries it"));
+		let landing_rule = self.landing_rule(&info, asset)?;
+		if let Some(rule) = landing_rule {
+			if !super::wallet::makes_htlc_3(&info) {
+				return Err(Self::supervised_refusal(asset, "this operator does not serve htlc-3 Lightning payments in it"));
+			}
+			let (frozen, paused) = self.landing_frozen(asset, &rule.program)?;
+			if frozen || paused {
+				return Err(Error::Refused(format!("this wallet's landing key for supervised asset {} is {}: the operator co-signs no \
+					Lightning payment from it; nothing is signed", asset, if paused { "paused by the issuer" } else { "frozen by the issuer" })));
+			}
 		}
 		if leg.is_null() {
 			return Err(Error::Refused(format!("the operator runs no Lightning node in asset {}; nothing is signed", asset)));
@@ -528,7 +607,7 @@ impl Wallet {
 		let owner_delay = send_owner_delay(units("owner_delay_units")?, self.exit_delay().max(Self::delay(self.cfg.max_exit_delay_units)))?;
 		let timeout_seconds = send_timeout_seconds(send)?;
 		let now = self.now()?.to_consensus_u32();
-		Ok(PayChecks { inv, asset, value, fee, hash, info, operator_delay, owner_delay, timeout_seconds, now })
+		Ok(PayChecks { inv, asset, value, fee, hash, info, operator_delay, owner_delay, timeout_seconds, now, landing_rule })
 	}
 
 	/// What the server answered of a payment (`lightning_send`, or its status
@@ -675,12 +754,8 @@ impl Wallet {
 		let asset = coin.asset;
 		let m = self.margins(&info, asset)?;
 		let cp = self.checkpoint_margin_of(&coin, &m)?;
-		let own = self.own_leaf_for("returned")?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
-		let probe = Out { payer_mailbox: None, asset, value: 1, leaf: own, mailbox, until: None };
-		let re = self.reassignment_margin_of(&coin, &probe, &m)?;
-		let checked = self.reclaim_margins_within_bound(&coin, cp, re, &probe)?;
-		let back = Out { value: checked.value(), ..probe };
+		let (back, checked) = self.own_ending_out("returned", &info, &coin, &m, cp, mailbox)?;
 		let input = In { lock: None, row, checkpoint_value: coin.value - cp, coin };
 		let answer = self.transfer_back_checked(&[input], &[back], checked)?;
 		let mut r = rec;
@@ -819,8 +894,9 @@ impl Wallet {
 			},
 			None => arca_covenant::script::sha256(&self.receive_preimage(&nonce)?),
 		};
+		let rule = self.landing_rule(&info, asset)?.map(|r| arca_covenant::Landing { own_index: true, ..r });
 		let digest = super::client::lightning_receive_digest(&self.genesis, &self.operator, &asset, amount, &hash, &owner, &nonce,
-			exit_delay.units());
+			exit_delay.units(), rule.as_ref().map(|r| &r.program));
 		// The leaf is bound to the wallet's mailbox key when it is made, so a
 		// restore from the mnemonic finds it before it is claimed.
 		let (mailbox, mailbox_proof) = self.binding(&key)?;
@@ -829,12 +905,21 @@ impl Wallet {
 			"owner_nonce": hex(&nonce), "exit_delay_units": exit_delay.units(),
 			"owner_sig": hex(super::wallet::sign(&key, &digest).as_ref()), "mailbox": mailbox, "mailbox_proof": mailbox_proof,
 		});
+		if rule.is_some() || super::wallet::makes_htlc_3(&info) {
+			body["record_formats"] = json!(arca_covenant::RECORD_FORMATS);
+		}
+		if let Some(r) = &rule {
+			body["landing"] = json!(hex(&r.program));
+		}
 		if let Some(d) = description {
 			body["description"] = json!(d);
 		}
 		let hash_hex = hex(&hash);
 		let mut rec = json!({"state": "requested", "request": body, "asset": asset.to_string(), "amount": amount.to_string(),
 			"nonce": hex(&nonce), "max_fee_ppm": bound, "window": recv["window_seconds"].as_u64().unwrap_or(DEFAULT_WINDOW)});
+		if let Some(r) = &rule {
+			rec["landing"] = arca_covenant::record_json::landing_json(r);
+		}
 		if given {
 			rec["hash_given"] = json!(true);
 		}
@@ -879,19 +964,22 @@ impl Wallet {
 			.ok_or_else(|| Error::Refused("the operator publishes no delay for a payment received over Lightning".into()))?;
 		let timeout = MedianTime::from_consensus(self.now()?.to_consensus_u32().saturating_add(7 * 86_400))
 			.map_err(|e| Error::Refused(e.to_string()))?;
-		let probe_leaf = |htlc: Option<HtlcTerms>| -> Result<NewLeaf, Error> {
+		let rule = self.landing_rule(info, asset)?.map(|r| arca_covenant::Landing { own_index: true, ..r });
+		let probe_leaf = |htlc: Option<HtlcTerms>, probe_val: u64| -> Result<NewLeaf, Error> {
 			let nonce = self.keys.owner_nonce()?;
+			let landing = rule.map(|r| r.terms(asset, probe_val)).transpose().map_err(|e| Error::Refused(e.to_string()))?;
 			Ok(NewLeaf { lock_landing: None, lock: None, v2: false, owner: self.keys.leaf_xonly(&nonce)?, owner_nonce: nonce, creator_nonce: random32(), exit_delay: self.exit_delay(),
-				htlc, landing: None })
+				htlc, landing })
 		};
 		let terms = HtlcTerms { direction: HtlcDirection::Receive, payment_hash: [0; 32], timeout, operator_delay: units };
-		let leaf = probe_leaf(Some(terms))?.policy(self.operator, self.genesis);
+		let leaf = probe_leaf(Some(terms), value)?.policy(self.operator, self.genesis);
 		let sweep = Some(Sweep { token: asset, r_program: [0; 32], operator: self.operator, notice: None, burn: false });
 		let coin = ValidCoin { id: LeafId([0; 32]), leaf, asset, value, sweep, expiry: timeout, hops: 0,
 			origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 } };
 		let m = self.margins(info, asset)?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
-		let own = Out { payer_mailbox: None, asset, value: 1, leaf: probe_leaf(None)?, mailbox, until: None };
+		let own_val = rule.map_or(1, |r| r.allowance.saturating_add(1));
+		let own = Out { payer_mailbox: None, asset, value: own_val, leaf: probe_leaf(None, own_val)?, mailbox, until: None };
 		let cp = self.checkpoint_margin_of(&coin, &m)?;
 		let re = self.reassignment_margin_of(&coin, &own, &m)?;
 		self.reclaim_margins_within_bound(&coin, cp, re, &own)?;
@@ -909,8 +997,16 @@ impl Wallet {
 		let leg = info["assets"].as_array().into_iter().flatten().find(|a| a["asset"].as_str() == Some(&asset.to_string()))
 			.map(|a| a["lightning"].clone())
 			.ok_or_else(|| Error::Refused(format!("the operator does not serve asset {}", asset)))?;
-		if self.landing_rule(&info, asset)?.is_some() {
-			return Err(Self::supervised_refusal(asset, "no Lightning payment carries it"));
+		let landing_rule = self.landing_rule(&info, asset)?;
+		if let Some(rule) = landing_rule {
+			if !super::wallet::makes_htlc_3(&info) {
+				return Err(Self::supervised_refusal(asset, "this operator does not serve htlc-3 Lightning receives in it"));
+			}
+			let (frozen, paused) = self.landing_frozen(asset, &rule.program)?;
+			if frozen || paused {
+				return Err(Error::Refused(format!("this wallet's landing key for supervised asset {} is {}: the operator co-signs no \
+					Lightning receive into it", asset, if paused { "paused by the issuer" } else { "frozen by the issuer" })));
+			}
 		}
 		if leg.is_null() {
 			return Err(Error::Refused(format!("the operator runs no Lightning node in asset {}", asset)));
@@ -943,7 +1039,16 @@ impl Wallet {
 			return Err(Error::Refused(format!("the leaf would hold {} (the {} asked, less the fee of {}), below the operator's smallest \
 				leaf {}", value, amount, fee, min)));
 		}
+		if let Some(rule) = landing_rule {
+			arca_covenant::Landing { own_index: true, ..rule }.terms(asset, value).map_err(|e| Error::Refused(e.to_string()))?;
+		}
 		let claim = self.claim_margins(&info, asset, value)?;
+		let claimed = value.checked_sub(claim).filter(|v| *v >= min)
+			.ok_or_else(|| Error::Refused(format!("after its claim margins of {}, the leaf's {} would leave less than the operator's \
+				smallest leaf {}", claim, value, min)))?;
+		if let Some(rule) = landing_rule {
+			arca_covenant::Landing { own_index: true, ..rule }.terms(asset, claimed).map_err(|e| Error::Refused(e.to_string()))?;
+		}
 		Ok((info, fee, value, bound, claim))
 	}
 
@@ -989,11 +1094,36 @@ impl Wallet {
 	/// did not make, the one it was handed; refused while it has none.
 	pub(crate) fn received_preimage(&self, hash: &[u8; 32], nonce: &[u8; 32]) -> Result<[u8; 32], Error> {
 		let h = hex(hash);
-		if let Some(rec) = self.receives()?.get(&h).filter(|r| r["hash_given"] == true) {
-			return self.preimage_for(&h, rec)?.ok_or_else(|| Error::Refused(format!("the leaf received under hash {} is claimed only with \
-				its preimage, which the wallet does not hold yet", h)));
+		if let Some(mut rec) = self.receives()?.get(&h).filter(|r| r["hash_given"] == true).cloned() {
+			if let Some(p) = self.preimage_for(&h, &rec)? {
+				return Ok(p);
+			}
+			if let Ok(st) = self.server.post("lightning_receive_status", &json!({"payment_hash": h})) {
+				let _ = self.take_served_preimage(&h, &mut rec, &st);
+				if let Some(p) = self.preimage_for(&h, &rec)? {
+					return Ok(p);
+				}
+			}
+			return Err(Error::Refused(format!("the leaf received under hash {} is claimed only with its preimage, which the wallet does \
+				not hold yet", h)));
 		}
-		self.receive_preimage(nonce)
+		let derived = self.receive_preimage(nonce)?;
+		if arca_covenant::script::sha256(&derived) == *hash {
+			return Ok(derived);
+		}
+		// Externally supplied hash whose `receives` record has not been restored
+		// yet: try fetching the preimage from the operator's receive status, and
+		// never return a derived preimage that does not open `hash`.
+		if let Ok(st) = self.server.post("lightning_receive_status", &json!({"payment_hash": h})) {
+			if let Some(p_str) = st["preimage"].as_str() {
+				if let Ok(bytes) = super::chain::unhex32(p_str) {
+					if arca_covenant::script::sha256(&bytes) == *hash {
+						return Ok(bytes);
+					}
+				}
+			}
+		}
+		Err(Error::Refused(format!("the leaf received under hash {} is claimed only with its preimage, which the wallet does not hold yet", h)))
 	}
 
 	/// The leaves received under a hash the wallet did not make whose
@@ -1049,8 +1179,31 @@ impl Wallet {
 				payment: false }));
 		}
 		let coin = a.valid;
-		let t = coin.leaf.htlc.ok_or_else(|| Error::Refused("the received leaf is no htlc-1 leaf".into()))?;
+		let t = coin.leaf.htlc.ok_or_else(|| Error::Refused("the received leaf is no htlc-1 or htlc-3 leaf".into()))?;
 		let info = self.server_info()?;
+		match (self.landing_rule(&info, coin.asset)?, coin.leaf.landing) {
+			(Some(own), Some(l)) => {
+				if coin.leaf.template() != arca_covenant::Template::Htlc3 || !l.own_index || l.program != own.program {
+					return Err(Error::Refused("the received leaf of a supervised asset is not an htlc-3 leaf landing at this wallet's landing key".into()));
+				}
+				let (frozen, paused) = self.landing_frozen(coin.asset, &own.program)?;
+				if frozen || paused {
+					return Err(Error::Refused(format!("this wallet's landing key for supervised asset {} is {}: nothing is to be handed over \
+						for the received leaf", coin.asset, if paused { "paused by the issuer" } else { "frozen by the issuer" })));
+				}
+			},
+			(Some(_), None) => {
+				return Err(Error::Refused("the received leaf of a supervised asset is htlc-1 rather than htlc-3: nothing is to be handed over for it".into()));
+			},
+			(None, Some(_)) => {
+				return Err(Error::Refused("the received leaf carries htlc-3 landing terms, and this wallet's node does not list the asset as supervised: nothing is to be handed over for it".into()));
+			},
+			(None, None) => {
+				if coin.leaf.template() != arca_covenant::Template::Htlc1 {
+					return Err(Error::Refused("the received leaf of an unsupervised asset is not an htlc-1 leaf".into()));
+				}
+			},
+		}
 		// The leaf's value is what the operator answered the receive with,
 		// which the wallet checked against its fee bound then.
 		let value = amount(&r["value"], "the receive's value")?;
@@ -1139,6 +1292,56 @@ impl Wallet {
 		self.server.post("lightning_preimage", &json!({"payment_hash": hash, "preimage": hex(preimage)}))
 	}
 
+	/// Validates and normalizes the supervised `landing` JSON for a Lightning
+	/// receive of `net_value` in `asset`, preferring the persisted terms
+	/// served by the operator (`served["landing"]` or
+	/// `served["landing_allowance"]`) over `fallback` so an operator allowance
+	/// reload while the invoice is open never breaks issuance or restore.
+	pub(crate) fn checked_receive_landing(
+		&self,
+		served: &Value,
+		asset: AssetId,
+		net_value: u64,
+		fallback: Option<arca_covenant::Landing>,
+	) -> Result<Option<Value>, Error> {
+		let is_supervised = self.chain.supervised_assets()?.contains(&asset);
+		if let Some(lj) = served.get("landing").filter(|v| !v.is_null()) {
+			if !is_supervised {
+				return Err(Error::Refused(format!("the operator serves supervised landing terms for unsupervised asset {}", asset)));
+			}
+			let prog_hex = lj["program"].as_str().ok_or_else(|| Error::Parse("receive landing.program".into()))?;
+			let raw = super::chain::unhex(prog_hex)?;
+			let program: [u8; 20] = raw.try_into().map_err(|_| Error::Parse("receive landing.program must be 20 bytes".into()))?;
+			let own_program = self.keys.landing_program()?;
+			if program != own_program {
+				return Err(Error::Refused("the operator serves a receive landing program that does not belong to this wallet".into()));
+			}
+			let allowance = amount_of(&lj["allowance"])?;
+			let rule = arca_covenant::Landing { program, allowance, own_index: true };
+			rule.terms(asset, net_value).map_err(|e| Error::Refused(e.to_string()))?;
+			return Ok(Some(arca_covenant::record_json::landing_json(&rule)));
+		}
+		if let Some(aj) = served.get("landing_allowance").filter(|v| !v.is_null()) {
+			if !is_supervised {
+				return Err(Error::Refused(format!("the operator serves a landing allowance for unsupervised asset {}", asset)));
+			}
+			let allowance = amount_of(aj)?;
+			let program = self.keys.landing_program()?;
+			let rule = arca_covenant::Landing { program, allowance, own_index: true };
+			rule.terms(asset, net_value).map_err(|e| Error::Refused(e.to_string()))?;
+			return Ok(Some(arca_covenant::record_json::landing_json(&rule)));
+		}
+		if let Some(r) = fallback {
+			let rule = arca_covenant::Landing { own_index: true, ..r };
+			rule.terms(asset, net_value).map_err(|e| Error::Refused(e.to_string()))?;
+			return Ok(Some(arca_covenant::record_json::landing_json(&rule)));
+		}
+		if is_supervised {
+			return Err(Error::Refused(format!("the operator serves no supervised landing terms for asset {}", asset)));
+		}
+		Ok(None)
+	}
+
 	/// The operator's answer to a request to receive, checked against what
 	/// the wallet asked: the hash, asset and amount, a fee within the
 	/// wallet's bound, and an invoice for exactly that, on the operator's
@@ -1159,6 +1362,19 @@ impl Wallet {
 		let inv = parse_invoice(&invoice)?;
 		if hex(&inv.payment_hash) != hash || inv.asset != Some(asset) || inv.amount_msat != Some(amount * 1000) {
 			return Err(Error::Refused("the operator's invoice is not for the payment the wallet asked for".into()));
+		}
+		let stored_fallback = rec.get("landing").filter(|l| !l.is_null()).and_then(|lj| {
+			let program: [u8; 20] = super::chain::unhex(lj["program"].as_str()?).ok()?.try_into().ok()?;
+			let allowance = amount_of(&lj["allowance"]).ok()?;
+			Some(arca_covenant::Landing { program, allowance, own_index: true })
+		});
+		if r.get("landing").is_some_and(|v| !v.is_null())
+			|| r.get("landing_allowance").is_some_and(|v| !v.is_null())
+			|| stored_fallback.is_some()
+		{
+			if let Some(lj) = self.checked_receive_landing(r, asset, amount - fee, stored_fallback)? {
+				rec["landing"] = lj;
+			}
 		}
 		rec["state"] = json!("waiting");
 		rec["invoice"] = json!(invoice);
@@ -1216,7 +1432,27 @@ impl Wallet {
 				}
 				if self.store.participation_state(&pid)?.is_none() {
 					// No coin given up; one leaf wanted, the wallet's.
-					let wanted = json!([{"nonce": rec["nonce"], "asset": rec["asset"], "value": rec["value"]}]);
+					let mut w = json!({"nonce": rec["nonce"], "asset": rec["asset"], "value": rec["value"]});
+					let landing_json = match rec.get("landing").filter(|l| !l.is_null()).cloned() {
+						Some(l) => Some(l),
+						None => match rec["asset"].as_str().and_then(|a| AssetId::from_str(a).ok()) {
+							Some(a) => {
+								let net_val = amount_of(&rec["value"]).unwrap_or(1);
+								let fallback = self.server_info().and_then(|info| self.landing_rule(&info, a))?;
+								let lj = self.checked_receive_landing(&st, a, net_val, fallback)?;
+								if let Some(ref l) = lj {
+									rec["landing"] = l.clone();
+								}
+								lj
+							},
+							None => None,
+						},
+					};
+					if let Some(l) = landing_json {
+						w["template"] = json!(arca_covenant::HTLC_3);
+						w["landing"] = l;
+					}
+					let wanted = json!([w]);
 					self.store.atomically(|s| {
 						s.put_participation(pid, "{}", "[]", &wanted.to_string())?;
 						s.set_participation(pid, "pending", None, None)
@@ -1330,7 +1566,7 @@ impl Wallet {
 		let (_, a) = self.held_followed(&row)?;
 		let all_final = a.all_final();
 		let coin = a.valid;
-		let t = coin.leaf.htlc.ok_or_else(|| Error::Refused("the leaf is no htlc-1 leaf".into()))?;
+		let t = coin.leaf.htlc.ok_or_else(|| Error::Refused("the leaf is no htlc-1 or htlc-3 leaf".into()))?;
 		let hash_bytes = super::chain::unhex32(hash)?;
 		if t.direction != HtlcDirection::Receive || t.payment_hash != hash_bytes {
 			return Err(Error::Refused("the leaf is not one received under the payment's hash".into()));
@@ -1417,14 +1653,49 @@ impl Wallet {
 		if arca_covenant::script::sha256(&preimage) != hash_bytes {
 			return Err(Error::Store("the preimage does not open the hash".into()));
 		}
+		// Validate supervised `htlc-3` landing terms and ensure the holder's
+		// landing program is neither frozen nor paused BEFORE persisting
+		// `state = "claiming"` / `handed_over_at` or posting the secret preimage.
+		let persist_given_home = |s: &Self, mut r: Value| -> Result<(), Error> {
+			if given && (r["home_at"].is_null() || r["margin"].is_null()) {
+				r["home_at"] = json!(home_at);
+				r["margin"] = json!(margin);
+				s.set_receive(hash, r)?;
+			}
+			Ok(())
+		};
+		match (self.landing_rule(&info, coin.asset)?, coin.leaf.landing) {
+			(Some(own), Some(l)) => {
+				if coin.leaf.template() != arca_covenant::Template::Htlc3 || !l.own_index || l.program != own.program {
+					return Err(Error::Refused("the received leaf of a supervised asset is not an htlc-3 leaf landing at this wallet's landing key".into()));
+				}
+				let (frozen, paused) = self.landing_frozen(coin.asset, &own.program)?;
+				if frozen || paused {
+					persist_given_home(self, rec)?;
+					return Err(Error::Refused(format!(
+						"this wallet's landing key for supervised asset {} is {}: the operator co-signs no claim of the received leaf",
+						coin.asset, if paused { "paused by the issuer" } else { "frozen by the issuer" },
+					)));
+				}
+			},
+			(Some(_), None) => {
+				return Err(Error::Refused("the received leaf of a supervised asset is htlc-1 rather than htlc-3".into()));
+			},
+			(None, Some(_)) => {
+				persist_given_home(self, rec)?;
+				return Err(Error::Refused("the received leaf carries htlc-3 landing terms, and this wallet's node does not list the asset as supervised".into()));
+			},
+			(None, None) => {
+				if coin.leaf.template() != arca_covenant::Template::Htlc1 {
+					return Err(Error::Refused("the received leaf of an unsupervised asset is not an htlc-1 leaf".into()));
+				}
+			},
+		}
 		let asset = coin.asset;
 		let m = self.margins(&info, asset)?;
 		let cp = self.checkpoint_margin_of(&coin, &m)?;
-		let own = self.own_leaf_for("received")?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
-		let probe = Out { payer_mailbox: None, asset, value: 1, leaf: own, mailbox, until: None };
-		let re = self.reassignment_margin_of(&coin, &probe, &m)?;
-		let checked = match self.reclaim_margins_within_bound(&coin, cp, re, &probe) {
+		let (back, checked) = match self.own_ending_out("received", &info, &coin, &m, cp, mailbox) {
 			Ok(v) => v,
 			Err(e) => {
 				// For an externally supplied hash whose preimage is already in
@@ -1440,7 +1711,6 @@ impl Wallet {
 				return Err(e);
 			},
 		};
-		let back = Out { value: checked.value(), ..probe };
 		let input = In { lock: None, row, checkpoint_value: coin.value - cp, coin };
 		// From here the preimage may be out: the payment is never failed,
 		// and the leaf comes home by its claim at its home date unless the
@@ -1675,6 +1945,7 @@ struct PayChecks {
 	owner_delay: RelativeTime,
 	timeout_seconds: u32,
 	now: u32,
+	landing_rule: Option<arca_covenant::Landing>,
 }
 
 impl PayChecks {
@@ -1919,5 +2190,262 @@ mod test {
 		bad.replace_range(30..31, if &s[30..31] == "q" { "p" } else { "q" });
 		assert!(parse_invoice(&bad).is_err());
 		assert!(parse_invoice("lnbc1").is_err());
+	}
+
+	#[test]
+	fn claim_received_refuses_when_landing_frozen_without_leaking_preimage() {
+		use std::io::{Read, Write};
+		use std::sync::{Arc, Mutex};
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use arca_covenant::{Chain, ClockSchedule, HtlcDirection, HtlcTerms, Landing, MedianTime, RelativeTime, Template};
+
+		let _serial = super::super::chain::gap_serial();
+		let secp = elements::secp256k1_zkp::Secp256k1::new();
+		let op_kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+		let op_xonly = op_kp.x_only_public_key().0;
+		let z = AssetId::from_slice(&[0x5b; 32]).unwrap();
+		let z_str = z.to_string();
+		let genesis = elements::BlockHash::all_zeros();
+		let chain = Chain::new(genesis);
+
+		let is_frozen = Arc::new(Mutex::new(true));
+		let node_now = Arc::new(Mutex::new(1_899_990_000u64));
+		let round_tx_holder: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+
+		let frz_cl = is_frozen.clone();
+		let now_cl = node_now.clone();
+		let rtx_cl = round_tx_holder.clone();
+		let z_node = z_str.clone();
+		let nl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let node_url = format!("http://{}/", nl.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let tip_hash = format!("{}01", "00".repeat(31));
+			for c in nl.incoming() {
+				let Ok(mut c) = c else { continue };
+				let mut got = vec![];
+				let mut buf = [0u8; 4096];
+				let mut body_start = 0usize;
+				loop {
+					let Ok(n) = c.read(&mut buf) else { break };
+					if n == 0 { break; }
+					got.extend_from_slice(&buf[..n]);
+					let text = String::from_utf8_lossy(&got).to_string();
+					if let Some(end) = text.find("\r\n\r\n") {
+						body_start = end + 4;
+						let len = text[..end].lines()
+							.find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+							.unwrap_or(0);
+						if got.len() >= body_start + len { break; }
+					}
+				}
+				let req: Value = serde_json::from_slice(&got[body_start..]).unwrap_or(Value::Null);
+				let frz = *frz_cl.lock().unwrap();
+				let mtp_now = *now_cl.lock().unwrap();
+				let rtx = rtx_cl.lock().unwrap().clone();
+				let answer = |call: &Value| {
+					let id = call["id"].clone();
+					let p0 = call["params"][0].as_str().unwrap_or("");
+					let res = match call["method"].as_str().unwrap_or("") {
+						"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": 100, "headers": 100,
+							"bestblockhash": tip_hash, "mediantime": mtp_now, "initialblockdownload": false}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getrawmempool" => json!([]),
+						"getsupervisedassets" => json!([{"asset": z_node}]),
+						"isassetfrozen" => json!({"frozen": frz, "paused": false}),
+						"getfeeexchangerates" => json!({z_node.clone(): 100_000_000u64}),
+						"getmempoolinfo" => json!({"minrelaytxfee": 0.00001, "mempoolminfee": 0.00001}),
+						"dumpassetlabels" => json!({}),
+						"gettxout" => Value::Null,
+						"scantxoutset" => json!({"success": true, "unspents": []}),
+						"getblockhash" => json!(tip_hash),
+						"getblockheader" => {
+							if call["params"].get(1) == Some(&json!(false)) {
+								json!("00000020f3618ae0c56f9a5ab4c159d69e139f9e70c73074294609b020041a3b74dc6c46ddaddc61d69d046efbbe8e990c42ddc121e6672fa7ec23cecc8ee0daad8be39b0183ec6a400d0300be6d02003cfa44d44b51f6006b0923d068b931ac204c1f303703dce70016f20a00000000235221020cde0a7aa5dbfeadfecfce3a125ad2973ab5e6d6da85a2fc3ebff21369904b52ac463044022034b82df0d37459d534ba489758a92c35062d7be40c6154601e8afd5901da6da502207433c92b91b8771767124a81c0a77d0017d1a4088fd001b1eba68fbd01f478694c608544a9782ca886fda71d6c80344df162aff5515373f714fe011c27f4f7e6f0f08d56eedf4ab956e6ecffa68c423478aa1634e59a17f7d890094224cb20e052287e39c6f5799bf2cecb9918bc7b75f78250c5db92fba96ed12043e947b5859c74010559")
+							} else {
+								json!({"hash": tip_hash, "height": 100, "confirmations": 20, "mediantime": mtp_now, "poscertified": true})
+							}
+						},
+						"getrawtransaction" => {
+							if let Some((ref tid, ref thex)) = rtx {
+								if p0 == tid {
+									if call["params"].get(1).and_then(|v| v.as_bool()) == Some(true) {
+										json!({"hex": thex, "confirmations": 20, "blockhash": tip_hash})
+									} else {
+										json!(thex)
+									}
+								} else {
+									return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such tx"}});
+								}
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such tx"}});
+							}
+						},
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+					};
+					json!({"id": id, "result": res, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		let claim_posts: Arc<Mutex<usize>> = Arc::new(Mutex::new(0));
+		let posts_cl = claim_posts.clone();
+		let z_srv = z_str.clone();
+		let op_hex = op_xonly.to_string();
+		let sl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let srv_url = format!("http://{}", sl.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for c in sl.incoming() {
+				let Ok(mut c) = c else { continue };
+				let mut got = vec![];
+				let mut buf = [0u8; 4096];
+				let mut body_start = 0usize;
+				loop {
+					let Ok(n) = c.read(&mut buf) else { break };
+					if n == 0 { break; }
+					got.extend_from_slice(&buf[..n]);
+					let text = String::from_utf8_lossy(&got).to_string();
+					if let Some(end) = text.find("\r\n\r\n") {
+						body_start = end + 4;
+						let len = text[..end].lines()
+							.find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+							.unwrap_or(0);
+						if got.len() >= body_start + len { break; }
+					}
+				}
+				let first = String::from_utf8_lossy(&got[..body_start]);
+				let path = first.split_whitespace().nth(1).unwrap_or("");
+				if path.starts_with("/v1/lightning_receive_claim") {
+					*posts_cl.lock().unwrap() += 1;
+				}
+				let body = if path.starts_with("/v1/witness") {
+					let req: Value = serde_json::from_slice(&got[body_start..]).unwrap_or(Value::Null);
+					let nonce = super::super::chain::unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let digest = super::super::client::record_end_digest(&Chain::new(genesis), 0, &[0; 32], &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_kp, &digest, &[1; 32]);
+					json!({"end": {"entry": 0, "hash": hex(&[0; 32]), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null}).to_string()
+				} else {
+					json!({
+						"genesis_hash": genesis.to_string(),
+						"operator": op_hex,
+						"templates": {"list": ["vtxo-1", "landing-1", "landing-2", "htlc-1", "htlc-2", "htlc-3", "htlc-4"]},
+						"fees": {"floors": [{"asset": z_srv, "per_kvb": "1000"}]},
+						"assets": [{
+							"asset": z_srv, "min_leaf": "1000",
+							"supervised": {"landing_allowance": "350", "landing_2_only": false},
+							"fees": {"lightning_ppm": 1000, "lightning_base": "10"},
+							"lightning": {"state": "up", "receives": true, "network": "sequentia-regtest"}
+						}],
+						"lightning": {
+							"send": {"operator_delay_units": 1, "owner_delay_units": 2, "timeout_seconds": 3600},
+							"receive": {"operator_delay_units": 1, "window_seconds": 600, "block_seconds": 60}
+						}
+					}).to_string()
+				};
+				let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(), body);
+			}
+		});
+
+		let mut w = super::super::tower::tests::tower_wallet(&node_url, genesis, op_xonly);
+		w.server = super::super::client::ServerClient::new(&srv_url).unwrap();
+		w.chain.set_anchor_floor(0);
+		let own_p = w.keys.landing_program().unwrap();
+		let exit_delay = w.exit_delay();
+		let op_delay = RelativeTime::from_units(1).unwrap();
+		let timeout = MedianTime::from_consensus(1_900_200_000).unwrap();
+
+		// Build a finalized 1-leaf `htlc-3` Receive batch for own-hash (`!given`):
+		let nonce1 = [0x91u8; 32];
+		let kp1 = w.keys.leaf(&nonce1).unwrap();
+		let owner1 = kp1.x_only_public_key().0;
+		let pre1 = w.receive_preimage(&nonce1).unwrap();
+		let hash1 = arca_covenant::script::sha256(&pre1);
+		let hash1_hex = hex(&hash1);
+		let u_pre1 = [0x81u8; 32];
+		let tparams = TreeParams {
+			asset: z, chain, schedule: ClockSchedule::never(op_xonly), burn: false,
+			delegated_reclaim: false, radix: 4, reserve: ReserveRule::Fixed { node: 500, entry: 500 }, min_leaf: 100,
+		};
+		let tree1 = Tree::build(tparams, &[LeafSpec {
+			template: Template::Htlc3, owner: owner1, value: 100_000,
+			owner_nonce: nonce1, operator_nonce: [0x11; 32], exit_delay,
+			unlock_hash: arca_covenant::script::sha256(&u_pre1),
+			htlc: Some(HtlcTerms { direction: HtlcDirection::Receive, payment_hash: hash1, timeout, operator_delay: op_delay }),
+			order: None,
+			landing: Some(Landing { program: own_p, allowance: 350, own_index: true }),
+			channel: None, claim: None,
+		}]).unwrap();
+		let round_tx = elements::Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![tree1.batch_output().txout(), elements::TxOut::new_fee(500, z)],
+		};
+		let round_raw = elements::encode::serialize(&round_tx);
+		let round_txid = round_tx.txid().to_string();
+		*round_tx_holder.lock().unwrap() = Some((round_txid.clone(), hex(&round_raw)));
+
+		let rec1 = tree1.record(0);
+		let policy = w.followed_policy(timeout.to_consensus_u32(), MedianTime::from_consensus(1_899_990_000).unwrap());
+		let valid1 = rec1.validate(&round_tx, &policy, &owner1, &nonce1).unwrap();
+		let auth_t = MedianTime::from_consensus(1_899_980_000).unwrap();
+		let auths1 = valid1.branch.nodes.iter()
+			.map(|n| (super::super::wallet::sign(&kp1, &n.unroll_authorisation(auth_t).digest), auth_t))
+			.collect();
+		let coin_rec1 = arca_covenant::CoinRecord::Leaf { record: rec1.clone(), preimage: u_pre1, auths: auths1 };
+		let lid1 = valid1.leaf_id.to_string();
+		w.store.put_tx(&round_txid, &round_raw, "round").unwrap();
+		w.store.put_nonce(&nonce1, &owner1.serialize(), "lightning-receive").unwrap();
+		w.store.use_nonce(&nonce1, &lid1).unwrap();
+		w.store.put_coin(&super::super::store::CoinRow {
+			leaf_id: lid1.clone(), owner_nonce: nonce1, kind: "batch".into(),
+			asset: z_str.clone(), value: 100_000, record: coin_rec1.to_bytes().unwrap(),
+			salt: rec1.salt(), state: "receiving".into(), note: String::new(),
+			expiry: timeout.to_consensus_u32(), bases: vec![round_txid.clone()], spent_by: None,
+		}).unwrap();
+
+		// 1. Own-hash (`!given`) while frozen: refuses BEFORE mutating `state` to `"claiming"` or setting
+		//    `handed_over_at`, posts ZERO `/v1/lightning_receive_claim` calls (secret preimage unrevealed!),
+		//    and advancing `now > home_at` still triggers pre-reveal fail-back (`state == "failed"`)!
+		w.set_receive(&hash1_hex, json!({
+			"state": "issuing", "nonce": hex(&nonce1), "asset": z_str, "value": "100000", "participation": "p1",
+		})).unwrap();
+		let err1 = w.claim_received(&hash1_hex).unwrap_err();
+		assert!(err1.to_string().contains("frozen by the issuer"), "{}", err1);
+		assert_eq!(*claim_posts.lock().unwrap(), 0, "secret preimage must never be posted while frozen");
+		let saved1 = w.receives().unwrap()[&hash1_hex].clone();
+		assert_eq!(saved1["state"], json!("issuing"), "state must remain issuing so pre-reveal fail-back stays active");
+		assert!(saved1["handed_over_at"].is_null());
+
+		// 2. External-hash (`hash_given == true`, `preimage` known) while frozen: refuses without posting
+		//    or setting `handed_over_at`, keeps `state == "issuing"`, AND persists `home_at` & `margin`!
+		w.set_receive(&hash1_hex, json!({
+			"state": "issuing", "nonce": hex(&nonce1), "asset": z_str, "value": "100000", "participation": "p1",
+			"hash_given": true, "preimage": hex(&pre1),
+		})).unwrap();
+		let err2 = w.claim_received(&hash1_hex).unwrap_err();
+		assert!(err2.to_string().contains("frozen by the issuer"), "{}", err2);
+		assert_eq!(*claim_posts.lock().unwrap(), 0);
+		let saved2 = w.receives().unwrap()[&hash1_hex].clone();
+		assert_eq!(saved2["state"], json!("issuing"));
+		assert!(saved2["handed_over_at"].is_null());
+		assert!(saved2["home_at"].is_u64() && saved2["margin"].is_u64(), "given receive persists home_at & margin: {}", saved2);
+
+		// Verify own-hash pre-reveal fail-back still works once `now > home_at` while still frozen!
+		w.set_receive(&hash1_hex, json!({
+			"state": "issuing", "nonce": hex(&nonce1), "asset": z_str, "value": "100000", "participation": "p1",
+		})).unwrap();
+		*node_now.lock().unwrap() = 1_900_200_000;
+		w.chain.new_command();
+		w.chain.drop_view();
+		let fb = w.claim_received(&hash1_hex).unwrap();
+		assert_eq!(fb["state"], json!("failed"), "own-hash receive fails back cleanly past home_at: {}", fb);
+		assert_eq!(*claim_posts.lock().unwrap(), 0);
 	}
 }

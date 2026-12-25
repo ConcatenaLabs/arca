@@ -219,6 +219,11 @@ pub struct ReceiveRequest {
 	/// The owner key's signature over the request
 	/// ([`crate::auth::lightning_receive_digest`]).
 	pub owner_sig: Signature,
+	/// For a supervised asset (`htlc-3`): the receiver's 20-byte P2WPKH
+	/// landing program, covered by `owner_sig`.
+	pub landing: Option<[u8; 20]>,
+	/// The leaf record formats the receiver's wallet reads.
+	pub record_formats: Vec<String>,
 }
 
 /// Why a request to receive, or a claim, was refused.
@@ -249,6 +254,8 @@ pub enum ReceiveError {
 	#[error(transparent)]
 	Cosign(#[from] CosignError),
 	#[error(transparent)]
+	Supervision(#[from] crate::supervision::SupervisionError),
+	#[error(transparent)]
 	Store(#[from] StoreError),
 	#[error("the server has not followed the chain yet")]
 	NotSynced,
@@ -276,6 +283,7 @@ impl ReceiveError {
 			ReceiveError::Htlc(_) => "htlc",
 			ReceiveError::Unknown(_) => "unknown_payment",
 			ReceiveError::Cosign(c) => c.code(),
+			ReceiveError::Supervision(s) => s.code(),
 			ReceiveError::Store(_) => "internal",
 			ReceiveError::NotSynced => "not_synced",
 			ReceiveError::Rate(_) => "rate_stale",
@@ -457,7 +465,7 @@ impl Receives {
 	pub async fn receive(&self, req: &ReceiveRequest) -> Result<ReceiveRow, ReceiveError> {
 		let p = &self.params;
 		let digest = crate::auth::lightning_receive_digest(&p.chain, &p.operator, &req.asset, req.amount, &req.payment_hash, &req.owner,
-			&req.owner_nonce, req.exit_delay.units());
+			&req.owner_nonce, req.exit_delay.units(), req.landing.as_ref());
 		if !verify_digest(&req.owner_sig, &digest, &req.owner) {
 			return Err(ReceiveError::BadSignature);
 		}
@@ -466,6 +474,7 @@ impl Receives {
 			let n = &r.new;
 			if n.asset == req.asset.into_inner().to_byte_array() && n.amount == req.amount && n.owner_key == req.owner.serialize()
 				&& n.owner_nonce == req.owner_nonce && n.exit_delay_units == req.exit_delay.units()
+				&& n.landing == req.landing && n.record_formats == req.record_formats
 			{
 				return Ok(r);
 			}
@@ -508,6 +517,25 @@ impl Receives {
 			"the operator's fee of {} takes the whole {} asked", fee, req.amount)))?;
 		p.check_value(req.asset, value).map_err(|e| ReceiveError::OutOfBounds(format!("the leaf of {} (the {} asked, less the \
 			operator's fee of {}): {}", value, req.amount, fee, e)))?;
+		let landing_allowance = match (p.supervised(&req.asset), &req.landing) {
+			(None, Some(_)) => return Err(ReceiveError::OutOfBounds(format!(
+				"asset {} is not supervised: its leaves carry no landing", req.asset))),
+			(Some(_), None) => return Err(ReceiveError::OutOfBounds(format!(
+				"asset {} is supervised: a payment into the tree names the 20-byte landing program of its htlc-3 leaf", req.asset))),
+			(Some(sup), Some(prog)) => {
+				if !arca_covenant::reads_format(&req.record_formats, arca_covenant::HTLC_3)
+					|| !arca_covenant::reads_format(&req.record_formats, arca_covenant::LANDING_2)
+				{
+					return Err(ReceiveError::OutOfBounds("receiving a supervised asset over Lightning requires a wallet that reads \
+						htlc-3 and landing-2 (record_formats)".into()));
+				}
+				let l = arca_covenant::Landing { program: *prog, allowance: sup.landing_allowance, own_index: true };
+				p.check_landing(req.asset, value, Some(&l)).map_err(ReceiveError::OutOfBounds)?;
+				crate::supervision::check_program(&self.store, &self.finality, p, req.asset, prog).await?;
+				Some(sup.landing_allowance)
+			},
+			(None, None) => None,
+		};
 		if req.description.len() > 256 {
 			return Err(ReceiveError::Malformed("a description of more than 256 bytes".into()));
 		}
@@ -518,7 +546,8 @@ impl Receives {
 		let row = self.store.insert_receive(&NewReceive {
 			payment_hash: req.payment_hash, asset: req.asset.into_inner().to_byte_array(), amount: req.amount, fee, invoice,
 			expires_at: unix_now() + self.config.invoice_expiry_seconds as u64, owner_key: key, owner_nonce: req.owner_nonce,
-			exit_delay_units: req.exit_delay.units(),
+			exit_delay_units: req.exit_delay.units(), landing: req.landing, landing_allowance,
+			record_formats: req.record_formats.clone(),
 		}).await.map_err(|e| match e {
 			StoreError::KeyReused => ReceiveError::KeyReused,
 			other => ReceiveError::Store(other),
@@ -631,9 +660,19 @@ impl Receives {
 				return Ok(());
 			},
 			Some("unknown") => {
+				if self.store.send(&hash).await?.is_some_and(|s| s.state == crate::store::SendState::Paying && s.invoice == r.new.invoice) {
+					return Ok(());
+				}
 				return self.cancel(r, "the node holds nothing under the hash").await;
 			},
-			other => return self.cancel(r, &format!("the node's hold is {}", other.unwrap_or("?"))).await,
+			other => {
+				if matches!(other, Some("cancelled"))
+					&& self.store.send(&hash).await?.is_some_and(|s| s.state == crate::store::SendState::Paying && s.invoice == r.new.invoice)
+				{
+					return Ok(());
+				}
+				return self.cancel(r, &format!("the node's hold is {}", other.unwrap_or("?"))).await;
+			},
 		}
 		// Held in full: is it locked for long enough?
 		let exit = RelativeTime::from_units(r.new.exit_delay_units).map_err(|e| ReceiveError::Malformed(e.to_string()))?;
@@ -647,7 +686,7 @@ impl Receives {
 		let now = self.now().await?.to_consensus_u32() as u64;
 		let timeout = now + left * self.config.block_seconds as u64 / 2;
 		let timeout = u32::try_from(timeout).map_err(|_| ReceiveError::Malformed("a timeout past 2106".into()))?;
-		let Some(id) = self.want_leaf(r, timeout).await? else { return Ok(()) };
+		let Ok(id) = self.want_leaf(r, timeout).await? else { return Ok(()) };
 		if self.store.accept_receive(&hash, &id, timeout, expiry as u32).await? {
 			log::info!("lightning: the payment of hash {} is held ({} atoms, locked {} blocks): its leaf, timing out at {}, is wanted \
 				in the next round (participation {})", hex(&hash), received, left, timeout, hex(&id));
@@ -655,12 +694,12 @@ impl Receives {
 		Ok(())
 	}
 
-	/// Wants the leaf of the held payment `r`, timing out at `timeout`, in
-	/// its asset's next round: a participation that gives up no coin. The
-	/// participation's id, or `None` when the payment was failed back
-	/// instead (beyond the cap, or the key owning a leaf now).
-	async fn want_leaf(&self, r: &ReceiveRow, timeout: u32) -> Result<Option<[u8; 32]>, ReceiveError> {
+	/// Validates supervision, landing bounds, and receive capacity for `r` at
+	/// `timeout` and constructs the 0-input participation before mutating the
+	/// node or inserting into the store.
+	async fn prepare_leaf(&self, r: &ReceiveRow, timeout: u32) -> Result<Result<NewParticipation, (&'static str, String)>, ReceiveError> {
 		let hash = r.new.payment_hash;
+		let asset = AssetId::from_byte_array(r.new.asset);
 		let exit = RelativeTime::from_units(r.new.exit_delay_units).map_err(|e| ReceiveError::Malformed(e.to_string()))?;
 		let terms = HtlcTerms {
 			direction: HtlcDirection::Receive,
@@ -669,28 +708,62 @@ impl Receives {
 			operator_delay: self.config.operator_delay,
 		};
 		terms.check(exit).map_err(|e| ReceiveError::Htlc(e.to_string()))?;
+		let (template, landing) = match self.params.supervised(&asset) {
+			Some(sup) => {
+				let Some(program) = r.new.landing else {
+					let why = "supervised receive without landing".to_string();
+					self.cancel(r, &why).await?;
+					return Ok(Err(("out_of_bounds", why)));
+				};
+				match crate::supervision::check_program(&self.store, &self.finality, &self.params, asset, &program).await {
+					Ok(()) => {},
+					Err(e @ (crate::supervision::SupervisionError::Frozen { .. }
+						| crate::supervision::SupervisionError::FrozenProgram { .. }
+						| crate::supervision::SupervisionError::NotLanding { .. })) =>
+					{
+						let code = e.code();
+						let why = e.to_string();
+						self.cancel(r, &why).await?;
+						return Ok(Err((code, why)));
+					},
+					Err(e) => return Err(ReceiveError::Supervision(e)),
+				}
+				let allowance = r.new.landing_allowance.unwrap_or(sup.landing_allowance);
+				let l = arca_covenant::Landing { program, allowance, own_index: true };
+				let net = r.new.amount.saturating_sub(r.new.fee);
+				if let Err(e) = l.terms(asset, net) {
+					let why = e.to_string();
+					self.cancel(r, &why).await?;
+					return Ok(Err(("out_of_bounds", why)));
+				}
+				(Template::Htlc3.to_string(), Some(l))
+			},
+			None => (Template::Htlc1.to_string(), None),
+		};
 		// Held invoices asked for together are funded within the cap too.
-		if let Err(ReceiveError::Cap(why)) = self.within_cap(&r.new.asset, r.new.amount - r.new.fee, Some(&hash)).await {
-			self.cancel(r, &why).await?;
-			return Ok(None);
+		match self.within_cap(&r.new.asset, r.new.amount - r.new.fee, Some(&hash)).await {
+			Ok(()) => {},
+			Err(ReceiveError::Cap(why)) => {
+				self.cancel(r, &why).await?;
+				return Ok(Err(("receive_cap", why)));
+			},
+			Err(e) => return Err(e),
 		}
 		let id = participation_id(&hash);
 		let mut preimage = [0u8; 32];
 		rand::rngs::OsRng.fill_bytes(&mut preimage);
 		let unlock_hash = arca_covenant::script::sha256(&preimage);
-		let p = NewParticipation {
-			// The holder's wallet named no format here: it is taken to read
-			// those every wallet reads.
-			record_formats: vec![],
+		Ok(Ok(NewParticipation {
+			record_formats: r.new.record_formats.clone(),
 			arriving: vec![],
 			id, unlock_hash, preimage, not_before: None, refund_delay_units: 1, inputs: vec![], fees: vec![],
 			outputs: vec![ParticipationOutput {
 				asset: r.new.asset,
 				value: r.new.amount - r.new.fee,
 				kind: WantedKind::Leaf {
-					template: Template::Htlc1.to_string(), owner_key: r.new.owner_key, owner_nonce: r.new.owner_nonce,
+					template, owner_key: r.new.owner_key, owner_nonce: r.new.owner_nonce,
 					exit_delay_units: r.new.exit_delay_units, operator_nonce: [0; 32], htlc: Some(terms), order: None,
-					landing: None,
+					landing,
 					channel: None,
 					claim: None,
 				},
@@ -698,16 +771,33 @@ impl Receives {
 			}],
 			fill: None,
 			distribution: None,
-		};
-		match self.store.insert_participation(&p).await {
-			Ok(()) | Err(StoreError::ParticipationExists) => {},
+		}))
+	}
+
+	async fn insert_leaf_participation(&self, r: &ReceiveRow, p: &NewParticipation)
+		-> Result<Result<[u8; 32], (&'static str, String)>, ReceiveError>
+	{
+		match self.store.insert_participation(p).await {
+			Ok(()) | Err(StoreError::ParticipationExists) => Ok(Ok(p.id)),
 			Err(StoreError::KeyReused) => {
-				self.cancel(r, "the key the leaf is asked under owns a leaf now").await?;
-				return Ok(None);
+				let why = "the key the leaf is asked under owns a leaf now".to_string();
+				self.cancel(r, &why).await?;
+				Ok(Err(("key_reused", why)))
 			},
-			Err(e) => return Err(e.into()),
+			Err(e) => Err(e.into()),
 		}
-		Ok(Some(id))
+	}
+
+	/// Wants the leaf of the held payment `r`, timing out at `timeout`, in
+	/// its asset's next round: a participation that gives up no coin. The
+	/// participation's id, or `Err((code, why))` when the payment was failed
+	/// back instead (frozen, beyond the cap, or the key owning a leaf now).
+	async fn want_leaf(&self, r: &ReceiveRow, timeout: u32) -> Result<Result<[u8; 32], (&'static str, String)>, ReceiveError> {
+		let p = match self.prepare_leaf(r, timeout).await? {
+			Ok(p) => p,
+			Err(e) => return Ok(Err(e)),
+		};
+		self.insert_leaf_participation(r, &p).await
 	}
 
 	/// The payment into the tree whose invoice is `invoice`, under `hash`:
@@ -784,15 +874,24 @@ impl Receives {
 			return Ok(Internal::Refused { code: "in_use", why: format!("the invoice of hash {} is being paid already, over Lightning",
 				hex(&hash)) });
 		}
+		// Complete all retryable supervision and cap checks (`prepare_leaf`)
+		// once BEFORE cancelling the node's hold invoice so no fallible preflight
+		// check is repeated after `holdinvoicecancel`.
+		let timeout = self.internal_timeout(send_timeout);
+		let p = match self.prepare_leaf(&r, timeout).await {
+			Ok(Ok(p)) => p,
+			Ok(Err((code, why))) => return Ok(Internal::Refused { code, why }),
+			Err(ReceiveError::Supervision(e)) => return Ok(Internal::Wait(e.to_string())),
+			Err(e) => return Err(e),
+		};
 		if !matches!(looked["state"].as_str(), Some("cancelled") | Some("unknown")) {
 			if let Err(e) = leg.cln.call("holdinvoicecancel", json!({ "payment_hash": hex(&hash) }), t).await {
 				return Ok(Internal::Wait(crate::lightning::node_error(&leg, &e).to_string()));
 			}
 		}
-		let timeout = self.internal_timeout(send_timeout);
-		let Some(id) = self.want_leaf(&r, timeout).await? else {
-			let why = self.store.receive(&hash).await?.and_then(|r| r.reason).unwrap_or_default();
-			return Ok(Internal::Refused { code: "receive_cap", why });
+		let id = match self.insert_leaf_participation(&r, &p).await? {
+			Ok(id) => id,
+			Err((code, why)) => return Ok(Internal::Refused { code, why }),
 		};
 		if self.store.accept_receive_held_by_send(&hash, &id, timeout, send_timeout).await? {
 			log::info!("lightning: the payment of hash {} is held inside the operator by the payment out of its tree (send leaf {}, timing \
@@ -1205,6 +1304,9 @@ pub fn receive_json(r: &ReceiveRow) -> Value {
 	if let Some(t) = r.send_timeout {
 		v["send_timeout"] = json!(t);
 	}
+	if let Some(allowance) = n.landing_allowance {
+		v["landing_allowance"] = json!(allowance.to_string());
+	}
 	// Served only once claimed, after the leaf is its owner's: a preimage
 	// posted while the participation is pending or issued is kept private
 	// until then, and never served on a cancelled payment.
@@ -1234,6 +1336,9 @@ mod tests {
 				owner_key: [0x22u8; 32],
 				owner_nonce: [0x33u8; 32],
 				exit_delay_units: 4,
+				landing: None,
+				landing_allowance: None,
+				record_formats: vec![],
 			},
 			state,
 			participation_id: Some(participation_id(&hash)),
@@ -1342,5 +1447,14 @@ mod tests {
 		let claimed_early_only = receive_json(&sample_receive(ReceiveState::Claimed, None, Some(pre)));
 		assert!(claimed_early_only.get("preimage").is_none(), "early_preimage must never be serialized as preimage: {}", claimed_early_only);
 		assert!(claimed_early_only.get("early_preimage").is_none());
+
+		// Supervised receive: public status JSON exposes persisted `landing_allowance`
+		// without leaking the receiver's 20-byte `landing` program.
+		let mut sup = sample_receive(ReceiveState::Accepted, None, None);
+		sup.new.landing = Some([0x77u8; 20]);
+		sup.new.landing_allowance = Some(1_400);
+		let sup_json = receive_json(&sup);
+		assert_eq!(sup_json["landing_allowance"].as_str(), Some("1400"));
+		assert!(sup_json.get("landing").is_none(), "public receive_json must not leak receiver landing program: {}", sup_json);
 	}
 }

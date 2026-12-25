@@ -251,8 +251,10 @@ impl Out {
 		}
 		if let Some(l) = self.leaf.landing.and_then(|t| t.landing(self.asset, self.value).ok()) {
 			v["landing"] = arca_covenant::record_json::landing_json(&l);
-			// landing-2 is named by its template beside its landing.
-			if l.own_index {
+			// landing-2 and htlc-3 are named by their template beside their landing.
+			if self.leaf.htlc.is_some() && l.own_index {
+				v["template"] = json!(arca_covenant::HTLC_3);
+			} else if l.own_index {
 				v["template"] = json!(arca_covenant::LANDING_2);
 			}
 		}
@@ -260,9 +262,17 @@ impl Out {
 			v["template"] = json!("vtxo-2");
 		}
 		if let Some(t) = &self.leaf.lock {
-			v["template"] = json!("htlc-2");
 			v["lock"] = json!({"payment_hash": hex(&t.payment_hash), "timeout": t.timeout.to_consensus_u32(),
 				"refunder": hex(&t.refunder.serialize()), "refund_delay_units": t.refund_delay.units()});
+			if let Some(ll) = &self.leaf.lock_landing {
+				v["template"] = json!(arca_covenant::HTLC_4);
+				if let Ok(l) = ll.payee_landing().landing(self.asset, self.value) {
+					v["landing"] = arca_covenant::record_json::landing_json(&l);
+				}
+				v["lock"]["payer_landing"] = json!(hex(&ll.payer_program));
+			} else {
+				v["template"] = json!("htlc-2");
+			}
 			if let Some(m) = &self.payer_mailbox {
 				v["lock"]["payer_mailbox"] = json!(hex(&m.serialize()));
 			}
@@ -602,6 +612,60 @@ impl Wallet {
 		self.own_leaf(purpose)
 	}
 
+	/// Sizes, validates and builds the single-output destination [`Out`] of a
+	/// collaborative self-reclaim (a failed Lightning send's return, a received
+	/// HTLC's claim, or a lock's claim or refund): estimates the reassignment
+	/// margin on a non-allocating landing-shaped probe, checks the wallet's
+	/// margin ceiling, verifies the remaining value meets both `min_leaf` and
+	/// any supervised landing allowance before drawing a persistent nonce or
+	/// revealing any preimage, and stamps the final [`LandingTerms`].
+	pub(crate) fn own_ending_out(
+		&self,
+		purpose: &str,
+		info: &Value,
+		coin: &ValidCoin,
+		m: &Margins,
+		cp: u64,
+		mailbox: XOnlyPublicKey,
+	) -> Result<(Out, ValidatedReclaim), Error> {
+		let asset = coin.asset;
+		let rule = self.landing_rule(info, asset)?;
+		let probe_leaf = NewLeaf {
+			lock_landing: None,
+			lock: None,
+			owner: self.operator,
+			owner_nonce: [0; 32],
+			creator_nonce: [0; 32],
+			exit_delay: self.exit_delay(),
+			htlc: None,
+			landing: rule.map(|l| arca_covenant::LandingTerms {
+				program: l.program,
+				asset,
+				min_value: 1,
+				own_index: l.own_index,
+			}),
+			v2: rule.is_none() && self.asks_vtxo2(),
+		};
+		let probe_val = rule.map_or(1, |l| l.allowance.saturating_add(1));
+		let probe = Out { payer_mailbox: None, asset, value: probe_val, leaf: probe_leaf, mailbox, until: None };
+		let re = self.reassignment_margin_of(coin, &probe, m)?;
+		let checked = self.reclaim_margins_within_bound(coin, cp, re, &probe)?;
+		let final_val = checked.value();
+		let min = Self::min_leaf(info, asset)?;
+		if final_val < min {
+			return Err(Error::Refused(format!(
+				"after margins of {}, coin {} leaves {}, below the operator's smallest leaf in asset {}, {}",
+				cp.saturating_add(re), coin.id, final_val, asset, min,
+			)));
+		}
+		if let Some(l) = rule {
+			l.terms(asset, final_val).map_err(|e| Error::Refused(e.to_string()))?;
+		}
+		let leaf = self.own_leaf_of(purpose, info, asset, final_val)?;
+		let out = Out { payer_mailbox: None, asset, value: final_val, leaf, mailbox, until: None };
+		Ok((out, checked))
+	}
+
 	/// [`Self::own_leaf`] as `vtxo-1` whatever the wallet asks, for a request
 	/// that names no template: an in-tree fill's taker leaves, which the
 	/// operator builds as `vtxo-1`.
@@ -889,7 +953,7 @@ impl Wallet {
 				if spend == Spend::CrossChain { "arriving, or trade proceeds, which no leg paid to another party spends" } else { "arriving" }
 			} else if deep.is_some_and(|d| hops >= d) {
 				"at the operator's depth limit of reassignments since a round"
-			} else if !reads.exit && row.record.first() == Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT) {
+			} else if !reads.record(&row.record) {
 				"of the record format the other side's older build does not read"
 			} else if !outlives(row.expiry, self.lock_until.get()) {
 				"too near their exit date to be locked under this payment's hash until its timeout and the refund after it"
@@ -1522,10 +1586,12 @@ impl Wallet {
 			Err(Error::Refused(_) | Error::Short { .. }) if reads != Reads::ALL
 				&& self.choose_live(info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, Reads::ALL, spend).is_ok() =>
 			{
-				let unread = match (reads.exit, reads.landing_2) {
-					(false, false) => "a checkpoint with its owner's exit or a landing-2 leaf",
-					(false, true) => "a checkpoint with its owner's exit",
-					_ => "a landing-2 leaf",
+				let unread = match (reads.exit, reads.landing_2, reads.htlc_3 && reads.htlc_4) {
+					(false, false, _) => "a checkpoint with its owner's exit or a landing-2 leaf",
+					(false, true, false) => "a checkpoint with its owner's exit, or an htlc-3 or htlc-4 leaf",
+					(false, true, true) => "a checkpoint with its owner's exit",
+					(true, false, _) => "a landing-2 leaf",
+					(true, true, _) => "an htlc-3 or htlc-4 leaf",
 				};
 				let barred = self.unspendable(spend)?;
 				let arriving: u64 = self.store.coins_in("live")?.into_iter()
@@ -2154,7 +2220,12 @@ impl Wallet {
 					mine.push(i.row.leaf_id.clone());
 					let cp = sign(&key, &plan.checkpoint_message(k).map_err(|e| Error::Refused(e.to_string()))?.digest);
 					let re = sign(&key, &plan.reassignment_message(k).map_err(|e| Error::Refused(e.to_string()))?.digest);
-					(cp, re, delegation_sig(&key, &i.coin, &plan.outputs, &leaves)?)
+					let del = if matches!(i.lock, Some(arca_covenant::LockSpend::Refund)) {
+						None
+					} else {
+						delegation_sig(&key, &i.coin, &plan.outputs, &leaves)?
+					};
+					(cp, re, del)
 				},
 			};
 			let mut j = json!({"leaf_id": i.coin.id.to_string(), "checkpoint_value": i.checkpoint_value.to_string(),
@@ -2261,9 +2332,6 @@ impl Wallet {
 					let claimed = o["leaf_id"].as_str().unwrap_or("");
 					let bytes = unhex(o["record"].as_str().unwrap_or(""))?;
 					let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(e.to_string()))?;
-					if record.has_htlc_3_or_4() {
-						return Err(Error::Refused("htlc-3 and htlc-4 are not enabled in this wallet build".into()));
-					}
 					let CoinRecord::Transfer(t) = &record else {
 						return Err(Error::Refused(format!("the server's record of output {} is not a transfer", claimed)));
 					};
@@ -2599,9 +2667,6 @@ impl Wallet {
 		} else {
 			Error::Refused(format!("the record does not decode: {}", e))
 		})?;
-		if record.has_htlc_3_or_4() {
-			return Err(Error::Unread("htlc-3 and htlc-4 are not enabled in this wallet build".into()));
-		}
 		// The key that holds the coin: its owner's, or the wallet's key for
 		// the refund of a lock it made ([`super::lock`]).
 		let (owner, nonce, payer) = self.holder_of(&record)?;
@@ -2697,13 +2762,24 @@ impl Wallet {
 		}
 		// A coin of a supervised asset lands at the wallet's own key, as the
 		// wallet's node says the asset is; a landing elsewhere would put the
-		// coin's exit in another's key.
-		if let Some(t) = &a.valid.leaf.landing {
+		// coin's exit in another's key. For an htlc-4 lock, the payer checks
+		// `payer_landing` (`P_P`) and the payee checks `payee_landing` (`P_Q`).
+		let my_landing = match (&a.valid.leaf.landing, &a.valid.leaf.lock_landing) {
+			(Some(t), _) => Some(*t),
+			(None, Some(ll)) => Some(if payer { ll.payer_landing() } else { ll.payee_landing() }),
+			(None, None) => None,
+		};
+		let chain_supervised = self.chain.supervised_assets()?.contains(&a.valid.asset);
+		if let Some(t) = my_landing {
+			if !chain_supervised {
+				return Err(Error::Refused(format!("the coin is of asset {}, which is not supervised on the chain, and carries a landing",
+					a.valid.asset)));
+			}
 			if t.program != self.keys.landing_program()? {
 				return Err(Error::Refused(format!("the coin lands at P2WPKH {}, which is not this wallet's landing key: its exit would pay \
 					another", hex(&t.program))));
 			}
-		} else if self.chain.supervised_assets()?.contains(&a.valid.asset) {
+		} else if chain_supervised {
 			return Err(Error::Refused(format!("the coin is of asset {}, which is supervised on the chain, and it is no landing leaf: its \
 				exit would pay where a freeze of the asset does not follow", a.valid.asset)));
 		}
@@ -3515,9 +3591,6 @@ impl Wallet {
 	/// store already holds, is no such coin.
 	pub(crate) fn another_stores_coin(&self, bytes: &[u8]) -> bool {
 		let Ok(record) = CoinRecord::from_bytes(bytes) else { return false };
-		if record.has_htlc_3_or_4() {
-			return false;
-		}
 		let (owner, nonce) = owner_of(&record);
 		matches!(self.store.nonce(&nonce), Ok(None))
 			&& matches!(self.store.nonce_by_owner_key(&owner.serialize()), Ok(None))
@@ -4250,9 +4323,6 @@ impl Wallet {
 		for i in offer["inputs"].as_array().cloned().unwrap_or_default() {
 			let bytes = unhex(i["record"].as_str().unwrap_or(""))?;
 			let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(format!("an offered coin: {}", e)))?;
-			if record.has_htlc_3_or_4() {
-				return Err(Error::Refused("an offered coin uses htlc-3 or htlc-4, which this wallet build does not enable".into()));
-			}
 			let a = self.assess(&record, &self.receipt_policy(now), None)?;
 			if a.valid.id.to_string() != i["leaf_id"].as_str().unwrap_or("") {
 				return Err(Error::Refused("an offered coin's id is not its record's".into()));
@@ -5557,27 +5627,40 @@ pub(crate) struct Reads {
 	pub exit: bool,
 	/// The `landing-2` leaf ([`arca_covenant::LANDING_2`]).
 	pub landing_2: bool,
+	/// The `htlc-3` leaf ([`arca_covenant::HTLC_3`]).
+	pub htlc_3: bool,
+	/// The `htlc-4` leaf ([`arca_covenant::HTLC_4`]).
+	pub htlc_4: bool,
 }
 
 impl Reads {
 	/// A side that reads every format: the wallet itself, or a side not
 	/// known yet, whose library refuses before signing a coin it cannot
 	/// read.
-	pub(crate) const ALL: Reads = Reads { exit: true, landing_2: true };
+	pub(crate) const ALL: Reads = Reads { exit: true, landing_2: true, htlc_3: true, htlc_4: true };
 
 	/// What the writer of `v` reads; a side that names nothing is an older
-	/// build that reads neither.
+	/// build that reads none of them.
 	pub(crate) fn of(v: &Value) -> Reads {
-		Reads { exit: Wallet::reads_exit_format(v), landing_2: super::wallet::reads_landing_2(v) }
+		Reads {
+			exit: Wallet::reads_exit_format(v),
+			landing_2: super::wallet::reads_landing_2(v),
+			htlc_3: super::wallet::reads_htlc_3(v),
+			htlc_4: super::wallet::reads_htlc_4(v),
+		}
 	}
 
 	/// Whether a side that reads this can read a new coin whose past is the
-	/// coin record `record`: none of the second format (a checkpoint with
-	/// its owner's exit) unless it reads that, and none whose past holds a
-	/// `landing-2` leaf unless it reads that.
+	/// coin record `record`: none of the second format unless it reads that,
+	/// and none whose past holds a `landing-2`, `htlc-3` or `htlc-4` leaf
+	/// unless it reads that format.
 	pub(crate) fn record(&self, record: &[u8]) -> bool {
 		(self.exit || record.first() != Some(&arca_covenant::transfer::COIN_RECORD_VERSION_EXIT))
-			&& (self.landing_2 || !CoinRecord::from_bytes(record).is_ok_and(|r| r.has_landing_2()))
+			&& ((self.landing_2 && self.htlc_3 && self.htlc_4) || !CoinRecord::from_bytes(record).is_ok_and(|r|
+				(!self.landing_2 && r.has_landing_2())
+				|| (!self.htlc_3 && r.has_htlc_3())
+				|| (!self.htlc_4 && r.has_htlc_4())
+			))
 	}
 }
 
@@ -5894,6 +5977,163 @@ pub(crate) mod tests {
 		let mut bad = w.clone();
 		bad["template"] = Value::Null;
 		assert!(Out::from_json(&bad).is_err(), "a landing naming landing-2 on a leaf that does not");
+	}
+
+	#[test]
+	fn htlc3_and_htlc4_out_json_and_reads_compatibility() {
+		use arca_covenant::transfer::{Transfer, TransferInput};
+		use arca_covenant::{BoardRecord, HtlcDirection, HtlcTerms, LockLanding, LockTerms, MedianTime, Pair, Template};
+		let key = xonly("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").unwrap();
+		let refunder = xonly("c6047f9441ed7d6d3045406e95c07cd85c778e4b8cef3ca7abac09b95c709ee5").unwrap();
+		let asset = AssetId::from_str(&"07".repeat(32)).unwrap();
+		let delay = RelativeTime::from_units(10).unwrap();
+		let timeout = MedianTime::from_consensus(1_900_000_000).unwrap();
+		let p_q = [0x11; 20];
+		let p_p = [0x22; 20];
+
+		// 1. Out::json serializes htlc-3 with template = "htlc-3" and landing.
+		let h3_leaf = NewLeaf {
+			owner: key, owner_nonce: [1; 32], creator_nonce: [2; 32], exit_delay: delay,
+			htlc: Some(HtlcTerms {
+				direction: HtlcDirection::Send, payment_hash: [3; 32], timeout,
+				operator_delay: RelativeTime::from_units(2).unwrap(),
+			}),
+			landing: Some(arca_covenant::Landing { program: p_q, allowance: 1_000, own_index: true }.terms(asset, 100_000).unwrap()),
+			v2: false, lock: None, lock_landing: None,
+		};
+		let h3_json = Out { payer_mailbox: None, asset, value: 100_000, mailbox: key, until: None, leaf: h3_leaf.clone() }.json();
+		assert_eq!(h3_json["template"], json!("htlc-3"));
+		assert_eq!(h3_json["landing"]["program"], json!(hex(&p_q)));
+		assert_eq!(h3_json["landing"]["allowance"], json!("1000"));
+
+		// 2. Out::json serializes htlc-4 with template = "htlc-4", payee landing, and lock.payer_landing.
+		let h4_leaf = NewLeaf {
+			owner: key, owner_nonce: [4; 32], creator_nonce: [5; 32], exit_delay: delay,
+			htlc: None, landing: None, v2: false,
+			lock: Some(LockTerms { payment_hash: [6; 32], timeout, refunder, refund_delay: RelativeTime::from_units(20).unwrap() }),
+			lock_landing: Some(LockLanding { payee_program: p_q, payer_program: p_p, asset, min_value: 99_000 }),
+		};
+		let h4_json = Out { payer_mailbox: Some(refunder), asset, value: 100_000, mailbox: key, until: None, leaf: h4_leaf.clone() }.json();
+		assert_eq!(h4_json["template"], json!("htlc-4"));
+		assert_eq!(h4_json["landing"]["program"], json!(hex(&p_q)));
+		assert_eq!(h4_json["landing"]["allowance"], json!("1000"));
+		assert_eq!(h4_json["lock"]["payer_landing"], json!(hex(&p_p)));
+		assert_eq!(h4_json["lock"]["payer_mailbox"], json!(hex(&refunder.serialize())));
+
+		// 3. Reads::of and Reads::record isolate htlc-3 and htlc-4 lineage from legacy landing-2-only peers.
+		let sig = elements::secp256k1_zkp::schnorr::Signature::from_slice(&[1; 64]).unwrap();
+		let pair = Pair { operator: sig, owner: sig };
+		let board = CoinRecord::Board(BoardRecord {
+			template: Template::Board1, owner: key, owner_nonce: [1; 32], operator_nonce: [2; 32],
+			exit_delay: delay, asset, value: 100_000,
+			chain: arca_covenant::Chain::new(elements::BlockHash::all_zeros()), operator: refunder,
+			landing: Some(arca_covenant::Landing { program: p_q, allowance: 1_000, own_index: true }),
+		});
+		let h3_rec = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput { coin: board.clone(), checkpoint_value: 99_500, checkpoint: pair, reassignment: pair, exit: true, lock: None }],
+			outputs: vec![ExplicitOutput::new(asset, 99_000, Script::new())],
+			index: 0, leaf: NewLeaf { landing: Some(arca_covenant::Landing { program: p_q, allowance: 1_000, own_index: true }.terms(asset, 99_000).unwrap()), ..h3_leaf },
+		}));
+		let h4_rec = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput { coin: board, checkpoint_value: 99_500, checkpoint: pair, reassignment: pair, exit: true, lock: None }],
+			outputs: vec![ExplicitOutput::new(asset, 99_000, Script::new())],
+			index: 0, leaf: NewLeaf { lock_landing: Some(LockLanding { payee_program: p_q, payer_program: p_p, asset, min_value: 98_000 }), ..h4_leaf },
+		}));
+		let legacy_landing_2_only = Reads::of(&json!({"reads": ["coin-2", "landing-2"]}));
+		assert_eq!(legacy_landing_2_only, Reads { exit: true, landing_2: true, htlc_3: false, htlc_4: false });
+		let full_formats = Reads::of(&json!({"reads": arca_covenant::RECORD_FORMATS}));
+		assert_eq!(full_formats, Reads::ALL);
+		let h3_bytes = h3_rec.to_bytes().unwrap();
+		let h4_bytes = h4_rec.to_bytes().unwrap();
+		assert!(!legacy_landing_2_only.record(&h3_bytes), "legacy landing-2-only peer cannot read htlc-3 lineage");
+		assert!(!legacy_landing_2_only.record(&h4_bytes), "legacy landing-2-only peer cannot read htlc-4 lineage");
+		assert!(full_formats.record(&h3_bytes));
+		assert!(full_formats.record(&h4_bytes));
+		assert_eq!(super::super::wallet::template_of(&h3_rec), Some(Template::Htlc3));
+		assert_eq!(super::super::wallet::template_of(&h4_rec), Some(Template::Htlc4));
+
+		// 4. `own_ending_out` stamps `landing-2` terms with the final post-margin value on supervised assets,
+		// and refuses undersized endings (`<= allowance` or `< min_leaf`) before drawing any nonce.
+		use std::io::{Read, Write};
+		let asset_str = asset.to_string();
+		let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let node_url = format!("http://{}/", l.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for c in l.incoming() {
+				let Ok(mut c) = c else { continue };
+				let mut got = vec![];
+				let mut buf = [0u8; 4096];
+				let mut body_start = 0usize;
+				loop {
+					let Ok(n) = c.read(&mut buf) else { break };
+					if n == 0 { break; }
+					got.extend_from_slice(&buf[..n]);
+					let text = String::from_utf8_lossy(&got).to_string();
+					if let Some(end) = text.find("\r\n\r\n") {
+						body_start = end + 4;
+						let len = text[..end].lines()
+							.find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+							.unwrap_or(0);
+						if got.len() >= body_start + len { break; }
+					}
+				}
+				let req: Value = serde_json::from_slice(&got[body_start..]).unwrap_or(Value::Null);
+				let answer = |call: &Value| {
+					let id = call["id"].clone();
+					let res = match call["method"].as_str().unwrap_or("") {
+						"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": 100, "headers": 100, "bestblockhash": "00".repeat(31) + "01", "mediantime": 1_800_000_000u64, "initialblockdownload": false}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getrawmempool" => json!([]),
+						"getsupervisedassets" => json!([{"asset": asset_str}]),
+						"getfeeexchangerates" => json!({asset_str.clone(): 100_000_000u64}),
+						"getmempoolinfo" => json!({"minrelaytxfee": 0.00001, "mempoolminfee": 0.00001}),
+						"dumpassetlabels" => json!({}),
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+					};
+					json!({"id": id, "result": res, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+		let info = json!({
+			"genesis_hash": "00".repeat(32),
+			"operator": refunder.to_string(),
+			"assets": [{"asset": asset.to_string(), "min_leaf": "2000", "supervised": {"landing_allowance": "1000"}}],
+			"fees": {"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}], "margin_multiple": 1, "max_margin_multiple": 4},
+			"templates": {"version": 1, "list": ["landing-2", "htlc-3", "htlc-4"]},
+		});
+		let srv = super::super::wallet::operator_answering(info.clone());
+		let w = super::super::wallet::wallet_at_for_tests(&srv, &node_url);
+		let chain = arca_covenant::Chain::new(elements::BlockHash::all_zeros());
+		let m = w.margins(&info, asset).unwrap();
+		let mk_coin = |val: u64| ValidCoin {
+			id: arca_covenant::LeafId([0x77; 32]),
+			leaf: h4_leaf.policy(refunder, chain),
+			asset,
+			value: val,
+			sweep: None,
+			expiry: timeout,
+			hops: 1,
+			origin: arca_covenant::ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 },
+		};
+		let too_small = mk_coin(1_500);
+		let cp_small = w.checkpoint_margin_of(&too_small, &m).unwrap();
+		assert!(w.own_ending_out("test", &info, &too_small, &m, cp_small, key).is_err());
+
+		let ok_coin = mk_coin(50_000);
+		let cp_ok = w.checkpoint_margin_of(&ok_coin, &m).unwrap();
+		let (ending_out, checked) = w.own_ending_out("claimed", &info, &ok_coin, &m, cp_ok, key).unwrap();
+		assert_eq!(ending_out.value, checked.value());
+		let lt = ending_out.leaf.landing.expect("supervised ending must carry landing-2 terms");
+		assert!(lt.own_index);
+		assert_eq!(lt.program, w.keys.landing_program().unwrap());
+		assert_eq!(lt.min_value, ending_out.value - 1_000);
+		assert_eq!(ending_out.json()["template"], json!("landing-2"));
 	}
 
 	/// The signer's refusal of a spend for a forfeit it holds names the salt

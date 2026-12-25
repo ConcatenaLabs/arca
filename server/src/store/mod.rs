@@ -178,6 +178,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
 	(54, include_str!("../../schema/V54__lightning_send_retry.sql")),
 	(55, include_str!("../../schema/V55__round_held.sql")),
 	(56, include_str!("../../schema/V56__plan_quote_terms.sql")),
+	(57, include_str!("../../schema/V57__supervised_htlc.sql")),
 ];
 
 /// A rebindable message the server asks the signer to sign, recorded before

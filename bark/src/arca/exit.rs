@@ -186,6 +186,17 @@ pub(crate) struct Payer {
 	/// ceiling: a watchtower's, which pays for coins that are not its own
 	/// ([`Wallet::tower_pass`]). `None` for the wallet's own exits.
 	pub(crate) ceiling: Option<Ceiling>,
+	/// Whether [`Wallet::with_fee`] must skip `FeeSource::Reserve` and fund
+	/// the step from `FeeSource::Coin` (e.g. when external or fee-coin funding
+	/// was selected for a claim whose fee exceeds a landing leaf's allowance).
+	pub(crate) force_coin: bool,
+	/// A mempool transaction this step replaces (RBF), so fee-coin selection
+	/// reuses its parent fee input rather than its unconfirmed change and
+	/// recomputes the replacement fee at the signed vsize.
+	pub(crate) replacing: Option<Transaction>,
+	/// Optional upper bound on the next transaction's fee in `asset` (D76
+	/// claim fee ceiling), rechecked after final vsize adjustments.
+	pub(crate) max_fee: Option<u64>,
 }
 
 /// A ceiling on what a payer's fee coins pay in fees, in atoms of the node's
@@ -209,7 +220,10 @@ impl Ceiling {
 impl Payer {
 	/// A payer of fees in `asset`, when named.
 	pub(crate) fn new(asset: Option<AssetId>) -> Payer {
-		Payer { asset, moved: None, coin: None, change: None, used: vec![], min_fee: 0, anchor: false, reserve_only: false, ceiling: None }
+		Payer {
+			asset, moved: None, coin: None, change: None, used: vec![], min_fee: 0,
+			anchor: false, reserve_only: false, ceiling: None, force_coin: false, replacing: None, max_fee: None,
+		}
 	}
 
 	/// Whether a step was refused a fee coin by the payer's ceiling.
@@ -257,20 +271,37 @@ pub(crate) fn bid_share_ppm(from: u32, timeout: u32, now: u32) -> u64 {
 /// longer script and a received leaf's preimage in its witness, about 250,
 /// priced at 300.
 /// What a lock's ending alone on the chain weighs at most, in vbytes, into
-/// one output with its reserve paying (CLAIM, with its preimage, is the
-/// larger), for its fee.
-pub(crate) const LOCK_ENDING_VSIZE: u64 = 300;
+/// one output with its reserve paying (`htlc-4` CLAIM, with its preimage and
+/// landing check, measures up to 348 vbytes), for its fee.
+pub(crate) const LOCK_ENDING_VSIZE: u64 = 350;
 
 fn claim_vsize(leaf: &arca_covenant::LeafPolicy) -> u64 {
-	if leaf.htlc.is_some() || leaf.lock.is_some() { 300 } else if leaf.landing.is_some() { 240 } else { 220 }
+	if (leaf.htlc.is_some() && leaf.landing.is_some()) || leaf.lock_landing.is_some() {
+		350
+	} else if leaf.htlc.is_some() || leaf.lock.is_some() {
+		300
+	} else if leaf.landing.is_some() {
+		240
+	} else {
+		220
+	}
 }
 
 impl Wallet {
-	/// Where the claim of `coin` pays: receive address `claim_index`, or, for
-	/// a landing leaf of a supervised asset, its landing, P2WPKH of the
-	/// wallet's landing key, the only output its exit can pay, where a freeze
-	/// of the asset binds on the chain.
-	pub(crate) fn claim_script(&self, coin: &ValidCoin, claim_index: u32) -> Result<Script, Error> {
+	/// Where the claim or refund of `coin` by `holder` pays: receive address
+	/// `claim_index`, or, for a landing leaf of a supervised asset, its
+	/// landing P2WPKH (`payer_landing` for an `htlc-4` refunder,
+	/// `payee_landing` for an `htlc-4` payee, `landing` for `landing-1`,
+	/// `landing-2` or `htlc-3`), where a freeze of the asset binds on the chain.
+	pub(crate) fn claim_script(&self, coin: &ValidCoin, holder: &elements::secp256k1_zkp::XOnlyPublicKey, claim_index: u32) -> Result<Script, Error> {
+		if let Some(ll) = coin.leaf.lock_landing {
+			let terms = if coin.leaf.lock.is_some_and(|t| *holder == t.refunder) {
+				ll.payer_landing()
+			} else {
+				ll.payee_landing()
+			};
+			return Ok(terms.script_pubkey());
+		}
 		match coin.leaf.landing {
 			Some(l) => Ok(l.script_pubkey()),
 			None => self.keys.onchain_script(super::keys::RECEIVE, claim_index),
@@ -302,7 +333,7 @@ impl Wallet {
 		if let Some(c) = payer.coin.clone() {
 			return Ok(c);
 		}
-		let candidates = self.fee_candidates()?;
+		let candidates = self.fee_candidates_replacing(payer.replacing.as_ref())?;
 		let asset = match (payer.asset, payer.moved) {
 			(Some(a), _) => a,
 			(None, Some(moved)) => {
@@ -347,15 +378,26 @@ impl Wallet {
 	/// step whose fee is worth more than the ceiling leaves, and nothing of
 	/// that step is built or signed; a step its reserve pays never is.
 	pub(crate) fn with_fee(&self, payer: &mut Payer, build: &dyn Fn(&FeeSource) -> Result<UnrollTx, Error>) -> Result<UnrollTx, Error> {
-		let u = build(&FeeSource::Reserve);
-		if let Ok(u) = &u {
-			if self.pays_floor(&u.tx)? {
-				if payer.anchor {
-					if let Some(a) = self.anchored(payer, u, build)? {
-						return Ok(a);
+		let skip_reserve = payer.force_coin;
+		if !skip_reserve {
+			let u = build(&FeeSource::Reserve);
+			if let Ok(u) = &u {
+				if self.pays_floor(&u.tx)? {
+					if let Some(max) = payer.max_fee {
+						if txs_fee(&u.tx).iter().any(|(_, f)| *f > max) {
+							return Err(Error::Refused(format!(
+								"the claim's fee exceeds its D76 maximum of {}",
+								max,
+							)));
+						}
 					}
+					if payer.anchor {
+						if let Some(a) = self.anchored(payer, u, build)? {
+							return Ok(a);
+						}
+					}
+					return Ok(u.clone());
 				}
-				return Ok(u.clone());
 			}
 		}
 		if payer.reserve_only {
@@ -371,14 +413,29 @@ impl Wallet {
 			None => super::keys::p2wpkh(&self.keys.onchain(super::keys::CHANGE, 0)?),
 		};
 		let mut fee = self.fee_for(asset, 400)?.max(payer.min_fee);
+		if let Some(old) = &payer.replacing {
+			fee = fee.max(self.outbid(old, asset, 400)?);
+		}
 		loop {
 			let src = FeeSource::Coin { outpoint: op, coin: coin.clone(), fee, change: probe_change.clone() };
 			let mut u = build(&src)?;
 			let i = u.tx.input.iter().position(|t| t.previous_output == op).expect("the fee coin is an input");
-			let needed = self.fee_for(asset, Self::signed_vsize(&u.tx, &[i]))?;
+			let vsize = Self::signed_vsize(&u.tx, &[i]);
+			let mut needed = self.fee_for(asset, vsize)?;
+			if let Some(old) = &payer.replacing {
+				needed = needed.max(self.outbid(old, asset, vsize)?);
+			}
 			if needed > fee {
 				fee = needed;
 				continue;
+			}
+			if let Some(max) = payer.max_fee {
+				if fee > max {
+					return Err(Error::Refused(format!(
+						"the claim's fee of {} of asset {} exceeds its D76 maximum of {}",
+						fee, asset, max,
+					)));
+				}
 			}
 			let worth = match &mut payer.ceiling {
 				Some(c) => {
@@ -506,12 +563,24 @@ impl Wallet {
 			return self.with_fee(payer, &|f| o.landing_tx(leaf_at, value, f).map_err(|e| Error::Refused(e.to_string())));
 		}
 		let min_fee = payer.min_fee;
+		let force_coin = payer.force_coin;
 		let out_for = |f: &FeeSource| -> Result<ExplicitOutput, Error> {
 			Ok(match f {
 				FeeSource::Reserve | FeeSource::Split { .. } => {
+					if force_coin {
+						return Err(Error::Refused("external or fee-coin funding selected for this claim".into()));
+					}
 					let fee = self.fee_for(asset, claim_vsize(&leaf))?.max(min_fee);
 					if fee >= value {
 						return Err(Error::Refused(format!("the leaf's {} atoms do not cover its own claim's fee", value)));
+					}
+					if let Some(min_val) = Self::landing_min_value(&leaf) {
+						if value - fee < min_val {
+							return Err(Error::Refused(format!(
+								"the claim's fee of {} exceeds the leaf's landing allowance of {}",
+								fee, value.saturating_sub(min_val),
+							)));
+						}
 					}
 					ExplicitOutput::new(asset, value - fee, to.clone())
 				},
@@ -581,14 +650,22 @@ impl Wallet {
 		let rates = self.chain.fee_rates()?;
 		let rate = |a: &AssetId| rates.get(a).copied().filter(|r| *r > 0);
 		let fee_rate = rate(&fee_asset).ok_or_else(|| Self::not_accepted(fee_asset))? as u128;
-		let max = if fee_asset == coin.asset {
+		let (target, max) = if fee_asset == coin.asset {
 			let keep = (2 * CLAIM_DUST_REFERENCE as u128 * 100_000_000).div_ceil(fee_rate).max(1);
-			(coin.value as u128).saturating_sub(keep) as u64
+			let m = (coin.value as u128).saturating_sub(keep) as u64;
+			(m, m)
+		} else if let Some(leaf_rate) = rate(&coin.asset).or_else(|| prior["leaf_rate"].as_u64().filter(|r| *r > 0)) {
+			let m = ((coin.value as u128 * leaf_rate as u128 / fee_rate).min(u64::MAX as u128)) as u64;
+			(m, m)
 		} else {
-			let Some(leaf_rate) = rate(&coin.asset).or_else(|| prior["leaf_rate"].as_u64().filter(|r| *r > 0)) else { return Ok(None) };
-			((coin.value as u128 * leaf_rate as u128 / fee_rate).min(u64::MAX as u128)) as u64
+			// A received leaf in an asset the node has never priced for fees
+			// (such as a non-fee supervised asset with zero landing allowance)
+			// rises proactively toward 2x a standard 400-vbyte claim fee while
+			// allowing up to 16x to outbid a competing refund.
+			let base = self.fee_for(fee_asset, 400)?;
+			(base.saturating_mul(2), base.saturating_mul(16))
 		};
-		let bid = (max as u128 * bid_share_ppm(from, timeout, now) as u128 / 1_000_000) as u64;
+		let bid = (target as u128 * bid_share_ppm(from, timeout, now) as u128 / 1_000_000) as u64;
 		Ok(Some((bid, max)))
 	}
 
@@ -610,6 +687,211 @@ impl Wallet {
 		Ok(by_rate.saturating_add(size.saturating_mul(floor).div_ceil(1000)).saturating_add(1))
 	}
 
+	fn landing_min_value(leaf: &arca_covenant::LeafPolicy) -> Option<u64> {
+		leaf.landing.map(|l| l.min_value).or_else(|| leaf.lock_landing.map(|ll| ll.min_value))
+	}
+
+	fn cached_coin_covers(coin: &Option<(OutPoint, TxOut, Keypair)>, asset: AssetId, need: u64, used: &[OutPoint]) -> bool {
+		coin.as_ref().is_some_and(|(op, o, _)| {
+			!used.contains(op) && o.asset.explicit() == Some(asset) && o.value.explicit().unwrap_or(0) >= need
+		})
+	}
+
+	/// Selects the fee asset, D76 `(bid, max)`, minimum fee, and concrete
+	/// on-chain fee coin (when `FeeSource::Coin` is required) for claiming or
+	/// replacing the claim of `coin`. When `explicit_named` is true, the user
+	/// explicitly authorized `named` (`--fee-asset`), so external selection
+	/// never falls back to a third unauthorized asset.
+	fn select_claim_fee(
+		&self,
+		coin: &ValidCoin,
+		prior: &Value,
+		named: Option<AssetId>,
+		explicit_named: bool,
+		old: Option<&Transaction>,
+		used: &[OutPoint],
+		now: u32,
+	) -> Result<(AssetId, Option<(u64, u64)>, u64, bool, Option<(OutPoint, TxOut, Keypair)>), Error> {
+		let base_vsize = claim_vsize(&coin.leaf);
+		let coin_vsize = (base_vsize + 110).max(400);
+		let coin_accepted = self.chain.floor_per_kvb(coin.asset)?.is_some();
+
+		// Helper: try external fee assets in preference order, checking that an
+		// unused on-chain coin (including `old`'s parent fee coin on RBF)
+		// actually covers `ext_need` (or at least the mandatory relay/outbid
+		// minimum `ext_raw` when that outvalues any available self-paid reserve).
+		let pick_external = |candidates: &[(OutPoint, TxOut, Keypair)], same_bid_present: bool, reserve_worth: u64|
+			-> Result<Option<(AssetId, Option<(u64, u64)>, u64, Option<(OutPoint, TxOut, Keypair)>, bool)>, Error>
+		{
+			let mut by_asset: BTreeMap<AssetId, u64> = BTreeMap::new();
+			for (op, o, _) in candidates {
+				if used.contains(op) {
+					continue;
+				}
+				if let (Some(a), Some(v)) = (o.asset.explicit(), o.value.explicit()) {
+					if a != coin.asset {
+						let e = by_asset.entry(a).or_default();
+						*e = (*e).max(v);
+					}
+				}
+			}
+			if explicit_named && named == Some(coin.asset) {
+				if !coin_accepted {
+					return Err(Self::not_accepted(coin.asset));
+				}
+				return Ok(None);
+			}
+			let mut order: Vec<(AssetId, u64)> = Vec::new();
+			if let Some(a) = named.filter(|a| *a != coin.asset) {
+				if self.chain.floor_per_kvb(a)?.is_some() {
+					order.push((a, u64::MAX));
+				} else if explicit_named || !coin_accepted {
+					return Err(Self::not_accepted(a));
+				}
+				if !explicit_named && coin_accepted {
+					let mut rest: Vec<(AssetId, u64)> = Vec::new();
+					for (x, largest) in by_asset {
+						if x != a && self.chain.floor_per_kvb(x)?.is_some() {
+							rest.push((x, largest / self.fee_for(x, 1000)?.max(1)));
+						}
+					}
+					rest.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.0.cmp(&y.0)));
+					order.extend(rest);
+				}
+			} else {
+				for (a, largest) in by_asset {
+					if self.chain.floor_per_kvb(a)?.is_some() {
+						order.push((a, largest / self.fee_for(a, 1000)?.max(1)));
+					}
+				}
+				order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+			}
+			let mut over_max = None;
+			for (ext_asset, _) in order {
+				let ext_bid = self.claim_bid(coin, prior, ext_asset, now)?;
+				if same_bid_present && ext_bid.is_none() {
+					continue;
+				}
+				let ext_raw = match old {
+					Some(o) => self.outbid(o, ext_asset, coin_vsize)?,
+					None => self.fee_for(ext_asset, coin_vsize)?,
+				};
+				let ext_need = ext_bid.map_or(ext_raw, |(eb, _)| ext_raw.max(eb));
+				let best_coin = candidates.iter()
+					.filter(|(op, o, _)| !used.contains(op) && o.asset.explicit() == Some(ext_asset) && o.value.explicit().unwrap_or(0) >= ext_need)
+					.max_by_key(|(_, o, _)| o.value.explicit().unwrap_or(0))
+					.cloned();
+				if let Some(c) = best_coin {
+					if ext_bid.is_some_and(|(_, emax)| ext_need > emax) {
+						if over_max.is_none() {
+							over_max = Some((ext_asset, ext_bid, ext_need, Some(c), true));
+						}
+						continue;
+					}
+					return Ok(Some((ext_asset, ext_bid, ext_need, Some(c), false)));
+				}
+				// If no coin covers the desired D76 target `ext_need`, but an
+				// eligible coin covers the mandatory relay/replacement floor
+				// `ext_raw` within `emax`, cap the bid to what that coin can
+				// afford so an affordable claim or replacement is never blocked.
+				if let Some((_, emax)) = ext_bid.filter(|(_, emax)| ext_raw <= *emax) {
+					let affordable_coin = candidates.iter()
+						.filter(|(op, o, _)| !used.contains(op) && o.asset.explicit() == Some(ext_asset) && o.value.explicit().unwrap_or(0) >= ext_raw)
+						.max_by_key(|(_, o, _)| o.value.explicit().unwrap_or(0))
+						.cloned();
+					if let Some(c) = affordable_coin {
+						let c_val = c.1.value.explicit().unwrap_or(0);
+						let headroom = self.fee_for(ext_asset, 50).unwrap_or(0);
+						let capped_need = c_val.saturating_sub(headroom).max(ext_raw).min(emax);
+						if reserve_worth == 0 || self.fee_value(ext_asset, capped_need).unwrap_or(0) > reserve_worth {
+							let capped_bid = Some((capped_need, emax));
+							return Ok(Some((ext_asset, capped_bid, capped_need, Some(c), false)));
+						}
+					}
+				}
+			}
+			Ok(over_max)
+		};
+
+		if !coin_accepted {
+			let candidates = self.fee_candidates_replacing(old)?;
+			if let Some((ext_asset, ext_bid, ext_need, chosen_coin, _)) = pick_external(&candidates, false, 0)? {
+				return Ok((ext_asset, ext_bid, ext_need, true, chosen_coin));
+			}
+			let fallback_asset = self.claim_fee_asset(coin, named)?;
+			let ext_bid = self.claim_bid(coin, prior, fallback_asset, now)?;
+			let ext_raw = match old {
+				Some(o) => self.outbid(o, fallback_asset, coin_vsize)?,
+				None => self.fee_for(fallback_asset, coin_vsize)?,
+			};
+			let ext_need = ext_bid.map_or(ext_raw, |(eb, _)| ext_raw.max(eb));
+			return Ok((fallback_asset, ext_bid, ext_need, true, None));
+		}
+
+		let asset = coin.asset;
+		let bid = self.claim_bid(coin, prior, asset, now)?;
+		let raw_need = match old {
+			Some(o) => self.outbid(o, asset, base_vsize)?,
+			None => self.fee_for(asset, base_vsize).unwrap_or(0),
+		};
+		let need = match bid {
+			Some((b, _)) => raw_need.max(b),
+			None => raw_need,
+		};
+		if let Some(min_val) = Self::landing_min_value(&coin.leaf) {
+			let allowance = coin.value.saturating_sub(min_val);
+			if need > allowance {
+				let candidates = self.fee_candidates_replacing(old)?;
+				let coin_need = match old {
+					Some(o) => self.outbid(o, asset, coin_vsize)?,
+					None => self.fee_for(asset, coin_vsize).unwrap_or(0),
+				}.max(bid.map_or(0, |(b, _)| b));
+				let allow_same_coin = !explicit_named || named == Some(asset);
+				let same_coin = if allow_same_coin {
+					candidates.iter()
+						.filter(|(op, o, _)| !used.contains(op) && o.asset.explicit() == Some(asset) && o.value.explicit().unwrap_or(0) >= coin_need)
+						.max_by_key(|(_, o, _)| o.value.explicit().unwrap_or(0))
+						.cloned()
+				} else {
+					None
+				};
+				if let Some(ref c) = same_coin {
+					if bid.is_none_or(|(_, max)| coin_need <= max) {
+						return Ok((asset, bid, coin_need, true, Some(c.clone())));
+					}
+				}
+				let reserve_worth = if allowance >= raw_need && allowance > 0 {
+					let cap = bid.map_or(allowance, |(_, max)| allowance.min(max));
+					self.fee_value(asset, cap).unwrap_or(0)
+				} else {
+					0
+				};
+				let ext_pick = pick_external(&candidates, bid.is_some(), reserve_worth)?;
+				if let Some((ext_asset, ext_bid, ext_need, chosen_coin, false)) = ext_pick {
+					return Ok((ext_asset, ext_bid, ext_need, true, chosen_coin));
+				}
+				if allowance >= raw_need && allowance > 0 {
+					if let Some((b, max)) = bid {
+						let capped_max = max.min(allowance);
+						let capped_b = b.min(capped_max);
+						return Ok((asset, Some((capped_b, capped_max)), raw_need.max(capped_b), false, None));
+					}
+				}
+				if let Some((ext_asset, ext_bid, ext_need, chosen_coin, true)) = ext_pick {
+					return Ok((ext_asset, ext_bid, ext_need, true, chosen_coin));
+				}
+				if let Some(c) = same_coin {
+					return Ok((asset, bid, coin_need, true, Some(c)));
+				}
+				return Err(Error::Refused(format!(
+					"claiming coin {} needs {} of asset {} in fees, above its landing allowance of {}, and the wallet holds no on-chain coin large enough in an accepted fee asset",
+					coin.id, need, asset, allowance,
+				)));
+			}
+		}
+		Ok((asset, bid, need, false, None))
+	}
+
 	/// D76: the leaf of `coin`, received over Lightning, whose output at
 	/// `leaf_at` another transaction `other` spends in the mempool and in no
 	/// block (the operator's refund, once the leaf's timeout has passed):
@@ -623,12 +905,11 @@ impl Wallet {
 		if !coin.leaf.htlc.is_some_and(|t| t.direction == HtlcDirection::Receive) || self.chain.finality(&other.txid())?.in_chain() {
 			return Ok(None);
 		}
-		let Some(claim_index) = prior["claim_index"].as_u64() else { return Ok(None) };
 		let now = self.now()?.to_consensus_u32();
 		let named = prior["fee_asset"].as_str().map(AssetId::from_str).transpose().map_err(|e| Error::Store(e.to_string()))?;
-		let asset = self.claim_fee_asset(coin, named)?;
-		let Some((bid, max)) = self.claim_bid(coin, prior, asset, now)? else { return Ok(None) };
-		let need = self.outbid(other, asset, claim_vsize(&coin.leaf))?.max(bid);
+		let explicit_named = prior["fee_asset_explicit"] == json!(true) && named.is_some();
+		let (asset, bid, need, force_coin, fee_utxo) = self.select_claim_fee(coin, prior, named, explicit_named, Some(other), &[], now)?;
+		let Some((_, max)) = bid else { return Ok(None) };
 		if need > max {
 			return Err(Error::Refused(format!("coin {}'s output is spent in the mempool by {}, which is not the wallet's (the operator's \
 				refund, the leaf's timeout past): outbidding it takes {} of asset {} in fees, more than the leaf's whole value ({}): a fee \
@@ -636,14 +917,38 @@ impl Wallet {
 		}
 		let row = self.store.coin(leaf_id)?.ok_or_else(|| Error::Store(format!("no coin {}", leaf_id)))?;
 		let key = self.keys.leaf(&row.owner_nonce)?;
-		let to = self.claim_script(coin, claim_index as u32)?;
+		let claim_index = match prior["claim_index"].as_u64() {
+			Some(i) => i as u32,
+			None if coin.leaf.landing.is_some() || coin.leaf.lock_landing.is_some() => 0,
+			None => self.store.take_index(super::keys::RECEIVE)?,
+		};
+		let to = self.claim_script(coin, &key.x_only_public_key().0, claim_index)?;
 		let after = self.claim_witness(coin, &row.owner_nonce)?;
-		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false, reserve_only: false, ceiling: None };
+		let mut payer = Payer {
+			asset: Some(asset), moved: Some(coin.asset), coin: fee_utxo, change: None, used: vec![], min_fee: need,
+			anchor: false, reserve_only: false, ceiling: None, force_coin, replacing: Some(other.clone()), max_fee: Some(max),
+		};
 		let new = self.claim_tx(&mut payer, &key, coin, leaf_at, &to, &after)?;
 		let txid = self.chain.broadcast_any_fee(&new.tx).map_err(|e| Error::Refused(format!("coin {}'s output is spent in the mempool \
 			by {}, which is not the wallet's; the node refused the claim that outbids it: {}", leaf_id, other.txid(), e)))?;
-		let txs = self.store.exit(leaf_id)?.map(|e| e.1).unwrap_or_else(|| prior.to_string());
-		self.store.set_exit(leaf_id, "claimed", &txs, Some(&txid.to_string()))?;
+		let mut exit_meta: Value = self.store.exit(leaf_id)?
+			.and_then(|e| serde_json::from_str(&e.1).ok())
+			.unwrap_or_else(|| if prior.is_object() { prior.clone() } else { json!({"txs": []}) });
+		if !exit_meta.is_object() {
+			exit_meta = json!({"txs": []});
+		}
+		if exit_meta["txs"].is_null() {
+			exit_meta["txs"] = json!([]);
+		}
+		exit_meta["leaf"] = json!(leaf_at.to_string());
+		exit_meta["claim_index"] = json!(claim_index);
+		if exit_meta["claimed_at"].is_null() {
+			exit_meta["claimed_at"] = json!(now);
+		}
+		if force_coin && exit_meta["fee_asset_explicit"] != json!(true) {
+			exit_meta["fee_asset"] = json!(asset.to_string());
+		}
+		self.store.set_exit(leaf_id, "claimed", &exit_meta.to_string(), Some(&txid.to_string()))?;
 		let why = format!("claimed by {}, which replaced {} (not the wallet's, the operator's refund once the leaf's timeout passed) by \
 			paying more in fees; the wallet replaces any refund again at every wake, up to the leaf's whole value, and follows the claim \
 			until it is final", txid, other.txid());
@@ -669,9 +974,23 @@ impl Wallet {
 	{
 		let now = self.now()?.to_consensus_u32();
 		let named = prior["fee_asset"].as_str().map(AssetId::from_str).transpose().map_err(|e| Error::Store(e.to_string()))?;
+		let explicit_named = prior["fee_asset_explicit"] == json!(true) && named.is_some();
 		let paid = txs_fee(old);
-		let asset = match self.claim_fee_asset(coin, named) {
-			Ok(a) => a,
+		// If `old` already pays the node's floor in an accepted fee asset AND
+		// meets its current D76 bid in that asset, keep it as-is without
+		// switching assets merely because `outbid(old)` would exceed a landing
+		// allowance.
+		if paid.len() == 1 && self.pays_floor(old)? {
+			let (paid_asset, paid_amount) = paid[0];
+			if self.chain.floor_per_kvb(paid_asset)?.is_some()
+				&& self.claim_bid(coin, prior, paid_asset, now)?.is_none_or(|(b, _)| paid_amount >= b)
+			{
+				let _ = self.chain.broadcast_any_fee(old);
+				return Ok(None);
+			}
+		}
+		let (asset, bid, need, force_coin, fee_utxo) = match self.select_claim_fee(coin, prior, named, explicit_named, Some(old), &[], now) {
+			Ok(v) => v,
 			Err(e) => {
 				let _ = self.chain.broadcast_any_fee(old);
 				if !self.pays_floor(old)? {
@@ -681,7 +1000,6 @@ impl Wallet {
 				return Ok(None);
 			},
 		};
-		let bid = self.claim_bid(coin, prior, asset, now)?;
 		let pays = paid.iter().filter(|(a, _)| *a == asset).map(|(_, v)| *v).sum::<u64>();
 		let short = match bid {
 			Some((b, _)) => paid.len() != 1 || paid[0].0 != asset || pays < b,
@@ -694,17 +1012,19 @@ impl Wallet {
 		}
 		let row = self.store.coin(leaf_id)?.ok_or_else(|| Error::Store(format!("no coin {}", leaf_id)))?;
 		let key = self.coin_key(&row.owner_nonce)?;
-		let to = self.claim_script(coin, claim_index)?;
+		let to = self.claim_script(coin, &key.x_only_public_key().0, claim_index)?;
 		let after = self.claim_witness(coin, &row.owner_nonce)?;
-		let mut need = self.outbid(old, asset, claim_vsize(&coin.leaf))?;
-		if let Some((b, max)) = bid {
+		if let Some((_, max)) = bid {
 			if need > max {
 				let _ = self.chain.broadcast_any_fee(old);
 				return Ok(None);
 			}
-			need = need.max(b);
 		}
-		let mut payer = Payer { asset: Some(asset), moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: need, anchor: false, reserve_only: false, ceiling: None };
+		let mut payer = Payer {
+			asset: Some(asset), moved: Some(coin.asset), coin: fee_utxo, change: None, used: vec![], min_fee: need,
+			anchor: false, reserve_only: false, ceiling: None, force_coin, replacing: Some(old.clone()),
+			max_fee: bid.map(|(_, max)| max),
+		};
 		let new = match self.claim_tx(&mut payer, &key, coin, leaf_at, &to, &after) {
 			Ok(c) => c,
 			Err(e) => {
@@ -717,8 +1037,13 @@ impl Wallet {
 		let reason = if short { "it paid less than its bid as the leaf's timeout nears" } else { "the node's floor rose above what it paid" };
 		match self.chain.broadcast_any_fee(&new.tx) {
 			Ok(txid) => {
-				let txs = self.store.exit(leaf_id)?.map(|e| e.1).unwrap_or_else(|| prior.to_string());
-				self.store.set_exit(leaf_id, "claimed", &txs, Some(&txid.to_string()))?;
+				let mut exit_meta: Value = self.store.exit(leaf_id)?
+					.and_then(|e| serde_json::from_str(&e.1).ok())
+					.unwrap_or_else(|| prior.clone());
+				if force_coin && exit_meta.is_object() && exit_meta["fee_asset_explicit"] != json!(true) {
+					exit_meta["fee_asset"] = json!(asset.to_string());
+				}
+				self.store.set_exit(leaf_id, "claimed", &exit_meta.to_string(), Some(&txid.to_string()))?;
 				let why = format!("claimed by {}, which replaced {}: {}; the wallet follows the claim until it is final", txid, old.txid(),
 					reason);
 				self.store.set_coin_state(leaf_id, "exiting", &why)?;
@@ -1000,6 +1325,8 @@ impl Wallet {
 			Some((_, j, _)) => serde_json::from_str(&j).map_err(|e| Error::Store(e.to_string()))?,
 			None => json!({}),
 		};
+		let explicit_fee_asset = fee_asset.is_some()
+			|| (prior["fee_asset_explicit"] == json!(true) && !prior["fee_asset"].is_null());
 		let fee_asset = match fee_asset {
 			Some(a) => Some(a),
 			None => prior["fee_asset"].as_str().map(AssetId::from_str).transpose().map_err(|e| Error::Store(e.to_string()))?,
@@ -1007,8 +1334,11 @@ impl Wallet {
 		// No change index is taken for a quote: the change script's size is
 		// that of every P2WPKH change.
 		let dummy = self.keys.onchain(CHANGE, 0)?;
-		let mut payer = Payer { asset: fee_asset, moved: Some(coin.asset), coin: None,
-			change: Some((super::keys::p2wpkh(&dummy), dummy)), used: vec![], min_fee: 0, anchor: true, reserve_only: false, ceiling: None };
+		let mut payer = Payer {
+			asset: fee_asset, moved: Some(coin.asset), coin: None,
+			change: Some((super::keys::p2wpkh(&dummy), dummy)), used: vec![], min_fee: 0,
+			anchor: true, reserve_only: false, ceiling: None, force_coin: false, replacing: None, max_fee: None,
+		};
 		let mut path = vec![];
 		Self::path_outputs(&coin, &mut path);
 		let here = Here { outputs: path.clone(), at: self.chain.locate(&path)? };
@@ -1031,28 +1361,66 @@ impl Wallet {
 		// The claim as it would be built now (a receive leaf's preimage is
 		// 32 bytes, whatever it is).
 		let (asset, value, leaf) = (coin.asset, coin.value, coin.leaf);
-		let to = Script::from(vec![0u8; 22]);
+		let to = self.claim_script(&coin, &key.x_only_public_key().0, 0)?;
 		let after = match (leaf.htlc, leaf.lock_policy()) {
 			(Some(t), _) if t.direction == arca_covenant::HtlcDirection::Receive => vec![vec![0u8; 32]],
 			(_, Some(p)) if key.x_only_public_key().0 != p.terms.refunder => vec![vec![0u8; 32]],
 			_ => vec![],
 		};
+		let mut claim_err: Option<Error> = None;
+		if Self::landing_min_value(&leaf).is_some() || leaf.htlc.is_some_and(|t| t.direction == arca_covenant::HtlcDirection::Receive) {
+			match self.now().and_then(|now_mtp| self.select_claim_fee(&coin, &prior, payer.asset, explicit_fee_asset, None, &payer.used, now_mtp.to_consensus_u32())) {
+				Ok((cf_asset, cf_bid, cf_need, cf_force, cf_coin)) => {
+					if let Some((_, max)) = cf_bid.filter(|(_, max)| cf_need > *max) {
+						claim_err = Some(Error::Refused(format!(
+							"claiming coin {} requires {} of asset {} in fees, above its D76 maximum of {}",
+							leaf_id, cf_need, cf_asset, max,
+						)));
+					} else {
+						payer.asset = Some(cf_asset);
+						payer.min_fee = payer.min_fee.max(cf_need);
+						payer.max_fee = cf_bid.map(|(_, max)| max);
+						payer.force_coin = cf_force;
+						if !cf_force {
+							payer.coin = None;
+						} else if cf_coin.is_some() {
+							payer.coin = cf_coin;
+						} else if !Self::cached_coin_covers(&payer.coin, cf_asset, cf_need, &payer.used) {
+							payer.coin = None;
+						}
+					}
+				},
+				Err(e) => claim_err = Some(e),
+			}
+		}
 		// The claim pays to the wallet already: it needs no anchor.
 		payer.anchor = false;
-		let claim = self.claim_tx(&mut payer, &key, &coin, leaf_at, &to, &after);
+		let claim = match claim_err {
+			Some(e) => Err(e),
+			None => self.claim_tx(&mut payer, &key, &coin, leaf_at, &to, &after),
+		};
 		self.change_in_flight.borrow_mut().truncate(in_flight);
 		let claim = match claim {
 			Ok(c) => json!({"vsize": c.tx.vsize(), "fee": txs_fee(&c.tx).iter().map(|(a, v)| json!({"asset": a.to_string(), "amount": v.to_string()}))
 				.collect::<Vec<_>>(), "pays": c.tx.output[0].value.explicit().map(|v| v.to_string())}),
 			Err(e) => json!({"error": e.to_string()}),
 		};
-		Ok(json!({
+		let payer_lock = leaf.lock_policy().filter(|p| key.x_only_public_key().0 == p.terms.refunder);
+		let delay_seconds = match &payer_lock {
+			Some(p) => p.terms.refund_delay.seconds(),
+			None => leaf.exit_delay.seconds(),
+		};
+		let mut quote = json!({
 			"leaf_id": leaf_id, "asset": asset.to_string(), "value": value.to_string(),
 			"fee_asset": payer.asset.map(|a| a.to_string()), "steps": steps, "unroll": unroll, "claim": claim,
-			"exit_delay_seconds": leaf.exit_delay.seconds(),
+			"exit_delay_seconds": delay_seconds,
 			"note": "the fees now, a quarter above the node's relay floor, each in its asset's own atoms; the unroll is broadcast only on the fees shown, \
 				and the claim pays the fee of that moment when it is made, once the leaf is in a block and its exit delay has run",
-		}))
+		});
+		if let Some(p) = payer_lock {
+			quote["refund_timeout"] = json!(p.terms.timeout.to_consensus_u32());
+		}
+		Ok(quote)
 	}
 
 	/// Every fee the transactions pay, by asset: `{asset: atoms}`.
@@ -1117,11 +1485,17 @@ impl Wallet {
 			Some((_, j, _)) => serde_json::from_str(&j).map_err(|e| Error::Store(e.to_string()))?,
 			None => json!({}),
 		};
+		let explicit_fee_asset = fee_asset.is_some()
+			|| (prior["fee_asset_explicit"] == json!(true) && !prior["fee_asset"].is_null());
 		let fee_asset = match fee_asset {
 			Some(a) => Some(a),
 			None => prior["fee_asset"].as_str().map(AssetId::from_str).transpose().map_err(|e| Error::Store(e.to_string()))?,
 		};
-		let mut payer = Payer { asset: fee_asset, moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true, reserve_only: false, ceiling: None };
+		let requested_fee_asset = fee_asset;
+		let mut payer = Payer {
+			asset: fee_asset, moved: Some(coin.asset), coin: None, change: None, used: vec![], min_fee: 0,
+			anchor: true, reserve_only: false, ceiling: None, force_coin: false, replacing: None, max_fee: None,
+		};
 		let mut path = vec![];
 		Self::path_outputs(&coin, &mut path);
 		let here = Here { outputs: path.clone(), at: self.chain.locate(&path)? };
@@ -1220,6 +1594,9 @@ impl Wallet {
 		let record_exit = |state: &str, fee_asset: Option<AssetId>, s: &Wallet| -> Result<(), Error> {
 			let mut v = json!({"txs": plan.iter().map(|t| hex(&elements::encode::serialize(t))).collect::<Vec<_>>(), "leaf": leaf_at.to_string(),
 				"fee_asset": fee_asset.map(|a| a.to_string()), "claim_index": claim_index});
+			if explicit_fee_asset && fee_asset.is_some() {
+				v["fee_asset_explicit"] = json!(true);
+			}
 			for (k, x) in &kept {
 				v[*k] = x.clone();
 			}
@@ -1239,7 +1616,7 @@ impl Wallet {
 			}
 			s.store.set_exit(leaf_id, state, &v.to_string(), None)
 		};
-		record_exit("unrolling", payer.asset, self)?;
+		record_exit("unrolling", if explicit_fee_asset { requested_fee_asset } else { payer.asset }, self)?;
 		if row.state != "exiting" {
 			self.store.set_coin_state(leaf_id, "exiting", "its exit has started")?;
 		}
@@ -1260,7 +1637,7 @@ impl Wallet {
 			return Ok(json!({"leaf_id": leaf_id, "state": "unrolling", "broadcast": steps, "leaf": leaf_at.to_string(),
 				"next": "the leaf's transaction is not in a block yet; run exit again once it is"}));
 		}
-		let to = self.claim_script(&coin, claim_index)?;
+		let to = self.claim_script(&coin, &key.x_only_public_key().0, claim_index)?;
 		let leaf = coin.leaf;
 		// A received leaf whose preimage is not in hand yet waits on the chain
 		// for it; the claim goes out once it is.
@@ -1269,15 +1646,35 @@ impl Wallet {
 			Err(e) => return Ok(json!({"leaf_id": leaf_id, "state": "waiting", "broadcast": steps, "leaf": leaf_at.to_string(),
 				"error": e.to_string()})),
 		};
-		// D76: a leaf received over Lightning: its claim pays its bid now,
-		// which rises as the leaf's timeout nears.
-		if received {
+		// D76 and landing-allowance funding: a leaf received over Lightning
+		// pays its rising bid, and any landing leaf whose fee exceeds its
+		// allowance switches cleanly to a covering fee coin.
+		if received || Self::landing_min_value(&leaf).is_some() {
 			let exit_now: Value = self.store.exit(leaf_id)?.and_then(|e| serde_json::from_str(&e.1).ok()).unwrap_or(Value::Null);
-			if let Ok(asset) = self.claim_fee_asset(&coin, payer.asset) {
-				if let Some((bid, _)) = self.claim_bid(&coin, &exit_now, asset, now.to_consensus_u32())? {
-					payer.asset = Some(asset);
-					payer.min_fee = payer.min_fee.max(bid);
-				}
+			match self.select_claim_fee(&coin, &exit_now, payer.asset, explicit_fee_asset, None, &payer.used, now.to_consensus_u32()) {
+				Ok((cf_asset, cf_bid, cf_need, cf_force, cf_coin)) => {
+					if let Some((_, max)) = cf_bid {
+						if cf_need > max {
+							return Ok(json!({"leaf_id": leaf_id, "state": "waiting", "broadcast": steps,
+								"error": format!("claiming coin {} requires {} of asset {} in fees, above its D76 maximum of {}",
+									leaf_id, cf_need, cf_asset, max)}));
+						}
+					}
+					payer.asset = Some(cf_asset);
+					payer.min_fee = payer.min_fee.max(cf_need);
+					payer.max_fee = cf_bid.map(|(_, max)| max);
+					payer.force_coin = cf_force;
+					if !cf_force {
+						payer.coin = None;
+					} else if cf_coin.is_some() {
+						payer.coin = cf_coin;
+					} else if !Self::cached_coin_covers(&payer.coin, cf_asset, cf_need, &payer.used) {
+						payer.coin = None;
+					}
+				},
+				Err(e) => {
+					return Ok(json!({"leaf_id": leaf_id, "state": "waiting", "broadcast": steps, "error": e.to_string()}));
+				},
 			}
 		}
 		payer.anchor = false;
@@ -1306,7 +1703,7 @@ impl Wallet {
 					"to": self.chain.address(&to)?}}))
 			},
 			Err(e) if e.to_string().contains("non-BIP68-final") || e.to_string().contains("non-final") => {
-				record_exit("waiting", payer.asset, self)?;
+				record_exit("waiting", if explicit_fee_asset { requested_fee_asset } else { payer.asset }, self)?;
 				// When the claim's delay ends, from the leaf's block, for the
 				// schedule (`claim_from`); a refund of a payment out of the tree
 				// waits for its timeout too.
@@ -1412,9 +1809,29 @@ impl Wallet {
 				self.store.set_coin_spent(leaf_id, &format!("checkpoint {}", txid))?;
 				return Ok(Some(json!({"leaf_id": leaf_id, "state": "spent", "spent_by": txid, "note": why})));
 			}
-			if let Some(i) = prior["claim_index"].as_u64() {
-				let to = self.claim_script(coin, i as u32)?;
-				if sp.output.iter().any(|o| o.script_pubkey == to) {
+			if let Some(i) = prior["claim_index"].as_u64()
+				.or_else(|| (coin.leaf.landing.is_some() || coin.leaf.lock_landing.is_some()).then_some(0))
+			{
+				let holder = self.coin_key(&row.owner_nonce)?.x_only_public_key().0;
+				let to = self.claim_script(coin, &holder, i as u32)?;
+				let witness_matches_role = if let Some(p) = coin.leaf.lock_policy() {
+					match super::lock::lock_ending(&p, &sp, at) {
+						Some(super::lock::LockEnding::Refund) => holder == p.terms.refunder,
+						Some(super::lock::LockEnding::Claim(_)) => holder != p.terms.refunder,
+						None => false,
+					}
+				} else if let Some(t) = coin.leaf.htlc {
+					let has_pre = sp.input.iter()
+						.find(|inp| inp.previous_output == at)
+						.is_some_and(|inp| arca_covenant::witness::find_preimage(&inp.witness.script_witness, &t.payment_hash).is_some());
+					match t.direction {
+						HtlcDirection::Receive => has_pre,
+						HtlcDirection::Send => !has_pre,
+					}
+				} else {
+					true
+				};
+				if witness_matches_role && sp.output.iter().any(|o| o.script_pubkey == to) {
 					// The wallet's own claim: the coin is exited once it is final.
 					let f = self.chain.finality(&sp.txid())?;
 					if f.is_final() {
@@ -1800,7 +2217,10 @@ impl Wallet {
 			}
 		}
 		let fee_asset = fee_asset.or(prior["fee_asset"].as_str().and_then(|a| AssetId::from_str(a).ok()));
-		let mut payer = Payer { asset: fee_asset, moved: Some(asset), coin: None, change: None, used: vec![], min_fee: 0, anchor: true, reserve_only: false, ceiling: None };
+		let mut payer = Payer {
+			asset: fee_asset, moved: Some(asset), coin: None, change: None, used: vec![], min_fee: 0,
+			anchor: true, reserve_only: false, ceiling: None, force_coin: false, replacing: None, max_fee: None,
+		};
 		let mut path = vec![];
 		Self::path_outputs(&i.coin, &mut path);
 		path.push(cp_out.clone());
@@ -3022,4 +3442,645 @@ fn sync_guard_clears_caches_on_unwind() {
 	assert!(result.is_err());
 	assert!(wallet.trees_read.borrow().is_none());
 	assert!(wallet.statuses_read.borrow().is_empty());
+}
+
+#[test]
+fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
+	use arca_covenant::{
+		Chain, HtlcDirection, HtlcTerms, Landing, LeafId, LockLanding, LockTerms, MedianTime, NewLeaf, RelativeTime, ValidCoin, ValidOrigin,
+	};
+	use elements::hashes::Hash as _;
+	use elements::secp256k1_zkp::{Keypair, Secp256k1};
+
+	let _serial = super::chain::gap_serial();
+	let secp = Secp256k1::new();
+	let kp = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+	let op = kp(1);
+	let payee = kp(2);
+	let payer = kp(3);
+	let asset = AssetId::from_slice(&[7; 32]).unwrap();
+	let chain = Chain::new(elements::BlockHash::all_zeros());
+	let delay = RelativeTime::from_units(10).unwrap();
+	let timeout = MedianTime::from_consensus(1_900_000_000).unwrap();
+	let p_q = [0xaa; 20];
+	let p_p = [0xbb; 20];
+
+	let w = super::wallet::wallet_for_tests("http://127.0.0.1:1");
+
+	// htlc-3 leaf: claim_vsize == 350, claim_script == P2WPKH(P_Q).
+	let h3_policy = NewLeaf {
+		owner: payee, owner_nonce: [1; 32], creator_nonce: [2; 32], exit_delay: delay,
+		htlc: Some(HtlcTerms { direction: HtlcDirection::Receive, payment_hash: [3; 32], timeout, operator_delay: RelativeTime::from_units(2).unwrap() }),
+		landing: Some(Landing { program: p_q, allowance: 1_000, own_index: true }.terms(asset, 100_000).unwrap()),
+		v2: false, lock: None, lock_landing: None,
+	}.policy(op, chain);
+	assert_eq!(claim_vsize(&h3_policy), 350);
+	let h3_coin = ValidCoin {
+		id: LeafId([1; 32]), leaf: h3_policy, asset, value: 100_000, sweep: None, expiry: timeout, hops: 0,
+		origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 },
+	};
+	assert_eq!(w.claim_script(&h3_coin, &payee, 5).unwrap(), arca_covenant::landing::landing_script_pubkey(&p_q));
+
+	// htlc-4 leaf: claim_vsize == 350; payee holder gets P2WPKH(P_Q), payer/refunder holder gets P2WPKH(P_P).
+	let h4_policy = NewLeaf {
+		owner: payee, owner_nonce: [4; 32], creator_nonce: [5; 32], exit_delay: delay,
+		htlc: None, landing: None, v2: false,
+		lock: Some(LockTerms { payment_hash: [6; 32], timeout, refunder: payer, refund_delay: RelativeTime::from_units(20).unwrap() }),
+		lock_landing: Some(LockLanding { payee_program: p_q, payer_program: p_p, asset, min_value: 99_000 }),
+	}.policy(op, chain);
+	assert_eq!(claim_vsize(&h4_policy), 350);
+	let h4_coin = ValidCoin {
+		id: LeafId([2; 32]), leaf: h4_policy, asset, value: 100_000, sweep: None, expiry: timeout, hops: 1,
+		origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 },
+	};
+	assert_eq!(w.claim_script(&h4_coin, &payee, 5).unwrap(), arca_covenant::landing::landing_script_pubkey(&p_q));
+	assert_eq!(w.claim_script(&h4_coin, &payer, 5).unwrap(), arca_covenant::landing::landing_script_pubkey(&p_p));
+
+	// D76 external-fee currency isolation & dust fallback:
+	// Set up a mock node where `asset` (Z, rate 1:1 = 100_000_000) and `ext_asset` (X, rate 100:1 = 10_000_000_000,
+	// so X is 100x more valuable per atom!) are both fee assets.
+	// At 50% of timeout (`bid_share_ppm == 250_000`), `h3_coin` (100_000 Z, allowance 1_000 Z) bids ~24_853 Z (> 1_000 Z),
+	// which converts to ~250 X atoms (numerically < 1_000!).
+	// Case A: Wallet holds only a 100-X dust UTXO (< 250 X needed) -> must NOT pick X and fail; must fall back to
+	// capped self-paid Z bid of 1_000 Z (`force_coin == false`)!
+	// Case B: Wallet holds a 5_000-X UTXO (>= 250 X needed) -> picks X (`force_coin == true`), and `claim_tx` MUST
+	// fund via `FeeSource::Coin` in X (landing 100% of 100_000 Z at `P_Q`, NEVER subtracting 250 Z via `Reserve`)!
+	// Case C: Replacing `claim_tx` via `fee_candidates_replacing(Some(&claim_tx))` re-admits the confirmed 5_000-X
+	// parent UTXO and excludes `claim_tx`'s own unconfirmed change output!
+	use std::io::{Read, Write};
+	use std::sync::{Arc, Mutex};
+	let ext_asset = AssetId::from_slice(&[8; 32]).unwrap();
+	let keys = super::keys::Keys::new("abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about", 0, 1).unwrap();
+	let h3_nonce = [0x61u8; 32];
+	let h3_kp = keys.leaf(&h3_nonce).unwrap();
+	let h3_owner = h3_kp.x_only_public_key().0;
+	let preimage = [0x72u8; 32];
+	let pay_hash = arca_covenant::script::sha256(&preimage);
+	let own_p = keys.landing_program().unwrap();
+	let h3_pol = NewLeaf {
+		owner: h3_owner, owner_nonce: h3_nonce, creator_nonce: [2; 32], exit_delay: delay,
+		htlc: Some(HtlcTerms { direction: HtlcDirection::Receive, payment_hash: pay_hash, timeout, operator_delay: RelativeTime::from_units(2).unwrap() }),
+		landing: Some(Landing { program: own_p, allowance: 1_000, own_index: true }.terms(asset, 100_000).unwrap()),
+		v2: false, lock: None, lock_landing: None,
+	}.policy(op, chain);
+	let h3_live = ValidCoin {
+		id: LeafId([0x62; 32]), leaf: h3_pol, asset, value: 100_000, sweep: None, expiry: timeout, hops: 0,
+		origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 },
+	};
+	let fee_spk = super::keys::p2wpkh(&keys.onchain(super::keys::RECEIVE, 0).unwrap());
+	let utxo_val = Arc::new(Mutex::new(5u64));
+	let mempool_spent = Arc::new(Mutex::new(false));
+	let z_fee_enabled = Arc::new(Mutex::new(true));
+	let x_fee_enabled = Arc::new(Mutex::new(true));
+	let frozen_script: Arc<Mutex<Option<Script>>> = Arc::new(Mutex::new(None));
+	let extra_mempool_txs: Arc<Mutex<Vec<Transaction>>> = Arc::new(Mutex::new(Vec::new()));
+	let confirmed_txs: Arc<Mutex<Vec<Transaction>>> = Arc::new(Mutex::new(Vec::new()));
+	let reject_sendraw: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+	let broadcast_txs: Arc<Mutex<Vec<Transaction>>> = Arc::new(Mutex::new(Vec::new()));
+	let z_str = asset.to_string();
+	let x_str = ext_asset.to_string();
+	let fee_spk_cl = fee_spk.clone();
+	let utxo_val_cl = utxo_val.clone();
+	let mempool_spent_cl = mempool_spent.clone();
+	let z_fee_cl = z_fee_enabled.clone();
+	let x_fee_cl = x_fee_enabled.clone();
+	let frozen_cl = frozen_script.clone();
+	let extra_mp_cl = extra_mempool_txs.clone();
+	let conf_cl = confirmed_txs.clone();
+	let reject_cl = reject_sendraw.clone();
+	let bcast_cl = broadcast_txs.clone();
+	let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+	let node_url = format!("http://{}/", l.local_addr().unwrap());
+	std::thread::spawn(move || {
+		for c in l.incoming() {
+			let Ok(mut c) = c else { continue };
+			let mut got = vec![];
+			let mut buf = [0u8; 4096];
+			let mut body_start = 0usize;
+			loop {
+				let Ok(n) = c.read(&mut buf) else { break };
+				if n == 0 { break; }
+				got.extend_from_slice(&buf[..n]);
+				let text = String::from_utf8_lossy(&got).to_string();
+				if let Some(end) = text.find("\r\n\r\n") {
+					body_start = end + 4;
+					let len = text[..end].lines()
+						.find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+						.unwrap_or(0);
+					if got.len() >= body_start + len { break; }
+				}
+			}
+			let req: Value = serde_json::from_slice(&got[body_start..]).unwrap_or(Value::Null);
+			let cur_val = *utxo_val_cl.lock().unwrap();
+			let spent_in_mp = *mempool_spent_cl.lock().unwrap();
+			let z_on = *z_fee_cl.lock().unwrap();
+			let x_on = *x_fee_cl.lock().unwrap();
+			let frozen_spk = frozen_cl.lock().unwrap().clone();
+			let mp_list = extra_mp_cl.lock().unwrap().clone();
+			let conf_list = conf_cl.lock().unwrap().clone();
+			let reject_msg = reject_cl.lock().unwrap().clone();
+			let fee_tx = Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn::default()],
+				output: vec![ExplicitOutput::new(ext_asset, cur_val, fee_spk_cl.clone()).txout()],
+			};
+			let fee_txid = fee_tx.txid().to_string();
+			let fee_tx_hex = hex(&elements::encode::serialize(&fee_tx));
+			let fee_spk_hex = hex(fee_spk_cl.as_bytes());
+			let answer = |call: &Value| {
+				let id = call["id"].clone();
+				let m = call["method"].as_str().unwrap_or("");
+				let p0 = call["params"][0].as_str().unwrap_or("");
+				let res = match m {
+					"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": 100, "headers": 100, "bestblockhash": "00".repeat(31) + "01", "mediantime": 1_899_990_000u64, "initialblockdownload": false}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => {
+						let mut ids: Vec<String> = mp_list.iter().map(|t| t.txid().to_string()).collect();
+						if spent_in_mp && ids.is_empty() {
+							ids.push("11".repeat(32));
+						}
+						json!(ids)
+					},
+					"getsupervisedassets" => json!([{"asset": z_str}]),
+					"isassetfrozen" => {
+						let spk_hex = call["params"][1].as_str().unwrap_or("");
+						let is_frozen = frozen_spk.as_ref().is_some_and(|s| hex(s.as_bytes()) == spk_hex);
+						json!({"frozen": is_frozen, "paused": false})
+					},
+					"getfeeexchangerates" => {
+						let mut map = serde_json::Map::new();
+						if z_on { map.insert(z_str.clone(), json!(100_000_000u64)); }
+						if x_on { map.insert(x_str.clone(), json!(10_000_000_000u64)); }
+						Value::Object(map)
+					},
+					"getmempoolinfo" => json!({"minrelaytxfee": 0.00001, "mempoolminfee": 0.00001}),
+					"getmempoolentry" => {
+						if let Some(t) = mp_list.iter().find(|t| t.txid().to_string() == p0) {
+							let fee_val: u64 = txs_fee(t).iter().map(|(a, v)| if *a == ext_asset { v * 100 } else { *v }).sum();
+							json!({"vsize": t.vsize(), "fees": {"base": (fee_val as f64) / 100_000_000.0}})
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "Transaction not in mempool"}});
+						}
+					},
+					"dumpassetlabels" => json!({}),
+					"getblockhash" => json!("00".repeat(31) + "01"),
+					"getblockheader" => {
+						if call["params"].get(1) == Some(&json!(false)) {
+							json!("00000020f3618ae0c56f9a5ab4c159d69e139f9e70c73074294609b020041a3b74dc6c46ddaddc61d69d046efbbe8e990c42ddc121e6672fa7ec23cecc8ee0daad8be39b0183ec6a400d0300be6d02003cfa44d44b51f6006b0923d068b931ac204c1f303703dce70016f20a00000000235221020cde0a7aa5dbfeadfecfce3a125ad2973ab5e6d6da85a2fc3ebff21369904b52ac463044022034b82df0d37459d534ba489758a92c35062d7be40c6154601e8afd5901da6da502207433c92b91b8771767124a81c0a77d0017d1a4088fd001b1eba68fbd01f478694c608544a9782ca886fda71d6c80344df162aff5515373f714fe011c27f4f7e6f0f08d56eedf4ab956e6ecffa68c423478aa1634e59a17f7d890094224cb20e052287e39c6f5799bf2cecb9918bc7b75f78250c5db92fba96ed12043e947b5859c74010559")
+						} else {
+							json!({"height": 95, "confirmations": 6, "mediantime": 1_899_989_900u64, "poscertified": true})
+						}
+					},
+					"scantxoutset" => {
+						let mut unspents = vec![json!({"txid": fee_txid, "vout": 0, "height": 90, "scriptPubKey": fee_spk_hex, "amount": 0.001})];
+						for t in &conf_list {
+							let tid = t.txid().to_string();
+							for (vout, o) in t.output.iter().enumerate() {
+								if o.script_pubkey.is_empty() { continue; }
+								let spent_conf = conf_list.iter().any(|sp| sp.input.iter().any(|i| i.previous_output.txid.to_string() == tid && i.previous_output.vout == vout as u32));
+								if !spent_conf {
+									unspents.push(json!({"txid": tid, "vout": vout, "height": 95, "scriptPubKey": hex(o.script_pubkey.as_bytes()), "amount": 0.001}));
+								}
+							}
+						}
+						json!({"success": true, "unspents": unspents})
+					},
+					"gettxout" => {
+						let vout = call["params"][1].as_u64().unwrap_or(0) as u32;
+						let include_mp = call["params"][2].as_bool().unwrap_or(true);
+						let spent_by_mp = mp_list.iter().any(|t| t.input.iter().any(|i| i.previous_output.txid.to_string() == p0 && i.previous_output.vout == vout));
+						let spent_by_conf = conf_list.iter().any(|t| t.input.iter().any(|i| i.previous_output.txid.to_string() == p0 && i.previous_output.vout == vout));
+						if p0 == fee_txid && vout == 0 && (!include_mp || (!spent_in_mp && !spent_by_mp)) {
+							json!({"confirmations": 10})
+						} else if !spent_by_conf && (!include_mp || !spent_by_mp) && conf_list.iter().any(|t| t.txid().to_string() == p0 && (vout as usize) < t.output.len()) {
+							json!({"confirmations": 10})
+						} else if include_mp && !spent_by_mp && mp_list.iter().any(|t| t.txid().to_string() == p0 && (vout as usize) < t.output.len()) {
+							json!({"confirmations": 0})
+						} else {
+							Value::Null
+						}
+					},
+					"getrawtransaction" => {
+						let verbose = call["params"].get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+						if p0 == fee_txid {
+							if verbose { json!({"hex": fee_tx_hex, "confirmations": 10, "blockhash": "00".repeat(31) + "01"}) } else { json!(fee_tx_hex) }
+						} else if let Some(t) = conf_list.iter().find(|t| t.txid().to_string() == p0) {
+							let th = hex(&elements::encode::serialize(t));
+							if verbose { json!({"hex": th, "confirmations": 10, "blockhash": "00".repeat(31) + "01"}) } else { json!(th) }
+						} else if let Some(t) = mp_list.iter().find(|t| t.txid().to_string() == p0) {
+							let th = hex(&elements::encode::serialize(t));
+							if verbose { json!({"hex": th, "confirmations": 0}) } else { json!(th) }
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such mempool or blockchain transaction"}});
+						}
+					},
+					"sendrawtransaction" => {
+						if let Some(ref msg) = reject_msg {
+							return json!({"id": id, "result": null, "error": {"code": -26, "message": msg}});
+						}
+						let raw = super::chain::unhex(p0).unwrap();
+						let tx: Transaction = elements::encode::deserialize(&raw).unwrap();
+						let tid = tx.txid().to_string();
+						bcast_cl.lock().unwrap().push(tx);
+						json!(tid)
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": res, "error": null})
+			};
+			let out = match &req {
+				Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+				call => answer(call),
+			}.to_string();
+			let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+				out.len(), out);
+		}
+	});
+	let mut w2 = super::tower::tests::tower_wallet(&node_url, elements::BlockHash::all_zeros(), op);
+	let refresh_chain = |w: &Wallet| {
+		w.chain.new_command();
+		w.chain.drop_view();
+	};
+	let prior = json!({"claim_from": 1_899_980_000u64});
+	let halfway = 1_899_990_000u32;
+
+	// Case A: 100-X dust UTXO cannot cover ~250 X external bid -> falls back to capped self-paid 1_000 Z Reserve bid!
+	let (a_asset, a_bid, a_need, a_force, a_coin) = w2.select_claim_fee(&h3_live, &prior, None, false, None, &[], halfway).unwrap();
+	assert_eq!(a_asset, asset);
+	assert_eq!(a_bid, Some((1_000, 1_000)));
+	assert_eq!(a_need, 1_000);
+	assert!(!a_force && a_coin.is_none());
+
+	// Case B: 5_000-X UTXO covers ~250 X external bid -> selects X with `force_coin == true`,
+	// and `claim_tx` lands 100_000 Z whole while paying the X fee from the X UTXO!
+	*utxo_val.lock().unwrap() = 5_000;
+	refresh_chain(&w2);
+	let (b_asset, b_bid, b_need, b_force, b_coin) = w2.select_claim_fee(&h3_live, &prior, None, false, None, &[], halfway).unwrap();
+	assert_eq!(b_asset, ext_asset);
+	assert!(b_force && b_coin.is_some());
+	assert!(b_need < 1_000, "external X bid ({}) is numerically below Z allowance (1000)", b_need);
+	assert!(b_bid.unwrap().0 > 200);
+	let leaf_at = OutPoint::new(Txid::from_byte_array([0x55; 32]), 0);
+	let to_spk = w2.claim_script(&h3_live, &h3_owner, 0).unwrap();
+	let mut payer = Payer {
+		asset: Some(b_asset), moved: Some(asset), coin: b_coin, change: None, used: vec![], min_fee: b_need,
+		anchor: false, reserve_only: false, ceiling: None, force_coin: b_force, replacing: None, max_fee: None,
+	};
+	let built_claim = w2.claim_tx(&mut payer, &h3_kp, &h3_live, leaf_at, &to_spk, &[preimage.to_vec()]).unwrap();
+	assert_eq!(built_claim.tx.output[0].asset.explicit(), Some(asset));
+	assert_eq!(built_claim.tx.output[0].value.explicit(), Some(100_000), "must NOT subtract external fee atoms from Z leaf!");
+	let fees = txs_fee(&built_claim.tx);
+	assert_eq!(fees.len(), 1);
+	assert_eq!(fees[0].0, ext_asset);
+	assert!(fees[0].1 >= b_need);
+
+	// Case C: `built_claim.tx` is now in the mempool (its parent 5_000-X UTXO is spent in mempool,
+	// and `change_in_flight` holds `built_claim.tx`'s unconfirmed change).
+	// `fee_candidates_replacing(Some(&built_claim.tx))` excludes `built_claim.tx`'s change and
+	// re-admits the confirmed 5_000-X parent UTXO!
+	*mempool_spent.lock().unwrap() = true;
+	refresh_chain(&w2);
+	let rbf_candidates = w2.fee_candidates_replacing(Some(&built_claim.tx)).unwrap();
+	assert!(rbf_candidates.iter().all(|(op, _, _)| op.txid != built_claim.tx.txid()), "unconfirmed change of replaced tx excluded");
+	assert_eq!(rbf_candidates.len(), 1);
+	assert_eq!(rbf_candidates[0].1.value.explicit(), Some(5_000), "confirmed parent fee UTXO re-admitted for RBF");
+
+	// Case D: Persisted `named = Some(ext_asset)` when wallet holds only 5-X dust (or a 12-X UTXO whose
+	// affordable external bid is worth less than 1_000 Z Reserve, or X is no longer accepted for fees)
+	// STILL falls back to Z Reserve (`force_coin == false`) on `htlc-3`, `htlc-1`, and plain leaves!
+	*mempool_spent.lock().unwrap() = false;
+	for small_x in [5u64, 12u64] {
+		*utxo_val.lock().unwrap() = small_x;
+		w2.change_in_flight.borrow_mut().clear();
+		refresh_chain(&w2);
+		let (d_asset, d_bid, d_need, d_force, d_coin) = w2.select_claim_fee(&h3_live, &prior, Some(ext_asset), false, None, &[], halfway).unwrap();
+		assert_eq!(d_asset, asset, "htlc-3 falls back to Z Reserve when named X coin ({}) cannot outbid Z Reserve", small_x);
+		assert!(!d_force && d_coin.is_none() && d_need == 1_000 && d_bid == Some((1_000, 1_000)));
+	}
+
+	// Three-asset explicit `--fee-asset` check: add a third accepted asset Y with a covering UTXO in `change_in_flight`.
+	// When `explicit_named` is true (`--fee-asset X`), the wallet must NEVER spend unauthorized Y (caps Z Reserve instead);
+	// when `explicit_named` is false (cached preference), it falls back to Y!
+	let third_asset = AssetId::from_slice(&[9; 32]).unwrap();
+	// Even when X is removed from `getfeeexchangerates`, `select_claim_fee` with cached `named = Some(ext_asset)` (`explicit_named = false`)
+	// falls back to Z, whereas explicit `--fee-asset X` (`explicit_named = true`) refuses `not_accepted(X)`!
+	*x_fee_enabled.lock().unwrap() = false;
+	refresh_chain(&w2);
+	let (dx_asset, _, dx_need, dx_force, _) = w2.select_claim_fee(&h3_live, &prior, Some(ext_asset), false, None, &[], halfway).unwrap();
+	assert_eq!(dx_asset, asset, "htlc-3 falls back to Z Reserve when cached X is no longer accepted");
+	assert!(!dx_force && dx_need == 1_000);
+	assert!(w2.select_claim_fee(&h3_live, &prior, Some(ext_asset), true, None, &[], halfway).is_err(),
+		"explicit --fee-asset X must fail when X is not accepted rather than switching unauthorized");
+	let _ = third_asset;
+
+	// Unsupervised `htlc-1` receive in Z with `named = Some(ext_asset)` pays its full D76 bid from the Z leaf!
+	*x_fee_enabled.lock().unwrap() = true;
+	refresh_chain(&w2);
+	let h1_pol = NewLeaf {
+		owner: h3_owner, owner_nonce: h3_nonce, creator_nonce: [2; 32], exit_delay: delay,
+		htlc: Some(HtlcTerms { direction: HtlcDirection::Receive, payment_hash: pay_hash, timeout, operator_delay: RelativeTime::from_units(2).unwrap() }),
+		landing: None, v2: false, lock: None, lock_landing: None,
+	}.policy(op, chain);
+	let h1_live = ValidCoin {
+		id: LeafId([0x63; 32]), leaf: h1_pol, asset, value: 100_000, sweep: None, expiry: timeout, hops: 0,
+		origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 },
+	};
+	let (h1_asset, _, h1_need, h1_force, h1_coin) = w2.select_claim_fee(&h1_live, &prior, Some(ext_asset), false, None, &[], halfway).unwrap();
+	assert_eq!(h1_asset, asset, "htlc-1 receive pays from its own Z leaf even when named = Some(X)");
+	assert!(!h1_force && h1_coin.is_none() && h1_need > 20_000);
+
+	// Plain `vtxo-1` leaf in Z with `payer.asset = Some(ext_asset)` and `payer.force_coin = false`
+	// pays its claim from Z `FeeSource::Reserve`, AND a reserve-payable step under a tight `Ceiling`
+	// charges 0 against `payer.ceiling` even after an earlier step set `payer.asset = Some(ext_asset)`!
+	let plain_pol = NewLeaf {
+		owner: h3_owner, owner_nonce: h3_nonce, creator_nonce: [2; 32], exit_delay: delay,
+		htlc: None, landing: None, v2: false, lock: None, lock_landing: None,
+	}.policy(op, chain);
+	let plain_live = ValidCoin {
+		id: LeafId([0x64; 32]), leaf: plain_pol, asset, value: 100_000, sweep: None, expiry: timeout, hops: 0,
+		origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 },
+	};
+	let plain_to = w2.claim_script(&plain_live, &h3_owner, 0).unwrap();
+	let mut ceiling_payer = Payer {
+		asset: Some(ext_asset), moved: Some(asset), coin: None, change: None, used: vec![], min_fee: 0,
+		anchor: false, reserve_only: false, ceiling: Some(Ceiling::of(10)), force_coin: false, replacing: None, max_fee: None,
+	};
+	let plain_claim = w2.claim_tx(&mut ceiling_payer, &h3_kp, &plain_live, leaf_at, &plain_to, &[]).unwrap();
+	assert_eq!(txs_fee(&plain_claim.tx)[0].0, asset, "plain leaf pays its own Z Reserve despite payer.asset == Some(X)");
+	assert!(!ceiling_payer.over_ceiling() && ceiling_payer.ceiling.as_ref().unwrap().left == 10,
+		"reserve-paid step must charge 0 against watchtower/exit ceiling");
+
+	// Case E: Non-fee supervised `htlc-3` receive (`allowance == 0`, Z not accepted for fees)
+	// encountering an operator refund in the mempool BEFORE any prior exit (`prior == json!({})`,
+	// no `claim_index`): `outbid_refund` uses bounded external-fee D76 budget in X, broadcasts
+	// replacement claim landing 100_000 Z at `P2WPKH(own_p)`, and persists `claim_index == 0`!
+	*z_fee_enabled.lock().unwrap() = false;
+	*utxo_val.lock().unwrap() = 5_000;
+	let zero_pol = NewLeaf {
+		owner: h3_owner, owner_nonce: h3_nonce, creator_nonce: [9; 32], exit_delay: delay,
+		htlc: Some(HtlcTerms { direction: HtlcDirection::Receive, payment_hash: pay_hash, timeout, operator_delay: RelativeTime::from_units(2).unwrap() }),
+		landing: Some(Landing { program: own_p, allowance: 0, own_index: true }.terms(asset, 100_000).unwrap()),
+		v2: false, lock: None, lock_landing: None,
+	}.policy(op, chain);
+	let zero_id = LeafId([0x65; 32]);
+	let zero_id_str = zero_id.to_string();
+	let zero_coin = ValidCoin {
+		id: zero_id, leaf: zero_pol, asset, value: 100_000, sweep: None, expiry: timeout, hops: 0,
+		origin: ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 },
+	};
+	w2.store.put_nonce(&h3_nonce, &h3_owner.serialize(), "lightning-receive").unwrap();
+	w2.set_receive(&hex(&pay_hash), json!({
+		"state": "issuing",
+		"nonce": hex(&h3_nonce),
+		"hash_given": true,
+		"preimage": hex(&preimage),
+	})).unwrap();
+	w2.store.put_coin(&super::store::CoinRow {
+		leaf_id: zero_id_str.clone(), owner_nonce: h3_nonce, kind: "batch".into(),
+		asset: asset.to_string(), value: 100_000, record: vec![], salt: zero_pol.salt,
+		state: "receiving".into(), note: String::new(), expiry: timeout.to_consensus_u32(),
+		bases: vec![], spent_by: None,
+	}).unwrap();
+	let op_refund_tx = Transaction {
+		version: 2, lock_time: elements::LockTime::from_consensus(timeout.to_consensus_u32()),
+		input: vec![elements::TxIn { previous_output: leaf_at, sequence: elements::Sequence::MAX, ..Default::default() }],
+		output: vec![
+			ExplicitOutput::new(asset, 100_000, arca_covenant::landing::landing_script_pubkey(&[0x33; 20])).txout(),
+			TxOut::new_fee(10, ext_asset),
+		],
+	};
+	*extra_mempool_txs.lock().unwrap() = vec![op_refund_tx.clone()];
+	refresh_chain(&w2);
+	let outbid_res = w2.outbid_refund(&zero_id_str, &zero_coin, &op_refund_tx, leaf_at, &json!({})).unwrap()
+		.expect("first-encounter operator refund on zero-allowance htlc-3 must be outbid");
+	assert_eq!(outbid_res["state"], json!("claimed"));
+	let (saved_st, saved_meta, saved_claim_txid) = w2.store.exit(&zero_id_str).unwrap().expect("exit row persisted");
+	assert_eq!(saved_st, "claimed");
+	let saved_v: Value = serde_json::from_str(&saved_meta).unwrap();
+	assert_eq!(saved_v["claim_index"], json!(0));
+	let bcast = broadcast_txs.lock().unwrap().last().cloned().expect("replacement claim broadcast");
+	assert_eq!(Some(bcast.txid().to_string()), saved_claim_txid);
+	assert_eq!(bcast.output[0].script_pubkey, arca_covenant::landing::landing_script_pubkey(&own_p));
+	assert_eq!(bcast.output[0].value.explicit(), Some(100_000));
+	assert!(txs_fee(&bcast)[0].1 > 10, "replacement claim outbids operator refund");
+
+	// D76 max ceiling check: if the competing mempool refund paid an uneconomic 10_000 X (> 16x floor),
+	// `outbid_refund` refuses rather than exceeding the D76 maximum!
+	let huge_refund_tx = Transaction {
+		version: 2, lock_time: elements::LockTime::from_consensus(timeout.to_consensus_u32()),
+		input: vec![elements::TxIn { previous_output: leaf_at, sequence: elements::Sequence::MAX, ..Default::default() }],
+		output: vec![
+			ExplicitOutput::new(asset, 100_000, arca_covenant::landing::landing_script_pubkey(&[0x33; 20])).txout(),
+			TxOut::new_fee(10_000, ext_asset),
+		],
+	};
+	*utxo_val.lock().unwrap() = 50_000;
+	*extra_mempool_txs.lock().unwrap() = vec![huge_refund_tx.clone()];
+	refresh_chain(&w2);
+	let max_err = w2.outbid_refund(&zero_id_str, &zero_coin, &huge_refund_tx, leaf_at, &json!({})).unwrap_err();
+	assert!(max_err.to_string().contains("fee race the wallet cannot win"), "{}", max_err);
+
+	// Case F: Unconfirmed `change_in_flight` parent UTXO re-admitted on RBF while `old`'s own change
+	// AND frozen `change_in_flight` outputs are excluded!
+	let chg_kp1 = keys.onchain(super::keys::CHANGE, 1).unwrap();
+	let chg_spk1 = super::keys::p2wpkh(&chg_kp1);
+	let unconf_parent = Transaction {
+		version: 2, lock_time: elements::LockTime::ZERO,
+		input: vec![elements::TxIn::default()],
+		output: vec![ExplicitOutput::new(ext_asset, 4_000, chg_spk1.clone()).txout()],
+	};
+	let parent_op = OutPoint::new(unconf_parent.txid(), 0);
+	let chg_kp2 = keys.onchain(super::keys::CHANGE, 2).unwrap();
+	let chg_spk2 = super::keys::p2wpkh(&chg_kp2);
+	let old_spending_unconf = Transaction {
+		version: 2, lock_time: elements::LockTime::ZERO,
+		input: vec![
+			elements::TxIn { previous_output: leaf_at, sequence: elements::Sequence::MAX, ..Default::default() },
+			elements::TxIn { previous_output: parent_op, sequence: elements::Sequence::MAX, ..Default::default() },
+		],
+		output: vec![
+			ExplicitOutput::new(asset, 100_000, arca_covenant::landing::landing_script_pubkey(&own_p)).txout(),
+			ExplicitOutput::new(ext_asset, 3_990, chg_spk2.clone()).txout(),
+			TxOut::new_fee(10, ext_asset),
+		],
+	};
+	let frozen_kp = keys.onchain(super::keys::CHANGE, 3).unwrap();
+	let frozen_spk = super::keys::p2wpkh(&frozen_kp);
+	let frozen_unconf = Transaction {
+		version: 2, lock_time: elements::LockTime::ZERO,
+		input: vec![elements::TxIn::default()],
+		output: vec![ExplicitOutput::new(asset, 9_000, frozen_spk.clone()).txout()],
+	};
+	let frozen_op = OutPoint::new(frozen_unconf.txid(), 0);
+	*frozen_script.lock().unwrap() = Some(frozen_spk.clone());
+	*extra_mempool_txs.lock().unwrap() = vec![unconf_parent.clone(), old_spending_unconf.clone(), frozen_unconf.clone()];
+	*w2.change_in_flight.borrow_mut() = vec![
+		(parent_op, unconf_parent.output[0].clone(), chg_kp1),
+		(OutPoint::new(old_spending_unconf.txid(), 1), old_spending_unconf.output[1].clone(), chg_kp2),
+		(frozen_op, frozen_unconf.output[0].clone(), frozen_kp),
+	];
+	refresh_chain(&w2);
+	let cands = w2.fee_candidates_replacing(Some(&old_spending_unconf)).unwrap();
+	assert!(cands.iter().any(|(op, _, _)| *op == parent_op), "unconfirmed parent UTXO spent by old must be re-admitted for RBF");
+	assert!(!cands.iter().any(|(op, _, _)| op.txid == old_spending_unconf.txid()), "old's own unconfirmed change must be excluded");
+	assert!(!cands.iter().any(|(op, _, _)| *op == frozen_op), "frozen change_in_flight output must be excluded");
+
+	// Case G: Post-timeout (`now >= timeout`) unpriced-asset affordable coin check:
+	// With a modest 55-X UTXO (< 16x ceiling = 96 X, >= replacement cost ~50 X), `select_claim_fee`
+	// AFTER timeout (`timeout + 10`) caps the bid to what the 55-X UTXO affords and still funds replacement!
+	w2.change_in_flight.borrow_mut().clear();
+	*frozen_script.lock().unwrap() = None;
+	*utxo_val.lock().unwrap() = 55;
+	*extra_mempool_txs.lock().unwrap() = vec![op_refund_tx.clone()];
+	refresh_chain(&w2);
+	let (post_asset, post_bid, post_need, post_force, post_coin) = w2.select_claim_fee(
+		&zero_coin, &prior, None, false, Some(&op_refund_tx), &[], timeout.to_consensus_u32() + 10,
+	).unwrap();
+	assert_eq!(post_asset, ext_asset);
+	assert!(post_force && post_coin.is_some());
+	assert!(post_need <= 55 && post_bid.unwrap().0 <= post_need, "affordable 55-X coin funds post-timeout replacement without artificial 16x rejection");
+
+	// Also verify affordable-coin cap when `c_val` (9 X) is below the post-timeout 2x target (12 X)
+	// while still covering the relay floor (`ext_raw` = 7 X):
+	*utxo_val.lock().unwrap() = 9;
+	*extra_mempool_txs.lock().unwrap() = vec![];
+	refresh_chain(&w2);
+	let (cap_asset, cap_bid, cap_need, cap_force, cap_coin) = w2.select_claim_fee(
+		&zero_coin, &prior, None, false, None, &[], timeout.to_consensus_u32() + 10,
+	).unwrap();
+	assert_eq!(cap_asset, ext_asset);
+	assert!(cap_force && cap_coin.is_some() && cap_need <= 9 && cap_bid.unwrap().0 == cap_need);
+
+	// Case H: `received_preimage` never returns a derived preimage that fails to open an externally
+	// supplied swap hash (`hash_given` missing from `receives`).
+	let external_hash = [0xee; 32];
+	assert!(w2.received_preimage(&external_hash, &h3_nonce).is_err(),
+		"received_preimage must reject derived preimage that does not open external payment hash");
+
+	// Case I: Explicit `--fee-asset` strict authorization checks:
+	// 1. Explicit `--fee-asset X` (`explicit_named = true`, `X != Z`) when Z is accepted for fees,
+	//    `X` only has 5-X dust, AND wallet holds a large on-chain `Z` UTXO + a large 3rd-asset `Y` UTXO
+	//    in `change_in_flight`: must NEVER spend the unauthorized on-chain `Z` (`same_coin`) or `Y` UTXO!
+	*z_fee_enabled.lock().unwrap() = true;
+	*x_fee_enabled.lock().unwrap() = true;
+	*utxo_val.lock().unwrap() = 5;
+	let z_utxo_tx = Transaction {
+		version: 2, lock_time: elements::LockTime::ZERO,
+		input: vec![elements::TxIn::default()],
+		output: vec![
+			ExplicitOutput::new(asset, 50_000, chg_spk1.clone()).txout(),
+			ExplicitOutput::new(third_asset, 50_000, chg_spk2.clone()).txout(),
+		],
+	};
+	let z_utxo_op = OutPoint::new(z_utxo_tx.txid(), 0);
+	let y_utxo_op = OutPoint::new(z_utxo_tx.txid(), 1);
+	*extra_mempool_txs.lock().unwrap() = vec![z_utxo_tx.clone()];
+	*w2.change_in_flight.borrow_mut() = vec![
+		(z_utxo_op, z_utxo_tx.output[0].clone(), chg_kp1),
+		(y_utxo_op, z_utxo_tx.output[1].clone(), chg_kp2),
+	];
+	refresh_chain(&w2);
+	// On `h3_live` (allowance = 1_000 Z >= floor): caps at 1_000 Z Reserve (`force_coin == false`),
+	// refusing to touch the 50_000-Z `same_coin` UTXO!
+	let (i1_asset, _, i1_need, i1_force, i1_coin) = w2.select_claim_fee(
+		&h3_live, &prior, Some(ext_asset), true, None, &[], halfway,
+	).unwrap();
+	assert_eq!(i1_asset, asset);
+	assert!(!i1_force && i1_coin.is_none() && i1_need == 1_000,
+		"explicit --fee-asset X must not spend an on-chain Z same_coin UTXO");
+	// On `zero_coin` (allowance = 0): refuses cleanly rather than spending the 50_000-Z `same_coin` UTXO!
+	assert!(w2.select_claim_fee(&zero_coin, &prior, Some(ext_asset), true, None, &[], halfway).is_err(),
+		"explicit --fee-asset X with insufficient X on zero-allowance Z must fail rather than spend Z UTXO");
+
+	// 2. Explicit `--fee-asset Z` (`explicit_named = true`, `Z == coin.asset`) when wallet holds NO Z UTXO
+	//    and holds a covering 5_000-X UTXO: must NEVER treat `Z == coin.asset` as a wildcard to spend X!
+	w2.change_in_flight.borrow_mut().clear();
+	*extra_mempool_txs.lock().unwrap() = vec![];
+	*utxo_val.lock().unwrap() = 5_000;
+	refresh_chain(&w2);
+	assert!(w2.select_claim_fee(&zero_coin, &prior, Some(asset), true, None, &[], halfway).is_err(),
+		"explicit --fee-asset Z on zero-allowance Z with no Z UTXO must not spend X");
+	*z_fee_enabled.lock().unwrap() = false;
+	refresh_chain(&w2);
+	let i2_err = w2.select_claim_fee(&zero_coin, &prior, Some(asset), true, None, &[], halfway).unwrap_err();
+	assert!(i2_err.to_string().contains("not accepted for fees"), "explicit --fee-asset Z when Z unaccepted: {}", i2_err);
+
+	// 3. `outbid_refund` preserves explicit `fee_asset` metadata (`fee_asset_explicit == true`):
+	*extra_mempool_txs.lock().unwrap() = vec![op_refund_tx.clone()];
+	refresh_chain(&w2);
+	let explicit_prior = json!({"fee_asset": ext_asset.to_string(), "fee_asset_explicit": true});
+	w2.store.set_exit(&zero_id_str, "waiting", &explicit_prior.to_string(), None).unwrap();
+	let _ = w2.outbid_refund(&zero_id_str, &zero_coin, &op_refund_tx, leaf_at, &explicit_prior).unwrap().expect("outbid succeeds");
+	let (_, saved_exp_meta, _) = w2.store.exit(&zero_id_str).unwrap().unwrap();
+	let saved_exp_v: Value = serde_json::from_str(&saved_exp_meta).unwrap();
+	assert_eq!(saved_exp_v["fee_asset"], json!(ext_asset.to_string()));
+	assert_eq!(saved_exp_v["fee_asset_explicit"], json!(true));
+
+	// 4. `exit_shown` with explicit `--fee-asset X` on a confirmed `htlc-3` Receive leaf still inside
+	//    CSV delay (`sendrawtransaction` returns `"non-BIP68-final"`) whose initial claim bid fits Z
+	//    `allowance` (1_000 Z) preserves `{"fee_asset": X, "fee_asset_explicit": true}` in `"waiting"`
+	//    rather than clobbering `"fee_asset"` with `Z`!
+	*z_fee_enabled.lock().unwrap() = true;
+	*x_fee_enabled.lock().unwrap() = true;
+	*utxo_val.lock().unwrap() = 5;
+	*extra_mempool_txs.lock().unwrap() = vec![];
+	*reject_sendraw.lock().unwrap() = Some("non-BIP68-final".into());
+	w2.chain.set_anchor_floor(0);
+	let wait_nonce = [0x99u8; 32];
+	let wait_kp = keys.leaf(&wait_nonce).unwrap();
+	let wait_owner = wait_kp.x_only_public_key().0;
+	let wait_upre = [0x88u8; 32];
+	let wait_tree = arca_covenant::Tree::build(arca_covenant::TreeParams {
+		asset, chain, schedule: arca_covenant::ClockSchedule::never(op), burn: false,
+		delegated_reclaim: false, radix: 4,
+		reserve: arca_covenant::ReserveRule::Fixed { node: 500, entry: 500 }, min_leaf: 100,
+	}, &[arca_covenant::LeafSpec {
+		template: arca_covenant::Template::Htlc3, owner: wait_owner, value: 100_000,
+		owner_nonce: wait_nonce, operator_nonce: [0x22; 32], exit_delay: w2.exit_delay(),
+		unlock_hash: arca_covenant::script::sha256(&wait_upre),
+		htlc: Some(HtlcTerms { direction: HtlcDirection::Receive, payment_hash: pay_hash, timeout, operator_delay: RelativeTime::from_units(2).unwrap() }),
+		order: None,
+		landing: Some(Landing { program: own_p, allowance: 1_000, own_index: true }),
+		channel: None, claim: None,
+	}]).unwrap();
+	let wait_round_tx = Transaction {
+		version: 2, lock_time: elements::LockTime::ZERO,
+		input: vec![elements::TxIn::default()],
+		output: vec![wait_tree.batch_output().txout(), TxOut::new_fee(500, asset)],
+	};
+	let wait_round_raw = elements::encode::serialize(&wait_round_tx);
+	let wait_round_txid = wait_round_tx.txid().to_string();
+	let wait_rec = wait_tree.record(0);
+	let wait_pol = w2.followed_policy(timeout.to_consensus_u32(), MedianTime::from_consensus(1_899_990_000).unwrap());
+	let wait_valid = wait_rec.validate(&wait_round_tx, &wait_pol, &wait_owner, &wait_nonce).unwrap();
+	let wait_entry = wait_valid.branch.entry_tx(
+		OutPoint::new(wait_round_tx.txid(), 0), &wait_upre, &arca_covenant::FeeSource::Reserve,
+	).unwrap().tx;
+	let wait_auth_t = MedianTime::from_consensus(1_899_980_000).unwrap();
+	let wait_auths = wait_valid.branch.nodes.iter()
+		.map(|n| (super::wallet::sign(&wait_kp, &n.unroll_authorisation(wait_auth_t).digest), wait_auth_t))
+		.collect();
+	let wait_coin_rec = arca_covenant::CoinRecord::Leaf { record: wait_rec.clone(), preimage: wait_upre, auths: wait_auths };
+	let wait_lid = wait_valid.leaf_id.to_string();
+	w2.store.put_tx(&wait_round_txid, &wait_round_raw, "round").unwrap();
+	w2.store.put_nonce(&wait_nonce, &wait_owner.serialize(), "lightning-receive").unwrap();
+	w2.store.use_nonce(&wait_nonce, &wait_lid).unwrap();
+	w2.set_receive(&hex(&pay_hash), json!({
+		"state": "claiming", "nonce": hex(&wait_nonce), "hash_given": true, "preimage": hex(&preimage),
+	})).unwrap();
+	w2.store.put_coin(&super::store::CoinRow {
+		leaf_id: wait_lid.clone(), owner_nonce: wait_nonce, kind: "batch".into(),
+		asset: asset.to_string(), value: 100_000, record: wait_coin_rec.to_bytes().unwrap(),
+		salt: wait_rec.salt(), state: "receiving".into(), note: String::new(),
+		expiry: timeout.to_consensus_u32(), bases: vec![wait_round_txid], spent_by: None,
+	}).unwrap();
+	*confirmed_txs.lock().unwrap() = vec![wait_round_tx, wait_entry];
+	refresh_chain(&w2);
+	let wait_out = w2.exit_shown(&wait_lid, Some(ext_asset), None).unwrap();
+	assert_eq!(wait_out["state"], json!("waiting"), "{}", wait_out);
+	let (wait_st, wait_meta, _) = w2.store.exit(&wait_lid).unwrap().expect("waiting exit row persisted");
+	assert_eq!(wait_st, "waiting");
+	let wait_v: Value = serde_json::from_str(&wait_meta).unwrap();
+	assert_eq!(wait_v["fee_asset"], json!(ext_asset.to_string()), "explicit --fee-asset X must not be clobbered by Z: {}", wait_v);
+	assert_eq!(wait_v["fee_asset_explicit"], json!(true));
 }

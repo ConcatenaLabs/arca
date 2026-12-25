@@ -959,12 +959,17 @@ impl Watcher {
 		}
 		let to = self.to_wallet().await?;
 		if self.accepted(asset).await?.is_some() {
-			let (_, dummy) = make(&[ExplicitOutput::new(asset, value, to.clone())], &FeeSource::Reserve).map_err(WatcherError::Build)?;
-			// The fee output is not there yet: allow for it.
-			let fee = self.wallet.fee_in(asset, sized(dummy, wallet_inputs) + 50).await?;
-			if value > fee.saturating_mul(2) {
-				let (made, _) = make(&[ExplicitOutput::new(asset, value - fee, to)], &FeeSource::Reserve).map_err(WatcherError::Build)?;
-				return Ok(Payout { made, fee_coin: None, fee: AssetAmount::new(asset, fee) });
+			if let Ok((_, dummy)) = make(&[ExplicitOutput::new(asset, value, to.clone())], &FeeSource::Reserve) {
+				// The fee output is not there yet: allow for it.
+				let fee = self.wallet.fee_in(asset, sized(dummy, wallet_inputs) + 50).await?;
+				if value > fee.saturating_mul(2) {
+					// On a landing-constrained spend (htlc-3), `value - fee` may lie
+					// below `min_value` when `fee > allowance`; fall through to an
+					// external wallet fee coin landing the full `value`.
+					if let Ok((made, _)) = make(&[ExplicitOutput::new(asset, value - fee, to.clone())], &FeeSource::Reserve) {
+						return Ok(Payout { made, fee_coin: None, fee: AssetAmount::new(asset, fee) });
+					}
+				}
 			}
 		}
 		let outs = [ExplicitOutput::new(asset, value, to)];
@@ -1021,12 +1026,14 @@ impl Watcher {
 			if self.accepted(*asset).await?.is_none() {
 				continue;
 			}
-			let (_, dummy) = make(&outs(None), &FeeSource::Reserve).map_err(WatcherError::Build)?;
-			// The fee output is not there yet: allow for it.
-			let fee = self.wallet.fee_in(*asset, sized(dummy, wallet_inputs) + 50).await?;
-			if *value > fee.saturating_mul(2) {
-				let (made, _) = make(&outs(Some((*asset, fee))), &FeeSource::Reserve).map_err(WatcherError::Build)?;
-				return Ok(Payout { made, fee_coin: None, fee: AssetAmount::new(*asset, fee) });
+			if let Ok((_, dummy)) = make(&outs(None), &FeeSource::Reserve) {
+				// The fee output is not there yet: allow for it.
+				let fee = self.wallet.fee_in(*asset, sized(dummy, wallet_inputs) + 50).await?;
+				if *value > fee.saturating_mul(2) {
+					if let Ok((made, _)) = make(&outs(Some((*asset, fee))), &FeeSource::Reserve) {
+						return Ok(Payout { made, fee_coin: None, fee: AssetAmount::new(*asset, fee) });
+					}
+				}
 			}
 		}
 		let first = *held.keys().next().ok_or_else(|| WatcherError::Build("nothing to pay out".into()))?;
@@ -1386,7 +1393,7 @@ impl Watcher {
 			let u = ks.finish(vec![sig.as_ref().to_vec()]);
 			let wallet = pay.fee_coin.map(|c| (n - 1, c)).into_iter().collect();
 			self.publish(Ready { tx: u.tx, wallet, fee: Some(pay.fee) }, "htlc_refund", leaf_id.to_vec(),
-				format!("the htlc-1 coin {} received under hash {}, never claimed, refunded at {}", hex(leaf_id),
+				format!("the {} coin {} received under hash {}, never claimed, refunded at {}", leaf.template(), hex(leaf_id),
 					hex(&terms.payment_hash), op)).await?;
 		}
 		Ok(())
@@ -1417,7 +1424,7 @@ impl Watcher {
 			let u = ks.finish(arca_covenant::HtlcTerms::claim_items(&sig, &preimage));
 			let wallet = pay.fee_coin.map(|c| (n - 1, c)).into_iter().collect();
 			self.publish(Ready { tx: u.tx, wallet, fee: Some(pay.fee) }, "htlc_claim", s.htlc_leaf_id.to_vec(),
-				format!("the htlc-1 coin {} of the payment of hash {}, paid, claimed with its preimage at {}", hex(&s.htlc_leaf_id),
+				format!("the {} coin {} of the payment of hash {}, paid, claimed with its preimage at {}", leaf.template(), hex(&s.htlc_leaf_id),
 					hex(&s.payment_hash), op)).await?;
 		}
 		Ok(())
@@ -2008,7 +2015,7 @@ impl Watcher {
 			return Ok(None);
 		}
 		for fa in self.fee_assets(asset) {
-			if self.accepted(fa).await?.is_none() {
+			if self.accepted(fa).await?.is_none() || self.wallet.asset_paused(fa).await? {
 				continue;
 			}
 			// A forfeit with a fee coin, and its share of a claim with one.

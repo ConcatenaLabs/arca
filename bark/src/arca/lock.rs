@@ -436,6 +436,16 @@ impl Wallet {
 		info["templates"]["list"].as_array().is_some_and(|l| l.iter().any(|t| t == TEMPLATE))
 	}
 
+	/// Whether the operator co-signs locks for `supervised` (`htlc-4` when
+	/// supervised, `htlc-2` otherwise).
+	pub(crate) fn operator_locks_for(info: &Value, supervised: bool) -> bool {
+		if supervised {
+			super::wallet::makes_htlc_4(info)
+		} else {
+			Self::operator_locks(info)
+		}
+	}
+
 	/// The key and nonce of the wallet's that holds `record`'s coin: its
 	/// owner's, or, for a lock the wallet made as its payer, its key for the
 	/// refund ([`refund_nonce`]), when that is the wallet's and the owner's
@@ -460,13 +470,26 @@ impl Wallet {
 	/// request the payer locks to ([`Self::lock_to`]).
 	pub fn lock_request(&mut self, asset: AssetId, value: u64, hash: [u8; 32], min_timeout: Option<u32>) -> Result<Value, Error> {
 		let info = self.server_info()?;
-		if !Self::operator_locks(&info) {
+		let rule = self.landing_rule(&info, asset)?;
+		if !Self::operator_locks_for(&info, rule.is_some()) {
+			if rule.is_some() {
+				return Err(Self::supervised_refusal(asset, "this operator co-signs no htlc-4 lock (templates.list does not name it)"));
+			}
 			return Err(Error::Refused("the operator co-signs no htlc-2 lock (templates.list does not name it)".into()));
+		}
+		if let Some(r) = rule {
+			let (frozen, paused) = self.landing_frozen(asset, &r.program)?;
+			if frozen || paused {
+				return Err(Error::Refused(format!("this wallet's landing key for supervised asset {} is {}: no htlc-4 lock request can be \
+					made now", asset, if paused { "paused by the issuer" } else { "frozen by the issuer" })));
+			}
+			arca_covenant::Landing { own_index: true, ..r }.terms(asset, value).map_err(|e| Error::Refused(e.to_string()))?;
 		}
 		let min = Self::min_leaf(&info, asset)?;
 		if value < min {
 			return Err(Error::Refused(format!("{} is below the operator's smallest leaf in asset {}, {}", value, asset, min)));
 		}
+		self.check_lock_ending_room(&info, asset, value, min, rule)?;
 		let h = hex(&hash);
 		if let Some(r) = self.lock_rec("payee", &h)? {
 			if r["state"] != "asked" {
@@ -474,7 +497,7 @@ impl Wallet {
 			}
 			return Ok(r["request"].clone());
 		}
-		let key = self.lock_key()?;
+		let key = self.lock_key_for(rule.is_some())?;
 		self.lock_request_keyed(&key, asset, value, hash, min_timeout)
 	}
 
@@ -491,14 +514,19 @@ impl Wallet {
 
 	/// The key a payee draws for a lock before it knows the hash (a swap's
 	/// maker that gives BTC, whose taker names the hash): what a lock
-	/// request carries of it, its nonce kept for the lock.
-	pub(crate) fn lock_key(&mut self) -> Result<Value, Error> {
+	/// request carries of it, its nonce kept for the lock, and for a
+	/// supervised asset (`htlc-4`) the payee's 20-byte landing program.
+	pub(crate) fn lock_key_for(&mut self, supervised: bool) -> Result<Value, Error> {
 		let nonce = self.keys.owner_nonce()?;
 		let owner = self.keys.leaf_xonly(&nonce)?;
 		self.store.put_nonce(&nonce, &owner.serialize(), "lock")?;
-		Ok(json!({"owner": hex(&owner.serialize()), "owner_nonce": hex(&nonce),
+		let mut key = json!({"owner": hex(&owner.serialize()), "owner_nonce": hex(&nonce),
 			"mailbox": hex(&self.keys.mailbox()?.x_only_public_key().0.serialize()), "exit_delay_units": self.cfg.exit_delay_units,
-			"reads": arca_covenant::RECORD_FORMATS}))
+			"reads": arca_covenant::RECORD_FORMATS});
+		if supervised {
+			key["landing"] = json!(hex(&self.keys.landing_program()?));
+		}
+		Ok(key)
 	}
 
 	/// [`Self::lock_request`] under a key drawn before ([`Self::lock_key`]).
@@ -545,10 +573,14 @@ impl Wallet {
 		}
 		self.check_chain(request, "lock request")?;
 		let info = self.server_info()?;
-		if !Self::operator_locks(&info) {
+		let asset = AssetId::from_str(request["asset"].as_str().unwrap_or("")).map_err(|e| Error::Parse(format!("the request's asset: {}", e)))?;
+		let rule = self.landing_rule(&info, asset)?;
+		if !Self::operator_locks_for(&info, rule.is_some()) {
+			if rule.is_some() {
+				return Err(Self::supervised_refusal(asset, "this operator co-signs no htlc-4 lock (templates.list does not name it)"));
+			}
 			return Err(Error::Refused("the operator co-signs no htlc-2 lock (templates.list does not name it)".into()));
 		}
-		let asset = AssetId::from_str(request["asset"].as_str().unwrap_or("")).map_err(|e| Error::Parse(format!("the request's asset: {}", e)))?;
 		let value = amount(&request["value"], "the request's value")?;
 		let hash = unhex32(request["payment_hash"].as_str().unwrap_or(""))?;
 		let h = hex(&hash);
@@ -590,10 +622,12 @@ impl Wallet {
 			return Err(Error::Refused(format!("a lock's timeout lies from median time {} (the payee's delay and the unroll out) to {} \
 				(the operator's furthest), and {} does not", least, most, timeout)));
 		}
-		let min = Self::min_leaf(&info, asset)?;
+		let min = Self::min_leaf(&info, asset)?
+			.max(rule.map_or(0, |r| r.allowance.saturating_add(1)));
 		if value < min {
 			return Err(Error::Refused(format!("{} is below the operator's smallest leaf in asset {}, {}", value, asset, min)));
 		}
+		self.check_lock_ending_room(&info, asset, value, min, rule)?;
 		// The payer's key for the refund, from the leaf's creator nonce.
 		let creator_nonce = random32();
 		let rn = refund_nonce(&creator_nonce);
@@ -602,7 +636,42 @@ impl Wallet {
 			payment_hash: hash, timeout: MedianTime::from_consensus(timeout).map_err(|e| Error::Parse(e.to_string()))?, refunder,
 			refund_delay,
 		};
-		let leaf = NewLeaf { lock_landing: None, lock: Some(terms), owner, owner_nonce, creator_nonce, exit_delay, htlc: None, landing: None, v2: false };
+		let lock_landing = match rule {
+			Some(own) => {
+				if !super::wallet::reads_htlc_4(request) || !super::wallet::reads_landing_2(request) {
+					return Err(Error::Refused("the payee's wallet is an older build that does not read htlc-4 locks; nothing is signed".into()));
+				}
+				let payee_hex = request["landing"].as_str()
+					.ok_or_else(|| Error::Refused("the lock request is for a supervised asset and names no payee landing program".into()))?;
+				let payee_program: [u8; 20] = super::chain::unhex(payee_hex).ok().and_then(|b| b.try_into().ok())
+					.ok_or_else(|| Error::Parse("the request's landing program: 20 bytes in hex".into()))?;
+				let (own_frozen, paused) = self.landing_frozen(asset, &own.program)?;
+				if own_frozen || paused {
+					return Err(Error::Refused(format!("this wallet's landing key for supervised asset {} is {}: nothing is signed",
+						asset, if paused { "paused by the issuer" } else { "frozen by the issuer" })));
+				}
+				let (payee_frozen, payee_paused) = self.landing_frozen(asset, &payee_program)?;
+				if payee_frozen || payee_paused {
+					return Err(Error::Refused(format!("the payee's landing key {} for supervised asset {} is {}: nothing is signed",
+						hex(&payee_program), asset, if payee_paused { "paused by the issuer" } else { "frozen by the issuer" })));
+				}
+				let terms_check = arca_covenant::Landing { program: payee_program, allowance: own.allowance, own_index: true }
+					.terms(asset, value).map_err(|e| Error::Refused(e.to_string()))?;
+				Some(arca_covenant::LockLanding {
+					payee_program,
+					payer_program: own.program,
+					asset,
+					min_value: terms_check.min_value,
+				})
+			},
+			None => {
+				if !request["landing"].is_null() {
+					return Err(Error::Refused("the lock request names a supervised landing program for an unsupervised asset".into()));
+				}
+				None
+			},
+		};
+		let leaf = NewLeaf { lock_landing, lock: Some(terms), owner, owner_nonce, creator_nonce, exit_delay, htlc: None, landing: None, v2: false };
 		let own_mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let to = Out { asset, value, leaf, mailbox, until: None, payer_mailbox: Some(own_mailbox) };
 		let to_out = to.explicit(self);
@@ -636,7 +705,7 @@ impl Wallet {
 		self.store.put_nonce(&rn, &refunder.serialize(), "lock refund")?;
 		let mut outs = vec![to];
 		if change > 0 {
-			let leaf = self.own_leaf_for("change")?;
+			let leaf = self.own_leaf_of("change", &info, asset, change)?;
 			outs.push(Out { asset, value: change, leaf, mailbox: own_mailbox, until: None, payer_mailbox: None });
 		}
 		// Recorded before the transfer is asked, so a restart finds it.
@@ -736,9 +805,6 @@ impl Wallet {
 	/// created by this wallet, preventing unsolicited locks from burning nonces
 	/// or occupying instant room.
 	pub(crate) fn check_incoming_lock(&self, nonce: &[u8; 32], purpose: &str, record: &CoinRecord) -> Result<(), Error> {
-		if record.has_htlc_3_or_4() {
-			return Err(Error::Unread("htlc-3 and htlc-4 are not enabled in this wallet build".into()));
-		}
 		let Some((lt, ..)) = lock_terms(record) else { return Ok(()); };
 		if purpose != "lock" {
 			return Err(Error::Refused(format!(
@@ -862,10 +928,26 @@ impl Wallet {
 		};
 		let (_, a) = self.held(&row)?;
 		let coin = &a.valid;
-		if coin.leaf.lock_landing.is_some() {
-			return Err(Error::Refused("htlc-4 locks are not enabled in this wallet build".into()));
+		let t = coin.leaf.lock.ok_or_else(|| Error::Refused("the lock is no htlc-2 or htlc-4 coin".into()))?;
+		let info = self.server_info()?;
+		match (self.landing_rule(&info, coin.asset)?, coin.leaf.lock_landing) {
+			(Some(own), Some(ll)) => {
+				if ll.payee_program != own.program {
+					return Err(Error::Refused("the htlc-4 lock's payee landing is not this wallet's landing key: nothing is to be paid for it".into()));
+				}
+				if ll.check(coin.asset, coin.value).ok() != Some(own.allowance) {
+					return Err(Error::Refused("the htlc-4 lock's allowance is not the operator's published allowance: nothing is to be paid for it".into()));
+				}
+				let (frozen, paused) = self.landing_frozen(coin.asset, &ll.payee_program)?;
+				if frozen || paused {
+					return Err(Error::Refused(format!("this wallet's landing key for supervised asset {} is {}: nothing is to be paid for the lock",
+						coin.asset, if paused { "paused by the issuer" } else { "frozen by the issuer" })));
+				}
+			},
+			(Some(_), None) => return Err(Error::Refused("the lock is of a supervised asset, and is htlc-2 rather than htlc-4: nothing is to be paid for it".into())),
+			(None, Some(_)) => return Err(Error::Refused("the lock is of an unsupervised asset, and carries htlc-4 landing terms: nothing is to be paid for it".into())),
+			(None, None) => {},
 		}
-		let t = coin.leaf.lock.ok_or_else(|| Error::Refused("the lock is no htlc-2 coin".into()))?;
 		let value = amount(&rec["value"], "the lock's value")?;
 		if coin.asset.to_string() != rec["asset"].as_str().unwrap_or("") || coin.value != value
 			|| rec["nonce"].as_str() != Some(&hex(&coin_nonce(&row)))
@@ -979,6 +1061,90 @@ impl Wallet {
 		Ok(json!({"payment_hash": hash, "state": "refunded", "transfer": answer}))
 	}
 
+	/// Verifies that a lock of `value` in `asset` leaves at least `min_leaf`
+	/// (and strictly above any supervised landing allowance) after the margins
+	/// of its cooperative claim or refund.
+	fn check_lock_ending_room(
+		&self,
+		info: &Value,
+		asset: AssetId,
+		value: u64,
+		min_leaf: u64,
+		rule: Option<arca_covenant::Landing>,
+	) -> Result<(), Error> {
+		let exit_delay = self.exit_delay();
+		let refund_delay = RelativeTime::from_units(
+			exit_delay.units().saturating_add(REFUND_DELAY_MARGIN_UNITS).max(1),
+		).map_err(|e| Error::Refused(e.to_string()))?;
+		let timeout = MedianTime::from_consensus(1_900_000_000).expect("valid median time");
+		let lock_landing = rule.map(|r| {
+			let t = arca_covenant::Landing { own_index: true, ..r }.terms(asset, value).map_err(|e| Error::Refused(e.to_string()))?;
+			Ok::<_, Error>(arca_covenant::LockLanding {
+				payee_program: r.program,
+				payer_program: r.program,
+				asset,
+				min_value: t.min_value,
+			})
+		}).transpose()?;
+		let lock_leaf = NewLeaf {
+			owner: self.operator,
+			owner_nonce: [0; 32],
+			creator_nonce: [0; 32],
+			exit_delay,
+			htlc: None,
+			landing: None,
+			v2: false,
+			lock: Some(LockTerms { payment_hash: [0; 32], timeout, refunder: self.operator, refund_delay }),
+			lock_landing,
+		}.policy(self.operator, self.genesis);
+		let coin = arca_covenant::ValidCoin {
+			id: arca_covenant::LeafId([0; 32]),
+			leaf: lock_leaf,
+			asset,
+			value,
+			sweep: None,
+			expiry: timeout,
+			hops: 1,
+			origin: arca_covenant::ValidOrigin::Transfer { inputs: vec![], outputs: vec![], index: 0 },
+		};
+		let m = self.margins(info, asset)?;
+		let cp = self.checkpoint_margin_of(&coin, &m)?;
+		let probe_leaf = NewLeaf {
+			lock_landing: None,
+			lock: None,
+			owner: self.operator,
+			owner_nonce: [0; 32],
+			creator_nonce: [0; 32],
+			exit_delay,
+			htlc: None,
+			landing: rule.map(|r| arca_covenant::LandingTerms {
+				program: r.program,
+				asset,
+				min_value: 1,
+				own_index: r.own_index,
+			}),
+			v2: rule.is_none() && self.asks_vtxo2(),
+		};
+		let probe = Out {
+			asset,
+			value: rule.map_or(1, |r| r.allowance.saturating_add(1)),
+			leaf: probe_leaf,
+			mailbox: self.operator,
+			until: None,
+			payer_mailbox: None,
+		};
+		let re = self.reassignment_margin_of(&coin, &probe, &m)?;
+		let total = cp.saturating_add(re);
+		let left = value.checked_sub(total).filter(|v| *v >= min_leaf).ok_or_else(|| Error::Refused(format!(
+			"after its ending margins of {}, a lock of {} in asset {} would leave less than {}",
+			total, value, asset, min_leaf,
+		)))?;
+		if let Some(r) = rule {
+			arca_covenant::Landing { own_index: true, ..r }.terms(asset, left).map_err(|e| Error::Refused(e.to_string()))?;
+		}
+		Ok(())
+	}
+
 	/// Gives the lock coin `row` up by `spend` into a leaf of the wallet's
 	/// own, its margins out of it.
 	fn end_lock(&mut self, row: CoinRow, spend: LockSpend, purpose: &str) -> Result<Value, Error> {
@@ -988,12 +1154,8 @@ impl Wallet {
 		let info = self.server_info()?;
 		let m = self.margins(&info, asset)?;
 		let cp = self.checkpoint_margin_of(&coin, &m)?;
-		let own = self.own_leaf_for(purpose)?;
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
-		let probe = Out { asset, value: 1, leaf: own, mailbox, until: None, payer_mailbox: None };
-		let re = self.reassignment_margin_of(&coin, &probe, &m)?;
-		let checked = self.reclaim_margins_within_bound(&coin, cp, re, &probe)?;
-		let back = Out { value: checked.value(), ..probe };
+		let (back, checked) = self.own_ending_out(purpose, &info, &coin, &m, cp, mailbox)?;
 		let input = In { lock: Some(spend), row, checkpoint_value: coin.value - cp, coin };
 		self.transfer_back_checked(&[input], &[back], checked)
 	}
@@ -1462,31 +1624,41 @@ impl Wallet {
 			}
 		}
 		let key = self.coin_key(&row.owner_nonce)?;
-		let index = match rec["tower_claim_index"].as_u64() {
-			Some(i) => i as u32,
-			None => {
-				let i = self.store.take_index(super::keys::RECEIVE)?;
-				rec["tower_claim_index"] = json!(i);
-				self.set_lock(role, &hash, rec.clone())?;
-				i
-			},
-		};
-		let to = self.claim_script(&coin, index)?;
-		let policy = coin.leaf.lock_policy().ok_or_else(|| Error::Refused("the coin is no lock".into()))?;
-		let base = self.fee_for(coin.asset, super::exit::LOCK_ENDING_VSIZE)?.max(1);
-		let mut endings = vec![];
-		for k in ENDING_FEE_STEPS {
-			let fee = base.saturating_mul(k);
-			if fee >= coin.value {
-				break;
+		let index = if coin.leaf.lock_landing.is_some() {
+			0
+		} else {
+			match rec["tower_claim_index"].as_u64() {
+				Some(i) => i as u32,
+				None => {
+					let i = self.store.take_index(super::keys::RECEIVE)?;
+					rec["tower_claim_index"] = json!(i);
+					self.set_lock(role, &hash, rec.clone())?;
+					i
+				},
 			}
-			let out = [ExplicitOutput::new(coin.asset, coin.value - fee, to.clone())];
+		};
+		let to = self.claim_script(&coin, &key.x_only_public_key().0, index)?;
+		let policy = coin.leaf.lock_policy().ok_or_else(|| Error::Refused("the coin is no lock".into()))?;
+		let allowance = policy.landing.map(|ll| coin.value.saturating_sub(ll.min_value));
+		let mut endings = vec![];
+		if self.chain.floor_per_kvb(coin.asset)?.is_some() {
+			let base = self.fee_for(coin.asset, super::exit::LOCK_ENDING_VSIZE)?.max(1);
+			for k in ENDING_FEE_STEPS {
+				let fee = base.saturating_mul(k);
+				if fee >= coin.value || allowance.is_some_and(|a| fee > a) {
+					break;
+				}
+				let out = [ExplicitOutput::new(coin.asset, coin.value - fee, to.clone())];
+				let m = if role == "payee" { policy.claim_message(coin.asset, coin.value, &out) } else { policy.refund_message(coin.asset, coin.value, &out) }
+					.map_err(|e| Error::Refused(e.to_string()))?;
+				endings.push(json!({"out": coin.value - fee, "sig": hex(sign(&key, &m.digest).as_ref())}));
+			}
+		}
+		if policy.landing.is_some() || endings.is_empty() {
+			let out = [ExplicitOutput::new(coin.asset, coin.value, to.clone())];
 			let m = if role == "payee" { policy.claim_message(coin.asset, coin.value, &out) } else { policy.refund_message(coin.asset, coin.value, &out) }
 				.map_err(|e| Error::Refused(e.to_string()))?;
-			endings.push(json!({"out": coin.value - fee, "sig": hex(sign(&key, &m.digest).as_ref())}));
-		}
-		if endings.is_empty() {
-			return Err(Error::Refused(format!("the lock's {} atoms do not cover its ending's fee", coin.value)));
+			endings.push(json!({"out": coin.value, "sig": hex(sign(&key, &m.digest).as_ref())}));
 		}
 		let block = self.server_info().ok().and_then(|i| i["lightning"]["receive"]["block_seconds"].as_u64()).unwrap_or(60).max(1);
 		let act_from = match role {
@@ -2226,31 +2398,250 @@ mod test {
 	}
 
 	#[test]
-	fn htlc4_with_foreign_payee_program_is_unread_while_disabled() {
-		let timeout = 1_800_050_000u32;
-		let mut w = wallet_for_tests("http://127.0.0.1:1");
-		let row = payer_lock_coin_row(timeout, 7, timeout + 86_400);
-		let CoinRecord::Transfer(mut t) = CoinRecord::from_bytes(&row.record).unwrap() else { panic!("transfer") };
-		let out = &t.outputs[t.index as usize];
-		let foreign_program = [0xfe; 20];
-		assert_ne!(foreign_program, w.keys.landing_program().unwrap());
-		t.leaf.lock_landing = Some(arca_covenant::LockLanding {
-			payee_program: foreign_program,
-			payer_program: [0xfd; 20],
-			asset: out.asset,
-			min_value: out.value - 1_000,
-		});
-		let htlc4 = CoinRecord::Transfer(t);
-		assert!(htlc4.has_htlc_4());
-		assert!(htlc4.has_htlc_3_or_4());
-		let bytes = htlc4.to_bytes().unwrap();
-		assert_eq!(bytes[1], 12);
+	fn htlc4_validates_payee_vs_payer_landing_program() {
+		use std::io::{Read, Write};
+		use arca_covenant::sign::sign_digest;
+		use arca_covenant::{BoardRecord, Chain, Landing, Pair, Template, Transfer, TransferInput, WalletPolicy};
+		use elements::hashes::Hash as _;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
 
-		let nonce = row.owner_nonce;
-		let nonce_hex = hex(&nonce);
-		w.set_lock("payee", &h(), json!({"role": "payee", "hash": h(), "nonce": nonce_hex, "state": "asked"})).unwrap();
-		assert!(matches!(w.check_incoming_lock(&nonce, "lock", &htlc4), Err(Error::Unread(_))));
-		assert!(matches!(w.accept_coin_as(&bytes, "", "mailbox", false), Err(Error::Unread(_))));
-		assert!(!w.another_stores_coin(&bytes));
+		let secp = Secp256k1::new();
+		let op_kp = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let sender_kp = Keypair::from_seckey_slice(&secp, &[2; 32]).unwrap();
+		let sender = sender_kp.x_only_public_key().0;
+		let sender_prog = [0xaa; 20];
+		let asset = AssetId::from_slice(&[1; 32]).unwrap();
+		let chain = Chain::new(elements::BlockHash::all_zeros());
+		let delay = RelativeTime::from_units(256).unwrap();
+		let now = 1_800_000_000u32;
+		let timeout = now + 50_000;
+
+		let board_rec = BoardRecord {
+			template: Template::Board1,
+			owner: sender,
+			owner_nonce: [2; 32],
+			operator_nonce: [3; 32],
+			exit_delay: delay,
+			asset,
+			value: 100_000,
+			chain,
+			operator: op,
+			landing: Some(Landing { program: sender_prog, allowance: 1_000, own_index: true }),
+		};
+		let board_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![],
+			output: vec![board_rec.output().txout()],
+		};
+		let board_txid = board_tx.txid();
+		let board_hex = hex(&elements::encode::serialize(&board_tx));
+		let board_coin = CoinRecord::Board(board_rec);
+		let policy = WalletPolicy {
+			chain,
+			operator: op,
+			now: MedianTime::from_consensus(now).unwrap(),
+			min_notice: RelativeTime::from_units(1).unwrap(),
+			horizon: 0,
+			min_exit_delay: RelativeTime::from_units(1).unwrap(),
+			max_exit_delay: RelativeTime::from_units(4096).unwrap(),
+			max_levels: 8,
+			min_reserve: arca_covenant::ReserveFloor::Atoms(0),
+			refuse_sweep: false,
+		};
+		let board_valid = board_coin.resolve(std::slice::from_ref(&board_tx), &policy).unwrap();
+		let board_id = board_valid.id.to_string();
+
+		// Minimal JSON-RPC node serving `board_tx` as final and `asset` as supervised/unfrozen.
+		let header = sequentia_ext::BlockHeader {
+			version: 0x20000000,
+			prev_blockhash: elements::BlockHash::all_zeros(),
+			merkle_root: elements::TxMerkleNode::from_byte_array(board_tx.txid().to_byte_array()),
+			time: now - 600,
+			height: 95,
+			ext: Default::default(),
+			bitcoin_anchor: Some((10, elements::BlockHash::all_zeros())),
+			pos_witness: None,
+		};
+		let block = sequentia_ext::Block { header: header.clone(), txdata: vec![board_tx.clone()] };
+		let block_hash = block.block_hash().to_string();
+		let header_hex = hex(&elements::encode::serialize(&header));
+		let block_hex = hex(&elements::encode::serialize(&block));
+		let board_spk_hex = hex(board_tx.output[0].script_pubkey.as_bytes());
+		let asset_str = asset.to_string();
+		let board_txid_str = board_txid.to_string();
+		let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let node_url = format!("http://{}/", l.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for c in l.incoming() {
+				let Ok(mut c) = c else { continue };
+				let mut got = vec![];
+				let mut buf = [0u8; 4096];
+				let mut body_start = 0usize;
+				loop {
+					let Ok(n) = c.read(&mut buf) else { break };
+					if n == 0 { break; }
+					got.extend_from_slice(&buf[..n]);
+					let text = String::from_utf8_lossy(&got).to_string();
+					if let Some(end) = text.find("\r\n\r\n") {
+						body_start = end + 4;
+						let len = text[..end].lines()
+							.find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+							.unwrap_or(0);
+						if got.len() >= body_start + len { break; }
+					}
+				}
+				let req: Value = serde_json::from_slice(&got[body_start..]).unwrap_or(Value::Null);
+				let answer = |call: &Value| {
+					let id = call["id"].clone();
+					let m = call["method"].as_str().unwrap_or("");
+					let p0 = call["params"][0].as_str().unwrap_or("");
+					let res = match m {
+						"getblockchaininfo" => json!({
+							"chain": "elementsregtest", "blocks": 100, "headers": 100,
+							"bestblockhash": block_hash, "mediantime": now, "initialblockdownload": false,
+						}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getmempoolinfo" => json!({"minrelaytxfee": 0.00001, "mempoolminfee": 0.00001}),
+						"getfeeexchangerates" => json!({asset_str.clone(): 100_000_000u64}),
+						"decodescript" => json!({"address": "ert1qtestaddress"}),
+						"dumpassetlabels" => json!({}),
+						"getrawmempool" => json!([]),
+						"getsupervisedassets" => json!([{"asset": asset_str}]),
+						"isassetfrozen" => json!({"frozen": false, "paused": false}),
+						"getrawtransaction" => {
+							if p0 == board_txid_str {
+								if call["params"][1].as_bool() == Some(true) {
+									json!({"hex": board_hex, "blockhash": block_hash, "confirmations": 6})
+								} else {
+									json!(board_hex)
+								}
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such mempool or blockchain transaction"}});
+							}
+						},
+						"getmempoolentry" => {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "Transaction not in mempool"}});
+						},
+						"getblockhash" => json!(block_hash),
+						"getblockheader" => {
+							if call["params"][1].as_bool() == Some(false) {
+								json!(header_hex)
+							} else {
+								json!({"hash": block_hash, "height": 95, "mediantime": now - 600, "confirmations": 6})
+							}
+						},
+						"getblock" => json!(block_hex),
+						"gettxout" => if p0 == board_txid_str { json!({"confirmations": 6}) } else { Value::Null },
+						"scantxoutset" => json!({
+							"success": true,
+							"unspents": [{"txid": board_txid_str, "vout": 0, "height": 95, "scriptPubKey": board_spk_hex, "amount": 0.001}],
+						}),
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", m)}}),
+					};
+					json!({"id": id, "result": res, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		let srv = operator_answering(json!({
+			"leaf_id": board_id, "txid": board_txid.to_string(), "vout": 0, "state": "credited", "finality": "final",
+			"genesis_hash": "00".repeat(32), "operator": op.to_string(),
+			"assets": [{"asset": asset.to_string(), "supervised": {"landing_allowance": "1000"}}],
+			"templates": {"version": 1, "list": ["landing-2", "htlc-3", "htlc-4"]},
+		}));
+
+		let make_htlc4 = |owner: XOnlyPublicKey, owner_nonce: [u8; 32], creator_nonce: [u8; 32], refunder: XOnlyPublicKey, payee_program: [u8; 20], payer_program: [u8; 20]| {
+			let leaf = NewLeaf {
+				owner,
+				owner_nonce,
+				creator_nonce,
+				exit_delay: delay,
+				htlc: None,
+				landing: None,
+				v2: false,
+				lock: Some(LockTerms {
+					payment_hash: sha256::Hash::hash(&PRE).to_byte_array(),
+					timeout: MedianTime::from_consensus(timeout).unwrap(),
+					refunder,
+					refund_delay: RelativeTime::from_units(300).unwrap(),
+				}),
+				lock_landing: Some(arca_covenant::LockLanding {
+					payee_program,
+					payer_program,
+					asset,
+					min_value: 97_000,
+				}),
+			};
+			let out = ExplicitOutput::new(asset, 98_000, leaf.policy(op, chain).script_pubkey());
+			let cp = board_valid.checkpoint_of(true, 99_000);
+			let cp_msg = board_valid.leaf.collab_message(asset, 100_000, &[ExplicitOutput::new(asset, 99_000, cp.script_pubkey())]).unwrap();
+			let re_msg = cp.collab_message(asset, 99_000, std::slice::from_ref(&out)).unwrap();
+			CoinRecord::Transfer(Box::new(Transfer {
+				inputs: vec![TransferInput {
+					coin: board_coin.clone(),
+					checkpoint_value: 99_000,
+					checkpoint: Pair {
+						owner: sign_digest(&sender_kp, &cp_msg.digest, &[0x11; 32]),
+						operator: sign_digest(&op_kp, &cp_msg.digest, &[0x12; 32]),
+					},
+					reassignment: Pair {
+						owner: sign_digest(&sender_kp, &re_msg.digest, &[0x13; 32]),
+						operator: sign_digest(&op_kp, &re_msg.digest, &[0x14; 32]),
+					},
+					exit: true,
+					lock: None,
+				}],
+				outputs: vec![out],
+				index: 0,
+				leaf,
+			}))
+		};
+
+		let mut w = wallet_at_for_tests(&srv, &node_url);
+		let own_program = w.keys.landing_program().unwrap();
+		let foreign_program = [0xfe; 20];
+		assert_ne!(foreign_program, own_program);
+		let payee_nonce = w.keys.owner_nonce().unwrap();
+		let payee_key = w.keys.leaf_xonly(&payee_nonce).unwrap();
+		w.store.put_nonce(&payee_nonce, &payee_key.serialize(), "lock").unwrap();
+		w.set_lock("payee", &h(), json!({"role": "payee", "hash": h(), "nonce": hex(&payee_nonce), "state": "asked"})).unwrap();
+
+		// 1. Incoming payee lock carrying a foreign `payee_program` is permanently Refused.
+		let bad_htlc4 = make_htlc4(payee_key, payee_nonce, [0x44; 32], sender, foreign_program, sender_prog);
+		assert!(bad_htlc4.has_htlc_4() && bad_htlc4.has_htlc_3_or_4());
+		let bad_bytes = bad_htlc4.to_bytes().unwrap();
+		assert_eq!(bad_bytes[1], 12);
+		w.check_incoming_lock(&payee_nonce, "lock", &bad_htlc4).expect("hash and nonce match");
+		let err = w.accept_coin_as(&bad_bytes, "", "mailbox", false).err().expect("foreign payee_program refused");
+		assert!(matches!(err, Error::Refused(ref m) if m.contains("not this wallet's landing key")), "{}", err);
+
+		// 2. Incoming payee lock carrying `own_program` as `payee_program` is accepted as `LOCK_IN`.
+		let good_payee = make_htlc4(payee_key, payee_nonce, [0x45; 32], sender, own_program, sender_prog);
+		let acc_payee = w.accept_coin_as(&good_payee.to_bytes().unwrap(), "", "mailbox", false).expect("own payee_program accepted");
+		let payee_lid = acc_payee["leaf_id"].as_str().unwrap();
+		assert_eq!(w.store.coin(payee_lid).unwrap().unwrap().state, LOCK_IN);
+
+		// 3. Payer's own `LOCK_OUT` notice (`foreign_program` for payee Q, `own_program` for payer P)
+		// is accepted when `w_payer` is the payer (`holder_of` matches `refund_nonce`).
+		let mut w_payer = wallet_at_for_tests(&srv, &node_url);
+		let payer_own = w_payer.keys.landing_program().unwrap();
+		let creator_nonce = [0x99; 32];
+		let rn = refund_nonce(&creator_nonce);
+		let refunder = w_payer.keys.leaf_xonly(&rn).unwrap();
+		w_payer.store.put_nonce(&rn, &refunder.serialize(), "lock_out").unwrap();
+		let foreign_payee_key = Keypair::from_seckey_slice(&secp, &[9; 32]).unwrap().x_only_public_key().0;
+		let payer_htlc4 = make_htlc4(foreign_payee_key, [0x88; 32], creator_nonce, refunder, foreign_program, payer_own);
+		let acc_payer = w_payer.accept_coin_as(&payer_htlc4.to_bytes().unwrap(), "", "mailbox", false)
+			.expect("payer's own payer_program accepted even with foreign payee_program");
+		let payer_lid = acc_payer["leaf_id"].as_str().unwrap();
+		assert_eq!(w_payer.store.coin(payer_lid).unwrap().unwrap().state, LOCK_OUT);
 	}
 }

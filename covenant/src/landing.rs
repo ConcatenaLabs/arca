@@ -183,6 +183,24 @@ pub fn push_p2wpkh_landing_check(b: Builder, asset: AssetId, min_value: u64) -> 
 		.push_slice(&min_value.to_le_bytes()).push_opcode(OP_GREATERTHANOREQUAL64).push_opcode(OP_VERIFY)
 }
 
+/// Whether `script` contains [`push_p2wpkh_landing_check`]'s own-index
+/// witness-v0 20-byte output check (`htlc-3` operator claim and refund),
+/// matched on exact script instruction boundaries so pushed data bytes can
+/// never false-match.
+pub fn has_p2wpkh_landing_check(script: &Script) -> bool {
+	let prefix_script = Builder::new()
+		.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTSCRIPTPUBKEY]).push_int(0).push_opcode(OP_EQUALVERIFY)
+		.push_opcode(OP_SIZE).push_int(PROGRAM_BYTES as i64).ops(&[OP_EQUALVERIFY, OP_DROP])
+		.into_script();
+	let Ok(needle) = prefix_script.instructions().collect::<Result<Vec<_>, _>>() else {
+		return false;
+	};
+	let Ok(haystack) = script.instructions().collect::<Result<Vec<_>, _>>() else {
+		return false;
+	};
+	!needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle.as_slice())
+}
+
 /// What a landing script checks: where its output pays, in what, and at
 /// least how much.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
