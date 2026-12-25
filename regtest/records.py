@@ -138,6 +138,7 @@ TEMPLATES = {"vtxo": 1, "board": 2, "htlc": 3, "order": 4, "landing": 5, "channe
 TEMPLATE_VTXO, TEMPLATE_VTXO_VERSION = 1, 1
 TEMPLATE_BOARD, TEMPLATE_BOARD_VERSION = 2, 1
 TEMPLATE_HTLC, TEMPLATE_HTLC_VERSION = 3, 1
+TEMPLATE_HTLC3_VERSION = 3                 # htlc-3: supervised HTLC landing at its own index
 TEMPLATE_ORDER, TEMPLATE_ORDER_VERSION = 4, 2
 TEMPLATE_LANDING, TEMPLATE_LANDING_VERSION = 5, 1
 TEMPLATE_LANDING2_VERSION = 2              # landing-2: the landing at the spending input's own index
@@ -310,6 +311,14 @@ class Batch:
                 q = lf["claim"]
                 tap, _ = claim_taptree(lf["owner"], S, salt, ctag, SEQ_TIME | lf["exit_delay"], q["deadline"],
                                        q["return_script"], p["asset"], lf["value"], q["allowance"])
+            elif h is not None and lf.get("landing") is not None:
+                g = lf["landing"]
+                assert g.get("own_index"), "htlc-3 lands at its own index"
+                assert h["operator_delay"] < lf["exit_delay"], "an htlc-3 operator delay is shorter than the exit delay"
+                tap, _ = htlc3_taptree(lf["owner"], S, salt, ctag, h["payment_hash"], h["timeout"],
+                                       SEQ_TIME | lf["exit_delay"], SEQ_TIME | h["operator_delay"],
+                                       g["program"], p["asset"], lf["value"], g["allowance"],
+                                       receive=h["direction"] == "receive")
             elif lf.get("landing") is not None:
                 g = lf["landing"]
                 tap, _ = landing_taptree(lf["owner"], S, salt, ctag, SEQ_TIME | lf["exit_delay"], g["program"], p["asset"],
@@ -391,7 +400,9 @@ class Batch:
         c = lf.get("channel")
         q = lf.get("claim")
         return {
-            "template": ("order", o.get("version", TEMPLATE_ORDER_VERSION)) if o else ("htlc", TEMPLATE_HTLC_VERSION) if h
+            "template": ("order", o.get("version", TEMPLATE_ORDER_VERSION)) if o
+            else ("htlc", TEMPLATE_HTLC3_VERSION) if (h and g)
+            else ("htlc", TEMPLATE_HTLC_VERSION) if h
             else ("landing", TEMPLATE_LANDING2_VERSION if g.get("own_index") else TEMPLATE_LANDING_VERSION) if g
             else ("channel", TEMPLATE_CHANNEL_VERSION) if c
             else ("claim", TEMPLATE_CLAIM_VERSION) if q
@@ -424,6 +435,9 @@ def encode(rec):
     if name == "htlc":
         h = rec["htlc"]
         b += bytes([DIRECTIONS[h["direction"]]]) + h["payment_hash"] + le32(h["timeout"]) + le16(h["operator_delay"])
+        if ver == TEMPLATE_HTLC3_VERSION:
+            g = rec["landing"]
+            b += g["program"] + le64(g["allowance"])
     if name == "order":
         o = rec["order"]
         b += o["asset_b"] + le64(o["num"]) + le64(o["den"]) + le64(o["min_lot"]) + o["maker"] + le32(o["expiry"])
@@ -488,6 +502,9 @@ def to_json(rec):
         h = rec["htlc"]
         o["htlc"] = {"direction": h["direction"], "payment_hash": h["payment_hash"].hex(), "timeout": h["timeout"],
                      "operator_delay_units": h["operator_delay"]}
+        if ver == TEMPLATE_HTLC3_VERSION:
+            g = rec["landing"]
+            o["landing"] = {"program": g["program"].hex(), "allowance": str(g["allowance"])}
     if name == "order":
         t = rec["order"]
         o["order"] = order_json(t)
@@ -662,7 +679,8 @@ def batch_vector(name, n, radix, burn=False, node_reserve=2_500, entry_reserve=1
                             **({"claim": {"deadline": lf["claim"]["deadline"], "allowance": lf["claim"]["allowance"],
                                           "return_script": lf["claim"]["return_script"].hex()}} if "claim" in lf else {}),
                             **({"template": "vtxo-2"} if lf.get("v2") else {}),
-                            **({"template": "landing-2"} if lf.get("landing", {}).get("own_index") else {}))
+                            **({"template": "htlc-3"} if ("htlc" in lf and "landing" in lf)
+                               else {"template": "landing-2"} if lf.get("landing", {}).get("own_index") else {}))
                        for lf in leaves],
         },
         "levels": [len(lv) for lv in b.levels],
@@ -970,6 +988,41 @@ def invalid_order_vectors(valid_binary, valid_json, order_2_json):
             [{"name": n, "json": t, "kind": k} for n, t, k in jbad])
 
 
+def invalid_htlc3_vectors(valid_binary, valid_json):
+    """htlc-3 records a decoder must refuse."""
+    v = bytes.fromhex(valid_binary)
+    DIR = 3 + 32 + 32 + 32 + 2
+    OPD = DIR + 1 + 32 + 4
+    EXIT = 99
+    ALLOW = OPD + 2 + 20
+    VALUE = ALLOW + 8 + 32
+    value = struct.unpack("<Q", v[VALUE:VALUE + 8])[0]
+
+    def put(off, b):
+        return v[:off] + b + v[off + len(b):]
+
+    out = [
+        ("htlc-3: the operator's delay as long as the exit delay", put(OPD, v[EXIT:EXIT + 2]), "htlc"),
+        ("htlc-3: an allowance as large as the value", put(ALLOW, le64(value)), "landing"),
+        ("htlc, version 5", put(2, b"\x05"), "template_version"),
+    ]
+
+    def edit(f):
+        o = json.loads(valid_json)
+        f(o)
+        return json_text(o)
+
+    jbad = [
+        ("htlc-3 without its landing terms", edit(lambda o: o.pop("landing")), "field"),
+        ("htlc-3 without its htlc terms", edit(lambda o: o.pop("htlc")), "field"),
+        ("htlc-3: an allowance as large as the value", edit(lambda o: o["landing"].update({"allowance": o["value"]})),
+         "landing"),
+        ("htlc-4 in a leaf record", edit(lambda o: o.update({"template": "htlc-4"})), "field"),
+    ]
+    return ([{"name": n, "binary": b.hex(), "kind": k} for n, b, k in out],
+            [{"name": n, "json": t, "kind": k} for n, t, k in jbad])
+
+
 def generate():
     batches = [
         batch_vector("one leaf", 1, 4),
@@ -995,6 +1048,8 @@ def generate():
                      landing_own_index=True),
         batch_vector("five leaves of a supervised asset without a sweep, every one landing-2", 5, 4, landing=[0, 1, 2, 3, 4],
                      landing_own_index=True, no_sweep=True),
+        batch_vector("five leaves of a supervised asset, two of them htlc-3", 5, 4, htlc={1: "receive", 3: "send"},
+                     landing=[0, 1, 2, 3, 4], landing_own_index=True),
     ]
     first = batches[2]["records"][5]
     invalid, invalid_json = invalid_vectors(first["binary"], first["json"])
@@ -1026,6 +1081,10 @@ def generate():
     g2i, g2j = invalid_landing2_vectors(g2["binary"], g2["json"])
     invalid += g2i
     invalid_json += g2j
+    h3 = batches[20]["records"][1]
+    h3i, h3j = invalid_htlc3_vectors(h3["binary"], h3["json"])
+    invalid += h3i
+    invalid_json += h3j
     return {
         "about": "Golden vectors for Arca's leaf record, its id and its encodings. Generated by "
                  "regtest/vectors.py from regtest/records.py; do not edit.",

@@ -602,7 +602,7 @@ impl Wallet {
 			payment_hash: hash, timeout: MedianTime::from_consensus(timeout).map_err(|e| Error::Parse(e.to_string()))?, refunder,
 			refund_delay,
 		};
-		let leaf = NewLeaf { lock: Some(terms), owner, owner_nonce, creator_nonce, exit_delay, htlc: None, landing: None, v2: false };
+		let leaf = NewLeaf { lock_landing: None, lock: Some(terms), owner, owner_nonce, creator_nonce, exit_delay, htlc: None, landing: None, v2: false };
 		let own_mailbox = self.keys.mailbox()?.x_only_public_key().0;
 		let to = Out { asset, value, leaf, mailbox, until: None, payer_mailbox: Some(own_mailbox) };
 		let to_out = to.explicit(self);
@@ -736,6 +736,9 @@ impl Wallet {
 	/// created by this wallet, preventing unsolicited locks from burning nonces
 	/// or occupying instant room.
 	pub(crate) fn check_incoming_lock(&self, nonce: &[u8; 32], purpose: &str, record: &CoinRecord) -> Result<(), Error> {
+		if record.has_htlc_3_or_4() {
+			return Err(Error::Unread("htlc-3 and htlc-4 are not enabled in this wallet build".into()));
+		}
 		let Some((lt, ..)) = lock_terms(record) else { return Ok(()); };
 		if purpose != "lock" {
 			return Err(Error::Refused(format!(
@@ -859,6 +862,9 @@ impl Wallet {
 		};
 		let (_, a) = self.held(&row)?;
 		let coin = &a.valid;
+		if coin.leaf.lock_landing.is_some() {
+			return Err(Error::Refused("htlc-4 locks are not enabled in this wallet build".into()));
+		}
 		let t = coin.leaf.lock.ok_or_else(|| Error::Refused("the lock is no htlc-2 coin".into()))?;
 		let value = amount(&rec["value"], "the lock's value")?;
 		if coin.asset.to_string() != rec["asset"].as_str().unwrap_or("") || coin.value != value
@@ -1856,7 +1862,7 @@ mod test {
 			refunder: xonly(4),
 			refund_delay: RelativeTime::from_units(refund_delay_units).unwrap(),
 		};
-		let leaf = NewLeaf {
+		let leaf = NewLeaf { lock_landing: None,
 			lock: Some(terms), owner: xonly(5), owner_nonce: [5; 32], creator_nonce: [6; 32],
 			exit_delay: RelativeTime::from_units(1).unwrap(), htlc: None, landing: None, v2: false,
 		};
@@ -2067,7 +2073,7 @@ mod test {
 		use elements::secp256k1_zkp::{Keypair, Secp256k1};
 		let secp = Secp256k1::new();
 		let xonly = |b: u8| Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
-		LockPolicy {
+		LockPolicy { landing: None,
 			owner: xonly(5), operator: xonly(7), salt: [salt; 32], chain: arca_covenant::Chain::new(elements::BlockHash::all_zeros()),
 			exit_delay: RelativeTime::from_units(1).unwrap(),
 			terms: LockTerms { payment_hash: hash, timeout: MedianTime::from_consensus(timeout).unwrap(), refunder: xonly(4),
@@ -2217,5 +2223,34 @@ mod test {
 		w3.store.put_coin(&row_rest).unwrap();
 		w3.adopt_locks().unwrap();
 		assert_eq!(w3.lock_rec("payee", &h()).unwrap().unwrap()["paid"], true);
+	}
+
+	#[test]
+	fn htlc4_with_foreign_payee_program_is_unread_while_disabled() {
+		let timeout = 1_800_050_000u32;
+		let mut w = wallet_for_tests("http://127.0.0.1:1");
+		let row = payer_lock_coin_row(timeout, 7, timeout + 86_400);
+		let CoinRecord::Transfer(mut t) = CoinRecord::from_bytes(&row.record).unwrap() else { panic!("transfer") };
+		let out = &t.outputs[t.index as usize];
+		let foreign_program = [0xfe; 20];
+		assert_ne!(foreign_program, w.keys.landing_program().unwrap());
+		t.leaf.lock_landing = Some(arca_covenant::LockLanding {
+			payee_program: foreign_program,
+			payer_program: [0xfd; 20],
+			asset: out.asset,
+			min_value: out.value - 1_000,
+		});
+		let htlc4 = CoinRecord::Transfer(t);
+		assert!(htlc4.has_htlc_4());
+		assert!(htlc4.has_htlc_3_or_4());
+		let bytes = htlc4.to_bytes().unwrap();
+		assert_eq!(bytes[1], 12);
+
+		let nonce = row.owner_nonce;
+		let nonce_hex = hex(&nonce);
+		w.set_lock("payee", &h(), json!({"role": "payee", "hash": h(), "nonce": nonce_hex, "state": "asked"})).unwrap();
+		assert!(matches!(w.check_incoming_lock(&nonce, "lock", &htlc4), Err(Error::Unread(_))));
+		assert!(matches!(w.accept_coin_as(&bytes, "", "mailbox", false), Err(Error::Unread(_))));
+		assert!(!w.another_stores_coin(&bytes));
 	}
 }

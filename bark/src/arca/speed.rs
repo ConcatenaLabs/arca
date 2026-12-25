@@ -1157,7 +1157,7 @@ mod tests {
 			exit_delay: RelativeTime::from_units(1).unwrap(), asset, value: value + 200,
 			chain: Chain::new(elements::BlockHash::all_zeros()), operator: xonly(7), landing: None,
 		};
-		let leaf = NewLeaf {
+		let leaf = NewLeaf { lock_landing: None,
 			lock: None, owner: xonly(5), owner_nonce: [5; 32], creator_nonce: [6; 32],
 			exit_delay: RelativeTime::from_units(1).unwrap(), htlc: None, landing: None, v2: false,
 		};
@@ -1391,7 +1391,7 @@ mod tests {
 			exit_delay: RelativeTime::from_units(1).unwrap(), asset, value: value + 200,
 			chain: Chain::new(elements::BlockHash::all_zeros()), operator: xonly(7), landing: None,
 		};
-		let leaf = NewLeaf {
+		let leaf = NewLeaf { lock_landing: None,
 			lock: None, owner: w.keys.leaf_xonly(&[n; 32]).unwrap(), owner_nonce: [n; 32], creator_nonce: [n; 32],
 			exit_delay: RelativeTime::from_units(1).unwrap(), htlc: None, landing: None, v2: false,
 		};

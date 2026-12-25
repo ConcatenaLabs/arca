@@ -1726,12 +1726,15 @@ impl AccumulatorRecord {
 
 	fn read_fields(r: &mut Reader, version: u8) -> Result<AccumulatorRecord, RecordError> {
 		let template = Template::from_id(r.u8()?, r.u8()?)?;
+		if !template.in_batch() {
+			return Err(RecordError::TemplateNotInBatch(template));
+		}
 		let owner = r.key()?;
 		let owner_nonce = r.array32()?;
 		let operator_nonce = r.array32()?;
 		let exit_delay = r.relative_time()?;
 		let htlc = match template {
-			Template::Htlc1 => Some(HtlcTerms::decode_from(r)?),
+			Template::Htlc1 | Template::Htlc3 => Some(HtlcTerms::decode_from(r)?),
 			_ => None,
 		};
 		let order_bytes = match crate::order::SeqdexVersion::of(template) {
@@ -1739,10 +1742,10 @@ impl AccumulatorRecord {
 			None => None,
 		};
 		let landing = match template {
-			Template::Landing1 | Template::Landing2 => {
+			Template::Landing1 | Template::Landing2 | Template::Htlc3 => {
 				let mut program = [0u8; crate::landing::PROGRAM_BYTES];
 				program.copy_from_slice(r.bytes(crate::landing::PROGRAM_BYTES)?);
-				Some(Landing { program, allowance: r.u64()?, own_index: template == Template::Landing2 })
+				Some(Landing { program, allowance: r.u64()?, own_index: matches!(template, Template::Landing2 | Template::Htlc3) })
 			},
 			_ => None,
 		};

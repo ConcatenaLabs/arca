@@ -28,7 +28,7 @@ fn policies() -> Vec<Policy> {
 	let s = xonly(&keypair("S"));
 	let a = xonly(&keypair("A"));
 	let sch = schedule();
-	let leaf = LeafPolicy { lock: None, claim: None, owner: a, operator: s, salt: label32("salt"), chain: chain(), exit_delay: sch.notice, htlc: None, order: None, landing: None, channel: None , v2: false};
+	let leaf = LeafPolicy { lock: None, lock_landing: None, claim: None, owner: a, operator: s, salt: label32("salt"), chain: chain(), exit_delay: sch.notice, htlc: None, order: None, landing: None, channel: None , v2: false};
 	let owners: Vec<XOnlyPublicKey> = (0..5).map(|i| xonly(&keypair(&format!("o{}", i)))).collect();
 	let children = (0..4).map(|i| Child::new(asset("X"), 1_000 + i, label32(&format!("c{}", i)))).collect::<Vec<_>>();
 	vec![
@@ -92,6 +92,24 @@ fn policies() -> Vec<Policy> {
 			}),
 			..leaf
 		}),
+		Policy::Leaf(LeafPolicy {
+			htlc: Some(HtlcTerms {
+				direction: HtlcDirection::Send, payment_hash: label32("p3"),
+				timeout: MedianTime::from_consensus(1_800_000_000).unwrap(), operator_delay: RelativeTime::from_units(1).unwrap(),
+			}),
+			landing: Some(arca_covenant::LandingTerms { program: [5; 20], asset: asset("Z"), min_value: 98_000, own_index: true }),
+			..leaf
+		}),
+		Policy::Leaf(LeafPolicy {
+			lock: Some(arca_covenant::LockTerms {
+				payment_hash: label32("lock4 hash"), timeout: MedianTime::from_consensus(1_800_000_000).unwrap(),
+				refunder: xonly(&keypair("P")), refund_delay: RelativeTime::from_units(300).unwrap(),
+			}),
+			lock_landing: Some(arca_covenant::LockLanding {
+				payee_program: [6; 20], payer_program: [7; 20], asset: asset("Z"), min_value: 97_000,
+			}),
+			..leaf
+		}),
 		Policy::Offboard(OffboardPolicy {
 			unlock_hash: label32("h"), destination: ExplicitOutput::new(asset("X"), 1_000, Script::from(vec![0x00, 0x14, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7])),
 			operator: s, reclaim_delay: sch.notice,
@@ -141,8 +159,8 @@ fn malformed_encodings_are_refused() {
 	}).encode();
 	assert!(matches!(Policy::decode(&shared), Err(DecodeError::Policy(arca_covenant::Error::Lock(LockError::SharedKey)))));
 	let mut b = leaf.clone();
-	b[1] = 22;
-	assert_eq!(Policy::decode(&b), Err(DecodeError::PolicyType(22)));
+	b[1] = 24;
+	assert_eq!(Policy::decode(&b), Err(DecodeError::PolicyType(24)));
 	// a key that is not on the curve: x = 0xff..ff is above the field size
 	let mut b = leaf.clone();
 	b[2..34].copy_from_slice(&[0xff; 32]);
@@ -272,7 +290,7 @@ fn witness_readers() {
 		direction: HtlcDirection::Send, payment_hash: sha256(&pre),
 		timeout: MedianTime::from_consensus(1_800_000_000).unwrap(), operator_delay: RelativeTime::from_units(1).unwrap(),
 	};
-	let h = LeafPolicy { lock: None, claim: None,
+	let h = LeafPolicy { lock: None, lock_landing: None, claim: None,
 		owner: xonly(&a), operator: xonly(&s), salt: label32("htlc"), chain: chain(), exit_delay: sch.notice, htlc: Some(terms),
 		order: None,
 		landing: None,
@@ -320,4 +338,31 @@ fn the_retired_enclave_numbers_read_as_its_refusal() {
 	assert_eq!(e, RecordError::Retired(ENCLAVE_RETIRED));
 	assert!(ENCLAVE_RETIRED.starts_with("enclave-1 was retired: restricted assets stay on the chain; "));
 	assert!(ENCLAVE_RETIRED.contains("goes home by its exit to its holder's enclave"), "the refusal names the way home");
+}
+
+#[test]
+fn htlc3_and_htlc4_policy_decode_bounds_min_value() {
+	let all = policies();
+	let max_val = arca_covenant::record::MAX_VALUE;
+	// Types 9 (landing-1), 19 (landing checkpoint), 20 (landing-2), 22 (htlc-3), 23 (htlc-4).
+	let mut with_landing2 = all;
+	if let Some(Policy::Leaf(l)) = with_landing2.iter().find(|p| p.encode()[1] == 9).cloned() {
+		let mut l2 = l;
+		l2.landing.as_mut().unwrap().own_index = true;
+		with_landing2.push(Policy::Leaf(l2));
+	}
+	for ty in [9u8, 19u8, 20u8, 22u8, 23u8] {
+		let p = with_landing2.iter().find(|p| p.encode()[1] == ty).expect("policy present");
+		let base = p.encode();
+		let n = base.len();
+		for bad in [0u64, max_val + 1, 1u64 << 63, u64::MAX] {
+			let mut b = base.clone();
+			b[n - 8..].copy_from_slice(&bad.to_le_bytes());
+			assert_eq!(Policy::decode(&b), Err(DecodeError::Count(bad)), "type {} min_value {}", ty, bad);
+		}
+		// MAX_VALUE itself is accepted.
+		let mut ok = base.clone();
+		ok[n - 8..].copy_from_slice(&max_val.to_le_bytes());
+		assert!(Policy::decode(&ok).is_ok(), "type {} MAX_VALUE accepted", ty);
+	}
 }

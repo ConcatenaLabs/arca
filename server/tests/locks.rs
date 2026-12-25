@@ -144,7 +144,9 @@ async fn a_lock_is_claimed_out_of_round_and_never_refunded() {
 	let (q2_leaf, _) = new_leaf(&keypair("L Q claimed"));
 	let out = [(x, lv.value - 2 * MARGIN, q2_leaf)];
 	let kept = lv.value - MARGIN;
-	let plain = transfer_body(&[(&lock, lv.clone(), kept)], &out, xonly(&r.s), r.chain);
+	let mut plain = transfer_body_locks(&[(&lock, lv.clone(), kept)], &[Some((LockSpend::Claim { preimage }, q))], &out,
+		xonly(&r.s), r.chain, false);
+	plain["inputs"][0].as_object_mut().unwrap().remove("lock");
 	refused(&r, "cosign_transfer", &plain, "lock", "a lock given up with no ending named");
 	let wrong = transfer_body_locks(&[(&lock, lv.clone(), kept)], &[Some((LockSpend::Claim { preimage: random32() }, q))], &out,
 		xonly(&r.s), r.chain, false);

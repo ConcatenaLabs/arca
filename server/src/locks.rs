@@ -63,6 +63,9 @@ fn refuse(m: String) -> CosignError {
 
 /// The rules on an `htlc-2` output that need nothing but the output.
 pub fn check_output(params: &Params, leaf: &NewLeaf, asset: &elements::AssetId) -> Result<(), CosignError> {
+	if leaf.lock_landing.is_some() {
+		return Err(refuse("htlc-4 is not enabled in this server build".into()));
+	}
 	let Some(terms) = leaf.lock else { return Ok(()) };
 	if leaf.htlc.is_some() || leaf.landing.is_some() || leaf.v2 {
 		return Err(refuse("an htlc-2 leaf carries no other template's terms".into()));

@@ -140,7 +140,7 @@ impl Ctx {
 
 	fn leaf(&self) -> LeafPolicy {
 		let p = &self.output("leaf")["params"];
-		let leaf = LeafPolicy { lock: None, claim: None,
+		let leaf = LeafPolicy { lock: None, lock_landing: None, claim: None,
 			owner: key(&p["owner"]),
 			operator: key(&p["operator"]),
 			salt: h32(&p["salt"]),
@@ -157,7 +157,7 @@ impl Ctx {
 
 	fn board(&self) -> BoardPolicy {
 		let p = &self.output("board")["params"];
-		let leaf = LeafPolicy { lock: None, claim: None,
+		let leaf = LeafPolicy { lock: None, lock_landing: None, claim: None,
 			owner: key(&p["owner"]), operator: key(&p["operator"]), salt: h32(&p["salt"]), chain: self.chain,
 			exit_delay: rel(&p["exit_delay"]),
 			htlc: None,
@@ -250,10 +250,41 @@ impl Ctx {
 				payment_hash: h32(&p["payment_hash"]), timeout: time(&p["timeout"]), refunder: key(&p["refunder"]),
 				refund_delay: rel(&p["refund_delay"]),
 			},
+			landing: None,
 		};
 		l.check().unwrap();
 		assert_eq!(self.chain.tag(), h32(&p["chain_tag"]));
 		assert_eq!(l.leaf_constant(), h32(&p["K"]));
+		assert_eq!(l.alone_prefix(arca_covenant::lock::ALONE_CLAIM), hex(&p["claim_prefix"]));
+		assert_eq!(l.alone_prefix(arca_covenant::lock::ALONE_REFUND), hex(&p["refund_prefix"]));
+		l
+	}
+
+	fn htlc4(&self) -> LockPolicy {
+		let p = &self.output("htlc4")["params"];
+		let mut payee_program = [0u8; 20];
+		payee_program.copy_from_slice(&hex(&p["payee_program"]));
+		let mut payer_program = [0u8; 20];
+		payer_program.copy_from_slice(&hex(&p["payer_program"]));
+		let landing = LockLanding {
+			payee_program, payer_program, asset: asset(&p["asset"]), min_value: p["min_value"].as_u64().unwrap(),
+		};
+		assert_eq!(landing.check(asset(&p["asset"]), p["value"].as_u64().unwrap()).unwrap(), p["allowance"].as_u64().unwrap());
+		let l = LockPolicy {
+			owner: key(&p["owner"]), operator: key(&p["operator"]), salt: h32(&p["salt"]), chain: self.chain,
+			exit_delay: rel(&p["exit_delay"]),
+			terms: LockTerms {
+				payment_hash: h32(&p["payment_hash"]), timeout: time(&p["timeout"]), refunder: key(&p["refunder"]),
+				refund_delay: rel(&p["refund_delay"]),
+			},
+			landing: Some(landing),
+		};
+		l.check_purchase().unwrap();
+		assert_eq!(l.template(), Template::Htlc4);
+		assert_eq!(self.chain.tag(), h32(&p["chain_tag"]));
+		assert_eq!(l.leaf_constant(), h32(&p["K"]));
+		assert_eq!(l.collab_claim_prefix(), hex(&p["collab_claim_prefix"]));
+		assert_eq!(l.collab_refund_prefix(), hex(&p["collab_refund_prefix"]));
 		assert_eq!(l.alone_prefix(arca_covenant::lock::ALONE_CLAIM), hex(&p["claim_prefix"]));
 		assert_eq!(l.alone_prefix(arca_covenant::lock::ALONE_REFUND), hex(&p["refund_prefix"]));
 		l
@@ -269,15 +300,31 @@ impl Ctx {
 			timeout: time(&p["timeout"]),
 			operator_delay: rel(&p["operator_delay"]),
 		};
-		let h = LeafPolicy { lock: None, claim: None,
+		let landing = if name.starts_with("htlc3") {
+			let mut program = [0u8; 20];
+			program.copy_from_slice(&hex(&p["landing_program"]));
+			let l = arca_covenant::Landing { program, allowance: p["allowance"].as_u64().unwrap(), own_index: true };
+			let lt = l.terms(asset(&p["asset"]), p["value"].as_u64().unwrap()).unwrap();
+			assert_eq!(lt.min_value, p["min_value"].as_u64().unwrap());
+			Some(lt)
+		} else {
+			None
+		};
+		let h = LeafPolicy { lock: None, lock_landing: None, claim: None,
 			owner: key(&p["owner"]), operator: key(&p["operator"]), salt: h32(&p["salt"]), chain: self.chain, exit_delay,
 			htlc: Some(terms),
 			order: None,
-			landing: None,
+			landing,
 			channel: None, v2: false,
 		};
 		assert_eq!(self.chain.tag(), h32(&p["chain_tag"]));
 		assert_eq!(h.leaf_constant(), h32(&p["K"]));
+		if landing.is_some() {
+			assert_eq!(h.collab_prefix(), hex(&p["collab_prefix"]));
+			assert_eq!(h.template(), Template::Htlc3);
+		} else {
+			assert_eq!(h.template(), Template::Htlc1);
+		}
 		assert_eq!(terms.claimer(h.owner, h.operator), key(&p["claimer"]));
 		assert_eq!(terms.refunder(h.owner, h.operator), key(&p["refunder"]));
 		assert_eq!(terms.claim_delay(exit_delay), rel(&p["claim_delay"]));
@@ -295,7 +342,7 @@ impl Ctx {
 		let landing = arca_covenant::Landing { program, allowance: p["allowance"].as_u64().unwrap(), own_index };
 		let terms = landing.terms(asset(&p["asset"]), p["value"].as_u64().unwrap()).unwrap();
 		assert_eq!(terms.min_value, p["min_value"].as_u64().unwrap());
-		let l = LeafPolicy { lock: None, claim: None,
+		let l = LeafPolicy { lock: None, lock_landing: None, claim: None,
 			owner: key(&p["owner"]), operator: key(&p["operator"]), salt: h32(&p["salt"]), chain: self.chain,
 			exit_delay: rel(&p["exit_delay"]), htlc: None, order: None, landing: Some(terms),
 			channel: None, v2: false,
@@ -317,7 +364,7 @@ impl Ctx {
 		};
 		let terms = lapse.terms(asset(&p["asset"]), p["value"].as_u64().unwrap()).unwrap();
 		assert_eq!(terms.min_value, p["min_value"].as_u64().unwrap());
-		let l = LeafPolicy { lock: None, claim: Some(terms),
+		let l = LeafPolicy { lock: None, lock_landing: None, claim: Some(terms),
 			owner: key(&p["owner"]), operator: key(&p["operator"]), salt: h32(&p["salt"]), chain: self.chain,
 			exit_delay: rel(&p["exit_delay"]), htlc: None, order: None, landing: None,
 			channel: None, v2: false,
@@ -386,7 +433,7 @@ impl Ctx {
 				let c = self.checkpoint_landing();
 				(c.taproot(), BTreeMap::from([("collab", c.collab_script()), ("exit", c.exit_script().unwrap())]))
 			},
-			"htlc" | "htlc_receive" => {
+			"htlc" | "htlc_receive" | "htlc3" | "htlc3_receive" => {
 				let h = self.htlc(name);
 				(h.taproot(), BTreeMap::from([
 					("collab", h.collab_script()),
@@ -394,8 +441,8 @@ impl Ctx {
 					("refund", h.refund_script().unwrap()),
 				]))
 			},
-			"htlc2" => {
-				let l = self.htlc2();
+			"htlc2" | "htlc4" => {
+				let l = if name == "htlc4" { self.htlc4() } else { self.htlc2() };
 				(l.taproot(), BTreeMap::from([
 					("claim_c", l.claim_together_script()),
 					("refund_c", l.refund_together_script()),
@@ -421,7 +468,7 @@ impl Ctx {
 fn every_output_matches_its_vector() {
 	let ctx = Ctx::load();
 	let outputs = ctx.v["outputs"].as_object().unwrap();
-	assert_eq!(outputs.len(), 25);
+	assert_eq!(outputs.len(), 28);
 	for (name, o) in outputs {
 		let (tap, leaves) = ctx.built(name);
 		let expected = o["leaves"].as_object().unwrap();
@@ -461,7 +508,7 @@ fn every_spend_matches_its_vector_and_verifies() {
 	let ctx = Ctx::load();
 	let verifier = Verifier::consensus(ctx.genesis);
 	let spends = ctx.v["spends"].as_array().unwrap();
-	assert_eq!(spends.len(), 43);
+	assert_eq!(spends.len(), 53);
 	for s in spends {
 		let name = s["name"].as_str().unwrap();
 		let output = s["output"].as_str().unwrap();
@@ -604,7 +651,7 @@ fn every_spend_matches_its_vector_and_verifies() {
 				let owner = ctx.label_of(&ctx.forfeit().owner).to_string();
 				ctx.forfeit().refund_witness(&checksig(&owner))
 			},
-			(h @ ("htlc" | "htlc_receive"), path) => {
+			(h @ ("htlc" | "htlc_receive" | "htlc3" | "htlc3_receive"), path) => {
 				let h = ctx.htlc(h);
 				let terms = h.htlc.unwrap();
 				let claimer = ctx.label_of(&terms.claimer(h.owner, h.operator)).to_string();
@@ -619,6 +666,32 @@ fn every_spend_matches_its_vector_and_verifies() {
 						h.collab_witness(&csfs(&msg, "S"), &csfs(&msg, &owner), outs.len() as u8)
 					},
 					p => panic!("unknown htlc path {}", p),
+				}
+			},
+			("htlc4", path) => {
+				let l = ctx.htlc4();
+				let m = s["m"].as_u64().unwrap() as usize;
+				let outs = committed(m);
+				let owner = ctx.label_of(&l.owner).to_string();
+				let refunder = ctx.label_of(&l.terms.refunder).to_string();
+				match path {
+					"claim_c" => {
+						let msg = l.collab_claim_message(asset_in, value_in, &outs).unwrap();
+						l.claim_together_witness(&csfs(&msg, "S"), &csfs(&msg, &owner), m as u8, &h32(&s["preimage"]))
+					},
+					"refund_c" => {
+						let msg = l.collab_refund_message(asset_in, value_in, &outs).unwrap();
+						l.refund_together_witness(&csfs(&msg, "S"), &csfs(&msg, &refunder), m as u8)
+					},
+					"claim" => {
+						let msg = l.claim_message(asset_in, value_in, &outs).unwrap();
+						l.claim_witness(&csfs(&msg, &owner), m as u8, &h32(&s["preimage"]))
+					},
+					"refund" => {
+						let msg = l.refund_message(asset_in, value_in, &outs).unwrap();
+						l.refund_witness(&csfs(&msg, &refunder), m as u8)
+					},
+					p => panic!("unknown htlc4 path {}", p),
 				}
 			},
 			(n @ ("landing" | "landing2"), "landing") => {

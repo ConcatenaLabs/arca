@@ -426,7 +426,11 @@ fn cosigned_inputs(inputs: &[crate::ValidInput], outputs: &[ExplicitOutput], bef
 	let mut named = before.to_vec();
 	named.extend(inputs.iter().map(|i| i.checkpoint_output().txout()));
 	for (k, i) in inputs.iter().enumerate() {
-		if let Ok(m) = i.coin.leaf.message(i.coin.asset, i.coin.value, &[i.checkpoint_output()]) {
+		let cp_msg = match (i.coin.leaf.lock_policy(), i.lock) {
+			(Some(policy), Some(spend)) => crate::lock::LockSpender { policy, spend }.message(i.coin.asset, i.coin.value, &[i.checkpoint_output()]),
+			_ => i.coin.leaf.message(i.coin.asset, i.coin.value, &[i.checkpoint_output()]),
+		};
+		if let Ok(m) = cp_msg {
 			if let Some(rest) = rebind_rest(&m.preimage) {
 				out.push(Cosigned { salt: i.coin.leaf.salt, signed: Signed { form: Form::Rebind, rest, signature: i.checkpoint_pair.operator } });
 			}

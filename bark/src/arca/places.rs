@@ -1733,7 +1733,7 @@ mod place_tests {
 		/// A new leaf of the wallet's, under a nonce of its own.
 		fn leaf(&mut self) -> NewLeaf {
 			let n = self.nonce();
-			NewLeaf { owner: self.w.keys.leaf_xonly(&n).unwrap(), owner_nonce: n, creator_nonce: n,
+			NewLeaf { lock_landing: None, owner: self.w.keys.leaf_xonly(&n).unwrap(), owner_nonce: n, creator_nonce: n,
 				exit_delay: RelativeTime::from_units(254).unwrap(), htlc: None, landing: None, v2: false, lock: None }
 		}
 

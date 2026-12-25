@@ -228,6 +228,18 @@ pub enum Template {
 	/// out of round or alone on the chain ([`crate::lock`]). A reassignment
 	/// makes it out of round; a leaf record of a round never names it.
 	Htlc2,
+	/// `htlc-3`, a supervised holder-operator HTLC: `htlc-1` whose
+	/// collaborative path pushes `K ‖ P_owner` and whose unilateral paths
+	/// enforce own-index landing (`P_owner` for the owner, any P2WPKH for the
+	/// operator) ([`crate::htlc`], [`crate::landing`]).
+	Htlc3,
+	/// `htlc-4`, a supervised holder-holder hash-lock: `htlc-2` whose
+	/// collaborative paths push `K ‖ P_Q` (`CLAIM-C`) and `K ‖ P_P`
+	/// (`REFUND-C`) and whose unilateral paths enforce own-index landing
+	/// (`P_Q` under `K ‖ P_Q ‖ 0x01` on `CLAIM`, `P_P` under
+	/// `K ‖ P_P ‖ 0x02` on `REFUND`) ([`crate::lock`], [`crate::landing`]).
+	/// Made out of round; a leaf record of a round never names it.
+	Htlc4,
 	/// `order-2`, a resting order: the operator fills it with the maker
 	/// offline, and one exit delay after it reaches the chain it lands as
 	/// SeqDEX's own order, `seqdex/order` version 1 ([`crate::order`]). Its
@@ -270,8 +282,14 @@ impl Template {
 	/// Every template this crate knows, in the order of their ids and
 	/// versions. The operator publishes those its rounds make
 	/// (`info.templates`), which leaves out `order-2`.
-	pub const ALL: [Template; 12] = [Template::Vtxo1, Template::Vtxo2, Template::Board1, Template::Htlc1, Template::Htlc2, Template::Order2,
-		Template::Order3, Template::Landing1, Template::Landing2, Template::Channel1, Template::Claim1, Template::Vest1];
+	pub const ALL: [Template; 14] = [Template::Vtxo1, Template::Vtxo2, Template::Board1, Template::Htlc1, Template::Htlc2, Template::Htlc3,
+		Template::Htlc4, Template::Order2, Template::Order3, Template::Landing1, Template::Landing2, Template::Channel1, Template::Claim1,
+		Template::Vest1];
+
+	/// Whether a round batch's leaf record can carry this template.
+	pub fn in_batch(self) -> bool {
+		!matches!(self, Template::Board1 | Template::Htlc2 | Template::Htlc4)
+	}
 
 	/// The template id of `vtxo`.
 	pub const VTXO: u8 = 1;
@@ -298,7 +316,7 @@ impl Template {
 		match self {
 			Template::Vtxo1 => Template::VTXO,
 			Template::Board1 => Template::BOARD,
-			Template::Htlc1 | Template::Htlc2 => Template::HTLC,
+			Template::Htlc1 | Template::Htlc2 | Template::Htlc3 | Template::Htlc4 => Template::HTLC,
 			Template::Order2 | Template::Order3 => Template::ORDER,
 			Template::Landing1 | Template::Landing2 => Template::LANDING,
 			Template::Channel1 => Template::CHANNEL,
@@ -314,7 +332,8 @@ impl Template {
 			Template::Vtxo1 | Template::Board1 | Template::Htlc1 | Template::Landing1 | Template::Channel1
 			| Template::Claim1 | Template::Vest1 => 1,
 			Template::Order2 | Template::Vtxo2 | Template::Landing2 | Template::Htlc2 => 2,
-			Template::Order3 => 3,
+			Template::Order3 | Template::Htlc3 => 3,
+			Template::Htlc4 => 4,
 		}
 	}
 
@@ -323,7 +342,7 @@ impl Template {
 		match self {
 			Template::Vtxo1 | Template::Vtxo2 => "vtxo",
 			Template::Board1 => "board",
-			Template::Htlc1 | Template::Htlc2 => "htlc",
+			Template::Htlc1 | Template::Htlc2 | Template::Htlc3 | Template::Htlc4 => "htlc",
 			Template::Order2 | Template::Order3 => "order",
 			Template::Landing1 | Template::Landing2 => "landing",
 			Template::Channel1 => "channel",
@@ -340,6 +359,8 @@ impl Template {
 			(Template::BOARD, 1) => Ok(Template::Board1),
 			(Template::HTLC, 1) => Ok(Template::Htlc1),
 			(Template::HTLC, 2) => Ok(Template::Htlc2),
+			(Template::HTLC, 3) => Ok(Template::Htlc3),
+			(Template::HTLC, 4) => Ok(Template::Htlc4),
 			(Template::ORDER, 2) => Ok(Template::Order2),
 			(Template::ORDER, 3) => Ok(Template::Order3),
 			(Template::LANDING, 1) => Ok(Template::Landing1),
@@ -381,7 +402,7 @@ impl FromStr for Template {
 		let known: &[Template] = match name {
 			"vtxo" => &[Template::Vtxo1, Template::Vtxo2],
 			"board" => &[Template::Board1],
-			"htlc" => &[Template::Htlc1, Template::Htlc2],
+			"htlc" => &[Template::Htlc1, Template::Htlc2, Template::Htlc3, Template::Htlc4],
 			"order" => &[Template::Order2, Template::Order3],
 			"landing" => &[Template::Landing1, Template::Landing2],
 			"channel" => &[Template::Channel1],
@@ -550,6 +571,8 @@ pub enum RecordError {
 	/// ([`ENCLAVE_RETIRED`]).
 	#[error("{0}")]
 	Retired(&'static str),
+	#[error("{0} is made out of round; a batch leaf record never names it")]
+	TemplateNotInBatch(Template),
 	#[error("leaf template {template} has no version {version} known here")]
 	TemplateVersion { template: String, version: u64 },
 	#[error("a value of {0} is out of range")]
@@ -652,7 +675,7 @@ impl RecordError {
 				DecodeError::NoSweepToken => "sweep",
 			},
 			Version(_) => "version",
-			Template(_) | Retired(_) => "template",
+			Template(_) | TemplateNotInBatch(_) | Retired(_) => "template",
 			TemplateVersion { .. } => "template_version",
 			Value(_) | ValueSum | Amount(_) => "value",
 			Levels(_) | Children { .. } | Owners { .. } | MemberDepth { .. } | Schedule(_) => "count",
@@ -712,9 +735,17 @@ pub(crate) fn check_template(template: Template, htlc: &Option<HtlcTerms>, order
 		_ => {},
 	}
 	match (template, htlc, order, landing) {
-		(Template::Htlc2, ..) => return Err(RecordError::Template("htlc-2 is made out of round; a leaf record never names it".into())),
+		(Template::Board1 | Template::Htlc2 | Template::Htlc4, ..) =>
+			return Err(RecordError::TemplateNotInBatch(template)),
 		(Template::Vtxo1 | Template::Vtxo2, None, None, None) => {},
 		(Template::Htlc1, Some(t), None, None) => t.check(exit_delay).map_err(RecordError::Htlc)?,
+		(Template::Htlc3, Some(t), None, Some(l)) if l.own_index => {
+			t.check(exit_delay).map_err(RecordError::Htlc)?;
+			l.terms(asset, value).map_err(RecordError::Landing)?;
+		},
+		(Template::Htlc3, Some(_), None, Some(_)) =>
+			return Err(RecordError::Template("htlc-3 lands at its own index, never at output 0".into())),
+		(Template::Htlc3, ..) => return Err(RecordError::Template("htlc-3 needs both htlc and landing terms".into())),
 		(Template::Order2 | Template::Order3, None, Some(o), None) if o.template() == template => o.check(asset, owner, operator)
 			.map_err(|e| RecordError::Order(e.to_string()))?,
 		(Template::Order2 | Template::Order3, None, Some(o), None) =>
@@ -741,7 +772,7 @@ pub(crate) fn leaf_policy(template: Template,
 	-> LeafPolicy
 {
 	let (htlc, order, landing, claim) = template_terms;
-	LeafPolicy { lock: None,
+	LeafPolicy { lock: None, lock_landing: None,
 		owner, operator, salt, chain, exit_delay,
 		htlc: *htlc,
 		order: *order,
@@ -1108,12 +1139,15 @@ impl LeafRecord {
 		let template_id = r.u8()?;
 		let template_version = r.u8()?;
 		let template = Template::from_id(template_id, template_version)?;
+		if !template.in_batch() {
+			return Err(RecordError::TemplateNotInBatch(template));
+		}
 		let owner = r.key()?;
 		let owner_nonce = r.array32()?;
 		let operator_nonce = r.array32()?;
 		let exit_delay = r.relative_time()?;
 		let htlc = match template {
-			Template::Htlc1 => Some(HtlcTerms::decode_from(&mut r)?),
+			Template::Htlc1 | Template::Htlc3 => Some(HtlcTerms::decode_from(&mut r)?),
 			_ => None,
 		};
 		// An order's terms come before the asset they sell, which the leaf's
@@ -1123,10 +1157,10 @@ impl LeafRecord {
 			None => None,
 		};
 		let landing = match template {
-			Template::Landing1 | Template::Landing2 => {
+			Template::Landing1 | Template::Landing2 | Template::Htlc3 => {
 				let mut program = [0u8; PROGRAM_BYTES];
 				program.copy_from_slice(r.bytes(PROGRAM_BYTES)?);
-				Some(Landing { program, allowance: r.u64()?, own_index: template == Template::Landing2 })
+				Some(Landing { program, allowance: r.u64()?, own_index: matches!(template, Template::Landing2 | Template::Htlc3) })
 			},
 			_ => None,
 		};

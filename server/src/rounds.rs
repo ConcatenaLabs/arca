@@ -7578,7 +7578,7 @@ mod tests {
 				inputs: vec![input(rec_a), input(rec_b)],
 				outputs: vec![ExplicitOutput { asset: a, value: 800, script_pubkey: elements::Script::new() }],
 				index: 0,
-				leaf: NewLeaf {
+				leaf: NewLeaf { lock_landing: None,
 					owner,
 					owner_nonce: [99; 32],
 					creator_nonce: [98; 32],

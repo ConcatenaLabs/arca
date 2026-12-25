@@ -50,6 +50,7 @@ use elements::secp256k1_zkp::XOnlyPublicKey;
 use elements::Script;
 
 use crate::entry::hash_gate;
+use crate::landing::{push_landing_check, push_p2wpkh_landing_check, LandingTerms};
 use crate::script::BuilderExt;
 use crate::time::{MedianTime, RelativeTime};
 use crate::Error;
@@ -179,6 +180,45 @@ impl HtlcTerms {
 		Builder::new().push_int(self.timeout.to_consensus_u32() as i64).ops(&[OP_CLTV, OP_DROP])
 			.push_int(self.refund_delay(exit_delay).to_sequence() as i64).ops(&[OP_CSV, OP_DROP])
 			.push_slice(&self.refunder(*owner, *operator).serialize()).push_opcode(OP_CHECKSIG).into_script()
+	}
+
+	/// `htlc-3`'s landing-enforcing claim script: `<delay> CSV DROP`, the hash
+	/// gate, the own-index landing check (`P2WPKH` for the operator on `Send`,
+	/// `P_owner` for the holder on `Receive`), `<claimer> CHECKSIG`.
+	pub(crate) fn claim_landing_script(
+		&self,
+		owner: &XOnlyPublicKey,
+		operator: &XOnlyPublicKey,
+		exit_delay: RelativeTime,
+		landing: &LandingTerms,
+	) -> Script {
+		let b = Builder::new().push_int(self.claim_delay(exit_delay).to_sequence() as i64).ops(&[OP_CSV, OP_DROP]);
+		let b = hash_gate(b, &self.payment_hash);
+		let b = match self.direction {
+			HtlcDirection::Send => push_p2wpkh_landing_check(b, landing.asset, landing.min_value),
+			HtlcDirection::Receive => push_landing_check(b, &landing.program, landing.asset, landing.min_value),
+		};
+		b.push_slice(&self.claimer(*owner, *operator).serialize()).push_opcode(OP_CHECKSIG).into_script()
+	}
+
+	/// `htlc-3`'s landing-enforcing refund script: `<timeout> CLTV DROP
+	/// <delay> CSV DROP`, the own-index landing check (`P_owner` for the
+	/// holder on `Send`, `P2WPKH` for the operator on `Receive`), `<refunder>
+	/// CHECKSIG`.
+	pub(crate) fn refund_landing_script(
+		&self,
+		owner: &XOnlyPublicKey,
+		operator: &XOnlyPublicKey,
+		exit_delay: RelativeTime,
+		landing: &LandingTerms,
+	) -> Script {
+		let b = Builder::new().push_int(self.timeout.to_consensus_u32() as i64).ops(&[OP_CLTV, OP_DROP])
+			.push_int(self.refund_delay(exit_delay).to_sequence() as i64).ops(&[OP_CSV, OP_DROP]);
+		let b = match self.direction {
+			HtlcDirection::Send => push_landing_check(b, &landing.program, landing.asset, landing.min_value),
+			HtlcDirection::Receive => push_p2wpkh_landing_check(b, landing.asset, landing.min_value),
+		};
+		b.push_slice(&self.refunder(*owner, *operator).serialize()).push_opcode(OP_CHECKSIG).into_script()
 	}
 
 	/// The items below the claim script: the claimer's signature and the

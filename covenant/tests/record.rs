@@ -270,7 +270,12 @@ fn mutations(r: &LeafRecord) -> Vec<(String, LeafRecord)> {
 	if r.landing.is_some() {
 		add("landing program".into(), &|x| x.landing.as_mut().unwrap().program[0] ^= 1);
 		add("landing allowance + 1".into(), &|x| x.landing.as_mut().unwrap().allowance += 1);
-		add("landing-1 as vtxo-1".into(), &|x| { x.landing = None; x.template = arca_covenant::Template::Vtxo1; });
+		if r.htlc.is_some() {
+			add("htlc-3 as htlc-1".into(), &|x| { x.landing = None; x.template = arca_covenant::Template::Htlc1; });
+			add("htlc-3 as landing-2".into(), &|x| { x.htlc = None; x.template = arca_covenant::Template::Landing2; });
+		} else {
+			add("landing-1 as vtxo-1".into(), &|x| { x.landing = None; x.template = arca_covenant::Template::Vtxo1; });
+		}
 	} else if r.template == arca_covenant::Template::Vtxo1 {
 		add("vtxo-1 as landing-1".into(), &|x| {
 			x.landing = Some(arca_covenant::Landing { program: [7; 20], allowance: 1, own_index: false });

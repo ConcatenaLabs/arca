@@ -124,6 +124,10 @@ pub enum SpendError {
 	OtherConnector(usize),
 	#[error("{sigs} signatures and {preimages} preimages for a claim of {forfeits} forfeits")]
 	ClaimItems { sigs: usize, preimages: usize, forfeits: usize },
+	#[error("a lock coin needs a lock spend path, and a plain coin takes none")]
+	LockSpend,
+	#[error("this coin cannot move into a checkpoint with an owner's exit")]
+	CheckpointExit,
 }
 
 pub(crate) fn explicit_txout(asset: AssetId, value: u64, script_pubkey: Script) -> TxOut {
@@ -600,27 +604,43 @@ impl LeafPolicy {
 		Ok(k.finish(vec![]))
 	}
 
-	/// The claim of `coin`, this `htlc-1` leaf on-chain holding `value` of
-	/// `asset`, into `outputs`: input 0's sequence is the claim's delay. The
-	/// claimer signs [`KeySpend::sighash`] and finishes it with its signature
-	/// and the preimage ([`crate::HtlcTerms::claim_items`]).
+	/// The claim of `coin`, this `htlc-1` or `htlc-3` leaf on-chain holding
+	/// `value` of `asset`, into `outputs`: input 0's sequence is the claim's
+	/// delay. For `htlc-3`, output 0 is checked against the landing terms
+	/// (any P2WPKH on `Send`, `P_owner` on `Receive`). The claimer signs
+	/// [`KeySpend::sighash`] and finishes it with its signature and the
+	/// preimage ([`crate::HtlcTerms::claim_items`]).
 	pub fn claim_tx(&self, coin: OutPoint, asset: AssetId, value: u64, outputs: &[ExplicitOutput], fee: &FeeSource)
 		-> Result<KeySpend, SpendError>
 	{
 		let t = self.htlc.ok_or(Error::NotAnHtlc("claim"))?;
+		if let Some(l) = &self.landing {
+			match t.direction {
+				crate::htlc::HtlcDirection::Send => l.check_p2wpkh_outputs(0, outputs),
+				crate::htlc::HtlcDirection::Receive => l.check_outputs(0, outputs),
+			}.map_err(SpendError::Landing)?;
+		}
 		let spent = explicit_txout(asset, value, self.script_pubkey());
 		let seq = Sequence(t.claim_delay(self.exit_delay).to_sequence());
 		KeySpend::build(self.taproot(), self.claim_script()?, vec![(coin, spent, seq)], outputs, fee)
 	}
 
-	/// The refund of `coin`, this `htlc-1` leaf on-chain holding `value` of
-	/// `asset`, into `outputs`: its lock time is the timeout and input 0's
-	/// sequence the refund's delay. The refunder signs
-	/// [`KeySpend::sighash`] and finishes it with its signature.
+	/// The refund of `coin`, this `htlc-1` or `htlc-3` leaf on-chain holding
+	/// `value` of `asset`, into `outputs`: its lock time is the timeout and
+	/// input 0's sequence the refund's delay. For `htlc-3`, output 0 is
+	/// checked against the landing terms (`P_owner` on `Send`, any P2WPKH on
+	/// `Receive`). The refunder signs [`KeySpend::sighash`] and finishes it
+	/// with its signature.
 	pub fn refund_tx(&self, coin: OutPoint, asset: AssetId, value: u64, outputs: &[ExplicitOutput], fee: &FeeSource)
 		-> Result<KeySpend, SpendError>
 	{
 		let t = self.htlc.ok_or(Error::NotAnHtlc("refund"))?;
+		if let Some(l) = &self.landing {
+			match t.direction {
+				crate::htlc::HtlcDirection::Send => l.check_outputs(0, outputs),
+				crate::htlc::HtlcDirection::Receive => l.check_p2wpkh_outputs(0, outputs),
+			}.map_err(SpendError::Landing)?;
+		}
 		let spent = explicit_txout(asset, value, self.script_pubkey());
 		let seq = Sequence(t.refund_delay(self.exit_delay).to_sequence());
 		let lock = LockTime::from_consensus(t.timeout.to_consensus_u32());
@@ -629,18 +649,19 @@ impl LeafPolicy {
 }
 
 impl crate::lock::LockPolicy {
-	/// CLAIM of `coin`, this `htlc-2` leaf on-chain holding `value` of
-	/// `asset`, into `outputs` (at indices `0..m`), with `sig`, the payee's
-	/// signature of [`crate::LockPolicy::claim_message`] for those outputs,
-	/// and the preimage: input 0's sequence is the payee's delay. The
-	/// signature names no outpoint, so one made in advance (a watchtower
-	/// holds it) fits the leaf wherever it lands, and `fee` may add a fee
-	/// coin after the committed outputs.
+	/// CLAIM of `coin`, this `htlc-2` or `htlc-4` leaf on-chain holding
+	/// `value` of `asset`, into `outputs` (at indices `0..m`), with `sig`, the
+	/// payee's signature of [`crate::LockPolicy::claim_message`] for those
+	/// outputs, and the preimage: input 0's sequence is the payee's delay. For
+	/// `htlc-4`, output 0 is checked against the payee's landing terms.
 	pub fn claim_tx(&self, coin: OutPoint, asset: AssetId, value: u64, outputs: &[ExplicitOutput], fee: &FeeSource,
 		sig: &Signature, preimage: &[u8; 32]) -> Result<UnrollTx, SpendError>
 	{
 		if outputs.is_empty() || outputs.len() > MAX_OUTPUTS as usize {
 			return Err(Error::OutputCount(outputs.len()).into());
+		}
+		if let Some(l) = &self.landing {
+			l.payee_landing().check_outputs(0, outputs).map_err(SpendError::Landing)?;
 		}
 		let spent = explicit_txout(asset, value, self.script_pubkey());
 		let mut u = assemble(LockTime::ZERO, vec![(coin, spent, Sequence(self.exit_delay.to_sequence()))], outputs, fee, FINAL)?;
@@ -648,16 +669,19 @@ impl crate::lock::LockPolicy {
 		Ok(u)
 	}
 
-	/// REFUND of `coin`, this `htlc-2` leaf on-chain holding `value` of
-	/// `asset`, into `outputs`, with `sig`, the payer's signature of
-	/// [`crate::LockPolicy::refund_message`] for them: its lock time is the
-	/// timeout and input 0's sequence the payer's delay. As for CLAIM, the
-	/// signature fits the leaf wherever it lands.
+	/// REFUND of `coin`, this `htlc-2` or `htlc-4` leaf on-chain holding
+	/// `value` of `asset`, into `outputs`, with `sig`, the payer's signature
+	/// of [`crate::LockPolicy::refund_message`] for them: its lock time is the
+	/// timeout and input 0's sequence the payer's delay. For `htlc-4`, output
+	/// 0 is checked against the payer's landing terms.
 	pub fn refund_tx(&self, coin: OutPoint, asset: AssetId, value: u64, outputs: &[ExplicitOutput], fee: &FeeSource,
 		sig: &Signature) -> Result<UnrollTx, SpendError>
 	{
 		if outputs.is_empty() || outputs.len() > MAX_OUTPUTS as usize {
 			return Err(Error::OutputCount(outputs.len()).into());
+		}
+		if let Some(l) = &self.landing {
+			l.payer_landing().check_outputs(0, outputs).map_err(SpendError::Landing)?;
 		}
 		let spent = explicit_txout(asset, value, self.script_pubkey());
 		let seq = Sequence(self.terms.refund_delay.to_sequence());

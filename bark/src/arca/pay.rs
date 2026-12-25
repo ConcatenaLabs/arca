@@ -308,7 +308,7 @@ impl Out {
 		Ok(Out { payer_mailbox: None,
 			asset,
 			value,
-			leaf: NewLeaf { lock: None,
+			leaf: NewLeaf { lock_landing: None, lock: None,
 				owner: XOnlyPublicKey::from_slice(&unhex(v["owner"].as_str().unwrap_or(""))?).map_err(|e| Error::Parse(e.to_string()))?,
 				owner_nonce: unhex32(v["owner_nonce"].as_str().unwrap_or(""))?,
 				creator_nonce: unhex32(v["creator_nonce"].as_str().unwrap_or(""))?,
@@ -553,7 +553,7 @@ impl Wallet {
 		let nonce = self.keys.owner_nonce()?;
 		let owner = self.keys.leaf_xonly(&nonce)?;
 		self.store.put_nonce(&nonce, &owner.serialize(), purpose)?;
-		Ok(NewLeaf { lock: None, owner, owner_nonce: nonce, creator_nonce: random32(), exit_delay: self.exit_delay(), htlc: None, landing: None,
+		Ok(NewLeaf { lock_landing: None, lock: None, owner, owner_nonce: nonce, creator_nonce: random32(), exit_delay: self.exit_delay(), htlc: None, landing: None,
 			v2: self.asks_vtxo2() })
 	}
 
@@ -587,7 +587,7 @@ impl Wallet {
 	/// key of the wallet's and with nothing stored: to price a coin before
 	/// it is made.
 	fn leaf_traded_probe(&self, info: &Value, asset: AssetId, value: u64, other_reads: bool) -> Result<NewLeaf, Error> {
-		let mut leaf = NewLeaf { lock: None, owner: self.operator, owner_nonce: [0; 32], creator_nonce: [0; 32], exit_delay: self.exit_delay(), htlc: None,
+		let mut leaf = NewLeaf { lock_landing: None, lock: None, owner: self.operator, owner_nonce: [0; 32], creator_nonce: [0; 32], exit_delay: self.exit_delay(), htlc: None,
 			landing: None, v2: self.asks_vtxo2() };
 		leaf.landing = self.landing_rule(info, asset)?.map(|l| l.terms(asset, value)).transpose().map_err(|e| Error::Refused(e.to_string()))?;
 		leaf.v2 &= leaf.landing.is_none();
@@ -1999,7 +1999,7 @@ impl Wallet {
 		};
 		let to = Out { payer_mailbox: None,
 			asset, value,
-			leaf: NewLeaf { lock: None,
+			leaf: NewLeaf { lock_landing: None, lock: None,
 				owner: xonly(req["owner"].as_str().unwrap_or(""))?,
 				owner_nonce: unhex32(req["owner_nonce"].as_str().unwrap_or(""))?,
 				// Drawn fresh for this leaf: two payments to one request make
@@ -2261,6 +2261,9 @@ impl Wallet {
 					let claimed = o["leaf_id"].as_str().unwrap_or("");
 					let bytes = unhex(o["record"].as_str().unwrap_or(""))?;
 					let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(e.to_string()))?;
+					if record.has_htlc_3_or_4() {
+						return Err(Error::Refused("htlc-3 and htlc-4 are not enabled in this wallet build".into()));
+					}
 					let CoinRecord::Transfer(t) = &record else {
 						return Err(Error::Refused(format!("the server's record of output {} is not a transfer", claimed)));
 					};
@@ -2554,7 +2557,7 @@ impl Wallet {
 		Ok(Some(out))
 	}
 
-	fn accept_coin_as(&mut self, bytes: &[u8], claimed: &str, source: &str, home: bool) -> Result<Value, Error> {
+	pub(crate) fn accept_coin_as(&mut self, bytes: &[u8], claimed: &str, source: &str, home: bool) -> Result<Value, Error> {
 		let mut prepared = self.prepare_coin_as(bytes, claimed, source, home)?;
 		if matches!(prepared, AcceptedCoin::AlreadyHeld { evidence: None, .. }) {
 			return Ok(self.finalize_accepted_coin(prepared));
@@ -2596,6 +2599,9 @@ impl Wallet {
 		} else {
 			Error::Refused(format!("the record does not decode: {}", e))
 		})?;
+		if record.has_htlc_3_or_4() {
+			return Err(Error::Unread("htlc-3 and htlc-4 are not enabled in this wallet build".into()));
+		}
 		// The key that holds the coin: its owner's, or the wallet's key for
 		// the refund of a lock it made ([`super::lock`]).
 		let (owner, nonce, payer) = self.holder_of(&record)?;
@@ -3507,8 +3513,11 @@ impl Wallet {
 	/// payment to a receive request another store of the mnemonic handed
 	/// out. A coin of another key altogether, or under an owner key this
 	/// store already holds, is no such coin.
-	fn another_stores_coin(&self, bytes: &[u8]) -> bool {
+	pub(crate) fn another_stores_coin(&self, bytes: &[u8]) -> bool {
 		let Ok(record) = CoinRecord::from_bytes(bytes) else { return false };
+		if record.has_htlc_3_or_4() {
+			return false;
+		}
 		let (owner, nonce) = owner_of(&record);
 		matches!(self.store.nonce(&nonce), Ok(None))
 			&& matches!(self.store.nonce_by_owner_key(&owner.serialize()), Ok(None))
@@ -4241,6 +4250,9 @@ impl Wallet {
 		for i in offer["inputs"].as_array().cloned().unwrap_or_default() {
 			let bytes = unhex(i["record"].as_str().unwrap_or(""))?;
 			let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(format!("an offered coin: {}", e)))?;
+			if record.has_htlc_3_or_4() {
+				return Err(Error::Refused("an offered coin uses htlc-3 or htlc-4, which this wallet build does not enable".into()));
+			}
 			let a = self.assess(&record, &self.receipt_policy(now), None)?;
 			if a.valid.id.to_string() != i["leaf_id"].as_str().unwrap_or("") {
 				return Err(Error::Refused("an offered coin's id is not its record's".into()));
@@ -5416,7 +5428,7 @@ impl Wallet {
 	fn can_respend_shallow_now(&mut self, rows: &[CoinRow]) -> Result<bool, Error> {
 		let info = self.server_info()?;
 		let n = self.keys.owner_nonce()?;
-		let probe = NewLeaf {
+		let probe = NewLeaf { lock_landing: None,
 			lock: None, v2: false, owner: self.keys.leaf_xonly(&n)?, owner_nonce: n,
 			creator_nonce: random32(), exit_delay: self.exit_delay(), htlc: None, landing: None,
 		};
@@ -5458,7 +5470,7 @@ impl Wallet {
 	/// its fee, before anything is signed: `(asset, value, fee)`.
 	pub(crate) fn respend_quote(&mut self, rows: Vec<CoinRow>) -> Result<(AssetId, u64, u64), Error> {
 		let n = self.keys.owner_nonce()?;
-		let leaf = NewLeaf { lock: None, v2: false, owner: self.keys.leaf_xonly(&n)?, owner_nonce: n, creator_nonce: random32(), exit_delay: self.exit_delay(), htlc: None, landing: None };
+		let leaf = NewLeaf { lock_landing: None, lock: None, v2: false, owner: self.keys.leaf_xonly(&n)?, owner_nonce: n, creator_nonce: random32(), exit_delay: self.exit_delay(), htlc: None, landing: None };
 		let (asset, inputs, value) = self.respend_plan(rows, &leaf, false)?;
 		let spent: u64 = inputs.iter().map(|i| i.coin.value).sum();
 		Ok((asset, value, spent.saturating_sub(value)))
@@ -5864,7 +5876,7 @@ pub(crate) mod tests {
 	fn a_landing_2_leaf_written_for_another_wallet_is_malformed_to_an_older_library() {
 		let key = xonly("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798").unwrap();
 		let asset = AssetId::from_str(&"07".repeat(32)).unwrap();
-		let out = |own_index: bool| Out { payer_mailbox: None, asset, value: 100_000, mailbox: key, until: None, leaf: NewLeaf { lock: None, owner: key,
+		let out = |own_index: bool| Out { payer_mailbox: None, asset, value: 100_000, mailbox: key, until: None, leaf: NewLeaf { lock_landing: None, lock: None, owner: key,
 			owner_nonce: [1; 32], creator_nonce: [2; 32], exit_delay: RelativeTime::from_units(1).unwrap(), htlc: None, v2: false,
 			landing: Some(arca_covenant::Landing { program: [3; 20], allowance: 1_000, own_index }.terms(asset, 100_000).unwrap()) } };
 		let older = |v: &Value| arca_covenant::record_json::landing_from_json(&v["landing"]);
@@ -6869,7 +6881,7 @@ pub(crate) mod tests {
 		let (node, _) = mock_pay_node(vec![big_tx.clone(), dust_tx.clone()], Some((asset, 100_000_000)));
 
 		let out_nonce = [0xa4; 32];
-		let out_leaf = NewLeaf {
+		let out_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&out_nonce).unwrap(),
 			owner_nonce: out_nonce,
@@ -7662,7 +7674,7 @@ pub(crate) mod tests {
 		let (node, _) = mock_pay_node(vec![big_tx.clone(), dust_tx.clone()], Some((asset, 100_000_000)));
 
 		let out_nonce = [0xc6; 32];
-		let out_leaf = NewLeaf {
+		let out_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&out_nonce).unwrap(),
 			owner_nonce: out_nonce,
@@ -7838,7 +7850,7 @@ pub(crate) mod tests {
 		// Receiver key (not in wallet store) and wallet's own change key.
 		let recv_kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(
 			&elements::secp256k1_zkp::Secp256k1::new(), &[42; 32]).unwrap();
-		let recv_leaf = NewLeaf {
+		let recv_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: recv_kp.x_only_public_key().0,
 			owner_nonce: [0xe1; 32],
@@ -7847,7 +7859,7 @@ pub(crate) mod tests {
 			htlc: None, landing: None,
 		};
 		let change_nonce = [0xc9; 32];
-		let change_leaf = NewLeaf {
+		let change_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&change_nonce).unwrap(),
 			owner_nonce: change_nonce,
@@ -8035,7 +8047,7 @@ pub(crate) mod tests {
 		let (retry_board, retry_tx) = make_board([0xe5; 32], [0xf5; 32], 25_000);
 		// Swap payment coin spending spent_board -> swap_out_nonce (for swap s2).
 		let swap_out_nonce = [0xe6; 32];
-		let swap_out_leaf = NewLeaf {
+		let swap_out_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&swap_out_nonce).unwrap(),
 			owner_nonce: swap_out_nonce,
@@ -8467,7 +8479,7 @@ pub(crate) mod tests {
 		let (retry_board, retry_tx) = make_board([0xeb; 32], [0xfb; 32], 25_000);
 
 		let swap_out_nonce = [0xec; 32];
-		let swap_out_leaf = NewLeaf {
+		let swap_out_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&swap_out_nonce).unwrap(),
 			owner_nonce: swap_out_nonce,
@@ -8768,7 +8780,7 @@ pub(crate) mod tests {
 			let (held_board, held_tx) = make_board([0x82; 32], [0x92; 32], 50_000);
 			let pay_nonce = [0x83; 32];
 			let other_nonce = [0x84; 32];
-			let pay_leaf = NewLeaf {
+			let pay_leaf = NewLeaf { lock_landing: None,
 				lock: None, v2: false,
 				owner: keys.leaf_xonly(&pay_nonce).unwrap(),
 				owner_nonce: pay_nonce,
@@ -9255,7 +9267,7 @@ pub(crate) mod tests {
 		let (held_board2, held_tx2) = make_board([0xd3; 32], [0xc3; 32], 40_000);
 
 		let swap_out_nonce = [0xd4; 32];
-		let swap_out_leaf = NewLeaf {
+		let swap_out_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&swap_out_nonce).unwrap(),
 			owner_nonce: swap_out_nonce,
@@ -9571,7 +9583,7 @@ pub(crate) mod tests {
 		let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
 
 		let out0_nonce = [0xe3; 32];
-		let out0_leaf = NewLeaf {
+		let out0_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&out0_nonce).unwrap(),
 			owner_nonce: out0_nonce,
@@ -9580,7 +9592,7 @@ pub(crate) mod tests {
 			htlc: None, landing: None,
 		};
 		let out1_nonce = [0xe4; 32];
-		let out1_leaf = NewLeaf {
+		let out1_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&out1_nonce).unwrap(),
 			owner_nonce: out1_nonce,
@@ -9603,7 +9615,7 @@ pub(crate) mod tests {
 		// Transfer B: 2 own outputs sharing the same single-use owner key/nonce
 		// (different creator_nonce so scripts differ and covenant resolution passes).
 		let dup_nonce = [0xe5; 32];
-		let dup_leaf0 = NewLeaf {
+		let dup_leaf0 = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&dup_nonce).unwrap(),
 			owner_nonce: dup_nonce,
@@ -9625,7 +9637,7 @@ pub(crate) mod tests {
 
 		// Transfer C: 2 clean own outputs with distinct nonces and salts.
 		let good1_nonce = [0xe6; 32];
-		let good1_leaf = NewLeaf {
+		let good1_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&good1_nonce).unwrap(),
 			owner_nonce: good1_nonce,
@@ -9843,7 +9855,7 @@ pub(crate) mod tests {
 		let (node, _) = mock_pay_node(vec![in_tx.clone()], Some((asset, 100_000_000)));
 
 		let out_nonce = [0xe8; 32];
-		let out_leaf = NewLeaf {
+		let out_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&out_nonce).unwrap(),
 			owner_nonce: out_nonce,
@@ -9920,7 +9932,7 @@ pub(crate) mod tests {
 
 		// 4. Duplicate output index (index=0 repeated twice on a 2-output transfer).
 		let out2_nonce = [0xe9; 32];
-		let out2_leaf = NewLeaf {
+		let out2_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&out2_nonce).unwrap(),
 			owner_nonce: out2_nonce,
@@ -11341,7 +11353,7 @@ pub(crate) mod tests {
 			let next_nonce = [seed.wrapping_add((step + 2) as u8); 32];
 			let next_owner = keys.leaf_xonly(&next_nonce).unwrap();
 			let next_val = value + ((depth - 1 - step) as u64) * 2_000;
-			let next_leaf = NewLeaf {
+			let next_leaf = NewLeaf { lock_landing: None,
 				lock: None, v2: false, owner: next_owner, owner_nonce: next_nonce,
 				creator_nonce: [seed.wrapping_add((step + 33) as u8); 32],
 				exit_delay: RelativeTime::from_units(254).unwrap(), htlc: None, landing: None,
@@ -11396,7 +11408,7 @@ pub(crate) mod tests {
 		let cp_val = give + margin;
 		assert!(cp_val <= maker_valid.value, "maker coin must cover give + margin");
 		let want_nonce = [0x61; 32];
-		let want_leaf = NewLeaf {
+		let want_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: maker_keys.leaf_xonly(&want_nonce).unwrap(),
 			owner_nonce: want_nonce,
@@ -12499,7 +12511,7 @@ pub(crate) mod tests {
 
 		// Build a valid swap payout record spending b1 so mailbox delivers swap completion for s_b.
 		let b_out_nonce = [0x99; 32];
-		let b_out_leaf = NewLeaf {
+		let b_out_leaf = NewLeaf { lock_landing: None,
 			lock: None, v2: false,
 			owner: keys.leaf_xonly(&b_out_nonce).unwrap(),
 			owner_nonce: b_out_nonce,
@@ -13892,7 +13904,7 @@ pub(crate) mod tests {
 				input: vec![elements::TxIn::default()],
 				output: vec![board.output().txout()],
 			};
-			let leaf = NewLeaf {
+			let leaf = NewLeaf { lock_landing: None,
 				lock: None, v2: false, owner, owner_nonce: nonce, creator_nonce: [0xe2; 32],
 				exit_delay: RelativeTime::from_units(254).unwrap(), htlc, landing: None,
 			};
@@ -14394,7 +14406,7 @@ pub(crate) mod tests {
 				input: vec![elements::TxIn::default()],
 				output: vec![board.output().txout()],
 			};
-			let leaf = NewLeaf {
+			let leaf = NewLeaf { lock_landing: None,
 				lock, v2: false, owner, owner_nonce: nonce, creator_nonce: [0xe2; 32],
 				exit_delay: RelativeTime::from_units(254).unwrap(), htlc, landing: None,
 			};

@@ -151,25 +151,29 @@
 //!         [32] the preimage of its entry's unlock hash
 //!         [64] signature, u32 time: its owner's exit authorisation
 //!   u8  1, an output of a reassignment whose leaf is vtxo-1, 3 one whose leaf is htlc-1, 5 one
-//!       whose leaf is landing-1, 8 one whose leaf is vtxo-2, 9 one whose leaf is landing-2, or 10
-//!       one whose leaf is htlc-2 (7 is reserved, and reads as ENCLAVE_RETIRED):
+//!       whose leaf is landing-1, 8 one whose leaf is vtxo-2, 9 one whose leaf is landing-2, 10
+//!       one whose leaf is htlc-2, 11 one whose leaf is htlc-3, or 12 one whose leaf is htlc-4
+//!       (7 is reserved, and reads as ENCLAVE_RETIRED):
 //!         u8   input count, 1 to 16, then per input:
 //!                coin (recursively), u64 the checkpoint's value,
 //!                [64] [64] the checkpoint pair (operator, owner),
 //!                [64] [64] the reassignment pair (operator, owner)
 //!                version 2 only: u8 1 where the checkpoint has its owner's exit, else 0
-//!                where the coin is of tag 10 only: u8 0 and [32] the preimage for its claim,
-//!                or u8 1 for its refund
+//!                where the coin is of tag 10 or 12 only: u8 0 and [32] the preimage for its
+//!                claim, or u8 1 for its refund
 //!         u8   output count m, 1 to 4, then per output:
 //!                [32] asset, u64 value, compact size and the scriptPubKey (at most 10,000 bytes)
 //!         u8   the coin's index, below m
 //!         [32] owner key, [32] owner nonce, [32] creator nonce (the sender's), u16 exit delay units
-//!         for tag 3 only: u8 direction (0 send, 1 receive), [32] payment hash, u32 timeout,
+//!         for tags 3 and 11 only: u8 direction (0 send, 1 receive), [32] payment hash, u32 timeout,
 //!                         u16 operator delay units
-//!         for tags 5 and 9 only: [20] the landing program, u64 the fee allowance: the landing
+//!         for tags 5, 9 and 11 only: [20] the landing program, u64 the fee allowance: the landing
 //!                         pays at least the coin's output value less it, in its asset
-//!         for tag 10 only: [32] payment hash, u32 timeout, [32] the payer's key, u16 the payer's
-//!                         delay units
+//!         for tags 10 and 12 only: [32] payment hash, u32 timeout, [32] the payer's key, u16 the
+//!                         payer's delay units
+//!         for tag 12 only: [20] the payee's landing program, [20] the payer's landing program,
+//!                         u64 the fee allowance: each unilateral landing pays at least the coin's
+//!                         output value less it, in its asset
 //! ```
 //!
 //! A reassignment may create an `htlc-2` leaf ([`crate::lock`]): a payer's
@@ -210,7 +214,7 @@ use crate::encode::{write_compact_size, DecodeError, Encoding, Reader};
 use crate::htlc::HtlcTerms;
 use crate::landing::LandingTerms;
 use crate::leaf::{leaf_salt, LeafPolicy, MAX_OUTPUTS};
-use crate::lock::{LockSpend, LockSpender, LockTerms};
+use crate::lock::{LockLanding, LockSpend, LockSpender, LockTerms};
 use crate::message::{Chain, CsfsMessage};
 use crate::offboard::MAX_DESTINATION;
 use crate::record::{LeafId, LeafRecord, RecordError, ValidLeaf, WalletPolicy, MAX_VALUE};
@@ -287,9 +291,12 @@ pub struct NewLeaf {
 	/// A `vtxo-2` leaf ([`crate::collab`]); only with no `htlc` or `landing`
 	/// terms.
 	pub v2: bool,
-	/// `htlc-2`'s terms, for a lock between two holders whose payee is the
-	/// owner ([`crate::lock`]); `None` otherwise.
+	/// `htlc-2` or `htlc-4`'s terms, for a lock between two holders whose payee
+	/// is the owner ([`crate::lock`]); `None` otherwise.
 	pub lock: Option<LockTerms>,
+	/// `htlc-4`'s landing parameters (payee `P_Q`, payer `P_P`, asset,
+	/// minimum value), present only alongside `lock`; `None` otherwise.
+	pub lock_landing: Option<LockLanding>,
 }
 
 impl NewLeaf {
@@ -299,7 +306,7 @@ impl NewLeaf {
 			claim: None,
 			owner: self.owner, operator, salt: self.salt(), chain, exit_delay: self.exit_delay, htlc: self.htlc,
 			order: None, landing: self.landing,
-			channel: None, v2: self.v2, lock: self.lock,
+			channel: None, v2: self.v2, lock: self.lock, lock_landing: self.lock_landing,
 		}
 	}
 
@@ -531,7 +538,7 @@ impl TransferError {
 	pub fn is_unknown_format(&self) -> bool {
 		let record = |e: &RecordError| matches!(e, RecordError::Version(_) | RecordError::Template(_) | RecordError::TemplateVersion { .. });
 		match self {
-			TransferError::Version(_) => true,
+			TransferError::Version(_) | TransferError::Tag(_) => true,
 			TransferError::Record(e) => record(e),
 			TransferError::Accumulator(AccumulatorError::Record(e)) => record(e),
 			_ => false,
@@ -1055,9 +1062,13 @@ fn checkpoint_spent(leaf: &LeafPolicy, sweep: Option<Sweep>, coin_value: u64, lo
 		(Some(spend), Some(policy)) => spend.signer(&policy),
 		_ => leaf.owner,
 	};
+	let landing = match (lock, leaf.lock_policy().and_then(|p| p.landing)) {
+		(Some(spend), Some(l)) => Some(l.landing_for(spend)),
+		_ => leaf.landing,
+	};
 	let exit = exit.then(|| crate::checkpoint::CheckpointExit {
 		delay: leaf.exit_delay,
-		landing: leaf.landing.map(|l| crate::LandingTerms {
+		landing: landing.map(|l| crate::LandingTerms {
 			min_value: value.saturating_sub(coin_value.saturating_sub(l.min_value)), own_index: true, ..l
 		}),
 	});
@@ -1101,8 +1112,15 @@ impl CoinTerms {
 	/// its checkpoint of `value`, with its owner's exit when `exit` is set:
 	/// the message [`TransferPlan::checkpoint_message`] builds for it.
 	pub fn checkpoint_message(&self, lock: Option<LockSpend>, exit: bool, value: u64) -> Result<CsfsMessage, SpendError> {
+		if exit && !self.exit_allowed() {
+			return Err(SpendError::CheckpointExit);
+		}
 		let out = ExplicitOutput::new(self.asset, value, self.checkpoint_spent(lock, exit, value).script_pubkey());
-		Ok(self.leaf.message(self.asset, self.value, &[out])?)
+		match (self.leaf.lock_policy(), lock) {
+			(Some(policy), Some(spend)) => Ok(LockSpender { policy, spend }.message(self.asset, self.value, &[out])?),
+			(None, None) => Ok(self.leaf.message(self.asset, self.value, &[out])?),
+			(Some(_), None) | (None, Some(_)) => Err(SpendError::LockSpend),
+		}
 	}
 
 	/// Whether `pair` is the one that spends the coin by `lock` into its
@@ -1173,7 +1191,12 @@ impl TransferPlan {
 	/// its checkpoint.
 	pub fn checkpoint_message(&self, i: usize) -> Result<CsfsMessage, SpendError> {
 		let (coin, _) = &self.inputs[i];
-		Ok(coin.leaf.message(coin.asset, coin.value, &[self.checkpoint_output(i)])?)
+		let out = self.checkpoint_output(i);
+		match (coin.leaf.lock_policy(), self.lock(i)) {
+			(Some(policy), Some(spend)) => Ok(LockSpender { policy, spend }.message(coin.asset, coin.value, &[out])?),
+			(None, None) => Ok(coin.leaf.message(coin.asset, coin.value, &[out])?),
+			(Some(_), None) | (None, Some(_)) => Err(SpendError::LockSpend),
+		}
 	}
 
 	/// What input `i`'s owner and the operator sign to spend its checkpoint
@@ -1402,15 +1425,25 @@ impl CoinRecord {
 	/// The landing of a landing coin, from its record alone: where its
 	/// exit pays, in what, and at least how much (a leaf of a supervised
 	/// asset's batch, a board that converts into one, or a reassignment's
-	/// output); `None` for a coin of any other template. An operator reads the
-	/// freeze of a supervised coin's holder at this landing.
+	/// output — for `htlc-4`, the payee's landing `P_Q`); `None` for a coin
+	/// of any other template. An operator reads the freeze of a supervised
+	/// coin's holder at this landing.
 	pub fn landing(&self) -> Option<LandingTerms> {
 		match self {
 			CoinRecord::Leaf { record, .. } => record.leaf().landing,
 			CoinRecord::Accumulator { record, .. } => record.leaf().landing,
 			CoinRecord::Board(b) => b.leaf().landing,
-			CoinRecord::Transfer(t) => t.leaf.landing,
+			CoinRecord::Transfer(t) => t.leaf.landing.or_else(|| t.leaf.lock_landing.map(|l| l.payee_landing())),
 			CoinRecord::Fill(_) => None,
+		}
+	}
+
+	/// The payer's (refunder's) landing of an `htlc-4` lock coin (`P_P`), from
+	/// its record alone; `None` for any other template.
+	pub fn refund_landing(&self) -> Option<LandingTerms> {
+		match self {
+			CoinRecord::Transfer(t) => t.leaf.lock_landing.map(|l| l.payer_landing()),
+			_ => None,
 		}
 	}
 
@@ -1638,6 +1671,11 @@ impl CoinRecord {
 				// Every input resolves under the receiver's policy, so its
 				// leaf is the policy's operator's, on the policy's chain.
 				let coins = t.inputs.iter().map(|i| i.coin.resolve_in(rounds, policy, spent, depth + 1)).collect::<Result<Vec<_>, _>>()?;
+				for (c, i) in coins.iter().zip(&t.inputs) {
+					if i.checkpoint_value == 0 || i.checkpoint_value > c.value {
+						return Err(TransferError::CheckpointValue { value: i.checkpoint_value, coin: c.value });
+					}
+				}
 				let parts: Vec<(LeafId, [u8; 32])> = coins.iter().zip(&t.inputs)
 					.map(|(c, i)| (c.id, c.checkpoint_spent(i.lock, i.exit, i.checkpoint_value).taproot().program())).collect();
 				let values: Vec<u64> = t.inputs.iter().map(|i| i.checkpoint_value).collect();
@@ -1660,11 +1698,20 @@ impl CoinRecord {
 				if let Some(terms) = &t.leaf.htlc {
 					terms.check(t.leaf.exit_delay).map_err(SpendError::from)?;
 				}
+				if t.leaf.v2 && (t.leaf.htlc.is_some() || t.leaf.landing.is_some() || t.leaf.lock.is_some() || t.leaf.lock_landing.is_some()) {
+					return Err(TransferError::Template("vtxo-2 with another template's terms".into()));
+				}
+				if t.leaf.lock_landing.is_some() && t.leaf.lock.is_none() {
+					return Err(TransferError::Template("lock landing without a lock".into()));
+				}
+				if t.leaf.htlc.is_some() && t.leaf.landing.is_some_and(|l| !l.own_index) {
+					return Err(TransferError::Template("htlc-3 lands at its own index, never at output 0".into()));
+				}
 				let first = &inputs[0].coin;
 				let leaf = t.leaf.policy(first.leaf.operator, first.leaf.chain);
 				if let Some(lock) = leaf.lock_policy() {
 					if t.leaf.htlc.is_some() || t.leaf.landing.is_some() || t.leaf.v2 {
-						return Err(TransferError::Template("htlc-2 with another template's terms".into()));
+						return Err(TransferError::Template(format!("{} with another template's terms", lock.template())));
 					}
 					lock.check_purchase().map_err(|e| SpendError::from(crate::Error::from(e)))?;
 					if !policy.exit_delay_ok(lock.terms.refund_delay) {
@@ -1682,6 +1729,9 @@ impl CoinRecord {
 				// allowance.
 				if let Some(terms) = &t.leaf.landing {
 					terms.landing(mine.asset, mine.value).map_err(|e| TransferError::Landing(e.to_string()))?;
+				}
+				if let Some(terms) = &t.leaf.lock_landing {
+					terms.check(mine.asset, mine.value).map_err(|e| TransferError::Landing(e.to_string()))?;
 				}
 				let id = transfer_id(&parts, &t.outputs, t.index, &leaf.program());
 				Ok(ValidCoin {
@@ -1713,6 +1763,11 @@ impl CoinRecord {
 				op.check_signature(order.value, &txouts, &fill.signature).map_err(|e| TransferError::Fill(e.to_string()))?;
 				op.judge(&txouts, 0, order.value, fill.partial).map_err(|e| TransferError::Fill(e.to_string()))?;
 				let coins = fill.inputs.iter().map(|i| i.coin.resolve_in(rounds, policy, spent, depth + 1)).collect::<Result<Vec<_>, _>>()?;
+				for (c, i) in coins.iter().zip(&fill.inputs) {
+					if i.checkpoint_value == 0 || i.checkpoint_value > c.value {
+						return Err(TransferError::CheckpointValue { value: i.checkpoint_value, coin: c.value });
+					}
+				}
 				let parts: Vec<(LeafId, [u8; 32])> = coins.iter().zip(&fill.inputs)
 					.map(|(c, i)| (c.id, c.checkpoint_spent(i.lock, i.exit, i.checkpoint_value).taproot().program())).collect();
 				let mut values = vec![order.value];
@@ -1736,7 +1791,7 @@ impl CoinRecord {
 					(0, _, FillLeaf::Credit { .. }) => op.credit_leaf().ok_or_else(|| TransferError::Fill("the order's credit keys are used up".into()))?,
 					(1, true, FillLeaf::Rest { .. }) => op.next().leaf(),
 					(i, partial, FillLeaf::New(l)) if i >= if partial { 2 } else { 1 } => {
-						if l.htlc.is_some() || l.landing.is_some() || l.v2 || l.lock.is_some() {
+						if l.htlc.is_some() || l.landing.is_some() || l.v2 || l.lock.is_some() || l.lock_landing.is_some() {
 							return Err(TransferError::Fill("a taker's leaf from a fill is vtxo-1".into()));
 						}
 						if !policy.exit_delay_ok(l.exit_delay) {
@@ -1791,9 +1846,40 @@ impl CoinRecord {
 			CoinRecord::Leaf { record, .. } => record.template == crate::Template::Landing2,
 			CoinRecord::Accumulator { record, .. } => record.template == crate::Template::Landing2,
 			CoinRecord::Board(b) => b.landing.is_some_and(|l| l.own_index),
-			CoinRecord::Transfer(t) => t.leaf.landing.is_some_and(|l| l.own_index) || t.inputs.iter().any(|i| i.coin.has_landing_2()),
+			CoinRecord::Transfer(t) => t.leaf.landing.is_some_and(|l| l.own_index) && t.leaf.htlc.is_none()
+				|| t.inputs.iter().any(|i| i.coin.has_landing_2()),
 			CoinRecord::Fill(f) => f.fill.order.has_landing_2() || f.fill.inputs.iter().any(|i| i.coin.has_landing_2()),
 		}
+	}
+
+	/// Whether the record holds an `htlc-3` leaf anywhere: the coin's own leaf
+	/// or a leaf in its past (a leaf or accumulator record of template `htlc`
+	/// version 3, or a coin record's tag 11).
+	pub fn has_htlc_3(&self) -> bool {
+		match self {
+			CoinRecord::Leaf { record, .. } => record.template == crate::Template::Htlc3,
+			CoinRecord::Accumulator { record, .. } => record.template == crate::Template::Htlc3,
+			CoinRecord::Board(_) => false,
+			CoinRecord::Transfer(t) => (t.leaf.htlc.is_some() && t.leaf.landing.is_some())
+				|| t.inputs.iter().any(|i| i.coin.has_htlc_3()),
+			CoinRecord::Fill(f) => f.fill.order.has_htlc_3() || f.fill.inputs.iter().any(|i| i.coin.has_htlc_3()),
+		}
+	}
+
+	/// Whether the record holds an `htlc-4` leaf anywhere: the coin's own leaf
+	/// or a leaf in its past (a coin record's tag 12).
+	pub fn has_htlc_4(&self) -> bool {
+		match self {
+			CoinRecord::Leaf { .. } | CoinRecord::Accumulator { .. } | CoinRecord::Board(_) => false,
+			CoinRecord::Transfer(t) => (t.leaf.lock.is_some() && t.leaf.lock_landing.is_some())
+				|| t.inputs.iter().any(|i| i.coin.has_htlc_4()),
+			CoinRecord::Fill(f) => f.fill.order.has_htlc_4() || f.fill.inputs.iter().any(|i| i.coin.has_htlc_4()),
+		}
+	}
+
+	/// Whether the record holds an `htlc-3` or `htlc-4` leaf anywhere.
+	pub fn has_htlc_3_or_4(&self) -> bool {
+		self.has_htlc_3() || self.has_htlc_4()
 	}
 
 	/// Whether any checkpoint in the record has its owner's exit, so that
@@ -1853,15 +1939,31 @@ impl CoinRecord {
 					(Some(_), None) => return Err(TransferError::Index { index: t.index as usize, count: t.outputs.len() }),
 					(None, _) => None,
 				};
-				if t.leaf.v2 && (t.leaf.htlc.is_some() || landing.is_some()) {
+				let lock_allowance = match (&t.leaf.lock_landing, t.outputs.get(t.index as usize)) {
+					(Some(terms), Some(o)) => Some(terms.check(o.asset, o.value).map_err(|e| TransferError::Landing(e.to_string()))?),
+					(Some(_), None) => return Err(TransferError::Index { index: t.index as usize, count: t.outputs.len() }),
+					(None, _) => None,
+				};
+				if t.leaf.v2 && (t.leaf.htlc.is_some() || landing.is_some() || t.leaf.lock.is_some() || t.leaf.lock_landing.is_some()) {
 					return Err(TransferError::Template("vtxo-2 with another template's terms".into()));
 				}
+				if t.leaf.lock_landing.is_some() && t.leaf.lock.is_none() {
+					return Err(TransferError::Template("lock landing without a lock".into()));
+				}
 				if t.leaf.lock.is_some() && (t.leaf.v2 || t.leaf.htlc.is_some() || landing.is_some()) {
-					return Err(TransferError::Template("htlc-2 with another template's terms".into()));
+					return Err(TransferError::Template("htlc-2 or htlc-4 with another template's terms".into()));
+				}
+				if t.leaf.htlc.is_some() && landing.is_some_and(|l| !l.own_index) {
+					return Err(TransferError::Template("htlc-3 lands at its own index, never at output 0".into()));
+				}
+				if let (Some(terms), Some(_)) = (&t.leaf.htlc, &landing) {
+					terms.check(t.leaf.exit_delay).map_err(DecodeError::from)?;
 				}
 				w.push(match (&landing, t.leaf.htlc.is_some()) {
+					_ if t.leaf.lock.is_some() && t.leaf.lock_landing.is_some() => 12,
 					_ if t.leaf.lock.is_some() => 10,
-					(_, true) => 3,
+					(Some(_), true) => 11,
+					(None, true) => 3,
 					(Some(l), false) => if l.own_index { 9 } else { 5 },
 					(None, false) => if t.leaf.v2 { 8 } else { 1 },
 				});
@@ -1881,6 +1983,11 @@ impl CoinRecord {
 				if let Some(l) = landing {
 					w.extend(l.program);
 					w.extend(l.allowance.to_le_bytes());
+				}
+				if let (Some(l), Some(allowance)) = (&t.leaf.lock_landing, lock_allowance) {
+					w.extend(l.payee_program);
+					w.extend(l.payer_program);
+					w.extend(allowance.to_le_bytes());
 				}
 			},
 			CoinRecord::Fill(f) => {
@@ -1908,7 +2015,7 @@ impl CoinRecord {
 						w.extend(owner_nonce);
 					},
 					FillLeaf::New(l) => {
-						if l.htlc.is_some() || l.landing.is_some() || l.lock.is_some() {
+						if l.htlc.is_some() || l.landing.is_some() || l.lock.is_some() || l.lock_landing.is_some() {
 							return Err(TransferError::Fill("a taker's leaf from a fill is vtxo-1".into()));
 						}
 						w.push(2);
@@ -1962,7 +2069,7 @@ impl CoinRecord {
 			},
 			// The retired enclave-1's tag, reserved.
 			7 => Err(DecodeError::Retired(crate::ENCLAVE_RETIRED).into()),
-			tag @ (1 | 3 | 5 | 8 | 9 | 10) => {
+			tag @ (1 | 3 | 5 | 8 | 9 | 10 | 11 | 12) => {
 				let inputs = read_inputs(r, depth, v2)?;
 				let outputs = read_outputs(r)?;
 				let m = outputs.len();
@@ -1972,22 +2079,35 @@ impl CoinRecord {
 				}
 				let mut leaf = NewLeaf {
 					owner: r.key()?, owner_nonce: r.array32()?, creator_nonce: r.array32()?, exit_delay: r.relative_time()?, htlc: None,
-					landing: None, v2: tag == 8, lock: None,
+					landing: None, v2: tag == 8, lock: None, lock_landing: None,
 				};
-				if tag == 10 {
+				if tag == 10 || tag == 12 {
 					leaf.lock = Some(LockTerms::decode_from(r)?);
 				}
-				if tag == 3 {
+				if tag == 3 || tag == 11 {
 					let terms = HtlcTerms::decode_from(r)?;
 					terms.check(leaf.exit_delay).map_err(DecodeError::from)?;
 					leaf.htlc = Some(terms);
 				}
-				if tag == 5 || tag == 9 {
+				if tag == 5 || tag == 9 || tag == 11 {
 					let mut program = [0u8; crate::landing::PROGRAM_BYTES];
 					program.copy_from_slice(r.bytes(crate::landing::PROGRAM_BYTES)?);
-					let l = crate::landing::Landing { program, allowance: r.u64()?, own_index: tag == 9 };
+					let l = crate::landing::Landing { program, allowance: r.u64()?, own_index: tag == 9 || tag == 11 };
 					let o = &outputs[index as usize];
 					leaf.landing = Some(l.terms(o.asset, o.value).map_err(|e| TransferError::Landing(e.to_string()))?);
+				}
+				if tag == 12 {
+					let mut payee_program = [0u8; crate::landing::PROGRAM_BYTES];
+					payee_program.copy_from_slice(r.bytes(crate::landing::PROGRAM_BYTES)?);
+					let mut payer_program = [0u8; crate::landing::PROGRAM_BYTES];
+					payer_program.copy_from_slice(r.bytes(crate::landing::PROGRAM_BYTES)?);
+					let allowance = r.u64()?;
+					let o = &outputs[index as usize];
+					let terms = crate::landing::Landing { program: payee_program, allowance, own_index: true }
+						.terms(o.asset, o.value).map_err(|e| TransferError::Landing(e.to_string()))?;
+					leaf.lock_landing = Some(LockLanding {
+						payee_program, payer_program, asset: terms.asset, min_value: terms.min_value,
+					});
 				}
 				Ok(CoinRecord::Transfer(Box::new(Transfer { inputs, outputs, index, leaf })))
 			},
@@ -2020,7 +2140,7 @@ impl CoinRecord {
 					1 => FillLeaf::Rest { owner_nonce: r.array32()? },
 					2 => FillLeaf::New(NewLeaf {
 						owner: r.key()?, owner_nonce: r.array32()?, creator_nonce: r.array32()?, exit_delay: r.relative_time()?, htlc: None,
-						landing: None, v2: false, lock: None,
+						landing: None, v2: false, lock: None, lock_landing: None,
 					}),
 					f => return Err(DecodeError::Flag(f).into()),
 				};

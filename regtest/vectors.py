@@ -157,11 +157,17 @@ SALT_CHANGE = label_hash("salt", "change leaf")
 SALT_HTLC = label_hash("salt", "htlc")
 SALT_HTLC_RECEIVE = label_hash("salt", "htlc receive")
 SALT_HTLC2 = label_hash("salt", "htlc-2")
+SALT_HTLC3 = label_hash("salt", "htlc-3")
+SALT_HTLC3_RECEIVE = label_hash("salt", "htlc-3 receive")
+SALT_HTLC4 = label_hash("salt", "htlc-4")
 SALT_BOARD = label_hash("salt", "board")
 SALT_LANDING = label_hash("salt", "landing")
 SALT_LANDING2 = label_hash("salt", "landing 2")
 LANDING_PROGRAM = label_hash("landing", "A")[:20]   # stands for hash160(L), the owner's landing key
+PAYER_LANDING_PROGRAM = label_hash("landing", "P")[:20]   # payer's landing program for htlc-4
+OPERATOR_LANDING_PROGRAM = label_hash("landing", "S")[:20]   # operator's P2WPKH program for htlc-3
 LANDING_ALLOWANCE = 2_000
+HTLC4_REFUND_DELAY = DELAY + 8              # payer's delay >= payee's + 8 units (REFUND_DELAY_MARGIN_UNITS)
 SALT_CLAIM = label_hash("salt", "claim")
 CLAIM_DEADLINE = CREATED + 14 * DAY         # a distribution's deadline (median time)
 CLAIM_ALLOWANCE = 1_500
@@ -528,6 +534,45 @@ def generate():
         "claim_prefix": hx(htlc2_alone_prefix(CTAG, SALT_HTLC2, HTLC2_ALONE_CLAIM)),
         "refund_prefix": hx(htlc2_alone_prefix(CTAG, SALT_HTLC2, HTLC2_ALONE_REFUND))},
         h2tap, [("claim_c", 2), ("refund_c", 2), ("claim", 2), ("refund", 2)])
+    h3tap, _ = htlc3_taptree(A.x, S.x, SALT_HTLC3, CTAG, sha256(PAYMENT_PREIMAGE), HTLC_TIMEOUT, DELAY,
+                             HTLC_OPERATOR_DELAY, LANDING_PROGRAM, X_ID, LEAF_VALUE, LANDING_ALLOWANCE)
+    outputs["htlc3"] = output_json("htlc-3, supervised payment out of the tree", {
+        "owner": hx(A.x), "operator": hx(S.x), "direction": "send", "claimer": hx(S.x), "refunder": hx(A.x),
+        "salt": hx(SALT_HTLC3), "chain_tag": hx(CTAG), "K": hx(leaf_const(CTAG, SALT_HTLC3, fold=True)),
+        "collab_prefix": hx(landing_prefix(CTAG, SALT_HTLC3, LANDING_PROGRAM)),
+        "landing_program": hx(LANDING_PROGRAM), "allowance": LANDING_ALLOWANCE, "asset": hx(X_ID),
+        "value": LEAF_VALUE, "min_value": LEAF_VALUE - LANDING_ALLOWANCE,
+        "payment_hash": hx(sha256(PAYMENT_PREIMAGE)), "timeout": HTLC_TIMEOUT, "exit_delay": DELAY,
+        "operator_delay": HTLC_OPERATOR_DELAY, "claim_delay": HTLC_OPERATOR_DELAY, "refund_delay": DELAY,
+        "max_outputs": M_MAX},
+        h3tap, [("collab", 1), ("claim", 2), ("refund", 2)])
+    h3tap_r, _ = htlc3_taptree(A.x, S.x, SALT_HTLC3_RECEIVE, CTAG, sha256(PAYMENT_PREIMAGE), HTLC_TIMEOUT, DELAY,
+                               HTLC_OPERATOR_DELAY, LANDING_PROGRAM, X_ID, LEAF_VALUE, LANDING_ALLOWANCE, receive=True)
+    outputs["htlc3_receive"] = output_json("htlc-3, supervised payment into the tree", {
+        "owner": hx(A.x), "operator": hx(S.x), "direction": "receive", "claimer": hx(A.x), "refunder": hx(S.x),
+        "salt": hx(SALT_HTLC3_RECEIVE), "chain_tag": hx(CTAG), "K": hx(leaf_const(CTAG, SALT_HTLC3_RECEIVE, fold=True)),
+        "collab_prefix": hx(landing_prefix(CTAG, SALT_HTLC3_RECEIVE, LANDING_PROGRAM)),
+        "landing_program": hx(LANDING_PROGRAM), "allowance": LANDING_ALLOWANCE, "asset": hx(X_ID),
+        "value": LEAF_VALUE, "min_value": LEAF_VALUE - LANDING_ALLOWANCE,
+        "payment_hash": hx(sha256(PAYMENT_PREIMAGE)), "timeout": HTLC_TIMEOUT, "exit_delay": DELAY,
+        "operator_delay": HTLC_OPERATOR_DELAY, "claim_delay": DELAY, "refund_delay": HTLC_OPERATOR_DELAY,
+        "max_outputs": M_MAX},
+        h3tap_r, [("collab", 1), ("claim", 2), ("refund", 2)])
+    h4tap, _ = htlc4_taptree(A.x, S.x, P.x, SALT_HTLC4, CTAG, sha256(PAYMENT_PREIMAGE), HTLC_TIMEOUT, DELAY,
+                             HTLC4_REFUND_DELAY, LANDING_PROGRAM, PAYER_LANDING_PROGRAM, X_ID, LEAF_VALUE,
+                             LANDING_ALLOWANCE)
+    outputs["htlc4"] = output_json("htlc-4, supervised hash-lock between two holders", {
+        "owner": hx(A.x), "operator": hx(S.x), "refunder": hx(P.x), "salt": hx(SALT_HTLC4), "chain_tag": hx(CTAG),
+        "K": hx(leaf_const(CTAG, SALT_HTLC4, fold=True)), "payment_hash": hx(sha256(PAYMENT_PREIMAGE)),
+        "timeout": HTLC_TIMEOUT, "exit_delay": DELAY, "refund_delay": HTLC4_REFUND_DELAY, "max_outputs": M_MAX,
+        "payee_program": hx(LANDING_PROGRAM), "payer_program": hx(PAYER_LANDING_PROGRAM),
+        "allowance": LANDING_ALLOWANCE, "asset": hx(X_ID), "value": LEAF_VALUE,
+        "min_value": LEAF_VALUE - LANDING_ALLOWANCE,
+        "collab_claim_prefix": hx(landing_prefix(CTAG, SALT_HTLC4, LANDING_PROGRAM)),
+        "collab_refund_prefix": hx(landing_prefix(CTAG, SALT_HTLC4, PAYER_LANDING_PROGRAM)),
+        "claim_prefix": hx(htlc4_alone_prefix(CTAG, SALT_HTLC4, LANDING_PROGRAM, HTLC2_ALONE_CLAIM)),
+        "refund_prefix": hx(htlc4_alone_prefix(CTAG, SALT_HTLC4, PAYER_LANDING_PROGRAM, HTLC2_ALONE_REFUND))},
+        h4tap, [("claim_c", 2), ("refund_c", 2), ("claim", 2), ("refund", 2)])
     gtap, _ = landing_taptree(A.x, S.x, SALT_LANDING, CTAG, DELAY, LANDING_PROGRAM, X_ID, LEAF_VALUE, LANDING_ALLOWANCE)
     outputs["landing"] = output_json("landing-1, a leaf of a supervised asset", {
         "owner": hx(A.x), "operator": hx(S.x), "salt": hx(SALT_LANDING), "chain_tag": hx(CTAG),
@@ -802,6 +847,51 @@ def generate():
     spends.append(rebind_spend("claim/collab m=1", "claim", "collab", qtap, CTAG, SALT_CLAIM, c_spent,
                                [(X_ID, LEAF_VALUE - 500, OPERATOR_SPK)], [S, A]))
 
+    # ---- spends: htlc-3 -----------------------------------------------
+    op_p2wpkh = b"\x00\x14" + OPERATOR_LANDING_PROGRAM
+    payer_p2wpkh = b"\x00\x14" + PAYER_LANDING_PROGRAM
+    h3_spent = txout(LEAF_VALUE, h3tap.scriptPubKey)
+    sp = Spend([("htlc3/claim", h3_spent, HTLC_OPERATOR_DELAY)], [txout(LEAF_VALUE - 500, op_p2wpkh), fee_out(500)])
+    d = checksig_spend("htlc3/claim", "htlc3", "claim", h3tap, sp, 0, S, below_after=[PAYMENT_PREIMAGE])
+    d["preimage"] = hx(PAYMENT_PREIMAGE)
+    spends.append(d)
+    sp = Spend([("htlc3/refund", h3_spent, DELAY)], [txout(LEAF_VALUE - 500, land_spk), fee_out(500)],
+               locktime=HTLC_TIMEOUT)
+    spends.append(checksig_spend("htlc3/refund", "htlc3", "refund", h3tap, sp, 0, A))
+    spends.append(rebind_spend("htlc3/collab m=1", "htlc3", "collab", h3tap, CTAG, SALT_HTLC3, h3_spent, back, [S, A],
+                               const=landing_prefix(CTAG, SALT_HTLC3, LANDING_PROGRAM)))
+    h3r_spent = txout(LEAF_VALUE, h3tap_r.scriptPubKey)
+    sp = Spend([("htlc3_receive/claim", h3r_spent, DELAY)], [txout(LEAF_VALUE - 500, land_spk), fee_out(500)])
+    d = checksig_spend("htlc3_receive/claim", "htlc3_receive", "claim", h3tap_r, sp, 0, A, below_after=[PAYMENT_PREIMAGE])
+    d["preimage"] = hx(PAYMENT_PREIMAGE)
+    spends.append(d)
+    sp = Spend([("htlc3_receive/refund", h3r_spent, HTLC_OPERATOR_DELAY)],
+               [txout(LEAF_VALUE - 500, op_p2wpkh), fee_out(500)], locktime=HTLC_TIMEOUT)
+    spends.append(checksig_spend("htlc3_receive/refund", "htlc3_receive", "refund", h3tap_r, sp, 0, S))
+    spends.append(rebind_spend("htlc3_receive/collab m=1", "htlc3_receive", "collab", h3tap_r, CTAG,
+                               SALT_HTLC3_RECEIVE, h3r_spent, back, [S, A],
+                               const=landing_prefix(CTAG, SALT_HTLC3_RECEIVE, LANDING_PROGRAM)))
+
+    # ---- spends: htlc-4 -----------------------------------------------
+    h4_spent = txout(LEAF_VALUE, h4tap.scriptPubKey)
+    d = rebind_spend("htlc4/claim_c m=1", "htlc4", "claim_c", h4tap, CTAG, SALT_HTLC4, h4_spent,
+                     [(X_ID, LEAF_VALUE - 500, OPERATOR_SPK)], [S, A], extra=[PAYMENT_PREIMAGE],
+                     const=landing_prefix(CTAG, SALT_HTLC4, LANDING_PROGRAM))
+    d["preimage"] = hx(PAYMENT_PREIMAGE)
+    spends.append(d)
+    spends.append(rebind_spend("htlc4/refund_c m=1", "htlc4", "refund_c", h4tap, CTAG, SALT_HTLC4, h4_spent,
+                               [(X_ID, LEAF_VALUE - 500, OPERATOR_SPK)], [S, P], locktime=HTLC_TIMEOUT,
+                               seq=0xfffffffe, const=landing_prefix(CTAG, SALT_HTLC4, PAYER_LANDING_PROGRAM)))
+    d = rebind_spend("htlc4/claim m=1", "htlc4", "claim", h4tap, CTAG, SALT_HTLC4, h4_spent,
+                     [(X_ID, LEAF_VALUE - 500, land_spk)], [A], seq=DELAY, extra=[PAYMENT_PREIMAGE],
+                     const=htlc4_alone_prefix(CTAG, SALT_HTLC4, LANDING_PROGRAM, HTLC2_ALONE_CLAIM))
+    d["preimage"] = hx(PAYMENT_PREIMAGE)
+    spends.append(d)
+    spends.append(rebind_spend("htlc4/refund m=1", "htlc4", "refund", h4tap, CTAG, SALT_HTLC4, h4_spent,
+                               [(X_ID, LEAF_VALUE - 500, payer_p2wpkh)], [P], locktime=HTLC_TIMEOUT,
+                               seq=HTLC4_REFUND_DELAY,
+                               const=htlc4_alone_prefix(CTAG, SALT_HTLC4, PAYER_LANDING_PROGRAM, HTLC2_ALONE_REFUND)))
+
     return {
         "about": "Golden vectors for the frozen Arca scripts. Generated by regtest/vectors.py; do not edit.",
         "conventions": {
@@ -832,7 +922,9 @@ def generate():
                              ("checkpoint with landing", hx(SALT_CHECKPOINT_LANDING)), ("receiver leaf", hx(SALT_RECV)),
                              ("change leaf", hx(SALT_CHANGE)), ("board", hx(SALT_BOARD)), ("landing", hx(SALT_LANDING)),
                              ("claim", hx(SALT_CLAIM))]
-                          + [("htlc", hx(SALT_HTLC)), ("htlc receive", hx(SALT_HTLC_RECEIVE)), ("htlc-2", hx(SALT_HTLC2))]),
+                          + [("htlc", hx(SALT_HTLC)), ("htlc receive", hx(SALT_HTLC_RECEIVE)), ("htlc-2", hx(SALT_HTLC2)),
+                             ("htlc-3", hx(SALT_HTLC3)), ("htlc-3 receive", hx(SALT_HTLC3_RECEIVE)),
+                             ("htlc-4", hx(SALT_HTLC4))]),
             "preimages": dict([("entry%d" % j, hx(PREIMAGES[j])) for j in range(NLEAVES)]
                               + [("forfeit", hx(FORFEIT_PREIMAGE)), ("payment", hx(PAYMENT_PREIMAGE))]),
             "fee_coin_script_pubkey": hx(FEE_COIN_TAP.scriptPubKey),

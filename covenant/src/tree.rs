@@ -382,6 +382,10 @@ pub(crate) fn build_leaves(params: &TreeParams, leaves: &[LeafSpec]) -> Result<V
 			(Template::Channel1 | Template::Claim1 | Template::Vest1, None, None, None) => None,
 			(Template::Vtxo1 | Template::Vtxo2, None, None, None) => None,
 			(Template::Htlc1, Some(t), None, None) if t.check(spec.exit_delay).is_ok() => None,
+			(Template::Htlc3, Some(t), None, Some(l)) if l.own_index && t.check(spec.exit_delay).is_ok() => match l.terms(params.asset, spec.value) {
+				Ok(t) => Some(t),
+				Err(_) => return Err(TreeError::Template { leaf: i }),
+			},
 			(Template::Order2 | Template::Order3, None, Some(o), None)
 				if o.template() == spec.template && o.check(params.asset, &spec.owner, &operator).is_ok() => None,
 			(Template::Landing1 | Template::Landing2, None, None, Some(l)) if l.template() == spec.template => match l.terms(params.asset, spec.value) {
@@ -393,7 +397,7 @@ pub(crate) fn build_leaves(params: &TreeParams, leaves: &[LeafSpec]) -> Result<V
 		if spec.value < min || spec.value > MAX_VALUE {
 			return Err(TreeError::LeafValue { leaf: i, value: spec.value, min });
 		}
-		let leaf = LeafPolicy { lock: None, claim,
+		let leaf = LeafPolicy { lock: None, lock_landing: None, claim,
 			owner: spec.owner, operator, salt: spec.salt(), chain: params.chain, exit_delay: spec.exit_delay,
 			htlc: spec.htlc,
 			order: spec.order,

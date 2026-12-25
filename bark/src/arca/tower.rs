@@ -1716,6 +1716,9 @@ impl Wallet {
 		}
 		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
 		let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(format!("invalid_record: {}", e)))?;
+		if record.has_htlc_3_or_4() {
+			return Err(Error::Refused("invalid_record: htlc-3 and htlc-4 are not enabled in this build".into()));
+		}
 		let mut sch = vec![];
 		schedules(&record, &mut sch);
 		if sch.is_empty() && !has_lineage(&record) {
@@ -1748,6 +1751,9 @@ impl Wallet {
 		let bad = |w: &str| Error::Refused(format!("invalid_record: {}", w));
 		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
 		let record = CoinRecord::from_bytes(&bytes).map_err(|e| bad(&e.to_string()))?;
+		if record.has_htlc_3_or_4() {
+			return Err(bad("htlc-3 and htlc-4 are not enabled in this build"));
+		}
 		if matches!(record, CoinRecord::Board(_)) {
 			return Err(bad("a board's coin leaves its board only by its owner's signature"));
 		}
@@ -1912,6 +1918,9 @@ impl Wallet {
 			let v: Value = serde_json::from_slice(&p).map_err(|e| Error::Refused(format!("bad_seal: {}", e)))?;
 			let bytes = unhex(v["record"].as_str().unwrap_or(""))?;
 			let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(format!("invalid_record: {}", e)))?;
+			if record.has_htlc_3_or_4() {
+				return Err(Error::Refused("invalid_record: htlc-3 and htlc-4 are not enabled in this build".into()));
+			}
 			let coin = self.tower_coin(&record, &txs_of(&v["bases"])?)?;
 			// A channel's deposit: its states and note checked against the
 			// coin's channel now, and kept beside it.
@@ -3063,6 +3072,9 @@ impl Wallet {
 		let bad = |w: String| Error::Refused(format!("invalid_record: {}", w));
 		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
 		let record = CoinRecord::from_bytes(&bytes).map_err(|e| bad(e.to_string()))?;
+		if record.has_htlc_3_or_4() {
+			return Err(bad("htlc-3 and htlc-4 are not enabled in this build".into()));
+		}
 		let (terms, payee_key, ..) = super::lock::lock_terms(&record).ok_or_else(|| bad("the coin is no lock".into()))?;
 		let lock = &body["lock"];
 		let role = lock["role"].as_str().unwrap_or("");
@@ -4035,7 +4047,7 @@ pub(crate) mod tests {
 		let now = MedianTime::from_consensus(1_800_000_000 + 28 * 86_400 - DEPOSIT_LEAD).unwrap();
 		let coin = f.record.resolve(std::slice::from_ref(&f.round), &WalletPolicy { horizon: 0, ..WalletPolicy::new(chain, op, now) }).unwrap();
 		let delay = coin.leaf.exit_delay;
-		let leaf = NewLeaf {
+		let leaf = NewLeaf { lock_landing: None,
 			lock: Some(LockTerms {
 				payment_hash: sha256::Hash::hash(&[0x77; 32]).to_byte_array(),
 				timeout: MedianTime::from_consensus(1_800_000_000 + 10 * 86_400).unwrap(),

@@ -286,7 +286,7 @@ impl FillRequest {
 				_ => Some(u32::from_le_bytes(take(4)?.try_into().expect("4 bytes"))),
 			};
 			outputs.push(OutputRequest { payer_mailbox: None,
-				asset, value, leaf: arca_covenant::NewLeaf { lock: None, v2: false, owner, owner_nonce, creator_nonce, exit_delay, htlc: None, landing: None },
+				asset, value, leaf: arca_covenant::NewLeaf { lock_landing: None, lock: None, v2: false, owner, owner_nonce, creator_nonce, exit_delay, htlc: None, landing: None },
 				mailbox, until,
 			});
 		}

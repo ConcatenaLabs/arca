@@ -572,7 +572,7 @@ impl Wallet {
 		}
 		let mut takers = vec![];
 		for l in t["takers"].as_array().into_iter().flatten() {
-			takers.push(NewLeaf { lock: None,
+			takers.push(NewLeaf { lock_landing: None, lock: None,
 				v2: false, htlc: None, landing: None,
 				owner: parse_key(&l["owner"], "a taker's leaf")?,
 				owner_nonce: unhex32(l["owner_nonce"].as_str().unwrap_or(""))?,
@@ -693,7 +693,7 @@ impl Wallet {
 		self.resting_exit(&info, &o)?;
 		let leaf = |w: &Wallet| -> Result<NewLeaf, Error> {
 			let n = w.keys.owner_nonce()?;
-			Ok(NewLeaf { lock: None, v2: false, owner: w.keys.leaf_xonly(&n)?, owner_nonce: n, creator_nonce: random32(), exit_delay: w.exit_delay(), htlc: None, landing: None })
+			Ok(NewLeaf { lock_landing: None, lock: None, v2: false, owner: w.keys.leaf_xonly(&n)?, owner_nonce: n, creator_nonce: random32(), exit_delay: w.exit_delay(), htlc: None, landing: None })
 		};
 		let (got, change_leaf) = (leaf(self)?, leaf(self)?);
 		let f = self.resting_fill_plan(&info, order, &o, amount, &got, &change_leaf)?;
@@ -741,6 +741,9 @@ impl Wallet {
 			self.genesis, delay);
 		let record = CoinRecord::from_bytes(&unhex(o["record"].as_str().unwrap_or(""))?)
 			.map_err(|e| Error::Refused(format!("the order's record does not decode: {}", e)))?;
+		if record.has_htlc_3_or_4() {
+			return Err(Error::Refused("the order's coin rests on htlc-3 or htlc-4, which this wallet build does not enable".into()));
+		}
 		let now = self.now()?;
 		let held = self.assess(&record, &self.receipt_policy(now), None)?;
 		// When the order's coin expires as the operator serves it: its first
@@ -1498,7 +1501,7 @@ mod test {
 		let key = elements::secp256k1_zkp::Keypair::from_secret_key(
 			&elements::secp256k1_zkp::Secp256k1::new(),
 			&elements::secp256k1_zkp::SecretKey::from_slice(&[1; 32]).unwrap()).x_only_public_key().0;
-		let leaf = LeafPolicy { owner: key, operator: key, salt: [0; 32],
+		let leaf = LeafPolicy { lock_landing: None, owner: key, operator: key, salt: [0; 32],
 			chain: Chain::new(elements::BlockHash::all_zeros()), exit_delay: RelativeTime::from_units(1).unwrap(),
 			htlc: None, order: None, landing: None, channel: None, v2: false, claim: None, lock: None };
 		for (value, covers) in [(1400, true), (1050, false), (1150, false), (1250, false), (900, false)] {
@@ -1780,7 +1783,7 @@ mod test {
 		// credit, the order resting again, the taker's X and change of Y.
 		let op_policy = order_coin.leaf.order_policy().unwrap();
 		let plan = op_policy.plan(order_coin.value, 4_000_000).unwrap();
-		let theirs = |n: u8| NewLeaf { lock: None, v2: false, owner: keys.leaf_xonly(&[n; 32]).unwrap(), owner_nonce: [n; 32],
+		let theirs = |n: u8| NewLeaf { lock_landing: None, lock: None, v2: false, owner: keys.leaf_xonly(&[n; 32]).unwrap(), owner_nonce: [n; 32],
 			creator_nonce: [n.wrapping_add(1); 32], exit_delay: delay, htlc: None, landing: None };
 		let outputs = vec![plan.credit.clone(), plan.rest.clone().expect("a part fill"),
 			ExplicitOutput::new(x, 4_000_000, theirs(0xb1).policy(op, chain).script_pubkey()),
@@ -1967,5 +1970,76 @@ mod test {
 			none or at least 1000: receive some, or cancel the order (cancel-resting)", d.order, d.asset));
 		assert!(d.posted.lock().unwrap().is_empty());
 		let _ = std::fs::remove_dir_all(&d.dir);
+	}
+
+	#[test]
+	fn resting_fill_plan_refuses_order_resting_on_htlc4_ancestor() {
+		use arca_covenant::transfer::{FillCoin, FillLeaf, OrderFill, Transfer, TransferInput};
+		use arca_covenant::{BoardRecord, CoinRecord, ExplicitOutput, LockLanding, LockSpend, LockTerms, MedianTime, NewLeaf, Template};
+		let mut w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
+		let secp = elements::secp256k1_zkp::Secp256k1::new();
+		let kp = |b: u8| elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let (a, b) = (AssetId::from_slice(&[7; 32]).unwrap(), AssetId::from_slice(&[8; 32]).unwrap());
+		let delay = RelativeTime::from_units(10).unwrap();
+		let timeout = MedianTime::from_consensus(2_000_000_000).unwrap();
+		let dummy_sig = elements::secp256k1_zkp::schnorr::Signature::from_slice(&[1; 64]).unwrap();
+		let dummy_pair = arca_covenant::spend::Pair { operator: dummy_sig, owner: dummy_sig };
+		let board = CoinRecord::Board(BoardRecord {
+			template: Template::Board1, owner: kp(1), owner_nonce: [1; 32], operator_nonce: [2; 32],
+			exit_delay: delay, asset: a, value: 100_000, chain: w.genesis, operator: w.operator, landing: None,
+		});
+		let htlc4 = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: board.clone(), checkpoint_value: 99_000, checkpoint: dummy_pair, reassignment: dummy_pair,
+				exit: false, lock: None,
+			}],
+			outputs: vec![ExplicitOutput::new(a, 98_000, elements::Script::new())],
+			index: 0,
+			leaf: NewLeaf {
+				owner: kp(2), owner_nonce: [3; 32], creator_nonce: [4; 32], exit_delay: delay,
+				htlc: None, landing: None, v2: false,
+				lock: Some(LockTerms { payment_hash: [5; 32], timeout, refunder: kp(3), refund_delay: RelativeTime::from_units(20).unwrap() }),
+				lock_landing: Some(LockLanding { payee_program: [6; 20], payer_program: [7; 20], asset: a, min_value: 97_000 }),
+			},
+		}));
+		let fill = CoinRecord::Fill(Box::new(FillCoin {
+			fill: OrderFill {
+				order: board, signature: dummy_sig, partial: true,
+				inputs: vec![TransferInput {
+					coin: htlc4, checkpoint_value: 97_000, checkpoint: dummy_pair, reassignment: dummy_pair,
+					exit: false, lock: Some(LockSpend::Refund),
+				}],
+				outputs: vec![
+					ExplicitOutput::new(b, 10_000, elements::Script::new()),
+					ExplicitOutput::new(a, 50_000, elements::Script::new()),
+				],
+			},
+			index: 1,
+			leaf: FillLeaf::Rest { owner_nonce: [8; 32] },
+		}));
+		assert!(fill.has_htlc_4());
+		let order_json = json!({
+			"asset": a.to_string(),
+			"owner": hex(&kp(4).serialize()),
+			"salt": hex(&[9; 32]),
+			"exit_delay_units": delay.units(),
+			"terms": {
+				"asset_b": b.to_string(),
+				"rate_num": "1",
+				"rate_den": "1",
+				"min_lot": "1000",
+				"maker": hex(&[10; 32]),
+				"expiry": timeout.to_consensus_u32(),
+				"refund_key": hex(&kp(5).serialize()),
+				"credits": [hex(&kp(6).serialize()), hex(&kp(7).serialize()), hex(&kp(8).serialize()), hex(&kp(9).serialize())],
+			},
+			"record": hex(&fill.to_bytes().unwrap()),
+		});
+		let leaf = NewLeaf {
+			owner: kp(10), owner_nonce: [11; 32], creator_nonce: [12; 32], exit_delay: delay,
+			htlc: None, landing: None, v2: false, lock: None, lock_landing: None,
+		};
+		let err = w.resting_fill_plan(&json!({}), "ord-htlc4", &order_json, Some(10_000), &leaf, &leaf).err().expect("refused");
+		assert!(matches!(err, Error::Refused(ref m) if m.contains("htlc-3 or htlc-4")), "{}", err);
 	}
 }
