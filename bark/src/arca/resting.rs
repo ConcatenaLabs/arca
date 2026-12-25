@@ -118,7 +118,7 @@ pub const REST_MARGIN_SECONDS: u32 = 3_600;
 const TIME_LOCKS_FROM: u32 = 500_000_000;
 
 /// The meta key of the fills the wallet sent and has no answer to yet.
-const PENDING_FILLS: &str = "resting_fills_pending";
+pub(crate) const PENDING_FILLS: &str = "resting_fills_pending";
 
 /// The meta key of the wallet's order coins whose delegation into the fill
 /// that spent them is done.
@@ -127,7 +127,7 @@ const FILLS_DELEGATED: &str = "resting_fills_delegated";
 /// The meta key of the refreshes of resting orders under way: for each
 /// order (its row's id), the participation that refreshes it, the coin it
 /// gives up, and the new coin's leaf nonce and credit nonces.
-const REFRESHES: &str = "resting_refreshes";
+pub(crate) const REFRESHES: &str = "resting_refreshes";
 
 /// How close to the operator's depth limit an order's coin may come before a
 /// maker's upkeep refreshes it: two reassignments, as for its other coins.

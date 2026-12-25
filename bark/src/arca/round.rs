@@ -3217,7 +3217,9 @@ impl Wallet {
 				let Some(news) = self.store.participation_news(pid)? else { return Ok(false) };
 				let news: Value = serde_json::from_str(&news).map_err(|e| Error::Store(e.to_string()))?;
 				let mut last = 0u32;
-				for n in news["leaves"].as_array().cloned().unwrap_or_default() {
+				for n in news["leaves"].as_array().cloned().unwrap_or_default().into_iter()
+					.chain(news["claims"].as_array().cloned().unwrap_or_default())
+				{
 					let record = NewRecord::from_bytes(&unhex(n["record"].as_str().unwrap_or(""))?).map_err(Error::Store)?;
 					last = last.max(record.schedule().expiries().last().map(|e| e.to_consensus_u32()).unwrap_or(u32::MAX));
 				}

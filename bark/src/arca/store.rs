@@ -1794,6 +1794,24 @@ impl Store {
 		Ok(n.max(0) as usize)
 	}
 
+	/// Set of distinct unexpired `released` rounds already present in
+	/// `final_round`, read via two range seeks on `participation_released_expiry`.
+	pub fn final_unexpired_released_rounds(&self, now: u32) -> Result<BTreeSet<String>, Error> {
+		let mut st = self.conn.prepare(
+			"SELECT DISTINCT round FROM (
+			   SELECT p.round FROM participation p INDEXED BY participation_released_expiry
+			   JOIN final_round fr ON fr.round = p.round
+			   WHERE p.state = 'released' AND p.news_expiry = 0 AND p.round IS NOT NULL
+			   UNION ALL
+			   SELECT p.round FROM participation p INDEXED BY participation_released_expiry
+			   JOIN final_round fr ON fr.round = p.round
+			   WHERE p.state = 'released' AND p.news_expiry >= ?1 AND p.round IS NOT NULL
+			 )"
+		).map_err(db)?;
+		let rows = st.query_map(params![now as i64], |r| r.get::<_, String>(0)).map_err(db)?;
+		rows.collect::<Result<BTreeSet<_>, _>>().map_err(db)
+	}
+
 	/// Inserts `rounds` into `final_round` (incremental update when the chain
 	/// has only grown).
 	pub fn add_final_rounds(&self, rounds: &BTreeSet<String>) -> Result<(), Error> {
@@ -2055,6 +2073,20 @@ impl Store {
 		rows.collect::<Result<Vec<_>, _>>().map_err(db)
 	}
 
+	/// `(id, role, offer, state)` of every swap (in any state, including
+	/// `returned`, `cancelled`, and `done`) whose `offer` or `accept` references
+	/// `leaf_id`. Prefers `returned` swaps over `cancelled`/`done` when a leaf
+	/// was re-offered after cancellation.
+	pub fn swaps_referencing_leaf_all(&self, leaf_id: &str) -> Result<Vec<(String, String, String, String)>, Error> {
+		let mut st = self.conn.prepare(
+			"SELECT id, role, offer, state FROM swap \
+			 WHERE instr(offer, ?1) > 0 OR instr(COALESCE(accept, ''), ?1) > 0 \
+			 ORDER BY CASE state WHEN 'returned' THEN 0 ELSE 1 END, created_at, rowid"
+		).map_err(db)?;
+		let rows = st.query_map(params![leaf_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(db)?;
+		rows.collect::<Result<Vec<_>, _>>().map_err(db)
+	}
+
 	pub fn set_swap(&self, id: &str, state: &str, accept: Option<&str>) -> Result<(), Error> {
 		self.conn.execute("UPDATE swap SET state = ?2, accept = COALESCE(?3, accept) WHERE id = ?1", params![id, state, accept]).map_err(db)?;
 		Ok(())
@@ -2270,7 +2302,7 @@ impl Store {
 			exp < nc && exp <= nc.saturating_sub(retain_u32)
 		};
 
-		let (deleted, preserved) = self.atomically(|s| {
+		let (mut deleted, preserved) = self.atomically(|s| {
 			let mut del = CompactDeleted::default();
 
 			// Protect lightning receive claim transfers that `claimed_leaf` may look up.
@@ -2346,6 +2378,17 @@ impl Store {
 			).map_err(db)? as u64;
 			del.refusal += s.conn.execute("DELETE FROM refusal WHERE at < ?1", params![cutoff_wall]).map_err(db)? as u64;
 
+			let mut restore_history_pending = false;
+			for k in [super::restore::RESTORE_HISTORY, super::restore::RESTORE_HISTORY_IDS] {
+				if let Some(v) = s.meta(k)? {
+					let t = v.trim();
+					if !t.is_empty() && t != "[]" {
+						restore_history_pending = true;
+						break;
+					}
+				}
+			}
+
 			// 2. Terminal participations and their forfeits.
 			let mut protected_pids = BTreeSet::new();
 			for q in ["SELECT id FROM maker_order", "SELECT id FROM resting_order"] {
@@ -2355,8 +2398,10 @@ impl Store {
 					protected_pids.insert(row.map_err(db)?);
 				}
 			}
-			if let Some(offboards) = s.meta("offboards")? {
-				collect_hex64(&offboards, &mut protected_pids);
+			for key in ["offboards", super::resting::REFRESHES] {
+				if let Some(val) = s.meta(key)? {
+					collect_hex64(&val, &mut protected_pids);
+				}
 			}
 			{
 				let mut st = s.conn.prepare("SELECT value FROM meta WHERE key LIKE 'given_back_%'").map_err(db)?;
@@ -2372,9 +2417,10 @@ impl Store {
 			};
 
 			let mut prune_pids = vec![];
+			let mut final_pruned_pids = BTreeSet::new();
 			{
 				let mut st = s.conn.prepare(
-					"SELECT id, given, wanted, state, round, news, news_expiry
+					"SELECT id, body, given, wanted, state, round, news, news_expiry
 					 FROM participation
 					 WHERE state IN ('withdrawn', 'refused', 'void', 'expired', 'released')
 					   AND created_at < ?1"
@@ -2385,26 +2431,41 @@ impl Store {
 						r.get::<_, String>(1)?,
 						r.get::<_, String>(2)?,
 						r.get::<_, String>(3)?,
-						r.get::<_, Option<String>>(4)?,
+						r.get::<_, String>(4)?,
 						r.get::<_, Option<String>>(5)?,
-						r.get::<_, Option<i64>>(6)?,
+						r.get::<_, Option<String>>(6)?,
+						r.get::<_, Option<i64>>(7)?,
 					))
 				}).map_err(db)?;
 				let candidates: Vec<_> = rows.collect::<Result<_, _>>().map_err(db)?;
 				drop(st);
 
-				for (pid, given_json, wanted_json, state, _round, news, news_expiry) in candidates {
+				for (pid, body_json, given_json, wanted_json, state, round, news, news_expiry) in candidates {
 					if protected_pids.contains(&pid) {
 						continue;
+					}
+					let Ok(body_val) = serde_json::from_str::<serde_json::Value>(&body_json) else { continue };
+					// Protect distribution participations (`claims`) so `Wallet::distributions()`
+					// never loses active/open/vesting distributions or their input coins.
+					if body_val.get("claims").is_some() {
+						protected_pids.insert(pid);
+						continue;
+					}
+					if let Some(deadline) = body_val["deadline"].as_u64() {
+						if !expiry_is_past(deadline.min(u32::MAX as u64) as u32) {
+							continue;
+						}
 					}
 					let Ok(given) = serde_json::from_str::<Vec<String>>(&given_json) else { continue };
 					if given.iter().any(|l| non_gone_coins.contains(l)) {
 						continue;
 					}
 					let forfeits = s.forfeits_for(&pid)?;
-					if forfeits.iter().any(|f| matches!(f.state.as_str(), "signed" | "refunding" | "claiming")) {
+					if forfeits.iter().any(|f| matches!(f.state.as_str(), "signed" | "refunding" | "claiming" | "refunded")) {
 						continue;
 					}
+					let has_claimed_forfeit = forfeits.iter().any(|f| f.state == "claimed");
+					let mut is_final_released = false;
 					let can_prune = match state.as_str() {
 						"withdrawn" | "refused" => forfeits.is_empty(),
 						"void" | "expired" => {
@@ -2414,11 +2475,14 @@ impl Store {
 								false
 							} else {
 								let news_ok = match &news {
-									None => true,
+									None => !has_claimed_forfeit,
 									Some(n) => {
-										let exp = news_expiry.map(|v| v.max(0) as u32).or_else(|| compute_news_expiry(n));
+										let exp = match news_expiry {
+											Some(v) if v > 0 => Some(v as u32),
+											_ => compute_news_expiry(n),
+										};
 										match exp {
-											Some(0) => true,
+											Some(0) => !has_claimed_forfeit,
 											Some(e) => expiry_is_past(e),
 											None => false,
 										}
@@ -2426,7 +2490,7 @@ impl Store {
 								};
 								let mut given_ok = true;
 								for l in &given {
-									if let Some((st_c, exp_c)) = s.coin_state_and_expiry(l)? {
+									if let Some((st_c, exp_c, _)) = s.coin_state_expiry_kind(l)? {
 										if !GONE.contains(&st_c.as_str()) || !expiry_is_past(exp_c) {
 											given_ok = false;
 											break;
@@ -2444,22 +2508,27 @@ impl Store {
 							}
 						},
 						"released" => {
-							if opts.now_chain.is_none() {
+							let round_final = match round.as_deref() {
+								Some(r) => s.is_final_round(r)?,
+								None => false,
+							};
+							if !round_final || opts.now_chain.is_none() {
 								false
 							} else if news.as_deref().is_some_and(|n| n.contains("\"releases\"") && !n.contains("\"releases_sent\":true")) {
 								false
 							} else {
-								let exp = news_expiry
-									.map(|v| v.max(0) as u32)
-									.or_else(|| news.as_deref().and_then(compute_news_expiry));
+								let exp = match news_expiry {
+									Some(v) if v > 0 => Some(v as u32),
+									_ => news.as_deref().and_then(compute_news_expiry),
+								};
 								let exp_ok = match exp {
 									Some(e) if e > 0 => expiry_is_past(e),
-									Some(0) => {
-										// Offboard/claim-only participation with no new leaves:
+									Some(0) if !has_claimed_forfeit => {
+										// Offboard-only participation with no new leaves:
 										// require all given coins still present to be expired.
 										let mut all_exp = !given.is_empty();
 										for l in &given {
-											if let Some((st_c, exp_c)) = s.coin_state_and_expiry(l)? {
+											if let Some((st_c, exp_c, _)) = s.coin_state_expiry_kind(l)? {
 												if !GONE.contains(&st_c.as_str()) || !expiry_is_past(exp_c) {
 													all_exp = false;
 													break;
@@ -2470,16 +2539,41 @@ impl Store {
 									},
 									_ => false,
 								};
-								if !exp_ok {
+								let mut given_boards_ok = true;
+								if exp_ok {
+									for l in &given {
+										if let Some((st_c, exp_c, kind_c)) = s.coin_state_expiry_kind(l)? {
+											if kind_c == "board" && (restore_history_pending || !GONE.contains(&st_c.as_str()) || !expiry_is_past(exp_c)) {
+												given_boards_ok = false;
+												break;
+											}
+										}
+									}
+								}
+								if !exp_ok || !given_boards_ok {
 									false
 								} else {
-									// Every wanted leaf still in `coin` must be terminal (not active or revivable `lost`).
+									// Every wanted leaf still in `coin` must be terminal (not active or revivable `lost`),
+									// and any wanted entry naming a claim or a nonce not owned/created by this wallet
+									// must never vacuously pass.
 									let mut wanted_ok = true;
-									if let Ok(serde_json::Value::Array(arr)) = serde_json::from_str::<serde_json::Value>(&wanted_json) {
-										for w in arr {
-											if let Some(n) = w["nonce"].as_str().and_then(|h| super::chain::unhex32(h).ok()) {
-												if let Some(leaf_id) = s.nonce(&n)?.and_then(|nr| nr.leaf_id) {
-													if let Some((st_c, _)) = s.coin_state_and_expiry(&leaf_id)? {
+									match serde_json::from_str::<serde_json::Value>(&wanted_json) {
+										Ok(serde_json::Value::Array(arr)) => {
+											for w in arr {
+												if w.get("claim").is_some() {
+													wanted_ok = false;
+													break;
+												}
+												if w.get("nonce").is_some() {
+													let Some(n) = w["nonce"].as_str().and_then(|h| super::chain::unhex32(h).ok()) else {
+														wanted_ok = false;
+														break;
+													};
+													let Some(leaf_id) = s.nonce(&n)?.and_then(|nr| nr.leaf_id) else {
+														wanted_ok = false;
+														break;
+													};
+													if let Some((st_c, _, _)) = s.coin_state_expiry_kind(&leaf_id)? {
 														let terminal = match st_c.as_str() {
 															"spent" | "exited" => true,
 															"lost" => s.is_terminal_lost_coin(&leaf_id)?,
@@ -2492,7 +2586,13 @@ impl Store {
 													}
 												}
 											}
-										}
+										},
+										_ => {
+											wanted_ok = false;
+										},
+									}
+									if wanted_ok {
+										is_final_released = true;
 									}
 									wanted_ok
 								}
@@ -2501,6 +2601,9 @@ impl Store {
 						_ => false,
 					};
 					if can_prune {
+						if is_final_released {
+							final_pruned_pids.insert(pid.clone());
+						}
 						prune_pids.push(pid);
 					}
 				}
@@ -2512,9 +2615,11 @@ impl Store {
 					params![format!("refresh-received:{}", pid), format!("round_refused_{}", pid)]).map_err(db)? as u64;
 			}
 
-			// 3. Expired terminal coins (only when chain median time is known), preserving
-			//    all referenced coins, transitive parent lineage, and every pruned coin's salt.
-			if let Some(nc) = opts.now_chain {
+			// 3. Expired terminal coins (only when chain median time is known and no
+			//    incremental restore history is pending, so `held_records_spend` keeps
+			//    spent Transfer/Fill records), preserving all referenced coins, transitive
+			//    parent lineage, and every pruned coin's salt.
+			if !restore_history_pending && let Some(nc) = opts.now_chain {
 				let exp_cutoff = nc.saturating_sub(retain_u32);
 				let mut protected_coins = BTreeSet::new();
 
@@ -2620,9 +2725,62 @@ impl Store {
 				for key in [
 					"locks", super::lightning::SENDS, super::lightning::RECEIVES, "btc_swaps",
 					"offboards", "settle_asked", "spent_elsewhere", "restore_history_ids", "restore_history",
+					super::resting::REFRESHES, super::resting::PENDING_FILLS,
 				] {
 					if let Some(val) = s.meta(key)? {
 						collect_hex64(&val, &mut protected_coins);
+					}
+				}
+				// Protect current order coin and credit coins for every remaining resting order
+				// (and any pending resting refresh's new/credit nonces).
+				{
+					let mut st_by_nonce = s.conn.prepare("SELECT leaf_id FROM coin WHERE owner_nonce = ?1").map_err(db)?;
+					let mut protect_nonce = |n: &[u8; 32]| -> Result<(), Error> {
+						if let Some(lid) = s.nonce(n)?.and_then(|nr| nr.leaf_id) {
+							protected_coins.insert(lid);
+						}
+						let rows = st_by_nonce.query_map(params![&n[..]], |r| r.get::<_, String>(0)).map_err(db)?;
+						for row in rows {
+							protected_coins.insert(row.map_err(db)?);
+						}
+						Ok(())
+					};
+					for r in s.restings()? {
+						protect_nonce(&r.nonce)?;
+						for cn in &r.credit_nonces {
+							if let Ok(n) = super::chain::unhex32(cn) {
+								protect_nonce(&n)?;
+							}
+						}
+					}
+					if let Some(refreshes) = s.meta(super::resting::REFRESHES)? {
+						if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&refreshes) {
+							for entry in map.values() {
+								if let Some(n) = entry["nonce"].as_str().and_then(|h| super::chain::unhex32(h).ok()) {
+									protect_nonce(&n)?;
+								}
+								if let Some(arr) = entry["credit_nonces"].as_array() {
+									for cn in arr {
+										if let Some(n) = cn.as_str().and_then(|h| super::chain::unhex32(h).ok()) {
+											protect_nonce(&n)?;
+										}
+									}
+								}
+							}
+						}
+					}
+					if let Some(pending_fills) = s.meta(super::resting::PENDING_FILLS)? {
+						if let Ok(serde_json::Value::Array(entries)) = serde_json::from_str::<serde_json::Value>(&pending_fills) {
+							for entry in entries {
+								if let Some(outs) = entry["body"]["outputs"].as_array() {
+									for o in outs {
+										if let Some(n) = o["owner_nonce"].as_str().and_then(|h| super::chain::unhex32(h).ok()) {
+											protect_nonce(&n)?;
+										}
+									}
+								}
+							}
+						}
 					}
 				}
 				{
@@ -2690,34 +2848,61 @@ impl Store {
 				drop(st_nonce);
 				drop(st_fill);
 
-				let prunable_coins: Vec<(String, Vec<u8>)> = {
+				let prunable_coins: Vec<(String, Vec<u8>, String, String, Option<String>)> = {
 					let mut st = s.conn.prepare(
-						"SELECT leaf_id, salt FROM coin
+						"SELECT leaf_id, salt, kind, state, spent_by FROM coin
 						 WHERE state IN ('spent', 'exited', 'lost')
 						   AND created_at < ?1 AND expiry > 0 AND expiry < ?2 AND expiry <= ?3"
 					).map_err(db)?;
 					let rows = st.query_map(params![cutoff_wall, nc as i64, exp_cutoff as i64],
-						|r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(db)?;
+						|r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, String>(2)?,
+							r.get::<_, String>(3)?, r.get::<_, Option<String>>(4)?))).map_err(db)?;
 					rows.collect::<Result<_, _>>().map_err(db)?
 				};
 				let mut st_ins_salt = s.conn.prepare("INSERT OR IGNORE INTO used_salt (salt, leaf_id) VALUES (?1, ?2)").map_err(db)?;
 				let mut st_del_entry = s.conn.prepare("DELETE FROM coin_entry WHERE leaf_id = ?1").map_err(db)?;
 				let mut st_del_meta = s.conn.prepare("DELETE FROM meta WHERE key = ?1").map_err(db)?;
 				let mut st_del_coin = s.conn.prepare("DELETE FROM coin WHERE leaf_id = ?1").map_err(db)?;
-				for (leaf_id, salt) in prunable_coins {
+				for (leaf_id, salt, kind, state, spent_by) in prunable_coins {
 					if protected_coins.contains(&leaf_id) {
 						continue;
+					}
+					// Board coins have no consensus batch expiry: never prune a `spent` board coin
+					// whose spending round was not confirmed final (`is_final_round`).
+					if kind == "board" && state == "spent" {
+						let keep_board = match spent_by.as_deref() {
+							None => true,
+							Some(sb) if sb.starts_with("participation ") => {
+								let pid = &sb["participation ".len()..];
+								let confirmed = final_pruned_pids.contains(pid)
+									|| match s.participation_round(pid)? {
+										Some(r) => s.is_final_round(&r)?,
+										None => false,
+									};
+								!confirmed
+							},
+							Some(sb) if sb.starts_with("round ") => {
+								let r = &sb["round ".len()..];
+								!s.is_final_round(r)?
+							},
+							Some(_) => false,
+						};
+						if keep_board {
+							continue;
+						}
 					}
 					st_ins_salt.execute(params![salt, &leaf_id]).map_err(db)?;
 					st_del_entry.execute(params![&leaf_id]).map_err(db)?;
 					del.meta += st_del_meta.execute(params![format!("refresh-withdrawn:{}", leaf_id)]).map_err(db)? as u64;
+					del.meta += st_del_meta.execute(params![format!("{}{}", super::bond::EVIDENCE_KEY, leaf_id)]).map_err(db)? as u64;
 					del.coin += st_del_coin.execute(params![&leaf_id]).map_err(db)? as u64;
 				}
 			}
-			// Deleting coins or running VACUUM can reassign SQLite rowids on `coin`,
-			// which would make the incremental restore rowid cursor (`HISTORY_LOOKED`)
-			// skip newly inserted coins. Reset it atomically inside the transaction.
-			if del.coin > 0 || opts.vacuum {
+			// Deleting coins can reassign SQLite rowids on `coin`, which would make
+			// the incremental restore rowid cursor (`HISTORY_LOOKED`) skip newly
+			// inserted coins. Reset it atomically inside the transaction when coins
+			// were deleted; if `del.coin == 0`, reset only after `VACUUM` succeeds.
+			if del.coin > 0 {
 				del.meta += s.conn.execute("DELETE FROM meta WHERE key = ?1", params![super::restore::HISTORY_LOOKED]).map_err(db)? as u64;
 			}
 
@@ -2752,7 +2937,10 @@ impl Store {
 						collect_hex64(&txt, &mut protected_txs);
 					}
 				}
-				for key in ["offboards", "locks", super::lightning::SENDS, super::lightning::RECEIVES, "btc_swaps", "restore_history"] {
+				for key in [
+					"offboards", "locks", super::lightning::SENDS, super::lightning::RECEIVES,
+					"btc_swaps", "restore_history", super::resting::REFRESHES, super::resting::PENDING_FILLS,
+				] {
 					if let Some(val) = s.meta(key)? {
 						collect_hex64(&val, &mut protected_txs);
 					}
@@ -2829,7 +3017,7 @@ impl Store {
 			}
 
 			// 8. Clean stale `meta` keys (`refresh-received:*`, `refresh-withdrawn:*`, `round_refused_*`,
-			//    `given_back_*`, and stale entries inside `refresh_asked` / `settle_asked`).
+			//    `given_back_*`, orphaned `bond_evidence:*`, and stale entries inside `refresh_asked` / `settle_asked`).
 			{
 				let active_pids: BTreeSet<String> = {
 					let mut st = s.conn.prepare(
@@ -2840,6 +3028,11 @@ impl Store {
 				};
 				let live_coins = s.coin_ids_in("live")?;
 				let forfeited_coins = s.coin_ids_in("forfeited")?;
+				let forfeit_coins: BTreeSet<String> = {
+					let mut st = s.conn.prepare("SELECT DISTINCT leaf_id FROM forfeit").map_err(db)?;
+					let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(db)?;
+					rows.collect::<Result<_, _>>().map_err(db)?
+				};
 				let mut stale_keys = vec![];
 				{
 					let mut st = s.conn.prepare(
@@ -2847,11 +3040,14 @@ impl Store {
 						 WHERE key LIKE 'refresh-received:%'
 						    OR key LIKE 'refresh-withdrawn:%'
 						    OR key LIKE 'round_refused_%'
-						    OR key LIKE 'given_back_%'"
+						    OR key LIKE 'given_back_%'
+						    OR key LIKE 'bond_evidence:%'"
 					).map_err(db)?;
 					let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).map_err(db)?;
-					for row in rows {
-						let (k, v) = row.map_err(db)?;
+					let meta_entries: Vec<_> = rows.collect::<Result<_, _>>().map_err(db)?;
+					drop(st);
+					let mut st_has_coin = s.conn.prepare("SELECT 1 FROM coin WHERE leaf_id = ?1").map_err(db)?;
+					for (k, v) in meta_entries {
 						let stale = if let Some(pid) = k.strip_prefix("refresh-received:") {
 							!active_pids.contains(pid)
 						} else if let Some(lid) = k.strip_prefix("refresh-withdrawn:") {
@@ -2860,7 +3056,9 @@ impl Store {
 						} else if let Some(pid) = k.strip_prefix("round_refused_") {
 							!active_pids.contains(pid)
 						} else if let Some(lid) = k.strip_prefix("given_back_") {
-							!forfeited_coins.contains(lid)
+							!forfeited_coins.contains(lid) && !forfeit_coins.contains(lid)
+						} else if let Some(lid) = k.strip_prefix(super::bond::EVIDENCE_KEY) {
+							st_has_coin.query_row(params![lid], |_| Ok(())).optional().map_err(db)?.is_none()
 						} else {
 							false
 						};
@@ -2917,6 +3115,9 @@ impl Store {
 		let (vacuumed, vacuum_error) = if opts.vacuum {
 			match self.conn.execute_batch("VACUUM;") {
 				Ok(()) => {
+					if deleted.coin == 0 {
+						deleted.meta += self.conn.execute("DELETE FROM meta WHERE key = ?1", params![super::restore::HISTORY_LOOKED]).map_err(db)? as u64;
+					}
 					let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
 					(true, None)
 				},
@@ -2937,9 +3138,9 @@ impl Store {
 		})
 	}
 
-	fn coin_state_and_expiry(&self, leaf_id: &str) -> Result<Option<(String, u32)>, Error> {
-		self.conn.query_row("SELECT state, expiry FROM coin WHERE leaf_id = ?1", params![leaf_id],
-			|r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u32))).optional().map_err(db)
+	fn coin_state_expiry_kind(&self, leaf_id: &str) -> Result<Option<(String, u32, String)>, Error> {
+		self.conn.query_row("SELECT state, expiry, kind FROM coin WHERE leaf_id = ?1", params![leaf_id],
+			|r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as u32, r.get::<_, String>(2)?))).optional().map_err(db)
 	}
 
 	fn is_terminal_lost_coin(&self, leaf_id: &str) -> Result<bool, Error> {
@@ -3035,17 +3236,20 @@ pub struct CompactReport {
 	pub vacuum_error: Option<String>,
 }
 
-/// Computes the latest batch expiry across all new leaves in a participation's
-/// `news` JSON, matching [`super::Wallet::new_leaves_expired`]. Returns `Some(0)`
-/// when `news` parses cleanly with no leaves, or `None` if `news` is malformed.
+/// Computes the latest batch expiry across all new leaves and distribution
+/// claim leaves in a participation's `news` JSON, matching
+/// [`super::Wallet::new_leaves_expired`]. Returns `Some(0)` when `news` parses
+/// cleanly with no leaves/claims, or `None` if `news` is malformed.
 pub(crate) fn compute_news_expiry(news: &str) -> Option<u32> {
 	let v: serde_json::Value = serde_json::from_str(news).ok()?;
 	let mut last = 0u32;
-	if let Some(arr) = v["leaves"].as_array() {
-		for n in arr {
-			let bytes = super::chain::unhex(n["record"].as_str()?).ok()?;
-			let record = super::round::NewRecord::from_bytes(&bytes).ok()?;
-			last = last.max(record.schedule().expiries().last().map(|e| e.to_consensus_u32()).unwrap_or(u32::MAX));
+	for key in ["leaves", "claims"] {
+		if let Some(arr) = v[key].as_array() {
+			for n in arr {
+				let bytes = super::chain::unhex(n["record"].as_str()?).ok()?;
+				let record = super::round::NewRecord::from_bytes(&bytes).ok()?;
+				last = last.max(record.schedule().expiries().last().map(|e| e.to_consensus_u32()).unwrap_or(u32::MAX));
+			}
 		}
 	}
 	Some(last)
@@ -3903,5 +4107,557 @@ mod tests {
 		let s2 = Store::open_connection(conn2).unwrap();
 		assert!(s2.meta("final_rounds").unwrap().is_none());
 		assert_eq!(s2.meta("final_rounds_corrupt").unwrap().as_deref(), Some("corrupt-json{"));
+	}
+
+	/// [High-1a] An unfinalized `"released"` participation and its `Board` input
+	/// coin (as well as a standalone `Board` coin whose spending round is not
+	/// confirmed final) MUST NOT be pruned even past `expiry + retain_seconds`.
+	/// Once the round IS confirmed final, both can be pruned past retention.
+	#[test]
+	fn compact_preserves_unfinalized_released_participation_and_board_coin() {
+		let mut s = Store::open_connection(Connection::open_in_memory().unwrap()).unwrap();
+		let now_wall = 1_800_500_000i64;
+		let now_chain = 1_800_500_000u32;
+		let old_wall = now_wall - 7 * 86_400;
+		let old_exp = now_chain - 7 * 86_400;
+
+		let seed_board = |s: &Store, idx: u8, spent_by: Option<&str>| -> String {
+			let n = [idx; 32];
+			let k = [idx.wrapping_add(100); 32];
+			let salt = [idx.wrapping_add(50); 32];
+			let lid = format!("{:064x}", idx as u32);
+			s.put_nonce(&n, &k, "board").unwrap();
+			s.use_nonce(&n, &lid).unwrap();
+			s.put_coin(&CoinRow {
+				leaf_id: lid.clone(), owner_nonce: n, kind: "board".into(), asset: "aa".repeat(32), value: 50_000,
+				record: vec![1; 64], salt, state: "spent".into(), note: String::new(), expiry: old_exp,
+				bases: vec![], spent_by: spent_by.map(String::from),
+			}).unwrap();
+			s.conn.execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1", params![lid, old_wall]).unwrap();
+			lid
+		};
+
+		// 1. Unfinalized `"released"` participation + its `Board` input coin.
+		let r_unfinal = "11".repeat(32);
+		let board_unfinal = seed_board(&s, 1, Some("participation p-unfinal"));
+		s.put_participation("p-unfinal", "{}", &serde_json::json!([board_unfinal]).to_string(), "[]").unwrap();
+		s.set_participation("p-unfinal", "released", Some(&"aa".repeat(32)), Some(&r_unfinal)).unwrap();
+		s.set_participation_news_expiry("p-unfinal", old_exp).unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-unfinal'", params![old_wall]).unwrap();
+
+		// 2. Standalone `Board` coin marked spent by a participation with no confirmed final round.
+		let board_orphan = seed_board(&s, 2, Some("participation p-missing"));
+
+		// 3. Finalized `"released"` participation + its `Board` input coin.
+		let r_final = "22".repeat(32);
+		let board_final = seed_board(&s, 3, Some("participation p-final"));
+		s.put_participation("p-final", "{}", &serde_json::json!([board_final]).to_string(), "[]").unwrap();
+		s.set_participation("p-final", "released", Some(&"bb".repeat(32)), Some(&r_final)).unwrap();
+		s.set_participation_news_expiry("p-final", old_exp).unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-final'", params![old_wall]).unwrap();
+		s.add_final_rounds(&BTreeSet::from([r_final.clone()])).unwrap();
+
+		let rep = s.compact(&CompactOptions {
+			retain_seconds: DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: false,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+
+		assert!(s.participation("p-unfinal").unwrap().is_some(), "unfinalized released participation must survive");
+		assert!(s.coin(&board_unfinal).unwrap().is_some(), "board coin of unfinalized round must survive");
+		assert!(s.coin(&board_orphan).unwrap().is_some(), "board coin with unconfirmed spending round must survive");
+		assert!(s.participation("p-final").unwrap().is_none(), "finalized expired released participation should prune");
+		assert!(s.coin(&board_final).unwrap().is_none(), "board coin of finalized expired round should prune");
+		assert_eq!(rep.deleted.participation, 1);
+		assert_eq!(rep.deleted.coin, 1);
+	}
+
+	/// [High-1b] `compute_news_expiry` inspects `v["claims"]` schedule expiries,
+	/// distribution participations (`body.claims`) and their input coins are
+	/// always preserved across `compact`, and `wanted_ok` never vacuously passes
+	/// on recipient nonces absent from the payer's `nonce` table.
+	#[test]
+	fn compact_preserves_distribution_participations_and_computes_claim_news_expiry() {
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use elements::hashes::Hash as _;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+
+		let mut s = Store::open_connection(Connection::open_in_memory().unwrap()).unwrap();
+		let now_wall = 1_800_500_000i64;
+		let now_chain = 1_800_500_000u32;
+		let old_wall = now_wall - 7 * 86_400;
+		let old_exp = now_chain - 7 * 86_400;
+		let future_claim_exp = now_chain + 30 * 86_400;
+
+		// Build a real `NewRecord` for a claim leaf so we exercise `compute_news_expiry` on `v["claims"]`.
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[11u8; 32]).unwrap().x_only_public_key().0;
+		let owner = Keypair::from_seckey_slice(&secp, &[22u8; 32]).unwrap().x_only_public_key().0;
+		let genesis = elements::BlockHash::all_zeros();
+		let chain = arca_covenant::Chain::new(genesis);
+		let asset = elements::AssetId::from_slice(&[0xaa; 32]).unwrap();
+		let token = elements::AssetId::from_slice(&[0xbb; 32]).unwrap();
+		let delay = arca_covenant::RelativeTime::from_units(254).unwrap();
+		let schedule = arca_covenant::ClockSchedule::new(
+			token, op, delay, vec![arca_covenant::MedianTime::from_consensus(future_claim_exp).unwrap()],
+		).unwrap();
+		let unlock_hash = [0x33u8; 32];
+		let recipient_nonce = [0x44u8; 32];
+		let tree = Tree::build(
+			TreeParams {
+				asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+				radix: 4, reserve: ReserveRule::Fixed { node: 1_000, entry: 1_000 }, min_leaf: 1_000,
+			},
+			&[LeafSpec {
+				template: arca_covenant::Template::Vtxo1, owner, value: 10_000, owner_nonce: recipient_nonce,
+				operator_nonce: [0x55u8; 32], exit_delay: delay, unlock_hash, htlc: None, order: None,
+				landing: None, channel: None, claim: None,
+			}],
+		).unwrap();
+		let new_rec = super::super::round::NewRecord::Tree(tree.record(0));
+		let claim_news = serde_json::json!({
+			"round": "33".repeat(32),
+			"leaves": [],
+			"claims": [{"record": super::super::chain::hex(&new_rec.to_bytes().unwrap()), "nonce": super::super::chain::hex(&recipient_nonce), "leaf_id": "44".repeat(32)}],
+		}).to_string();
+		assert_eq!(compute_news_expiry(&claim_news), Some(future_claim_exp),
+			"compute_news_expiry must inspect v[\"claims\"] schedule expiries");
+
+		// Seed a finalized distribution participation (`body` has `"claims"` & `"deadline"`)
+		// and its old spent input coin.
+		let dist_round = "33".repeat(32);
+		let in_nonce = [1u8; 32];
+		let in_lid = format!("{:064x}", 1u32);
+		s.put_nonce(&in_nonce, &[101u8; 32], "leaf").unwrap();
+		s.use_nonce(&in_nonce, &in_lid).unwrap();
+		s.put_coin(&CoinRow {
+			leaf_id: in_lid.clone(), owner_nonce: in_nonce, kind: "batch".into(), asset: "aa".repeat(32), value: 10_000,
+			record: vec![1; 32], salt: [51u8; 32], state: "spent".into(), note: String::new(), expiry: old_exp,
+			bases: vec![], spent_by: Some("participation p-dist".into()),
+		}).unwrap();
+		s.conn.execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1", params![in_lid, old_wall]).unwrap();
+		let dist_body = serde_json::json!({
+			"claims": [{"key": "aa".repeat(32), "nonce": super::super::chain::hex(&recipient_nonce), "value": "10000"}],
+			"deadline": old_exp,
+		}).to_string();
+		let dist_wanted = serde_json::json!([{
+			"asset": "aa".repeat(32), "value": "10000", "nonce": super::super::chain::hex(&recipient_nonce), "claim": "aa".repeat(32),
+		}]).to_string();
+		s.put_participation("p-dist", &dist_body, &serde_json::json!([in_lid]).to_string(), &dist_wanted).unwrap();
+		s.set_participation_news("p-dist", &claim_news).unwrap();
+		s.set_participation("p-dist", "released", Some(&"ee".repeat(32)), Some(&dist_round)).unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-dist'", params![old_wall]).unwrap();
+		s.add_final_rounds(&BTreeSet::from([dist_round.clone()])).unwrap();
+
+		// Also verify `wanted_ok` does NOT vacuously pass when `wanted` names a nonce absent from `nonce`.
+		let vac_round = "44".repeat(32);
+		let vac_in_nonce = [2u8; 32];
+		let vac_in_lid = format!("{:064x}", 2u32);
+		s.put_nonce(&vac_in_nonce, &[102u8; 32], "leaf").unwrap();
+		s.use_nonce(&vac_in_nonce, &vac_in_lid).unwrap();
+		s.put_coin(&CoinRow {
+			leaf_id: vac_in_lid.clone(), owner_nonce: vac_in_nonce, kind: "batch".into(), asset: "aa".repeat(32), value: 1000,
+			record: vec![1; 32], salt: [52u8; 32], state: "spent".into(), note: String::new(), expiry: old_exp,
+			bases: vec![], spent_by: Some("participation p-vac".into()),
+		}).unwrap();
+		s.conn.execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1", params![vac_in_lid, old_wall]).unwrap();
+		let missing_nonce = [0x99u8; 32];
+		let vac_wanted = serde_json::json!([{"asset": "aa".repeat(32), "value": "1000", "nonce": super::super::chain::hex(&missing_nonce)}]).to_string();
+		s.put_participation("p-vac", "{}", &serde_json::json!([vac_in_lid]).to_string(), &vac_wanted).unwrap();
+		s.set_participation("p-vac", "released", Some(&"ff".repeat(32)), Some(&vac_round)).unwrap();
+		s.set_participation_news_expiry("p-vac", old_exp).unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-vac'", params![old_wall]).unwrap();
+		s.add_final_rounds(&BTreeSet::from([vac_round])).unwrap();
+
+		let rep = s.compact(&CompactOptions {
+			retain_seconds: DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: false,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+
+		assert_eq!(rep.deleted.participation, 0);
+		assert_eq!(rep.deleted.coin, 0);
+		assert!(s.participation("p-dist").unwrap().is_some(), "distribution participation must survive compact");
+		assert!(s.coin(&in_lid).unwrap().is_some(), "distribution input coin must survive compact");
+		assert!(s.participation("p-vac").unwrap().is_some(), "wanted_ok must not vacuously pass on missing nonce");
+		assert!(s.coin(&vac_in_lid).unwrap().is_some());
+	}
+
+	/// [High-2] `"refunded"` forfeits (along with their `"exited"` coins,
+	/// `participation` rows, refund `note` txids, and `given_back_<lid>` meta)
+	/// and `"claimed"` forfeits with `news = None` or `leaves = []` (`exp == 0`)
+	/// MUST survive `compact` so `recheck_decided` anchor-reorg recovery works.
+	#[test]
+	fn compact_preserves_refunded_and_unexpired_claimed_forfeits_for_recheck_decided() {
+		let mut s = Store::open_connection(Connection::open_in_memory().unwrap()).unwrap();
+		let now_wall = 1_800_500_000i64;
+		let now_chain = 1_800_500_000u32;
+		let old_wall = now_wall - 7 * 86_400;
+		let old_exp = now_chain - 7 * 86_400;
+
+		let seed_coin = |s: &Store, idx: u8, state: &str| -> String {
+			let n = [idx; 32];
+			let lid = format!("{:064x}", idx as u32);
+			s.put_nonce(&n, &[idx + 100; 32], "leaf").unwrap();
+			s.use_nonce(&n, &lid).unwrap();
+			s.put_coin(&CoinRow {
+				leaf_id: lid.clone(), owner_nonce: n, kind: "batch".into(), asset: "aa".repeat(32), value: 10_000,
+				record: vec![1; 32], salt: [idx + 50; 32], state: state.into(), note: String::new(), expiry: old_exp,
+				bases: vec![], spent_by: None,
+			}).unwrap();
+			s.conn.execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1", params![lid, old_wall]).unwrap();
+			lid
+		};
+
+		// 1. `"void"` participation with `"refunded"` forfeit + `"exited"` coin + refund tx + `given_back_<lid>`.
+		let lid_ref = seed_coin(&s, 1, "exited");
+		let round_ref = "11".repeat(32);
+		let refund_tx = "a1".repeat(32);
+		s.put_tx(&refund_tx, &[1, 2, 3], "refund").unwrap();
+		s.put_participation("p-refunded", "{}", &serde_json::json!([lid_ref]).to_string(), "[]").unwrap();
+		s.put_forfeit(&ForfeitRow {
+			leaf_id: lid_ref.clone(), participation: "p-refunded".into(), round: round_ref.clone(), connector_vout: 0,
+			unlock_hash: "22".repeat(32), refund_units: 10, margin: 100, from_height: 10, state: "signed".into(), note: String::new(),
+		}).unwrap();
+		s.set_forfeit_state(&lid_ref, &round_ref, "refunded", &refund_tx).unwrap();
+		s.set_participation("p-refunded", "void", None, None).unwrap();
+		s.set_meta(&format!("given_back_{}", lid_ref), "p-refunded").unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-refunded'", params![old_wall]).unwrap();
+
+		// 2. `"expired"` participation with `"claimed"` forfeit and `news = None` + `given_back_<lid>`.
+		let lid_cl_none = seed_coin(&s, 2, "spent");
+		let round_cl_none = "12".repeat(32);
+		let claim_tx_none = "a2".repeat(32);
+		s.put_tx(&claim_tx_none, &[4, 5], "claim").unwrap();
+		s.put_participation("p-claimed-none", "{}", &serde_json::json!([lid_cl_none]).to_string(), "[]").unwrap();
+		s.put_forfeit(&ForfeitRow {
+			leaf_id: lid_cl_none.clone(), participation: "p-claimed-none".into(), round: round_cl_none.clone(), connector_vout: 0,
+			unlock_hash: "22".repeat(32), refund_units: 10, margin: 100, from_height: 10, state: "signed".into(), note: String::new(),
+		}).unwrap();
+		s.set_forfeit_state(&lid_cl_none, &round_cl_none, "claimed", &claim_tx_none).unwrap();
+		s.set_participation("p-claimed-none", "expired", None, None).unwrap();
+		s.set_meta(&format!("given_back_{}", lid_cl_none), "p-claimed-none").unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-claimed-none'", params![old_wall]).unwrap();
+
+		// 3. `"void"` participation with `"claimed"` forfeit and `news = {"leaves":[]}` (`exp == Some(0)`).
+		let lid_cl_zero = seed_coin(&s, 3, "spent");
+		let round_cl_zero = "13".repeat(32);
+		let claim_tx_zero = "a3".repeat(32);
+		s.put_tx(&claim_tx_zero, &[6, 7], "claim").unwrap();
+		s.put_participation("p-claimed-zero", "{}", &serde_json::json!([lid_cl_zero]).to_string(), "[]").unwrap();
+		s.put_forfeit(&ForfeitRow {
+			leaf_id: lid_cl_zero.clone(), participation: "p-claimed-zero".into(), round: round_cl_zero.clone(), connector_vout: 0,
+			unlock_hash: "22".repeat(32), refund_units: 10, margin: 100, from_height: 10, state: "signed".into(), note: String::new(),
+		}).unwrap();
+		s.set_forfeit_state(&lid_cl_zero, &round_cl_zero, "claimed", &claim_tx_zero).unwrap();
+		s.set_participation_news("p-claimed-zero", r#"{"leaves":[]}"#).unwrap();
+		s.set_participation("p-claimed-zero", "void", None, None).unwrap();
+		s.set_meta(&format!("given_back_{}", lid_cl_zero), "p-claimed-zero").unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-claimed-zero'", params![old_wall]).unwrap();
+
+		// 4. `"released"` finalized participation with `"claimed"` forfeit and `news = {"leaves":[]}` (`exp == Some(0)`).
+		let lid_rel_zero = seed_coin(&s, 4, "spent");
+		let round_rel_zero = "14".repeat(32);
+		s.put_participation("p-rel-claimed-zero", "{}", &serde_json::json!([lid_rel_zero]).to_string(), "[]").unwrap();
+		s.put_forfeit(&ForfeitRow {
+			leaf_id: lid_rel_zero.clone(), participation: "p-rel-claimed-zero".into(), round: round_rel_zero.clone(), connector_vout: 0,
+			unlock_hash: "22".repeat(32), refund_units: 10, margin: 100, from_height: 10, state: "signed".into(), note: String::new(),
+		}).unwrap();
+		s.set_forfeit_state(&lid_rel_zero, &round_rel_zero, "claimed", &"a4".repeat(32)).unwrap();
+		s.set_participation_news("p-rel-claimed-zero", r#"{"leaves":[]}"#).unwrap();
+		s.set_participation("p-rel-claimed-zero", "released", Some(&"ee".repeat(32)), Some(&round_rel_zero)).unwrap();
+		s.add_final_rounds(&BTreeSet::from([round_rel_zero])).unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-rel-claimed-zero'", params![old_wall]).unwrap();
+
+		// 5. `"void"` participation with `"claimed"` forfeit whose `news_expiry` IS positive and expired -> CAN prune!
+		let lid_cl_exp = seed_coin(&s, 5, "spent");
+		let round_cl_exp = "15".repeat(32);
+		s.put_participation("p-claimed-exp", "{}", &serde_json::json!([lid_cl_exp]).to_string(), "[]").unwrap();
+		s.put_forfeit(&ForfeitRow {
+			leaf_id: lid_cl_exp.clone(), participation: "p-claimed-exp".into(), round: round_cl_exp.clone(), connector_vout: 0,
+			unlock_hash: "22".repeat(32), refund_units: 10, margin: 100, from_height: 10, state: "signed".into(), note: String::new(),
+		}).unwrap();
+		s.set_forfeit_state(&lid_cl_exp, &round_cl_exp, "claimed", &"a5".repeat(32)).unwrap();
+		s.set_participation_news("p-claimed-exp", r#"{"leaves":[]}"#).unwrap();
+		s.set_participation_news_expiry("p-claimed-exp", old_exp).unwrap();
+		s.set_participation("p-claimed-exp", "void", None, None).unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?1 WHERE id = 'p-claimed-exp'", params![old_wall]).unwrap();
+
+		let rep = s.compact(&CompactOptions {
+			retain_seconds: DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: false,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+
+		assert_eq!(rep.deleted.participation, 1);
+		assert_eq!(rep.deleted.forfeit, 1);
+		assert_eq!(rep.deleted.coin, 1);
+		assert!(s.participation("p-claimed-exp").unwrap().is_none());
+
+		// All 4 protected cases survive intact!
+		for (pid, lid, gb) in [
+			("p-refunded", &lid_ref, true),
+			("p-claimed-none", &lid_cl_none, true),
+			("p-claimed-zero", &lid_cl_zero, true),
+			("p-rel-claimed-zero", &lid_rel_zero, false),
+		] {
+			assert!(s.participation(pid).unwrap().is_some(), "participation {} must survive", pid);
+			assert_eq!(s.forfeits_for(pid).unwrap().len(), 1, "forfeit for {} must survive", pid);
+			assert!(s.coin(lid).unwrap().is_some(), "coin {} must survive", lid);
+			if gb {
+				assert!(s.meta(&format!("given_back_{}", lid)).unwrap().is_some(), "given_back_{} must survive", lid);
+			}
+		}
+		assert!(s.tx(&refund_tx).unwrap().is_some(), "refund txid in forfeit.note must survive");
+		assert!(s.tx(&claim_tx_none).unwrap().is_some(), "claim txid must survive");
+		assert!(s.tx(&claim_tx_zero).unwrap().is_some(), "claim txid must survive");
+	}
+
+	/// [Medium-1] `compact` protects `resting_refreshes` (pids & coins),
+	/// `resting_fills_pending` (coins), and every remaining `resting_order`'s
+	/// current `nonce` coin and `credit_nonces` coins.
+	#[test]
+	fn compact_protects_resting_order_refreshes_pending_fills_and_credit_coins() {
+		let mut s = Store::open_connection(Connection::open_in_memory().unwrap()).unwrap();
+		let now_wall = 1_800_500_000i64;
+		let now_chain = 1_800_500_000u32;
+		let old_wall = now_wall - 7 * 86_400;
+		let old_exp = now_chain - 7 * 86_400;
+
+		let seed_spent = |s: &Store, idx: u8| -> (String, [u8; 32]) {
+			let n = [idx; 32];
+			let lid = format!("{:064x}", idx as u32);
+			s.put_nonce(&n, &[idx + 100; 32], "leaf").unwrap();
+			s.use_nonce(&n, &lid).unwrap();
+			s.put_coin(&CoinRow {
+				leaf_id: lid.clone(), owner_nonce: n, kind: "batch".into(), asset: "aa".repeat(32), value: 5000,
+				record: vec![1; 32], salt: [idx + 50; 32], state: "spent".into(), note: String::new(), expiry: old_exp,
+				bases: vec![], spent_by: Some("old".into()),
+			}).unwrap();
+			s.conn.execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1", params![lid, old_wall]).unwrap();
+			(lid, n)
+		};
+
+		// 1. `resting_refreshes`: protects refresh participation id and `from` coin.
+		let refresh_pid = "ab".repeat(32);
+		let (refresh_from, _) = seed_spent(&s, 1);
+		let (refresh_new_coin, refresh_new_nonce) = seed_spent(&s, 2);
+		s.put_participation(&refresh_pid, "{}", "[]", "[]").unwrap();
+		s.set_participation(&refresh_pid, "void", None, None).unwrap();
+		s.conn.execute("UPDATE participation SET created_at = ?2 WHERE id = ?1", params![refresh_pid, old_wall]).unwrap();
+		s.set_meta(super::super::resting::REFRESHES, &serde_json::json!({
+			"ro-1": {
+				"participation": refresh_pid,
+				"from": refresh_from,
+				"nonce": super::super::chain::hex(&refresh_new_nonce),
+				"credit_nonces": [],
+			}
+		}).to_string()).unwrap();
+
+		// 2. `resting_fills_pending`: protects referenced order/input coins AND output owner_nonce coins.
+		let (pending_fill_coin, _) = seed_spent(&s, 3);
+		let (pending_fill_out_coin, pending_fill_out_nonce) = seed_spent(&s, 8);
+		s.set_meta(super::super::resting::PENDING_FILLS, &serde_json::json!([
+			{"body": {"order": pending_fill_coin, "outputs": [{"owner_nonce": super::super::chain::hex(&pending_fill_out_nonce)}]}, "given": []}
+		]).to_string()).unwrap();
+
+		// 3. Refreshed `resting_order`: `order_leaf` names an older leaf, while `r.nonce`
+		//    names the refreshed current coin and `r.credit_nonces` names credit coins.
+		let (old_order_leaf, _) = seed_spent(&s, 4);
+		let (refreshed_order_coin, refreshed_nonce) = seed_spent(&s, 5);
+		let (credit_coin, credit_nonce) = seed_spent(&s, 6);
+		s.put_resting(&RestingRow {
+			id: "ro-refreshed".into(),
+			nonce: refreshed_nonce,
+			terms: "{}".into(),
+			amount: 5000,
+			credit_nonces: vec![super::super::chain::hex(&credit_nonce)],
+			order_leaf: Some(old_order_leaf.clone()),
+			state: "published".into(),
+		}).unwrap();
+		s.conn.execute("UPDATE resting_order SET created_at = ?1 WHERE id = 'ro-refreshed'", params![old_wall]).unwrap();
+
+		// 4. Unrelated old spent coin should still be pruned.
+		let (unrelated_coin, _) = seed_spent(&s, 7);
+
+		let rep = s.compact(&CompactOptions {
+			retain_seconds: DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: false,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+
+		assert_eq!(rep.deleted.participation, 0);
+		assert_eq!(rep.deleted.coin, 1);
+		assert!(s.participation(&refresh_pid).unwrap().is_some(), "resting_refreshes pid must survive");
+		for keep in [&refresh_from, &refresh_new_coin, &pending_fill_coin, &pending_fill_out_coin, &old_order_leaf, &refreshed_order_coin, &credit_coin] {
+			assert!(s.coin(keep).unwrap().is_some(), "resting-protected coin {} must survive", keep);
+		}
+		assert!(s.coin(&unrelated_coin).unwrap().is_none(), "unrelated expired coin should prune");
+	}
+
+	/// [Medium-2] While `meta("restore_history")` (or `restore_history_ids`) is
+	/// non-empty, `compact` skips coin pruning so spent `Transfer` coins remain
+	/// available to `held_records_spend`.
+	#[test]
+	fn compact_skips_coin_pruning_while_restore_history_non_empty() {
+		let mut s = Store::open_connection(Connection::open_in_memory().unwrap()).unwrap();
+		let now_wall = 1_800_500_000i64;
+		let now_chain = 1_800_500_000u32;
+		let old_wall = now_wall - 7 * 86_400;
+		let old_exp = now_chain - 7 * 86_400;
+
+		let n = [0x21u8; 32];
+		let lid = format!("{:064x}", 21u32);
+		s.put_nonce(&n, &[0x91u8; 32], "transfer").unwrap();
+		s.use_nonce(&n, &lid).unwrap();
+		s.put_coin(&CoinRow {
+			leaf_id: lid.clone(), owner_nonce: n, kind: "transfer".into(), asset: "aa".repeat(32), value: 5000,
+			record: vec![9; 64], salt: [0x61u8; 32], state: "spent".into(), note: String::new(), expiry: old_exp,
+			bases: vec![], spent_by: Some("transfer 1".into()),
+		}).unwrap();
+		s.conn.execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1", params![lid, old_wall]).unwrap();
+
+		let opts = CompactOptions {
+			retain_seconds: DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: false,
+			chain_seen_keep_blocks: 2048,
+		};
+
+		// Non-empty `restore_history` -> coin pruning skipped!
+		s.set_meta(super::super::restore::RESTORE_HISTORY, r#"[{"leaf_id":"other"}]"#).unwrap();
+		let rep1 = s.compact(&opts).unwrap();
+		assert_eq!(rep1.deleted.coin, 0);
+		assert!(s.coin(&lid).unwrap().is_some(), "spent Transfer coin must survive while restore_history is non-empty");
+
+		// Empty `restore_history` (`"[]"`) but non-empty `restore_history_ids` -> still skipped!
+		s.set_meta(super::super::restore::RESTORE_HISTORY, "[]").unwrap();
+		s.set_meta(super::super::restore::RESTORE_HISTORY_IDS, r#"["other"]"#).unwrap();
+		let rep2 = s.compact(&opts).unwrap();
+		assert_eq!(rep2.deleted.coin, 0);
+		assert!(s.coin(&lid).unwrap().is_some(), "spent Transfer coin must survive while restore_history_ids is non-empty");
+
+		// Once both are cleared -> coin is pruned normally!
+		s.delete_metas(&[super::super::restore::RESTORE_HISTORY, super::super::restore::RESTORE_HISTORY_IDS]).unwrap();
+		let rep3 = s.compact(&opts).unwrap();
+		assert_eq!(rep3.deleted.coin, 1);
+		assert!(s.coin(&lid).unwrap().is_none());
+	}
+
+	/// [Low-2] `compact` prunes `bond_evidence:<leaf_id>` when its coin is
+	/// pruned (and cleans orphaned `bond_evidence:*` keys), and when
+	/// `del.coin == 0` only resets `HISTORY_LOOKED` after `VACUUM` succeeds.
+	#[test]
+	fn compact_prunes_bond_evidence_and_defers_history_looked_reset_on_zero_coin_delete() {
+		let dir = std::env::temp_dir().join(format!("arca-store-low2-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("arca.sqlite");
+		let mut s = Store::open(&path).unwrap();
+		let now_wall = 1_800_500_000i64;
+		let now_chain = 1_800_500_000u32;
+		let old_wall = now_wall - 7 * 86_400;
+		let old_exp = now_chain - 7 * 86_400;
+		let future_exp = now_chain + 7 * 86_400;
+
+		let live_n = [1u8; 32];
+		let live_id = format!("{:064x}", 1u32);
+		s.put_nonce(&live_n, &[101u8; 32], "transfer").unwrap();
+		s.use_nonce(&live_n, &live_id).unwrap();
+		s.put_coin(&CoinRow {
+			leaf_id: live_id.clone(), owner_nonce: live_n, kind: "transfer".into(), asset: "aa".repeat(32), value: 100,
+			record: vec![1; 32], salt: [51u8; 32], state: "live".into(), note: String::new(), expiry: future_exp,
+			bases: vec![], spent_by: None,
+		}).unwrap();
+
+		let old_n = [2u8; 32];
+		let old_id = format!("{:064x}", 2u32);
+		s.put_nonce(&old_n, &[102u8; 32], "transfer").unwrap();
+		s.use_nonce(&old_n, &old_id).unwrap();
+		s.put_coin(&CoinRow {
+			leaf_id: old_id.clone(), owner_nonce: old_n, kind: "transfer".into(), asset: "aa".repeat(32), value: 100,
+			record: vec![2; 32], salt: [52u8; 32], state: "spent".into(), note: String::new(), expiry: old_exp,
+			bases: vec![], spent_by: Some("old".into()),
+		}).unwrap();
+		s.conn.execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1", params![old_id, old_wall]).unwrap();
+
+		s.set_meta(&format!("{}{}", super::super::bond::EVIDENCE_KEY, live_id), r#"{"lines":[]}"#).unwrap();
+		s.set_meta(&format!("{}{}", super::super::bond::EVIDENCE_KEY, old_id), r#"{"lines":[]}"#).unwrap();
+		s.set_meta(&format!("{}orphan_leaf", super::super::bond::EVIDENCE_KEY), r#"{"lines":[]}"#).unwrap();
+
+		let rep1 = s.compact(&CompactOptions {
+			retain_seconds: DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: false,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+		assert_eq!(rep1.deleted.coin, 1);
+		assert!(s.meta(&format!("{}{}", super::super::bond::EVIDENCE_KEY, live_id)).unwrap().is_some(),
+			"bond_evidence for preserved coin must survive");
+		assert!(s.meta(&format!("{}{}", super::super::bond::EVIDENCE_KEY, old_id)).unwrap().is_none(),
+			"bond_evidence for pruned coin must be deleted");
+		assert!(s.meta(&format!("{}orphan_leaf", super::super::bond::EVIDENCE_KEY)).unwrap().is_none(),
+			"orphaned bond_evidence key must be deleted");
+
+		// Now `del.coin == 0`: set `HISTORY_LOOKED` and verify:
+		// (a) `vacuum: false` preserves `HISTORY_LOOKED`.
+		s.set_meta(super::super::restore::HISTORY_LOOKED, "42").unwrap();
+		let rep2 = s.compact(&CompactOptions {
+			retain_seconds: DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: false,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+		assert_eq!(rep2.deleted.coin, 0);
+		assert_eq!(s.meta(super::super::restore::HISTORY_LOOKED).unwrap().as_deref(), Some("42"));
+
+		// (b) When `VACUUM` fails (filling all 10 attached DB slots lets the delete
+		//     transaction commit cleanly while forcing `VACUUM;`'s internal temp attach
+		//     to fail), `HISTORY_LOOKED` is NOT cleared.
+		for i in 0..10 {
+			s.conn.execute_batch(&format!("ATTACH DATABASE ':memory:' AS a{};", i)).unwrap();
+		}
+		let rep_fail = s.compact(&CompactOptions {
+			retain_seconds: DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: true,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+		for i in 0..10 {
+			s.conn.execute_batch(&format!("DETACH DATABASE a{};", i)).unwrap();
+		}
+		assert_eq!(rep_fail.deleted.coin, 0);
+		assert!(!rep_fail.vacuumed);
+		assert!(rep_fail.vacuum_error.is_some());
+		assert_eq!(s.meta(super::super::restore::HISTORY_LOOKED).unwrap().as_deref(), Some("42"),
+			"HISTORY_LOOKED must NOT be cleared when del.coin == 0 and VACUUM fails");
+
+		// (c) When `VACUUM` succeeds with `del.coin == 0`, `HISTORY_LOOKED` IS cleared.
+		let rep_ok = s.compact(&CompactOptions {
+			retain_seconds: DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: true,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+		assert_eq!(rep_ok.deleted.coin, 0);
+		assert!(rep_ok.vacuumed);
+		assert!(s.meta(super::super::restore::HISTORY_LOOKED).unwrap().is_none(),
+			"HISTORY_LOOKED must be cleared once VACUUM succeeds");
+
+		drop(s);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

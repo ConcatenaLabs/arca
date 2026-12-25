@@ -3633,7 +3633,7 @@ impl Wallet {
 		}
 		self.chain.read_ahead_of(&bases, &outpoints);
 		let now = MedianTime::from_consensus(tip.median_time).map_err(|e| Error::Node(e.to_string()))?;
-		let before: BTreeMap<String, String> = self.store.active_coin_states()?;
+		let mut before: BTreeMap<String, String> = self.store.active_coin_states()?;
 		// A step of an offline-refresh plan the wallet took up whose round can
 		// never return did not happen: the coin it gave up is the wallet's
 		// again, and is checked with the others below.
@@ -3697,7 +3697,7 @@ impl Wallet {
 					let why = format!("rests on {}, which is out of the chain while a coin it spends is spent by another transaction that is \
 						final: the coin is worth nothing while that stands, and the wallet follows it should the parent chain bring {} back", base, base);
 					self.store.set_coin_state(&c.leaf_id, "lost", &why)?;
-					let back = self.round_lost(&base)?;
+					let back = self.round_lost(&base, &mut before)?;
 					changes.push(json!({"leaf_id": c.leaf_id, "from": c.state, "to": "lost", "why": why, "given_back": back}));
 					continue;
 				},
@@ -3786,11 +3786,13 @@ impl Wallet {
 			parts.push((pid, r));
 		}
 		let skipped_final = if grown {
-			let indexed = self.store.count_final_unexpired_released_rounds(now_s)?;
-			// `new_leaves_expired` caches `news_expiry` in SQLite when `news`
-			// names the round, so only uncacheable legacy rows could still be
-			// absent from `indexed`.
-			indexed.max(legacy_skipped_final.len())
+			if legacy_skipped_final.is_empty() {
+				self.store.count_final_unexpired_released_rounds(now_s)?
+			} else {
+				let mut skipped = self.store.final_unexpired_released_rounds(now_s)?;
+				skipped.extend(legacy_skipped_final);
+				skipped.len()
+			}
 		} else {
 			0
 		};
@@ -3805,7 +3807,7 @@ impl Wallet {
 			let Some(raw) = self.store.tx(&r)? else { continue };
 			let round: Transaction = elements::encode::deserialize(&raw).map_err(|e| Error::Store(e.to_string()))?;
 			if self.chain.gone(&round)? {
-				let back = self.round_lost(&round.txid())?;
+				let back = self.round_lost(&round.txid(), &mut before)?;
 				changes.push(json!({"round": r, "can_never_return": true, "participations": back}));
 			} else if self.chain.finality(&round.txid())?.is_final() {
 				confirmed_final.insert(r);
@@ -4207,7 +4209,7 @@ impl Wallet {
 	/// [`super::round::HANDED`]) is given up to the next run as well, as it
 	/// was before the round took its place: given back or brought home as
 	/// any coin of the participation is.
-	fn round_lost(&mut self, round: &Txid) -> Result<Vec<Value>, Error> {
+	fn round_lost(&mut self, round: &Txid, before: &mut BTreeMap<String, String>) -> Result<Vec<Value>, Error> {
 		let r = round.to_string();
 		let mut back = vec![];
 		for (pid, _, given, wanted, state, _, pround) in self.store.participations_in_round(&r, &["released", "forfeiting"])? {
@@ -4219,23 +4221,29 @@ impl Wallet {
 			let nonces: Vec<[u8; 32]> = wanted.as_array().cloned().unwrap_or_default().iter()
 				.filter_map(|w| w["nonce"].as_str().and_then(|n| unhex32(n).ok())).collect();
 			let why = format!("round {} of participation {} can never return: the coin is given up to the participation's next run", r, pid);
-			self.store.atomically(|s| {
+			let transitioned: Vec<(String, String)> = self.store.atomically(|s| {
 				// The next run wants its leaves under the same owner nonces.
 				for n in &nonces {
 					s.wait_on_nonce(n)?;
 				}
+				let mut moved = vec![];
 				for l in &given {
 					for f in s.forfeits_of(l)? {
 						if f.round == r && matches!(f.state.as_str(), "settled" | "claimed" | "claiming") {
 							s.set_forfeit_state(l, &r, "signed", &why)?;
 						}
 					}
-					if s.coin(l)?.is_some_and(|c| matches!(c.state.as_str(), "spent" | "forfeited" | super::round::HANDED)) {
+					if let Some(c) = s.coin(l)? && matches!(c.state.as_str(), "spent" | "forfeited" | super::round::HANDED) {
+						moved.push((l.clone(), c.state));
 						s.set_coin_state(l, "given", &why)?;
 					}
 				}
-				s.set_participation(&pid, "pending", None, None)
+				s.set_participation(&pid, "pending", None, None)?;
+				Ok(moved)
 			})?;
+			for (lid, prev_state) in transitioned {
+				before.entry(lid).or_insert(prev_state);
+			}
 			for f in self.store.forfeits_in("signed")?.into_iter().filter(|f| f.round == r) {
 				back.push(self.watch_forfeit_now(&f));
 			}
@@ -4260,6 +4268,8 @@ impl Wallet {
 		self.unlock_cache.borrow_mut().clear();
 		self.expiry_cache.borrow_mut().clear();
 		self.resolved.borrow_mut().clear();
+		*self.base_index.borrow_mut() = Default::default();
+		self.roots_cache.borrow_mut().clear();
 		serde_json::to_value(report).map_err(|e| Error::Store(e.to_string()))
 	}
 
@@ -6800,6 +6810,308 @@ mod tests {
 		assert_eq!(cmd_out["result"]["vacuumed"], json!(false));
 		assert_eq!(cmd_out["result"]["preserved"]["nonces"], json!(3));
 
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// [Low-2] `Wallet::compact` clears `base_index` and `roots_cache`
+	/// alongside `unlock_cache`, `expiry_cache`, and `resolved`.
+	#[test]
+	fn wallet_compact_clears_base_index_and_roots_cache() {
+		let dir = bare_wallet("wallet-compact-caches");
+		let mut w = Wallet::open(&dir).unwrap();
+		w.unlock_cache.borrow_mut().insert("p1".into(), Some("r1".into()));
+		w.expiry_cache.borrow_mut().insert(("p1".into(), "r1".into()), 123);
+		w.roots_cache.borrow_mut().insert("l1".into(), (vec!["b1".into()], vec![]));
+		w.base_index.borrow_mut().txs.insert(Txid::all_zeros().to_string(), Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![],
+		});
+
+		let _ = w.compact(None, false).unwrap();
+		assert!(w.unlock_cache.borrow().is_empty());
+		assert!(w.expiry_cache.borrow().is_empty());
+		assert!(w.resolved.borrow().is_empty());
+		assert!(w.roots_cache.borrow().is_empty(), "roots_cache must be cleared on compact");
+		assert!(w.base_index.borrow().txs.is_empty() && w.base_index.borrow().by_output.is_empty(),
+			"base_index must be cleared on compact");
+
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// [Low-1] `recheck_scope` counts the exact distinct union of indexed and
+	/// legacy final unexpired released rounds (`rounds_final_skipped`), and
+	/// preserves `"from": "spent"` when `round_lost` + `watch_lineages` act on
+	/// the same coin in one pass.
+	#[test]
+	fn recheck_scope_skipped_final_union_and_round_lost_lineage_from_spent() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
+		use elements::BlockHash;
+		use elements::hashes::sha256d;
+
+		let _serial = super::super::chain::gap_serial();
+		let dir = bare_wallet("recheck-low1");
+
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		let url = format!("http://{}/", addr);
+
+		{
+			let store = Store::open(&dir.join(DB_FILE)).unwrap();
+			store.set_meta("node_url", &url).unwrap();
+		}
+		let mut w = Wallet::open(&dir).unwrap();
+
+		let op_kp = key(9);
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+
+		// 1. Seed two distinct final unexpired released rounds:
+		//    - `r1` has an indexed participation (`news_expiry` cached > now) AND an uncacheable legacy participation (`news = None`).
+		//    - `r2` has ONLY an uncacheable legacy participation (`news = None`).
+		//    The exact distinct union `{r1, r2}` has size 2 (neither `1.max(2)` accidentally nor `1 + 2 = 3`).
+		let r1 = "11".repeat(32);
+		let r2 = "22".repeat(32);
+		w.store.put_participation("p-idx-r1", "{}", "[]", "[]").unwrap();
+		w.store.set_participation("p-idx-r1", "released", None, Some(&r1)).unwrap();
+		w.store.set_participation_news_expiry("p-idx-r1", 1_900_000_000).unwrap();
+		w.store.put_participation("p-leg-r1", "{}", "[]", "[]").unwrap();
+		w.store.set_participation("p-leg-r1", "released", None, Some(&r1)).unwrap();
+		w.store.put_participation("p-leg-r2", "{}", "[]", "[]").unwrap();
+		w.store.set_participation("p-leg-r2", "released", None, Some(&r2)).unwrap();
+		w.store.add_final_rounds(&BTreeSet::from([r1.clone(), r2.clone()])).unwrap();
+
+		// 2. Build a real Transfer coin `C` resting on a `Board` tx, starting in `"spent"`,
+		//    given to a `"released"` participation `p-lost` in round `round_gone` whose input
+		//    is spent by a final tx (`conflict_tx`), AND whose board output is ALSO spent on
+		//    chain so `watch_lineages()` triggers on `C` right after `round_lost` moves it
+		//    from `"spent"` -> `"given"`.
+		let (transfer_rec, transfer_valid, board_tx, c_nonce) =
+			super::super::pay::tests::make_coin_at_depth(&w.keys, &op_kp, w.genesis.genesis_hash(), asset, 49_000, 1, 0x31);
+		let board_txid = board_tx.txid().to_string();
+		let board_outpoint = OutPoint::new(board_tx.txid(), 0);
+		let c_owner = w.keys.leaf(&c_nonce).unwrap().x_only_public_key().0;
+		let transfer_leaf_id = transfer_valid.id.to_string();
+
+		// Competing transaction spending `board_outpoint` in block 101 (so `watch_lineages` sees board spent).
+		let board_spender_tx = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: board_outpoint, ..Default::default() }],
+			output: vec![TxOut::default()],
+		};
+		let board_spender_txid = board_spender_tx.txid().to_string();
+
+		// Funding tx in block 100 whose output `shared_in` is spent by `conflict_tx` in block 101,
+		// making `round_gone` permanently gone (`chain.gone(&round_gone) == true`).
+		let shared_funding_tx = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([0x82; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![TxOut { value: elements::confidential::Value::Explicit(5), ..Default::default() }],
+		};
+		let shared_funding_txid = shared_funding_tx.txid().to_string();
+		let shared_in = OutPoint::new(shared_funding_tx.txid(), 0);
+		let round_gone = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: shared_in, ..Default::default() }],
+			output: vec![TxOut::default()],
+		};
+		let round_gone_id = round_gone.txid().to_string();
+		let conflict_tx = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: shared_in, ..Default::default() }],
+			output: vec![TxOut { value: elements::confidential::Value::Explicit(1), ..Default::default() }],
+		};
+		let conflict_txid = conflict_tx.txid().to_string();
+
+		let compute_mr = |txs: &[Transaction]| -> elements::TxMerkleNode {
+			let mut level: Vec<[u8; 32]> = txs.iter().map(|t| t.txid().to_byte_array()).collect();
+			while level.len() > 1 {
+				if level.len() % 2 == 1 {
+					level.push(*level.last().unwrap());
+				}
+				level = level.chunks(2).map(|p| {
+					let mut buf = [0u8; 64];
+					buf[..32].copy_from_slice(&p[0]);
+					buf[32..].copy_from_slice(&p[1]);
+					sha256d::Hash::hash(&buf).to_byte_array()
+				}).collect();
+			}
+			elements::TxMerkleNode::from_byte_array(level[0])
+		};
+		let make_block = |height: u32, prev: BlockHash, time: u32, txs: Vec<Transaction>| -> elements::Block {
+			let merkle_root = compute_mr(&txs);
+			elements::Block {
+				header: elements::BlockHeader {
+					version: 4,
+					prev_blockhash: prev,
+					merkle_root,
+					time,
+					height,
+					bitcoin_anchor: Some((height, BlockHash::from_byte_array([height as u8; 32]))),
+					pos_witness: None,
+					ext: elements::BlockExtData::Proof {
+						challenge: elements::Script::new(),
+						solution: elements::Script::new(),
+					},
+				},
+				txdata: txs,
+			}
+		};
+		let b100 = make_block(100, BlockHash::all_zeros(), 1_700_000_000, vec![board_tx.clone(), shared_funding_tx.clone()]);
+		let hash100 = b100.block_hash();
+		let b101 = make_block(101, hash100, 1_700_000_060, vec![conflict_tx.clone(), board_spender_tx.clone()]);
+		let hash101 = b101.block_hash();
+
+		// Mark previous complete recheck steady at height 100 on legacy finality mode
+		// (`tip_anchors` is populated from `w.chain.anchor_word()` once the server starts).
+		w.store.set_meta("tip_height", "100").unwrap();
+		w.store.set_meta("tip_hash", &hash100.to_string()).unwrap();
+		w.store.set_meta(TIP_FINALITY_MODE, "legacy").unwrap();
+
+		w.store.put_tx(&board_txid, &elements::encode::serialize(&board_tx), "base").unwrap();
+		w.store.put_tx(&round_gone_id, &elements::encode::serialize(&round_gone), "round").unwrap();
+		w.store.put_nonce(&c_nonce, &c_owner.serialize(), "transfer").unwrap();
+		w.store.use_nonce(&c_nonce, &transfer_leaf_id).unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: transfer_leaf_id.clone(), owner_nonce: c_nonce, kind: "transfer".into(), asset: asset.to_string(),
+			value: 49_000, record: transfer_rec.to_bytes().unwrap(), salt: transfer_valid.leaf.salt,
+			state: "spent".into(), note: String::new(), expiry: 1_900_000_000,
+			bases: vec![board_txid.clone()], spent_by: Some("participation p-lost".into()),
+		}).unwrap();
+		w.store.put_participation("p-lost", "{}", &json!([transfer_leaf_id]).to_string(), "[]").unwrap();
+		w.store.set_participation("p-lost", "released", None, Some(&round_gone_id)).unwrap();
+		w.store.set_participation_news_expiry("p-lost", 1_900_000_000).unwrap();
+
+		let stop = Arc::new(AtomicBool::new(false));
+		let stop_srv = stop.clone();
+		let srv_data = Arc::new(Mutex::new((
+			hash100, hash101,
+			hex(&elements::encode::serialize(&b100.header)),
+			hex(&elements::encode::serialize(&b101.header)),
+			hex(&elements::encode::serialize(&b100)),
+			hex(&elements::encode::serialize(&b101)),
+			BTreeMap::from([
+				(board_txid.clone(), (hash100.to_string(), hex(&elements::encode::serialize(&board_tx)))),
+				(shared_funding_txid.clone(), (hash100.to_string(), hex(&elements::encode::serialize(&shared_funding_tx)))),
+				(conflict_txid.clone(), (hash101.to_string(), hex(&elements::encode::serialize(&conflict_tx)))),
+				(board_spender_txid.clone(), (hash101.to_string(), hex(&elements::encode::serialize(&board_spender_tx)))),
+			]),
+		)));
+		let server = std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				if stop_srv.load(Ordering::Relaxed) { break; }
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() { continue; }
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let d = srv_data.lock().unwrap();
+				let answer = |call: &Value| -> Value {
+					let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+					let result = match method {
+						"getblockchaininfo" => json!({
+							"chain": "test", "blocks": 101, "headers": 101,
+							"bestblockhash": d.1.to_string(), "mediantime": 1_700_000_060u64,
+							"initialblockdownload": false
+						}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok", "anchordepth": 6}),
+						"getrawmempool" => json!([]),
+						"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not in mempool"}}),
+						"getblockhash" => {
+							match call["params"][0].as_u64() {
+								Some(100) => json!(d.0.to_string()),
+								Some(101) => json!(d.1.to_string()),
+								_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
+							}
+						},
+						"getblockheader" => {
+							let hash = call["params"][0].as_str().unwrap_or("");
+							let verbose = call["params"][1] == json!(true);
+							if verbose {
+								if hash == d.0.to_string() {
+									json!({"hash": d.0.to_string(), "height": 100, "confirmations": 2, "poscertified": true, "mediantime": 1_700_000_000u64})
+								} else if hash == d.1.to_string() {
+									json!({"hash": d.1.to_string(), "height": 101, "confirmations": 1, "poscertified": true, "mediantime": 1_700_000_060u64})
+								} else {
+									return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+								}
+							} else if hash == d.0.to_string() {
+								json!(d.2)
+							} else if hash == d.1.to_string() {
+								json!(d.3)
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getblock" => {
+							let hash = call["params"][0].as_str().unwrap_or("");
+							if hash == d.0.to_string() {
+								json!(d.4)
+							} else if hash == d.1.to_string() {
+								json!(d.5)
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getrawtransaction" => {
+							let txid = call["params"][0].as_str().unwrap_or("");
+							let verbose = call["params"].as_array().is_some_and(|p| p.len() > 1 && p[1] == json!(true));
+							let Some((bh, raw)) = d.6.get(txid) else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							};
+							if verbose {
+								json!({"txid": txid, "blockhash": bh, "confirmations": 2})
+							} else {
+								json!(raw)
+							}
+						},
+						"gettxout" => Value::Null,
+						"scantxoutset" => json!({"success": true, "unspents": []}),
+						"getmempoolinfo" => json!({"loaded": true, "size": 0, "bytes": 0, "mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}),
+						"getfeeexchangerates" => json!({}),
+						"dumpassetlabels" => json!({}),
+						"getsupervisedassets" => json!([]),
+						"sendrawtransaction" => json!("00".repeat(32)),
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", method)}}),
+					};
+					json!({"id": id, "result": result, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(|c| answer(c)).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		w.chain.new_command();
+		let anchor_word = w.chain.anchor_word().unwrap();
+		w.store.set_meta("tip_anchors", &anchor_word).unwrap();
+		let res = w.recheck().unwrap();
+		assert_eq!(res["rounds_final_skipped"], json!(2),
+			"skipped_final must count distinct union of indexed + legacy final rounds: {:?}", res);
+		let coin_ch = res["changes"].as_array().unwrap().iter()
+			.find(|c| c["leaf_id"] == json!(transfer_leaf_id))
+			.expect("watch_lineages must report change for transfer coin after round_lost");
+		assert_eq!(coin_ch["from"], json!("spent"),
+			"changes[].from must report start-of-pass 'spent', not intermediate 'given': {:?}", coin_ch);
+
+		stop.store(true, Ordering::Relaxed);
+		let _ = std::net::TcpStream::connect(addr);
+		let _ = server.join();
 		drop(w);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
