@@ -1665,14 +1665,8 @@ impl Wallet {
 	/// `returning` once the wallet knows the swap can never complete and its
 	/// coin is coming home, `returned` once the claim is final.
 	fn swap_state_of_given(&self, leaf_id: &str, state: &str) -> Result<(), Error> {
-		for (id, _, offer, now) in self.store.swaps()? {
-			if now == "returned" || now == state {
-				continue;
-			}
-			let accept = self.store.swap(&id)?.and_then(|s| s.2).unwrap_or_default();
-			if offer.contains(leaf_id) || accept.contains(leaf_id) {
-				self.store.set_swap(&id, state, None)?;
-			}
+		for id in self.store.swaps_referencing_leaf(leaf_id, state)? {
+			self.store.set_swap(&id, state, None)?;
 		}
 		Ok(())
 	}

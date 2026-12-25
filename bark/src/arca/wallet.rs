@@ -79,10 +79,6 @@ const ANCHOR_DEPTH_META: &str = "anchor_depth";
 /// Bitcoin blocks ([`Wallet::anchor_depth_floor`]); absent, the chain's own
 /// ([`super::chain::anchor_floor_of`]).
 const ANCHOR_FLOOR_META: &str = "anchor_depth_floor";
-/// The store's key for the rounds of released participations found final at
-/// the last complete re-check (a JSON list), not looked at again while the
-/// chain only grows.
-const FINAL_ROUNDS: &str = "final_rounds";
 /// The finality mode at the last complete re-check (`"legacy"` or `"explicit"`,
 /// or empty when the last pass saw unsteady explicit finality).
 const TIP_FINALITY_MODE: &str = "tip_finality_mode";
@@ -2082,7 +2078,7 @@ impl Wallet {
 		if forfeited.is_empty() {
 			return Ok(out);
 		}
-		for (_, _, given, wanted, state, _, _) in self.store.participations_in(&["released"])? {
+		for (_, _, given, wanted, state, _, _) in self.store.released_participations_for_leaves(&forfeited)? {
 			if state != "released" || !forfeited.iter().any(|l| given.contains(l.as_str())) {
 				continue;
 			}
@@ -3637,7 +3633,7 @@ impl Wallet {
 		}
 		self.chain.read_ahead_of(&bases, &outpoints);
 		let now = MedianTime::from_consensus(tip.median_time).map_err(|e| Error::Node(e.to_string()))?;
-		let before: BTreeMap<String, String> = self.store.coin_states()?;
+		let before: BTreeMap<String, String> = self.store.active_coin_states()?;
 		// A step of an offline-refresh plan the wallet took up whose round can
 		// never return did not happen: the coin it gave up is the wallet's
 		// again, and is checked with the others below.
@@ -3754,8 +3750,9 @@ impl Wallet {
 		if !all {
 			for mut ch in self.watch_lineages()? {
 				let id = ch["leaf_id"].as_str().unwrap_or("").to_string();
+				let prev_from = changes.iter().find(|c| c["leaf_id"].as_str() == Some(id.as_str())).and_then(|c| c.get("from").cloned());
 				changes.retain(|c| c["leaf_id"].as_str() != Some(id.as_str()));
-				ch["from"] = json!(before.get(&id));
+				ch["from"] = before.get(&id).map(|s| json!(s)).or(prev_from).unwrap_or_else(|| ch["from"].clone());
 				changes.push(ch);
 			}
 			lap("lineages", &mut at);
@@ -3772,32 +3769,37 @@ impl Wallet {
 		// only grown since (`grown`: no rollback, unchanged anchor status and
 		// finality mode, and on explicit finality a healthy tip and
 		// non-decreasing reference `anchordepth`), so it is not looked at
-		// again until one of those changes: a wallet that releases a
-		// participation at every trade holds hundreds of rounds, each one read
-		// of the node a re-check, once a block.
-		let known_final: BTreeSet<String> = if grown {
-			self.store.meta(FINAL_ROUNDS)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default()
-		} else {
-			BTreeSet::new()
-		};
-		let mut parts = vec![];
-		let mut still_final: BTreeSet<String> = BTreeSet::new();
-		for p in self.store.participations_in(&["released"])? {
-			if p.4 == "released" && p.6.is_some() && !self.new_leaves_expired(&p.0)? {
-				if let Some(r) = p.6.as_deref().filter(|r| known_final.contains(*r)) {
-					still_final.insert(r.to_string());
+		// again until one of those changes: only unexpired released
+		// participations not yet recorded in `final_round` are read.
+		let mut parts: Vec<(String, String)> = vec![];
+		let mut legacy_skipped_final: BTreeSet<String> = BTreeSet::new();
+		for (pid, r, news_expiry) in self.store.released_unexpired_rounds(now_s, grown)? {
+			if news_expiry.is_none() {
+				if self.new_leaves_expired(&pid)? {
 					continue;
 				}
-				parts.push(p);
+				if grown && self.store.is_final_round(&r)? {
+					legacy_skipped_final.insert(r);
+					continue;
+				}
 			}
+			parts.push((pid, r));
 		}
-		let skipped_final = still_final.len();
-		let released: Vec<Txid> = parts.iter().filter_map(|p| p.6.as_deref()).filter_map(|r| Txid::from_str(r).ok())
+		let skipped_final = if grown {
+			let indexed = self.store.count_final_unexpired_released_rounds(now_s)?;
+			// `new_leaves_expired` caches `news_expiry` in SQLite when `news`
+			// names the round, so only uncacheable legacy rows could still be
+			// absent from `indexed`.
+			indexed.max(legacy_skipped_final.len())
+		} else {
+			0
+		};
+		let released: Vec<Txid> = parts.iter().filter_map(|(_, r)| Txid::from_str(r).ok())
 			.collect::<BTreeSet<_>>().into_iter().collect();
 		self.chain.read_ahead_of(&released, &[]);
-		for (pid, _, _, _, state, _, pround) in parts {
-			let Some(r) = pround.filter(|_| state == "released") else { continue };
-			if self.new_leaves_expired(&pid)? {
+		let mut confirmed_final: BTreeSet<String> = BTreeSet::new();
+		for (pid, r) in parts {
+			if self.store.participation_state(&pid)?.as_deref() != Some("released") {
 				continue;
 			}
 			let Some(raw) = self.store.tx(&r)? else { continue };
@@ -3806,7 +3808,7 @@ impl Wallet {
 				let back = self.round_lost(&round.txid())?;
 				changes.push(json!({"round": r, "can_never_return": true, "participations": back}));
 			} else if self.chain.finality(&round.txid())?.is_final() {
-				still_final.insert(r);
+				confirmed_final.insert(r);
 			}
 		}
 		lap("participations", &mut at);
@@ -3816,18 +3818,23 @@ impl Wallet {
 		// What the lineage watch does to a coin is the coin's one change.
 		for mut ch in self.watch_lineages()? {
 			let id = ch["leaf_id"].as_str().unwrap_or("").to_string();
+			let prev_from = changes.iter().find(|c| c["leaf_id"].as_str() == Some(id.as_str())).and_then(|c| c.get("from").cloned());
 			changes.retain(|c| c["leaf_id"].as_str() != Some(id.as_str()));
-			ch["from"] = json!(before.get(&id));
+			ch["from"] = before.get(&id).map(|s| json!(s)).or(prev_from).unwrap_or_else(|| ch["from"].clone());
 			changes.push(ch);
 		}
 		lap("lineages", &mut at);
-		// Kept atomically for the next complete re-check: only the rounds of
-		// participations still followed, together with the tip, anchor word,
-		// finality mode, and start-of-pass reference explicit-final block.
-		let final_rounds_json = serde_json::to_string(&still_final).map_err(|e| Error::Store(e.to_string()))?;
+		// Kept atomically for the next complete re-check: final rounds updated
+		// incrementally when steady (or replaced on full re-check), together
+		// with the tip, anchor word, finality mode, and start-of-pass
+		// reference explicit-final block.
 		let next_ref_str = format_final_ref(next_ref);
 		self.store.atomically(|s| {
-			s.set_meta(FINAL_ROUNDS, &final_rounds_json)?;
+			if grown {
+				s.add_final_rounds(&confirmed_final)?;
+			} else {
+				s.replace_final_rounds(&confirmed_final)?;
+			}
 			s.set_meta("tip_height", &tip.height.to_string())?;
 			s.set_meta("tip_hash", &tip.hash.to_string())?;
 			s.set_meta("tip_anchors", &anchors)?;
@@ -4203,7 +4210,7 @@ impl Wallet {
 	fn round_lost(&mut self, round: &Txid) -> Result<Vec<Value>, Error> {
 		let r = round.to_string();
 		let mut back = vec![];
-		for (pid, _, given, wanted, state, _, pround) in self.store.participations_in(&["released", "forfeiting"])? {
+		for (pid, _, given, wanted, state, _, pround) in self.store.participations_in_round(&r, &["released", "forfeiting"])? {
 			if pround.as_deref() != Some(r.as_str()) || !matches!(state.as_str(), "released" | "forfeiting") {
 				continue;
 			}
@@ -4235,6 +4242,25 @@ impl Wallet {
 			back.push(json!({"participation": pid, "state": "pending", "note": why}));
 		}
 		Ok(back)
+	}
+
+	/// Safely prunes terminal historical records older than `retain_seconds`
+	/// (default 48 hours) and past chain expiry, preserving all nonces, active
+	/// state, lineage parents, witness heads, and referenced transactions, and
+	/// optionally compacts the SQLite file with `VACUUM`.
+	pub fn compact(&mut self, retain_seconds: Option<u64>, vacuum: bool) -> Result<Value, Error> {
+		let now_chain = self.now().ok().map(|t| t.to_consensus_u32());
+		let opts = super::store::CompactOptions {
+			retain_seconds: retain_seconds.unwrap_or(super::store::DEFAULT_COMPACT_RETAIN_SECONDS),
+			now_chain,
+			vacuum,
+			..Default::default()
+		};
+		let report = self.store.compact(&opts)?;
+		self.unlock_cache.borrow_mut().clear();
+		self.expiry_cache.borrow_mut().clear();
+		self.resolved.borrow_mut().clear();
+		serde_json::to_value(report).map_err(|e| Error::Store(e.to_string()))
 	}
 
 	// -----------------------------------------------------------------------
@@ -6601,6 +6627,180 @@ mod tests {
 		stop.store(true, Ordering::Relaxed);
 		let _ = std::net::TcpStream::connect(addr);
 		let _ = server.join();
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `compact` via `Wallet::compact` / `command::run("compact", ...)` preserves
+	/// a spent expired parent `Board` coin referenced inside an active `Transfer`
+	/// coin's `CoinRecord::parents()` lineage, preserves nonces and `used_salt`,
+	/// and `swaps_listed(..., true)` returns only open swaps without scanning
+	/// terminal history.
+	#[test]
+	fn wallet_compact_preserves_transfer_parent_lineage_and_open_swaps_filter() {
+		use arca_covenant::spend::Pair;
+		use arca_covenant::transfer::{NewLeaf, Transfer, TransferInput};
+		use arca_covenant::{BoardRecord, ExplicitOutput, Template};
+
+		let dir = bare_wallet("wallet-compact-lineage");
+		let mut w = Wallet::open(&dir).unwrap();
+		let op = key(9).x_only_public_key().0;
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let delay = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+
+		let now_wall = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs() as i64;
+		let old_wall = now_wall - 7 * 86_400;
+		let old_exp = 1_700_000_000u32;
+		let now_chain = old_exp + 7 * 86_400;
+
+		// Build a real BoardRecord (parent) and a Transfer CoinRecord spending it (child).
+		let parent_nonce = [0x11u8; 32];
+		let parent_owner = w.keys.leaf(&parent_nonce).unwrap().x_only_public_key().0;
+		let board_rec = BoardRecord {
+			template: Template::Board1,
+			owner: parent_owner,
+			owner_nonce: parent_nonce,
+			operator_nonce: [0x22u8; 32],
+			exit_delay: delay,
+			asset,
+			value: 50_000,
+			chain: w.genesis,
+			operator: op,
+			landing: None,
+		};
+		let parent_leaf_id = board_rec.leaf_id().to_string();
+		let parent_salt = board_rec.salt();
+		let parent_tx = format!("{:064x}", 12345u32);
+		w.store.put_tx(&parent_tx, &[0xde, 0xad], "base").unwrap();
+		w.store.put_nonce(&parent_nonce, &parent_owner.serialize(), "board").unwrap();
+		w.store.use_nonce(&parent_nonce, &parent_leaf_id).unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: parent_leaf_id.clone(),
+			owner_nonce: parent_nonce,
+			kind: "board".into(),
+			asset: asset.to_string(),
+			value: 50_000,
+			record: CoinRecord::Board(board_rec).to_bytes().unwrap(),
+			salt: parent_salt,
+			state: "spent".into(),
+			note: String::new(),
+			expiry: old_exp,
+			bases: vec![parent_tx.clone()],
+			spent_by: Some("child".into()),
+		}).unwrap();
+		w.store.conn_for_tests().execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1",
+			rusqlite::params![parent_leaf_id, old_wall]).unwrap();
+
+		let child_nonce = [0x33u8; 32];
+		let child_owner = w.keys.leaf(&child_nonce).unwrap().x_only_public_key().0;
+		let child_leaf = NewLeaf {
+			owner: child_owner,
+			owner_nonce: child_nonce,
+			creator_nonce: [0x44u8; 32],
+			exit_delay: delay,
+			htlc: None,
+			landing: None,
+			v2: false,
+			lock: None,
+		};
+		let child_salt = child_leaf.salt();
+		let dummy_sig = elements::secp256k1_zkp::schnorr::Signature::from_slice(&[1u8; 64]).unwrap();
+		let child_record = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: CoinRecord::Board(board_rec),
+				checkpoint_value: 50_000,
+				checkpoint: Pair { owner: dummy_sig, operator: dummy_sig },
+				reassignment: Pair { owner: dummy_sig, operator: dummy_sig },
+				exit: true,
+				lock: None,
+			}],
+			outputs: vec![ExplicitOutput::new(asset, 50_000, elements::Script::new())],
+			index: 0,
+			leaf: child_leaf,
+		}));
+		let child_id = format!("{:064x}", 99999u32);
+		w.store.put_nonce(&child_nonce, &child_owner.serialize(), "transfer").unwrap();
+		w.store.use_nonce(&child_nonce, &child_id).unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: child_id.clone(),
+			owner_nonce: child_nonce,
+			kind: "transfer".into(),
+			asset: asset.to_string(),
+			value: 50_000,
+			record: child_record.to_bytes().unwrap(),
+			salt: child_salt,
+			state: "live".into(),
+			note: String::new(),
+			expiry: old_exp, // even past expiry, active live child protects spent parent!
+			bases: vec![parent_tx.clone()],
+			spent_by: None,
+		}).unwrap();
+
+		// Also seed an unrelated expired spent coin + 200 done/cancelled swaps + 1 open swap.
+		let unref_nonce = [0x55u8; 32];
+		let unref_owner = w.keys.leaf(&unref_nonce).unwrap().x_only_public_key().0;
+		let unref_salt = [0x66u8; 32];
+		let unref_id = format!("{:064x}", 77777u32);
+		let unref_tx = format!("{:064x}", 77778u32);
+		w.store.put_tx(&unref_tx, &[1, 2], "base").unwrap();
+		w.store.put_nonce(&unref_nonce, &unref_owner.serialize(), "board").unwrap();
+		w.store.use_nonce(&unref_nonce, &unref_id).unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: unref_id.clone(),
+			owner_nonce: unref_nonce,
+			kind: "board".into(),
+			asset: asset.to_string(),
+			value: 1000,
+			record: vec![0; 64],
+			salt: unref_salt,
+			state: "spent".into(),
+			note: String::new(),
+			expiry: old_exp,
+			bases: vec![unref_tx.clone()],
+			spent_by: Some("gone".into()),
+		}).unwrap();
+		w.store.conn_for_tests().execute("UPDATE coin SET created_at = ?2 WHERE leaf_id = ?1",
+			rusqlite::params![unref_id, old_wall]).unwrap();
+
+		for i in 0..200 {
+			let sid = format!("s-term-{:04}", i);
+			w.store.put_swap(&sid, "maker", r#"{"give":{"asset":"aa","value":"1"},"want":{"asset":"bb","value":"1"}}"#).unwrap();
+			w.store.set_swap(&sid, if i % 2 == 0 { "done" } else { "cancelled" }, None).unwrap();
+			w.store.conn_for_tests().execute("UPDATE swap SET created_at = ?2 WHERE id = ?1",
+				rusqlite::params![sid, old_wall]).unwrap();
+		}
+		w.store.put_swap("s-open", "maker", r#"{"give":{"asset":"aa","value":"1"},"want":{"asset":"bb","value":"1"}}"#).unwrap();
+
+		// `swaps_listed(None, true)` returns ONLY the 1 open swap; `swaps()` returns all 201.
+		assert_eq!(w.swaps_listed(None, true).unwrap().as_array().unwrap().len(), 1);
+		assert_eq!(w.swaps().unwrap().as_array().unwrap().len(), 201);
+
+		// Compact with known chain median time.
+		let rep = w.store.compact(&crate::arca::store::CompactOptions {
+			retain_seconds: crate::arca::store::DEFAULT_COMPACT_RETAIN_SECONDS,
+			now_wall,
+			now_chain: Some(now_chain),
+			vacuum: true,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+
+		assert_eq!(rep.deleted.coin, 1, "only unrelated expired spent coin pruned");
+		assert_eq!(rep.deleted.tx, 1, "only unrelated tx pruned");
+		assert_eq!(rep.deleted.swap, 200);
+		assert!(w.store.coin(&child_id).unwrap().is_some());
+		assert!(w.store.coin(&parent_leaf_id).unwrap().is_some(),
+			"spent expired parent coin in active Transfer lineage MUST be preserved");
+		assert!(w.store.tx(&parent_tx).unwrap().is_some(), "parent base tx MUST be preserved");
+		assert!(w.store.coin(&unref_id).unwrap().is_none());
+		assert_eq!(w.store.salt_used(&unref_salt).unwrap().as_deref(), Some(unref_id.as_str()));
+		assert_eq!(w.store.nonces().unwrap().len(), 3, "all nonces preserved");
+		assert_eq!(w.swaps().unwrap().as_array().unwrap().len(), 1);
+
+		// Verify `command::run(..., "compact", ...)` dispatches cleanly without needing witness/recheck.
+		let cmd_out = crate::arca::command::run(&mut w, "compact", &json!({"retain_seconds": 0, "vacuum": false})).unwrap();
+		assert_eq!(cmd_out["result"]["vacuumed"], json!(false));
+		assert_eq!(cmd_out["result"]["preserved"]["nonces"], json!(3));
+
+		drop(w);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

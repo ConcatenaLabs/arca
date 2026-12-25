@@ -474,6 +474,16 @@ enum Cmd {
 	Schedule,
 	/// Re-checks every coin against the chain as it is now.
 	Recheck,
+	/// Prunes terminal historical rows older than the retention window (and
+	/// past chain expiry) and compacts the SQLite store.
+	Compact {
+		/// Retention window in seconds (default: 172800 = 48 hours).
+		#[arg(long)]
+		retain_seconds: Option<u64>,
+		/// Skip SQLite VACUUM after deleting rows.
+		#[arg(long)]
+		no_vacuum: bool,
+	},
 	/// Takes a coin on-chain from its record alone and claims it after its
 	/// exit delay. Run again to go on.
 	Exit {
@@ -1676,7 +1686,7 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 	if !matches!(cli.command, Cmd::Address | Cmd::RestoreTrees { .. } | Cmd::OpenampKey | Cmd::Balance { .. } | Cmd::Coins | Cmd::Record { .. } | Cmd::Refusals | Cmd::Participations
 		| Cmd::Exit { .. } | Cmd::SpeedUp { .. } | Cmd::Schedule | Cmd::Sync { .. } | Cmd::Orders | Cmd::Offboards | Cmd::Order(OrderCmd::Refund { .. }) | Cmd::Claims { .. }
 		| Cmd::Channel(ChannelCmd::List) | Cmd::Channel(ChannelCmd::Exit { .. })
-		| Cmd::Distributions | Cmd::Plans | Cmd::Watchtower(_))
+		| Cmd::Distributions | Cmd::Plans | Cmd::Watchtower(_) | Cmd::Compact { .. })
 	{
 		match w.witness() {
 			Ok(v) if !v["rolled_back"].is_null() => eprintln!("arca: the witness on start: {}", v),
@@ -1688,7 +1698,7 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 	// The re-check runs on every start: a rollback since the last command
 	// un-credits what it took out before anything is spent or shown.
 	let startup = match &cli.command {
-		Cmd::Recheck | Cmd::Sync { .. } | Cmd::HandOverForfeits | Cmd::Schedule | Cmd::Watchtower(_) => None,
+		Cmd::Recheck | Cmd::Sync { .. } | Cmd::HandOverForfeits | Cmd::Schedule | Cmd::Watchtower(_) | Cmd::Compact { .. } => None,
 		_ => match w.recheck() {
 			Ok(v) => Some(v),
 			Err(e) => {
@@ -1846,6 +1856,7 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 		Cmd::HandOverForfeits => w.hand_over_forfeits(),
 		Cmd::Schedule => w.sync_schedule(),
 		Cmd::Recheck => w.recheck(),
+		Cmd::Compact { retain_seconds, no_vacuum } => w.compact(retain_seconds, !no_vacuum),
 		Cmd::Channel(ChannelCmd::List) => w.channels(),
 		Cmd::Channel(ChannelCmd::Open { leaves, capacity, keep, max_fee_ppm }) => w.channel_open(&leaves, capacity, keep, max_fee_ppm),
 		Cmd::Channel(ChannelCmd::Sync { leaf_id: Some(leaf_id) }) => w.channel_sync(&leaf_id),

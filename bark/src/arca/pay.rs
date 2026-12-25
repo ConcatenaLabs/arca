@@ -2686,8 +2686,8 @@ impl Wallet {
 		// spendable coin per owner key.
 		let rest = matches!(&record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
 		self.check_single_use_owner_key(&owner, &nonce, &id, &record, &a.valid).map_err(Error::Refused)?;
-		if let Some(c) = self.store.coin_by_salt(&a.valid.leaf.salt)? {
-			return Err(Error::Refused(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", c.leaf_id)));
+		if let Some(prev_id) = self.store.salt_used(&a.valid.leaf.salt)? {
+			return Err(Error::Refused(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", prev_id)));
 		}
 		// A coin of a supervised asset lands at the wallet's own key, as the
 		// wallet's node says the asset is; a landing elsewhere would put the
@@ -4081,7 +4081,16 @@ impl Wallet {
 	/// open offers among the thousands it made, each of whose rows holds its
 	/// coins' records.
 	pub fn swaps_of(&self, ids: Option<&[String]>) -> Result<Value, Error> {
+		self.swaps_listed(ids, false)
+	}
+
+	/// [`Self::swaps_of`]; with `open` (when `ids` is `None`), reads only
+	/// non-terminal swaps (`state NOT IN ('done', 'cancelled', 'returned')`)
+	/// through the `swap_state` index so hot paths skip completed/cancelled
+	/// history.
+	pub fn swaps_listed(&self, ids: Option<&[String]>, open: bool) -> Result<Value, Error> {
 		let rows = match ids {
+			None if open => self.store.open_swaps()?,
 			None => self.store.swaps()?,
 			Some(ids) => {
 				let mut rows = vec![];
@@ -4105,15 +4114,17 @@ impl Wallet {
 			if role == "maker" && state == "open" {
 				v["offer"] = json!(encode(&self.spelling.offer, &offer));
 			}
-			let accept = self.store.swap(&id)?.and_then(|s| s.2).unwrap_or_default();
-			let (mine, rest): (Vec<Value>, Vec<Value>) = returns.into_iter().partition(|r| {
-				let l = r["leaf_id"].as_str().unwrap_or("-");
-				offer_json.contains(l) || accept.contains(l)
-			});
-			returns = rest;
-			if !mine.is_empty() {
-				v["state"] = json!(if mine.iter().all(|r| r["state"] == "returned") { "returned" } else { "returning" });
-				v["return"] = Self::return_summary(&mine);
+			if !returns.is_empty() {
+				let accept = self.store.swap(&id)?.and_then(|s| s.2).unwrap_or_default();
+				let (mine, rest): (Vec<Value>, Vec<Value>) = returns.into_iter().partition(|r| {
+					let l = r["leaf_id"].as_str().unwrap_or("-");
+					offer_json.contains(l) || accept.contains(l)
+				});
+				returns = rest;
+				if !mine.is_empty() {
+					v["state"] = json!(if mine.iter().all(|r| r["state"] == "returned") { "returned" } else { "returning" });
+					v["return"] = Self::return_summary(&mine);
+				}
 			}
 			out.push(v);
 		}
@@ -4121,6 +4132,9 @@ impl Wallet {
 		// from its mnemonic, or a fill): each shown on its own.
 		if ids.is_none() {
 			for r in returns {
+				if open && r["state"] == "returned" {
+					continue;
+				}
 				let state = r["state"].clone();
 				out.push(json!({"swap": null, "role": null, "state": state, "gives": {"asset": r["asset"], "value": r["value"]}, "gets": null,
 					"return": Self::return_summary(std::slice::from_ref(&r))}));
@@ -4946,7 +4960,7 @@ impl Wallet {
 		let mut out = vec![];
 		for i in accept["inputs"].as_array().into_iter().flatten().skip(n_in) {
 			let l = i["leaf_id"].as_str().unwrap_or("");
-			if self.store.coin(l)?.is_some() {
+			if self.store.coin_state(l)?.is_some() {
 				out.push(l.to_string());
 			}
 		}
@@ -4959,11 +4973,9 @@ impl Wallet {
 	/// as the maker can complete the acceptance while the coin is unspent.
 	pub(crate) fn accepted_swap_coins(&self) -> Result<BTreeMap<String, String>, Error> {
 		let mut out = BTreeMap::new();
-		for (sid, role, _, state) in self.store.swaps()? {
-			if role == "taker" && state == "accepted" {
-				for l in self.acceptance_coins(&sid)? {
-					out.insert(l, sid.clone());
-				}
+		for (sid, _) in self.store.accepted_taker_swaps()? {
+			for l in self.acceptance_coins(&sid)? {
+				out.insert(l, sid.clone());
 			}
 		}
 		Ok(out)

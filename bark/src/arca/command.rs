@@ -28,13 +28,13 @@ use super::{Config, Error, Wallet};
 pub const COMMANDS: &str = "info, address, openamp_key, balance, coins {held?, brief?}, record {leaf_id}, board_quote {asset, amount, fee_asset?}, \
 	board {asset, amount, fee_asset?, shown?}, boards, receive {asset?, amount?, channels?}, forget_request {owner}, send {request, amount?, route?, \
 	asset?, shown?, max_fee?}, send_quote {request, amount?, route?, asset?}, mailbox, restore {at_once?}, restore_from_trees {trees, untagged?}, restore_history {budget_ms?}, quote {leaves?, max_fee_ppm?, piece?, pieces?}, participate {leaves?, not_before?, max_fee_ppm?, piece?, pieces?, shown}, \
-	participations, settle_quote {asset, value, expiry}, sync {catch_up?, deposits?, budget_ms?}, deposits {budget_ms?}, hand_over_forfeits, schedule, recheck, exit_quote {leaf_id, fee_asset?}, exit {leaf_id, fee_asset?, shown?}, speed_up {txid, fee_asset?, rate?, max_fee?}, \
+	participations, settle_quote {asset, value, expiry}, sync {catch_up?, deposits?, budget_ms?}, deposits {budget_ms?}, hand_over_forfeits, schedule, recheck, compact {retain_seconds?, vacuum?}, exit_quote {leaf_id, fee_asset?}, exit {leaf_id, fee_asset?, shown?}, speed_up {txid, fee_asset?, rate?, max_fee?}, \
 	refresh_received {max_fee_ppm?, leaves?}, refresh_needed {idle_seconds?}, withdraw_participation {participation}, refusals, \
 	take_quote {order, amount?, max_fee_ppm?}, take {order, amount?, max_fee_ppm?, shown?}, order_quote {sell, amount, want, rate_num, \
 	rate_den, min_lot?, expiry, maker_prog?, max_fee_ppm?}, order_place {sell, amount, want, rate_num, rate_den, min_lot?, expiry, \
 	maker_prog?, max_fee_ppm?, shown?}, orders, order_refund {order, fee_asset?}, order_fill_quote and order_fill (take_quote and take, \
 	by the name an order's side goes by), swap_offer {give_asset, give, want_asset, want, leaves?}, swap_read {offer, accept_near_deadline?}, \
-	swap_accept {offer, accept_near_deadline?, shown?}, swap_complete {accept, accept_near_deadline?}, swap_cancel {swap}, swaps {swaps?}, btc_swap_offer {gives, asset, atoms, sats, lapse_seconds?, bitcoin}, btc_swap_read {offer, \
+	swap_accept {offer, accept_near_deadline?, shown?}, swap_complete {accept, accept_near_deadline?}, swap_cancel {swap}, swaps {swaps?, open?}, btc_swap_offer {gives, asset, atoms, sats, lapse_seconds?, bitcoin}, btc_swap_read {offer, \
 	bitcoin}, btc_swap_take {offer, bitcoin}, btc_swap_complete {take, bitcoin}, btc_swap_follow {swap?, bitcoin}, btc_swap_bitcoin \
 	{swap, result}, btc_swaps, btc_swap_cancel {swap}, lightning_pay_quote {invoice, asset?, max_fee_ppm?, timeout?, leaves?}, lightning_pay {invoice, \
 	asset?, max_fee_ppm?, timeout?, shown?, leaves?}, lightning_payments, lightning_receive_quote {asset, amount, max_fee_ppm?}, lightning_receive \
@@ -287,7 +287,7 @@ fn start(w: &mut Wallet, command: &str, coins_only: bool) -> Value {
 	// as its pass starts and before each step and signature after
 	// ([`Wallet::sync_sliced`]).
 	let local = matches!(command, "address" | "openamp_key" | "balance" | "coins" | "record" | "refusals" | "participations" | "exit" | "exit_quote" | "speed_up" | "schedule"
-		| "hand_over_forfeits" | "sync" | "deposits"
+		| "hand_over_forfeits" | "sync" | "deposits" | "compact"
 		| "orders" | "order_refund" | "swaps" | "plans" | "lightning_payments" | "lightning_receives" | "offboards");
 	// A command that reads only, of the operator or an offer, skips the
 	// witness: it guards the coins the wallet takes and the spends it signs
@@ -302,7 +302,7 @@ fn start(w: &mut Wallet, command: &str, coins_only: bool) -> Value {
 				no coin and signs no spend through the operator until a witness succeeds", e)}}),
 		};
 	}
-	if !matches!(command, "recheck" | "sync" | "schedule" | "hand_over_forfeits" | "deposits") {
+	if !matches!(command, "recheck" | "sync" | "schedule" | "hand_over_forfeits" | "deposits" | "compact") {
 		// Every coin's bases once a tip; the lineage watch, which a spend in
 		// the mempool calls for, before every command.
 		if let Ok(Some(tip)) = w.tip_rechecked() {
@@ -462,6 +462,7 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		"hand_over_forfeits" => w.hand_over_forfeits(),
 		"schedule" => w.sync_schedule(),
 		"recheck" => w.recheck(),
+		"compact" => w.compact(opt_u64(&a["retain_seconds"], "the retention window")?, a["vacuum"].as_bool().unwrap_or(true)),
 		"exit" => {
 			// With `shown`, the path is broadcast only on the fees the program
 			// showed (an `exit_quote`'s `unroll`).
@@ -597,7 +598,7 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		"swap_cancel" => w.swap_cancel(req_str(&a["swap"], "the swap")?),
 		"swaps" => {
 			let ids: Option<Vec<String>> = a["swaps"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(String::from)).collect());
-			w.swaps_of(ids.as_deref())
+			w.swaps_listed(ids.as_deref(), a["open"].as_bool() == Some(true))
 		},
 		"order_refund" => w.order_refund(req_str(&a["order"], "the order")?, opt_asset(&a["fee_asset"])?),
 		// A swap of BTC in a Bitcoin ark for an asset here (`super::btc_swap`):
