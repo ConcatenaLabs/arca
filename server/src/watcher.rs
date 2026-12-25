@@ -547,50 +547,50 @@ impl Watcher {
 	/// and the rest, which have none.
 	pub async fn pass(&self) -> Result<(), WatcherError> {
 		let mut laps = crate::rounds::Laps::start_in("watcher", "pass");
-		self.answer_stale_channel_states().await?;
+		Box::pin(self.answer_stale_channel_states()).await?;
 		laps.lap("channels");
 		let _one = self.running.lock().await;
 		laps.lap("wait");
 		self.store.keep_open(&crate::store::open::WATCHER_PASSES).await?;
 		laps.lap("open items");
 		let now = self.now().await?;
-		self.answer_stale_exits().await?;
+		Box::pin(self.answer_stale_exits()).await?;
 		laps.lap("stale exits");
-		self.claim_paid_htlcs().await?;
-		self.refund_unclaimed_receives(now).await?;
+		Box::pin(self.claim_paid_htlcs()).await?;
+		Box::pin(self.refund_unclaimed_receives(now)).await?;
 		laps.lap("htlcs");
-		self.claim_forfeits().await?;
+		Box::pin(self.claim_forfeits()).await?;
 		laps.lap("claims");
-		self.recover_boards(now).await?;
+		Box::pin(self.recover_boards(now)).await?;
 		laps.lap("boards");
-		self.recover_board_transfers(now).await?;
+		Box::pin(self.recover_board_transfers(now)).await?;
 		laps.lap("board transfers");
-		self.answer_stale_exits().await?;
+		Box::pin(self.answer_stale_exits()).await?;
 		laps.lap("stale exits again");
-		self.offboards().await?;
+		Box::pin(self.offboards()).await?;
 		laps.lap("offboards");
-		self.land_orders(now).await?;
+		Box::pin(self.land_orders(now)).await?;
 		laps.lap("orders");
-		self.lapses(now).await?;
+		Box::pin(self.lapses(now)).await?;
 		laps.lap("lapses");
 		let mut reads = self.reads.lock().await;
 		let (set, next) = self.batches_to_read(&reads, now).await?;
 		let batches = self.batch_rows(&set).await?;
 		*self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = set.iter().copied().collect();
 		laps.lap(format!("{} batch(es) to read", batches.len()));
-		let mut active = self.expiries(now, &batches).await?;
+		let mut active = Box::pin(self.expiries(now, &batches)).await?;
 		laps.lap("expiries");
-		active.extend(self.reclaims(now, &batches).await?);
+		active.extend(Box::pin(self.reclaims(now, &batches)).await?);
 		laps.lap("reclaims");
-		active.extend(self.collections(now, &batches).await?);
+		active.extend(Box::pin(self.collections(now, &batches)).await?);
 		laps.lap("collections");
 		let retry_batches: Vec<(i64, u32)> = active.iter().copied().collect();
 		self.store.replace_touches(next, &retry_batches).await?;
 		self.store.set_watch_cursor("due_mtp", now.to_consensus_u32() as i64).await?;
 		*reads = PassReads { from_xid: next, active };
 		drop(reads);
-		self.returns().await?;
-		self.owed().await?;
+		Box::pin(self.returns()).await?;
+		Box::pin(self.owed()).await?;
 		laps.lap("returns and owed");
 		self.status.lock().unwrap_or_else(|e| e.into_inner()).last_pass_at =
 			std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
@@ -602,9 +602,9 @@ impl Watcher {
 	/// The urgent part of a pass alone: the stale exits, and the claims.
 	pub async fn urgent(&self) -> Result<(), WatcherError> {
 		let _one = self.running.lock().await;
-		self.answer_stale_exits().await?;
-		self.claim_paid_htlcs().await?;
-		self.claim_forfeits().await
+		Box::pin(self.answer_stale_exits()).await?;
+		Box::pin(self.claim_paid_htlcs()).await?;
+		Box::pin(self.claim_forfeits()).await
 	}
 
 	/// The unlock lane: unlocks the offboard outputs of the participations
@@ -1316,8 +1316,8 @@ impl Watcher {
 				continue;
 			}
 			let r = match kind {
-				ScriptKind::Leaf => self.answer_leaf(&leaf_id, op).await,
-				ScriptKind::Checkpoint => self.publish_reassignment(&leaf_id).await,
+				ScriptKind::Leaf => Box::pin(self.answer_leaf(&leaf_id, op)).await,
+				ScriptKind::Checkpoint => Box::pin(self.publish_reassignment(&leaf_id)).await,
 				ScriptKind::Board | ScriptKind::Connector => Ok(()),
 			};
 			Self::item(&format!("the {:?} of coin {} at {}", kind, hex(&leaf_id), op), r)?;
@@ -2670,7 +2670,7 @@ impl Watcher {
 		todo.extend(self.batch_rows(&swept).await?);
 		for (round, b) in todo.iter().filter(|(r, _)| matches!(r.state, RoundState::Final | RoundState::Broadcast)) {
 			let what = format!("the expiry of the batch at output {} of round {}", b.vout, round.round_id);
-			if self.acted(what, async { self.expire(round, b, now).await.map(|()| Step::Done) }).await? {
+			if Box::pin(self.acted(what, async { Box::pin(self.expire(round, b, now)).await.map(|()| Step::Done) })).await? {
 				active.insert((round.round_id, b.vout));
 			}
 		}
@@ -3230,7 +3230,7 @@ impl Watcher {
 					continue;
 				};
 				let what = format!("the collection of the batch at output {} of round {}", b.vout, round.round_id);
-				if self.acted(what, self.collect_batch(round, b, owed_only, now)).await? {
+				if Box::pin(self.acted(what, Box::pin(self.collect_batch(round, b, owed_only, now)))).await? {
 					active.insert((round.round_id, b.vout));
 				}
 			}
@@ -3384,9 +3384,9 @@ impl Watcher {
 				// A slot of an accumulator batch goes out by the operator's own
 				// exit authorisation, whatever the held one says.
 				if let ValidOrigin::Accumulator { valid, preimage, .. } = &coin.origin {
-					return self.bring_accumulator_leaf(&coin, valid, preimage, None, now).await.map(|()| Collected::Brought);
+					return Box::pin(self.bring_accumulator_leaf(&coin, valid, preimage, None, now)).await.map(|()| Collected::Brought);
 				}
-				self.bring_on_chain(&coin, now).await.map(|()| Collected::Brought)
+				Box::pin(self.bring_on_chain(&coin, now)).await.map(|()| Collected::Brought)
 			}.await;
 			match Self::item(&format!("the collection of coin {} of the batch at output {} of round {}", hex(&leaf), b.vout, round.round_id),
 				r)?
