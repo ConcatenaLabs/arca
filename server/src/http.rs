@@ -1210,7 +1210,7 @@ async fn info(State(app): State<Arc<App>>) -> Json<api::Info> {
 		// before order-3 is still filled.
 		// landing-1 is left out once the operator makes landing-2 only.
 		templates: api::TemplatesInfo { version: 1, list: arca_covenant::Template::ALL.iter()
-			.filter(|t| **t != arca_covenant::Template::Order2)
+			.filter(|t| !matches!(**t, arca_covenant::Template::Order2 | arca_covenant::Template::Htlc3 | arca_covenant::Template::Htlc4))
 			.filter(|t| **t != arca_covenant::Template::Landing1 || !p.landing_2_only)
 			.filter(|t| **t != arca_covenant::Template::Channel1
 				|| p.assets.all().iter().any(|(a, _)| p.channel_capacity(a).is_ok_and(|c| c > 0)))
@@ -1417,7 +1417,7 @@ fn transfer_request(inputs: &[api::TransferInput], outs: &[api::TransferOutput])
 		outputs.push(OutputRequest {
 			asset: asset(&o.asset)?,
 			value: amount(&o.value)?,
-			leaf: NewLeaf { lock,
+			leaf: NewLeaf { lock_landing: None, lock,
 				owner: key(&o.owner)?,
 				owner_nonce: unhex32(&o.owner_nonce).map_err(Refusal::malformed)?,
 				creator_nonce: unhex32(&o.creator_nonce).map_err(Refusal::malformed)?,

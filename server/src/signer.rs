@@ -735,6 +735,9 @@ impl Reclaiming<'_> {
 				let coin = coin.as_deref().ok_or_else(|| format!("the release by {} names no coin: a holder that is no slot's own owner \
 					releases with its coin's record", hex(&key.serialize())))?;
 				let record = CoinRecord::from_bytes(&unhex(coin)?).map_err(|e| format!("a releasing coin's record: {}", e))?;
+				if record.has_htlc_3_or_4() {
+					return Err("htlc-3 and htlc-4 are not enabled in this signer build".into());
+				}
 				let valid = record.resolve(self.bases, &lineage_policy(self.operator, self.chain, &record)?)
 					.map_err(|e| format!("the record of the coin of {} does not check: {}", hex(&key.serialize()), e))?;
 				if valid.leaf.owner != key || valid.leaf.operator != self.operator || valid.leaf.chain != self.chain {
@@ -826,6 +829,9 @@ pub fn check_reclaim(operator: &XOnlyPublicKey, chain: arca_covenant::Chain, pre
 	let mut out = vec![];
 	for (i, slot) in slots.iter().enumerate() {
 		let record = LeafRecord::from_bytes(&unhex(&slot.record)?).map_err(|e| format!("slot {}'s record: {}", i, e))?;
+		if matches!(record.template, arca_covenant::Template::Htlc3 | arca_covenant::Template::Htlc4) {
+			return Err(format!("slot {}'s record uses {}, which is not enabled in this signer build", i, record.template));
+		}
 		if record.chain != chain || record.schedule.operator != *operator {
 			return Err(format!("slot {}'s record is of another chain or another operator", i));
 		}
@@ -889,6 +895,9 @@ pub fn check_accumulator_release(chain: arca_covenant::Chain, state: &arca_coven
 	let mut out = Vec::with_capacity(slots.len());
 	for s in slots {
 		let record = arca_covenant::AccumulatorRecord::from_bytes(&unhex(&s.record)?).map_err(|e| format!("a slot's record: {}", e))?;
+		if matches!(record.template, arca_covenant::Template::Htlc3 | arca_covenant::Template::Htlc4) {
+			return Err(format!("slot {}'s record uses {}, which is not enabled in this signer build", record.slot, record.template));
+		}
 		if record.chain != chain || record.operator() != state.operator {
 			return Err(format!("slot {}'s record is of another chain or another operator", record.slot));
 		}
@@ -3782,5 +3791,111 @@ mod tests {
 		assert!(r.channel_state_admissible(&open, 4, &[4; 32]).unwrap_err().starts_with(RECORD_BEHIND));
 		assert!(r.channel_note_admissible(&open, 4, &[4; 32]).unwrap_err().starts_with(RECORD_BEHIND));
 		let _ = std::fs::remove_dir_all(path.parent().unwrap());
+	}
+
+	#[test]
+	fn signer_refuses_htlc3_and_htlc4_records_while_disabled() {
+		use elements::hashes::Hash as _;
+		use arca_covenant::accumulator::{AccumulatorPolicy, AccumulatorRecord, Bitmap, DEPTH};
+		use arca_covenant::record::{LeafRecord, LowestLevel};
+		use arca_covenant::transfer::{Transfer, TransferInput};
+		use arca_covenant::{
+			BoardRecord, Chain, ClockSchedule, CoinRecord, ExplicitOutput, HtlcDirection, HtlcTerms, Landing,
+			LockLanding, LockTerms, MedianTime, NewLeaf, RelativeTime, Template,
+		};
+		let secp = elements::secp256k1_zkp::Secp256k1::new();
+		let kp = |b: u8| elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
+		let op = kp(1);
+		let owner = kp(2);
+		let chain = Chain::new(elements::BlockHash::all_zeros());
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let token = AssetId::from_slice(&[8; 32]).unwrap();
+		let delay = RelativeTime::from_units(10).unwrap();
+		let op_delay = RelativeTime::from_units(2).unwrap();
+		let timeout = MedianTime::from_consensus(2_000_000_000).unwrap();
+		let schedule = ClockSchedule::new(token, op, delay, vec![timeout]).unwrap();
+		let htlc = HtlcTerms { direction: HtlcDirection::Send, payment_hash: [3; 32], timeout, operator_delay: op_delay };
+		let landing = Landing { program: [4; 20], allowance: 1_000, own_index: true };
+
+		// 1. check_reclaim refuses a direct htlc-3 LeafRecord.
+		let leaf_rec = LeafRecord {
+			template: Template::Htlc3, owner, owner_nonce: [5; 32], operator_nonce: [6; 32], exit_delay: delay,
+			htlc: Some(htlc), order: None, landing: Some(landing), channel: None, claim: None,
+			asset, value: 100_000, unlock_hash: [7; 32], entry_reserve: 1_000, chain, schedule: schedule.clone(),
+			burn: false, delegated: true, upper: vec![],
+			lowest: LowestLevel { index: 0, reserve: 1_000, siblings: vec![], owners: vec![] },
+		};
+		let reclaim_leaf = leaf_rec.branch().unwrap().nodes.last().unwrap().reclaim.as_ref().unwrap().script.clone();
+		let slot = WireReclaimSlot {
+			record: hex(&leaf_rec.to_bytes().unwrap()),
+			consent: WireConsent::Release {
+				key: hex(&owner.serialize()), signature: hex(&[1; 64]), connector: token.to_string(), coin: None,
+			},
+		};
+		let err = check_reclaim(&op, chain, &[], &reclaim_leaf, &[slot], &[]).unwrap_err();
+		assert!(err.contains("htlc-3") && err.contains("not enabled"), "{}", err);
+
+		// 2. check_accumulator_release refuses a direct htlc-3 AccumulatorRecord.
+		let acc_rec = AccumulatorRecord {
+			template: Template::Htlc3, owner, owner_nonce: [5; 32], operator_nonce: [6; 32], exit_delay: delay,
+			htlc: Some(htlc), order: None, landing: Some(landing), asset, value: 100_000,
+			unlock_hash: [7; 32], entry_reserve: 1_000, chain, schedule: ClockSchedule::never(op),
+			burn: false, slot: 0, exit_reserve: 1_000, path: vec![([0; 32], 0); DEPTH],
+		};
+		let state = AccumulatorPolicy { root: [9; 32], operator: op, bitmap: Bitmap::from_bytes(&[0; 128]).unwrap(), sweep: None };
+		let prevout = ExplicitOutput::new(asset, 200_000, state.script_pubkey()).txout();
+		let dummy_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let acc_slot = WireReleasedSlot {
+			record: hex(&acc_rec.to_bytes().unwrap()),
+			connector: token.to_string(),
+			signature: hex(&[1; 64]),
+		};
+		let err = check_accumulator_release(chain, &state, &dummy_tx, &[prevout], 0, &[acc_slot]).unwrap_err();
+		assert!(err.contains("htlc-3") && err.contains("not enabled"), "{}", err);
+
+		// 3. Delegated release in check_reclaim refuses a CoinRecord carrying htlc-4.
+		let plain_rec = LeafRecord {
+			template: Template::Vtxo1, owner, owner_nonce: [5; 32], operator_nonce: [6; 32], exit_delay: delay,
+			htlc: None, order: None, landing: None, channel: None, claim: None,
+			asset, value: 100_000, unlock_hash: [7; 32], entry_reserve: 1_000, chain, schedule,
+			burn: false, delegated: true, upper: vec![],
+			lowest: LowestLevel { index: 0, reserve: 1_000, siblings: vec![], owners: vec![] },
+		};
+		let plain_reclaim_d = plain_rec.branch().unwrap().nodes.last().unwrap().reclaim.as_ref().unwrap().delegated.clone().unwrap();
+		let dummy_sig = elements::secp256k1_zkp::schnorr::Signature::from_slice(&[1; 64]).unwrap();
+		let dummy_pair = arca_covenant::spend::Pair { operator: dummy_sig, owner: dummy_sig };
+		let board = CoinRecord::Board(BoardRecord {
+			template: Template::Board1, owner, owner_nonce: [1; 32], operator_nonce: [2; 32],
+			exit_delay: delay, asset, value: 100_000, chain, operator: op, landing: None,
+		});
+		let htlc4 = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: board, checkpoint_value: 99_000, checkpoint: dummy_pair, reassignment: dummy_pair,
+				exit: false, lock: None,
+			}],
+			outputs: vec![ExplicitOutput::new(asset, 98_000, elements::Script::new())],
+			index: 0,
+			leaf: NewLeaf {
+				owner: kp(3), owner_nonce: [10; 32], creator_nonce: [11; 32], exit_delay: delay,
+				htlc: None, landing: None, v2: false,
+				lock: Some(LockTerms { payment_hash: [12; 32], timeout, refunder: kp(4), refund_delay: RelativeTime::from_units(20).unwrap() }),
+				lock_landing: Some(LockLanding { payee_program: [13; 20], payer_program: [14; 20], asset, min_value: 97_000 }),
+			},
+		}));
+		let del_slot = WireReclaimSlot {
+			record: hex(&plain_rec.to_bytes().unwrap()),
+			consent: WireConsent::Delegation {
+				key: hex(&owner.serialize()),
+				signature: hex(&[1; 64]),
+				to: vec![WireConsent::Release {
+					key: hex(&kp(3).serialize()),
+					signature: hex(&[1; 64]),
+					connector: token.to_string(),
+					coin: Some(hex(&htlc4.to_bytes().unwrap())),
+				}],
+			},
+		};
+		let err = check_reclaim(&op, chain, &[], &plain_reclaim_d, &[del_slot], &[]).unwrap_err();
+		assert!(err.contains("htlc-3 and htlc-4") && err.contains("not enabled"), "{}", err);
 	}
 }

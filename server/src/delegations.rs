@@ -1030,7 +1030,7 @@ mod tests {
 				}],
 				outputs: vec![out],
 				index: 0,
-				leaf: arca_covenant::NewLeaf {
+				leaf: arca_covenant::NewLeaf { lock_landing: None,
 					owner: key,
 					owner_nonce: [7; 32],
 					creator_nonce: [8; 32],

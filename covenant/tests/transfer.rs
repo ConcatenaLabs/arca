@@ -350,7 +350,12 @@ fn a_checkpoint_over_a_coins_terms_is_checked_as_its_record_checks_it() {
 	let bogus = Some(LockSpend::Claim { preimage: label32("not the preimage") });
 	assert!(!lt.checks_checkpoint(bogus, false, cv, &cpair), "a preimage that does not open the hash");
 	assert!(!lt.checks_checkpoint(None, false, cv, &cpair), "a lock with no path named");
-	assert!(!lt.checks_checkpoint(claim, true, cv, &pair_over(&lt, &q.key, claim, true, cv)), "an exit a lock does not allow");
+	assert_eq!(lt.checkpoint_message(claim, true, cv).unwrap_err(), arca_covenant::SpendError::CheckpointExit);
+	let disallowed_exit_out = ExplicitOutput::new(lt.asset, cv, lt.checkpoint_spent(claim, true, cv).script_pubkey());
+	let disallowed_exit_d = arca_covenant::LockSpender { policy: lt.leaf.lock_policy().unwrap(), spend: claim.unwrap() }
+		.message(lt.asset, lt.value, &[disallowed_exit_out]).unwrap().digest;
+	let disallowed_exit_pair = arca_covenant::spend::Pair { operator: sig(s, &disallowed_exit_d), owner: sig(&q.key, &disallowed_exit_d) };
+	assert!(!lt.checks_checkpoint(claim, true, cv, &disallowed_exit_pair), "an exit a lock does not allow");
 	// The refund is the payer's: a pair of the payee's does not check, the
 	// payer's does (its timeout is the record's to check, at a time).
 	assert!(!lt.checks_checkpoint(refund, false, cv, &pair_over(&lt, &q.key, refund, false, cv)));
@@ -707,7 +712,7 @@ fn an_htlc_1_coin_paid_out_and_returned() {
 		operator_delay: RelativeTime::from_units(delay.units() / 3).unwrap(),
 	};
 	let htlc_key = keypair("htlc payer key");
-	let htlc = NewLeaf { lock: None,
+	let htlc = NewLeaf { lock_landing: None, lock: None,
 		owner: xonly(&htlc_key), owner_nonce: label32("htlc owner nonce"), creator_nonce: label32("htlc creator nonce"),
 		exit_delay: delay, htlc: Some(terms),
 		landing: None, v2: false,

@@ -78,7 +78,7 @@ use crate::channel::{ChannelPolicy, ChannelTerms};
 use crate::claim::LapseTerms;
 use crate::collab::Collab2;
 use crate::htlc::{HtlcPath, HtlcTerms};
-use crate::lock::{LockPolicy, LockTerms};
+use crate::lock::{LockLanding, LockPolicy, LockTerms};
 use crate::landing::LandingTerms;
 use crate::message::{rebind_message, Chain, CsfsMessage};
 use crate::script::{BuilderExt, ExplicitOutput};
@@ -201,9 +201,13 @@ pub struct LeafPolicy {
 	/// `claim-1`'s lapse: after the distribution's deadline, the leaf pays its
 	/// return script ([`crate::claim`]); `None` otherwise.
 	pub claim: Option<LapseTerms>,
-	/// `htlc-2`'s terms: the leaf is a hash-lock between two holders, the
-	/// owner the payee ([`crate::lock`]); `None` otherwise.
+	/// `htlc-2` or `htlc-4`'s terms: the leaf is a hash-lock between two
+	/// holders, the owner the payee ([`crate::lock`]); `None` otherwise.
 	pub lock: Option<LockTerms>,
+	/// `htlc-4`'s landing parameters (payee `P_Q` and payer `P_P` programs,
+	/// asset and minimum value), present only alongside `lock`; `None` for
+	/// every other template.
+	pub lock_landing: Option<LockLanding>,
 }
 
 impl LeafPolicy {
@@ -272,16 +276,34 @@ impl LeafPolicy {
 		self.lapse_script().map(|l| self.taproot().witness(&l, vec![]))
 	}
 
-	/// The claim of an `htlc-1` leaf.
+	/// The claim of an `htlc-1` or `htlc-3` leaf.
 	pub fn claim_script(&self) -> Result<Script, Error> {
 		let t = self.htlc.ok_or(Error::NotAnHtlc("claim"))?;
-		Ok(t.claim_script(&self.owner, &self.operator, self.exit_delay))
+		Ok(match &self.landing {
+			Some(l) => t.claim_landing_script(&self.owner, &self.operator, self.exit_delay, l),
+			None => t.claim_script(&self.owner, &self.operator, self.exit_delay),
+		})
 	}
 
-	/// The refund of an `htlc-1` leaf.
+	/// The refund of an `htlc-1` or `htlc-3` leaf.
 	pub fn refund_script(&self) -> Result<Script, Error> {
 		let t = self.htlc.ok_or(Error::NotAnHtlc("refund"))?;
-		Ok(t.refund_script(&self.owner, &self.operator, self.exit_delay))
+		Ok(match &self.landing {
+			Some(l) => t.refund_landing_script(&self.owner, &self.operator, self.exit_delay, l),
+			None => t.refund_script(&self.owner, &self.operator, self.exit_delay),
+		})
+	}
+
+	/// The owner's landing terms for any landing-enforcing leaf (`landing-1`,
+	/// `landing-2`, `htlc-3`, or `htlc-4`'s payee `P_Q`).
+	pub fn owner_landing(&self) -> Option<LandingTerms> {
+		self.landing.or_else(|| self.lock_landing.map(|l| l.payee_landing()))
+	}
+
+	/// The payer's (refunder's) landing terms for an `htlc-4` leaf (`P_P`);
+	/// `None` for any other template.
+	pub fn refund_landing(&self) -> Option<LandingTerms> {
+		self.lock_landing.map(|l| l.payer_landing())
 	}
 
 	/// The script of an `htlc-1` path.
@@ -323,19 +345,20 @@ impl LeafPolicy {
 		}
 		match self.htlc {
 			None => TapOutput::new(vec![(1, self.collab_script()), (1, self.exit_script())]),
-			Some(t) => TapOutput::new(vec![
+			Some(_) => TapOutput::new(vec![
 				(1, self.collab_script()),
-				(2, t.claim_script(&self.owner, &self.operator, self.exit_delay)),
-				(2, t.refund_script(&self.owner, &self.operator, self.exit_delay)),
+				(2, self.claim_script().expect("htlc is set")),
+				(2, self.refund_script().expect("htlc is set")),
 			]),
 		}
 	}
 
-	/// The template it follows: `vtxo-1`, `vtxo-2`, `htlc-1`, `order-3` (or
-	/// `order-2`), `landing-1`, `landing-2`, `channel-1`, `claim-1` or `vest-1`.
+	/// The template it follows: `vtxo-1`, `vtxo-2`, `htlc-1`, `htlc-2`,
+	/// `htlc-3`, `htlc-4`, `order-3` (or `order-2`), `landing-1`, `landing-2`,
+	/// `channel-1`, `claim-1` or `vest-1`.
 	pub fn template(&self) -> crate::Template {
 		if self.lock.is_some() {
-			crate::Template::Htlc2
+			if self.lock_landing.is_some() { crate::Template::Htlc4 } else { crate::Template::Htlc2 }
 		} else if self.vest().is_some() {
 			crate::Template::Vest1
 		} else if self.claim.is_some() {
@@ -346,10 +369,10 @@ impl LeafPolicy {
 			crate::Template::Vtxo2
 		} else if let Some(o) = &self.order {
 			o.template()
+		} else if self.htlc.is_some() {
+			if self.landing.is_some() { crate::Template::Htlc3 } else { crate::Template::Htlc1 }
 		} else if let Some(l) = &self.landing {
 			if l.own_index { crate::Template::Landing2 } else { crate::Template::Landing1 }
-		} else if self.htlc.is_some() {
-			crate::Template::Htlc1
 		} else {
 			crate::Template::Vtxo1
 		}
@@ -362,10 +385,12 @@ impl LeafPolicy {
 		})
 	}
 
-	/// The hash-lock an `htlc-2` leaf is; `None` for any other template.
+	/// The hash-lock an `htlc-2` or `htlc-4` leaf is; `None` for any other
+	/// template.
 	pub fn lock_policy(&self) -> Option<LockPolicy> {
 		self.lock.map(|terms| LockPolicy {
 			owner: self.owner, operator: self.operator, salt: self.salt, chain: self.chain, exit_delay: self.exit_delay, terms,
+			landing: self.lock_landing,
 		})
 	}
 
@@ -388,6 +413,9 @@ impl LeafPolicy {
 	/// For a `vtxo-2` leaf it is the spend of the coin alone, at input 0 and
 	/// the only input named ([`crate::Rebindable::message_in`] names more).
 	pub fn collab_message(&self, asset_in: AssetId, value_in: u64, outputs: &[ExplicitOutput]) -> Result<CsfsMessage, Error> {
+		if self.lock.is_some() {
+			return Err(Error::LockSpend);
+		}
 		if self.v2 {
 			let coin = ExplicitOutput::new(asset_in, value_in, self.script_pubkey()).txout();
 			let outs: Vec<elements::TxOut> = outputs.iter().map(|o| o.txout()).collect();

@@ -80,7 +80,7 @@ use elements::script::Builder;
 use elements::secp256k1_zkp::XOnlyPublicKey;
 use elements::{AssetId, Script};
 
-use crate::script::{asset_bytes, BuilderExt, ExplicitOutput};
+use crate::script::{asset_bytes, witness_program, BuilderExt, ExplicitOutput};
 use crate::time::RelativeTime;
 
 /// The length of a landing program: `hash160` of a compressed key.
@@ -99,6 +99,8 @@ pub enum LandingError {
 	Output { min: u64 },
 	#[error("output {output} of a transaction moving a supervised asset is blinded: consensus keeps every output of one explicit")]
 	Blinded { output: usize },
+	#[error("a landing value of {0} is out of range")]
+	Value(u64),
 }
 
 /// A landing leaf's landing, as its record keeps it.
@@ -122,6 +124,9 @@ impl Landing {
 
 	/// The terms a leaf of `value` of `asset` lands by.
 	pub fn terms(&self, asset: AssetId, value: u64) -> Result<LandingTerms, LandingError> {
+		if value == 0 || value > crate::record::MAX_VALUE {
+			return Err(LandingError::Value(value));
+		}
 		if self.allowance >= value {
 			return Err(LandingError::Allowance { allowance: self.allowance, value });
 		}
@@ -138,6 +143,44 @@ impl Landing {
 /// `OP_0 <program>`.
 pub fn landing_script_pubkey(program: &[u8; PROGRAM_BYTES]) -> Script {
 	Builder::new().push_int(0).push_slice(program).into_script()
+}
+
+/// Whether `spk` is a witness version 0, 20-byte program (`P2WPKH`): a
+/// single-owner output where consensus freezes and pauses bind.
+pub fn is_p2wpkh(spk: &Script) -> bool {
+	matches!(witness_program(spk), Some((0, prog)) if prog.len() == PROGRAM_BYTES)
+}
+
+/// Appends the own-index landing check (79 bytes) to `b`: requires the
+/// output at `OP_PUSHCURRENTINPUTINDEX` to be `P2WPKH(program)` (witness
+/// version 0, exact 20-byte `program`), explicitly in `asset`, holding at
+/// least `min_value`. Leaves the stack unchanged. Callers must ensure
+/// `min_value <= crate::record::MAX_VALUE` so `OP_GREATERTHANOREQUAL64`
+/// compares non-negative signed 64-bit values.
+pub fn push_landing_check(b: Builder, program: &[u8; PROGRAM_BYTES], asset: AssetId, min_value: u64) -> Builder {
+	b.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTSCRIPTPUBKEY]).push_int(0).push_opcode(OP_EQUALVERIFY)
+		.push_slice(program).push_opcode(OP_EQUALVERIFY)
+		.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTASSET]).push_int(1).push_opcode(OP_EQUALVERIFY)
+		.push_slice(&asset_bytes(asset)).push_opcode(OP_EQUALVERIFY)
+		.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTVALUE]).push_int(1).push_opcode(OP_EQUALVERIFY)
+		.push_slice(&min_value.to_le_bytes()).push_opcode(OP_GREATERTHANOREQUAL64).push_opcode(OP_VERIFY)
+}
+
+/// Appends the own-index P2WPKH landing check (62 bytes) to `b`: requires the
+/// output at `OP_PUSHCURRENTINPUTINDEX` to be any 20-byte witness version 0
+/// program (`P2WPKH`, never a 32-byte `P2WSH` or taproot script), explicitly
+/// in `asset`, holding at least `min_value`. Used on the operator's
+/// unilateral branches in `htlc-3` so it lands into a fresh single-owner
+/// output where freezes and pauses bind. Leaves the stack unchanged. Callers
+/// must ensure `min_value <= crate::record::MAX_VALUE` so
+/// `OP_GREATERTHANOREQUAL64` compares non-negative signed 64-bit values.
+pub fn push_p2wpkh_landing_check(b: Builder, asset: AssetId, min_value: u64) -> Builder {
+	b.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTSCRIPTPUBKEY]).push_int(0).push_opcode(OP_EQUALVERIFY)
+		.push_opcode(OP_SIZE).push_int(PROGRAM_BYTES as i64).ops(&[OP_EQUALVERIFY, OP_DROP])
+		.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTASSET]).push_int(1).push_opcode(OP_EQUALVERIFY)
+		.push_slice(&asset_bytes(asset)).push_opcode(OP_EQUALVERIFY)
+		.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTVALUE]).push_int(1).push_opcode(OP_EQUALVERIFY)
+		.push_slice(&min_value.to_le_bytes()).push_opcode(OP_GREATERTHANOREQUAL64).push_opcode(OP_VERIFY)
 }
 
 /// What a landing script checks: where its output pays, in what, and at
@@ -162,6 +205,9 @@ impl LandingTerms {
 	pub fn landing(&self, asset: AssetId, value: u64) -> Result<Landing, LandingError> {
 		if asset != self.asset {
 			return Err(LandingError::Asset { terms: self.asset, leaf: asset });
+		}
+		if value == 0 || value > crate::record::MAX_VALUE {
+			return Err(LandingError::Value(value));
 		}
 		if self.min_value > value || self.min_value == 0 {
 			return Err(LandingError::Minimum { min: self.min_value, value });
@@ -200,13 +246,8 @@ impl LandingTerms {
 	/// key, where the issuer's freeze binds. The same 119 bytes with a
 	/// 512-second delay.
 	pub fn script_at_own_index(&self, owner: &XOnlyPublicKey, delay: RelativeTime) -> Script {
-		Builder::new().push_int(delay.to_sequence() as i64).ops(&[OP_CSV, OP_DROP])
-			.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTSCRIPTPUBKEY]).push_int(0).push_opcode(OP_EQUALVERIFY)
-			.push_slice(&self.program).push_opcode(OP_EQUALVERIFY)
-			.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTASSET]).push_int(1).push_opcode(OP_EQUALVERIFY)
-			.push_slice(&asset_bytes(self.asset)).push_opcode(OP_EQUALVERIFY)
-			.ops(&[OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTVALUE]).push_int(1).push_opcode(OP_EQUALVERIFY)
-			.push_slice(&self.min_value.to_le_bytes()).push_opcode(OP_GREATERTHANOREQUAL64).push_opcode(OP_VERIFY)
+		let b = Builder::new().push_int(delay.to_sequence() as i64).ops(&[OP_CSV, OP_DROP]);
+		push_landing_check(b, &self.program, self.asset, self.min_value)
 			.push_slice(&owner.serialize()).push_opcode(OP_CHECKSIG)
 			.into_script()
 	}
@@ -241,6 +282,23 @@ impl LandingTerms {
 			return Err(LandingError::Output { min: self.min_value });
 		}
 		Ok(())
+	}
+
+	/// Checks `output` as [`push_p2wpkh_landing_check`] will: any P2WPKH
+	/// (witness v0, 20-byte program), explicitly in `self.asset`, holding at
+	/// least `self.min_value`.
+	pub fn check_p2wpkh_output(&self, output: &ExplicitOutput) -> Result<(), LandingError> {
+		if !is_p2wpkh(&output.script_pubkey) || output.asset != self.asset || output.value < self.min_value {
+			return Err(LandingError::Output { min: self.min_value });
+		}
+		Ok(())
+	}
+
+	/// Checks the output at index `input` among `outputs` as
+	/// [`push_p2wpkh_landing_check`] will (`OP_PUSHCURRENTINPUTINDEX`).
+	pub fn check_p2wpkh_outputs(&self, input: usize, outputs: &[ExplicitOutput]) -> Result<(), LandingError> {
+		let o = outputs.get(input).ok_or(LandingError::Output { min: self.min_value })?;
+		self.check_p2wpkh_output(o)
 	}
 }
 

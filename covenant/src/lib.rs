@@ -146,7 +146,7 @@ pub use accumulator::{
 	Accumulator, AccumulatorError, AccumulatorParams, AccumulatorPolicy, AccumulatorRecord, AccumulatorRelease, Bitmap, Exit, ExitAuth,
 	ReleaseSpend, Released, SeenExit, SeenRelease, SeenSpend, Slot, ValidAccumulatorLeaf,
 };
-pub use batch::{reads_format, Batch, BatchKind, FORMATS_EVERY_WALLET_READS, LANDING_2, RECORD_FORMATS};
+pub use batch::{reads_format, Batch, BatchKind, FORMATS_EVERY_WALLET_READS, HTLC_3, HTLC_4, LANDING_2, RECORD_FORMATS};
 pub use board::{BoardPolicy, BoardRecord, ValidBoard};
 pub use bond::{BondError, BondPolicy, BondState, Cosigned, Evidence, Form, Signed};
 pub use channel::{Channel, ChannelError, ChannelPolicy, ChannelSpend, ChannelTerms, State};
@@ -159,9 +159,9 @@ pub use fill::{FillError, FillOrder, FillPlan, Filled, RefundLock, Take, TakeLea
 pub use forfeit::{batch_claim_tx, connector_asset, ClaimTx, ConnectorPolicy, Forfeit, ForfeitPolicy};
 pub use gate::{GateCommitment, MemberProof, Members};
 pub use htlc::{HtlcDirection, HtlcPath, HtlcTerms};
-pub use landing::{Landing, LandingError, LandingTerms};
+pub use landing::{is_p2wpkh, push_landing_check, push_p2wpkh_landing_check, Landing, LandingError, LandingTerms};
 pub use leaf::LeafPolicy;
-pub use lock::{LockError, LockPath, LockPolicy, LockSpend, LockSpender, LockTerms, REFUND_DELAY_MARGIN_UNITS};
+pub use lock::{LockError, LockLanding, LockPath, LockPolicy, LockSpend, LockSpender, LockTerms, REFUND_DELAY_MARGIN_UNITS};
 pub use limiter::{LimiterError, LimiterParams, LimiterSpend, LimiterState};
 pub use message::{Chain, CsfsMessage};
 pub use node::{NodePolicy, ReleaseTree};

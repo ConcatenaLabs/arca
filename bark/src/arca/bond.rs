@@ -1060,7 +1060,7 @@ mod test {
 		let board = BoardRecord { template: Template::Board1, owner, owner_nonce: from, operator_nonce: from, exit_delay: delay,
 			asset: x(), value: 1_200, chain: w.genesis, operator: w.operator, landing: None };
 		let sig = Signature::from_slice(&[1; 64]).unwrap();
-		let leaf = NewLeaf { owner: w.keys.leaf_xonly(&[n; 32]).unwrap(), owner_nonce: [n; 32], creator_nonce: [n; 32], exit_delay: delay,
+		let leaf = NewLeaf { lock_landing: None, owner: w.keys.leaf_xonly(&[n; 32]).unwrap(), owner_nonce: [n; 32], creator_nonce: [n; 32], exit_delay: delay,
 			htlc: None, landing: None, v2: false, lock: None };
 		let record = CoinRecord::Transfer(Box::new(Transfer {
 			inputs: vec![TransferInput { coin: CoinRecord::Board(board), checkpoint_value: 1_100, checkpoint: Pair { operator: sig, owner: sig },

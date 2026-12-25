@@ -44,7 +44,7 @@ async fn the_signer_process() {
 
 	// A rebindable message for a leaf on this chain: the signature verifies
 	// against the message arca-covenant builds.
-	let leaf = LeafPolicy { lock: None, claim: None,
+	let leaf = LeafPolicy { lock_landing: None, lock: None, claim: None,
 		owner: xonly(&keypair("owner")), operator: xonly(&s), salt: [5; 32], chain: Chain::new(genesis),
 		exit_delay: arca_covenant::RelativeTime::from_units(254).unwrap(),
 		htlc: None,
@@ -1579,7 +1579,7 @@ async fn the_signer_builds_a_vtxo_2_message_from_its_named_inputs() {
 	let p = SignerProcess::start(&s, genesis);
 	let client = SignerClient::new(&p.socket);
 	let owner = keypair("v2 owner");
-	let leaf = LeafPolicy { lock: None,
+	let leaf = LeafPolicy { lock_landing: None, lock: None,
 		claim: None,
 		owner: xonly(&owner), operator: xonly(&s), salt: [6; 32], chain: Chain::new(genesis),
 		exit_delay: arca_covenant::RelativeTime::from_units(254).unwrap(), htlc: None, order: None, landing: None, channel: None, v2: true,
@@ -1888,7 +1888,7 @@ mod releases {
 		let rec_a = leaf_record(&t, 0, &a);
 		let policy = WalletPolicy { horizon: 0, ..WalletPolicy::new(chain, xonly(&s), MedianTime::from_consensus(1_800_000_000).unwrap()) };
 		let coin_a = rec_a.resolve(std::slice::from_ref(&round), &policy).unwrap();
-		let new = |k: &Keypair, n: u8| NewLeaf { owner: xonly(k), owner_nonce: [n; 32], creator_nonce: [n + 1; 32], exit_delay: delay(),
+		let new = |k: &Keypair, n: u8| NewLeaf { lock_landing: None, owner: xonly(k), owner_nonce: [n; 32], creator_nonce: [n + 1; 32], exit_delay: delay(),
 			htlc: None, landing: None, v2: false, lock: None };
 		let leaves = [new(&c, 0x31), new(&e, 0x41)];
 		let outputs: Vec<ExplicitOutput> = leaves.iter().zip([600_000u64, 399_000])

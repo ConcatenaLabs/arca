@@ -6799,7 +6799,7 @@ mod tests {
 
 		let child_nonce = [0x33u8; 32];
 		let child_owner = w.keys.leaf(&child_nonce).unwrap().x_only_public_key().0;
-		let child_leaf = NewLeaf {
+		let child_leaf = NewLeaf { lock_landing: None,
 			owner: child_owner,
 			owner_nonce: child_nonce,
 			creator_nonce: [0x44u8; 32],

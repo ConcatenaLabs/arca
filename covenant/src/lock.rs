@@ -60,6 +60,7 @@ use elements::Script;
 use elements::AssetId;
 
 use crate::entry::hash_gate;
+use crate::landing::{push_landing_check, LandingError, LandingTerms, PROGRAM_BYTES};
 use crate::leaf::{rebindable_one_party, rebindable_two_party, two_party_items, two_party_message};
 use crate::message::{Chain, CsfsMessage};
 use crate::{Error, ExplicitOutput};
@@ -105,7 +106,56 @@ pub struct LockTerms {
 	pub refund_delay: RelativeTime,
 }
 
-/// An `htlc-2` leaf: its keys, salt and chain, `Q`'s delay, and its terms.
+/// The landing parameters of an `htlc-4` lock (a hash-lock of a supervised
+/// asset between two holders): the payee's landing program `P_Q`, the payer's
+/// landing program `P_P`, the supervised asset, and the least a unilateral
+/// ending's landing output holds (`value - allowance >= 1`). Equal landing
+/// programs (`payee_program == payer_program`) are permitted: the two branches
+/// remain separated by distinct holder keys (`Q != P`) and branch conditions,
+/// and two collaborative spends over the same outputs and program have the
+/// same outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LockLanding {
+	/// `P_Q = hash160(L_Q)`: the payee's (owner's) landing program.
+	pub payee_program: [u8; PROGRAM_BYTES],
+	/// `P_P = hash160(L_P)`: the payer's (refunder's) landing program.
+	pub payer_program: [u8; PROGRAM_BYTES],
+	/// The lock's supervised asset.
+	pub asset: AssetId,
+	/// The least a unilateral ending's landing output holds: the coin's value
+	/// less the fee allowance (`>= 1`).
+	pub min_value: u64,
+}
+
+impl LockLanding {
+	/// The payee's own-index landing terms (`P_Q`).
+	pub fn payee_landing(&self) -> LandingTerms {
+		LandingTerms { program: self.payee_program, asset: self.asset, min_value: self.min_value, own_index: true }
+	}
+
+	/// The payer's own-index landing terms (`P_P`).
+	pub fn payer_landing(&self) -> LandingTerms {
+		LandingTerms { program: self.payer_program, asset: self.asset, min_value: self.min_value, own_index: true }
+	}
+
+	/// The landing terms for `spend`: the payee's for `Claim`, the payer's
+	/// for `Refund`.
+	pub fn landing_for(&self, spend: LockSpend) -> LandingTerms {
+		match spend {
+			LockSpend::Claim { .. } => self.payee_landing(),
+			LockSpend::Refund => self.payer_landing(),
+		}
+	}
+
+	/// Checks these landing terms against a coin of `asset` and `value`,
+	/// returning the fee allowance (`value - min_value`).
+	pub fn check(&self, asset: AssetId, value: u64) -> Result<u64, LandingError> {
+		Ok(self.payee_landing().landing(asset, value)?.allowance)
+	}
+}
+
+/// An `htlc-2` or `htlc-4` leaf: its keys, salt and chain, `Q`'s delay, its
+/// terms, and for `htlc-4` its landing parameters (`landing: Some(_)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct LockPolicy {
 	/// `Q`, the payee: the leaf's owner.
@@ -117,6 +167,9 @@ pub struct LockPolicy {
 	/// `Q`'s delay on the chain: the leaf's exit delay.
 	pub exit_delay: RelativeTime,
 	pub terms: LockTerms,
+	/// `htlc-4`'s landing parameters for a supervised asset; `None` for
+	/// `htlc-2`.
+	pub landing: Option<LockLanding>,
 }
 
 /// Why an `htlc-2` leaf cannot be built.
@@ -179,49 +232,92 @@ impl LockPolicy {
 		self.chain.leaf_constant(&self.salt)
 	}
 
-	/// CLAIM-C: the hash gate, then `Q` and `S` over the outputs.
+	/// The template this lock follows: `htlc-4` when it carries landing
+	/// parameters, else `htlc-2`.
+	pub fn template(&self) -> crate::Template {
+		if self.landing.is_some() { crate::Template::Htlc4 } else { crate::Template::Htlc2 }
+	}
+
+	/// The collaborative prefix of CLAIM-C: `K` for `htlc-2`, `K ‖ P_Q` for
+	/// `htlc-4`.
+	pub fn collab_claim_prefix(&self) -> Vec<u8> {
+		match &self.landing {
+			Some(l) => self.chain.landing_prefix(&self.salt, &l.payee_program),
+			None => self.leaf_constant().to_vec(),
+		}
+	}
+
+	/// The collaborative prefix of REFUND-C: `K` for `htlc-2`, `K ‖ P_P` for
+	/// `htlc-4`.
+	pub fn collab_refund_prefix(&self) -> Vec<u8> {
+		match &self.landing {
+			Some(l) => self.chain.landing_prefix(&self.salt, &l.payer_program),
+			None => self.leaf_constant().to_vec(),
+		}
+	}
+
+	/// CLAIM-C: the hash gate, then `Q` and `S` over the outputs (`K` for
+	/// `htlc-2`, `K ‖ P_Q` for `htlc-4`).
 	pub fn claim_together_script(&self) -> Script {
 		let gate = hash_gate(Builder::new(), &self.terms.payment_hash).into_script();
-		join(&gate, &rebindable_two_party(&self.owner, &self.operator, &self.leaf_constant()))
+		join(&gate, &rebindable_two_party(&self.owner, &self.operator, &self.collab_claim_prefix()))
 	}
 
-	/// REFUND-C: `<T> CLTV DROP`, then `P` and `S` over the outputs.
+	/// REFUND-C: `<T> CLTV DROP`, then `P` and `S` over the outputs (`K` for
+	/// `htlc-2`, `K ‖ P_P` for `htlc-4`).
 	pub fn refund_together_script(&self) -> Script {
 		let lock = Builder::new().push_int(self.terms.timeout.to_consensus_u32() as i64).ops(&[OP_CLTV, OP_DROP]).into_script();
-		join(&lock, &rebindable_two_party(&self.terms.refunder, &self.operator, &self.leaf_constant()))
+		join(&lock, &rebindable_two_party(&self.terms.refunder, &self.operator, &self.collab_refund_prefix()))
 	}
 
-	/// The prefix CLAIM's or REFUND's message starts with: `K ‖ byte`.
+	/// The prefix CLAIM's or REFUND's message starts with: `K ‖ byte` for
+	/// `htlc-2`; for `htlc-4`, `K ‖ P_Q ‖ 0x01` (`ALONE_CLAIM`) and
+	/// `K ‖ P_P ‖ 0x02` (`ALONE_REFUND`).
 	pub fn alone_prefix(&self, byte: u8) -> Vec<u8> {
-		let mut k = self.leaf_constant().to_vec();
+		let mut k = match (&self.landing, byte) {
+			(Some(l), ALONE_CLAIM) => self.chain.landing_prefix(&self.salt, &l.payee_program),
+			(Some(l), ALONE_REFUND) => self.chain.landing_prefix(&self.salt, &l.payer_program),
+			_ => self.leaf_constant().to_vec(),
+		};
 		k.push(byte);
 		k
 	}
 
-	/// CLAIM: `<Q's delay> CSV DROP`, the hash gate, then `Q` alone over the
-	/// outputs under `K ‖ 01`.
+	/// CLAIM: `<Q's delay> CSV DROP`, the hash gate, for `htlc-4` the
+	/// own-index landing check to `P_Q`, then `Q` alone over the outputs under
+	/// `K ‖ 01` (`htlc-2`) or `K ‖ P_Q ‖ 01` (`htlc-4`).
 	pub fn claim_script(&self) -> Script {
 		let b = Builder::new().push_int(self.exit_delay.to_sequence() as i64).ops(&[OP_CSV, OP_DROP]);
-		let gate = hash_gate(b, &self.terms.payment_hash).into_script();
-		join(&gate, &rebindable_one_party(&self.owner, &self.alone_prefix(ALONE_CLAIM)))
+		let b = hash_gate(b, &self.terms.payment_hash);
+		let b = match &self.landing {
+			Some(l) => push_landing_check(b, &l.payee_program, l.asset, l.min_value),
+			None => b,
+		};
+		join(&b.into_script(), &rebindable_one_party(&self.owner, &self.alone_prefix(ALONE_CLAIM)))
 	}
 
-	/// REFUND: `<T> CLTV DROP <P's delay> CSV DROP`, then `P` alone over the
-	/// outputs under `K ‖ 02`.
+	/// REFUND: `<T> CLTV DROP <P's delay> CSV DROP`, for `htlc-4` the
+	/// own-index landing check to `P_P`, then `P` alone over the outputs under
+	/// `K ‖ 02` (`htlc-2`) or `K ‖ P_P ‖ 02` (`htlc-4`).
 	pub fn refund_script(&self) -> Script {
-		let lock = Builder::new().push_int(self.terms.timeout.to_consensus_u32() as i64).ops(&[OP_CLTV, OP_DROP])
-			.push_int(self.terms.refund_delay.to_sequence() as i64).ops(&[OP_CSV, OP_DROP]).into_script();
-		join(&lock, &rebindable_one_party(&self.terms.refunder, &self.alone_prefix(ALONE_REFUND)))
+		let b = Builder::new().push_int(self.terms.timeout.to_consensus_u32() as i64).ops(&[OP_CLTV, OP_DROP])
+			.push_int(self.terms.refund_delay.to_sequence() as i64).ops(&[OP_CSV, OP_DROP]);
+		let b = match &self.landing {
+			Some(l) => push_landing_check(b, &l.payer_program, l.asset, l.min_value),
+			None => b,
+		};
+		join(&b.into_script(), &rebindable_one_party(&self.terms.refunder, &self.alone_prefix(ALONE_REFUND)))
 	}
 
 	/// The message `Q` signs for CLAIM of the coin (`asset_in`, `value_in`)
-	/// into `outputs`, at indices `0..m`: under `K ‖ 01`.
+	/// into `outputs`, at indices `0..m`: under `K ‖ 01` (`htlc-2`) or
+	/// `K ‖ P_Q ‖ 01` (`htlc-4`).
 	pub fn claim_message(&self, asset_in: AssetId, value_in: u64, outputs: &[ExplicitOutput]) -> Result<CsfsMessage, Error> {
 		two_party_message(&self.alone_prefix(ALONE_CLAIM), asset_in, value_in, outputs)
 	}
 
 	/// The message `P` signs for REFUND of the coin into `outputs`: under
-	/// `K ‖ 02`.
+	/// `K ‖ 02` (`htlc-2`) or `K ‖ P_P ‖ 02` (`htlc-4`).
 	pub fn refund_message(&self, asset_in: AssetId, value_in: u64, outputs: &[ExplicitOutput]) -> Result<CsfsMessage, Error> {
 		two_party_message(&self.alone_prefix(ALONE_REFUND), asset_in, value_in, outputs)
 	}
@@ -246,11 +342,34 @@ impl LockPolicy {
 		])
 	}
 
-	/// The message both collaborative paths sign for a spend of the coin
-	/// (`asset_in`, `value_in`) into `outputs`: a `vtxo-1` leaf's message
-	/// under this leaf's `K`, the same for CLAIM-C and REFUND-C.
+	/// The message CLAIM-C signs for a spend of the coin (`asset_in`,
+	/// `value_in`) into `outputs`: under `K` (`htlc-2`) or `K ‖ P_Q`
+	/// (`htlc-4`).
+	pub fn collab_claim_message(&self, asset_in: AssetId, value_in: u64, outputs: &[ExplicitOutput]) -> Result<CsfsMessage, Error> {
+		two_party_message(&self.collab_claim_prefix(), asset_in, value_in, outputs)
+	}
+
+	/// The message REFUND-C signs for a spend of the coin (`asset_in`,
+	/// `value_in`) into `outputs`: under `K` (`htlc-2`) or `K ‖ P_P`
+	/// (`htlc-4`).
+	pub fn collab_refund_message(&self, asset_in: AssetId, value_in: u64, outputs: &[ExplicitOutput]) -> Result<CsfsMessage, Error> {
+		two_party_message(&self.collab_refund_prefix(), asset_in, value_in, outputs)
+	}
+
+	/// The collaborative message for `spend`: [`Self::collab_claim_message`]
+	/// for `Claim`, [`Self::collab_refund_message`] for `Refund`.
+	pub fn collab_message_for(&self, spend: LockSpend, asset_in: AssetId, value_in: u64, outputs: &[ExplicitOutput]) -> Result<CsfsMessage, Error> {
+		match spend {
+			LockSpend::Claim { .. } => self.collab_claim_message(asset_in, value_in, outputs),
+			LockSpend::Refund => self.collab_refund_message(asset_in, value_in, outputs),
+		}
+	}
+
+	/// The message CLAIM-C signs (which for `htlc-2` is also REFUND-C's
+	/// message, under `K`). For `htlc-4`, use [`Self::collab_claim_message`],
+	/// [`Self::collab_refund_message`], or [`Self::collab_message_for`].
 	pub fn collab_message(&self, asset_in: AssetId, value_in: u64, outputs: &[ExplicitOutput]) -> Result<CsfsMessage, Error> {
-		two_party_message(&self.leaf_constant(), asset_in, value_in, outputs)
+		self.collab_claim_message(asset_in, value_in, outputs)
 	}
 
 	/// The output's scriptPubKey.
@@ -317,6 +436,7 @@ mod tests {
 				payment_hash: [4; 32], timeout: MedianTime::from_consensus(1_800_000_000).unwrap(), refunder: key(5),
 				refund_delay: RelativeTime::from_units(d_p).unwrap(),
 			},
+			landing: None,
 		};
 		assert_eq!(at(254, 262).check_delays(), Ok(()));
 		assert_eq!(at(254, 338).check_delays(), Ok(()));
@@ -340,6 +460,7 @@ mod tests {
 				refunder: key(4),
 				refund_delay: RelativeTime::from_units(262).unwrap(),
 			},
+			landing: None,
 		};
 		let before = MedianTime::from_consensus(1_799_999_999).unwrap();
 		let after = MedianTime::from_consensus(1_800_000_001).unwrap();
@@ -449,7 +570,7 @@ impl crate::spend::Rebindable for LockSpender {
 	}
 
 	fn message(&self, asset_in: AssetId, value_in: u64, outputs: &[ExplicitOutput]) -> Result<CsfsMessage, Error> {
-		self.policy.collab_message(asset_in, value_in, outputs)
+		self.policy.collab_message_for(self.spend, asset_in, value_in, outputs)
 	}
 
 	fn witness(&self, pair: &crate::spend::Pair, m: u8) -> Vec<Vec<u8>> {

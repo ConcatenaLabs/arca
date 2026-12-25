@@ -190,7 +190,7 @@ impl LeafRecord {
 		if !no_sweep {
 			fields.extend(["token", "notice_units", "burn", "expiries"]);
 		}
-		if named == Some(Template::Htlc1) {
+		if matches!(named, Some(Template::Htlc1 | Template::Htlc3)) {
 			fields.push("htlc");
 		}
 		let delegated = v.as_object().is_some_and(|o| o.contains_key("reclaim_delegated"));
@@ -200,7 +200,7 @@ impl LeafRecord {
 		if matches!(named, Some(Template::Order2 | Template::Order3)) {
 			fields.push("order");
 		}
-		if matches!(named, Some(Template::Landing1 | Template::Landing2)) {
+		if matches!(named, Some(Template::Landing1 | Template::Landing2 | Template::Htlc3)) {
 			fields.push("landing");
 		}
 		if named == Some(Template::Channel1) {
@@ -240,7 +240,7 @@ impl LeafRecord {
 			Some(o) => Some(order_terms_from_json(o, asset)?),
 		};
 		let landing = m.get("landing").map(landing_from_json).transpose()?
-			.map(|l| Landing { own_index: template == Template::Landing2, ..l });
+			.map(|l| Landing { own_index: matches!(template, Template::Landing2 | Template::Htlc3), ..l });
 		let channel = m.get("channel").map(channel_from_json).transpose()?;
 		let claim = m.get("claim").map(claim_from_json).transpose()?;
 		let value = amount(m, "value")?;

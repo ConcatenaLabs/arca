@@ -22,7 +22,7 @@ fn the_bond_reads_both_endings_of_a_lock_together() {
 	let (q, s, p, w) = (keypair("htlc2 bond Q"), keypair("htlc2 bond S"), keypair("htlc2 bond P"), keypair("htlc2 bond W"));
 	let timeout = MedianTime::from_consensus(1_800_000_000).unwrap();
 	let preimage = label32("htlc2 bond preimage");
-	let lock = LockPolicy {
+	let lock = LockPolicy { landing: None,
 		owner: xonly(&q), operator: xonly(&s), salt: label32("htlc2 bond lock"), chain,
 		exit_delay: RelativeTime::from_units(254).unwrap(),
 		terms: LockTerms { payment_hash: sha256(&preimage), timeout, refunder: xonly(&p), refund_delay: RelativeTime::from_units(127).unwrap() },
@@ -148,7 +148,7 @@ fn lineage_refuses_lock_refund_before_timeout() {
 
 	// Transfer 1: payer locks the coin to payee with timeout `T`.
 	let lock_terms = LockTerms { payment_hash: sha256(&preimage), timeout, refunder: xonly(&refunder), refund_delay };
-	let lock_leaf = NewLeaf {
+	let lock_leaf = NewLeaf { lock_landing: None,
 		owner: xonly(&payee), owner_nonce: label32("rt lock owner"), creator_nonce: label32("rt lock creator"),
 		exit_delay, htlc: None, lock: Some(lock_terms), landing: None, v2: false,
 	};
@@ -175,7 +175,7 @@ fn lineage_refuses_lock_refund_before_timeout() {
 	let lock_valid = lock_rec.resolve(std::slice::from_ref(&board_tx), &policy_at(1_799_000_000)).unwrap();
 
 	// Transfer 2: operator + refunder co-sign REFUND-C into `next_owner`.
-	let next_leaf = NewLeaf {
+	let next_leaf = NewLeaf { lock_landing: None,
 		owner: xonly(&next_owner), owner_nonce: label32("rt next owner"), creator_nonce: label32("rt next creator"),
 		exit_delay, htlc: None, lock: None, landing: None, v2: false,
 	};

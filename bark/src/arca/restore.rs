@@ -1652,6 +1652,9 @@ impl Wallet {
 		} else {
 			CoinMiss::permanent(format!("the record does not decode: {}", e))
 		})?;
+		if served.has_htlc_3_or_4() {
+			return Err(CoinMiss::passing(Error::Unread("htlc-3 and htlc-4 are not enabled in this wallet build".into()).to_string()));
+		}
 		let (owner, nonce) = owner_of(&served);
 		if e["owner"].as_str().is_some_and(|o| o != hex(&owner.serialize())) || e["owner_nonce"].as_str().is_some_and(|n| n != hex(&nonce)) {
 			return Err(CoinMiss::permanent("the server names another owner key or nonce than the record does"));
@@ -8637,7 +8640,7 @@ pub(crate) mod tests {
 			let op_pol = pred_valid.leaf.order_policy().unwrap();
 			let plan = op_pol.plan(pred_valid.value, filled).unwrap();
 			let price = plan.credit.value;
-			let t_out_leaf = NewLeaf {
+			let t_out_leaf = NewLeaf { lock_landing: None,
 				lock: None,
 				owner: tkp.x_only_public_key().0,
 				owner_nonce: [tag.wrapping_add(30); 32],
@@ -8647,7 +8650,7 @@ pub(crate) mod tests {
 				landing: None,
 				v2: false,
 			};
-			let t_chg_leaf = NewLeaf {
+			let t_chg_leaf = NewLeaf { lock_landing: None,
 				lock: None,
 				owner: tkp.x_only_public_key().0,
 				owner_nonce: [tag.wrapping_add(50); 32],
@@ -9862,7 +9865,7 @@ pub(crate) mod tests {
 
 		let xfer_nonce = [0x83; 32];
 		let xfer_pk = keys.leaf_xonly(&xfer_nonce).unwrap();
-		let xfer_leaf = NewLeaf {
+		let xfer_leaf = NewLeaf { lock_landing: None,
 			lock: None,
 			owner: xfer_pk,
 			owner_nonce: xfer_nonce,
@@ -10232,11 +10235,11 @@ pub(crate) mod tests {
 		let o_valid = o_rec.validate(std::slice::from_ref(&o_round_tx), &policy, &maker_pk, &order_nonce).unwrap();
 		let op_pol = o_valid.leaf.order_policy().unwrap();
 		let plan = op_pol.plan(o_valid.value, 4_000_000).unwrap();
-		let t_out_leaf = NewLeaf {
+		let t_out_leaf = NewLeaf { lock_landing: None,
 			lock: None, owner: taker_pk, owner_nonce: [0xb1; 32], creator_nonce: [0xb2; 32],
 			exit_delay: delay, htlc: None, landing: None, v2: false,
 		};
-		let t_chg_leaf = NewLeaf {
+		let t_chg_leaf = NewLeaf { lock_landing: None,
 			lock: None, owner: taker_pk, owner_nonce: [0xb3; 32], creator_nonce: [0xb4; 32],
 			exit_delay: delay, htlc: None, landing: None, v2: false,
 		};
@@ -12576,7 +12579,7 @@ pub(crate) mod tests {
 						let out_nonce = unhex32(o["owner_nonce"].as_str().unwrap()).unwrap();
 						let creator_nonce = unhex32(o["creator_nonce"].as_str().unwrap()).unwrap();
 						let out_delay = RelativeTime::from_units(o["exit_delay_units"].as_u64().unwrap() as u16).unwrap();
-						let out_leaf = NewLeaf {
+						let out_leaf = NewLeaf { lock_landing: None,
 							lock: None, v2: false, owner: out_owner, owner_nonce: out_nonce, creator_nonce,
 							exit_delay: out_delay, htlc: None, landing: None,
 						};
@@ -17065,7 +17068,7 @@ pub(crate) mod tests {
 		let coin = f.record.resolve(std::slice::from_ref(&f.round), &policy).unwrap();
 		let refunder = Keypair::from_seckey_slice(&Secp256k1::new(), &[0x13; 32]).unwrap();
 		let delay = coin.leaf.exit_delay;
-		let leaf = NewLeaf {
+		let leaf = NewLeaf { lock_landing: None,
 			lock: Some(LockTerms {
 				payment_hash: sha256::Hash::hash(&[0x77; 32]).to_byte_array(), timeout: MedianTime::from_consensus(1_800_000_000 - 86_400).unwrap(),
 				refunder: refunder.x_only_public_key().0,
@@ -17084,7 +17087,7 @@ pub(crate) mod tests {
 			outputs, index: 0, leaf,
 		}));
 		let lock_coin = lock.resolve(std::slice::from_ref(&f.round), &policy).unwrap();
-		let back = NewLeaf { lock: None, owner: refunder.x_only_public_key().0, owner_nonce: [0x23; 32], creator_nonce: [0x24; 32],
+		let back = NewLeaf { lock_landing: None, lock: None, owner: refunder.x_only_public_key().0, owner_nonce: [0x23; 32], creator_nonce: [0x24; 32],
 			exit_delay: delay, htlc: None, landing: None, v2: false };
 		let outputs = vec![ExplicitOutput::new(lock_coin.asset, 996_000, back.policy(op, chain).script_pubkey())];
 		let plan = TransferPlan { inputs: vec![(lock_coin, 997_000)], outputs: outputs.clone(), checkpoint_exit: false,

@@ -97,6 +97,16 @@ pub const RECORD_FORMATS: &[&str] = &["leaf-2", "leaf-3", "accumulator-1", "accu
 /// landing at its own index.
 pub const LANDING_2: &str = "landing-2";
 
+/// The capability name of the `htlc-3` leaf: a supervised holder-operator
+/// HTLC whose unilateral paths land at their own index. Added to
+/// [`RECORD_FORMATS`] once wallets handle `htlc-3`.
+pub const HTLC_3: &str = "htlc-3";
+
+/// The capability name of the `htlc-4` leaf: a supervised holder-holder
+/// hash-lock whose unilateral paths land at their own index. Added to
+/// [`RECORD_FORMATS`] once wallets handle `htlc-4`.
+pub const HTLC_4: &str = "htlc-4";
+
 /// The leaf record formats an operator takes every participation to read,
 /// named or not: those of every wallet that ever took part in a round, before
 /// wallets named any. Every other format goes only to a participation that

@@ -906,6 +906,82 @@ def htlc2_taptree(q_x, s_x, p_x, salt, ctag, h, timeout, claim_delay, refund_del
     tap = taproot_construct(NUMS, [[("claim_c", claim_c), ("refund_c", refund_c)], [("claim", claim), ("refund", refund)]])
     return tap, {"claim_c": claim_c, "refund_c": refund_c, "claim": claim, "refund": refund}
 
+MAX_VALUE = 400_000_000 * 100_000_000
+
+
+def landing_check_ops(program, asset_id, min_value):
+    """Own-index landing check (79 bytes): output at OP_PUSHCURRENTINPUTINDEX
+    must be P2WPKH(program) (witness v0, exact 20-byte program), explicitly in
+    asset_id, holding at least min_value."""
+    assert len(program) == 20 and len(asset_id) == 32
+    assert 1 <= min_value <= MAX_VALUE
+    return [OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTSCRIPTPUBKEY, OP_0, OP_EQUALVERIFY, program, OP_EQUALVERIFY,
+            OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTASSET, OP_1, OP_EQUALVERIFY, asset_id, OP_EQUALVERIFY,
+            OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTVALUE, OP_1, OP_EQUALVERIFY, le8(min_value),
+            OP_GREATERTHANOREQUAL64, OP_VERIFY]
+
+
+def p2wpkh_landing_check_ops(asset_id, min_value):
+    """Own-index P2WPKH landing check (62 bytes): output at
+    OP_PUSHCURRENTINPUTINDEX must be any 20-byte witness v0 program (P2WPKH),
+    explicitly in asset_id, holding at least min_value."""
+    assert len(asset_id) == 32
+    assert 1 <= min_value <= MAX_VALUE
+    return [OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTSCRIPTPUBKEY, OP_0, OP_EQUALVERIFY,
+            OP_SIZE, 20, OP_EQUALVERIFY, OP_DROP,
+            OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTASSET, OP_1, OP_EQUALVERIFY, asset_id, OP_EQUALVERIFY,
+            OP_PUSHCURRENTINPUTINDEX, OP_INSPECTOUTPUTVALUE, OP_1, OP_EQUALVERIFY, le8(min_value),
+            OP_GREATERTHANOREQUAL64, OP_VERIFY]
+
+
+def htlc3_taptree(a_x, s_x, salt, ctag, h, timeout, exit_delay, operator_delay, program, asset_id, value, allowance,
+                  receive=False):
+    """htlc-3: supervised holder-operator HTLC, [collab, [claim, refund]].
+    collab pushes K || P_owner; unilateral paths enforce own-index landing
+    (P_owner for the owner, any 20-byte P2WPKH for the operator)."""
+    assert 1 <= value <= MAX_VALUE and 0 <= allowance < value
+    min_value = value - allowance
+    collab = collab3_loop(a_x, s_x, salt, ctag, fold=True, const=landing_prefix(ctag, salt, program))
+    claimer, claim_delay = (a_x, exit_delay) if receive else (s_x, operator_delay)
+    refunder, refund_delay = (s_x, operator_delay) if receive else (a_x, exit_delay)
+    claim_land = (landing_check_ops(program, asset_id, min_value) if receive
+                  else p2wpkh_landing_check_ops(asset_id, min_value))
+    refund_land = (p2wpkh_landing_check_ops(asset_id, min_value) if receive
+                   else landing_check_ops(program, asset_id, min_value))
+    claim = CScript([claim_delay, OP_CHECKSEQUENCEVERIFY, OP_DROP] + hash_gate(h) + claim_land + [claimer, OP_CHECKSIG])
+    refund = CScript([timeout, OP_CHECKLOCKTIMEVERIFY, OP_DROP, refund_delay, OP_CHECKSEQUENCEVERIFY, OP_DROP]
+                     + refund_land + [refunder, OP_CHECKSIG])
+    tap = taproot_construct(NUMS, [("collab", collab), [("claim", claim), ("refund", refund)]])
+    return tap, {"collab": collab, "claim": claim, "refund": refund}
+
+
+def htlc4_alone_prefix(ctag, salt, program, byte):
+    """What htlc-4's CLAIM (K || P_Q || 01) or REFUND (K || P_P || 02) signs
+    under: 53 bytes."""
+    return landing_prefix(ctag, salt, program) + byte
+
+
+def htlc4_taptree(q_x, s_x, p_x, salt, ctag, h, timeout, claim_delay, refund_delay, payee_program, payer_program,
+                  asset_id, value, allowance):
+    """htlc-4: supervised holder-holder hash-lock, [[claim_c, refund_c], [claim, refund]]."""
+    assert len({q_x, s_x, p_x}) == 3, "three distinct keys"
+    assert 1 <= value <= MAX_VALUE and 0 <= allowance < value
+    min_value = value - allowance
+    claim_c = CScript(hash_gate(h) + list(collab3_loop(q_x, s_x, salt, ctag, fold=True,
+                                                       const=landing_prefix(ctag, salt, payee_program))))
+    refund_c = CScript([timeout, OP_CHECKLOCKTIMEVERIFY, OP_DROP]
+                       + list(collab3_loop(p_x, s_x, salt, ctag, fold=True,
+                                           const=landing_prefix(ctag, salt, payer_program))))
+    claim = CScript([claim_delay, OP_CHECKSEQUENCEVERIFY, OP_DROP] + hash_gate(h)
+                    + landing_check_ops(payee_program, asset_id, min_value)
+                    + list(rebind1_loop(q_x, htlc4_alone_prefix(ctag, salt, payee_program, HTLC2_ALONE_CLAIM))))
+    refund = CScript([timeout, OP_CHECKLOCKTIMEVERIFY, OP_DROP, refund_delay, OP_CHECKSEQUENCEVERIFY, OP_DROP]
+                     + landing_check_ops(payer_program, asset_id, min_value)
+                     + list(rebind1_loop(p_x, htlc4_alone_prefix(ctag, salt, payer_program, HTLC2_ALONE_REFUND))))
+    tap = taproot_construct(NUMS, [[("claim_c", claim_c), ("refund_c", refund_c)], [("claim", claim), ("refund", refund)]])
+    return tap, {"claim_c": claim_c, "refund_c": refund_c, "claim": claim, "refund": refund}
+
+
 def node_taptree3(unroll, sweep, reclaim=None):
     """A tree node: [UNROLL, SWEEP], or for a lowest node [UNROLL, [SWEEP, RECLAIM]].
     A node of a batch without a sweep (sweep None): [UNROLL], or for a lowest

@@ -399,6 +399,21 @@ impl TransferRequest {
 				}
 			}
 		}
+		// The landing terms of each htlc-4 leaf, when present.
+		if self.outputs.iter().any(|o| o.leaf.lock_landing.is_some()) {
+			e.input(&[0xf8]);
+			for o in &self.outputs {
+				match &o.leaf.lock_landing {
+					None => e.input(&[0]),
+					Some(l) => {
+						e.input(&[1]);
+						e.input(&l.payee_program);
+						e.input(&l.payer_program);
+						e.input(&l.min_value.to_le_bytes());
+					},
+				}
+			}
+		}
 		// The ending each input that is a lock is given up by.
 		if self.inputs.iter().any(|i| i.lock.is_some()) {
 			e.input(&[0xf9]);
@@ -1441,7 +1456,7 @@ mod test {
 		OutputRequest { payer_mailbox: None,
 			asset: AssetId::from_byte_array([0xff; 32]),
 			value: 1_000,
-			leaf: NewLeaf { lock: None,
+			leaf: NewLeaf { lock_landing: None, lock: None,
 				owner: key.x_only_public_key().0, owner_nonce: [seed; 32], creator_nonce: [seed; 32],
 				exit_delay: RelativeTime::from_units(254).unwrap(), htlc,
 				landing: None, v2: false,
