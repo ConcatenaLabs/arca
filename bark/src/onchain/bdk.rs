@@ -624,6 +624,7 @@ impl OnchainWallet {
 		// reorg, producing a gap that BDK cannot merge.
 		let sync_rpc = bitcoind_sync.clone();
 		let prev_tip_clone = prev_tip.clone();
+		let network = self.inner.network();
 		// Materialize the unconfirmed-tx iterator before crossing the thread
 		// boundary; bdk's iterator borrows wallet state and is not Send.
 		let unconfirmed: Vec<_> = self.unconfirmed_txs().collect();
@@ -632,10 +633,21 @@ impl OnchainWallet {
 		let (mempool_tx, mempool_rx) =
 			tokio::sync::oneshot::channel::<bdk_bitcoind_rpc::MempoolEvent>();
 		let emitter_handle = tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+			let verifying = crate::chain::VerifyingBitcoindRpc::new(
+				&sync_rpc, network, &prev_tip_clone, 0,
+			);
 			let mut emitter = bdk_bitcoind_rpc::Emitter::new(
-				&sync_rpc, prev_tip_clone, 0, unconfirmed,
+				&verifying, prev_tip_clone, 0, unconfirmed,
 			);
 			while let Some(em) = emitter.next_block()? {
+				crate::chain::verify_emitted_bitcoin_block(
+					&em.block,
+					em.block_height(),
+					em.checkpoint.hash(),
+					em.connected_to(),
+					network,
+					None,
+				)?;
 				if block_tx.blocking_send(em).is_err() {
 					return Ok(());
 				}
@@ -739,8 +751,22 @@ impl OnchainWallet {
 				use bitcoind_async_client::traits::Reader;
 				// Make sure we include the given start_height in the scan
 				let height = start_height.unwrap_or(GENESIS_HEIGHT).saturating_sub(1);
+				let network = self.inner.network();
 				let block_hash = rpc.get_block_hash(height as u64).await?;
-				self.inner.set_checkpoint(height, block_hash);
+				if height == GENESIS_HEIGHT {
+					let expected = bitcoin::constants::genesis_block(network).block_hash();
+					if block_hash != expected {
+						bail!(
+							"chain source served genesis hash {} (expected {})",
+							block_hash, expected,
+						);
+					}
+				} else {
+					let block = chain.block(block_hash).await?
+						.with_context(|| format!("chain source missing block {} at height {}", block_hash, height))?;
+					crate::chain::verify_bitcoin_block(&block, block_hash, network, Some(height))?;
+					self.inner.set_checkpoint(height, block_hash);
+				}
 				self.inner_sync_bitcoind(sync, self.inner.latest_checkpoint()).await?;
 			},
 			// Esplora can't do a full scan from a given block height, so we can ignore start_height
@@ -1181,8 +1207,18 @@ mod test {
 		let plan = if repair { plan_reorg_repair(rpc, &wallet.latest_checkpoint())? } else { None };
 		let mut repair = plan.map(ReorgRepair::new);
 		let start = match &repair { Some(r) => r.emitter_start(), None => wallet.latest_checkpoint() };
-		let mut emitter = bdk_bitcoind_rpc::Emitter::new(rpc, start, 0, Vec::<Arc<Transaction>>::new());
+		let network = wallet.network();
+		let verifying = crate::chain::VerifyingBitcoindRpc::new(rpc, network, &start, 0);
+		let mut emitter = bdk_bitcoind_rpc::Emitter::new(&verifying, start, 0, Vec::<Arc<Transaction>>::new());
 		while let Some(em) = emitter.next_block()? {
+			crate::chain::verify_emitted_bitcoin_block(
+				&em.block,
+				em.block_height(),
+				em.checkpoint.hash(),
+				em.connected_to(),
+				network,
+				None,
+			)?;
 			if let Some(r) = repair.as_mut() {
 				let (height, connected_to) = (em.block_height(), em.connected_to());
 				if r.push(em.block, height, connected_to)? {

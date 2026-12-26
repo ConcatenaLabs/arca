@@ -5345,7 +5345,9 @@ pub(crate) mod tests {
 				version: 0x20000000, prev_blockhash: prev, merkle_root: elements::TxMerkleNode::from_byte_array(level[0]), time,
 				height: height as u32, ext: Default::default(), bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())), pos_witness: None,
 			};
-			self.blocks.push((sequentia_ext::Block { header, txdata }, time, certified));
+			let mut blk = sequentia_ext::Block { header, txdata };
+			super::super::chain::commit_block_witnesses(&mut blk);
+			self.blocks.push((blk, time, certified));
 			height
 		}
 
@@ -7450,7 +7452,7 @@ pub(crate) mod tests {
 		// Mine the trigger on block 6 and run `tower_open`: must recover to `held`!
 		let tip5 = state.lock().unwrap().tip().1;
 		let b6 = build_branch(6, 6, tip5, 0, Some((6, trigger_out)));
-		state.lock().unwrap().add_chain(b6, true);
+		state.lock().unwrap().replace_from(5, b6);
 		w.chain.drop_view();
 		let opened = w.tower_open().unwrap();
 		assert_eq!(opened.len(), 1, "{:?}", opened);

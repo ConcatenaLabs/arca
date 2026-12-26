@@ -2432,7 +2432,10 @@ mod test {
 		let board_tx = elements::Transaction {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
-			input: vec![],
+			input: vec![elements::TxIn {
+				previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xcd; 32]), 0),
+				..Default::default()
+			}],
 			output: vec![board_rec.output().txout()],
 		};
 		let board_txid = board_tx.txid();
@@ -2464,9 +2467,10 @@ mod test {
 			bitcoin_anchor: Some((10, elements::BlockHash::all_zeros())),
 			pos_witness: None,
 		};
-		let block = sequentia_ext::Block { header: header.clone(), txdata: vec![board_tx.clone()] };
+		let mut block = sequentia_ext::Block { header: header.clone(), txdata: vec![board_tx.clone()] };
+		super::super::chain::commit_block_witnesses(&mut block);
 		let block_hash = block.block_hash().to_string();
-		let header_hex = hex(&elements::encode::serialize(&header));
+		let header_hex = hex(&elements::encode::serialize(&block.header));
 		let block_hex = hex(&elements::encode::serialize(&block));
 		let board_spk_hex = hex(board_tx.output[0].script_pubkey.as_bytes());
 		let asset_str = asset.to_string();
@@ -2499,7 +2503,7 @@ mod test {
 					let p0 = call["params"][0].as_str().unwrap_or("");
 					let res = match m {
 						"getblockchaininfo" => json!({
-							"chain": "elementsregtest", "blocks": 100, "headers": 100,
+							"chain": "elementsregtest", "blocks": 95, "headers": 95,
 							"bestblockhash": block_hash, "mediantime": now, "initialblockdownload": false,
 						}),
 						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
@@ -2513,7 +2517,7 @@ mod test {
 						"getrawtransaction" => {
 							if p0 == board_txid_str {
 								if call["params"][1].as_bool() == Some(true) {
-									json!({"hex": board_hex, "blockhash": block_hash, "confirmations": 6})
+									json!({"txid": board_txid_str, "hex": board_hex, "blockhash": block_hash, "confirmations": 6})
 								} else {
 									json!(board_hex)
 								}

@@ -6391,6 +6391,7 @@ mod tests {
 			tip_height: u64,
 			tip_hash: BlockHash,
 			blocks: BTreeMap<u64, BlockHash>,
+			blocks_hex: BTreeMap<String, String>,
 			headers_hex: BTreeMap<String, String>,
 			headers_verbose: BTreeMap<String, Value>,
 			tx_blocks: BTreeMap<String, String>,
@@ -6416,20 +6417,7 @@ mod tests {
 			}
 		};
 
-		let h100 = make_hdr(100, 50, BlockHash::all_zeros());
-		let hash100 = h100.block_hash();
-		let h101 = make_hdr(101, 51, hash100);
-		let hash101 = h101.block_hash();
-		let h102 = make_hdr(102, 52, hash101);
-		let hash102 = h102.block_hash();
-		let h103 = make_hdr(103, 53, hash102);
-		let hash103 = h103.block_hash();
-		let h104 = make_hdr(104, 54, hash103);
-		let hash104 = h104.block_hash();
-		let h105 = make_hdr(105, 55, hash104);
-		let hash105 = h105.block_hash();
-		let h106 = make_hdr(106, 56, hash105);
-		let hash106 = h106.block_hash();
+		let _ = make_hdr(100, 50, BlockHash::all_zeros());
 
 		let explicit_v = |h: u64, prev: Option<BlockHash>, posfinal: bool, anchordepth: i64| {
 			let mut v = json!({
@@ -6534,8 +6522,30 @@ mod tests {
 		w.store.put_participation("p-final", "{}", "[]", "[]").unwrap();
 		w.store.set_participation("p-final", "released", None, Some(&part_round_txid)).unwrap();
 
+		let mut b100 = elements::Block {
+			header: make_hdr(100, 50, BlockHash::all_zeros()),
+			txdata: vec![normal_tx.clone(), claim_tx.clone(), part_round_tx.clone()],
+		};
+		super::super::chain::commit_block_witnesses(&mut b100);
+		let h100 = b100.header.clone();
+		let hash100 = h100.block_hash();
+		let h101 = make_hdr(101, 51, hash100);
+		let hash101 = h101.block_hash();
+		let h102 = make_hdr(102, 52, hash101);
+		let hash102 = h102.block_hash();
+		let h103 = make_hdr(103, 53, hash102);
+		let hash103 = h103.block_hash();
+		let h104 = make_hdr(104, 54, hash103);
+		let hash104 = h104.block_hash();
+		let h105 = make_hdr(105, 55, hash104);
+		let hash105 = h105.block_hash();
+		let h106 = make_hdr(106, 56, hash105);
+		let hash106 = h106.block_hash();
+
 		let mut blocks = BTreeMap::new();
 		blocks.insert(100, hash100);
+		let mut blocks_hex = BTreeMap::new();
+		blocks_hex.insert(hash100.to_string(), hex(&elements::encode::serialize(&b100)));
 		let mut headers_hex = BTreeMap::new();
 		for hdr in [&h100, &h101, &h102, &h103, &h104, &h105, &h106] {
 			headers_hex.insert(hdr.block_hash().to_string(), hex(&elements::encode::serialize(hdr)));
@@ -6555,7 +6565,7 @@ mod tests {
 		unspent.insert((claim_txid.clone(), 0));
 
 		let state = Arc::new(Mutex::new(NodeState {
-			tip_height: 100, tip_hash: hash100, blocks, headers_hex, headers_verbose,
+			tip_height: 100, tip_hash: hash100, blocks, blocks_hex, headers_hex, headers_verbose,
 			tx_blocks, tx_hex, unspent, rawtx_calls: 0, drop_depth_on_rawtx: None,
 		}));
 		let stop = Arc::new(AtomicBool::new(false));
@@ -6597,12 +6607,25 @@ mod tests {
 								None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
 							}
 						},
+						"getblock" => {
+							let hash = call["params"][0].as_str().unwrap_or("");
+							match s.blocks_hex.get(hash) {
+								Some(h) => json!(h),
+								None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+							}
+						},
 						"getblockheader" => {
 							let hash = call["params"][0].as_str().unwrap_or("").to_string();
 							let verbose = call["params"][1] == json!(true);
 							if verbose {
 								match s.headers_verbose.get(&hash) {
-									Some(v) => v.clone(),
+									Some(v) => {
+										let mut out = v.clone();
+										if out.get("hash").is_none() {
+											out["hash"] = json!(hash);
+										}
+										out
+									},
 									None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
 								}
 							} else {
@@ -7090,7 +7113,6 @@ mod tests {
 		use std::net::TcpListener;
 		use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 		use elements::BlockHash;
-		use elements::hashes::sha256d;
 
 		let _serial = super::super::chain::gap_serial();
 		let dir = bare_wallet("recheck-union-from-spent");
@@ -7168,28 +7190,12 @@ mod tests {
 		};
 		let conflict_txid = conflict_tx.txid().to_string();
 
-		let compute_mr = |txs: &[Transaction]| -> elements::TxMerkleNode {
-			let mut level: Vec<[u8; 32]> = txs.iter().map(|t| t.txid().to_byte_array()).collect();
-			while level.len() > 1 {
-				if level.len() % 2 == 1 {
-					level.push(*level.last().unwrap());
-				}
-				level = level.chunks(2).map(|p| {
-					let mut buf = [0u8; 64];
-					buf[..32].copy_from_slice(&p[0]);
-					buf[32..].copy_from_slice(&p[1]);
-					sha256d::Hash::hash(&buf).to_byte_array()
-				}).collect();
-			}
-			elements::TxMerkleNode::from_byte_array(level[0])
-		};
 		let make_block = |height: u32, prev: BlockHash, time: u32, txs: Vec<Transaction>| -> elements::Block {
-			let merkle_root = compute_mr(&txs);
-			elements::Block {
+			let mut blk = elements::Block {
 				header: elements::BlockHeader {
 					version: 4,
 					prev_blockhash: prev,
-					merkle_root,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
 					time,
 					height,
 					bitcoin_anchor: Some((height, BlockHash::from_byte_array([height as u8; 32]))),
@@ -7200,7 +7206,9 @@ mod tests {
 					},
 				},
 				txdata: txs,
-			}
+			};
+			super::super::chain::commit_block_witnesses(&mut blk);
+			blk
 		};
 		let b100 = make_block(100, BlockHash::all_zeros(), 1_700_000_000, vec![board_tx.clone(), shared_funding_tx.clone()]);
 		let hash100 = b100.block_hash();
@@ -7393,7 +7401,6 @@ mod tests {
 		let h100_old = make_hdr(100, BlockHash::all_zeros(), now_chain - 60, 0x01);
 		let hash100_old = h100_old.block_hash();
 		let h100_new = make_hdr(100, BlockHash::all_zeros(), now_chain, 0x02);
-		let hash100_new = h100_new.block_hash();
 
 		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
 		let addr = listener.local_addr().unwrap();
@@ -7437,7 +7444,18 @@ mod tests {
 		w.store.add_final_rounds(&BTreeSet::from([r_reorged.clone()])).unwrap();
 
 		// 2. Offline-expired confirmed-final round: ABSENT from `final_round`, confirmed final on the live node!
-		let r_offline_final = "bb".repeat(32);
+		let r_offline_tx = Transaction {
+			version: 2, lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([0xbb; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![],
+		};
+		let r_offline_final = r_offline_tx.txid().to_string();
+		let mut b100_new = elements::Block { header: h100_new, txdata: vec![r_offline_tx] };
+		super::super::chain::commit_block_witnesses(&mut b100_new);
+		let hash100_new = b100_new.block_hash();
 		let b_offline_final = seed_board(&w, 2, "p-offline-final");
 		w.store.put_participation("p-offline-final", "{}", &json!([b_offline_final]).to_string(), "[]").unwrap();
 		w.store.set_participation("p-offline-final", "released", Some(&"e2".repeat(32)), Some(&r_offline_final)).unwrap();
@@ -7449,9 +7467,10 @@ mod tests {
 		let stop_srv = stop.clone();
 		let srv_data = Arc::new(Mutex::new((
 			hash100_new,
-			hex(&elements::encode::serialize(&h100_new)),
+			hex(&elements::encode::serialize(&b100_new.header)),
 			r_offline_final.clone(),
 			now_chain,
+			hex(&elements::encode::serialize(&b100_new)),
 		)));
 		let server = std::thread::spawn(move || {
 			for stream in listener.incoming() {
@@ -7484,6 +7503,14 @@ mod tests {
 						"getblockhash" => match call["params"][0].as_u64() {
 							Some(100) => json!(d.0.to_string()),
 							_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
+						},
+						"getblock" => {
+							let hash = call["params"][0].as_str().unwrap_or("");
+							if hash == d.0.to_string() {
+								json!(d.4)
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
 						},
 						"getblockheader" => {
 							let hash = call["params"][0].as_str().unwrap_or("");

@@ -1032,12 +1032,6 @@ mod tests {
 	fn node(state: Arc<Mutex<Node>>) -> String {
 		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let url = format!("http://{}/", listener.local_addr().unwrap());
-		let header = elements::BlockHeader {
-			version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(), merkle_root: elements::TxMerkleNode::all_zeros(),
-			time: NOW, height: 5, ext: Default::default(), bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())), pos_witness: None,
-		};
-		let block = header.block_hash().to_string();
-		let header_hex = hex(&elements::encode::serialize(&header));
 		std::thread::spawn(move || {
 			let answer = |call: &Value| -> Value {
 				let s = state.lock().unwrap();
@@ -1046,6 +1040,17 @@ mod tests {
 				if s.fail.contains(&method) {
 					return json!({"id": id, "result": null, "error": {"code": -1, "message": format!("{} failed", method)}});
 				}
+				let mut blk = elements::Block {
+					header: elements::BlockHeader {
+						version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(), merkle_root: elements::TxMerkleNode::all_zeros(),
+						time: NOW, height: 5, ext: Default::default(), bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())), pos_witness: None,
+					},
+					txdata: s.txs.clone(),
+				};
+				super::super::chain::commit_block_witnesses(&mut blk);
+				let block = blk.block_hash().to_string();
+				let header_hex = hex(&elements::encode::serialize(&blk.header));
+				let block_hex = hex(&elements::encode::serialize(&blk));
 				let result = match method {
 					"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": 5, "headers": 5, "bestblockhash": block,
 						"mediantime": NOW, "initialblockdownload": false}),
@@ -1055,6 +1060,7 @@ mod tests {
 					"dumpassetlabels" => json!({}),
 					"getmempoolinfo" => json!({"mempoolminfee": 0.00001, "minrelaytxfee": 0.00001}),
 					"getblockhash" => json!(block),
+					"getblock" => json!(block_hex),
 					"getblockheader" if params[1] == json!(false) => json!(header_hex),
 					"getblockheader" => json!({"hash": block, "confirmations": 1, "height": 5, "mediantime": NOW, "poscertified": true}),
 					"getrawtransaction" => match tx(&params[0]) {

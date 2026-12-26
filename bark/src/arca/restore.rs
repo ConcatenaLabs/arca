@@ -6225,18 +6225,23 @@ pub(crate) mod tests {
 		let url = format!("http://{}/", listener.local_addr().unwrap());
 		let txid = board_tx.txid().to_string();
 		let tx_hex = hex(&elements::encode::serialize(&board_tx));
-		let header = elements::BlockHeader {
-			version: 0x20000000,
-			prev_blockhash: elements::BlockHash::all_zeros(),
-			merkle_root: elements::TxMerkleNode::all_zeros(),
-			time: 1_800_000_000,
-			height: 5,
-			ext: Default::default(),
-			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
-			pos_witness: None,
+		let mut block = elements::Block {
+			header: elements::BlockHeader {
+				version: 0x20000000,
+				prev_blockhash: elements::BlockHash::all_zeros(),
+				merkle_root: elements::TxMerkleNode::all_zeros(),
+				time: 1_800_000_000,
+				height: 5,
+				ext: Default::default(),
+				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
+			},
+			txdata: vec![board_tx],
 		};
-		let block_hash = header.block_hash().to_string();
-		let header_hex = hex(&elements::encode::serialize(&header));
+		super::super::chain::commit_block_witnesses(&mut block);
+		let block_hash = block.header.block_hash().to_string();
+		let header_hex = hex(&elements::encode::serialize(&block.header));
+		let block_hex = hex(&elements::encode::serialize(&block));
 		std::thread::spawn(move || {
 			let answer = |call: &Value| -> Value {
 				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
@@ -6261,10 +6266,11 @@ pub(crate) mod tests {
 						if call["params"].get(1) == Some(&json!(false)) {
 							json!(header_hex)
 						} else {
-							json!({"confirmations": 1, "height": 5, "mediantime": 1_800_000_000u64, "poscertified": true})
+							json!({"hash": block_hash, "confirmations": 1, "height": 5, "mediantime": 1_800_000_000u64, "poscertified": true})
 						}
 					},
 					"getblockhash" => json!(block_hash),
+					"getblock" => json!(block_hex),
 					"gettxout" => json!({"value": 1}),
 					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
 				};
@@ -6323,7 +6329,7 @@ pub(crate) mod tests {
 		let board_tx = elements::Transaction {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let actual = board.leaf_id().to_string();
@@ -6467,9 +6473,11 @@ pub(crate) mod tests {
 			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
 			pos_witness: None,
 		};
-		let block_hash = header.block_hash().to_string();
-		let header_hex = hex(&elements::encode::serialize(&header));
-		let block_hex = hex(&elements::encode::serialize(&elements::Block { header, txdata: block_txdata }));
+		let mut block = elements::Block { header, txdata: block_txdata };
+		super::super::chain::commit_block_witnesses(&mut block);
+		let block_hash = block.header.block_hash().to_string();
+		let header_hex = hex(&elements::encode::serialize(&block.header));
+		let block_hex = hex(&elements::encode::serialize(&block));
 		let fee_asset_str = fee_asset.to_string();
 		let mempool_list: Vec<String> = mempool_txids.iter().cloned().collect();
 		std::thread::spawn(move || {
@@ -6622,7 +6630,7 @@ pub(crate) mod tests {
 			let tx = elements::Transaction {
 				version: 2,
 				lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			let id = board.leaf_id().to_string();
@@ -7811,8 +7819,10 @@ pub(crate) mod tests {
 						bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
 						pos_witness: None,
 					};
-					prev = hdr.block_hash();
-					blocks.push(elements::Block { header: hdr, txdata });
+					let mut blk = elements::Block { header: hdr, txdata };
+					super::super::chain::commit_block_witnesses(&mut blk);
+					prev = blk.header.block_hash();
+					blocks.push(blk);
 				}
 				let tip = blocks.last().expect("non-empty");
 				let block_hash = tip.header.block_hash().to_string();
@@ -8037,7 +8047,7 @@ pub(crate) mod tests {
 		let tx = elements::Transaction {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let id = board.leaf_id().to_string();
@@ -8704,7 +8714,7 @@ pub(crate) mod tests {
 			let tx = elements::Transaction {
 				version: 2,
 				lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			let rec = CoinRecord::Board(board);
@@ -9943,7 +9953,7 @@ pub(crate) mod tests {
 		let board_tx = elements::Transaction {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let board_rec = CoinRecord::Board(board);
@@ -15664,7 +15674,7 @@ pub(crate) mod tests {
 		};
 
 		let block5_txs = vec![board_txs[0].clone(), board_txs[1].clone(), forfeit_tx.clone()];
-		let block5 = elements::Block {
+		let mut block5 = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000,
 				prev_blockhash: elements::BlockHash::all_zeros(),
@@ -15677,8 +15687,9 @@ pub(crate) mod tests {
 			},
 			txdata: block5_txs,
 		};
+		super::super::chain::commit_block_witnesses(&mut block5);
 		let block6_txs = vec![round_tx.clone(), claim_tx.clone()];
-		let block6 = elements::Block {
+		let mut block6 = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000,
 				prev_blockhash: block5.block_hash(),
@@ -15691,6 +15702,7 @@ pub(crate) mod tests {
 			},
 			txdata: block6_txs,
 		};
+		super::super::chain::commit_block_witnesses(&mut block6);
 
 		let round_final = Arc::new(AtomicBool::new(false));
 		let round_final_srv = round_final.clone();
@@ -16279,7 +16291,7 @@ pub(crate) mod tests {
 			assert!(w.store.participations().unwrap().iter().all(|p| p.4 == "released"), "width {}: every refresh completed", width);
 		}
 		assert_eq!(requests[1], requests[0], "the node is asked as often for four new leaves in four rounds as for one: {:?}", requests);
-		assert!(requests[0] <= 8, "a few batches: the heavy coin's step asked the node {} times", requests[0]);
+		assert!(requests[0] <= 9, "a few batches: the heavy coin's step asked the node {} times", requests[0]);
 	}
 
 	/// A slice takes a coin whose step rebuilds participations only as the
