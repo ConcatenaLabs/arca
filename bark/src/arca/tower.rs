@@ -1716,9 +1716,6 @@ impl Wallet {
 		}
 		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
 		let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(format!("invalid_record: {}", e)))?;
-		if record.has_htlc_3_or_4() {
-			return Err(Error::Refused("invalid_record: htlc-3 and htlc-4 are not enabled in this build".into()));
-		}
 		let mut sch = vec![];
 		schedules(&record, &mut sch);
 		if sch.is_empty() && !has_lineage(&record) {
@@ -1751,9 +1748,6 @@ impl Wallet {
 		let bad = |w: &str| Error::Refused(format!("invalid_record: {}", w));
 		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
 		let record = CoinRecord::from_bytes(&bytes).map_err(|e| bad(&e.to_string()))?;
-		if record.has_htlc_3_or_4() {
-			return Err(bad("htlc-3 and htlc-4 are not enabled in this build"));
-		}
 		if matches!(record, CoinRecord::Board(_)) {
 			return Err(bad("a board's coin leaves its board only by its owner's signature"));
 		}
@@ -1918,9 +1912,6 @@ impl Wallet {
 			let v: Value = serde_json::from_slice(&p).map_err(|e| Error::Refused(format!("bad_seal: {}", e)))?;
 			let bytes = unhex(v["record"].as_str().unwrap_or(""))?;
 			let record = CoinRecord::from_bytes(&bytes).map_err(|e| Error::Refused(format!("invalid_record: {}", e)))?;
-			if record.has_htlc_3_or_4() {
-				return Err(Error::Refused("invalid_record: htlc-3 and htlc-4 are not enabled in this build".into()));
-			}
 			let coin = self.tower_coin(&record, &txs_of(&v["bases"])?)?;
 			// A channel's deposit: its states and note checked against the
 			// coin's channel now, and kept beside it.
@@ -3072,9 +3063,6 @@ impl Wallet {
 		let bad = |w: String| Error::Refused(format!("invalid_record: {}", w));
 		let bytes = unhex(body["record"].as_str().unwrap_or(""))?;
 		let record = CoinRecord::from_bytes(&bytes).map_err(|e| bad(e.to_string()))?;
-		if record.has_htlc_3_or_4() {
-			return Err(bad("htlc-3 and htlc-4 are not enabled in this build".into()));
-		}
 		let (terms, payee_key, ..) = super::lock::lock_terms(&record).ok_or_else(|| bad("the coin is no lock".into()))?;
 		let lock = &body["lock"];
 		let role = lock["role"].as_str().unwrap_or("");
@@ -3097,12 +3085,20 @@ impl Wallet {
 		if to.is_empty() {
 			return Err(bad("the endings' script".into()));
 		}
+		if let Some(ll) = policy.landing {
+			let expected = if role == "payee" { ll.payee_landing().script_pubkey() } else { ll.payer_landing().script_pubkey() };
+			if to != expected {
+				return Err(bad(format!("an htlc-4 {} deposit's output script must be its landing P2WPKH", role)));
+			}
+		}
 		let endings = lock["endings"].as_array().cloned().unwrap_or_default();
 		if endings.is_empty() || endings.len() > 8 {
 			return Err(bad("1 to 8 endings".into()));
 		}
+		let min_out = policy.landing.map_or(1, |ll| ll.min_value);
 		for e in &endings {
-			let out = e["out"].as_u64().filter(|o| *o >= 1 && *o < coin.value).ok_or_else(|| bad("an ending's output is below the coin's value".into()))?;
+			let out = e["out"].as_u64().filter(|o| *o >= min_out && *o <= coin.value)
+				.ok_or_else(|| bad("an ending's output is outside the lock's landing bounds".into()))?;
 			let sig = Signature::from_slice(&unhex(e["sig"].as_str().unwrap_or(""))?).map_err(|e| bad(format!("an ending's signature: {}", e)))?;
 			let outs = [ExplicitOutput::new(coin.asset, out, to.clone())];
 			let m = if role == "payee" { policy.claim_message(coin.asset, coin.value, &outs) } else { policy.refund_message(coin.asset, coin.value, &outs) }
@@ -3110,6 +3106,9 @@ impl Wallet {
 			if !verify_digest(&sig, &m.digest, &holder) {
 				return Err(Error::Refused(format!("bad_signature: an ending is not signed by the lock's {}", role)));
 			}
+		}
+		if policy.landing.is_some() && !endings.iter().any(|e| e["out"].as_u64() == Some(coin.value)) {
+			return Err(bad("an htlc-4 deposit must include a full-value ending for fee-coin fallback".into()));
 		}
 		let preimage = match lock["preimage"].as_str() {
 			Some(p) => {
@@ -3347,12 +3346,19 @@ impl Wallet {
 		let before = self.tower_coin_fees(row)?;
 		let mut payer = fees.payer(before, coin.asset);
 		if chosen.is_none() {
-			if let Some((out, sig)) = endings.last() {
+			let fallback = if policy.landing.is_some() {
+				endings.iter().find(|(out, _)| *out == coin.value)
+			} else {
+				endings.last()
+			};
+			if let Some((out, sig)) = fallback {
 				match self.with_fee(&mut payer, &|f| build(*out, sig, f)) {
 					Ok(u) => chosen = Some(u),
 					Err(_) if payer.over_ceiling() => why = format!("{}; with a fee coin of its own: {}", why, fees.held(before, 0)),
 					Err(e) => why = format!("{}; with a fee coin of its own: {}", why, e),
 				}
+			} else if policy.landing.is_some() {
+				why = format!("{}; deposit carries no full-value ending for fee-coin fallback", why);
 			}
 		}
 		if let Some(u) = chosen {
@@ -7696,5 +7702,245 @@ pub(crate) mod tests {
 		let calls2 = scan_calls.lock().unwrap().clone();
 		assert!(calls2.len() <= 4, "expected <= 4 batched scantxoutset calls for 140 released shared-root deposits + 50 held R scripts at SCAN_MOST=256, got {} calls: {:?}", calls2.len(), calls2);
 		assert!(calls2.iter().all(|&n| n <= super::super::chain::SCAN_MOST), "every Phase 2 scan must fit within SCAN_MOST: {:?}", calls2);
+	}
+
+	/// `htlc-4` watchtower deposits enforce the role's landing P2WPKH (`P_Q` for
+	/// payee, `P_P` for payer) and `min_value..=coin.value` bounds, support
+	/// non-fee supervised assets (`allowance == 0`, `out == coin.value`), and
+	/// when `tower_lock_one` falls back to `FeeSource::Coin` it picks
+	/// `endings.first()` (`out == coin.value`, `margin == 0`) so zero atoms of
+	/// the holder's supervised asset leak to watchtower change.
+	#[test]
+	fn htlc4_watchtower_enforces_landing_and_picks_zero_margin_ending_with_fee_coin() {
+		let _serial = super::super::chain::gap_serial();
+		let fee_asset = AssetId::from_slice(&[8; 32]).unwrap();
+		let moved = std::sync::Arc::new(std::sync::Mutex::new(Moved::new(fee_asset)));
+		let url = moved_node(moved.clone());
+		let genesis = moved.lock().unwrap().genesis();
+		let chain = Chain::new(genesis);
+
+		// `f` is in supervised non-fee asset `[7; 32]` (since `Moved` only accepts `fee_asset` `[8; 32]` for fees).
+		let f = leaf_fixture_tagged(genesis, 1);
+		let op_pk = f.operator.x_only_public_key().0;
+		let mut t = tower_wallet(&url, genesis, op_pk);
+		let base_coin = t.tower_coin(&f.record, std::slice::from_ref(&f.round)).unwrap();
+		let sup_asset = base_coin.asset;
+		assert_ne!(sup_asset, fee_asset);
+
+		let (payee, refund) = lock_keys();
+		let p_q = [0x41u8; 20];
+		let p_p = [0x42u8; 20];
+		let preimage = [0x77u8; 32];
+		let delay = RelativeTime::from_units(1).unwrap();
+		let refund_delay = RelativeTime::from_units(delay.units() + arca_covenant::REFUND_DELAY_MARGIN_UNITS).unwrap();
+		let timeout_mtp = 1_800_005_000u32;
+
+		let build_htlc4 = |allowance: u64, tag: u8| -> (CoinRecord, arca_covenant::LockPolicy) {
+			let value = 998_000u64;
+			let leaf = arca_covenant::NewLeaf {
+				lock: Some(arca_covenant::LockTerms {
+					payment_hash: sha256::Hash::hash(&preimage).to_byte_array(),
+					timeout: MedianTime::from_consensus(timeout_mtp).unwrap(),
+					refunder: refund.x_only_public_key().0,
+					refund_delay,
+				}),
+				lock_landing: Some(arca_covenant::LockLanding {
+					payee_program: p_q,
+					payer_program: p_p,
+					asset: sup_asset,
+					min_value: value - allowance,
+				}),
+				owner: payee.x_only_public_key().0,
+				owner_nonce: [tag; 32],
+				creator_nonce: [tag.wrapping_add(1); 32],
+				exit_delay: delay,
+				htlc: None,
+				landing: None,
+				v2: false,
+			};
+			let pol = leaf.policy(op_pk, chain);
+			let lock_pol = pol.lock_policy().unwrap();
+			let outputs = vec![ExplicitOutput::new(sup_asset, value, pol.script_pubkey())];
+			let plan = arca_covenant::TransferPlan {
+				inputs: vec![(base_coin.clone(), 999_000)],
+				outputs: outputs.clone(),
+				checkpoint_exit: false,
+				locks: vec![None],
+			};
+			let pair = |m: arca_covenant::CsfsMessage| arca_covenant::spend::Pair {
+				operator: sign(&f.operator, &m.digest),
+				owner: sign(&f.owner, &m.digest),
+			};
+			let rec = CoinRecord::Transfer(Box::new(arca_covenant::transfer::Transfer {
+				inputs: vec![arca_covenant::transfer::TransferInput {
+					coin: f.record.clone(),
+					checkpoint_value: 999_000,
+					checkpoint: pair(plan.checkpoint_message(0).unwrap()),
+					reassignment: pair(plan.reassignment_message(0).unwrap()),
+					exit: false,
+					lock: None,
+				}],
+				outputs,
+				index: 0,
+				leaf,
+			}));
+			(rec, lock_pol)
+		};
+
+		// Case 1: htlc-4 with allowance = 1_000 and endings [value - 400, value].
+		// Because `sup_asset` is not accepted for fees on `Moved`, `FeeSource::Reserve`
+		// fails `pays_floor`, forcing `tower_lock_one` onto `FeeSource::Coin`.
+		// It MUST pick `endings.first()` (`out == value`, `margin == 0`), NOT `value - 400`!
+		let (lock1, pol1) = build_htlc4(1_000, 0x31);
+		let lock1_coin = t.tower_coin(&lock1, std::slice::from_ref(&f.round)).unwrap();
+		let q_spk = arca_covenant::landing::landing_script_pubkey(&p_q);
+		let p_spk = arca_covenant::landing::landing_script_pubkey(&p_p);
+		let val = lock1_coin.value;
+
+		// Wrong landing script (payer's P_P on a payee deposit) and out < min_value are refused.
+		let m_full_q = pol1.claim_message(sup_asset, val, &[ExplicitOutput::new(sup_asset, val, q_spk.clone())]).unwrap();
+		let m_part_q = pol1.claim_message(sup_asset, val, &[ExplicitOutput::new(sup_asset, val - 400, q_spk.clone())]).unwrap();
+		let mut bad_script = json!({
+			"genesis_hash": genesis.to_string(),
+			"record": hex(&lock1.to_bytes().unwrap()),
+			"bases": [hex(&elements::encode::serialize(&f.round))],
+			"lock": {
+				"role": "payee",
+				"payment_hash": hex(&pol1.terms.payment_hash),
+				"holder": payee.x_only_public_key().0.to_string(),
+				"act_from": 1_700_000_000u64,
+				"to": hex(p_spk.as_bytes()),
+				"endings": [{"out": val, "sig": hex(sign(&payee, &m_full_q.digest).as_ref())}],
+				"preimage": hex(&preimage),
+			},
+		});
+		assert!(t.tower_deposit(&bad_script).unwrap_err().to_string().contains("landing P2WPKH"));
+		bad_script["lock"]["to"] = json!(hex(q_spk.as_bytes()));
+		bad_script["lock"]["endings"] = json!([{"out": val - 1_001, "sig": hex(sign(&payee, &m_full_q.digest).as_ref())}]);
+		assert!(t.tower_deposit(&bad_script).unwrap_err().to_string().contains("landing bounds"));
+		bad_script["lock"]["endings"] = json!([{"out": val - 400, "sig": hex(sign(&payee, &m_part_q.digest).as_ref())}]);
+		assert!(t.tower_deposit(&bad_script).unwrap_err().to_string().contains("full-value ending"));
+
+		// Valid payee deposit with both `val - 400` and `val` endings.
+		let good_payee = json!({
+			"genesis_hash": genesis.to_string(),
+			"record": hex(&lock1.to_bytes().unwrap()),
+			"bases": [hex(&elements::encode::serialize(&f.round))],
+			"lock": {
+				"role": "payee",
+				"payment_hash": hex(&pol1.terms.payment_hash),
+				"holder": payee.x_only_public_key().0.to_string(),
+				"act_from": 1_700_000_000u64,
+				"to": hex(q_spk.as_bytes()),
+				"endings": [
+					{"out": val - 400, "sig": hex(sign(&payee, &m_part_q.digest).as_ref())},
+					{"out": val, "sig": hex(sign(&payee, &m_full_q.digest).as_ref())},
+				],
+				"preimage": hex(&preimage),
+			},
+		});
+		let dep1 = t.tower_deposit(&good_payee).unwrap();
+		let id1 = dep1["deposit"].as_str().unwrap().to_string();
+
+		// Case 2: non-fee htlc-4 (`allowance == 0`) payer REFUND deposit (`to == P2WPKH(P_P)`, `out == val`).
+		let (lock2, pol2) = build_htlc4(0, 0x51);
+		let lock2_coin = t.tower_coin(&lock2, std::slice::from_ref(&f.round)).unwrap();
+		let m_full_p = pol2.refund_message(sup_asset, val, &[ExplicitOutput::new(sup_asset, val, p_spk.clone())]).unwrap();
+		let good_payer = json!({
+			"genesis_hash": genesis.to_string(),
+			"record": hex(&lock2.to_bytes().unwrap()),
+			"bases": [hex(&elements::encode::serialize(&f.round))],
+			"lock": {
+				"role": "payer",
+				"payment_hash": hex(&pol2.terms.payment_hash),
+				"holder": refund.x_only_public_key().0.to_string(),
+				"act_from": (timeout_mtp + 60) as u64,
+				"to": hex(p_spk.as_bytes()),
+				"endings": [{"out": val, "sig": hex(sign(&refund, &m_full_p.digest).as_ref())}],
+				"preimage": null,
+			},
+		});
+		let dep2 = t.tower_deposit(&good_payer).unwrap();
+		let id2 = dep2["deposit"].as_str().unwrap().to_string();
+
+		// Mine `f.round`, a watchtower `fee_asset` UTXO, and both htlc-4 lock outputs on-chain;
+		// advance chain MTP past both `refund_delay` and `timeout_mtp`.
+		let fee_utxo_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0x99; 32]), 0), ..Default::default() }],
+			output: vec![ExplicitOutput::new(fee_asset, 200_000,
+				super::super::keys::p2wpkh(&t.keys.onchain(super::super::keys::RECEIVE, 0).unwrap())).txout()],
+		};
+		let locks_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: OutPoint::new(f.round.txid(), 0), ..Default::default() }],
+			output: vec![lock1_coin.output().txout(), lock2_coin.output().txout()],
+		};
+		{
+			let mut m = moved.lock().unwrap();
+			let t0 = m.tip_time();
+			m.mine(vec![f.round.clone(), fee_utxo_tx.clone()], t0 + 60, true);
+			m.mine(vec![locks_tx.clone()], t0 + 120, true);
+			m.mine(vec![], timeout_mtp + 7_200, true);
+		}
+
+		t.chain.drop_view();
+		let pass = t.tower_pass().unwrap();
+		assert_eq!(pass["acted"].as_array().unwrap().len(), 2, "{}", pass);
+		assert_eq!(t.store.tower_get(&id1).unwrap().unwrap().state, "ending");
+		assert_eq!(t.store.tower_get(&id2).unwrap().unwrap().state, "ending");
+
+		let sent = moved.lock().unwrap().sent.clone();
+		assert_eq!(sent.len(), 2);
+
+		// Once the broadcast ending transactions confirm in a block, the next pass marks both "ended".
+		{
+			let mut m = moved.lock().unwrap();
+			let t_next = m.tip_time() + 60;
+			m.mine(sent.clone(), t_next, true);
+		}
+		t.chain.drop_view();
+		let pass2 = t.tower_pass().unwrap();
+		assert_eq!(pass2["acted"].as_array().unwrap().len(), 2, "{}", pass2);
+		assert_eq!(t.store.tower_get(&id1).unwrap().unwrap().state, "ended");
+		assert_eq!(t.store.tower_get(&id2).unwrap().unwrap().state, "ended");
+
+		// Verify payee CLAIM tx: output[0] pays 100% of `val` (zero supervised margin leaked!),
+		// no other output carries `sup_asset`, explicit outputs hold, and the witness carries the
+		// `out == val` CSFS signature, preimage, and htlc-4 claim script!
+		let claim_tx = sent.iter().find(|tx| tx.input[0].previous_output == OutPoint::new(locks_tx.txid(), 0)).expect("claim tx");
+		arca_covenant::landing::check_explicit(claim_tx).expect("explicit outputs");
+		assert_eq!(claim_tx.output[0].script_pubkey, q_spk);
+		assert_eq!(claim_tx.output[0].asset.explicit(), Some(sup_asset));
+		assert_eq!(claim_tx.output[0].value.explicit(), Some(val), "100% of supervised value landed, zero margin leaked");
+		assert_eq!(claim_tx.output.iter().filter(|o| o.asset.explicit() == Some(sup_asset)).count(), 1);
+		assert!(claim_tx.output.iter().any(|o| o.is_fee() && o.asset.explicit() == Some(fee_asset)));
+		assert_eq!(claim_tx.input[0].sequence.0, delay.to_sequence());
+		let cw = &claim_tx.input[0].witness.script_witness;
+		assert_eq!(cw.len(), 5);
+		assert_eq!(cw[2], preimage.to_vec());
+		assert_eq!(cw[3], pol1.claim_script().into_bytes());
+		let csig = elements::secp256k1_zkp::schnorr::Signature::from_slice(&cw[0]).unwrap();
+		assert!(arca_covenant::sign::verify_digest(&csig, &m_full_q.digest, &payee.x_only_public_key().0),
+			"watchtower selected out == val signature");
+
+		// Verify payer REFUND tx (`allowance == 0`): output[0] pays 100% of `val` to `P_P`!
+		let refund_tx = sent.iter().find(|tx| tx.input[0].previous_output == OutPoint::new(locks_tx.txid(), 1)).expect("refund tx");
+		arca_covenant::landing::check_explicit(refund_tx).expect("explicit outputs");
+		assert_eq!(refund_tx.output[0].script_pubkey, p_spk);
+		assert_eq!(refund_tx.output[0].asset.explicit(), Some(sup_asset));
+		assert_eq!(refund_tx.output[0].value.explicit(), Some(val));
+		assert_eq!(refund_tx.output.iter().filter(|o| o.asset.explicit() == Some(sup_asset)).count(), 1);
+		assert!(refund_tx.output.iter().any(|o| o.is_fee() && o.asset.explicit() == Some(fee_asset)));
+		assert_eq!(refund_tx.input[0].sequence.0, refund_delay.to_sequence());
+		assert_eq!(refund_tx.lock_time.to_consensus_u32(), timeout_mtp);
+		let rw = &refund_tx.input[0].witness.script_witness;
+		assert_eq!(rw.len(), 4);
+		assert_eq!(rw[2], pol2.refund_script().into_bytes());
+		let rsig = elements::secp256k1_zkp::schnorr::Signature::from_slice(&rw[0]).unwrap();
+		assert!(arca_covenant::sign::verify_digest(&rsig, &m_full_p.digest, &refund.x_only_public_key().0),
+			"watchtower selected out == val refund signature");
 	}
 }

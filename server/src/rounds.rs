@@ -381,6 +381,62 @@ pub struct RoundConfig {
 	pub no_sweep: bool,
 }
 
+/// Splits each planned batch by accumulator-record capability, supervised
+/// `landing-2` and `htlc-3` capability, `vest-1` vest date, and `claim-1`
+/// deadline (on no-sweep rounds).
+fn split_planned_batches(
+	planned: Vec<BatchPlan>,
+	rows: &[&ParticipationRow],
+	no_sweep: bool,
+	may_accumulate: impl Fn(&AssetId) -> bool,
+	is_supervised: impl Fn(&AssetId) -> bool,
+	reads_accumulator: impl Fn(usize) -> bool,
+) -> Vec<BatchPlan> {
+	// vest-1 leaves rest in batches of their own, one for each vest
+	// time: their lowest nodes' RECLAIM waits for it
+	// ([`arca_covenant::tree::TreeError::VestBatch`]).
+	let vest_of = |(k, j): (usize, usize)| match &rows[k].outputs[j].kind {
+		WantedKind::Leaf { claim, .. } => claim.as_ref().and_then(|c| c.vest).map(|v| v.to_consensus_u32()),
+		_ => None,
+	};
+	// Without a sweep, claim leaves rest in batches of their own, one for
+	// each deadline: such a batch is served until its claims' deadline
+	// and the service horizon after it ([`Params::collect_mtp`]), so that
+	// a holder takes its claim up through the operator whenever it vests,
+	// and no other leaf's batch is served longer for it.
+	let deadline_of = |(k, j): (usize, usize)| match &rows[k].outputs[j].kind {
+		WantedKind::Leaf { claim: Some(c), .. } if no_sweep => Some(c.deadline.to_consensus_u32()),
+		_ => None,
+	};
+	// A supervised asset's leaves wanted by participations whose wallets
+	// do not read landing-2 rest in a batch with no landing-2 leaf, and
+	// any batch carrying an htlc-3 leaf splits away participations whose
+	// wallets do not read htlc-3: every wallet in a batch rebuilds the
+	// whole published batch to check its own leaf.
+	let reads_landing_2 = |k: usize| arca_covenant::reads_format(&rows[k].record_formats, arca_covenant::LANDING_2);
+	let reads_htlc_3 = |k: usize| arca_covenant::reads_format(&rows[k].record_formats, arca_covenant::HTLC_3);
+	let mut out = vec![];
+	for b in planned {
+		let split = !b.own && may_accumulate(&b.asset);
+		let supervised = is_supervised(&b.asset);
+		let has_htlc_3 = supervised && b.leaves.iter().any(|&(k, j)| {
+			matches!(&rows[k].outputs[j].kind, WantedKind::Leaf { template, .. } if template == arca_covenant::HTLC_3)
+		});
+		let mut by: BTreeMap<(bool, bool, bool, Option<u32>, Option<u32>), Vec<(usize, usize)>> = BTreeMap::new();
+		for l in b.leaves {
+			by.entry((
+				split && !reads_accumulator(l.0),
+				supervised && !reads_landing_2(l.0),
+				has_htlc_3 && !reads_htlc_3(l.0),
+				vest_of(l),
+				deadline_of(l),
+			)).or_default().push(l);
+		}
+		out.extend(by.into_iter().map(|((unread, _, _, _, _), leaves)| BatchPlan { asset: b.asset, leaves, own: b.own, tree: b.tree || unread }));
+	}
+	out
+}
+
 /// The lowest nodes of the batch leaves a coin rests on, each paired with its
 /// batch leaf's asset: its own, or each up its lineage of reassignments and
 /// order fills; `None` when it rests on an accumulator batch, which has none
@@ -2142,47 +2198,14 @@ impl Rounds {
 		} else {
 			self.config.holder_batches.min(self.wallet.issuing_coins(None).await?.saturating_sub(assets.len() + reserved))
 		};
-		// vest-1 leaves rest in batches of their own, one for each vest
-		// time: their lowest nodes' RECLAIM waits for it
-		// ([`arca_covenant::tree::TreeError::VestBatch`]).
-		let vest_of = |(k, j): (usize, usize)| match &rows[k].outputs[j].kind {
-			WantedKind::Leaf { claim, .. } => claim.as_ref().and_then(|c| c.vest).map(|v| v.to_consensus_u32()),
-			_ => None,
-		};
-		// Without a sweep, claim leaves rest in batches of their own, one for
-		// each deadline: such a batch is served until its claims' deadline
-		// and the service horizon after it ([`Params::collect_mtp`]), so that
-		// a holder takes its claim up through the operator whenever it vests,
-		// and no other leaf's batch is served longer for it.
-		let deadline_of = |(k, j): (usize, usize)| match &rows[k].outputs[j].kind {
-			WantedKind::Leaf { claim: Some(c), .. } if self.config.no_sweep => Some(c.deadline.to_consensus_u32()),
-			_ => None,
-		};
-		// A shared batch's leaves wanted by participations whose wallets do
-		// not read the record of an accumulator batch rest in a tree of their
-		// own beside it, in the same round: such a wallet could not check its
-		// slot, and so would never hand over its forfeits, and the round,
-		// held for them, would be lost for everyone in it. Only where the
-		// batch could be an accumulator batch at all ([`Self::may_accumulate`]):
-		// otherwise it is a tree whoever reads what, and a second tree would
-		// cost an output, a root and its unroll path for nothing, and show on
-		// the chain whose leaves are whose.
-		let reads = |k: usize| self.reads_accumulator(rows[k]);
-		// A supervised asset's leaves wanted by participations whose wallets
-		// do not read landing-2 rest in a batch with no landing-2 leaf: such
-		// a wallet rebuilds the whole published batch to check its own leaf,
-		// and could not read another's landing-2 leaf in it.
-		let reads_landing_2 = |k: usize| rows[k].record_formats.iter().any(|f| f == arca_covenant::LANDING_2);
-		let mut out = vec![];
-		for b in plan_batches(&leaves, room) {
-			let split = !b.own && self.may_accumulate(&b.asset);
-			let supervised = self.params.supervised(&b.asset).is_some();
-			let mut by: BTreeMap<(bool, bool, Option<u32>, Option<u32>), Vec<(usize, usize)>> = BTreeMap::new();
-			for l in b.leaves {
-				by.entry((split && !reads(l.0), supervised && !reads_landing_2(l.0), vest_of(l), deadline_of(l))).or_default().push(l);
-			}
-			out.extend(by.into_iter().map(|((unread, _, _, _), leaves)| BatchPlan { asset: b.asset, leaves, own: b.own, tree: b.tree || unread }));
-		}
+		let out = split_planned_batches(
+			plan_batches(&leaves, room),
+			rows,
+			self.config.no_sweep,
+			|asset| self.may_accumulate(asset),
+			|asset| self.params.supervised(asset).is_some(),
+			|k| self.reads_accumulator(rows[k]),
+		);
 		Ok(out)
 	}
 
@@ -2282,6 +2305,31 @@ impl Rounds {
 				self.store.set_waiting(&p.id, Some(&format!("the freeze of its coins could not be read: {}", e))).await?;
 				return Ok(false);
 			},
+		}
+		if p.inputs.is_empty() {
+			for o in &p.outputs {
+				let asset = AssetId::from_byte_array(o.asset);
+				if let WantedKind::Leaf { landing: Some(l), .. } = &o.kind {
+					match crate::supervision::check_program(&self.store, &self.finality, &self.params, asset, &l.program).await {
+						Ok(()) => {},
+						Err(e @ (crate::supervision::SupervisionError::Frozen { .. }
+							| crate::supervision::SupervisionError::FrozenProgram { .. }
+							| crate::supervision::SupervisionError::NotLanding { .. })) =>
+						{
+							let why = e.to_string();
+							let voided = self.store.void_participation(&p.id, &why).await?;
+							log::warn!("participation {} is voided (voided: {}): {}", crate::signer::hex(&p.id), voided, why);
+							return Ok(false);
+						},
+						Err(crate::supervision::SupervisionError::Store(e)) => return Err(e.into()),
+						Err(e) => {
+							log::warn!("participation {} waits: {}", crate::signer::hex(&p.id), e);
+							self.store.set_waiting(&p.id, Some(&format!("the freeze of its landing could not be read: {}", e))).await?;
+							return Ok(false);
+						},
+					}
+				}
+			}
 		}
 		if p.attempt > 0 {
 			if let Some(why) = self.barred(p).await? {
@@ -3891,10 +3939,15 @@ impl Rounds {
 		let base = 2 * fills.len() as u32 + minted.is_some() as u32;
 
 		// The fee asset: the round's own, when the node accepts it and it is
-		// one of the operator's fee assets, else the first of those the node
-		// accepts; never an asset the round mints, of which the operator
-		// keeps nothing.
-		let fee_assets: Vec<AssetId> = p.fee_assets().into_iter().filter(|a| Some(*a) != minted).collect();
+		// one of the operator's fee assets (and not paused under supervision),
+		// else the first of those the node accepts; never an asset the round
+		// mints, of which the operator keeps nothing.
+		let mut fee_assets: Vec<AssetId> = vec![];
+		for a in p.fee_assets().into_iter().filter(|a| Some(*a) != minted) {
+			if !self.wallet.asset_paused(a).await? {
+				fee_assets.push(a);
+			}
+		}
 		let mut floors: BTreeMap<AssetId, Option<u64>> = BTreeMap::new();
 		let round_assets: Vec<AssetId> = groups.iter().map(|g| g.0).chain(offboards.iter().map(|o| o.policy.destination.asset)).collect();
 		for a in round_assets.iter().chain(fee_assets.iter()) {
@@ -6278,6 +6331,106 @@ mod tests {
 		let p = plan_batches(&leaves, 0);
 		assert_eq!(p.len(), 2);
 		assert_eq!(p[0].leaves, vec![(0, 0), (1, 0), (1, 1), (3, 0), (3, 1), (2, 0), (4, 0)]);
+	}
+
+	#[test]
+	fn batches_of_splits_htlc3_away_from_landing2_only_wallets_without_splitting_landing2_rounds() {
+		let z = AssetId::from_byte_array([9; 32]);
+		let mk_row = |id: u8, template: &str, formats: &[&str]| ParticipationRow {
+			record_formats: formats.iter().map(|s| (*s).to_string()).collect(),
+			arriving: vec![],
+			id: [id; 32],
+			unlock_hash: [0; 32],
+			preimage: [0; 32],
+			attempt: 0,
+			round_id: None,
+			state: ParticipationState::Pending,
+			not_before: None,
+			refund_delay_units: 1,
+			inputs: vec![],
+			outputs: vec![crate::store::ParticipationOutput {
+				asset: z.into_inner().to_byte_array(),
+				value: 100_000,
+				leaf_id: None,
+				kind: WantedKind::Leaf {
+					template: template.to_string(),
+					owner_key: [id; 32],
+					owner_nonce: [id; 32],
+					exit_delay_units: 10,
+					operator_nonce: [id; 32],
+					htlc: (template == arca_covenant::HTLC_3).then(|| arca_covenant::HtlcTerms {
+						direction: arca_covenant::HtlcDirection::Receive,
+						payment_hash: [33; 32],
+						timeout: MedianTime::from_consensus(1_900_000_000).unwrap(),
+						operator_delay: arca_covenant::RelativeTime::from_units(4).unwrap(),
+					}),
+					order: None,
+					landing: Some(arca_covenant::Landing { program: [id; 20], allowance: 500, own_index: true }),
+					channel: None,
+					claim: None,
+				},
+			}],
+			fees: vec![],
+			waiting: None,
+			void_reason: None,
+			fill: None,
+		};
+		let older_l2 = mk_row(1, arca_covenant::LANDING_2, &[arca_covenant::LANDING_2]);
+		let newer_l2 = mk_row(2, arca_covenant::LANDING_2, &[arca_covenant::LANDING_2, arca_covenant::HTLC_3]);
+		let htlc3_rx = mk_row(3, arca_covenant::HTLC_3, &[arca_covenant::LANDING_2, arca_covenant::HTLC_3]);
+
+		// When no htlc-3 leaf is in the round, landing-2-only and htlc-3-capable wallets share one batch.
+		let rows_no_htlc3 = vec![&older_l2, &newer_l2];
+		let base_no_htlc3 = plan_batches(&[(z, None, 100_000, 0, 0), (z, None, 100_000, 1, 0)], 0);
+		let split_no_htlc3 = split_planned_batches(base_no_htlc3, &rows_no_htlc3, false, |_| false, |_| true, |_| true);
+		assert_eq!(split_no_htlc3.len(), 1, "no unnecessary batch split when round carries no htlc-3 leaf");
+		assert_eq!(split_no_htlc3[0].leaves, vec![(0, 0), (1, 0)]);
+
+		// When an htlc-3 leaf is in the round, the landing-2-only wallet is isolated into its own batch
+		// while the htlc-3 receiver and htlc-3-capable wallet share a batch; both batches build and validate cleanly.
+		let rows_with_htlc3 = vec![&older_l2, &newer_l2, &htlc3_rx];
+		let base_with_htlc3 = plan_batches(&[(z, None, 100_000, 0, 0), (z, None, 100_000, 1, 0), (z, None, 100_000, 2, 0)], 0);
+		let split_with_htlc3 = split_planned_batches(base_with_htlc3, &rows_with_htlc3, false, |_| false, |_| true, |_| true);
+		assert_eq!(split_with_htlc3.len(), 2, "landing-2-only wallet must split away from htlc-3 batch");
+		assert!(split_with_htlc3.iter().any(|b| b.leaves == vec![(0, 0)]));
+		assert!(split_with_htlc3.iter().any(|b| b.leaves == vec![(1, 0), (2, 0)]));
+
+		use arca_covenant::{Batch, BatchKind, ClockSchedule, HtlcDirection, HtlcTerms, LeafSpec, RelativeTime, ReserveRule, Template, TreeParams};
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let secp = Secp256k1::new();
+		let key = |s: u8| Keypair::from_seckey_slice(&secp, &[s; 32]).unwrap().x_only_public_key().0;
+		let tp = TreeParams {
+			asset: z,
+			chain: arca_covenant::Chain::new(BlockHash::from_byte_array([7; 32])),
+			schedule: ClockSchedule::never(key(1)),
+			burn: false,
+			delegated_reclaim: false,
+			radix: 4,
+			reserve: ReserveRule::Fixed { node: 10, entry: 10 },
+			min_leaf: 1_000,
+		};
+		let l2_spec = LeafSpec {
+			template: Template::Landing2, owner: key(2), value: 100_000, owner_nonce: [2; 32], operator_nonce: [12; 32],
+			exit_delay: RelativeTime::from_units(10).unwrap(), unlock_hash: [22; 32], htlc: None, order: None,
+			landing: Some(arca_covenant::Landing { program: [2; 20], allowance: 500, own_index: true }), channel: None, claim: None,
+		};
+		let h3_spec = LeafSpec {
+			template: Template::Htlc3, owner: key(3), value: 100_000, owner_nonce: [3; 32], operator_nonce: [13; 32],
+			exit_delay: RelativeTime::from_units(10).unwrap(), unlock_hash: [23; 32],
+			htlc: Some(HtlcTerms {
+				direction: HtlcDirection::Receive,
+				payment_hash: [33; 32],
+				timeout: MedianTime::from_consensus(1_900_000_000).unwrap(),
+				operator_delay: RelativeTime::from_units(4).unwrap(),
+			}),
+			order: None,
+			landing: Some(arca_covenant::Landing { program: [3; 20], allowance: 500, own_index: true }), channel: None, claim: None,
+		};
+		let older_batch = Batch::build(BatchKind::Tree, tp.clone(), std::slice::from_ref(&l2_spec)).unwrap();
+		assert_eq!(older_batch.leaves().len(), 1);
+		let mixed_batch = Batch::build(BatchKind::Tree, tp, &[l2_spec, h3_spec]).unwrap();
+		assert_eq!(mixed_batch.leaves()[0].spec.template, Template::Landing2);
+		assert_eq!(mixed_batch.leaves()[1].spec.template, Template::Htlc3);
 	}
 
 	fn order() -> FillOrder {

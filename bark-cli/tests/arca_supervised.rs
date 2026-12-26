@@ -31,7 +31,7 @@ use serde_json::{json, Value};
 use common::cli::Arca;
 use common::node::{self, op_true};
 use common::running::{keypair, Running, MIN_LEAF};
-use server::server::{AssetSection, Server};
+use server::server::AssetSection;
 use server::store::RoundState;
 
 fn hex(b: &[u8]) -> String {
@@ -506,17 +506,11 @@ async fn a_holder_takes_part_of_a_supervised_balance_out_and_keeps_the_rest_land
 	let _ = std::fs::remove_dir_all(&a.dir);
 }
 
-/// Fills and Lightning between two wallets holding a supervised asset Z,
-/// with the operator's `landing_2_only` on. Neither is served in Z, by
-/// design: a take's leaf, an `order-3` leaf and its credits, and an `htlc-1`
-/// leaf all pay keys a freeze cannot follow. Each attempt is refused before
-/// anything is signed, and every coin of both wallets keeps its state.
-///
-/// - A places an order on the chain selling Z (its change a `landing-2`
-///   leaf); B's take of it is refused (`supervised`).
-/// - A resting order selling Z, and one paid in Z, are refused.
-/// - The operator refuses to start with a Lightning leg in Z, so it makes
-///   no invoice in Z and pays none: B's receive in Z is refused.
+/// Fills and resting orders between two wallets holding a supervised asset Z,
+/// with the operator's `landing_2_only` on, are refused by design (a take's
+/// leaf and an `order-3` leaf's credits pay keys a freeze cannot follow),
+/// while Lightning in Z (`htlc-3`) is allowed to configure on the operator
+/// and refused on `r` only because `r` runs no Lightning node in Z.
 #[tokio::test(flavor = "multi_thread")]
 async fn under_the_switch_fills_and_lightning_in_a_supervised_asset_are_refused_before_signing() {
 	let mut r = Running::start().await;
@@ -610,23 +604,18 @@ async fn under_the_switch_fills_and_lightning_in_a_supervised_asset_are_refused_
 		assert_eq!(states(w), before, "every coin keeps its state after the refused resting order");
 	}
 
-	// ---- Lightning in Z ----------------------------------------------------------
+	// ---- Lightning in Z (`htlc-3` enabled when a leg is configured) -----------
 	let mut with_leg = r.config.clone();
-	with_leg.listen = "127.0.0.1:0".into();
 	for s in with_leg.assets.iter_mut().filter(|s| s.asset == z) {
 		s.lightning = Some(server::server::LegSection::at("/nonexistent/lightning-rpc"));
 	}
-	let refused = match Server::start(&with_leg).await {
-		Ok(_) => panic!("the operator started with a Lightning leg in supervised Z"),
-		Err(e) => e.to_string(),
-	};
-	println!("REFUSED a Lightning leg in Z: {}", refused);
-	assert!(refused.contains("no Lightning leg serves it"), "{}", refused);
+	r.server.reload(&with_leg).await.expect("the operator accepts a Lightning leg in supervised Z");
+	r.server.reload(&r.config).await.expect("reloaded without Z's leg");
 	let before = (states(&a), states(&b));
 	let (ok, v, err) = b.run_full(&["lightning", "receive", &z, "100000"]);
-	println!("LIGHTNING receive in Z: ok {} {} {}", ok, v, err.lines().last().unwrap_or(""));
-	assert!(!ok, "{}", v);
-	says_what_instead(&v);
+	let msg = format!("{}{}", v, err);
+	println!("LIGHTNING receive in Z without a leg: ok {} {}", ok, msg.lines().next().unwrap_or(""));
+	assert!(!ok && msg.contains("runs no Lightning node"), "{}", msg);
 	for w in [&a, &b] {
 		w.ok(&["sync"]);
 	}
@@ -1103,4 +1092,231 @@ fn says_what_instead(v: &Value) {
 	}
 	assert!(!m.contains("arca ") && !m.contains('`'), "the refusal names a command: {}", m);
 	println!("REFUSED, saying what instead: {}", m);
+}
+
+/// Supervised `htlc-4` locks through the `arca` CLI with a live watchtower
+/// process and mnemonic restoration:
+/// - `P` locks supervised `Z` to `Q` (`htlc-4`), both sides deposit sealed
+///   watchtower endings (including when `Z` has `landing_allowance = 0`), and
+///   a wallet restored from `Q`'s mnemonic while the lock is open recovers it.
+/// - Freezing `P` mid-flight still lets unfrozen `Q` claim off-chain (`CLAIM-C`).
+/// - On a second lock, freezing `Q` mid-flight refuses `Q`'s claim while
+///   unfrozen `P` refunds past timeout (`REFUND-C`).
+#[tokio::test(flavor = "multi_thread")]
+async fn supervised_htlc4_locks_watchtower_and_restore_end_to_end() {
+	use std::process::{Command, Stdio};
+	use std::time::{Duration, Instant};
+
+	let mut r = Running::start().await;
+	let iss = serve_z(&mut r).await;
+	// Configure zero landing allowance on Z to exercise external-fee full-value watchtower & exit endings too.
+	let z = iss.z.to_string();
+	for s in r.config.assets.iter_mut().filter(|s| s.asset == z) {
+		s.supervised = Some(server::server::SupervisedSection { landing_allowance: Some("0".into()) });
+	}
+	r.server.reload(&r.config).await.unwrap();
+
+	let (url, node_url) = (r.url(), r.node_url());
+
+	// Start a watchtower funded in X.
+	let tower_wallet = Arca::new("H4T");
+	tower_wallet.ok(&create_args(&url, &node_url));
+	r.pay_to(script(&tower_wallet.ok(&["address"])), r.x, 10_000_000);
+	r.produce().await;
+	let t_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+	let t_listen = format!("127.0.0.1:{}", t_port);
+	let t_url = format!("http://{}", t_listen);
+	let t_log = std::fs::File::create(tower_wallet.dir.join("serve.log")).unwrap();
+	let mut t_child = Command::new(env!("CARGO_BIN_EXE_arca"))
+		.arg("--datadir").arg(&tower_wallet.dir)
+		.args(["watchtower", "serve", "--listen", &t_listen, "--interval", "1"])
+		.env("ARCA_NODE_PASSWORD", "arca").stdout(Stdio::null()).stderr(t_log).spawn().unwrap();
+	let t0 = Instant::now();
+	while std::net::TcpStream::connect(&t_listen).is_err() {
+		assert!(t0.elapsed() < Duration::from_secs(30), "watchtower did not start");
+		std::thread::sleep(Duration::from_millis(100));
+	}
+
+	let (p, q) = (Arca::new("H4P"), Arca::new("H4Q"));
+	for w in [&p, &q] {
+		w.ok(&create_args(&url, &node_url));
+		w.ok(&["watchtowers", &t_url]);
+		for (asset, v) in [(iss.z, 3_000_000), (r.x, 3_000_000)] {
+			r.pay_to(script(&w.ok(&["address"])), asset, v);
+		}
+	}
+	r.produce().await;
+	p.ok(&["board", &z, "2000000"]);
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	r.wait("P board credited", || p.ok(&["boards"]).as_array().unwrap().iter().all(|b| b["server"]["state"] == "credited")).await;
+	p.ok(&["sync"]);
+
+	// Lock 1: Q requests an `htlc-4` lock in Z, P locks to it, both deposit with watchtower T.
+	let pre1 = [0x41u8; 32];
+	let hash1 = hex(elements::hashes::sha256::Hash::hash(&pre1).as_byte_array());
+	let req1 = q.ok(&["lock", "request", "--asset", &z, "--amount", "300000", "--hash", &hash1]);
+	assert!(req1["landing"].is_string(), "supervised lock request carries payee landing: {}", req1);
+	let locked1 = p.ok(&["lock", "to", &req1.to_string(), "--timeout-in", "14400"]);
+	let lock1_id = locked1["leaf_id"].as_str().unwrap().to_string();
+	p.ok(&["sync"]);
+	q.ok(&["sync"]);
+	assert_eq!(q.ok(&["lock", "ready", &hash1, "--need", "600"])["ready"], json!(true));
+	let t_deps = tower_wallet.ok(&["watchtower", "deposits"]).as_array().unwrap().len();
+	assert!(t_deps >= 2, "watchtower holds sealed deposits for P and Q on zero-allowance htlc-4 lock: {}", t_deps);
+
+	// Restore Q2 from Q's mnemonic while lock 1 is open, freeze P mid-flight, and verify Q2 claims `htlc-4`!
+	let q_mnemonic = std::fs::read_to_string(q.dir.join("mnemonic")).unwrap();
+	let q2 = Arca::new("H4Q2");
+	let mut q2_args = create_args(&url, &node_url);
+	q2_args.extend(["--mnemonic", q_mnemonic.trim()]);
+	q2.ok(&q2_args);
+	q2.ok(&["sync"]);
+	assert!(q2.ok(&["coins"]).as_array().unwrap().iter().any(|c| c["leaf_id"] == lock1_id && c["template"] == "htlc-4"));
+
+	let p_landing = script_of(&r, p.ok(&["info"])["landing_address"].as_str().unwrap());
+	let (p_frz_at, p_frz_target) = tokio::task::block_in_place(|| iss.freeze(&mut r, &p_landing));
+	r.produce().await;
+	r.synced().await;
+	let claimed1 = q2.ok(&["lock", "claim", &hash1, &hex(&pre1)]);
+	assert_eq!(claimed1["state"], json!("claimed"), "unfrozen Q2 claims htlc-4 while payer P is frozen: {}", claimed1);
+	tokio::task::block_in_place(|| iss.lift(&mut r, p_frz_at, &p_frz_target));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	p.ok(&["sync"]);
+	q.ok(&["sync"]);
+
+	// Lock 2: freeze Q mid-flight, verify Q's claim is refused, and after timeout unfrozen P refunds!
+	let pre2 = [0x42u8; 32];
+	let hash2 = hex(elements::hashes::sha256::Hash::hash(&pre2).as_byte_array());
+	let req2 = q2.ok(&["lock", "request", "--asset", &z, "--amount", "250000", "--hash", &hash2]);
+	let locked2 = p.ok(&["lock", "to", &req2.to_string(), "--timeout-in", "5000"]);
+	let t2: u32 = locked2["timeout"].as_u64().or_else(|| locked2["timeout"].as_str().and_then(|s| s.parse().ok())).unwrap() as u32;
+	q2.ok(&["sync"]);
+	let q_landing = script_of(&r, q2.ok(&["info"])["landing_address"].as_str().unwrap());
+	let (q_frz_at, q_frz_target) = tokio::task::block_in_place(|| iss.freeze(&mut r, &q_landing));
+	r.produce().await;
+	r.synced().await;
+	let (claim_ok, _, _) = q2.run_full(&["lock", "claim", &hash2, &hex(&pre2)]);
+	assert!(!claim_ok, "frozen payee Q2 must be refused CLAIM-C");
+	tokio::task::block_in_place(|| node::advance_mtp(&r.rt, t2.saturating_sub(node::median_time(&r.rt)) + 10));
+	r.bury().await;
+	r.synced().await;
+	p.ok(&["sync"]);
+	let p_lock2 = p.ok(&["lock", "list"]).as_array().unwrap().iter().find(|l| l["hash"] == hash2).cloned().unwrap();
+	assert_eq!(p_lock2["state"], json!("refunded"), "unfrozen payer P refunds htlc-4 while payee Q2 is frozen: {}", p_lock2);
+	tokio::task::block_in_place(|| iss.lift(&mut r, q_frz_at, &q_frz_target));
+	r.produce().await;
+	r.bury().await;
+
+	let _ = t_child.kill();
+	let _ = t_child.wait();
+	for w in [&tower_wallet, &p, &q, &q2] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
+}
+
+/// Supervised `htlc-3` Lightning send and receive (both fee-enabled and
+/// zero-allowance non-fee `Z`) through the `arca` CLI, including freeze-before-
+/// payment refusal. Skipped when `LIGHTNINGD_EXEC` is not configured.
+#[tokio::test(flavor = "multi_thread")]
+async fn supervised_htlc3_lightning_pay_and_receive_end_to_end() {
+	let Some(lnd) = common::lightning::lightningd("supervised_htlc3_lightning_pay_and_receive_end_to_end") else { return };
+	let mut r = Running::start_seqln(|c, _, _| {
+		c.fees.lightning_ppm = 1_000;
+		c.lightning.operator_delay_units = 1;
+		c.lightning.owner_delay_units = 2;
+		c.lightning.send_timeout_seconds = 8 * 3600;
+		c.lightning.send_stall_margin_seconds = 3600;
+		c.lightning.poll_seconds = 1;
+		c.lightning.retry_seconds = 10;
+		c.lightning.receive_window_seconds = 600;
+	}).await;
+	let iss = serve_z(&mut r).await;
+	let z = iss.z;
+	let z_str = z.to_string();
+
+	let (oz, pz) = tokio::task::block_in_place(|| {
+		let oz = common::lightning::node(&r.rt, &mut r.purse, &lnd, "oz", true, z, 2_000_000_000);
+		let pz = common::lightning::node(&r.rt, &mut r.purse, &lnd, "pz", true, z, 1_000_000_000);
+		oz.open_channel(&r.rt, &pz, z, 1_000_000_000, 300_000_000);
+		(oz, pz)
+	});
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	let mut config = r.config.clone();
+	for a in config.assets.iter_mut().filter(|a| a.asset == z_str) {
+		a.lightning = Some(server::server::LegSection::at(oz.rpc_path()));
+		a.lightning_base = Some("10".into());
+	}
+	r.server.reload(&config).await.unwrap();
+	r.config = config;
+	let g = r.server.gateway.clone();
+	r.wait("supervised Z lightning leg up", || g.leg(&z, true).is_ok()).await;
+
+	let (url, nurl) = (r.url(), r.node_url());
+	let (a, b) = (Arca::new("SLNA"), Arca::new("SLNB"));
+	for w in [&a, &b] {
+		w.ok(&["create", "--server", &url, "--node-url", &nurl, "--node-user", "arca",
+			"--exit-delay-units", "4", "--min-exit-delay-units", "1"]);
+		for (asset, v) in [(z, 5_000_000), (r.x, 3_000_000)] {
+			r.pay_to(script(&w.ok(&["address"])), asset, v);
+		}
+	}
+	r.produce().await;
+	for w in [&a, &b] {
+		w.ok(&["board", &z_str, "3000000"]);
+	}
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	for w in [&a, &b] {
+		r.wait("boards credited", || w.ok(&["boards"]).as_array().unwrap().iter().all(|bd| bd["server"]["state"] == "credited")).await;
+		w.ok(&["sync"]);
+	}
+
+	// External invoice payment (`htlc-3` Send) + freeze refusal check.
+	let (ext_inv, _) = common::lightning::invoice(&pz, z, 100_000, "supervised-ext");
+	let a_landing = script_of(&r, a.ok(&["info"])["landing_address"].as_str().unwrap());
+	let (frz_at, frz_target) = tokio::task::block_in_place(|| iss.freeze(&mut r, &a_landing));
+	r.produce().await;
+	r.synced().await;
+	let (f_ok, _, _) = a.run_full(&["lightning", "pay", &ext_inv]);
+	assert!(!f_ok, "frozen sender A must be refused before signing htlc-3 send");
+	tokio::task::block_in_place(|| iss.lift(&mut r, frz_at, &frz_target));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	a.ok(&["lightning", "pay", &ext_inv]);
+
+	// Zero-allowance internal `htlc-3` receive & pay (`allowance = 0`).
+	for s in r.config.assets.iter_mut().filter(|s| s.asset == z_str) {
+		s.supervised = Some(server::server::SupervisedSection { landing_allowance: Some("0".into()) });
+	}
+	r.server.reload(&r.config).await.unwrap();
+	let recv = b.ok(&["lightning", "receive", &z_str, "200000"]);
+	let inv = recv["invoice"].as_str().unwrap().to_string();
+	let hash = recv["payment_hash"].as_str().unwrap().to_string();
+	a.ok(&["lightning", "pay", &inv]);
+	r.wait("internal htlc-3 receive accepted", || {
+		let h: [u8; 32] = Vec::<u8>::from_hex(&hash).unwrap().try_into().unwrap();
+		tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(r.server.receives.status(&h)))
+			.unwrap().is_some_and(|row| row.state.name() == "accepted")
+	}).await;
+	b.ok(&["sync"]);
+	let round = r.server.rounds.run_round_of(z).await.unwrap().expect("Z receive round");
+	r.produce().await;
+	r.bury().await;
+	r.round_state(&round.tx.txid(), RoundState::Final).await;
+	b.ok(&["sync"]);
+	b.ok(&["sync"]);
+	a.ok(&["sync"]);
+	assert!(live_in(&b, &z_str).iter().any(|c| c["template"] == "landing-2"), "B claimed htlc-3 receive into landing-2");
+
+	for w in [&a, &b] {
+		let _ = std::fs::remove_dir_all(&w.dir);
+	}
 }

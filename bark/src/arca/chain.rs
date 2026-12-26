@@ -1935,7 +1935,9 @@ impl ChainSource {
 	/// spends confirm.
 	pub fn freeze_status(&self, asset: AssetId, script: &Script) -> Result<(bool, bool), Error> {
 		let v: Value = self.call("isassetfrozen", &[json!(asset.to_string()), json!(hex(script.as_bytes()))]).map_err(node)?;
-		Ok((v["frozen"].as_bool().unwrap_or(false), v["paused"].as_bool().unwrap_or(false)))
+		let frozen = v["frozen"].as_bool().ok_or_else(|| Error::Node(format!("isassetfrozen for {}: missing boolean frozen", asset)))?;
+		let paused = v["paused"].as_bool().ok_or_else(|| Error::Node(format!("isassetfrozen for {}: missing boolean paused", asset)))?;
+		Ok((frozen, paused))
 	}
 
 	/// The node's relay floor in `asset`'s own atoms per 1,000 vbytes, now;
@@ -2053,6 +2055,13 @@ impl ChainSource {
 	/// Whether `outpoint` is unspent, the mempool's spends included.
 	pub fn unspent(&self, outpoint: &OutPoint) -> Result<bool, Error> {
 		let v: Value = self.call("gettxout", &[json!(outpoint.txid.to_string()), json!(outpoint.vout), json!(true)])
+			.map_err(node)?;
+		Ok(!v.is_null())
+	}
+
+	/// Whether `outpoint` is unspent in the active chain, ignoring spends in the mempool.
+	pub fn unspent_in_chain(&self, outpoint: &OutPoint) -> Result<bool, Error> {
+		let v: Value = self.call("gettxout", &[json!(outpoint.txid.to_string()), json!(outpoint.vout), json!(false)])
 			.map_err(node)?;
 		Ok(!v.is_null())
 	}

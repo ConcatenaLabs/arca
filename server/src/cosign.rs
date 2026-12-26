@@ -472,6 +472,11 @@ impl Cosigner {
 		Ok(crate::supervision::gate(&self.store, &self.finality, &self.params, leaves).await?)
 	}
 
+	/// [`Self::gate`], aware of which path an `htlc-4` lock input is spent by.
+	pub async fn gate_inputs(&self, inputs: &[(LeafId, Option<arca_covenant::LockSpend>)]) -> Result<(), CosignError> {
+		Ok(crate::supervision::gate_inputs(&self.store, &self.finality, &self.params, inputs).await?)
+	}
+
 	/// Co-signs `req`: see the [module documentation](self). An output of the
 	/// `htlc-1` template is refused: one is made only by a payment over
 	/// Lightning ([`Cosigner::cosign_htlc`]).
@@ -527,16 +532,19 @@ impl Cosigner {
 				the owners sign the transfer again without it".into()));
 		}
 		let transfer = req.hash();
+		let existing = self.store.transfer(&transfer).await?;
 		// A request repeated byte for byte gets the answer it got.
-		if self.store.transfer(&transfer).await?.is_some_and(|t| t.signed) {
+		if existing.as_ref().is_some_and(|t| t.signed) {
 			return match claiming {
 				Some(_) => Ok(None),
 				None => self.answer(&transfer).await.map(Some),
 			};
 		}
-		// A coin whose holder is frozen is refused before anything else.
-		let given: Vec<LeafId> = req.inputs.iter().map(|i| i.leaf_id).collect();
-		crate::supervision::gate(&self.store, &self.finality, &self.params, &given).await?;
+		let recorded = existing.is_some();
+		// A coin whose holder is frozen is refused before anything else;
+		// for an htlc-4 lock, check the landing of the path being spent.
+		let given: Vec<(LeafId, Option<arca_covenant::LockSpend>)> = req.inputs.iter().map(|i| (i.leaf_id, i.lock)).collect();
+		crate::supervision::gate_inputs(&self.store, &self.finality, &self.params, &given).await?;
 		let now = self.now().await?;
 		let s = self.params.operator;
 		let chain = self.params.chain;
@@ -553,18 +561,29 @@ impl Cosigner {
 				Some(t) => t.check(o.leaf.exit_delay).map_err(|e| CosignError::OutOfBounds(e.to_string()))?,
 				None => {},
 			}
-			// The supervised profile: a leaf of a supervised asset is
-			// a landing leaf with the published allowance (landing-2 alone once
-			// the operator makes no landing-1), and nothing else holds it; no
-			// other asset's leaf is a landing leaf.
-			if o.leaf.htlc.is_some() && self.params.supervised(&o.asset).is_some() {
-				return Err(CosignError::OutOfBounds(format!("asset {} is supervised: no htlc-1 leaf holds it, as its paths pay a key a \
-					freeze cannot follow", o.asset)));
+			// The supervised profile: a leaf of a supervised asset is a landing
+			// leaf (`landing-2`, `landing-1` while allowed, `htlc-3` for a
+			// Lightning send, or `htlc-4` for a lock) with the published
+			// allowance; no other asset's leaf carries landing terms.
+			if o.leaf.htlc.is_some() && self.params.supervised(&o.asset).is_some() && !o.leaf.landing.is_some_and(|l| l.own_index) {
+				return Err(CosignError::OutOfBounds(format!("asset {} is supervised: a Lightning payment leaf of it is htlc-3, landing \
+					at its own index", o.asset)));
 			}
-			crate::locks::check_output(&self.params, &o.leaf, &o.asset)?;
-			let landing = o.leaf.landing.map(|t| t.landing(o.asset, o.value)).transpose()
-				.map_err(|e| CosignError::OutOfBounds(e.to_string()))?;
-			self.params.check_landing(o.asset, o.value, landing.as_ref()).map_err(CosignError::OutOfBounds)?;
+			crate::locks::check_output_for_transfer(&self.params, &o.leaf, o.value, &o.asset, recorded)?;
+			if o.leaf.lock.is_none() {
+				let landing = o.leaf.landing.map(|t| t.landing(o.asset, o.value)).transpose()
+					.map_err(|e| CosignError::OutOfBounds(e.to_string()))?;
+				if !recorded {
+					self.params.check_landing(o.asset, o.value, landing.as_ref()).map_err(CosignError::OutOfBounds)?;
+				} else {
+					match (self.params.supervised(&o.asset), landing.as_ref()) {
+						(Some(_), None) | (None, Some(_)) => {
+							self.params.check_landing(o.asset, o.value, landing.as_ref()).map_err(CosignError::OutOfBounds)?;
+						},
+						(Some(_), Some(_)) | (None, None) => {},
+					}
+				}
+			}
 			if !self.params.exit_delay_ok(o.leaf.exit_delay) {
 				return Err(CosignError::OutOfBounds(format!(
 					"an exit delay of {} units; the operator takes {} to {}", o.leaf.exit_delay.units(),
@@ -593,8 +612,20 @@ impl Cosigner {
 			}
 			salts.push(salt);
 		}
-		let recorded = self.store.transfer(&transfer).await?.is_some();
 		if !recorded {
+			// New HTLC and lock outputs of a supervised asset never lock funds
+			// under a frozen landing program or during an asset pause.
+			for o in &req.outputs {
+				if o.leaf.htlc.is_some() {
+					if let Some(l) = &o.leaf.landing {
+						crate::supervision::check_program(&self.store, &self.finality, &self.params, o.asset, &l.program).await?;
+					}
+				}
+				if let Some(ll) = &o.leaf.lock_landing {
+					crate::supervision::check_program(&self.store, &self.finality, &self.params, o.asset, &ll.payer_program).await?;
+					crate::supervision::check_program(&self.store, &self.finality, &self.params, o.asset, &ll.payee_program).await?;
+				}
+			}
 			// A payment to a request past its lapse lands in a mailbox nobody
 			// waits on: none is recorded from then. One recorded before
 			// completes, as it was within the lapse when it was recorded.

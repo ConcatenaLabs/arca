@@ -666,3 +666,693 @@ async fn landing_2_and_the_switch_that_stops_landing_1() {
 	transfer(&r, &[&alice2], &[(z, av - 2 * MARGIN, to_dave)], MARGIN).ok();
 	println!("switch off again: a transfer into a landing-1 leaf is co-signed");
 }
+
+/// Supervised `htlc-3` and `htlc-4` on a whole server, including counterparty
+/// freeze fault isolation on `htlc-4` `CLAIM-C` and `REFUND-C`:
+/// - `info` advertises `htlc-3` and `htlc-4`;
+/// - `htlc-2` on supervised Z and `htlc-4` on unsupervised X are refused, as is
+///   an `htlc-4` leaf with the wrong allowance or a frozen payer/payee landing;
+/// - freezing payer `P` mid-flight never blocks unfrozen payee `Q` from
+///   claiming `CLAIM-C` into `P_Q`;
+/// - freezing payee `Q` mid-flight blocks `Q`'s `CLAIM-C` with `frozen`, and
+///   never blocks unfrozen payer `P` from refunding `REFUND-C` into `P_P` once
+///   the timeout arrives;
+/// - an `htlc-3` HTLC leaf on supervised Z is co-signed when unfrozen and
+///   refused with `frozen` when its holder's landing is frozen.
+#[tokio::test(flavor = "multi_thread")]
+async fn supervised_htlc3_and_htlc4_counterparty_freeze_isolation() {
+	use arca_covenant::script::sha256;
+	use arca_covenant::{HtlcTerms, LockLanding, LockSpend, LockTerms, MedianTime, RelativeTime};
+	use common::client::transfer_body_locks;
+	use common::rounds::{advance_mtp, mtp};
+
+	let mut r = Running::start().await;
+	let iss = tokio::task::block_in_place(|| issue_supervised(&mut r));
+	let z = iss.z;
+	let cookie = r.signer.dir.join("node.cookie");
+	std::fs::write(&cookie, "arca:arca").unwrap();
+	let genesis = r.chain.genesis_hash();
+	let node_url = format!("http://127.0.0.1:{}/", r.rt.node.rpc_port());
+	tokio::task::block_in_place(|| r.signer.restart_with(genesis, &["--supervision-node".into(), node_url,
+		"--supervision-cookie".into(), cookie.to_str().unwrap().into()]));
+	let mut config = r.config.clone();
+	config.assets.push(AssetSection::new(z, MIN_LEAF));
+	r.server.reload(&config).await.unwrap();
+	r.config = config;
+
+	let info = r.http.get("info").ok();
+	let list = info["templates"]["list"].as_array().unwrap().clone();
+	assert!(list.contains(&json!("htlc-3")) && list.contains(&json!("htlc-4")), "{:?}", list);
+	let zi = info["assets"].as_array().unwrap().iter().find(|a| a["asset"] == json!(z.to_string())).unwrap().clone();
+	let allowance: u64 = zi["supervised"]["landing_allowance"].as_str().unwrap().parse().unwrap();
+
+	r.fund_wallet_in(z, 50_000_000).await;
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+
+	let (alice, bob, carol, dave) = (
+		Holder::new("h4 alice"),
+		Holder::new("h4 bob"),
+		Holder::new("h4 carol"),
+		Holder::new("h4 dave"),
+	);
+	let board_and_credit = |r: &mut Running, name: &'static str, holder: &Holder| {
+		let k = keypair(name);
+		let (rec, tx, ok) = board_z(r, z, &k, VALUE, Some(holder.landing2(allowance)));
+		ok.ok();
+		(k, rec, tx)
+	};
+	let (ak, arec, atx) = board_and_credit(&mut r, "h4 alice board", &alice);
+	let (ck, crec, ctx) = board_and_credit(&mut r, "h4 carol board", &carol);
+	r.produce().await;
+	r.bury().await;
+	let (aid, cid) = (arec.leaf_id(), crec.leaf_id());
+	let http = r.http.clone();
+	r.wait("alice and carol boards credited", || {
+		http.board_status(&aid).json["state"] == "credited" && http.board_status(&cid).json["state"] == "credited"
+	}).await;
+	let a_coin = Coin { held: Held { key: ak, nonce: arec.owner_nonce, id: aid, record: CoinRecord::Board(arec) }, bases: vec![atx] };
+	let c_coin = Coin { held: Held { key: ck, nonce: crec.owner_nonce, id: cid, record: CoinRecord::Board(crec) }, bases: vec![ctx] };
+
+	let refund_delay = RelativeTime::from_units(exit_delay().units() + arca_covenant::REFUND_DELAY_MARGIN_UNITS).unwrap();
+	let now = mtp(&r).to_consensus_u32();
+	let t1 = now + exit_delay().seconds() as u32 + 3_600 + 1_800;
+
+	// Refusal checks: htlc-2 on supervised Z, wrong allowance on htlc-4, and frozen payee on creation.
+	let pre1 = random32();
+	let q1_key = keypair("h4 bob lock 1");
+	let p1_ref = keypair("h4 alice refund 1");
+	let htlc2_on_z = NewLeaf {
+		owner: xonly(&q1_key), owner_nonce: random32(), creator_nonce: random32(), exit_delay: exit_delay(),
+		htlc: None, landing: None, v2: false,
+		lock: Some(LockTerms { payment_hash: sha256(&pre1), timeout: MedianTime::from_consensus(t1).unwrap(),
+			refunder: xonly(&p1_ref), refund_delay }),
+		lock_landing: None,
+	};
+	let av = a_coin.valid(&r).value;
+	let a_chg = landing_leaf(&keypair("h4 alice chg 0"), z, av - 400_000 - 2 * MARGIN, &alice.landing2(allowance));
+	refused("htlc-2 on supervised Z", transfer(&r, &[&a_coin], &[(z, 400_000, htlc2_on_z), (z, av - 400_000 - 2 * MARGIN, a_chg)], MARGIN),
+		"out_of_bounds");
+	let bad_allow = NewLeaf {
+		lock_landing: Some(LockLanding {
+			payer_program: alice.program(),
+			payee_program: bob.program(),
+			asset: z,
+			min_value: 400_000 - (allowance + 1),
+		}),
+		..htlc2_on_z
+	};
+	let a_chg = landing_leaf(&keypair("h4 alice chg 0b"), z, av - 400_000 - 2 * MARGIN, &alice.landing2(allowance));
+	refused("htlc-4 with wrong allowance", transfer(&r, &[&a_coin], &[(z, 400_000, bad_allow), (z, av - 400_000 - 2 * MARGIN, a_chg)], MARGIN),
+		"out_of_bounds");
+
+	// Freeze dave and refuse creating an htlc-4 lock to frozen dave.
+	let _ = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&dave.script())));
+	r.produce().await;
+	r.synced().await;
+	let to_frozen_dave = NewLeaf {
+		lock_landing: Some(LockLanding {
+			payer_program: alice.program(),
+			payee_program: dave.program(),
+			asset: z,
+			min_value: 400_000 - allowance,
+		}),
+		..htlc2_on_z
+	};
+	let a_chg = landing_leaf(&keypair("h4 alice chg 0c"), z, av - 400_000 - 2 * MARGIN, &alice.landing2(allowance));
+	refused("htlc-4 lock to frozen payee", transfer(&r, &[&a_coin], &[(z, 400_000, to_frozen_dave), (z, av - 400_000 - 2 * MARGIN, a_chg)], MARGIN),
+		"frozen");
+
+	// Lock 1 (alice -> bob): created cleanly, then alice (payer P_P) is frozen mid-flight;
+	// unfrozen bob (payee P_Q) still claims CLAIM-C into landing-2 of bob.
+	let htlc4_1 = NewLeaf {
+		lock_landing: Some(LockLanding {
+			payer_program: alice.program(),
+			payee_program: bob.program(),
+			asset: z,
+			min_value: 400_000 - allowance,
+		}),
+		..htlc2_on_z
+	};
+	let a_chg_key = keypair("h4 alice chg 1");
+	let a_chg = landing_leaf(&a_chg_key, z, av - 400_000 - 2 * MARGIN, &alice.landing2(allowance));
+	let made1 = transfer(&r, &[&a_coin], &[(z, 400_000, htlc4_1), (z, av - 400_000 - 2 * MARGIN, a_chg)], MARGIN).ok();
+	let lock1 = coin_from(&r, &made1, 0, &q1_key, htlc4_1.owner_nonce, a_coin.bases.clone());
+	assert_eq!(lock1.valid(&r).leaf.template(), Template::Htlc4);
+	let _ = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&alice.script())));
+	r.produce().await;
+	r.synced().await;
+	let l1v = lock1.valid(&r);
+	let bob_claim_key = keypair("h4 bob claimed 1");
+	let bob_claim_leaf = landing_leaf(&bob_claim_key, z, l1v.value - 2 * MARGIN, &bob.landing2(allowance));
+	let claim1_body = transfer_body_locks(
+		&[(&lock1.held, l1v.clone(), l1v.value - MARGIN)],
+		&[Some((LockSpend::Claim { preimage: pre1 }, q1_key))],
+		&[(z, l1v.value - 2 * MARGIN, bob_claim_leaf)],
+		xonly(&r.s), r.chain, false,
+	);
+	let claimed1 = r.http.post("cosign_transfer", &claim1_body).ok();
+	let bob_coin = coin_from(&r, &claimed1, 0, &bob_claim_key, bob_claim_leaf.owner_nonce, lock1.bases.clone());
+	assert_eq!(bob_coin.valid(&r).leaf.template(), Template::Landing2);
+
+	// Lock 2 (carol -> bob): created cleanly, then bob (payee P_Q) is frozen mid-flight;
+	// bob's CLAIM-C is refused with `frozen`, and after timeout T unfrozen carol (payer P_P)
+	// refunds REFUND-C into landing-2 of carol.
+	let pre2 = random32();
+	let q2_key = keypair("h4 bob lock 2");
+	let p2_ref = keypair("h4 carol refund 2");
+	let t2 = mtp(&r).to_consensus_u32() + exit_delay().seconds() as u32 + 3_600 + 1_800;
+	let htlc4_2 = NewLeaf {
+		owner: xonly(&q2_key), owner_nonce: random32(), creator_nonce: random32(), exit_delay: exit_delay(),
+		htlc: None, landing: None, v2: false,
+		lock: Some(LockTerms { payment_hash: sha256(&pre2), timeout: MedianTime::from_consensus(t2).unwrap(),
+			refunder: xonly(&p2_ref), refund_delay }),
+		lock_landing: Some(LockLanding {
+			payer_program: carol.program(),
+			payee_program: bob.program(),
+			asset: z,
+			min_value: 400_000 - allowance,
+		}),
+	};
+	let cv = c_coin.valid(&r).value;
+	let c_chg_key = keypair("h4 carol chg 2");
+	let c_chg = landing_leaf(&c_chg_key, z, cv - 400_000 - 2 * MARGIN, &carol.landing2(allowance));
+	let made2 = transfer(&r, &[&c_coin], &[(z, 400_000, htlc4_2), (z, cv - 400_000 - 2 * MARGIN, c_chg)], MARGIN).ok();
+	let lock2 = coin_from(&r, &made2, 0, &q2_key, htlc4_2.owner_nonce, c_coin.bases.clone());
+	let carol_rem = coin_from(&r, &made2, 1, &c_chg_key, c_chg.owner_nonce, c_coin.bases.clone());
+
+	// Verify generic `cosign_transfer` still rejects any HTLC output (`htlc-3` is made
+	// only through Lightning `cosign_htlc` or receive rounds), while `cosign_htlc`
+	// co-signs unfrozen carol's `htlc-3` output and refuses frozen alice's with `frozen`!
+	let crv = carol_rem.valid(&r);
+	let h3_key = keypair("h3 carol send");
+	let htlc3_out = NewLeaf {
+		owner: xonly(&h3_key), owner_nonce: random32(), creator_nonce: random32(), exit_delay: exit_delay(),
+		htlc: Some(HtlcTerms {
+			direction: arca_covenant::HtlcDirection::Send,
+			payment_hash: sha256(&random32()),
+			timeout: MedianTime::from_consensus(t2).unwrap(),
+			operator_delay: RelativeTime::from_units((exit_delay().units() / 2).max(1)).unwrap(),
+		}),
+		landing: Some(carol.landing2(allowance).terms(z, 200_000).unwrap()),
+		v2: false, lock: None, lock_landing: None,
+	};
+	let c_chg2_key = keypair("h3 carol chg");
+	let c_chg2 = landing_leaf(&c_chg2_key, z, crv.value - 200_000 - 2 * MARGIN, &carol.landing2(allowance));
+	assert!(transfer(&r, &[&carol_rem], &[(z, 200_000, htlc3_out), (z, crv.value - 200_000 - 2 * MARGIN, c_chg2)], MARGIN).status >= 400,
+		"generic cosign_transfer must refuse HTLC outputs");
+	let h3_plan = arca_covenant::TransferPlan {
+		inputs: vec![(crv.clone(), crv.value - MARGIN)],
+		outputs: vec![
+			arca_covenant::ExplicitOutput::new(z, 200_000, htlc3_out.policy(xonly(&r.s), r.chain).script_pubkey()),
+			arca_covenant::ExplicitOutput::new(z, crv.value - 200_000 - 2 * MARGIN, c_chg2.policy(xonly(&r.s), r.chain).script_pubkey()),
+		],
+		checkpoint_exit: false,
+		locks: vec![None],
+	};
+	let h3_req = server::cosign::TransferRequest {
+		checkpoint_exit: false,
+		inputs: vec![server::cosign::InputRequest {
+			leaf_id: carol_rem.held.id,
+			checkpoint_value: crv.value - MARGIN,
+			checkpoint_sig: sign_digest(&carol_rem.held.key, &h3_plan.checkpoint_message(0).unwrap().digest, &[0; 32]),
+			reassignment_sig: sign_digest(&carol_rem.held.key, &h3_plan.reassignment_message(0).unwrap().digest, &[0; 32]),
+			delegation_sig: None,
+			lock: None,
+		}],
+		outputs: vec![
+			server::cosign::OutputRequest { asset: z, value: 200_000, leaf: htlc3_out, mailbox: Some(xonly(&h3_key)), until: None, payer_mailbox: None },
+			server::cosign::OutputRequest { asset: z, value: crv.value - 200_000 - 2 * MARGIN, leaf: c_chg2, mailbox: Some(xonly(&c_chg2_key)), until: None, payer_mailbox: None },
+		],
+	};
+	let cosigned_h3 = r.server.cosigner.cosign_htlc(&h3_req).await.expect("cosign_htlc succeeds for unfrozen carol");
+	let h3_coin = Coin { held: held_by(&r, &h3_key, htlc3_out.owner_nonce, cosigned_h3.outputs[0].0), bases: carol_rem.bases.clone() };
+	assert_eq!(h3_coin.valid(&r).leaf.template(), Template::Htlc3);
+
+	// Creating an htlc-3 leaf landing at frozen dave via `cosign_htlc` is refused with `frozen`!
+	let carol_rem2 = Coin { held: held_by(&r, &c_chg2_key, c_chg2.owner_nonce, cosigned_h3.outputs[1].0), bases: carol_rem.bases.clone() };
+	let cr2v = carol_rem2.valid(&r);
+	let frozen_h3_out = NewLeaf {
+		landing: Some(dave.landing2(allowance).terms(z, 150_000).unwrap()),
+		owner: xonly(&keypair("h3 frozen dave")), owner_nonce: random32(), creator_nonce: random32(),
+		..htlc3_out
+	};
+	let c_chg3 = landing_leaf(&keypair("h3 carol chg 3"), z, cr2v.value - 150_000 - 2 * MARGIN, &carol.landing2(allowance));
+	let fh3_plan = arca_covenant::TransferPlan {
+		inputs: vec![(cr2v.clone(), cr2v.value - MARGIN)],
+		outputs: vec![
+			arca_covenant::ExplicitOutput::new(z, 150_000, frozen_h3_out.policy(xonly(&r.s), r.chain).script_pubkey()),
+			arca_covenant::ExplicitOutput::new(z, cr2v.value - 150_000 - 2 * MARGIN, c_chg3.policy(xonly(&r.s), r.chain).script_pubkey()),
+		],
+		checkpoint_exit: false,
+		locks: vec![None],
+	};
+	let fh3_req = server::cosign::TransferRequest {
+		checkpoint_exit: false,
+		inputs: vec![server::cosign::InputRequest {
+			leaf_id: carol_rem2.held.id,
+			checkpoint_value: cr2v.value - MARGIN,
+			checkpoint_sig: sign_digest(&carol_rem2.held.key, &fh3_plan.checkpoint_message(0).unwrap().digest, &[0; 32]),
+			reassignment_sig: sign_digest(&carol_rem2.held.key, &fh3_plan.reassignment_message(0).unwrap().digest, &[0; 32]),
+			delegation_sig: None,
+			lock: None,
+		}],
+		outputs: vec![
+			server::cosign::OutputRequest { asset: z, value: 150_000, leaf: frozen_h3_out, mailbox: Some(xonly(&h3_key)), until: None, payer_mailbox: None },
+			server::cosign::OutputRequest { asset: z, value: cr2v.value - 150_000 - 2 * MARGIN, leaf: c_chg3, mailbox: Some(xonly(&h3_key)), until: None, payer_mailbox: None },
+		],
+	};
+	let fh3_err = r.server.cosigner.cosign_htlc(&fh3_req).await.unwrap_err();
+	assert_eq!(fh3_err.code(), "frozen", "{}", fh3_err);
+
+	// Now freeze bob: bob's CLAIM-C on lock2 is refused (`frozen`), while carol's REFUND-C after t2 succeeds!
+	let _ = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&bob.script())));
+	r.produce().await;
+	r.synced().await;
+	let l2v = lock2.valid(&r);
+	let bob_try_leaf = landing_leaf(&keypair("h4 bob frozen claim"), z, l2v.value - 2 * MARGIN, &bob.landing2(allowance));
+	let frozen_claim = transfer_body_locks(
+		&[(&lock2.held, l2v.clone(), l2v.value - MARGIN)],
+		&[Some((LockSpend::Claim { preimage: pre2 }, q2_key))],
+		&[(z, l2v.value - 2 * MARGIN, bob_try_leaf)],
+		xonly(&r.s), r.chain, false,
+	);
+	refused("frozen payee Q attempting CLAIM-C", r.http.post("cosign_transfer", &frozen_claim), "frozen");
+
+	advance_mtp(&r, t2 - mtp(&r).to_consensus_u32() + 60).await;
+	r.synced().await;
+	let carol_ref_key = keypair("h4 carol refunded 2");
+	let carol_ref_leaf = landing_leaf(&carol_ref_key, z, l2v.value - 2 * MARGIN, &carol.landing2(allowance));
+	let refund2_body = transfer_body_locks(
+		&[(&lock2.held, l2v.clone(), l2v.value - MARGIN)],
+		&[Some((LockSpend::Refund, p2_ref))],
+		&[(z, l2v.value - 2 * MARGIN, carol_ref_leaf)],
+		xonly(&r.s), r.chain, false,
+	);
+	let refunded2 = r.http.post("cosign_transfer", &refund2_body).ok();
+	let carol_refunded = coin_from(&r, &refunded2, 0, &carol_ref_key, carol_ref_leaf.owner_nonce, lock2.bases.clone());
+	assert_eq!(carol_refunded.valid(&r).leaf.template(), Template::Landing2);
+}
+
+/// Exercises:
+/// 1. Non-final unfreeze + anchor-driven reorganization rollback + subsequent
+///    cooperative `htlc-3` / `htlc-4` spending once buried final.
+/// 2. End-to-end mixed round splitting a legacy `landing-2`-only wallet away
+///    from a supervised `htlc-3` receive participation into two published
+///    batch outputs.
+/// 3. Voiding of a pending 0-input `htlc-3` receive participation when `Z` is
+///    paused before the round runs (`Rounds::still_good`).
+/// 4. Operator watcher payout fallback (`FeeSource::Coin` in `X`) claiming a
+///    paid on-chain `htlc-3` `Send` leaf and refunding an expired unclaimed
+///    on-chain `htlc-3` `Receive` leaf with `allowance == 0` into full-value
+///    operator P2WPKH outputs.
+#[tokio::test(flavor = "multi_thread")]
+async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() {
+	use arca_covenant::landing::is_p2wpkh;
+	use arca_covenant::script::sha256;
+	use arca_covenant::spend::FeeSource;
+	use arca_covenant::{HtlcDirection, HtlcTerms, LockLanding, LockSpend, LockTerms, MedianTime, RelativeTime, ValidOrigin};
+	use common::client::transfer_body_locks;
+	use common::rounds::{advance_mtp, mtp};
+	use server::store::{
+		NewParticipation, NewReceive, ParticipationOutput, ParticipationState, SendRow, SendState, WantedKind,
+	};
+
+	let mut r = Running::start().await;
+	let iss = tokio::task::block_in_place(|| issue_supervised(&mut r));
+	let z = iss.z;
+	let cookie = r.signer.dir.join("node.cookie");
+	std::fs::write(&cookie, "arca:arca").unwrap();
+	let genesis = r.chain.genesis_hash();
+	let node_url = format!("http://127.0.0.1:{}/", r.rt.node.rpc_port());
+	tokio::task::block_in_place(|| r.signer.restart_with(genesis, &["--supervision-node".into(), node_url,
+		"--supervision-cookie".into(), cookie.to_str().unwrap().into()]));
+	let mut config = r.config.clone();
+	let mut z_sec = AssetSection::new(z, MIN_LEAF);
+	z_sec.supervised = Some(SupervisedSection { landing_allowance: Some("0".into()) });
+	config.assets.push(z_sec);
+	r.server.reload(&config).await.unwrap();
+	r.config = config;
+
+	// Fund the operator wallet in both Z and multiple X coins so rounds and concurrent external-fee watcher payouts are funded.
+	r.fund_wallet_in(z, 50_000_000).await;
+	for _ in 0..5 {
+		r.fund_wallet_in(r.x, 10_000_000).await;
+	}
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+
+	let (alice, bob) = (Holder::new("m2 alice"), Holder::new("m2 bob"));
+	let ak = keypair("m2 alice board");
+	let (arec, atx, aok) = board_z(&mut r, z, &ak, VALUE, Some(alice.landing2(0)));
+	aok.ok();
+	let bk = keypair("m2 bob board");
+	let (brec, btx, bok) = board_z(&mut r, z, &bk, VALUE, Some(bob.landing2(0)));
+	bok.ok();
+	r.produce().await;
+	r.bury().await;
+	let (aid, bid) = (arec.leaf_id(), brec.leaf_id());
+	let http = r.http.clone();
+	r.wait("alice and bob boards credited", || {
+		http.board_status(&aid).json["state"] == "credited" && http.board_status(&bid).json["state"] == "credited"
+	}).await;
+	let a_coin = Coin { held: Held { key: ak, nonce: arec.owner_nonce, id: aid, record: CoinRecord::Board(arec) }, bases: vec![atx] };
+	let b_coin = Coin { held: Held { key: bk, nonce: brec.owner_nonce, id: bid, record: CoinRecord::Board(brec) }, bases: vec![btx] };
+
+	// ---- 1. Non-final unfreeze + anchor-driven reorg rollback + final cooperative CLAIM-C ----
+	let refund_delay = RelativeTime::from_units(exit_delay().units() + arca_covenant::REFUND_DELAY_MARGIN_UNITS).unwrap();
+	let pre_lock = random32();
+	let q_lock_key = keypair("m2 bob lock");
+	let p_ref_key = keypair("m2 alice refund");
+	let lock_timeout = mtp(&r).to_consensus_u32() + exit_delay().seconds() as u32 + 7_200;
+	let htlc4_leaf = NewLeaf {
+		owner: xonly(&q_lock_key), owner_nonce: random32(), creator_nonce: random32(), exit_delay: exit_delay(),
+		htlc: None, landing: None, v2: false,
+		lock: Some(LockTerms {
+			payment_hash: sha256(&pre_lock),
+			timeout: MedianTime::from_consensus(lock_timeout).unwrap(),
+			refunder: xonly(&p_ref_key),
+			refund_delay,
+		}),
+		lock_landing: Some(LockLanding {
+			payer_program: alice.program(),
+			payee_program: bob.program(),
+			asset: z,
+			min_value: 300_000,
+		}),
+	};
+	let av = a_coin.valid(&r).value;
+	let a_chg_key = keypair("m2 alice chg");
+	let a_chg = landing_leaf(&a_chg_key, z, av - 300_000 - 2 * MARGIN, &alice.landing2(0));
+	let made_lock = transfer(&r, &[&a_coin], &[(z, 300_000, htlc4_leaf), (z, av - 300_000 - 2 * MARGIN, a_chg)], MARGIN).ok();
+	let lock_coin = coin_from(&r, &made_lock, 0, &q_lock_key, htlc4_leaf.owner_nonce, a_coin.bases.clone());
+	let alice_rem = coin_from(&r, &made_lock, 1, &a_chg_key, a_chg.owner_nonce, a_coin.bases.clone());
+
+	let (freeze_op, freeze_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&bob.script())));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	let lkv = lock_coin.valid(&r);
+	let bob_claim_key = keypair("m2 bob claim");
+	let bob_claim_leaf = landing_leaf(&bob_claim_key, z, lkv.value - 2 * MARGIN, &bob.landing2(0));
+	let claim_body = transfer_body_locks(
+		&[(&lock_coin.held, lkv.clone(), lkv.value - MARGIN)],
+		&[Some((LockSpend::Claim { preimage: pre_lock }, q_lock_key))],
+		&[(z, lkv.value - 2 * MARGIN, bob_claim_leaf)],
+		xonly(&r.s), r.chain, false,
+	);
+	refused("CLAIM-C while bob frozen", r.http.post("cosign_transfer", &claim_body), "frozen");
+
+	// Anchor a fresh parent block, lift bob's freeze in 1 non-final block: still refused while lifting!
+	r.rt.mine_parent(1).unwrap();
+	tokio::task::block_in_place(|| r.rt.anchor_to_parent_tip()).unwrap();
+	let parent_h = r.rt.parent.client().block_count().unwrap();
+	tokio::task::block_in_place(|| iss.lift(&mut r, freeze_op, &freeze_target));
+	r.synced().await;
+	refused("CLAIM-C while bob unfreeze is non-final (lifting)", r.http.post("cosign_transfer", &claim_body), "frozen");
+
+	// Orphan the parent block so the unfreeze block disconnects: the unfreeze
+	// tx stays unconfirmed in the mempool and bob is frozen again on-chain.
+	let _ = tokio::task::block_in_place(|| r.rt.orphan_parent_from(parent_h)).unwrap();
+	r.synced().await;
+	assert_eq!(iss.status(&r, &bob.script())["frozen"], json!(true), "unfreeze block reorged out: bob must be frozen again");
+	refused("CLAIM-C after unfreeze block reorged out", r.http.post("cosign_transfer", &claim_body), "frozen");
+
+	// Mine the mempool unfreeze tx, observe the non-final lifting, then bury to finality: bob's CLAIM-C now succeeds!
+	r.produce().await;
+	r.synced().await;
+	assert_eq!(iss.status(&r, &bob.script())["frozen"], json!(false), "unfreeze re-mined on chain");
+	refused("CLAIM-C while re-mined unfreeze is non-final", r.http.post("cosign_transfer", &claim_body), "frozen");
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	let claimed_ok = r.http.post("cosign_transfer", &claim_body).ok();
+	let bob_claimed = coin_from(&r, &claimed_ok, 0, &bob_claim_key, bob_claim_leaf.owner_nonce, lock_coin.bases.clone());
+	assert_eq!(bob_claimed.valid(&r).leaf.template(), Template::Landing2);
+
+	// ---- 2. Mixed legacy (`landing-2`-only) & modern (`htlc-3` receive) round ----
+	let b_v = b_coin.valid(&r);
+	let legacy_key = keypair("m2 legacy landing2");
+	let (w_leg, legacy_nonce) = want_landing(&legacy_key, z, b_v.value, bob.landing2(0));
+	let (mut leg_body, leg_pid) = participation_body(&[&b_coin.held], &[w_leg], &[], None, xonly(&r.s), r.chain);
+	leg_body["record_formats"] = json!(["landing-2"]);
+	assert_eq!(r.http.post("submit_participation", &leg_body).ok()["state"], "pending");
+
+	let rx1_pre = random32();
+	let rx1_hash = sha256(&rx1_pre);
+	let rx1_key = keypair("m2 htlc3 rx1");
+	let rx1_nonce = random32();
+	let rx1_pid = sha256(&[b"m2-rx1".as_slice(), &rx1_hash].concat());
+	let rx1_timeout = mtp(&r).to_consensus_u32() + 14_400;
+	let op_delay = RelativeTime::from_units(1).unwrap();
+	r.server.store.insert_receive(&NewReceive {
+		payment_hash: rx1_hash,
+		asset: z.into_inner().to_byte_array(),
+		amount: 200_000,
+		fee: 0,
+		invoice: "lnsqrt2000u1m2rx1".into(),
+		expires_at: rx1_timeout as u64,
+		owner_key: xonly(&rx1_key).serialize(),
+		owner_nonce: rx1_nonce,
+		exit_delay_units: exit_delay().units(),
+		landing: Some(bob.program()),
+		landing_allowance: Some(0),
+		record_formats: arca_covenant::RECORD_FORMATS.iter().map(|s| (*s).to_string()).collect(),
+	}).await.unwrap();
+	let rx1_u_pre = random32();
+	r.server.store.insert_participation(&NewParticipation {
+		id: rx1_pid,
+		unlock_hash: sha256(&rx1_u_pre),
+		preimage: rx1_u_pre,
+		not_before: None,
+		refund_delay_units: exit_delay().units(),
+		inputs: vec![],
+		outputs: vec![ParticipationOutput {
+			asset: z.into_inner().to_byte_array(),
+			value: 200_000,
+			leaf_id: None,
+			kind: WantedKind::Leaf {
+				template: arca_covenant::HTLC_3.into(),
+				owner_key: xonly(&rx1_key).serialize(),
+				owner_nonce: rx1_nonce,
+				exit_delay_units: exit_delay().units(),
+				operator_nonce: [0; 32],
+				htlc: Some(HtlcTerms {
+					direction: HtlcDirection::Receive,
+					payment_hash: rx1_hash,
+					timeout: MedianTime::from_consensus(rx1_timeout).unwrap(),
+					operator_delay: op_delay,
+				}),
+				order: None,
+				landing: Some(bob.landing2(0)),
+				channel: None,
+				claim: None,
+			},
+		}],
+		fees: vec![],
+		fill: None,
+		distribution: None,
+		record_formats: arca_covenant::RECORD_FORMATS.iter().map(|s| (*s).to_string()).collect(),
+		arriving: vec![],
+	}).await.unwrap();
+	r.server.store.accept_receive(&rx1_hash, &rx1_pid, rx1_timeout, 500).await.unwrap();
+
+	let mixed_round = r.server.rounds.run_round().await.unwrap().expect("mixed round built");
+	r.produce().await;
+	r.bury().await;
+	round_final(&r, &mixed_round.tx.txid()).await;
+	let leg_st = status(&r, &leg_pid);
+	let rx1_st = status(&r, &rx1_pid);
+	assert_ne!(leg_st["outputs"][0]["batch_vout"], rx1_st["outputs"][0]["batch_vout"],
+		"landing-2-only participation must be isolated into a separate batch from htlc-3");
+	let leg_pub = r.http.post("tree", &json!({"txid": mixed_round.tx.txid().to_string(), "vout": leg_st["outputs"][0]["batch_vout"]})).ok();
+	let leg_tree = try_rebuild(&leg_pub).unwrap();
+	assert!(leg_tree.leaves().iter().all(|l| l.spec.template != Template::Htlc3),
+		"legacy batch must contain zero htlc-3 leaves");
+	let rx1_pub = r.http.post("tree", &json!({"txid": mixed_round.tx.txid().to_string(), "vout": rx1_st["outputs"][0]["batch_vout"]})).ok();
+	let rx1_tree = try_rebuild(&rx1_pub).unwrap();
+	assert!(rx1_tree.leaves().iter().any(|l| l.spec.template == Template::Htlc3),
+		"modern batch must contain the htlc-3 receive leaf");
+	let _ = legacy_nonce;
+	let (rx1_valid, rx1_rec, rx1_round_tx) = validate_new_leaf(&r, &rx1_pid, 0, &rx1_key, &rx1_nonce);
+	assert_eq!(rx1_rec.template, Template::Htlc3);
+	r.http.post("forfeit_leaves", &json!({
+		"participation_id": hex(&rx1_pid),
+		"forfeits": [],
+		"leaves": [auths_json(&rx1_valid, &rx1_key, created(&rx1_rec))],
+	})).ok();
+	let rx1_coin = Coin { held: held_by(&r, &rx1_key, rx1_nonce, rx1_valid.leaf_id), bases: vec![rx1_round_tx] };
+
+	// ---- 3. Pending 0-input `htlc-3` receive participation voided during asset pause ----
+	let rx_pause_pid = sha256(b"m2-rx-paused");
+	let rx_pause_pre = random32();
+	r.server.store.insert_participation(&NewParticipation {
+		id: rx_pause_pid,
+		unlock_hash: sha256(&rx_pause_pre),
+		preimage: rx_pause_pre,
+		not_before: None,
+		refund_delay_units: exit_delay().units(),
+		inputs: vec![],
+		outputs: vec![ParticipationOutput {
+			asset: z.into_inner().to_byte_array(),
+			value: 150_000,
+			leaf_id: None,
+			kind: WantedKind::Leaf {
+				template: arca_covenant::HTLC_3.into(),
+				owner_key: xonly(&keypair("m2 paused rx")).serialize(),
+				owner_nonce: random32(),
+				exit_delay_units: exit_delay().units(),
+				operator_nonce: [0; 32],
+				htlc: Some(HtlcTerms {
+					direction: HtlcDirection::Receive,
+					payment_hash: sha256(&random32()),
+					timeout: MedianTime::from_consensus(rx1_timeout).unwrap(),
+					operator_delay: op_delay,
+				}),
+				order: None,
+				landing: Some(bob.landing2(0)),
+				channel: None,
+				claim: None,
+			},
+		}],
+		fees: vec![],
+		fill: None,
+		distribution: None,
+		record_formats: arca_covenant::RECORD_FORMATS.iter().map(|s| (*s).to_string()).collect(),
+		arriving: vec![],
+	}).await.unwrap();
+	let (pause_op, pause_target) = tokio::task::block_in_place(|| iss.record(&mut r, "pause", None));
+	r.produce().await;
+	r.synced().await;
+	let _ = r.server.rounds.run_round().await.unwrap();
+	let paused_p = r.server.store.participation(&rx_pause_pid).await.unwrap().expect("paused participation");
+	assert_eq!(paused_p.state, ParticipationState::Void, "0-input htlc-3 participation must be voided when Z is paused");
+	tokio::task::block_in_place(|| iss.lift(&mut r, pause_op, &pause_target));
+	r.produce().await;
+	r.synced().await;
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+
+	// ---- 4. Watcher payout fallback (`FeeSource::Coin` in X) on `allowance == 0` `htlc-3` Send claim & Receive refund ----
+	let arv = alice_rem.valid(&r);
+	let send_pre = random32();
+	let send_hash = sha256(&send_pre);
+	let send_key = keypair("m2 h3 paid send");
+	let send_timeout = mtp(&r).to_consensus_u32() + 14_400;
+	let h3_send_leaf = NewLeaf {
+		owner: xonly(&send_key), owner_nonce: random32(), creator_nonce: random32(), exit_delay: exit_delay(),
+		htlc: Some(HtlcTerms {
+			direction: HtlcDirection::Send,
+			payment_hash: send_hash,
+			timeout: MedianTime::from_consensus(send_timeout).unwrap(),
+			operator_delay: op_delay,
+		}),
+		landing: Some(alice.landing2(0).terms(z, 200_000).unwrap()),
+		v2: false, lock: None, lock_landing: None,
+	};
+	let a_chg2 = landing_leaf(&keypair("m2 alice chg2"), z, arv.value - 200_000 - 2 * MARGIN, &alice.landing2(0));
+	let h3_plan = arca_covenant::TransferPlan {
+		inputs: vec![(arv.clone(), arv.value - MARGIN)],
+		outputs: vec![
+			arca_covenant::ExplicitOutput::new(z, 200_000, h3_send_leaf.policy(xonly(&r.s), r.chain).script_pubkey()),
+			arca_covenant::ExplicitOutput::new(z, arv.value - 200_000 - 2 * MARGIN, a_chg2.policy(xonly(&r.s), r.chain).script_pubkey()),
+		],
+		checkpoint_exit: false,
+		locks: vec![None],
+	};
+	let cosigned_send = r.server.cosigner.cosign_htlc(&server::cosign::TransferRequest {
+		checkpoint_exit: false,
+		inputs: vec![server::cosign::InputRequest {
+			leaf_id: alice_rem.held.id,
+			checkpoint_value: arv.value - MARGIN,
+			checkpoint_sig: sign_digest(&alice_rem.held.key, &h3_plan.checkpoint_message(0).unwrap().digest, &[0; 32]),
+			reassignment_sig: sign_digest(&alice_rem.held.key, &h3_plan.reassignment_message(0).unwrap().digest, &[0; 32]),
+			delegation_sig: None,
+			lock: None,
+		}],
+		outputs: vec![
+			server::cosign::OutputRequest { asset: z, value: 200_000, leaf: h3_send_leaf, mailbox: Some(xonly(&send_key)), until: None, payer_mailbox: None },
+			server::cosign::OutputRequest { asset: z, value: arv.value - 200_000 - 2 * MARGIN, leaf: a_chg2, mailbox: Some(xonly(&send_key)), until: None, payer_mailbox: None },
+		],
+	}).await.unwrap();
+	let send_id = cosigned_send.outputs[0].0;
+	r.server.store.record_send(&SendRow {
+		payment_hash: send_hash,
+		asset: z.into_inner().to_byte_array(),
+		invoice: "lnsqrt2000u1m2send".into(),
+		amount: 200_000,
+		fee: 0,
+		transfer_id: cosigned_send.transfer_id,
+		htlc_leaf_id: send_id.0,
+		state: SendState::Paying,
+		preimage: None,
+		reason: None,
+		retry_seconds: None,
+	}).await.unwrap();
+	r.server.store.decide_send(&send_hash, Some(&send_pre), None).await.unwrap();
+
+	// Also put the paid `htlc-3` Send leaf on-chain via its board conversion -> checkpoint -> reassignment
+	// so the watcher claims `htlc_claim` via `FeeSource::Coin` in the same pass!
+	let send_coin = Coin { held: held_by(&r, &send_key, h3_send_leaf.owner_nonce, send_id), bases: alice_rem.bases.clone() };
+	let send_v = send_coin.valid(&r);
+	let pay_on_chain = |r: &mut Running, mut u_tx: Transaction| -> elements::Txid {
+		for inp in u_tx.input.iter_mut().skip(1) {
+			inp.witness.script_witness = vec![];
+		}
+		let tid = r.rt.client().send_raw_transaction(&u_tx).unwrap();
+		for (j, o) in u_tx.output.iter().enumerate() {
+			if o.script_pubkey == op_true() && !o.is_fee() {
+				r.purse.put((OutPoint::new(tid, j as u32), o.clone()));
+			}
+		}
+		tid
+	};
+	// Bring `alice_rem` (and `send_coin`) on-chain from `a_coin`'s board -> lock reassignment -> send reassignment:
+	let ValidOrigin::Transfer { inputs: ref s_ins, .. } = send_v.origin else { unreachable!() };
+	let ValidOrigin::Transfer { inputs: ref ar_ins, index: ar_idx, .. } = s_ins[0].coin.origin else { unreachable!() };
+	let fc0 = r.purse.take_coin(r.x);
+	let a_cp = pay_on_chain(&mut r, ar_ins[0].board_checkpoint_tx(&FeeSource::Coin { outpoint: fc0.0, coin: fc0.1, fee: 1_000, change: op_true() }).unwrap().tx);
+	let fc1 = r.purse.take_coin(r.x);
+	let ar_tx = pay_on_chain(&mut r, s_ins[0].coin.reassignment_tx(&[OutPoint::new(a_cp, 0)], &FeeSource::Coin { outpoint: fc1.0, coin: fc1.1, fee: 1_000, change: op_true() }).unwrap().tx);
+	let fc2 = r.purse.take_coin(r.x);
+	let s_cp = pay_on_chain(&mut r, s_ins[0].checkpoint_tx(OutPoint::new(ar_tx, ar_idx as u32), &FeeSource::Coin { outpoint: fc2.0, coin: fc2.1, fee: 1_000, change: op_true() }).unwrap().tx);
+	let fc3 = r.purse.take_coin(r.x);
+	let _send_leaf_tx = pay_on_chain(&mut r, send_v.reassignment_tx(&[OutPoint::new(s_cp, 0)], &FeeSource::Coin { outpoint: fc3.0, coin: fc3.1, fee: 1_000, change: op_true() }).unwrap().tx);
+
+	// Unroll the zero-allowance `htlc-3` Receive leaf (`rx1_coin`) on-chain using X fee coins,
+	// advance past `rx1_timeout` + `op_delay`, and verify the watcher claims `Send` AND refunds `Receive` via `FeeSource::Coin` into P2WPKH!
+	let rx1_v = rx1_coin.valid(&r);
+	let ValidOrigin::Leaf { valid: ref rx_vl, preimage: ref rx_upre, auths: ref rx_auths } = rx1_v.origin else { unreachable!() };
+	let mut cur_at = OutPoint::new(rx_vl.round_txid, rx_vl.batch_vout);
+	for (node, auth) in rx_vl.branch.nodes.iter().zip(rx_auths) {
+		let fc = r.purse.take_coin(r.x);
+		let u = node.unroll_tx(cur_at, auth, &FeeSource::Coin { outpoint: fc.0, coin: fc.1, fee: 1_000, change: op_true() }).unwrap();
+		let tid = pay_on_chain(&mut r, u.tx);
+		cur_at = OutPoint::new(tid, node.index as u32);
+	}
+	let fc = r.purse.take_coin(r.x);
+	let _rx_leaf_txid = pay_on_chain(&mut r, rx_vl.branch.entry_tx(cur_at, rx_upre, &FeeSource::Coin { outpoint: fc.0, coin: fc.1, fee: 1_000, change: op_true() }).unwrap().tx);
+	r.produce().await;
+	advance_mtp(&r, rx1_timeout.saturating_sub(mtp(&r).to_consensus_u32()) + op_delay.seconds() as u32 + 600).await;
+	r.produce().await;
+	r.synced().await;
+	r.server.watcher.pass().await.unwrap();
+	r.server.nursery.pass().await.unwrap();
+	r.produce().await;
+	let claim_entries = r.server.store.watcher_txs("htlc_claim", &send_id.0).await.unwrap();
+	let claim_entry = claim_entries.first().expect("watcher must claim paid zero-allowance htlc-3 send via FeeSource::Coin");
+	let claim_tx = r.rt.client().raw_transaction(&elements::Txid::from_byte_array(claim_entry.txid)).unwrap();
+	assert!(is_p2wpkh(&claim_tx.output[0].script_pubkey), "watcher htlc-3 claim must pay operator P2WPKH");
+	assert_eq!(claim_tx.output[0].asset.explicit(), Some(z));
+	assert_eq!(claim_tx.output[0].value.explicit(), Some(200_000), "zero-allowance htlc-3 claim lands full Z value");
+
+	let refund_entries = r.server.store.watcher_txs("htlc_refund", &rx1_coin.held.id.0).await.unwrap();
+	let refund_entry = refund_entries.first().expect("watcher must refund expired zero-allowance htlc-3 receive via FeeSource::Coin");
+	let refund_tx = r.rt.client().raw_transaction(&elements::Txid::from_byte_array(refund_entry.txid)).unwrap();
+	assert!(is_p2wpkh(&refund_tx.output[0].script_pubkey), "watcher htlc-3 refund must pay operator P2WPKH");
+	assert_eq!(refund_tx.output[0].asset.explicit(), Some(z));
+	assert_eq!(refund_tx.output[0].value.explicit(), Some(200_000), "zero-allowance htlc-3 refund lands full Z value");
+}

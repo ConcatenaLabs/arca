@@ -1166,6 +1166,10 @@ pub struct LockTermsJson {
 	/// for the lock when absent. Not part of the leaf.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub payer_mailbox: Option<String>,
+	/// For an `htlc-4` lock of a supervised asset: the payer's (refunder's)
+	/// 20-byte P2WPKH landing program (hex). Absent for `htlc-2`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub payer_landing: Option<String>,
 }
 
 /// `POST /v1/lock_status`: the locks under a payment hash.
@@ -1361,6 +1365,14 @@ pub struct LightningReceive {
 	pub mailbox: Option<String>,
 	#[serde(default)]
 	pub mailbox_proof: Option<String>,
+	/// For a supervised asset (`htlc-3`): the receiver's 20-byte P2WPKH
+	/// landing program (hex), covered by `owner_sig`. Absent for `htlc-1`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub landing: Option<String>,
+	/// The leaf record formats the receiver's wallet reads
+	/// ([`arca_covenant::RECORD_FORMATS`]). Empty from older builds.
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub record_formats: Vec<String>,
 }
 
 /// A payment into the tree, as `lightning_receive` and its status answer
@@ -1397,6 +1409,14 @@ pub struct LightningReceived {
 	/// this operator that pays the invoice, settled inside the operator.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub held_by: Option<String>,
+	/// For a supervised `htlc-3` receive, on owner-authenticated responses:
+	/// `{"program", "allowance"}` as negotiated when the invoice was recorded.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub landing: Option<serde_json::Value>,
+	/// For a supervised `htlc-3` receive: the operator landing allowance (in
+	/// atoms) persisted when the invoice was recorded.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub landing_allowance: Option<String>,
 	/// For a payment held by a send: that send leaf's timeout, a median time.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub send_timeout: Option<u32>,
@@ -1936,6 +1956,10 @@ pub struct ServedReceive {
 	pub participation_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub timeout: Option<u32>,
+	/// For a supervised `htlc-3` receive: `{"program", "allowance"}` as
+	/// negotiated when the invoice was recorded.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub landing: Option<serde_json::Value>,
 }
 
 /// A leaf as the server re-serves it: its record, what it rests on, and

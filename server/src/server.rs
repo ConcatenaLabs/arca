@@ -1772,14 +1772,15 @@ fn assets_of(config: &Config) -> Result<(Vec<(AssetId, AssetParams)>, Option<Vec
 }
 
 /// The size a landing's transaction is priced at for its default fee
-/// allowance: the claim measured 227 vbytes, with room for a fee output.
-pub const LANDING_VSIZE: u64 = 250;
+/// allowance: an `htlc-4` claim with its preimage and landing check measures
+/// up to 348 vbytes, with room for a fee output.
+pub const LANDING_VSIZE: u64 = 350;
 
 /// Serves every asset of `list` that the node lists as supervised under the
 /// supervised profile ([`crate::supervision`]), with its fee allowance; and
 /// refuses a configuration that names the profile for an asset the chain does
-/// not supervise, or serves a supervised asset issuer-operated or over
-/// Lightning, neither of which keeps it in landing leaves.
+/// not supervise, or serves a supervised asset issuer-operated, which does
+/// not keep it in landing leaves.
 async fn supervise(list: &mut [(AssetId, AssetParams)], config: &Config, finality: &FinalityService) -> Result<(), StartError> {
 	let listed = finality.call(|c| c.supervised_assets()).await.map_err(err("the node's supervised assets"))?;
 	for (id, p) in list.iter_mut() {
@@ -1797,14 +1798,18 @@ async fn supervise(list: &mut [(AssetId, AssetParams)], config: &Config, finalit
 			return Err(StartError(format!("asset {}: supervised on the chain, and configured issuer-operated: the two profiles are \
 				not served together", id)));
 		}
-		if section.is_some_and(|s| s.lightning.is_some()) {
-			return Err(StartError(format!("asset {}: supervised on the chain: no Lightning leg serves it here, as an htlc-1 leaf's \
-				paths pay a key a freeze cannot follow", id)));
-		}
-		let landing_allowance = match named.and_then(|s| s.landing_allowance) {
+		let explicit_allowance = named.and_then(|s| s.landing_allowance);
+		let landing_allowance = match explicit_allowance {
 			Some(a) => parse_amount(&a).map_err(|e| StartError(format!("asset {}: supervised.landing_allowance: {}", id, e)))?,
 			None => match crate::fees::floor_per_kvb(finality, *id).await.map_err(err("the node's fee floor"))? {
-				Some(floor) => crate::fees::atoms_for(floor, LANDING_VSIZE, crate::fees::MULTIPLE),
+				Some(floor) => {
+					let raw = crate::fees::atoms_for(floor, LANDING_VSIZE, crate::fees::MULTIPLE);
+					if p.min_leaf_value.is_none() && p.min_leaf > 0 {
+						raw.min(p.min_leaf.saturating_sub(1))
+					} else {
+						raw
+					}
+				},
 				None => 0,
 			},
 		};

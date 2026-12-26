@@ -741,9 +741,6 @@ impl Wallet {
 			self.genesis, delay);
 		let record = CoinRecord::from_bytes(&unhex(o["record"].as_str().unwrap_or(""))?)
 			.map_err(|e| Error::Refused(format!("the order's record does not decode: {}", e)))?;
-		if record.has_htlc_3_or_4() {
-			return Err(Error::Refused("the order's coin rests on htlc-3 or htlc-4, which this wallet build does not enable".into()));
-		}
 		let now = self.now()?;
 		let held = self.assess(&record, &self.receipt_policy(now), None)?;
 		// When the order's coin expires as the operator serves it: its first
@@ -1973,7 +1970,7 @@ mod test {
 	}
 
 	#[test]
-	fn resting_fill_plan_refuses_order_resting_on_htlc4_ancestor() {
+	fn resting_fill_plan_decodes_order_resting_on_htlc4_ancestor_past_decode_gate() {
 		use arca_covenant::transfer::{FillCoin, FillLeaf, OrderFill, Transfer, TransferInput};
 		use arca_covenant::{BoardRecord, CoinRecord, ExplicitOutput, LockLanding, LockSpend, LockTerms, MedianTime, NewLeaf, Template};
 		let mut w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
@@ -2039,7 +2036,9 @@ mod test {
 			owner: kp(10), owner_nonce: [11; 32], creator_nonce: [12; 32], exit_delay: delay,
 			htlc: None, landing: None, v2: false, lock: None, lock_landing: None,
 		};
-		let err = w.resting_fill_plan(&json!({}), "ord-htlc4", &order_json, Some(10_000), &leaf, &leaf).err().expect("refused");
-		assert!(matches!(err, Error::Refused(ref m) if m.contains("htlc-3 or htlc-4")), "{}", err);
+		let err = w.resting_fill_plan(&json!({}), "ord-htlc4", &order_json, Some(10_000), &leaf, &leaf).err().expect("missing base tx");
+		let msg = err.to_string();
+		assert!(!msg.contains("not enabled"), "htlc-4 decode gate removed: {}", msg);
+		assert!(msg.contains("ord-htlc4") || msg.contains("cannot reach") || msg.contains("node"), "reached post-decode chain/record resolution: {}", msg);
 	}
 }

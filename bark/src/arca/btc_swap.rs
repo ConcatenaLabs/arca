@@ -209,6 +209,17 @@ impl Wallet {
 		let leg = info["assets"].as_array().into_iter().flatten().find(|a| a["asset"].as_str() == Some(&asset.to_string()))
 			.map(|a| a["lightning"].clone())
 			.ok_or_else(|| Error::Refused(format!("the operator does not serve asset {}", asset)))?;
+		let rule = self.landing_rule(info, asset)?;
+		if let Some(r) = rule {
+			if !super::wallet::makes_htlc_3(info) {
+				return Err(Self::supervised_refusal(asset, "this operator does not serve htlc-3 Lightning swaps in it"));
+			}
+			let (frozen, paused) = self.landing_frozen(asset, &r.program)?;
+			if frozen || paused {
+				return Err(Error::Refused(format!("this wallet's landing key for supervised asset {} is {}: no swap in it can be made or \
+					taken now", asset, if paused { "paused by the issuer" } else { "frozen by the issuer" })));
+			}
+		}
 		if leg.is_null() || leg["receives"] != true {
 			return Err(Error::Refused(format!("the operator receives asset {} over no Lightning node: a swap's Sequentia leg is a \
 				payment into its tree", asset)));
@@ -221,6 +232,9 @@ impl Wallet {
 		if atoms <= fee || atoms - fee < Self::min_leaf(info, asset)? {
 			return Err(Error::Refused(format!("{} atoms of asset {} less the operator's fee of {} are below its smallest leaf", atoms,
 				asset, fee)));
+		}
+		if let Some(r) = rule {
+			arca_covenant::Landing { own_index: true, ..r }.terms(asset, atoms - fee).map_err(|e| Error::Refused(e.to_string()))?;
 		}
 		Ok(fee)
 	}
@@ -283,10 +297,11 @@ impl Wallet {
 		let mut rec = json!({"role": role, "maker": true, "state": "offered", "asset": asset.to_string(), "atoms": atoms.to_string(),
 			"sats": sats.to_string(), "created_at": wall_now()});
 		// Q, the maker giving BTC, offers to take the asset as a lock straight
-		// from P (`htlc-2`) when the operator co-signs locks and the asset
-		// fits its instant room: the key for it now, the hash from P's take.
-		if role == "Q" && Self::operator_locks(&info) && self.lock_fits_room(asset, atoms)? {
-			let key = self.lock_key()?;
+		// from P (`htlc-2` or `htlc-4`) when the operator co-signs locks and the
+		// asset fits its instant room: the key for it now, the hash from P's take.
+		let supervised = self.landing_rule(&info, asset)?.is_some();
+		if role == "Q" && Self::operator_locks_for(&info, supervised) && self.lock_fits_room(asset, atoms)? {
+			let key = self.lock_key_for(supervised)?;
 			offer["lock"] = key.clone();
 			rec["lock_key"] = key;
 		}
@@ -398,7 +413,8 @@ impl Wallet {
 				// The asset as a lock straight from P when the operator co-signs
 				// locks and it fits the instant room; the receive under the hash
 				// stays, for a P that locks the older way.
-				if Self::operator_locks(&info) && self.lock_fits_room(t.asset, t.atoms)? {
+				let supervised = self.landing_rule(&info, t.asset)?.is_some();
+				if Self::operator_locks_for(&info, supervised) && self.lock_fits_room(t.asset, t.atoms)? {
 					let min = self.lock_min_timeout(&bitcoin["ark_info"], expiry)?;
 					take["lock"] = self.lock_request(t.asset, t.atoms, inv.payment_hash, Some(min))?;
 				}
@@ -726,7 +742,7 @@ impl Wallet {
 					},
 				}
 			},
-			"locking" if rec["leg"] == "htlc-2" => {
+			"locking" if matches!(rec["leg"].as_str(), Some("htlc-2" | arca_covenant::HTLC_4)) => {
 				match self.lock_rec("payer", &hash)?.and_then(|l| l["state"].as_str().map(String::from)).as_deref() {
 					Some("locking" | "server_refused") => {
 						// Still asked or refused by the server after posting: only
@@ -740,7 +756,9 @@ impl Wallet {
 					},
 					Some("refused") | None => {
 						rec["state"] = json!("taken");
-						rec["leg"] = json!("htlc-1");
+						let sup = rec["asset"].as_str().and_then(|a| AssetId::from_str(a).ok())
+							.is_some_and(|a| self.chain.supervised_assets().is_ok_and(|s| s.contains(&a)));
+						rec["leg"] = json!(if sup { arca_covenant::HTLC_3 } else { "htlc-1" });
 						self.follow_p(rec, bitcoin)
 					},
 					_ => {
@@ -749,7 +767,7 @@ impl Wallet {
 					},
 				}
 			},
-			"locked" | "claimed" | "btc_lost" if rec["leg"] == "htlc-2" => self.follow_p_locked(rec),
+			"locked" | "claimed" | "btc_lost" if matches!(rec["leg"].as_str(), Some("htlc-2" | arca_covenant::HTLC_4)) => self.follow_p_locked(rec),
 			"locking" => {
 				// A restart between recording the lock and the operator's answer:
 				// the payment, if the wallet made it, is in its sends.
@@ -886,14 +904,25 @@ impl Wallet {
 		u32::try_from(t).map_err(|_| Error::Refused("a timeout past 2106".into()))
 	}
 
-	/// P's lock straight to Q (`htlc-2`), when Q asked for it and the
-	/// operator co-signs locks: `Some` with the step taken, `None` when the
-	/// swap takes the older path (`htlc-1` through the operator) instead.
+	/// P's lock straight to Q (`htlc-2` or `htlc-4`), when Q asked for it and
+	/// the operator co-signs locks: `Some` with the step taken, `None` when
+	/// the swap takes the older path (`htlc-1` or `htlc-3` through the
+	/// operator) instead.
 	fn follow_p_lock(&mut self, rec: &mut Value, bitcoin: &Value) -> Result<Option<Value>, Error> {
 		let req = rec["lock_request"].clone();
-		if !req.is_object() || rec["leg"] == "htlc-1" || !Self::operator_locks(&self.server_info()?) {
+		let info = self.server_info()?;
+		let asset = AssetId::from_str(rec["asset"].as_str().unwrap_or("")).ok();
+		let supervised = match asset {
+			Some(a) => self.landing_rule(&info, a)?.is_some(),
+			None => false,
+		};
+		let fallback_leg = if supervised { arca_covenant::HTLC_3 } else { "htlc-1" };
+		let direct_leg = if supervised { arca_covenant::HTLC_4 } else { "htlc-2" };
+		if !req.is_object() || matches!(rec["leg"].as_str(), Some("htlc-1" | arca_covenant::HTLC_3))
+			|| !Self::operator_locks_for(&info, supervised)
+		{
 			// The older path: the swap's record names it, as it names the new.
-			rec["leg"] = json!("htlc-1");
+			rec["leg"] = json!(fallback_leg);
 			return Ok(None);
 		}
 		let hash = rec["hash"].as_str().unwrap_or("").to_string();
@@ -902,11 +931,11 @@ impl Wallet {
 			Ok(t) => t,
 			Err(e) => {
 				Self::note(rec, &format!("not locking straight to the taker: {}; locking through the operator", e));
-				rec["leg"] = json!("htlc-1");
+				rec["leg"] = json!(fallback_leg);
 				return Ok(None);
 			},
 		};
-		rec["leg"] = json!("htlc-2");
+		rec["leg"] = json!(direct_leg);
 		rec["send_timeout"] = json!(t);
 		rec["state"] = json!("locking");
 		self.set_btc_swap(rec["id"].as_str().unwrap_or(""), rec.clone())?;
@@ -914,7 +943,7 @@ impl Wallet {
 			Ok(l) => {
 				rec["state"] = json!("locked");
 				rec["lock"] = json!({"leaf_id": l["leaf_id"], "timeout": t});
-				Self::note(rec, &format!("the asset is locked straight to the taker (htlc-2) until median time {}; claiming the BTC", t));
+				Self::note(rec, &format!("the asset is locked straight to the taker ({}) until median time {}; claiming the BTC", direct_leg, t));
 				Ok(Some(json!({"action": "claim", "invoice": invoice_btc})))
 			},
 			Err(e) => {
@@ -929,7 +958,7 @@ impl Wallet {
 				// Refused before anything was signed (no coin shallow enough, a
 				// timeout the operator does not take): the older path.
 				rec["state"] = json!("taken");
-				rec["leg"] = json!("htlc-1");
+				rec["leg"] = json!(fallback_leg);
 				Self::note(rec, &format!("not locking straight to the taker: {}; locking through the operator", e));
 				Ok(None)
 			},
@@ -1030,9 +1059,10 @@ impl Wallet {
 					Ok(None) => {
 						// Paying: from the lock's home date it is taken on the chain
 						// unless claimed ([`Wallet::locks_home`]).
-						if self.lock_row("payee", &hash)?.is_some() {
+						if let Some(row) = self.lock_row("payee", &hash)? {
 							self.lock_paid(&hash)?;
-							rec["leg"] = json!("htlc-2");
+							let is_h4 = Self::record_of(&row).ok().as_ref().and_then(super::wallet::template_of) == Some(arca_covenant::Template::Htlc4);
+							rec["leg"] = json!(if is_h4 { arca_covenant::HTLC_4 } else { "htlc-2" });
 						}
 						rec["pay_tries"] = json!(tries + 1);
 						rec["state"] = json!("paying");
@@ -1066,7 +1096,7 @@ impl Wallet {
 				Self::note(rec, "the BTC payment is with Bark");
 				Ok(json!({"action": "pay_status", "invoice": invoice_btc}))
 			},
-			"claiming" if rec["leg"] == "htlc-2" => {
+			"claiming" if matches!(rec["leg"].as_str(), Some("htlc-2" | arca_covenant::HTLC_4)) => {
 				let lock = self.lock_rec("payee", &hash)?.unwrap_or(Value::Null);
 				match lock["state"].as_str() {
 					Some("claimed") => Self::end(rec, "done", "the lock is claimed"),
@@ -1127,8 +1157,14 @@ impl Wallet {
 			(Some("Q"), Some("pay" | "pay_status"), Some("paid")) => {
 				let p = preimage.ok_or_else(|| Error::Refused("Bark paid, and named no preimage of the swap's hash".into()))?;
 				rec["preimage"] = json!(hex(&p));
-				if rec["leg"] == "htlc-2" || self.lock_row("payee", &hash)?.is_some() {
-					rec["leg"] = json!("htlc-2");
+				let lock_row = self.lock_row("payee", &hash)?;
+				if matches!(rec["leg"].as_str(), Some("htlc-2" | arca_covenant::HTLC_4)) || lock_row.is_some() {
+					if !matches!(rec["leg"].as_str(), Some("htlc-2" | arca_covenant::HTLC_4)) {
+						let is_h4 = lock_row.as_ref().is_some_and(|row| {
+							Self::record_of(row).ok().as_ref().and_then(super::wallet::template_of) == Some(arca_covenant::Template::Htlc4)
+						});
+						rec["leg"] = json!(if is_h4 { arca_covenant::HTLC_4 } else { "htlc-2" });
+					}
 					// Kept, posted to the operator, and the lock claimed at once;
 					// a claim refused now is made by `sync`, or on the chain.
 					if let Err(e) = self.lock_preimage_known(&hash, p) {
@@ -1316,5 +1352,158 @@ mod test {
 		assert_eq!((p["gives"]["atoms"].as_str(), p["gets"]["sat"].as_str()), (Some("100100"), Some("49800")));
 		let q = shows("Q", "x", 100_000, 50_000, 100, &json!({"fee_sat": 126}));
 		assert_eq!((q["gives"]["sat"].as_str(), q["gets"]["atoms"].as_str()), (Some("50126"), Some("99900")));
+	}
+
+	#[test]
+	fn supervised_btc_swap_direct_htlc4_fallback_htlc3_and_freeze_refusal() {
+		use std::io::{Read, Write};
+		use std::sync::{Arc, Mutex};
+
+		let _serial = super::super::chain::gap_serial();
+		let z = AssetId::from_slice(&[0x5a; 32]).unwrap();
+		let z_str = z.to_string();
+		let frozen = Arc::new(Mutex::new(false));
+		let htlc4_enabled = Arc::new(Mutex::new(true));
+
+		// Mock Sequentia node listing Z as supervised.
+		let frozen_cl = frozen.clone();
+		let z_node = z_str.clone();
+		let nl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let node_url = format!("http://{}/", nl.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for c in nl.incoming() {
+				let Ok(mut c) = c else { continue };
+				let mut got = vec![];
+				let mut buf = [0u8; 4096];
+				let mut body_start = 0usize;
+				loop {
+					let Ok(n) = c.read(&mut buf) else { break };
+					if n == 0 { break; }
+					got.extend_from_slice(&buf[..n]);
+					let text = String::from_utf8_lossy(&got).to_string();
+					if let Some(end) = text.find("\r\n\r\n") {
+						body_start = end + 4;
+						let len = text[..end].lines()
+							.find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+							.unwrap_or(0);
+						if got.len() >= body_start + len { break; }
+					}
+				}
+				let req: Value = serde_json::from_slice(&got[body_start..]).unwrap_or(Value::Null);
+				let is_frz = *frozen_cl.lock().unwrap();
+				let answer = |call: &Value| {
+					let id = call["id"].clone();
+					let res = match call["method"].as_str().unwrap_or("") {
+						"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": 100, "headers": 100,
+							"bestblockhash": "00".repeat(31) + "01", "mediantime": 1_899_990_000u64, "initialblockdownload": false}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getsupervisedassets" => json!([{"asset": z_node}]),
+						"isassetfrozen" => json!({"frozen": is_frz, "paused": false}),
+						"getfeeexchangerates" => json!({z_node.clone(): 100_000_000u64}),
+						"getmempoolinfo" => json!({"minrelaytxfee": 0.00001, "mempoolminfee": 0.00001}),
+						"dumpassetlabels" => json!({}),
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+					};
+					json!({"id": id, "result": res, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		// Mock operator advertising `htlc-3` (and optionally `htlc-4`) on supervised Z.
+		let h4_cl = htlc4_enabled.clone();
+		let z_srv = z_str.clone();
+		let sl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let srv_url = format!("http://{}", sl.local_addr().unwrap());
+		let secp = elements::secp256k1_zkp::Secp256k1::new();
+		let op_kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+		let op_xonly = op_kp.x_only_public_key().0;
+		let op_hex = op_xonly.to_string();
+		std::thread::spawn(move || {
+			for c in sl.incoming() {
+				let Ok(mut c) = c else { continue };
+				let mut got = vec![];
+				let mut buf = [0u8; 4096];
+				let mut body_start = 0usize;
+				loop {
+					let Ok(n) = c.read(&mut buf) else { break };
+					if n == 0 { break; }
+					got.extend_from_slice(&buf[..n]);
+					let text = String::from_utf8_lossy(&got).to_string();
+					if let Some(end) = text.find("\r\n\r\n") {
+						body_start = end + 4;
+						let len = text[..end].lines()
+							.find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+							.unwrap_or(0);
+						if got.len() >= body_start + len { break; }
+					}
+				}
+				let first = String::from_utf8_lossy(&got[..body_start]);
+				let path = first.split_whitespace().nth(1).unwrap_or("");
+				let body = if path.starts_with("/v1/witness") {
+					let req: Value = serde_json::from_slice(&got[body_start..]).unwrap_or(Value::Null);
+					let nonce = super::super::chain::unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let digest = super::super::client::record_end_digest(
+						&arca_covenant::Chain::new(elements::BlockHash::all_zeros()), 0, &[0; 32], &nonce,
+					);
+					let sig = arca_covenant::sign::sign_digest(&op_kp, &digest, &[1; 32]);
+					json!({"end": {"entry": 0, "hash": hex(&[0; 32]), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null}).to_string()
+				} else {
+					let tpls = if *h4_cl.lock().unwrap() {
+						json!(["vtxo-1", "landing-1", "landing-2", "htlc-1", "htlc-2", "htlc-3", "htlc-4"])
+					} else {
+						json!(["vtxo-1", "landing-1", "landing-2", "htlc-1", "htlc-2", "htlc-3"])
+					};
+					json!({
+						"genesis_hash": elements::BlockHash::all_zeros().to_string(),
+						"operator": op_hex,
+						"templates": {"list": tpls},
+						"fees": {"floors": [{"asset": z_srv, "per_kvb": "1000"}]},
+						"assets": [{
+							"asset": z_srv, "min_leaf": "1000",
+							"supervised": {"landing_allowance": "350", "landing_2_only": false},
+							"fees": {"lightning_ppm": 1000, "lightning_base": "10"},
+							"lightning": {"state": "up", "receives": true, "network": "sequentia-regtest"}
+						}],
+						"lightning": {
+							"send": {"operator_delay_units": 1, "owner_delay_units": 2, "timeout_seconds": 3600},
+							"receive": {"operator_delay_units": 1, "window_seconds": 600}
+						}
+					}).to_string()
+				};
+				let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(), body);
+			}
+		});
+
+		let mut q = super::super::tower::tests::tower_wallet(&node_url, elements::BlockHash::all_zeros(), op_xonly);
+		q.server = super::super::client::ServerClient::new(&srv_url).unwrap();
+		let btc = json!({"ark_info": {"network": "regtest", "server_pubkey": "02".to_string() + &"11".repeat(32)}, "fee": {"fee_sat": 100}});
+
+		// 1. Direct `htlc-4` lock offer when `htlc-4` is advertised: Q's offer embeds `lock.landing == hex(&P_Q)`.
+		let direct = q.btc_swap_offer("btc", z, 200_000, 50_000, 3600, &btc).unwrap();
+		let direct_rec = q.btc_swap(direct["swap"].as_str().unwrap()).unwrap();
+		assert_eq!(direct_rec["offer"]["lock"]["landing"].as_str(), Some(hex(&q.keys.landing_program().unwrap()).as_str()),
+			"supervised direct swap offer must advertise Q's landing program for htlc-4");
+
+		// 2. Fallback `htlc-3` swap offer when `htlc-4` is not advertised (only `htlc-3`): `offer.lock` is omitted,
+		// so the swap proceeds over the operator's `htlc-3` Lightning path.
+		*htlc4_enabled.lock().unwrap() = false;
+		q.server.forget_info();
+		let fallback = q.btc_swap_offer("btc", z, 200_000, 50_000, 3600, &btc).unwrap();
+		let fallback_rec = q.btc_swap(fallback["swap"].as_str().unwrap()).unwrap();
+		assert!(fallback_rec["offer"].get("lock").is_none(), "without htlc-4, supervised swap falls back to htlc-3");
+
+		// 3. Freeze-before-payment refusal: when Q's landing is frozen, offering or taking a swap in Z is refused!
+		*frozen.lock().unwrap() = true;
+		q.chain.drop_view();
+		let frz_err = q.btc_swap_offer("btc", z, 200_000, 50_000, 3600, &btc).unwrap_err();
+		assert!(frz_err.to_string().contains("frozen by the issuer"), "{}", frz_err);
 	}
 }

@@ -288,34 +288,104 @@ impl Wallet {
 		self.new_script(CHANGE).await
 	}
 
-	/// Whether a coin is spendable under the configuration.
+	/// Whether a coin is spendable under the configuration (including that any
+	/// supervised asset is neither paused nor frozen at this coin's script,
+	/// nor held by a lifting supervision hold).
 	async fn spendable(&self, c: &WalletCoin) -> Result<bool, WalletError> {
-		if !c.in_chain || c.spent_by.is_some() {
-			return Ok(false);
+		Ok(!self.spendable_of(vec![c.clone()]).await?.is_empty())
+	}
+
+	/// Whether `asset` is currently paused on the node or held by an unfinalized
+	/// pause hold in the store.
+	pub async fn asset_paused(&self, asset: AssetId) -> Result<bool, WalletError> {
+		let supervised = self.finality.call(|c| c.supervised_assets()).await?;
+		if supervised.iter().any(|s| s.asset == asset && s.paused) {
+			return Ok(true);
 		}
-		let status = self.finality.status(&Txid::from_byte_array(c.txid)).await
-			.map_err(|e| WalletError::Finality(e.to_string()))?;
-		Ok(match self.config.spend_from {
-			SpendFrom::Final => status.is_final(),
-			SpendFrom::Confirmed => status.in_chain(),
-		})
+		if supervised.iter().any(|s| s.asset == asset) {
+			let a = asset.into_inner().to_byte_array();
+			if self.store.supervision_hold(&a, &crate::supervision::PAUSE).await?.is_some() {
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
+	/// Filters `candidates` against both live node freeze/pause state and
+	/// persisted finality-gated `supervision_hold` entries (`PAUSE` and target).
+	async fn filter_supervised_coins(&self, candidates: Vec<WalletCoin>) -> Result<Vec<WalletCoin>, WalletError> {
+		if candidates.is_empty() {
+			return Ok(candidates);
+		}
+		let supervised = self.finality.call(|c| c.supervised_assets()).await?;
+		if supervised.is_empty() {
+			return Ok(candidates);
+		}
+		let sup_map: BTreeMap<AssetId, bool> = supervised.into_iter().map(|s| (s.asset, s.paused)).collect();
+		let mut pause_held: BTreeMap<AssetId, bool> = BTreeMap::new();
+		let mut script_ok: BTreeMap<(AssetId, Vec<u8>), bool> = BTreeMap::new();
+		let mut out = Vec::with_capacity(candidates.len());
+		for c in candidates {
+			let asset = AssetId::from_byte_array(c.asset);
+			let Some(&paused_now) = sup_map.get(&asset) else {
+				out.push(c);
+				continue;
+			};
+			if paused_now {
+				continue;
+			}
+			let held_pause = match pause_held.get(&asset).copied() {
+				Some(h) => h,
+				None => {
+					let h = self.store.supervision_hold(&c.asset, &crate::supervision::PAUSE).await?.is_some();
+					pause_held.insert(asset, h);
+					h
+				},
+			};
+			if held_pause {
+				continue;
+			}
+			let key = (asset, c.script_pubkey.clone());
+			let ok = match script_ok.get(&key).copied() {
+				Some(v) => v,
+				None => {
+					let spk = Script::from(c.script_pubkey.clone());
+					let st = self.finality.call(move |cl| cl.freeze_status(&asset, &spk)).await?;
+					let target_held = match st.target {
+						Some(t) => self.store.supervision_hold(&c.asset, &t).await?.is_some(),
+						None => false,
+					};
+					let v = !st.frozen && !st.paused && !target_held;
+					script_ok.insert(key, v);
+					v
+				},
+			};
+			if ok {
+				out.push(c);
+			}
+		}
+		Ok(out)
 	}
 
 	/// The coins of `coins` spendable under the configuration, in their
 	/// order, by one reading of finality for all of them
-	/// ([`FinalityService::statuses`]): [`Self::spendable`] costs three
-	/// queries a coin, and the wallet holds thousands.
+	/// ([`FinalityService::statuses`]), excluding any coin of a paused
+	/// supervised asset or frozen single-owner wallet script: [`Self::spendable`]
+	/// costs three queries a coin, and the wallet holds thousands.
 	async fn spendable_of(&self, coins: Vec<WalletCoin>) -> Result<Vec<WalletCoin>, WalletError> {
 		let mut txids: Vec<Txid> = coins.iter().filter(|c| c.in_chain && c.spent_by.is_none()).map(|c| Txid::from_byte_array(c.txid)).collect();
 		txids.sort();
 		txids.dedup();
 		let statuses = self.finality.statuses(&txids).await.map_err(|e| WalletError::Finality(e.to_string()))?;
-		Ok(coins.into_iter().filter(|c| c.in_chain && c.spent_by.is_none() && statuses.get(&Txid::from_byte_array(c.txid)).is_some_and(|s| {
-			match self.config.spend_from {
-				SpendFrom::Final => s.is_final(),
-				SpendFrom::Confirmed => s.in_chain(),
-			}
-		})).collect())
+		let candidates: Vec<WalletCoin> = coins.into_iter().filter(|c| {
+			c.in_chain && c.spent_by.is_none() && statuses.get(&Txid::from_byte_array(c.txid)).is_some_and(|s| {
+				match self.config.spend_from {
+					SpendFrom::Final => s.is_final(),
+					SpendFrom::Confirmed => s.in_chain(),
+				}
+			})
+		}).collect();
+		self.filter_supervised_coins(candidates).await
 	}
 
 	/// Whether the coin `c` is spendable now under the configuration.
@@ -790,6 +860,9 @@ impl Wallet {
 	{
 		let _one = self.building.lock().await;
 		for asset in assets {
+			if self.asset_paused(*asset).await? {
+				continue;
+			}
 			let mut fee = match self.fee_for(*asset, 400).await {
 				Ok(f) => f,
 				Err(WalletError::FeeAssetNotAccepted(_)) => continue,
@@ -809,6 +882,7 @@ impl Wallet {
 			}
 			let candidates: Vec<WalletCoin> = self.store.wallet_coins(Some(&a)).await?.into_iter()
 				.filter(|c| !pending.iter().any(|k| (k.txid, k.vout) == (c.txid, c.vout))).collect();
+			pending = self.filter_supervised_coins(pending).await?;
 			let mut finals = self.spendable_of(candidates).await?;
 			let order = |v: &mut Vec<WalletCoin>| v.sort_by(|a, b| a.value.cmp(&b.value).then(a.txid.cmp(&b.txid)).then(a.vout.cmp(&b.vout)));
 			order(&mut pending);
@@ -849,6 +923,9 @@ impl Wallet {
 	/// and the change of its own pending transactions, as
 	/// [`Wallet::with_fee_coin`] takes them.
 	pub async fn fee_pool(&self, asset: AssetId) -> Result<u64, WalletError> {
+		if self.asset_paused(asset).await? {
+			return Ok(0);
+		}
 		let a = asset.into_inner().to_byte_array();
 		let mut total = 0u64;
 		let mut seen = std::collections::HashSet::new();
@@ -857,8 +934,14 @@ impl Wallet {
 				total = total.saturating_add(c.value);
 			}
 		}
+		let mut pending = vec![];
 		for (c, depth) in self.store.pending_change(&a).await? {
-			if depth < MAX_PENDING_CHAIN && seen.insert((c.txid, c.vout)) {
+			if depth < MAX_PENDING_CHAIN {
+				pending.push(c);
+			}
+		}
+		for c in self.filter_supervised_coins(pending).await? {
+			if seen.insert((c.txid, c.vout)) {
 				total = total.saturating_add(c.value);
 			}
 		}

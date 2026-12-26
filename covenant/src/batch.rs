@@ -90,21 +90,21 @@ impl BatchKind {
 /// wallets read a coin record of version 2; and a wallet that reads one more
 /// than its last build did reads its mailbox again for the coins that build
 /// refused.
-pub const RECORD_FORMATS: &[&str] = &["leaf-2", "leaf-3", "accumulator-1", "accumulator-4", "coin-2", LANDING_2];
+pub const RECORD_FORMATS: &[&str] = &[
+	"leaf-2", "leaf-3", "accumulator-1", "accumulator-4", "coin-2", LANDING_2, HTLC_3, HTLC_4,
+];
 
 /// The name in [`RECORD_FORMATS`] of the `landing-2` leaf: a participation,
 /// a receive request or a maker that names it reads a supervised coin
 /// landing at its own index.
 pub const LANDING_2: &str = "landing-2";
 
-/// The capability name of the `htlc-3` leaf: a supervised holder-operator
-/// HTLC whose unilateral paths land at their own index. Added to
-/// [`RECORD_FORMATS`] once wallets handle `htlc-3`.
+/// The name in [`RECORD_FORMATS`] of the `htlc-3` leaf: a supervised
+/// holder-operator HTLC whose unilateral paths land at their own index.
 pub const HTLC_3: &str = "htlc-3";
 
-/// The capability name of the `htlc-4` leaf: a supervised holder-holder
-/// hash-lock whose unilateral paths land at their own index. Added to
-/// [`RECORD_FORMATS`] once wallets handle `htlc-4`.
+/// The name in [`RECORD_FORMATS`] of the `htlc-4` leaf: a supervised
+/// holder-holder hash-lock whose unilateral paths land at their own index.
 pub const HTLC_4: &str = "htlc-4";
 
 /// The leaf record formats an operator takes every participation to read,

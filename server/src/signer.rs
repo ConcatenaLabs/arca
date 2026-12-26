@@ -424,14 +424,20 @@ impl After {
 		After { landing: leaf.landing.map(|l| l.program), vest: leaf.vest().map(|v| v.to_consensus_u32()), lock_refund_timeout: None }
 	}
 
-	/// [`Self::of`], carrying a lock's timeout when `spend` is a refund so the
+	/// [`Self::of`], carrying a lock's active path landing (`P_Q` for claim,
+	/// `P_P` for refund) and its timeout when `spend` is a refund so the
 	/// signer enforces `now >= timeout` on its own clock.
 	pub fn of_spend(leaf: &arca_covenant::LeafPolicy, spend: Option<arca_covenant::LockSpend>) -> After {
+		let landing = match (&leaf.lock_landing, spend) {
+			(Some(ll), Some(arca_covenant::LockSpend::Claim { .. })) => Some(ll.payee_program),
+			(Some(ll), Some(arca_covenant::LockSpend::Refund)) => Some(ll.payer_program),
+			_ => leaf.landing.map(|l| l.program),
+		};
 		let lock_refund_timeout = match (leaf.lock_policy(), spend) {
 			(Some(lp), Some(arca_covenant::LockSpend::Refund)) => Some(lp.terms.timeout.to_consensus_u32()),
 			_ => None,
 		};
-		After { lock_refund_timeout, ..Self::of(leaf) }
+		After { landing, lock_refund_timeout, ..Self::of(leaf) }
 	}
 
 	/// A landing coin's landing program.
@@ -735,13 +741,14 @@ impl Reclaiming<'_> {
 				let coin = coin.as_deref().ok_or_else(|| format!("the release by {} names no coin: a holder that is no slot's own owner \
 					releases with its coin's record", hex(&key.serialize())))?;
 				let record = CoinRecord::from_bytes(&unhex(coin)?).map_err(|e| format!("a releasing coin's record: {}", e))?;
-				if record.has_htlc_3_or_4() {
-					return Err("htlc-3 and htlc-4 are not enabled in this signer build".into());
-				}
 				let valid = record.resolve(self.bases, &lineage_policy(self.operator, self.chain, &record)?)
 					.map_err(|e| format!("the record of the coin of {} does not check: {}", hex(&key.serialize()), e))?;
 				if valid.leaf.owner != key || valid.leaf.operator != self.operator || valid.leaf.chain != self.chain {
 					return Err(format!("the coin's record is not of a coin of the key {} under this signer's key and chain",
+						hex(&key.serialize())));
+				}
+				if valid.leaf.lock.is_some() {
+					return Err(format!("the coin of {} is an unresolved lock: only a coin made by its claim or refund releases a node",
 						hex(&key.serialize())));
 				}
 				if !valid.release_nodes().contains(&(self.chain, self.node)) {
@@ -829,9 +836,6 @@ pub fn check_reclaim(operator: &XOnlyPublicKey, chain: arca_covenant::Chain, pre
 	let mut out = vec![];
 	for (i, slot) in slots.iter().enumerate() {
 		let record = LeafRecord::from_bytes(&unhex(&slot.record)?).map_err(|e| format!("slot {}'s record: {}", i, e))?;
-		if matches!(record.template, arca_covenant::Template::Htlc3 | arca_covenant::Template::Htlc4) {
-			return Err(format!("slot {}'s record uses {}, which is not enabled in this signer build", i, record.template));
-		}
 		if record.chain != chain || record.schedule.operator != *operator {
 			return Err(format!("slot {}'s record is of another chain or another operator", i));
 		}
@@ -895,9 +899,6 @@ pub fn check_accumulator_release(chain: arca_covenant::Chain, state: &arca_coven
 	let mut out = Vec::with_capacity(slots.len());
 	for s in slots {
 		let record = arca_covenant::AccumulatorRecord::from_bytes(&unhex(&s.record)?).map_err(|e| format!("a slot's record: {}", e))?;
-		if matches!(record.template, arca_covenant::Template::Htlc3 | arca_covenant::Template::Htlc4) {
-			return Err(format!("slot {}'s record uses {}, which is not enabled in this signer build", record.slot, record.template));
-		}
 		if record.chain != chain || record.operator() != state.operator {
 			return Err(format!("slot {}'s record is of another chain or another operator", record.slot));
 		}
@@ -934,7 +935,9 @@ pub fn check_accumulator_release(chain: arca_covenant::Chain, state: &arca_coven
 
 /// Why the signer will not sign a spend: `Ok` when `leaf` names `operator`
 /// with `OP_CHECKSIG` or `OP_CHECKSIGVERIFY`, the input exists, every input's
-/// spent output is given, and the input spends a taproot output.
+/// spent output is given, the input spends a taproot output, and any
+/// `htlc-3` operator P2WPKH-landing path lands into an explicit P2WPKH output
+/// at its own index.
 pub fn check_spend(operator: &XOnlyPublicKey, tx: &elements::Transaction, prevouts: &[elements::TxOut], input: usize, leaf: &Script)
 	-> Result<(), String>
 {
@@ -953,6 +956,15 @@ pub fn check_spend(operator: &XOnlyPublicKey, tx: &elements::Transaction, prevou
 		(Instruction::PushBytes(k), Instruction::Op(op)) if *k == key && (*op == OP_CHECKSIG || *op == OP_CHECKSIGVERIFY)));
 	if !names_key {
 		return Err("the leaf is not one of the operator's paths: it names no S with OP_CHECKSIG or OP_CHECKSIGVERIFY".into());
+	}
+	if arca_covenant::has_p2wpkh_landing_check(leaf) {
+		let lands_p2wpkh = tx.output.get(input).is_some_and(|o| {
+			o.nonce.is_null() && o.asset.is_explicit() && o.value.is_explicit() && arca_covenant::is_p2wpkh(&o.script_pubkey)
+		});
+		if !lands_p2wpkh {
+			return Err(format!("input {} spends an htlc-3 P2WPKH-landing path, and output {} is not an explicit P2WPKH output",
+				input, input));
+		}
 	}
 	Ok(())
 }
@@ -3794,22 +3806,31 @@ mod tests {
 	}
 
 	#[test]
-	fn signer_refuses_htlc3_and_htlc4_records_while_disabled() {
+	fn signer_accepts_htlc3_and_htlc4_release_records_and_after_of_spend() {
 		use elements::hashes::Hash as _;
-		use arca_covenant::accumulator::{AccumulatorPolicy, AccumulatorRecord, Bitmap, DEPTH};
-		use arca_covenant::record::{LeafRecord, LowestLevel};
+		use arca_covenant::accumulator::{Accumulator, AccumulatorParams};
+		use arca_covenant::sign::sign_digest;
+		use arca_covenant::spend::{FeeSource, Pair};
 		use arca_covenant::transfer::{Transfer, TransferInput};
+		use arca_covenant::tree::{LeafSpec, ReserveRule, TreeParams};
 		use arca_covenant::{
-			BoardRecord, Chain, ClockSchedule, CoinRecord, ExplicitOutput, HtlcDirection, HtlcTerms, Landing,
-			LockLanding, LockTerms, MedianTime, NewLeaf, RelativeTime, Template,
+			Chain, ClockSchedule, CoinRecord, ExplicitOutput, HtlcDirection, HtlcTerms, Landing,
+			LockLanding, LockSpend, LockTerms, MedianTime, NewLeaf, RelativeTime, Template, Tree,
 		};
 		let secp = elements::secp256k1_zkp::Secp256k1::new();
-		let kp = |b: u8| elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap().x_only_public_key().0;
-		let op = kp(1);
-		let owner = kp(2);
+		let kp = |b: u8| elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[b; 32]).unwrap();
+		let op_kp = kp(1);
+		let owner_kp = kp(2);
+		let payee_kp = kp(3);
+		let payer_kp = kp(4);
+		let op = op_kp.x_only_public_key().0;
+		let owner = owner_kp.x_only_public_key().0;
+		let payee = payee_kp.x_only_public_key().0;
+		let payer = payer_kp.x_only_public_key().0;
 		let chain = Chain::new(elements::BlockHash::all_zeros());
 		let asset = AssetId::from_slice(&[7; 32]).unwrap();
 		let token = AssetId::from_slice(&[8; 32]).unwrap();
+		let connector = AssetId::from_slice(&[9; 32]).unwrap();
 		let delay = RelativeTime::from_units(10).unwrap();
 		let op_delay = RelativeTime::from_units(2).unwrap();
 		let timeout = MedianTime::from_consensus(2_000_000_000).unwrap();
@@ -3817,85 +3838,241 @@ mod tests {
 		let htlc = HtlcTerms { direction: HtlcDirection::Send, payment_hash: [3; 32], timeout, operator_delay: op_delay };
 		let landing = Landing { program: [4; 20], allowance: 1_000, own_index: true };
 
-		// 1. check_reclaim refuses a direct htlc-3 LeafRecord.
-		let leaf_rec = LeafRecord {
-			template: Template::Htlc3, owner, owner_nonce: [5; 32], operator_nonce: [6; 32], exit_delay: delay,
-			htlc: Some(htlc), order: None, landing: Some(landing), channel: None, claim: None,
-			asset, value: 100_000, unlock_hash: [7; 32], entry_reserve: 1_000, chain, schedule: schedule.clone(),
-			burn: false, delegated: true, upper: vec![],
-			lowest: LowestLevel { index: 0, reserve: 1_000, siblings: vec![], owners: vec![] },
+		// 1. After::of_spend extracts P_owner for htlc-3, P_Q for htlc-4 Claim, and (P_P, timeout) for htlc-4 Refund.
+		let h3_leaf = NewLeaf {
+			owner, owner_nonce: [5; 32], creator_nonce: [6; 32], exit_delay: delay,
+			htlc: Some(htlc), landing: Some(landing.terms(asset, 100_000).unwrap()), v2: false,
+			lock: None, lock_landing: None,
+		}.policy(op, chain);
+		assert_eq!(After::of_spend(&h3_leaf, None), After { landing: Some([4; 20]), vest: None, lock_refund_timeout: None });
+
+		let h4_leaf = NewLeaf {
+			owner: payee, owner_nonce: [10; 32], creator_nonce: [11; 32], exit_delay: delay,
+			htlc: None, landing: None, v2: false,
+			lock: Some(LockTerms { payment_hash: [12; 32], timeout, refunder: payer, refund_delay: RelativeTime::from_units(20).unwrap() }),
+			lock_landing: Some(LockLanding { payee_program: [13; 20], payer_program: [14; 20], asset, min_value: 97_000 }),
+		}.policy(op, chain);
+		assert_eq!(
+			After::of_spend(&h4_leaf, Some(LockSpend::Claim { preimage: [0xaa; 32] })),
+			After { landing: Some([13; 20]), vest: None, lock_refund_timeout: None },
+		);
+		assert_eq!(
+			After::of_spend(&h4_leaf, Some(LockSpend::Refund)),
+			After { landing: Some([14; 20]), vest: None, lock_refund_timeout: Some(timeout.to_consensus_u32()) },
+		);
+
+		// 2. check_spend enforces explicit P2WPKH output at `input` on htlc-3 operator scripts,
+		// while permitting ClockSchedule::release_tx (P2TR output).
+		let op_out = elements::OutPoint::new(elements::Txid::all_zeros(), 0);
+		let p2wpkh_out = ExplicitOutput::new(asset, 99_500, arca_covenant::landing::landing_script_pubkey(&[0x55; 20]));
+		let ks = h3_leaf.claim_tx(op_out, asset, 100_000, std::slice::from_ref(&p2wpkh_out), &FeeSource::Reserve).unwrap();
+		check_spend(&op, &ks.tx, &ks.prevouts, 0, &ks.script).expect("valid htlc-3 operator P2WPKH claim");
+		let mut bad_tx = ks.tx.clone();
+		bad_tx.output[0].script_pubkey = h3_leaf.script_pubkey();
+		let err = check_spend(&op, &bad_tx, &ks.prevouts, 0, &ks.script).unwrap_err();
+		assert!(err.contains("explicit P2WPKH"), "{}", err);
+		let fee_coin = FeeSource::Coin {
+			outpoint: elements::OutPoint::new(elements::Txid::all_zeros(), 1),
+			coin: ExplicitOutput::new(asset, 5_000, p2wpkh_out.script_pubkey.clone()).txout(),
+			fee: 500,
+			change: p2wpkh_out.script_pubkey.clone(),
 		};
-		let reclaim_leaf = leaf_rec.branch().unwrap().nodes.last().unwrap().reclaim.as_ref().unwrap().script.clone();
+		let rel_ks = schedule.release_tx(0, op_out, &fee_coin).unwrap();
+		check_spend(&op, &rel_ks.tx, &rel_ks.prevouts, 0, &rel_ks.script).expect("clock release_tx P2TR remains accepted");
+
+		// 3. check_reclaim accepts a direct htlc-3 LeafRecord with a valid release signature.
+		let specs = vec![LeafSpec {
+			template: Template::Htlc3, owner, value: 100_000, owner_nonce: [5; 32], operator_nonce: [6; 32],
+			exit_delay: delay, unlock_hash: arca_covenant::script::sha256(&[7; 32]),
+			htlc: Some(htlc), order: None, landing: Some(landing), channel: None, claim: None,
+		}];
+		let tparams = TreeParams {
+			asset, chain, schedule: ClockSchedule::never(op), burn: false, delegated_reclaim: true, radix: 4,
+			reserve: ReserveRule::Fixed { node: 2_500, entry: 1_000 }, min_leaf: 100,
+		};
+		let tree = Tree::build(tparams, &specs).unwrap();
+		let leaf_rec = tree.record(0);
+		let branch = leaf_rec.branch().unwrap();
+		let reclaim = branch.nodes.last().unwrap().reclaim.as_ref().unwrap();
+		let rel_msg = arca_covenant::message::release_message(&reclaim.prefix, connector);
+		let rel_sig = sign_digest(&owner_kp, &rel_msg.digest, &[0x11; 32]);
+		let conn_prevout = ExplicitOutput::new(connector, 1, p2wpkh_out.script_pubkey.clone()).txout();
 		let slot = WireReclaimSlot {
 			record: hex(&leaf_rec.to_bytes().unwrap()),
 			consent: WireConsent::Release {
-				key: hex(&owner.serialize()), signature: hex(&[1; 64]), connector: token.to_string(), coin: None,
+				key: hex(&owner.serialize()),
+				signature: hex(rel_sig.as_ref()),
+				connector: connector.to_string(),
+				coin: None,
 			},
 		};
-		let err = check_reclaim(&op, chain, &[], &reclaim_leaf, &[slot], &[]).unwrap_err();
-		assert!(err.contains("htlc-3") && err.contains("not enabled"), "{}", err);
+		let coins = check_reclaim(&op, chain, std::slice::from_ref(&conn_prevout), &reclaim.script, &[slot], &[]).unwrap();
+		assert_eq!(coins.len(), 1);
+		assert_eq!(coins[0].salt, leaf_rec.salt());
 
-		// 2. check_accumulator_release refuses a direct htlc-3 AccumulatorRecord.
-		let acc_rec = AccumulatorRecord {
-			template: Template::Htlc3, owner, owner_nonce: [5; 32], operator_nonce: [6; 32], exit_delay: delay,
-			htlc: Some(htlc), order: None, landing: Some(landing), asset, value: 100_000,
-			unlock_hash: [7; 32], entry_reserve: 1_000, chain, schedule: ClockSchedule::never(op),
-			burn: false, slot: 0, exit_reserve: 1_000, path: vec![([0; 32], 0); DEPTH],
+		// 4. check_accumulator_release accepts a direct htlc-3 AccumulatorRecord.
+		let no_sweep_params = TreeParams {
+			asset, chain, schedule: ClockSchedule::never(op), burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 2_500, entry: 1_000 }, min_leaf: 100,
 		};
-		let state = AccumulatorPolicy { root: [9; 32], operator: op, bitmap: Bitmap::from_bytes(&[0; 128]).unwrap(), sweep: None };
-		let prevout = ExplicitOutput::new(asset, 200_000, state.script_pubkey()).txout();
-		let dummy_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let acc = Accumulator::build(AccumulatorParams::from(&no_sweep_params), &specs).unwrap();
+		let acc_rec = acc.record(0);
+		let state = acc.policy().clone();
+		let exit = acc_rec.exit().unwrap();
+		let acc_digest = arca_covenant::accumulator::release_digest(&chain, &state.root, &exit.record.record(exit.slot), connector);
+		let acc_sig = sign_digest(&owner_kp, &acc_digest, &[0x22; 32]);
+		let exit_weight = acc.batch_output().value;
+		let released = arca_covenant::accumulator::Released { exit, connector, signature: acc_sig };
+		let acc_spend = state.release_tx(
+			&chain, op_out, (asset, acc.batch_output().value), &[released],
+			&[(elements::OutPoint::new(elements::Txid::all_zeros(), 2), conn_prevout.clone())],
+			&[ExplicitOutput::new(asset, exit_weight, p2wpkh_out.script_pubkey.clone())],
+			p2wpkh_out.script_pubkey.clone(), &fee_coin,
+		).unwrap();
 		let acc_slot = WireReleasedSlot {
 			record: hex(&acc_rec.to_bytes().unwrap()),
-			connector: token.to_string(),
-			signature: hex(&[1; 64]),
+			connector: connector.to_string(),
+			signature: hex(acc_sig.as_ref()),
 		};
-		let err = check_accumulator_release(chain, &state, &dummy_tx, &[prevout], 0, &[acc_slot]).unwrap_err();
-		assert!(err.contains("htlc-3") && err.contains("not enabled"), "{}", err);
+		let acc_coins = check_accumulator_release(chain, &state, &acc_spend.tx, &acc_spend.prevouts, 0, &[acc_slot]).unwrap();
+		assert_eq!(acc_coins.len(), 1);
+		assert_eq!(acc_coins[0].salt, acc_rec.salt());
 
-		// 3. Delegated release in check_reclaim refuses a CoinRecord carrying htlc-4.
-		let plain_rec = LeafRecord {
-			template: Template::Vtxo1, owner, owner_nonce: [5; 32], operator_nonce: [6; 32], exit_delay: delay,
-			htlc: None, order: None, landing: None, channel: None, claim: None,
-			asset, value: 100_000, unlock_hash: [7; 32], entry_reserve: 1_000, chain, schedule,
-			burn: false, delegated: true, upper: vec![],
-			lowest: LowestLevel { index: 0, reserve: 1_000, siblings: vec![], owners: vec![] },
+		// 5. Delegated RECLAIM-D release accepts a CoinRecord::Transfer producing an htlc-4 lock.
+		let round_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![],
+			output: vec![tree.batch_output().txout()],
 		};
-		let plain_reclaim_d = plain_rec.branch().unwrap().nodes.last().unwrap().reclaim.as_ref().unwrap().delegated.clone().unwrap();
-		let dummy_sig = elements::secp256k1_zkp::schnorr::Signature::from_slice(&[1; 64]).unwrap();
-		let dummy_pair = arca_covenant::spend::Pair { operator: dummy_sig, owner: dummy_sig };
-		let board = CoinRecord::Board(BoardRecord {
-			template: Template::Board1, owner, owner_nonce: [1; 32], operator_nonce: [2; 32],
-			exit_delay: delay, asset, value: 100_000, chain, operator: op, landing: None,
-		});
+		let auths: Vec<_> = branch.nodes.iter().map(|n| {
+			let m = n.unroll_authorisation(timeout);
+			(sign_digest(&owner_kp, &m.digest, &[0x33; 32]), timeout)
+		}).collect();
+		let base_coin = CoinRecord::Leaf { record: leaf_rec.clone(), preimage: [7; 32], auths };
+		let base_valid = base_coin.resolve(std::slice::from_ref(&round_tx), &lineage_policy(op, chain, &base_coin).unwrap()).unwrap();
+		let preimage = [12u8; 32];
+		let payment_hash = arca_covenant::script::sha256(&preimage);
+		let h4_new = NewLeaf {
+			owner: payee, owner_nonce: [10; 32], creator_nonce: [11; 32], exit_delay: delay,
+			htlc: None, landing: None, v2: false,
+			lock: Some(LockTerms { payment_hash, timeout, refunder: payer, refund_delay: RelativeTime::from_units(20).unwrap() }),
+			lock_landing: Some(LockLanding { payee_program: [13; 20], payer_program: [14; 20], asset, min_value: 97_000 }),
+		};
+		let h4_out = ExplicitOutput::new(asset, 98_000, h4_new.policy(op, chain).script_pubkey());
+		let cp_out = ExplicitOutput::new(asset, 99_000, base_valid.checkpoint_of(false, 99_000).script_pubkey());
+		let cp_msg = base_valid.leaf.collab_message(asset, 100_000, &[cp_out]).unwrap();
+		let re_msg = base_valid.checkpoint_of(false, 99_000).collab_message(asset, 99_000, std::slice::from_ref(&h4_out)).unwrap();
 		let htlc4 = CoinRecord::Transfer(Box::new(Transfer {
 			inputs: vec![TransferInput {
-				coin: board, checkpoint_value: 99_000, checkpoint: dummy_pair, reassignment: dummy_pair,
-				exit: false, lock: None,
+				coin: base_coin,
+				checkpoint_value: 99_000,
+				checkpoint: Pair {
+					owner: sign_digest(&owner_kp, &cp_msg.digest, &[0x44; 32]),
+					operator: sign_digest(&op_kp, &cp_msg.digest, &[0x45; 32]),
+				},
+				reassignment: Pair {
+					owner: sign_digest(&owner_kp, &re_msg.digest, &[0x46; 32]),
+					operator: sign_digest(&op_kp, &re_msg.digest, &[0x47; 32]),
+				},
+				exit: false,
+				lock: None,
 			}],
-			outputs: vec![ExplicitOutput::new(asset, 98_000, elements::Script::new())],
+			outputs: vec![h4_out],
 			index: 0,
-			leaf: NewLeaf {
-				owner: kp(3), owner_nonce: [10; 32], creator_nonce: [11; 32], exit_delay: delay,
-				htlc: None, landing: None, v2: false,
-				lock: Some(LockTerms { payment_hash: [12; 32], timeout, refunder: kp(4), refund_delay: RelativeTime::from_units(20).unwrap() }),
-				lock_landing: Some(LockLanding { payee_program: [13; 20], payer_program: [14; 20], asset, min_value: 97_000 }),
-			},
+			leaf: h4_new,
 		}));
-		let del_slot = WireReclaimSlot {
-			record: hex(&plain_rec.to_bytes().unwrap()),
+		assert!(htlc4.has_htlc_3() && htlc4.has_htlc_4());
+
+		// An unresolved terminal htlc-4 lock MUST be refused in RECLAIM-D on payee release alone
+		// because the payer still retains an independent refund right.
+		let del_msg = chain.delegation_message(&[payee]).unwrap();
+		let del_sig = sign_digest(&owner_kp, &del_msg.digest, &[0x48; 32]);
+		let payee_rel_sig = sign_digest(&payee_kp, &rel_msg.digest, &[0x49; 32]);
+		let unresolved_slot = WireReclaimSlot {
+			record: hex(&leaf_rec.to_bytes().unwrap()),
 			consent: WireConsent::Delegation {
 				key: hex(&owner.serialize()),
-				signature: hex(&[1; 64]),
+				signature: hex(del_sig.as_ref()),
 				to: vec![WireConsent::Release {
-					key: hex(&kp(3).serialize()),
-					signature: hex(&[1; 64]),
-					connector: token.to_string(),
+					key: hex(&payee.serialize()),
+					signature: hex(payee_rel_sig.as_ref()),
+					connector: connector.to_string(),
 					coin: Some(hex(&htlc4.to_bytes().unwrap())),
 				}],
 			},
 		};
-		let err = check_reclaim(&op, chain, &[], &plain_reclaim_d, &[del_slot], &[]).unwrap_err();
-		assert!(err.contains("htlc-3 and htlc-4") && err.contains("not enabled"), "{}", err);
+		let unresolved_err = check_reclaim(
+			&op, chain, std::slice::from_ref(&conn_prevout), reclaim.delegated.as_ref().unwrap(),
+			&[unresolved_slot], std::slice::from_ref(&round_tx),
+		).unwrap_err();
+		assert!(unresolved_err.contains("unresolved lock"), "{}", unresolved_err);
+
+		// Once Q claims the htlc-4 lock via CLAIM-C into a landing-2 leaf, Q's delegation
+		// and the claimed leaf's release are accepted!
+		let claimed_kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[4; 32]).unwrap();
+		let claimed_owner = claimed_kp.x_only_public_key().0;
+		let h4_valid = htlc4.resolve(std::slice::from_ref(&round_tx), &lineage_policy(op, chain, &htlc4).unwrap()).unwrap();
+		let claimed_new = NewLeaf {
+			owner: claimed_owner, owner_nonce: [15; 32], creator_nonce: [16; 32], exit_delay: delay,
+			htlc: None,
+			landing: Some(Landing { program: [13; 20], allowance: 1_000, own_index: true }.terms(asset, 96_000).unwrap()),
+			v2: false, lock: None, lock_landing: None,
+		};
+		let claimed_out = ExplicitOutput::new(asset, 96_000, claimed_new.policy(op, chain).script_pubkey());
+		let claim_plan = arca_covenant::TransferPlan {
+			inputs: vec![(h4_valid, 97_000)],
+			outputs: vec![claimed_out.clone()],
+			checkpoint_exit: false,
+			locks: vec![Some(arca_covenant::LockSpend::Claim { preimage })],
+		};
+		let cp2_msg = claim_plan.checkpoint_message(0).unwrap();
+		let re2_msg = claim_plan.reassignment_message(0).unwrap();
+		let claimed_coin = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: htlc4,
+				checkpoint_value: 97_000,
+				checkpoint: Pair {
+					owner: sign_digest(&payee_kp, &cp2_msg.digest, &[0x50; 32]),
+					operator: sign_digest(&op_kp, &cp2_msg.digest, &[0x51; 32]),
+				},
+				reassignment: Pair {
+					owner: sign_digest(&payee_kp, &re2_msg.digest, &[0x52; 32]),
+					operator: sign_digest(&op_kp, &re2_msg.digest, &[0x53; 32]),
+				},
+				exit: false,
+				lock: Some(arca_covenant::LockSpend::Claim { preimage }),
+			}],
+			outputs: vec![claimed_out],
+			index: 0,
+			leaf: claimed_new,
+		}));
+		assert!(claimed_coin.has_htlc_3() && claimed_coin.has_htlc_4());
+		let del2_msg = chain.delegation_message(&[claimed_owner]).unwrap();
+		let del2_sig = sign_digest(&payee_kp, &del2_msg.digest, &[0x54; 32]);
+		let claimed_rel_sig = sign_digest(&claimed_kp, &rel_msg.digest, &[0x55; 32]);
+		let del_slot = WireReclaimSlot {
+			record: hex(&leaf_rec.to_bytes().unwrap()),
+			consent: WireConsent::Delegation {
+				key: hex(&owner.serialize()),
+				signature: hex(del_sig.as_ref()),
+				to: vec![WireConsent::Delegation {
+					key: hex(&payee.serialize()),
+					signature: hex(del2_sig.as_ref()),
+					to: vec![WireConsent::Release {
+						key: hex(&claimed_owner.serialize()),
+						signature: hex(claimed_rel_sig.as_ref()),
+						connector: connector.to_string(),
+						coin: Some(hex(&claimed_coin.to_bytes().unwrap())),
+					}],
+				}],
+			},
+		};
+		let del_coins = check_reclaim(
+			&op, chain, std::slice::from_ref(&conn_prevout), reclaim.delegated.as_ref().unwrap(),
+			&[del_slot], std::slice::from_ref(&round_tx),
+		).unwrap();
+		assert_eq!(del_coins.len(), 1);
+		assert_eq!(del_coins[0].owner, claimed_owner.serialize());
 	}
 }

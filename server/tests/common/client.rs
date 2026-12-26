@@ -246,14 +246,26 @@ pub fn transfer_body_locks(coins: &[(&Held, ValidCoin, u64)], locks: &[Option<(a
 			});
 		}
 		if let Some(t) = &l.lock {
-			o["lock"] = json!({
-				"payment_hash": hex(&t.payment_hash), "timeout": t.timeout.to_consensus_u32(),
-				"refunder": hex(&t.refunder.serialize()), "refund_delay_units": t.refund_delay.units(),
-			});
+			if let Some(ll) = &l.lock_landing {
+				o["template"] = json!(arca_covenant::HTLC_4);
+				o["landing"] = arca_covenant::record_json::landing_json(&ll.payee_landing().landing(*a, *v).unwrap());
+				o["lock"] = json!({
+					"payment_hash": hex(&t.payment_hash), "timeout": t.timeout.to_consensus_u32(),
+					"refunder": hex(&t.refunder.serialize()), "refund_delay_units": t.refund_delay.units(),
+					"payer_landing": hex(&ll.payer_program),
+				});
+			} else {
+				o["lock"] = json!({
+					"payment_hash": hex(&t.payment_hash), "timeout": t.timeout.to_consensus_u32(),
+					"refunder": hex(&t.refunder.serialize()), "refund_delay_units": t.refund_delay.units(),
+				});
+			}
 		}
 		if let Some(t) = &l.landing {
 			o["landing"] = arca_covenant::record_json::landing_json(&t.landing(*a, *v).unwrap());
-			if t.own_index {
+			if l.htlc.is_some() && t.own_index {
+				o["template"] = json!(arca_covenant::HTLC_3);
+			} else if t.own_index {
 				o["template"] = json!(arca_covenant::LANDING_2);
 			}
 		}
@@ -520,7 +532,8 @@ fn parts(t: &Value) -> Result<(TreeParams, Vec<LeafSpec>), String> {
 		htlc: htlc_of(&l["htlc"]),
 		order: (!l["order"].is_null()).then(|| arca_covenant::record_json::order_terms_from_json(&l["order"], tree_asset).unwrap()),
 		landing: (!l["landing"].is_null()).then(|| arca_covenant::Landing {
-			own_index: l["template"] == arca_covenant::LANDING_2, ..arca_covenant::record_json::landing_from_json(&l["landing"]).unwrap() }),
+			own_index: matches!(l["template"].as_str(), Some(arca_covenant::LANDING_2 | arca_covenant::HTLC_3)),
+			..arca_covenant::record_json::landing_from_json(&l["landing"]).unwrap() }),
 		channel: (!l["channel"].is_null()).then(|| arca_covenant::record_json::channel_from_json(&l["channel"]).unwrap()),
 	}).collect();
 	Ok((params, leaves))

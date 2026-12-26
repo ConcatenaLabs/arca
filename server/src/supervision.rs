@@ -86,6 +86,9 @@ pub enum SupervisionError {
 		the operator co-signs nothing that spends the coin (no transfer, swap, refresh, offboard, take, fill, distribution, plan or \
 		Lightning payment), and its holder takes it home by its landing, where it stays frozen until the issuer lifts the freeze")]
 	Frozen { leaf: LeafId, asset: AssetId, program: String, why: Freeze },
+	#[error("landing P2WPKH {program} of supervised asset {asset} is frozen: {why}. The operator co-signs no leaf or payment into \
+		a frozen landing")]
+	FrozenProgram { asset: AssetId, program: String, why: Freeze },
 	#[error("coin {leaf} of supervised asset {asset} is not a landing leaf: a supervised asset is held in the tree in landing \
 		leaves only")]
 	NotLanding { leaf: LeafId, asset: AssetId },
@@ -105,7 +108,7 @@ impl SupervisionError {
 	pub fn code(&self) -> &'static str {
 		match self {
 			SupervisionError::Store(e) if e.is_busy() => "busy",
-			SupervisionError::Frozen { .. } => "frozen",
+			SupervisionError::Frozen { .. } | SupervisionError::FrozenProgram { .. } => "frozen",
 			SupervisionError::NotLanding { .. } => "out_of_bounds",
 			SupervisionError::Chain(_) => "not_synced",
 			SupervisionError::Store(_) => "internal",
@@ -123,7 +126,18 @@ fn hex(b: &[u8]) -> String {
 /// or of an asset it does not serve supervised, passes here and meets the
 /// rest of the request's checks.
 pub async fn gate(store: &Store, finality: &FinalityService, params: &Params, leaves: &[LeafId]) -> Result<(), SupervisionError> {
-	for id in leaves {
+	let inputs: Vec<(LeafId, Option<arca_covenant::LockSpend>)> = leaves.iter().map(|id| (*id, None)).collect();
+	gate_inputs(store, finality, params, &inputs).await
+}
+
+/// [`gate`], aware of which path an `htlc-4` lock input is spent by: a claim
+/// (`LockSpend::Claim`) checks the payee's landing `P_Q`, while a refund
+/// (`LockSpend::Refund`) checks the payer's landing `P_P`, so freezing one
+/// counterparty mid-flight never traps the unfrozen counterparty off-chain.
+pub async fn gate_inputs(store: &Store, finality: &FinalityService, params: &Params,
+	inputs: &[(LeafId, Option<arca_covenant::LockSpend>)]) -> Result<(), SupervisionError>
+{
+	for (id, lock_spend) in inputs {
 		let row = match store.leaf(&id.0).await? {
 			Some(r) => r,
 			None => continue,
@@ -132,10 +146,30 @@ pub async fn gate(store: &Store, finality: &FinalityService, params: &Params, le
 		if params.supervised(&asset).is_none() {
 			continue;
 		}
-		let landing = CoinRecord::from_bytes(&row.record).ok().and_then(|r| r.landing());
+		let rec = CoinRecord::from_bytes(&row.record).ok();
+		let landing = match (&rec, lock_spend) {
+			(Some(r), Some(arca_covenant::LockSpend::Refund)) => r.refund_landing().or_else(|| r.landing()),
+			(Some(r), _) => r.landing(),
+			(None, _) => None,
+		};
 		check(store, finality, id, asset, landing.as_ref()).await?;
 	}
 	Ok(())
+}
+
+/// Whether the landing `program` of `asset` is frozen in the tree now: no-op
+/// when the operator does not serve `asset` supervised; otherwise enforces
+/// the same node query and finality-gated `supervision_hold` rules as [`check`].
+pub async fn check_program(store: &Store, finality: &FinalityService, params: &Params, asset: AssetId, program: &[u8; 20])
+	-> Result<(), SupervisionError>
+{
+	if params.supervised(&asset).is_none() {
+		return Ok(());
+	}
+	match check_landing_program(store, finality, asset, program).await? {
+		None => Ok(()),
+		Some(why) => Err(SupervisionError::FrozenProgram { asset, program: hex(program), why }),
+	}
 }
 
 /// Whether the holder of coin `leaf`, of the supervised asset `asset`,
@@ -147,29 +181,46 @@ pub async fn check(store: &Store, finality: &FinalityService, leaf: &LeafId, ass
 	-> Result<(), SupervisionError>
 {
 	let terms = landing.ok_or(SupervisionError::NotLanding { leaf: *leaf, asset })?;
+	match check_landing_program(store, finality, asset, &terms.program).await? {
+		None => Ok(()),
+		Some(why) => Err(SupervisionError::Frozen { leaf: *leaf, asset, program: hex(&terms.program), why }),
+	}
+}
+
+async fn check_landing_program(store: &Store, finality: &FinalityService, asset: AssetId, program: &[u8; 20])
+	-> Result<Option<Freeze>, SupervisionError>
+{
+	use elements::hashes::Hash as _;
 	let asset_bytes = asset.into_inner().to_byte_array();
-	let program = terms.program;
-	let script = terms.script_pubkey();
-	let status = finality.call(move |c| c.freeze_status(&asset, &script)).await?;
+	let script = arca_covenant::landing::landing_script_pubkey(program);
+	let (tip_before, status, tip_after) = finality.call(move |c| {
+		let before = c.tip()?;
+		let st = c.freeze_status(&asset, &script)?;
+		let after = c.tip()?;
+		Ok((before, st, after))
+	}).await?;
 	let target = status.target.ok_or_else(|| SupervisionError::Chain("the node named no targethash for the landing".into()))?;
 	let tip = store.tip_block().await?.ok_or_else(|| SupervisionError::Chain("the server follows no block yet".into()))?;
-	let frozen = |why| SupervisionError::Frozen { leaf: *leaf, asset, program: hex(&program), why };
 	if status.paused {
 		store.hold_frozen(&asset_bytes, &PAUSE, tip.height).await?;
-		return Err(frozen(Freeze::Paused));
+		return Ok(Some(Freeze::Paused));
 	}
 	if status.frozen {
 		store.hold_frozen(&asset_bytes, &target, tip.height).await?;
-		return Err(frozen(Freeze::Named));
+		return Ok(Some(Freeze::Named));
 	}
+	let tip_aligned = tip_before == tip_after && tip.hash == tip_before.to_byte_array();
 	for t in [PAUSE, target] {
 		if let Some(hold) = store.supervision_hold(&asset_bytes, &t).await? {
+			if !tip_aligned {
+				return Ok(Some(Freeze::Lifting { height: hold.lifted.map_or(tip.height, |(_, h)| h) }));
+			}
 			if let Some(height) = lifting(store, finality, &hold, &tip).await? {
-				return Err(frozen(Freeze::Lifting { height }));
+				return Ok(Some(Freeze::Lifting { height }));
 			}
 		}
 	}
-	Ok(())
+	Ok(None)
 }
 
 /// Moves the hold `h` on, its target shown free at `tip`: its lifting
@@ -208,24 +259,38 @@ async fn lifting(store: &Store, finality: &FinalityService, h: &HoldRow, tip: &B
 /// to its final lifting whether or not any coin was asked about while it
 /// lasted.
 pub async fn observe(store: &Store, finality: &FinalityService, assets: &[AssetId]) -> Result<(), SupervisionError> {
+	use elements::hashes::Hash as _;
 	if assets.is_empty() {
 		return Ok(());
 	}
 	let Some(tip) = store.tip_block().await? else { return Ok(()) };
-	let listed = finality.call(|c| c.supervised_assets()).await?;
+	let (list_before, listed, list_after) = finality.call(|c| {
+		let before = c.tip()?;
+		let ls = c.supervised_assets()?;
+		let after = c.tip()?;
+		Ok((before, ls, after))
+	}).await?;
+	let list_aligned = list_before == list_after && tip.hash == list_before.to_byte_array();
 	for asset in assets {
 		let a = asset.into_inner().to_byte_array();
 		let id = *asset;
-		let mut frozen = finality.call(move |c| c.asset_freezes(&id)).await?;
+		let (f_before, mut frozen, f_after) = finality.call(move |c| {
+			let before = c.tip()?;
+			let fr = c.asset_freezes(&id)?;
+			let after = c.tip()?;
+			Ok((before, fr, after))
+		}).await?;
 		if listed.iter().any(|s| s.asset == *asset && s.paused) {
 			frozen.push(PAUSE);
 		}
 		for t in &frozen {
 			store.hold_frozen(&a, t, tip.height).await?;
 		}
-		for h in store.supervision_holds_of(&a).await? {
-			if !frozen.contains(&h.target) {
-				lifting(store, finality, &h, &tip).await?;
+		if list_aligned && f_before == f_after && tip.hash == f_before.to_byte_array() {
+			for h in store.supervision_holds_of(&a).await? {
+				if !frozen.contains(&h.target) {
+					lifting(store, finality, &h, &tip).await?;
+				}
 			}
 		}
 	}

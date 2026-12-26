@@ -88,7 +88,7 @@ impl Receiving {
 	/// The request, signed by the leaf's key; `edit` changes it after.
 	fn body<F: FnOnce(&mut Value)>(&self, g: &Gateway, exit: u16, signer: &Keypair, edit: F) -> Value {
 		let digest = server::auth::lightning_receive_digest(&g.r.chain, &xonly(&g.r.s), &self.asset, self.amount, &self.hash,
-			&xonly(&self.key), &self.nonce, exit);
+			&xonly(&self.key), &self.nonce, exit, None);
 		let mut b = json!({
 			"asset": self.asset.to_string(), "amount": self.amount.to_string(), "payment_hash": hex(&self.hash),
 			"owner": hex(&xonly(&self.key).serialize()), "owner_nonce": hex(&self.nonce), "exit_delay_units": exit,

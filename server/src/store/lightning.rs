@@ -203,6 +203,9 @@ pub struct NewReceive {
 	pub owner_key: [u8; 32],
 	pub owner_nonce: [u8; 32],
 	pub exit_delay_units: u16,
+	pub landing: Option<[u8; 20]>,
+	pub landing_allowance: Option<u64>,
+	pub record_formats: Vec<String>,
 }
 
 /// One payment into the tree.
@@ -222,14 +225,20 @@ pub struct ReceiveRow {
 	pub failed_back: bool,
 	pub reason: Option<String>,
 	/// Whether the payment is held by a payment out of the tree at this
-	/// operator, its `htlc-1` send leaf, rather than at the node.
+	/// operator, its `htlc-1` or `htlc-3` send leaf, rather than at the node.
 	pub held_by_send: bool,
 	/// The timeout of that send leaf, by which the payment is decided.
 	pub send_timeout: Option<u32>,
 }
 
 const RECEIVE_COLUMNS: &str = "payment_hash, asset, amount, fee, invoice, expires_at, owner_key, owner_nonce, exit_delay_units, state, \
-	participation_id, timeout, htlc_expiry, preimage, early_preimage, settled, failed_back, reason, held_by_send, send_timeout";
+	participation_id, timeout, htlc_expiry, preimage, early_preimage, settled, failed_back, reason, held_by_send, send_timeout, \
+	landing, landing_allowance, record_formats";
+
+fn array20(b: Vec<u8>, what: &str) -> Result<[u8; 20], StoreError> {
+	let n = b.len();
+	b.try_into().map_err(|_| StoreError::Corrupt(format!("{} of {} bytes, expected 20", what, n)))
+}
 
 fn receive_of(r: &tokio_postgres::Row) -> Result<ReceiveRow, StoreError> {
 	Ok(ReceiveRow {
@@ -243,6 +252,9 @@ fn receive_of(r: &tokio_postgres::Row) -> Result<ReceiveRow, StoreError> {
 			owner_key: array32(r.get(6), "owner key")?,
 			owner_nonce: array32(r.get(7), "owner nonce")?,
 			exit_delay_units: r.get::<_, i32>(8) as u16,
+			landing: r.get::<_, Option<Vec<u8>>>(20).map(|b| array20(b, "landing")).transpose()?,
+			landing_allowance: r.get::<_, Option<i64>>(21).map(|a| a as u64),
+			record_formats: r.get(22),
 		},
 		state: ReceiveState::parse(r.get(9))?,
 		participation_id: r.get::<_, Option<Vec<u8>>>(10).map(|p| array32(p, "participation id")).transpose()?,
@@ -263,11 +275,13 @@ impl Store {
 	/// its hash already: then returns that one, whatever it is.
 	pub async fn insert_receive(&self, n: &NewReceive) -> Result<ReceiveRow, StoreError> {
 		let conn = self.conn().await?;
+		let landing: Option<&[u8]> = n.landing.as_ref().map(|l| &l[..]);
+		let landing_allowance: Option<i64> = n.landing_allowance.map(|a| a as i64);
 		let r = conn.execute(
 			"INSERT INTO lightning_receive (payment_hash, asset, amount, fee, invoice, expires_at, owner_key, owner_nonce, exit_delay_units,
-			 state) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'open') ON CONFLICT (payment_hash) DO NOTHING",
+			 state, landing, landing_allowance, record_formats) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'open', $10, $11, $12) ON CONFLICT (payment_hash) DO NOTHING",
 			&[&&n.payment_hash[..], &&n.asset[..], &(n.amount as i64), &(n.fee as i64), &n.invoice, &(n.expires_at as i64),
-				&&n.owner_key[..], &&n.owner_nonce[..], &(n.exit_delay_units as i32)],
+				&&n.owner_key[..], &&n.owner_nonce[..], &(n.exit_delay_units as i32), &landing, &landing_allowance, &n.record_formats],
 		).await;
 		if let Err(e) = r {
 			if StoreError::is_unique(&e, "lightning_receive_owner_key_key") {

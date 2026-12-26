@@ -434,7 +434,9 @@ pub(super) async fn read_participation<C: tokio_postgres::GenericClient>(c: &C, 
 					None => None,
 				},
 				landing: r.get::<_, Option<Vec<u8>>>(14).map(|b| landing_of(&b)).transpose()?
-					.map(|l| Ok::<_, StoreError>(arca_covenant::Landing { own_index: r.get::<_, &str>(3) == arca_covenant::LANDING_2, ..l }))
+					.map(|l| Ok::<_, StoreError>(arca_covenant::Landing {
+						own_index: matches!(r.get::<_, &str>(3), arca_covenant::LANDING_2 | arca_covenant::HTLC_3), ..l
+					}))
 					.transpose()?,
 				channel: r.get::<_, Option<Vec<u8>>>(15).map(|b| channel_of(&b)).transpose()?,
 				claim: r.get::<_, Option<Vec<u8>>>(16).map(|b| claim_with_vest(&b, r.get(17))).transpose()?,
