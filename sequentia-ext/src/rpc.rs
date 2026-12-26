@@ -129,6 +129,48 @@ fn decode<T: elements::encode::Decodable>(what: &'static str, hex: &str) -> Resu
 	deserialize(&bytes).map_err(|e| Error::Decode { what, error: e.to_string() })
 }
 
+fn verify_block(block: &Block, expected: &BlockHash) -> Result<(), Error> {
+	if block.block_hash() != *expected {
+		return Err(Error::Decode {
+			what: "block",
+			error: format!("the node served block {} for block {}", block.block_hash(), expected),
+		});
+	}
+	if crate::merkle_root(block) != Some(block.header.merkle_root) {
+		return Err(Error::Decode {
+			what: "block",
+			error: format!("the node served block {} with transactions its header does not commit to", expected),
+		});
+	}
+	if !crate::check_witness_commitment(block) {
+		return Err(Error::Decode {
+			what: "block",
+			error: format!("the node served block {} with invalid witness commitment", expected),
+		});
+	}
+	Ok(())
+}
+
+fn verify_block_header(header: &BlockHeader, expected: &BlockHash) -> Result<(), Error> {
+	if header.block_hash() != *expected {
+		return Err(Error::Decode {
+			what: "block header",
+			error: format!("the node served block header {} for block {}", header.block_hash(), expected),
+		});
+	}
+	Ok(())
+}
+
+fn verify_transaction(tx: &Transaction, expected: &Txid) -> Result<(), Error> {
+	if tx.txid() != *expected {
+		return Err(Error::Decode {
+			what: "transaction",
+			error: format!("the node served transaction {} for transaction {}", tx.txid(), expected),
+		});
+	}
+	Ok(())
+}
+
 impl Client {
 	/// A client for the node at `url` (`http://host:port/`).
 	pub fn new(url: impl Into<String>, auth: Auth) -> Client {
@@ -234,32 +276,50 @@ impl Client {
 		self.call("getbestblockhash", &[])
 	}
 
-	/// The block's serialisation, as the node holds it.
+	/// The block's serialisation, as the node holds it, refused unless it
+	/// decodes to a block whose hash equals `hash` and whose transactions
+	/// match its header's merkle root.
 	pub fn block_bytes(&self, hash: &BlockHash) -> Result<Vec<u8>, Error> {
 		let hex: String = self.call("getblock", &[json!(hash.to_string()), json!(0)])?;
-		Vec::<u8>::from_hex(&hex).map_err(|e| Error::Decode { what: "block", error: e.to_string() })
+		let bytes = Vec::<u8>::from_hex(&hex)
+			.map_err(|e| Error::Decode { what: "block", error: e.to_string() })?;
+		let block: Block = deserialize(&bytes)
+			.map_err(|e| Error::Decode { what: "block", error: e.to_string() })?;
+		verify_block(&block, hash)?;
+		Ok(bytes)
 	}
 
 	pub fn block(&self, hash: &BlockHash) -> Result<Block, Error> {
 		let hex: String = self.call("getblock", &[json!(hash.to_string()), json!(0)])?;
-		decode("block", &hex)
+		let block: Block = decode("block", &hex)?;
+		verify_block(&block, hash)?;
+		Ok(block)
 	}
 
 	pub fn block_header(&self, hash: &BlockHash) -> Result<BlockHeader, Error> {
 		let hex: String = self.call("getblockheader", &[json!(hash.to_string()), json!(false)])?;
-		decode("block header", &hex)
+		let header: BlockHeader = decode("block header", &hex)?;
+		verify_block_header(&header, hash)?;
+		Ok(header)
 	}
 
 	/// The transaction's serialisation. Needs `-txindex` unless the
-	/// transaction is in the mempool.
+	/// transaction is in the mempool. Refused unless its txid equals `txid`.
 	pub fn raw_transaction_bytes(&self, txid: &Txid) -> Result<Vec<u8>, Error> {
 		let hex: String = self.call("getrawtransaction", &[json!(txid.to_string())])?;
-		Vec::<u8>::from_hex(&hex).map_err(|e| Error::Decode { what: "transaction", error: e.to_string() })
+		let bytes = Vec::<u8>::from_hex(&hex)
+			.map_err(|e| Error::Decode { what: "transaction", error: e.to_string() })?;
+		let tx: Transaction = deserialize(&bytes)
+			.map_err(|e| Error::Decode { what: "transaction", error: e.to_string() })?;
+		verify_transaction(&tx, txid)?;
+		Ok(bytes)
 	}
 
 	pub fn raw_transaction(&self, txid: &Txid) -> Result<Transaction, Error> {
 		let hex: String = self.call("getrawtransaction", &[json!(txid.to_string())])?;
-		decode("transaction", &hex)
+		let tx: Transaction = decode("transaction", &hex)?;
+		verify_transaction(&tx, txid)?;
+		Ok(tx)
 	}
 
 	/// The number of confirmations of a transaction, 0 while in the mempool.
@@ -404,5 +464,122 @@ mod test {
 			assert_eq!(proof.depth(0), None);
 			assert_eq!(proof.depth(3), None);
 		}
+	}
+
+	#[cfg(feature = "minreq")]
+	#[test]
+	fn client_verifies_block_header_and_tx_hashes() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::sync::{Arc, Mutex};
+		use elements::hashes::Hash;
+
+		let mk_tx = |tag: u8| Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![crate::TxIn {
+				previous_output: crate::OutPoint::null(),
+				script_sig: crate::Script::from(vec![0x01, tag]),
+				sequence: elements::Sequence::MAX,
+				..Default::default()
+			}],
+			output: vec![crate::TxOut::default()],
+		};
+		let tx0 = mk_tx(1);
+		let tx1 = mk_tx(2);
+		let tx2 = mk_tx(3);
+		let mut block_a = Block {
+			header: BlockHeader {
+				version: 0x20000000,
+				prev_blockhash: BlockHash::all_zeros(),
+				merkle_root: elements::TxMerkleNode::all_zeros(),
+				time: 100,
+				height: 1,
+				ext: Default::default(),
+				bitcoin_anchor: Some((1, BlockHash::all_zeros())),
+				pos_witness: None,
+			},
+			txdata: vec![tx0.clone(), tx1.clone(), tx2.clone()],
+		};
+		block_a.header.merkle_root = crate::merkle_root(&block_a).unwrap();
+		let hash_a = block_a.block_hash();
+
+		let mut block_b = block_a.clone();
+		block_b.header.time = 200;
+		let hash_b = block_b.block_hash();
+		assert_ne!(hash_a, hash_b);
+
+		let mut mutated_block = block_a.clone();
+		mutated_block.txdata.push(tx2.clone());
+		assert_eq!(mutated_block.block_hash(), hash_a);
+
+		let mut tampered_block = block_a.clone();
+		tampered_block.txdata.pop();
+		assert_eq!(tampered_block.block_hash(), hash_a);
+
+		let reply_hex: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+		let reply_srv = reply_hex.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}/", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { break };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Json = serde_json::from_slice(&body).unwrap_or(Json::Null);
+				let out = json!({"id": req["id"], "result": reply_srv.lock().unwrap().clone(), "error": null}).to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", out.len(), out);
+			}
+		});
+
+		let client = Client::new(url, Auth::UserPass("u".into(), "p".into()));
+
+		// Matching block, header, and tx succeed.
+		*reply_hex.lock().unwrap() = serialize(&block_a).to_hex();
+		assert_eq!(client.block(&hash_a).unwrap().block_hash(), hash_a);
+		assert_eq!(client.block_bytes(&hash_a).unwrap(), serialize(&block_a));
+
+		*reply_hex.lock().unwrap() = serialize(&block_a.header).to_hex();
+		assert_eq!(client.block_header(&hash_a).unwrap().block_hash(), hash_a);
+
+		*reply_hex.lock().unwrap() = serialize(&tx0).to_hex();
+		assert_eq!(client.raw_transaction(&tx0.txid()).unwrap().txid(), tx0.txid());
+		assert_eq!(client.raw_transaction_bytes(&tx0.txid()).unwrap(), serialize(&tx0));
+
+		// Wrong block hash is refused for both `block` and `block_bytes`.
+		*reply_hex.lock().unwrap() = serialize(&block_b).to_hex();
+		assert!(matches!(client.block(&hash_a), Err(Error::Decode { what: "block", .. })));
+		assert!(matches!(client.block_bytes(&hash_a), Err(Error::Decode { what: "block", .. })));
+
+		// Tampered tx list under valid header is refused.
+		*reply_hex.lock().unwrap() = serialize(&tampered_block).to_hex();
+		assert!(matches!(client.block(&hash_a), Err(Error::Decode { what: "block", .. })));
+		assert!(matches!(client.block_bytes(&hash_a), Err(Error::Decode { what: "block", .. })));
+
+		// CVE-2012-2459 duplicated-tail block under valid header is refused.
+		*reply_hex.lock().unwrap() = serialize(&mutated_block).to_hex();
+		assert!(matches!(client.block(&hash_a), Err(Error::Decode { what: "block", .. })));
+		assert!(matches!(client.block_bytes(&hash_a), Err(Error::Decode { what: "block", .. })));
+
+		// Wrong header hash is refused.
+		*reply_hex.lock().unwrap() = serialize(&block_b.header).to_hex();
+		assert!(matches!(client.block_header(&hash_a), Err(Error::Decode { what: "block header", .. })));
+
+		// Wrong txid is refused for both `raw_transaction` and `raw_transaction_bytes`.
+		*reply_hex.lock().unwrap() = serialize(&tx1).to_hex();
+		assert!(matches!(client.raw_transaction(&tx0.txid()), Err(Error::Decode { what: "transaction", .. })));
+		assert!(matches!(client.raw_transaction_bytes(&tx0.txid()), Err(Error::Decode { what: "transaction", .. })));
 	}
 }

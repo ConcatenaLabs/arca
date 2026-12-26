@@ -6261,7 +6261,7 @@ pub(crate) mod tests {
 						if call["params"].get(1) == Some(&json!(false)) {
 							json!(header_hex)
 						} else {
-							json!({"confirmations": 1, "height": 5, "mediantime": 1_800_000_000u64, "poscertified": true})
+							json!({"hash": block_hash, "confirmations": 1, "height": 5, "mediantime": 1_800_000_000u64, "poscertified": true})
 						}
 					},
 					"getblockhash" => json!(block_hash),
@@ -6467,9 +6467,11 @@ pub(crate) mod tests {
 			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
 			pos_witness: None,
 		};
-		let block_hash = header.block_hash().to_string();
-		let header_hex = hex(&elements::encode::serialize(&header));
-		let block_hex = hex(&elements::encode::serialize(&elements::Block { header, txdata: block_txdata }));
+		let mut block = elements::Block { header, txdata: block_txdata };
+		super::super::chain::commit_block_witnesses(&mut block);
+		let block_hash = block.header.block_hash().to_string();
+		let header_hex = hex(&elements::encode::serialize(&block.header));
+		let block_hex = hex(&elements::encode::serialize(&block));
 		let fee_asset_str = fee_asset.to_string();
 		let mempool_list: Vec<String> = mempool_txids.iter().cloned().collect();
 		std::thread::spawn(move || {
@@ -7811,8 +7813,10 @@ pub(crate) mod tests {
 						bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
 						pos_witness: None,
 					};
-					prev = hdr.block_hash();
-					blocks.push(elements::Block { header: hdr, txdata });
+					let mut blk = elements::Block { header: hdr, txdata };
+					super::super::chain::commit_block_witnesses(&mut blk);
+					prev = blk.header.block_hash();
+					blocks.push(blk);
 				}
 				let tip = blocks.last().expect("non-empty");
 				let block_hash = tip.header.block_hash().to_string();
@@ -15664,7 +15668,7 @@ pub(crate) mod tests {
 		};
 
 		let block5_txs = vec![board_txs[0].clone(), board_txs[1].clone(), forfeit_tx.clone()];
-		let block5 = elements::Block {
+		let mut block5 = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000,
 				prev_blockhash: elements::BlockHash::all_zeros(),
@@ -15677,8 +15681,9 @@ pub(crate) mod tests {
 			},
 			txdata: block5_txs,
 		};
+		super::super::chain::commit_block_witnesses(&mut block5);
 		let block6_txs = vec![round_tx.clone(), claim_tx.clone()];
-		let block6 = elements::Block {
+		let mut block6 = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000,
 				prev_blockhash: block5.block_hash(),
@@ -15691,6 +15696,7 @@ pub(crate) mod tests {
 			},
 			txdata: block6_txs,
 		};
+		super::super::chain::commit_block_witnesses(&mut block6);
 
 		let round_final = Arc::new(AtomicBool::new(false));
 		let round_final_srv = round_final.clone();

@@ -6602,7 +6602,13 @@ mod tests {
 							let verbose = call["params"][1] == json!(true);
 							if verbose {
 								match s.headers_verbose.get(&hash) {
-									Some(v) => v.clone(),
+									Some(v) => {
+										let mut out = v.clone();
+										if out.get("hash").is_none() {
+											out["hash"] = json!(hash);
+										}
+										out
+									},
 									None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
 								}
 							} else {

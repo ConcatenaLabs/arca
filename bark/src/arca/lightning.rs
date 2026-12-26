@@ -2219,7 +2219,7 @@ mod test {
 		let nl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let node_url = format!("http://{}/", nl.local_addr().unwrap());
 		std::thread::spawn(move || {
-			let tip_hash = format!("{}01", "00".repeat(31));
+			let tip_hash = "012969b948980ee0017de995ffdf7b26b8852d832af7827e51b5c11d773ceef6".to_string();
 			for c in nl.incoming() {
 				let Ok(mut c) = c else { continue };
 				let mut got = vec![];

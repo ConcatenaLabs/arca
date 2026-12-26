@@ -624,6 +624,7 @@ impl OnchainWallet {
 		// reorg, producing a gap that BDK cannot merge.
 		let sync_rpc = bitcoind_sync.clone();
 		let prev_tip_clone = prev_tip.clone();
+		let network = self.inner.network();
 		// Materialize the unconfirmed-tx iterator before crossing the thread
 		// boundary; bdk's iterator borrows wallet state and is not Send.
 		let unconfirmed: Vec<_> = self.unconfirmed_txs().collect();
@@ -636,6 +637,9 @@ impl OnchainWallet {
 				&sync_rpc, prev_tip_clone, 0, unconfirmed,
 			);
 			while let Some(em) = emitter.next_block()? {
+				crate::chain::verify_bitcoin_block(
+					&em.block, em.checkpoint.hash(), network, Some(em.block_height()),
+				)?;
 				if block_tx.blocking_send(em).is_err() {
 					return Ok(());
 				}

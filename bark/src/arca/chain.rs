@@ -349,8 +349,16 @@ struct Memo {
 	pool: HashMap<String, Kept>,
 	/// Answers fixed by what they name, whatever the view: a transaction's
 	/// bytes by its id, a header's or a block's bytes by its hash, a script's
-	/// address. Only what the node found is kept so.
+	/// address. Only what the node found (and, for raw blocks and headers,
+	/// what decoded and verified against its hash, merkle root and witness
+	/// commitment; for raw transactions, what decoded and verified against
+	/// its txid) is kept so.
 	named: HashMap<String, Value>,
+	/// Unverified answers to hash-addressed reads (`getblock`, raw
+	/// `getblockheader`, raw `getrawtransaction`) prefetched in a batch
+	/// ([`ChainSource::read_ahead`]): consumed once on read and moved to
+	/// [`Memo::named`] only after decoding and hash verification succeed.
+	prefetched: HashMap<String, Value>,
 	/// Answers the node may change while the view stands (its fee whitelist,
 	/// rates and relay floor): kept within one command, between gaps.
 	command: HashMap<String, Kept>,
@@ -523,26 +531,11 @@ pub const SEEN_MOST: usize = 100_000;
 pub const FORK_WALK_MAX: usize = SEEN_MOST;
 
 /// The merkle root of `block`'s transactions, by their txids, as a header
-/// commits to it (an odd last node paired with itself); `None` for a block
-/// with none.
+/// commits to it (an odd last node paired with itself); `None` for an empty
+/// block or a mutated merkle tree with duplicate adjacent hashes at any level
+/// (CVE-2012-2459).
 fn merkle_root(block: &Block) -> Option<elements::TxMerkleNode> {
-	use elements::hashes::{sha256d, Hash};
-	let mut level: Vec<[u8; 32]> = block.txdata.iter().map(|t| t.txid().to_byte_array()).collect();
-	if level.is_empty() {
-		return None;
-	}
-	while level.len() > 1 {
-		if level.len() % 2 == 1 {
-			level.push(*level.last().expect("one at least"));
-		}
-		level = level.chunks(2).map(|p| {
-			let mut b = [0u8; 64];
-			b[..32].copy_from_slice(&p[0]);
-			b[32..].copy_from_slice(&p[1]);
-			sha256d::Hash::hash(&b).to_byte_array()
-		}).collect();
-	}
-	Some(elements::TxMerkleNode::from_byte_array(level[0]))
+	sequentia_ext::merkle_root(block)
 }
 
 /// The first eight bytes of the SHA-256 of `bytes`, as a number.
@@ -710,6 +703,18 @@ enum Keep {
 	Command,
 	/// Never: a broadcast, and anything not named.
 	Never,
+}
+
+/// Whether a `Keep::Named` read returns hash-addressed raw bytes that must be
+/// decoded and verified against the requested hash or txid before entering
+/// [`Memo::named`].
+fn needs_hash_check(method: &str, params: &[Value]) -> bool {
+	match method {
+		"getrawtransaction" if params.len() == 1 => true,
+		"getblockheader" if params.len() == 2 && params[1] == json!(false) => true,
+		"getblock" if params.len() == 2 && params[1] == json!(0) => true,
+		_ => false,
+	}
 }
 
 fn keep_of(method: &str, params: &[Value]) -> Keep {
@@ -1007,6 +1012,7 @@ impl ChainSource {
 		m.key = None;
 		m.looked = None;
 		m.view.clear();
+		m.prefetched.clear();
 		m.pool.clear();
 		m.gone.clear();
 		m.scanned.clear();
@@ -1136,6 +1142,7 @@ impl ChainSource {
 			_ => {
 				let carried = Self::carried_of(m, &key);
 				m.view.clear();
+				m.prefetched.clear();
 				m.scanned.clear();
 				m.scanned_at.clear();
 				m.carried = carried;
@@ -1258,6 +1265,7 @@ impl ChainSource {
 			return r;
 		}
 		let k = Self::read_key(method, params);
+		let verify_named = needs_hash_check(method, params);
 		{
 			let mut m = self.memo.lock().expect("the chain memo");
 			// What an id or a hash names, found before, needs no look: no
@@ -1266,6 +1274,12 @@ impl ChainSource {
 				if let Some(v) = m.named.get(&k).cloned() {
 					m.kept += 1;
 					return Ok(v);
+				}
+				if verify_named {
+					if let Some(v) = m.prefetched.remove(&k) {
+						m.kept += 1;
+						return Ok(v);
+					}
 				}
 			}
 			// What is kept within a command needs no look either, only that
@@ -1293,7 +1307,9 @@ impl ChainSource {
 			match self.look_with(&mut m, &carried)?.filter(|_| !carried.is_empty()) {
 				Some(mut answers) => {
 					if let Ok(a) = kept_of(answers.pop().expect("the read")) {
-						Self::keep(&mut m, &keep, k, &a);
+						if !(verify_named && a.is_ok()) {
+							Self::keep(&mut m, &keep, k, &a);
+						}
 						return answer_of(&a);
 					}
 				},
@@ -1313,7 +1329,9 @@ impl ChainSource {
 		let mut m = self.memo.lock().expect("the chain memo");
 		m.asked += 1;
 		*m.alone.entry(method.to_string()).or_default() += 1;
-		Self::keep(&mut m, &keep, k, &a);
+		if !(verify_named && a.is_ok()) {
+			Self::keep(&mut m, &keep, k, &a);
+		}
 		answer_of(&a)
 	}
 
@@ -1324,6 +1342,43 @@ impl ChainSource {
 			(Keep::Named | Keep::View, _) if pooled(&k, a) => { m.pool.insert(k, a.clone()); },
 			(Keep::Named | Keep::View, _) => { m.view.insert(k, a.clone()); },
 			_ => { m.command.insert(k, a.clone()); },
+		}
+	}
+
+	/// Reads a hash-addressed `Keep::Named` RPC (`getblock`, raw
+	/// `getblockheader`, raw `getrawtransaction`), running `verify` before
+	/// inserting the raw response into [`Memo::named`]. On any decode or hash
+	/// verification error, nothing is kept in [`Memo::named`] (any poisoned
+	/// entry already present is removed) and unverified [`Memo::prefetched`]
+	/// entries are dropped so a subsequent retry queries the node cleanly.
+	fn read_verified<T>(
+		&self,
+		method: &str,
+		params: &[Value],
+		verify: impl FnOnce(&Value) -> Result<T, RpcError>,
+	) -> Result<T, RpcError> {
+		let k = Self::read_key(method, params);
+		let cached = {
+			let mut m = self.memo.lock().expect("the chain memo");
+			m.named.get(&k).cloned().inspect(|_| { m.kept += 1; })
+		};
+		let (val, from_named) = match cached {
+			Some(v) => (v, true),
+			None => (self.read(method, params)?, false),
+		};
+		match verify(&val) {
+			Ok(parsed) => {
+				if !from_named {
+					self.memo.lock().expect("the chain memo").named.insert(k, val);
+				}
+				Ok(parsed)
+			},
+			Err(e) => {
+				let mut m = self.memo.lock().expect("the chain memo");
+				m.named.remove(&k);
+				m.prefetched.clear();
+				Err(e)
+			},
 		}
 	}
 
@@ -1390,7 +1445,7 @@ impl ChainSource {
 			let k = Self::read_key(method, params);
 			// A look that is due may drop what the view keeps: read it again
 			// in the same request.
-			let kept = m.named.contains_key(&k) || (!due && (m.view.contains_key(&k) || m.pool.contains_key(&k) || m.command.contains_key(&k)));
+			let kept = m.named.contains_key(&k) || (!due && (m.prefetched.contains_key(&k) || m.view.contains_key(&k) || m.pool.contains_key(&k) || m.command.contains_key(&k)));
 			!matches!(keep_of(method, params), Keep::Never) && !m.unbatched.contains(method) && !kept && seen.insert(k)
 		}).collect();
 		let mut rest: &[(String, Vec<Value>)] = &todo;
@@ -1448,7 +1503,14 @@ impl ChainSource {
 	fn keep_all(m: &mut Memo, reads: &[(String, Vec<Value>)], answers: Vec<Result<Value, RpcError>>) {
 		for ((method, params), a) in reads.iter().zip(answers) {
 			let Ok(a) = kept_of(a) else { continue };
-			Self::keep(m, &keep_of(method, params), Self::read_key(method, params), &a);
+			let k = Self::read_key(method, params);
+			if needs_hash_check(method, params) {
+				if let Ok(v) = a {
+					m.prefetched.insert(k, v);
+					continue;
+				}
+			}
+			Self::keep(m, &keep_of(method, params), k, &a);
 		}
 	}
 
@@ -1485,9 +1547,36 @@ impl ChainSource {
 		self.read_ahead(second);
 	}
 
-	/// [`Self::read`], its answer as `T`.
+	/// [`Self::read`], its answer as `T`. On JSON deserialisation failure, the
+	/// offending cached entry is evicted so a same-view retry queries the node
+	/// cleanly.
 	fn call<T: DeserializeOwned>(&self, method: &str, params: &[Value]) -> Result<T, RpcError> {
-		serde_json::from_value(self.read(method, params)?).map_err(|e| RpcError::Json(e.to_string()))
+		let v = self.read(method, params)?;
+		serde_json::from_value(v).map_err(|e| {
+			let k = Self::read_key(method, params);
+			let mut m = self.memo.lock().expect("the chain memo");
+			m.view.remove(&k);
+			m.pool.remove(&k);
+			m.command.remove(&k);
+			m.named.remove(&k);
+			RpcError::Json(e.to_string())
+		})
+	}
+
+	/// Verbose `getblockheader` for `hash`, refusing any response whose `hash`
+	/// field is missing, non-string, or unequal to `hash` and evicting the
+	/// bad entry from [`Memo::view`] so a same-view retry recovers cleanly.
+	fn verbose_header(&self, hash: &BlockHash) -> Result<Value, RpcError> {
+		let params = [json!(hash.to_string()), json!(true)];
+		let v: Value = self.call("getblockheader", &params)?;
+		if v["hash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) != Some(*hash) {
+			self.memo.lock().expect("the chain memo").view.remove(&Self::read_key("getblockheader", &params));
+			return Err(RpcError::Decode {
+				what: "block header",
+				error: format!("the node served verbose header {:?} for block {}", v["hash"], hash),
+			});
+		}
+		Ok(v)
 	}
 
 	fn info(&self) -> Result<BlockchainInfo, RpcError> {
@@ -1500,23 +1589,26 @@ impl ChainSource {
 	/// spends as this one's, and keep them ([`Memo::seen`]).
 	fn raw_block(&self, hash: &BlockHash) -> Result<Block, RpcError> {
 		let params = [json!(hash.to_string()), json!(0)];
-		let hex: String = self.call("getblock", &params)?;
-		self.memo.lock().expect("the chain memo").decoded += 1;
-		let block: Block = decode("block", &hex)?;
-		if block.block_hash() != *hash {
-			self.memo.lock().expect("the chain memo").named.remove(&Self::read_key("getblock", &params));
-			return Err(RpcError::Decode { what: "block", error: format!("the node served block {} for block {}", block.block_hash(), hash) });
-		}
-		// The header's hash binds the header alone: the transactions are bound
-		// to it by the merkle root of their txids, which commits to every
-		// output's script and every input's outpoint a summary keeps (none of
-		// it is witness data). A block served with a transaction left out,
-		// added or changed is refused.
-		if merkle_root(&block) != Some(block.header.merkle_root) {
-			self.memo.lock().expect("the chain memo").named.remove(&Self::read_key("getblock", &params));
-			return Err(RpcError::Decode { what: "block", error: format!("the node served block {} with transactions its header does not commit to", hash) });
-		}
-		Ok(block)
+		self.read_verified("getblock", &params, |v| {
+			let hex = v.as_str().ok_or_else(|| RpcError::Json(format!("expected hex string for block {}", hash)))?;
+			self.memo.lock().expect("the chain memo").decoded += 1;
+			let block: Block = decode("block", hex)?;
+			if block.block_hash() != *hash {
+				return Err(RpcError::Decode { what: "block", error: format!("the node served block {} for block {}", block.block_hash(), hash) });
+			}
+			// The header's hash binds the header alone: the transactions are bound
+			// to it by the merkle root of their txids, and witness data by the
+			// coinbase witness commitment. A block served with a transaction left
+			// out, added, duplicated or changed, or with stripped or altered
+			// witnesses, is refused.
+			if merkle_root(&block) != Some(block.header.merkle_root) {
+				return Err(RpcError::Decode { what: "block", error: format!("the node served block {} with transactions its header does not commit to", hash) });
+			}
+			if !sequentia_ext::check_witness_commitment(&block) {
+				return Err(RpcError::Decode { what: "block", error: format!("the node served block {} with invalid witness commitment", hash) });
+			}
+			Ok(block)
+		})
 	}
 
 	/// Takes `rows`, the blocks a wallet's store kept ([`Self::seen_to_keep`]),
@@ -1636,20 +1728,28 @@ impl ChainSource {
 		Ok(None)
 	}
 
-	/// A transaction from the chain or the mempool, if the node has it.
+	/// A transaction from the chain or the mempool, if the node has it,
+	/// refused unless its decoded txid equals `txid`.
 	pub fn transaction(&self, txid: &Txid) -> Result<Option<Transaction>, Error> {
-		let hex = match self.call::<String>("getrawtransaction", &[json!(txid.to_string())]) {
-			Ok(h) => h,
-			Err(e) if not_found(&e) => return Ok(None),
-			Err(e) => return Err(node(e)),
-		};
-		decode("transaction", &hex).map(Some).map_err(node)
+		let params = [json!(txid.to_string())];
+		match self.read_verified("getrawtransaction", &params, |v| {
+			let hex = v.as_str().ok_or_else(|| RpcError::Json(format!("expected hex string for transaction {}", txid)))?;
+			let tx: Transaction = decode("transaction", hex)?;
+			if tx.txid() != *txid {
+				return Err(RpcError::Decode { what: "transaction", error: format!("the node served transaction {} for transaction {}", tx.txid(), txid) });
+			}
+			Ok(tx)
+		}) {
+			Ok(tx) => Ok(Some(tx)),
+			Err(e) if not_found(&e) => Ok(None),
+			Err(e) => Err(node(e)),
+		}
 	}
 
 	/// The median time of the active chain's block at `height`.
 	pub fn median_time_at(&self, height: u64) -> Result<Option<u32>, Error> {
 		let Some(hash) = self.block_hash(height)? else { return Ok(None) };
-		let v: Value = self.call("getblockheader", &[json!(hash.to_string()), json!(true)]).map_err(node)?;
+		let v = self.verbose_header(&hash).map_err(node)?;
 		Ok(v["mediantime"].as_u64().map(|t| t.min(u32::MAX as u64) as u32))
 	}
 
@@ -1679,7 +1779,7 @@ impl ChainSource {
 		};
 		let Some(hash) = v["blockhash"].as_str() else { return Ok(None) };
 		let hash = BlockHash::from_str(hash).map_err(|e| Error::Node(e.to_string()))?;
-		let h: Value = self.call("getblockheader", &[json!(hash.to_string()), json!(true)]).map_err(node)?;
+		let h = self.verbose_header(&hash).map_err(node)?;
 		// A block the node holds off its active chain reports -1.
 		if h["confirmations"].as_i64().unwrap_or(-1) < 1 {
 			return Ok(None);
@@ -1692,7 +1792,7 @@ impl ChainSource {
 		if self.memo.lock().expect("the chain memo").certified.contains(hash) {
 			return Ok(HeaderFinality::Legacy(Some(true)));
 		}
-		let v: Value = self.call("getblockheader", &[json!(hash.to_string()), json!(true)]).map_err(node)?;
+		let v = self.verbose_header(hash).map_err(node)?;
 		let proof = HeaderFinality::from_header(&v);
 		if proof == HeaderFinality::Legacy(Some(true)) {
 			self.memo.lock().expect("the chain memo").certified.insert(*hash);
@@ -1701,7 +1801,7 @@ impl ChainSource {
 	}
 
 	pub(super) fn finality_steady(&self, tip_hash: &BlockHash) -> Result<FinalitySteady, Error> {
-		let v: Value = self.call("getblockheader", &[json!(tip_hash.to_string()), json!(true)]).map_err(node)?;
+		let v = self.verbose_header(tip_hash).map_err(node)?;
 		if v["posfinal"].is_null() {
 			return Ok(FinalitySteady::Legacy);
 		}
@@ -1715,7 +1815,7 @@ impl ChainSource {
 	/// block, or `None` when the block is no longer found, no longer active,
 	/// or no longer reports a valid standing explicit-finality proof.
 	pub(super) fn final_ref_depth(&self, hash: &BlockHash) -> Result<Option<u64>, Error> {
-		let v: Value = match self.call("getblockheader", &[json!(hash.to_string()), json!(true)]) {
+		let v = match self.verbose_header(hash) {
 			Ok(v) => v,
 			Err(e) if not_found(&e) => return Ok(None),
 			Err(e) => return Err(node(e)),
@@ -1736,7 +1836,7 @@ impl ChainSource {
 		let mut cur = tip.hash;
 		let floor = tip.height.saturating_sub(FINAL_REF_LOOKBACK);
 		for h in (floor..=tip.height).rev() {
-			let v: Value = match self.call("getblockheader", &[json!(cur.to_string()), json!(true)]) {
+			let v = match self.verbose_header(&cur) {
 				Ok(v) => v,
 				Err(e) if not_found(&e) => return Ok(None),
 				Err(e) => return Err(node(e)),
@@ -1763,8 +1863,15 @@ impl ChainSource {
 	}
 
 	fn header(&self, hash: &BlockHash) -> Result<(u64, HeaderFinality), Error> {
-		let hex: String = self.call("getblockheader", &[json!(hash.to_string()), json!(false)]).map_err(node)?;
-		let raw: BlockHeader = decode("block header", &hex).map_err(node)?;
+		let params = [json!(hash.to_string()), json!(false)];
+		let raw = self.read_verified("getblockheader", &params, |v| {
+			let hex = v.as_str().ok_or_else(|| RpcError::Json(format!("expected hex string for block header {}", hash)))?;
+			let raw: BlockHeader = decode("block header", hex)?;
+			if raw.block_hash() != *hash {
+				return Err(RpcError::Decode { what: "block header", error: format!("the node served block header {} for block {}", raw.block_hash(), hash) });
+			}
+			Ok(raw)
+		}).map_err(node)?;
 		Ok((raw.bitcoin_anchor().height as u64, self.header_finality(hash)?))
 	}
 
@@ -2005,10 +2112,34 @@ impl ChainSource {
 		Ok(rfa("minrelaytxfee").max(rfa("mempoolminfee")).max(1))
 	}
 
+	/// Evicts a height-to-hash mapping and any cached error for `hash` when
+	/// block acquisition or height verification fails, so a same-view retry
+	/// recovers cleanly once the node serves the right answer.
+	fn evict_height_lookup(&self, height: u64, hash: &BlockHash) {
+		let mut m = self.memo.lock().expect("the chain memo");
+		m.view.remove(&Self::read_key("getblockhash", &[json!(height)]));
+		m.view.remove(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
+		m.prefetched.clear();
+	}
+
 	/// The active chain's block at `height`, if the chain is that long.
 	pub fn block_at(&self, height: u64) -> Result<Option<Block>, Error> {
 		let Some(hash) = self.block_hash(height)? else { return Ok(None) };
-		self.raw_block(&hash).map(Some).map_err(node)
+		let block = match self.raw_block(&hash) {
+			Ok(block) => block,
+			Err(e) => {
+				self.evict_height_lookup(height, &hash);
+				return Err(node(e));
+			},
+		};
+		if u64::from(block.header.height) != height {
+			self.evict_height_lookup(height, &hash);
+			return Err(Error::Node(format!(
+				"the node served block {} at height {} for height {}",
+				hash, block.header.height, height,
+			)));
+		}
+		Ok(Some(block))
 	}
 
 	/// The txids in the node's mempool.
@@ -2044,7 +2175,7 @@ impl ChainSource {
 		if let Some(t) = self.memo.lock().expect("the chain memo").headers.get(hash) {
 			return Ok(*t);
 		}
-		let v: Value = self.call("getblockheader", &[json!(hash.to_string()), json!(true)]).map_err(node)?;
+		let v = self.verbose_header(hash).map_err(node)?;
 		let time = v["mediantime"].as_u64().map(|t| t.min(u32::MAX as u64) as u32)
 			.ok_or_else(|| Error::Node(format!("the header of block {} names no median time", hash)))?;
 		let parent = v["previousblockhash"].as_str().and_then(|h| BlockHash::from_str(h).ok());
@@ -2924,7 +3055,21 @@ impl ChainSource {
 		}
 		self.read_ahead(wanted.iter().map(|(hash, _)| ("getblock".to_string(), vec![json!(hash.to_string()), json!(0)])).collect());
 		for (hash, height) in wanted {
-			let block = self.raw_block(&hash).map_err(node)?;
+			let block = match self.raw_block(&hash) {
+				Ok(block) => block,
+				Err(e) => {
+					self.evict_height_lookup(height, &hash);
+					return Err(node(e));
+				},
+			};
+			if u64::from(block.header.height) != height {
+				self.evict_height_lookup(height, &hash);
+				self.memo.lock().expect("the chain memo").named.remove(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
+				return Err(Error::Node(format!(
+					"the node served block {} at height {} for height {}",
+					hash, block.header.height, height,
+				)));
+			}
 			let b = Arc::new(BlockSeen::of(&block, height));
 			// What a search needs of the block is kept; its bytes are not, so a
 			// long search holds a few bytes a transaction rather than every
@@ -2967,7 +3112,21 @@ impl ChainSource {
 			self.read_ahead(hashes.iter().map(|(_, hash)| ("getblock".to_string(), vec![json!(hash.to_string()), json!(0)])).collect());
 			let short = hashes.len() as u64 != end - h + 1;
 			for (x, hash) in hashes {
-				if f(x, self.raw_block(&hash).map_err(node)?)? {
+				let block = match self.raw_block(&hash) {
+					Ok(block) => block,
+					Err(e) => {
+						self.evict_height_lookup(x, &hash);
+						return Err(node(e));
+					},
+				};
+				if u64::from(block.header.height) != x {
+					self.evict_height_lookup(x, &hash);
+					return Err(Error::Node(format!(
+						"the node served block {} at height {} for height {}",
+						hash, block.header.height, x,
+					)));
+				}
+				if f(x, block)? {
 					return Ok(());
 				}
 			}
@@ -3124,6 +3283,46 @@ pub(crate) fn gap_serial() -> std::sync::MutexGuard<'static, ()> {
 	test::serial()
 }
 
+/// Test helper: if `block` contains any transaction with witness data,
+/// ensures its coinbase carries a valid Elements witness commitment output
+/// and 32-byte witness nonce, and updates `block.header.merkle_root`.
+#[cfg(test)]
+pub(crate) fn commit_block_witnesses(block: &mut Block) {
+	use elements::hashes::{sha256d, Hash};
+	if !block.txdata.iter().any(Transaction::has_witness) {
+		return;
+	}
+	let is_cb = block.txdata.first().is_some_and(|t| {
+		t.input.len() == 1 && t.input[0].previous_output.is_null()
+	});
+	if !is_cb {
+		block.txdata.insert(0, Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_consensus(block.header.height),
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::null(),
+				script_sig: Script::from(vec![0x01, 0x01]),
+				sequence: elements::Sequence::MAX,
+				..Default::default()
+			}],
+			output: vec![],
+		});
+	}
+	block.txdata[0].input[0].witness.script_witness = vec![vec![0u8; 32]];
+	block.txdata[0].output.push(TxOut::default());
+	let wroot = sequentia_ext::witness_merkle_root(block);
+	let mut buf = [0u8; 64];
+	buf[..32].copy_from_slice(&wroot);
+	let commit = sha256d::Hash::hash(&buf).to_byte_array();
+	let mut spk = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+	spk.extend_from_slice(&commit);
+	*block.txdata[0].output.last_mut().unwrap() = TxOut {
+		script_pubkey: Script::from(spk),
+		..Default::default()
+	};
+	block.header.merkle_root = sequentia_ext::merkle_root(block).expect("non-empty block");
+}
+
 #[cfg(test)]
 mod test {
 	use super::*;
@@ -3195,7 +3394,7 @@ mod test {
 				m.gaps = m.gaps_now();
 				m.view.insert(ChainSource::read_key("getblockhash", &[json!(11)]), Ok(hash.clone()));
 				m.view.insert(key.clone(), Ok(json!({
-					"posfinal": true, "anchorstatus": "standing", "anchordepth": 2,
+					"hash": hash, "posfinal": true, "anchorstatus": "standing", "anchordepth": 2,
 					"chain_operational": operational, "unresolvedconflict": false
 				})));
 			}
@@ -3248,9 +3447,13 @@ mod test {
 				for (i, header) in headers.iter().enumerate() {
 					let hash = hashes[i].clone();
 					let verbose = match i {
-						0 => json!({"height": 1, "confirmations": 3, "poscertified": false}),
-						1 => first.clone(),
-						_ => json!({"height": 3, "confirmations": 1, "posfinal": true, "anchorstatus": "standing",
+						0 => json!({"hash": hash, "height": 1, "confirmations": 3, "poscertified": false}),
+						1 => {
+							let mut v = first.clone();
+							v["hash"] = hash.clone();
+							v
+						},
+						_ => json!({"hash": hash, "height": 3, "confirmations": 1, "posfinal": true, "anchorstatus": "standing",
 							"unresolvedconflict": false, "chain_operational": true, "anchordepth": 1}),
 					};
 					m.view.insert(ChainSource::read_key("getblockhash", &[json!(header.height)]), Ok(hash.clone()));
@@ -3306,7 +3509,8 @@ mod test {
 		let hash_s = json!(hash.to_string());
 		let prev_s = json!(prev_hash.to_string());
 		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None).held_still();
-		let seed = |tip_verbose: Value, prev_verbose: Option<Value>| {
+		let seed = |mut tip_verbose: Value, prev_verbose: Option<Value>| {
+			tip_verbose["hash"] = hash_s.clone();
 			chain.new_command();
 			let mut m = chain.memo.lock().unwrap();
 			m.looked = Some(m.now());
@@ -3318,7 +3522,8 @@ mod test {
 			})));
 			m.view.insert(ChainSource::read_key("getblockhash", &[json!(9)]), Ok(prev_s.clone()));
 			m.view.insert(ChainSource::read_key("getblockheader", &[hash_s.clone(), json!(true)]), Ok(tip_verbose));
-			if let Some(pv) = prev_verbose {
+			if let Some(mut pv) = prev_verbose {
+				pv["hash"] = prev_s.clone();
 				m.view.insert(ChainSource::read_key("getblockheader", &[prev_s.clone(), json!(true)]), Ok(pv));
 			}
 		};
@@ -4376,6 +4581,11 @@ mod test {
 					continue;
 				}
 				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let yes_hdr: BlockHeader = elements::encode::deserialize(&unhex(HEADER_HEX).unwrap()).unwrap();
+				let mut no_hdr = yes_hdr.clone();
+				no_hdr.height += 1;
+				let yes_hash = yes_hdr.block_hash().to_string();
+				let no_hex = hex(&elements::encode::serialize(&no_hdr));
 				let mut answer = |call: &Value| -> Value {
 					let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or("").to_string());
 					let verbose = call["params"][1] == json!(true);
@@ -4384,8 +4594,10 @@ mod test {
 						"getblockchaininfo" => { looks += 1; json!({"bestblockhash": format!("{:064x}", looks), "blocks": looks}) },
 						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
 						"getrawmempool" => json!([]),
-						"getblockheader" if !verbose => json!(HEADER_HEX),
-						"getblockheader" => json!({"confirmations": 1, "height": 1, "poscertified": call["params"][0] == json!(CERTIFIED)}),
+						"getblockheader" if !verbose => {
+							if call["params"][0] == json!(yes_hash) { json!(HEADER_HEX) } else { json!(no_hex) }
+						},
+						"getblockheader" => json!({"hash": call["params"][0], "confirmations": 1, "height": 1, "poscertified": call["params"][0] == json!(yes_hash)}),
 						"scantxoutset" => json!({"success": true, "unspents": []}),
 						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
 					};
@@ -4404,7 +4616,6 @@ mod test {
 
 	/// A testnet block header (height 200,000), as the node serialises it.
 	const HEADER_HEX: &str = "00000020f3618ae0c56f9a5ab4c159d69e139f9e70c73074294609b020041a3b74dc6c46ddaddc61d69d046efbbe8e990c42ddc121e6672fa7ec23cecc8ee0daad8be39b0183ec6a400d0300be6d02003cfa44d44b51f6006b0923d068b931ac204c1f303703dce70016f20a00000000235221020cde0a7aa5dbfeadfecfce3a125ad2973ab5e6d6da85a2fc3ebff21369904b52ac463044022034b82df0d37459d534ba489758a92c35062d7be40c6154601e8afd5901da6da502207433c92b91b8771767124a81c0a77d0017d1a4088fd001b1eba68fbd01f478694c608544a9782ca886fda71d6c80344df162aff5515373f714fe011c27f4f7e6f0f08d56eedf4ab956e6ecffa68c423478aa1634e59a17f7d890094224cb20e052287e39c6f5799bf2cecb9918bc7b75f78250c5db92fba96ed12043e947b5859c74010559";
-	const CERTIFIED: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 	/// A block found certified is not asked again in a later view, whatever
 	/// the tip; a block not certified is asked again in every view, as a
@@ -4416,7 +4627,10 @@ mod test {
 		let (url, counts) = moving_tip();
 		let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		let asked = |m: &str| counts.lock().unwrap().get(m).copied().unwrap_or(0);
-		let (yes, no) = (BlockHash::from_str(CERTIFIED).unwrap(), BlockHash::from_str(&"bb".repeat(32)).unwrap());
+		let yes_hdr: BlockHeader = elements::encode::deserialize(&unhex(HEADER_HEX).unwrap()).unwrap();
+		let mut no_hdr = yes_hdr.clone();
+		no_hdr.height += 1;
+		let (yes, no) = (yes_hdr.block_hash(), no_hdr.block_hash());
 		let before = chain.asked_by_method();
 		for _ in 0..3 {
 			chain.new_command();
@@ -7583,5 +7797,249 @@ mod test {
 		let c = warm();
 		assert_eq!(c.spender(&far_op, 0).unwrap().map(|(t, h)| (t.txid(), h)), Some((far_spend.txid(), Some(390))));
 		assert_eq!(top_read.load(Ordering::SeqCst), 400);
+	}
+
+	/// Offline unit test for #836 and `Memo::named` verification:
+	/// - valid blocks, headers, and transactions are accepted and cached;
+	/// - mismatched hashes, tampered tx bodies, CVE-2012-2459 duplicated-tail
+	///   merkle trees, invalid hex, corrupt bytes, and non-string JSON are
+	///   refused without poisoning `Memo::named`, `Memo::prefetched`, or
+	///   `Memo::seen`;
+	/// - a subsequent retry with the genuine response succeeds cleanly;
+	/// - `see_blocks` refuses a valid block whose `header.height` disagrees
+	///   with the requested height and does not insert it into `Memo::seen`.
+	#[test]
+	fn named_reads_refuse_forged_or_corrupt_answers_without_poisoning_cache() {
+		use elements::hashes::Hash;
+		let _serial = serial();
+
+		let mk_tx = |tag: u8| Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::null(),
+				script_sig: Script::from(vec![0x01, tag]),
+				sequence: elements::Sequence::MAX,
+				..Default::default()
+			}],
+			output: vec![TxOut::default()],
+		};
+		let tx0 = mk_tx(10);
+		let tx1 = mk_tx(11);
+
+		let mut extra = HashMap::new();
+		extra.insert(1u64, vec![tx0.clone(), tx1.clone()]);
+		let chain_blocks = make_synthetic_chain(0, 3, BlockHash::all_zeros(), 7, &extra);
+		let (h0, hash0, hex0) = &chain_blocks[0];
+		let (h1, hash1, hex1) = &chain_blocks[1];
+		let (h2, hash2, hex2) = &chain_blocks[2];
+		assert_eq!((*h0, *h1, *h2), (0, 1, 2));
+
+		let block1: Block = elements::encode::deserialize(&unhex(hex1).unwrap()).unwrap();
+		assert_eq!(block1.txdata.len(), 3, "coinbase + 2 extra txs for odd-tail merkle test");
+		let mut tampered_block1 = block1.clone();
+		tampered_block1.txdata.pop();
+		let tampered_hex1 = elements::encode::serialize_hex(&tampered_block1);
+
+		let mut mutated_block1 = block1.clone();
+		mutated_block1.txdata.push(block1.txdata[2].clone());
+		assert_eq!(mutated_block1.block_hash(), *hash1);
+		let mutated_hex1 = elements::encode::serialize_hex(&mutated_block1);
+
+		let hdr1_hex = hex(&elements::encode::serialize(&block1.header));
+		let block2: Block = elements::encode::deserialize(&unhex(hex2).unwrap()).unwrap();
+		let hdr2_hex = hex(&elements::encode::serialize(&block2.header));
+		let tx0_hex = hex(&elements::encode::serialize(&tx0));
+		let tx1_hex = hex(&elements::encode::serialize(&tx1));
+
+		#[derive(Clone)]
+		struct FakeReplies {
+			block1: Value,
+			header1: Value,
+			header1_verbose_hash: Option<Value>,
+			tx0: Value,
+			hash_at_1: Value,
+		}
+		let replies = Arc::new(Mutex::new(FakeReplies {
+			block1: json!(hex1),
+			header1: json!(hdr1_hex),
+			header1_verbose_hash: Some(json!(hash1.to_string())),
+			tx0: json!(tx0_hex),
+			hash_at_1: json!(hash1.to_string()),
+		}));
+		let r_srv = replies.clone();
+		let (h0_s, h1_s, h2_s) = (hash0.to_string(), hash1.to_string(), hash2.to_string());
+		let (h0_srv, h1_srv, h2_srv) = (h0_s.clone(), h1_s.clone(), h2_s.clone());
+		let (hex0_s, hex2_s, hdr2_srv) = (hex0.clone(), hex2.clone(), hdr2_hex.clone());
+		let tx0_id = tx0.txid().to_string();
+		let tx0_id_srv = tx0_id.clone();
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let r = r_srv.lock().unwrap().clone();
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "elementsregtest", "blocks": 2, "headers": 2,
+					"bestblockhash": h2_srv, "mediantime": 1_800_000_000u64, "initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				"getblockhash" => match call["params"][0].as_u64() {
+					Some(0) => json!(h0_srv),
+					Some(1) => r.hash_at_1,
+					Some(2) => json!(h2_srv),
+					_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
+				},
+				"getblock" => {
+					let q = call["params"][0].as_str().unwrap_or("");
+					if q == h0_srv { json!(hex0_s) }
+					else if q == h1_srv { r.block1 }
+					else if q == h2_srv { json!(hex2_s) }
+					else { return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}}) }
+				},
+				"getblockheader" => {
+					let q = call["params"][0].as_str().unwrap_or("");
+					if call["params"][1] == json!(false) {
+						if q == h1_srv { r.header1 } else { json!(hdr2_srv) }
+					} else {
+						let mut v = json!({"confirmations": 1, "height": 1, "mediantime": 1_800_000_000u64, "poscertified": true});
+						if q == h1_srv {
+							if let Some(h) = r.header1_verbose_hash {
+								v["hash"] = h;
+							}
+						} else {
+							v["hash"] = json!(q);
+						}
+						v
+					}
+				},
+				"getrawtransaction" => {
+					if call["params"][0].as_str() == Some(tx0_id_srv.as_str()) {
+						r.tx0
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such transaction"}});
+					}
+				},
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+
+		let block_key = ChainSource::read_key("getblock", &[json!(h1_s), json!(0)]);
+		let header_key = ChainSource::read_key("getblockheader", &[json!(h1_s), json!(false)]);
+		let tx_key = ChainSource::read_key("getrawtransaction", &[json!(tx0_id)]);
+
+		// 1. Every invalid block response is refused and leaves Memo::named and Memo::seen clean.
+		let bad_blocks: Vec<(&str, Value)> = vec![
+			("wrong block hash", json!(hex2)),
+			("tampered tx body", json!(tampered_hex1)),
+			("cve-2012-2459 duplicated tail", json!(mutated_hex1)),
+			("non-string json", json!(12345)),
+			("invalid hex", json!("zzzz")),
+			("corrupt block bytes", json!("deadbeef")),
+		];
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		for (label, bad) in bad_blocks {
+			replies.lock().unwrap().block1 = bad;
+			assert!(c.raw_block(hash1).is_err(), "{label}: raw_block must refuse");
+			assert!(!c.memo.lock().unwrap().named.contains_key(&block_key), "{label}: must not poison named");
+			assert!(!c.memo.lock().unwrap().seen.contains_key(hash1), "{label}: must not poison seen");
+		}
+		// Prefetched batch with forged block must not poison named or leave stale prefetched entries.
+		replies.lock().unwrap().block1 = json!(mutated_hex1);
+		c.read_ahead(vec![
+			("getblock".into(), vec![json!(h0_s), json!(0)]),
+			("getblock".into(), vec![json!(h1_s), json!(0)]),
+		]);
+		assert!(!c.memo.lock().unwrap().named.contains_key(&block_key), "read_ahead must not insert unverified block into named");
+		assert!(c.seen_range(0, 2).is_err(), "seen_range over forged prefetched block must fail");
+		assert!(!c.memo.lock().unwrap().named.contains_key(&block_key), "named must stay clean after failed seen_range");
+		assert!(c.memo.lock().unwrap().prefetched.is_empty(), "unverified prefetched batch must be cleared on failure");
+		assert!(!c.memo.lock().unwrap().seen.contains_key(hash1), "forged block must not enter seen");
+
+		// Genuine retry succeeds and caches cleanly.
+		replies.lock().unwrap().block1 = json!(hex1);
+		assert_eq!(c.raw_block(hash1).unwrap().block_hash(), *hash1);
+		assert!(c.memo.lock().unwrap().named.contains_key(&block_key), "genuine block is cached in named");
+		let seen = c.seen_range(0, 2).unwrap();
+		assert_eq!(seen.len(), 3);
+		assert_eq!(seen[1].1, *hash1);
+
+		// 2. Wrong header hash, non-string JSON, invalid hex, and corrupt header bytes are refused without poisoning named.
+		let bad_headers: Vec<(&str, Value)> = vec![
+			("wrong header hash", json!(hdr2_hex)),
+			("non-string json", Value::Null),
+			("invalid hex", json!("not-hex")),
+			("corrupt header bytes", json!("00112233")),
+		];
+		for (label, bad) in bad_headers {
+			replies.lock().unwrap().header1 = bad;
+			assert!(c.header(hash1).is_err(), "{label}: header() must refuse");
+			assert!(!c.memo.lock().unwrap().named.contains_key(&header_key), "{label}: must not poison named");
+		}
+		replies.lock().unwrap().header1 = json!(hdr1_hex);
+		assert!(c.header(hash1).is_ok(), "genuine header retry must succeed");
+		assert!(c.memo.lock().unwrap().named.contains_key(&header_key), "genuine header is cached in named");
+
+		// 3. Wrong txid, non-string JSON, invalid hex, and corrupt tx bytes are refused without poisoning named.
+		let bad_txs: Vec<(&str, Value)> = vec![
+			("wrong txid", json!(tx1_hex)),
+			("non-string json", json!({"hex": tx0_hex})),
+			("invalid hex", json!("gggg")),
+			("corrupt tx bytes", json!("deadbeef")),
+		];
+		for (label, bad) in bad_txs {
+			replies.lock().unwrap().tx0 = bad;
+			assert!(c.transaction(&tx0.txid()).is_err(), "{label}: transaction() must refuse");
+			assert!(!c.memo.lock().unwrap().named.contains_key(&tx_key), "{label}: must not poison named");
+		}
+		replies.lock().unwrap().tx0 = json!(tx0_hex);
+		assert_eq!(c.transaction(&tx0.txid()).unwrap().unwrap().txid(), tx0.txid());
+		assert!(c.memo.lock().unwrap().named.contains_key(&tx_key), "genuine tx is cached in named");
+
+		// 4. see_blocks, block_at, and each_block_to reject a genuine block whose
+		//    header.height disagrees with the requested height, evict the bad
+		//    getblockhash answer from Memo::view (and the raw block from Memo::named
+		//    in see_blocks), and recover in the same view without drop_view().
+		let c2 = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		let block0_key = ChainSource::read_key("getblock", &[json!(h0_s), json!(0)]);
+		replies.lock().unwrap().hash_at_1 = json!(h0_s);
+		assert!(c2.seen_range(1, 2).is_err(), "block at header.height=0 served for height=1 must be refused");
+		assert!(!c2.memo.lock().unwrap().seen.contains_key(hash0), "mismatched height block must not enter seen");
+		assert!(!c2.memo.lock().unwrap().named.contains_key(&block0_key), "mismatched height block must not linger in named");
+		replies.lock().unwrap().hash_at_1 = json!(h1_s);
+		assert_eq!(c2.seen_range(1, 2).unwrap().len(), 2, "same-view retry after height mismatch succeeds without drop_view");
+
+		let c3 = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		replies.lock().unwrap().hash_at_1 = json!(h0_s);
+		assert!(c3.block_at(1).is_err(), "block_at must reject mismatched header.height");
+		assert!(c3.each_block_to(1, 2, |_, _| Ok(false)).is_err(), "each_block_to must reject mismatched header.height");
+		// Malformed getblockhash JSON / invalid hash string is also evicted and recovers in the same view.
+		for bad_bh in [json!(12345), json!("not-a-block-hash")] {
+			replies.lock().unwrap().hash_at_1 = bad_bh;
+			assert!(c3.block_hash(1).is_err(), "malformed getblockhash must fail");
+		}
+		// Syntactically valid bogus hash whose getblock returns -5 is also evicted and recovers in the same view.
+		replies.lock().unwrap().hash_at_1 = json!("ff".repeat(32));
+		assert!(c3.block_at(1).is_err(), "bogus getblockhash followed by -5 getblock must fail");
+		replies.lock().unwrap().hash_at_1 = json!(h1_s);
+		assert_eq!(c3.block_at(1).unwrap().unwrap().block_hash(), *hash1, "block_at recovers in same view");
+		let mut visited = vec![];
+		c3.each_block_to(1, 2, |h, b| { visited.push((h, b.block_hash())); Ok(false) }).unwrap();
+		assert_eq!(visited, vec![(1, *hash1), (2, *hash2)], "each_block_to recovers in same view");
+
+		// 5. Verbose header with mismatched, missing, or non-string `hash` is
+		//    refused, evicted from Memo::view, and recovers in the same view.
+		let c4 = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		for bad_vh in [Some(json!(h2_s)), None, Some(json!(42))] {
+			replies.lock().unwrap().header1_verbose_hash = bad_vh;
+			assert!(c4.header_finality(hash1).is_err(), "header_finality must reject bad verbose hash");
+			assert!(!c4.memo.lock().unwrap().certified.contains(hash1), "rejected verbose header must not enter certified");
+			assert!(c4.header_times(hash1).is_err(), "header_times must reject bad verbose hash");
+			assert!(!c4.memo.lock().unwrap().headers.contains_key(hash1), "rejected verbose header must not enter headers");
+		}
+		replies.lock().unwrap().header1_verbose_hash = Some(json!(h1_s));
+		assert_eq!(c4.header_finality(hash1).unwrap(), HeaderFinality::Legacy(Some(true)), "header_finality recovers in same view");
+		assert_eq!(c4.header_times(hash1).unwrap().0, 1_800_000_000, "header_times recovers in same view");
 	}
 }

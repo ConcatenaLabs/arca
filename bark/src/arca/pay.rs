@@ -6317,9 +6317,9 @@ pub(crate) mod tests {
 						if call["params"].get(1) == Some(&json!(false)) {
 							json!(if is_gen { &genesis_hdr_hex } else { &header_hex })
 						} else if is_gen {
-							json!({"confirmations": 2, "height": 0, "mediantime": 1_799_999_000u64, "poscertified": true})
+							json!({"hash": genesis_hash_str, "confirmations": 2, "height": 0, "mediantime": 1_799_999_000u64, "poscertified": true})
 						} else {
-							json!({"confirmations": 1, "height": 1, "mediantime": 1_800_000_000u64, "poscertified": true})
+							json!({"hash": block_hash, "confirmations": 1, "height": 1, "mediantime": 1_800_000_000u64, "poscertified": true})
 						}
 					},
 					"getblockhash" => {

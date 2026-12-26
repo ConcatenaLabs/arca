@@ -481,18 +481,24 @@ impl ChainSource {
 	}
 
 	pub async fn block(&self, hash: BlockHash) -> anyhow::Result<Option<Block>> {
-		match self.inner() {
+		let block = match self.inner() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				match rpc.get_block(&hash).await {
-					Ok(block) => Ok(Some(block)),
-					Err(e) if is_not_found(&e) => Ok(None),
-					Err(e) => Err(e.into()),
+					Ok(block) => Some(block),
+					Err(e) if is_not_found(&e) => None,
+					Err(e) => return Err(e.into()),
 				}
 			},
 			ChainSourceClient::Esplora(client) => {
-				Ok(client.get_block_by_hash(&hash).await?)
+				client.get_block_by_hash(&hash).await?
 			},
+		};
+		if let Some(block) = block {
+			verify_bitcoin_block(&block, hash, self.network, None)?;
+			Ok(Some(block))
+		} else {
+			Ok(None)
 		}
 	}
 
@@ -587,6 +593,7 @@ impl ChainSource {
 				// scan loop runs inside `spawn_blocking` with the sync companion.
 				let sync_client = sync.clone();
 				let cp_for_blocking = cp.clone();
+				let network = self.network;
 				res = tokio::task::spawn_blocking(move || -> anyhow::Result<TxsSpendingInputsResult> {
 					let mut res = res;
 					let mut emitter = bdk_bitcoind_rpc::Emitter::new(
@@ -596,6 +603,7 @@ impl ChainSource {
 						bdk_bitcoind_rpc::NO_EXPECTED_MEMPOOL_TXS,
 					);
 					while let Some(em) = emitter.next_block()? {
+						verify_bitcoin_block(&em.block, em.checkpoint.hash(), network, Some(em.block_height()))?;
 						if em.block_height() % 1000 == 0 {
 							info!("Scanned for spent outpoints until block height {}", em.block_height());
 						}
@@ -724,18 +732,27 @@ impl ChainSource {
 	}
 
 	pub async fn get_tx(&self, txid: &Txid) -> anyhow::Result<Option<Transaction>> {
-		match self.inner() {
+		let tx = match self.inner() {
 			#[cfg(feature = "bitcoind-rpc")]
 			ChainSourceClient::Bitcoind { rpc, .. } => {
 				match rpc.get_raw_transaction_verbosity_zero(txid).await {
-					Ok(tx) => Ok(Some(tx.0)),
-					Err(e) if is_not_found(&e) => Ok(None),
-					Err(e) => Err(e.into()),
+					Ok(tx) => Some(tx.0),
+					Err(e) if is_not_found(&e) => None,
+					Err(e) => return Err(e.into()),
 				}
 			},
 			ChainSourceClient::Esplora(client) => {
-				Ok(client.get_tx(txid).await?)
+				client.get_tx(txid).await?
 			},
+		};
+		if let Some(tx) = tx {
+			let got = tx.compute_txid();
+			if got != *txid {
+				bail!("chain source served transaction {} for transaction {}", got, txid);
+			}
+			Ok(Some(tx))
+		} else {
+			Ok(None)
 		}
 	}
 
@@ -766,18 +783,8 @@ impl ChainSource {
 
 	#[allow(unused)]
 	pub async fn txout_value(&self, outpoint: &OutPoint) -> anyhow::Result<Amount> {
-		let tx = match self.inner() {
-			#[cfg(feature = "bitcoind-rpc")]
-			ChainSourceClient::Bitcoind { rpc, .. } => {
-				rpc.get_raw_transaction_verbosity_zero(&outpoint.txid).await
-					.with_context(|| format!("tx {} unknown", outpoint.txid))?
-					.0
-			},
-			ChainSourceClient::Esplora(client) => {
-				client.get_tx(&outpoint.txid).await?
-					.with_context(|| format!("tx {} unknown", outpoint.txid))?
-			},
-		};
+		let tx = self.get_tx(&outpoint.txid).await?
+			.with_context(|| format!("tx {} unknown", outpoint.txid))?;
 		Ok(tx.output.get(outpoint.vout as usize).context("outpoint vout out of range")?.value)
 	}
 
@@ -852,6 +859,116 @@ impl TipSource for ChainSource {
 		self.record_observed_tip(block_ref).await;
 		Ok(block_ref)
 	}
+}
+
+/// Computes a Bitcoin block's merkle root, returning `None` for an empty block
+/// or a mutated merkle tree with duplicate adjacent hashes at any level
+/// (CVE-2012-2459).
+fn bitcoin_merkle_root(block: &Block) -> Option<bitcoin::TxMerkleNode> {
+	use bitcoin::hashes::{sha256d, Hash};
+	let mut level: Vec<[u8; 32]> = block.txdata.iter()
+		.map(|t| t.compute_txid().to_byte_array())
+		.collect();
+	if level.is_empty() {
+		return None;
+	}
+	while level.len() > 1 {
+		if level.chunks_exact(2).any(|p| p[0] == p[1]) {
+			return None;
+		}
+		if level.len() % 2 == 1 {
+			level.push(*level.last().expect("one at least"));
+		}
+		level = level.chunks(2).map(|p| {
+			let mut buf = [0u8; 64];
+			buf[..32].copy_from_slice(&p[0]);
+			buf[32..].copy_from_slice(&p[1]);
+			sha256d::Hash::hash(&buf).to_byte_array()
+		}).collect();
+	}
+	Some(bitcoin::TxMerkleNode::from_byte_array(level[0]))
+}
+
+fn has_bitcoin_witness_commitment(block: &Block) -> bool {
+	const MAGIC: [u8; 6] = [0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+	block.txdata.first().is_some_and(|cb| {
+		cb.is_coinbase() && cb.output.iter().any(|o| {
+			let b = o.script_pubkey.as_bytes();
+			b.len() >= 38 && b[..6] == MAGIC
+		})
+	})
+}
+
+/// SegWit (BIP141) activation height for `network`.
+///
+/// Bitcoin Core 0.13.1+ miners wrote coinbase witness commitments before
+/// activation without adding a coinbase witness nonce, so the stripped-witness
+/// check applies only once SegWit is active.
+fn segwit_activation_height(network: Network) -> u64 {
+	match network {
+		Network::Bitcoin => 481_824,
+		Network::Testnet => 834_624,
+		_ => 1,
+	}
+}
+
+/// Whether SegWit (BIP141) is active for `block` on `network`.
+///
+/// Regtest, Signet, and Testnet4 activate SegWit from block 1 (every
+/// non-genesis block), so height 1..=16 blocks with `OP_1`..`OP_16` coinbase
+/// encodings are handled without relying on `bip34_block_height()`. On
+/// Mainnet and Testnet3, BIP34 activated well before SegWit (227,931 / 21,111
+/// vs 481,824 / 834,624), so every post-SegWit block carries a multi-byte
+/// BIP34 height push; if either an explicit `height` or the coinbase's BIP34
+/// height is at or above activation, post-activation rules apply.
+fn segwit_active_for(block: &Block, network: Network, height: Option<BlockHeight>) -> bool {
+	let activation = segwit_activation_height(network);
+	if activation <= 1 {
+		return match height {
+			Some(h) => u64::from(h) >= activation,
+			None => block.block_hash() != genesis_block(network).block_hash(),
+		};
+	}
+	let bip34 = block.bip34_block_height().ok();
+	match (height.map(u64::from), bip34) {
+		(Some(h), Some(b)) => h.max(b) >= activation,
+		(Some(h), None) => h >= activation,
+		(None, Some(b)) => b >= activation,
+		(None, None) => false,
+	}
+}
+
+/// Checks that `block` hashes to `expected`, its transactions match its
+/// header's merkle root (rejecting CVE-2012-2459 mutations), and its SegWit
+/// witness commitment matches (rejecting any witness data before SegWit
+/// activation and rejecting stripped witnesses once SegWit is active).
+pub(crate) fn verify_bitcoin_block(
+	block: &Block,
+	expected: BlockHash,
+	network: Network,
+	height: Option<BlockHeight>,
+) -> anyhow::Result<()> {
+	let got = block.block_hash();
+	if got != expected {
+		bail!("chain source served block {} for block {}", got, expected);
+	}
+	if bitcoin_merkle_root(block) != Some(block.header.merkle_root) {
+		bail!("chain source served block {} with transactions its header does not commit to", expected);
+	}
+	let has_input_witness = block.txdata.iter().any(|tx| tx.input.iter().any(|i| !i.witness.is_empty()));
+	if !segwit_active_for(block, network, height) {
+		if has_input_witness {
+			bail!("chain source served pre-SegWit block {} with unexpected witness data", expected);
+		}
+		return Ok(());
+	}
+	if has_bitcoin_witness_commitment(block) && block.txdata[0].input[0].witness.is_empty() {
+		bail!("chain source served block {} with stripped coinbase witness", expected);
+	}
+	if !block.check_witness_commitment() {
+		bail!("chain source served block {} with invalid witness commitment", expected);
+	}
+	Ok(())
 }
 
 // ----- bitcoind-rpc feature-gated helpers ---------------------------------
@@ -1128,5 +1245,265 @@ mod test {
 			(child, None),
 		].into_iter(), &order);
 		assert!(matches!(res, BroadcastError::Other(ref s) if s.contains("package-mempool-limits")));
+	}
+
+	#[tokio::test]
+	async fn esplora_block_and_tx_verify_hashes_and_merkle_root() {
+		use std::io::{BufRead, BufReader, Write};
+		use std::sync::{Arc, Mutex};
+		use bitcoin::block::{Header, Version};
+		use bitcoin::hashes::Hash;
+		use bitcoin::{CompactTarget, ScriptBuf, Sequence, TxIn, TxOut, Witness};
+
+		let mk_tx = |tag: u8| Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint::null(),
+				script_sig: ScriptBuf::from_bytes(vec![0x01, tag]),
+				sequence: Sequence::MAX,
+				witness: Witness::new(),
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(1_000),
+				script_pubkey: ScriptBuf::new(),
+			}],
+		};
+		let tx0 = mk_tx(1);
+		let tx1 = mk_tx(2);
+		let tx2 = mk_tx(3);
+		let mut block_a = Block {
+			header: Header {
+				version: Version::TWO,
+				prev_blockhash: BlockHash::all_zeros(),
+				merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+				time: 100,
+				bits: CompactTarget::from_consensus(0x207fffff),
+				nonce: 0,
+			},
+			txdata: vec![tx0.clone(), tx1.clone(), tx2.clone()],
+		};
+		block_a.header.merkle_root = bitcoin_merkle_root(&block_a).unwrap();
+		let hash_a = block_a.block_hash();
+
+		let mut block_b = block_a.clone();
+		block_b.header.nonce = 1;
+		let hash_b = block_b.block_hash();
+		assert_ne!(hash_a, hash_b);
+
+		let mut tampered_block = block_a.clone();
+		tampered_block.txdata.pop();
+		assert_eq!(tampered_block.block_hash(), hash_a);
+
+		let mut mutated_block = block_a.clone();
+		mutated_block.txdata.push(tx2.clone());
+		assert_eq!(mutated_block.block_hash(), hash_a);
+
+		let genesis_hash = genesis_block(Network::Regtest).block_hash().to_string();
+		let raw_block_body: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(bitcoin::consensus::serialize(&block_a)));
+		let raw_tx_body: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(bitcoin::consensus::serialize(&tx0)));
+		let rb_srv = raw_block_body.clone();
+		let rt_srv = raw_tx_body.clone();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { break };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut request_line = String::new();
+				if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+					continue;
+				}
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+				}
+				let path = request_line.split_whitespace().nth(1).unwrap_or("");
+				let body: Vec<u8> = if path == "/block-height/0" {
+					genesis_hash.as_bytes().to_vec()
+				} else if path.ends_with("/raw") && path.starts_with("/block/") {
+					rb_srv.lock().unwrap().clone()
+				} else if path.ends_with("/raw") && path.starts_with("/tx/") {
+					rt_srv.lock().unwrap().clone()
+				} else {
+					let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+					continue;
+				};
+				let header = format!(
+					"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+					body.len(),
+				);
+				let _ = stream.write_all(header.as_bytes());
+				let _ = stream.write_all(&body);
+			}
+		});
+
+		let source = ChainSource::new(
+			ChainSourceSpec::Esplora { url },
+			Network::Regtest,
+			None,
+			#[cfg(feature = "socks5-proxy")]
+			None,
+		).await.unwrap();
+
+		// Valid block and transaction are accepted.
+		assert_eq!(source.block(hash_a).await.unwrap().unwrap().block_hash(), hash_a);
+		assert_eq!(source.get_tx(&tx0.compute_txid()).await.unwrap().unwrap().compute_txid(), tx0.compute_txid());
+
+		// Wrong block hash is refused.
+		*raw_block_body.lock().unwrap() = bitcoin::consensus::serialize(&block_b);
+		assert!(source.block(hash_a).await.is_err());
+
+		// Tampered tx body under matching header is refused.
+		*raw_block_body.lock().unwrap() = bitcoin::consensus::serialize(&tampered_block);
+		assert!(source.block(hash_a).await.is_err());
+
+		// CVE-2012-2459 duplicated-tail block under matching header is refused.
+		*raw_block_body.lock().unwrap() = bitcoin::consensus::serialize(&mutated_block);
+		assert!(source.block(hash_a).await.is_err());
+
+		// Retry with genuine block succeeds.
+		*raw_block_body.lock().unwrap() = bitcoin::consensus::serialize(&block_a);
+		assert_eq!(source.block(hash_a).await.unwrap().unwrap().block_hash(), hash_a);
+
+		// Wrong txid is refused, then genuine tx succeeds.
+		*raw_tx_body.lock().unwrap() = bitcoin::consensus::serialize(&tx1);
+		assert!(source.get_tx(&tx0.compute_txid()).await.is_err());
+		*raw_tx_body.lock().unwrap() = bitcoin::consensus::serialize(&tx0);
+		assert_eq!(source.get_tx(&tx0.compute_txid()).await.unwrap().unwrap().compute_txid(), tx0.compute_txid());
+	}
+
+	#[test]
+	fn verify_bitcoin_block_accepts_genesis_and_segwit_and_rejects_stripped_witnesses() {
+		use bitcoin::block::{Header, Version};
+		use bitcoin::hashes::Hash;
+		use bitcoin::{CompactTarget, ScriptBuf, Sequence, TxIn, TxOut, Witness};
+
+		// Known-good genesis blocks across mainnet, testnet, and regtest.
+		for (net, expected_hash) in [
+			(Network::Bitcoin, "000000000019d6689c085ae165831e934ff763ae46a2a6c172b3f1b60a8ce26f"),
+			(Network::Testnet, "000000000933ea01ad0ee984209779baaec3ced90fa3f408719526f8d77f4943"),
+			(Network::Regtest, "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206"),
+		] {
+			let g = genesis_block(net);
+			assert_eq!(g.block_hash().to_string(), expected_hash);
+			verify_bitcoin_block(&g, g.block_hash(), net, Some(0)).unwrap();
+			verify_bitcoin_block(&g, g.block_hash(), net, None).unwrap();
+		}
+
+		let make_segwit_block = |height: i64, extra_txs: Vec<Transaction>| -> Block {
+			let nonce = [0u8; 32];
+			let mut cb_wit = Witness::new();
+			cb_wit.push(nonce);
+			let script_sig = bitcoin::script::Builder::new().push_int(height).into_script();
+			let mut coinbase = Transaction {
+				version: bitcoin::transaction::Version::TWO,
+				lock_time: bitcoin::absolute::LockTime::ZERO,
+				input: vec![TxIn {
+					previous_output: OutPoint::null(),
+					script_sig,
+					sequence: Sequence::MAX,
+					witness: cb_wit,
+				}],
+				output: vec![TxOut {
+					value: Amount::from_sat(50_0000_0000),
+					script_pubkey: ScriptBuf::new(),
+				}],
+			};
+			let mut txdata = vec![coinbase.clone()];
+			txdata.extend(extra_txs);
+			let mut block = Block {
+				header: Header {
+					version: Version::TWO,
+					prev_blockhash: BlockHash::all_zeros(),
+					merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+					time: 1_700_000_000,
+					bits: CompactTarget::from_consensus(0x207fffff),
+					nonce: 0,
+				},
+				txdata,
+			};
+			let wroot = block.witness_root().unwrap();
+			let commit = Block::compute_witness_commitment(&wroot, &nonce);
+			let mut spk = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+			spk.extend_from_slice(commit.as_byte_array());
+			coinbase.output.push(TxOut {
+				value: Amount::ZERO,
+				script_pubkey: ScriptBuf::from_bytes(spk),
+			});
+			block.txdata[0] = coinbase;
+			block.header.merkle_root = block.compute_merkle_root().unwrap();
+			block
+		};
+
+		// Coinbase-only SegWit block with witness commitment passes.
+		let cb_only = make_segwit_block(1, vec![]);
+		verify_bitcoin_block(&cb_only, cb_only.block_hash(), Network::Regtest, Some(1)).unwrap();
+
+		// SegWit block containing a witness transaction passes.
+		let mut spend_wit = Witness::new();
+		spend_wit.push([0xaa, 0xbb, 0xcc]);
+		let spend = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([7; 32]), 0),
+				script_sig: ScriptBuf::new(),
+				sequence: Sequence::MAX,
+				witness: spend_wit,
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(900),
+				script_pubkey: ScriptBuf::new(),
+			}],
+		};
+		let segwit_block = make_segwit_block(481_824, vec![spend]);
+		let hash = segwit_block.block_hash();
+		verify_bitcoin_block(&segwit_block, hash, Network::Bitcoin, Some(481_824)).unwrap();
+		verify_bitcoin_block(&segwit_block, hash, Network::Bitcoin, None).unwrap();
+
+		// Stripping ALL witnesses on a post-activation block must be refused both
+		// with explicit height and via BIP34 height detection.
+		let mut stripped_all = segwit_block.clone();
+		for tx in &mut stripped_all.txdata {
+			for input in &mut tx.input {
+				input.witness.clear();
+			}
+		}
+		assert_eq!(stripped_all.block_hash(), hash);
+		assert!(verify_bitcoin_block(&stripped_all, hash, Network::Bitcoin, Some(481_824)).is_err());
+		assert!(verify_bitcoin_block(&stripped_all, hash, Network::Bitcoin, None).is_err());
+
+		// Pre-activation mainnet/testnet3 block with a coinbase commitment output
+		// and empty coinbase witness (mined by Bitcoin Core 0.13.1+ pre-SegWit)
+		// must be accepted, while a pre-activation block carrying witness data
+		// must be refused even if its witness commitment is mathematically valid.
+		for (net, pre_h) in [(Network::Bitcoin, 480_000u32), (Network::Testnet, 834_623u32)] {
+			let pre_with_wit = make_segwit_block(pre_h as i64, vec![]);
+			let pre_wit_hash = pre_with_wit.block_hash();
+			assert!(verify_bitcoin_block(&pre_with_wit, pre_wit_hash, net, Some(pre_h)).is_err());
+			assert!(verify_bitcoin_block(&pre_with_wit, pre_wit_hash, net, None).is_err());
+
+			let mut pre_block = pre_with_wit;
+			pre_block.txdata[0].input[0].witness.clear();
+			let pre_hash = pre_block.block_hash();
+			verify_bitcoin_block(&pre_block, pre_hash, net, Some(pre_h)).unwrap();
+			verify_bitcoin_block(&pre_block, pre_hash, net, None).unwrap();
+		}
+
+		// Stripped regtest block at height 1 (OP_1 coinbase height) fetched by
+		// hash alone (`height: None`) must still be refused.
+		let mut stripped_regtest_1 = cb_only.clone();
+		stripped_regtest_1.txdata[0].input[0].witness.clear();
+		assert!(verify_bitcoin_block(&stripped_regtest_1, stripped_regtest_1.block_hash(), Network::Regtest, None).is_err());
+
+		// Altering a witness item must be refused.
+		let mut altered = segwit_block.clone();
+		altered.txdata[1].input[0].witness = Witness::from_slice(&[[0xaa, 0xbb, 0xcd]]);
+		assert_eq!(altered.block_hash(), hash);
+		assert!(verify_bitcoin_block(&altered, hash, Network::Bitcoin, Some(481_824)).is_err());
 	}
 }

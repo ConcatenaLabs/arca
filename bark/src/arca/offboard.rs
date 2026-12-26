@@ -1691,7 +1691,7 @@ mod test {
 		} else {
 			final_txs.clone()
 		};
-		let block1 = Block {
+		let mut block1 = Block {
 			header: BlockHeader {
 				version: 0x20000000, prev_blockhash: genesis_hash, merkle_root: make_merkle(&block1_txs),
 				time: TEST_NOW, height: 1, ext: Default::default(),
@@ -1700,6 +1700,7 @@ mod test {
 			},
 			txdata: block1_txs,
 		};
+		super::super::chain::commit_block_witnesses(&mut block1);
 		let block1_hash = block1.header.block_hash().to_string();
 		let block1_hex = hex(&elements::encode::serialize(&block1));
 		let block1_hdr_hex = hex(&elements::encode::serialize(&block1.header));
@@ -1780,9 +1781,9 @@ mod test {
 						if call["params"].get(1) == Some(&json!(false)) {
 							json!(if is_gen { &genesis_hdr_hex } else { &block1_hdr_hex })
 						} else if is_gen {
-							json!({"confirmations": 2, "height": 0, "mediantime": (TEST_NOW - 1_000) as u64, "poscertified": true})
+							json!({"hash": genesis_hash_str, "confirmations": 2, "height": 0, "mediantime": (TEST_NOW - 1_000) as u64, "poscertified": true})
 						} else {
-							json!({"confirmations": 1, "height": 1, "mediantime": TEST_NOW as u64, "poscertified": true,
+							json!({"hash": block1_hash, "confirmations": 1, "height": 1, "mediantime": TEST_NOW as u64, "poscertified": true,
 								"previousblockhash": genesis_hash_str})
 						}
 					},
