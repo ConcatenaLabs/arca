@@ -1645,7 +1645,7 @@ mod test {
 	}
 
 	fn genesis_block() -> Block {
-		let genesis_tx = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_tx = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![TxIn::default()], output: vec![] };
 		Block {
 			header: BlockHeader {
 				version: 0x20000000, prev_blockhash: BlockHash::all_zeros(),
@@ -1687,7 +1687,7 @@ mod test {
 		let genesis_hdr_hex = hex(&elements::encode::serialize(&genesis.header));
 
 		let block1_txs = if final_txs.is_empty() {
-			vec![Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![] }]
+			vec![Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![TxIn::default()], output: vec![] }]
 		} else {
 			final_txs.clone()
 		};
@@ -2100,7 +2100,7 @@ mod test {
 		};
 		let tx = Transaction {
 			version: 2, lock_time: LockTime::ZERO,
-			input: vec![TxIn::default()],
+			input: vec![TxIn { previous_output: OutPoint::new(Txid::from_byte_array([nonce_byte.max(1); 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let leaf_id = board.leaf_id().to_string();

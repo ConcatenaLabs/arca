@@ -1563,6 +1563,15 @@ impl ChainSource {
 		})
 	}
 
+	/// Evicts a view- or pool-cached RPC entry so a same-view retry re-queries
+	/// the node after a rejected response.
+	fn evict_view_call(&self, method: &str, params: &[Value]) {
+		let k = Self::read_key(method, params);
+		let mut m = self.memo.lock().expect("the chain memo");
+		m.view.remove(&k);
+		m.pool.remove(&k);
+	}
+
 	/// Verbose `getblockheader` for `hash`, refusing any response whose `hash`
 	/// field is missing, non-string, or unequal to `hash` and evicting the
 	/// bad entry from [`Memo::view`] so a same-view retry recovers cleanly.
@@ -1570,13 +1579,27 @@ impl ChainSource {
 		let params = [json!(hash.to_string()), json!(true)];
 		let v: Value = self.call("getblockheader", &params)?;
 		if v["hash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) != Some(*hash) {
-			self.memo.lock().expect("the chain memo").view.remove(&Self::read_key("getblockheader", &params));
+			self.evict_view_call("getblockheader", &params);
 			return Err(RpcError::Decode {
 				what: "block header",
 				error: format!("the node served verbose header {:?} for block {}", v["hash"], hash),
 			});
 		}
 		Ok(v)
+	}
+
+	/// The raw header of `hash`, refused unless its serialised bytes hash to
+	/// `hash` ([`Self::read_verified`]).
+	fn raw_header(&self, hash: &BlockHash) -> Result<BlockHeader, Error> {
+		let params = [json!(hash.to_string()), json!(false)];
+		self.read_verified("getblockheader", &params, |v| {
+			let hex = v.as_str().ok_or_else(|| RpcError::Json(format!("expected hex string for block header {}", hash)))?;
+			let raw: BlockHeader = decode("block header", hex)?;
+			if raw.block_hash() != *hash {
+				return Err(RpcError::Decode { what: "block header", error: format!("the node served block header {} for block {}", raw.block_hash(), hash) });
+			}
+			Ok(raw)
+		}).map_err(node)
 	}
 
 	fn info(&self) -> Result<BlockchainInfo, RpcError> {
@@ -1691,16 +1714,15 @@ impl ChainSource {
 		let mut cur = *hash;
 		let mut last_height: Option<u64> = None;
 		for _ in 0..max_steps {
-			let v: Value = match self.call("getblockheader", &[json!(cur.to_string()), json!(true)]) {
+			let v: Value = match self.verbose_header(&cur) {
 				Ok(v) => v,
 				Err(RpcError::Rpc { code, message }) if busy(code, &message) => return Err(node(RpcError::Rpc { code, message })),
 				Err(e) if not_found(&e) => return Ok(None),
+				Err(RpcError::Decode { what: "block header", .. }) => return Ok(None),
 				Err(e) => return Err(node(e)),
 			};
-			if v["hash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) != Some(cur) {
-				return Ok(None);
-			}
 			let Some(height) = v["height"].as_u64() else {
+				self.evict_view_call("getblockheader", &[json!(cur.to_string()), json!(true)]);
 				return Ok(None);
 			};
 			if max_height.is_some_and(|max| height > max) {
@@ -1721,6 +1743,7 @@ impl ChainSource {
 			}
 			last_height = Some(height);
 			let Some(parent) = v["previousblockhash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) else {
+				self.evict_view_call("getblockheader", &[json!(cur.to_string()), json!(true)]);
 				return Ok(None);
 			};
 			cur = parent;
@@ -1772,19 +1795,54 @@ impl ChainSource {
 
 	/// The active-chain block holding `txid`, and its height.
 	pub(crate) fn tx_block(&self, txid: &Txid) -> Result<Option<(BlockHash, u64)>, Error> {
-		let v: Value = match self.call("getrawtransaction", &[json!(txid.to_string()), json!(true)]) {
+		let params = [json!(txid.to_string()), json!(true)];
+		let v: Value = match self.call("getrawtransaction", &params) {
 			Ok(v) => v,
 			Err(e) if not_found(&e) => return Ok(None),
 			Err(e) => return Err(node(e)),
 		};
-		let Some(hash) = v["blockhash"].as_str() else { return Ok(None) };
-		let hash = BlockHash::from_str(hash).map_err(|e| Error::Node(e.to_string()))?;
+		if v["txid"].as_str().and_then(|s| Txid::from_str(s).ok()) != Some(*txid) {
+			self.evict_view_call("getrawtransaction", &params);
+			return Err(Error::Node(format!(
+				"the node served verbose transaction {:?} for transaction {}", v["txid"], txid,
+			)));
+		}
+		if !v["hex"].is_null() {
+			let Some(tx_hex) = v["hex"].as_str() else {
+				self.evict_view_call("getrawtransaction", &params);
+				return Err(Error::Node(format!("the node served non-string hex for transaction {}", txid)));
+			};
+			let tx: Transaction = decode("transaction", tx_hex).map_err(|e| {
+				self.evict_view_call("getrawtransaction", &params);
+				node(e)
+			})?;
+			if tx.txid() != *txid {
+				self.evict_view_call("getrawtransaction", &params);
+				return Err(Error::Node(format!(
+					"the node served transaction {} inside verbose response for transaction {}",
+					tx.txid(), txid,
+				)));
+			}
+		}
+		if v["blockhash"].is_null() {
+			return Ok(None);
+		}
+		let Some(hash) = v["blockhash"].as_str().and_then(|s| BlockHash::from_str(s).ok()) else {
+			self.evict_view_call("getrawtransaction", &params);
+			return Err(Error::Node(format!(
+				"the node served invalid blockhash {:?} for transaction {}", v["blockhash"], txid,
+			)));
+		};
 		let h = self.verbose_header(&hash).map_err(node)?;
 		// A block the node holds off its active chain reports -1.
 		if h["confirmations"].as_i64().unwrap_or(-1) < 1 {
 			return Ok(None);
 		}
-		Ok(Some((hash, h["height"].as_u64().unwrap_or(0))))
+		let Some(height) = h["height"].as_u64() else {
+			self.evict_view_call("getblockheader", &[json!(hash.to_string()), json!(true)]);
+			return Err(Error::Node(format!("the verbose header of block {} names no height", hash)));
+		};
+		Ok(Some((hash, height)))
 	}
 
 	fn header_finality(&self, hash: &BlockHash) -> Result<HeaderFinality, Error> {
@@ -1862,16 +1920,9 @@ impl ChainSource {
 		Ok(None)
 	}
 
+	#[cfg(test)]
 	fn header(&self, hash: &BlockHash) -> Result<(u64, HeaderFinality), Error> {
-		let params = [json!(hash.to_string()), json!(false)];
-		let raw = self.read_verified("getblockheader", &params, |v| {
-			let hex = v.as_str().ok_or_else(|| RpcError::Json(format!("expected hex string for block header {}", hash)))?;
-			let raw: BlockHeader = decode("block header", hex)?;
-			if raw.block_hash() != *hash {
-				return Err(RpcError::Decode { what: "block header", error: format!("the node served block header {} for block {}", raw.block_hash(), hash) });
-			}
-			Ok(raw)
-		}).map_err(node)?;
+		let raw = self.raw_header(hash)?;
 		Ok((raw.bitcoin_anchor().height as u64, self.header_finality(hash)?))
 	}
 
@@ -1899,11 +1950,47 @@ impl ChainSource {
 			return Ok(Finality::NotInChain { in_mempool: self.in_mempool(txid)? });
 		};
 		let tip = self.tip()?;
-		let (anchor, proof) = self.header(&block)?;
+		let raw = self.raw_header(&block)?;
+		if u64::from(raw.height) != height {
+			self.evict_view_call("getblockheader", &[json!(block.to_string()), json!(true)]);
+			return Err(Error::Node(format!(
+				"the node reported height {} for block {} whose header commits to height {}",
+				height, block, raw.height,
+			)));
+		}
+		if height == tip.height {
+			if block != tip.hash {
+				self.evict_view_call("getblockchaininfo", &[]);
+				self.evict_view_call("getblockheader", &[json!(block.to_string()), json!(true)]);
+				self.evict_view_call("getrawtransaction", &[json!(txid.to_string()), json!(true)]);
+				return Err(Error::Node(format!(
+					"the active tip at height {} ({}) disagrees with block {} for transaction {}",
+					height, tip.hash, block, txid,
+				)));
+			}
+		} else if height > tip.height || self.block_hash(height)? != Some(block) {
+			self.evict_view_call("getblockhash", &[json!(height)]);
+			self.evict_view_call("getblockheader", &[json!(block.to_string()), json!(true)]);
+			self.evict_view_call("getrawtransaction", &[json!(txid.to_string()), json!(true)]);
+			return Err(Error::Node(format!(
+				"the active chain at height {} disagrees with block {} for transaction {}",
+				height, block, txid,
+			)));
+		}
+		let anchor = raw.bitcoin_anchor().height as u64;
+		let proof = self.header_finality(&block)?;
 		if !self.certified(proof, height, tip.height)? {
 			return Ok(Finality::Unsettled { height });
 		}
-		let (tip_anchor, _) = self.header(&tip.hash)?;
+		let tip_raw = self.raw_header(&tip.hash)?;
+		if u64::from(tip_raw.height) != tip.height {
+			self.evict_view_call("getblockchaininfo", &[]);
+			return Err(Error::Node(format!(
+				"the node reported tip height {} for block {} whose header commits to height {}",
+				tip.height, tip.hash, tip_raw.height,
+			)));
+		}
+		let tip_anchor = tip_raw.bitcoin_anchor().height as u64;
 		let Some(depth) = proof.depth(tip_anchor.saturating_sub(anchor)) else {
 			return Ok(Finality::Unsettled { height });
 		};
@@ -2170,17 +2257,53 @@ impl ChainSource {
 	}
 
 	/// A block's median time and its parent's hash, by its hash, read once
-	/// ([`Memo::headers`]).
+	/// ([`Memo::headers`]), cross-checking the verbose header's `previousblockhash`,
+	/// `height`, and `time` against the hash-verified raw header before caching.
 	fn header_times(&self, hash: &BlockHash) -> Result<(u32, Option<BlockHash>), Error> {
 		if let Some(t) = self.memo.lock().expect("the chain memo").headers.get(hash) {
 			return Ok(*t);
 		}
 		let v = self.verbose_header(hash).map_err(node)?;
+		let raw = self.raw_header(hash)?;
+		let verbose_params = [json!(hash.to_string()), json!(true)];
+		if let Some(h) = v["height"].as_u64() && h != u64::from(raw.height) {
+			self.evict_view_call("getblockheader", &verbose_params);
+			return Err(Error::Node(format!(
+				"the node reported height {} for block {} whose header commits to height {}",
+				h, hash, raw.height,
+			)));
+		}
+		if let Some(t) = v["time"].as_u64() && t != u64::from(raw.time) {
+			self.evict_view_call("getblockheader", &verbose_params);
+			return Err(Error::Node(format!(
+				"the node reported time {} for block {} whose header commits to time {}",
+				t, hash, raw.time,
+			)));
+		}
 		let time = v["mediantime"].as_u64().map(|t| t.min(u32::MAX as u64) as u32)
-			.ok_or_else(|| Error::Node(format!("the header of block {} names no median time", hash)))?;
-		let parent = v["previousblockhash"].as_str().and_then(|h| BlockHash::from_str(h).ok());
-		self.memo.lock().expect("the chain memo").headers.insert(*hash, (time, parent));
-		Ok((time, parent))
+			.ok_or_else(|| {
+				self.evict_view_call("getblockheader", &verbose_params);
+				Error::Node(format!("the header of block {} names no median time", hash))
+			})?;
+		let expected_parent = (raw.height > 0).then_some(raw.prev_blockhash);
+		if !v["previousblockhash"].is_null() {
+			let Some(parent) = v["previousblockhash"].as_str().and_then(|h| BlockHash::from_str(h).ok()) else {
+				self.evict_view_call("getblockheader", &verbose_params);
+				return Err(Error::Node(format!(
+					"the header of block {} names an invalid previousblockhash {:?}",
+					hash, v["previousblockhash"],
+				)));
+			};
+			if Some(parent) != expected_parent {
+				self.evict_view_call("getblockheader", &verbose_params);
+				return Err(Error::Node(format!(
+					"the node reported previousblockhash {} for block {} whose header commits to {:?}",
+					parent, hash, expected_parent,
+				)));
+			}
+		}
+		self.memo.lock().expect("the chain memo").headers.insert(*hash, (time, expected_parent));
+		Ok((time, expected_parent))
 	}
 
 	/// Whether `outpoint` is unspent, the mempool's spends included.
@@ -3283,43 +3406,39 @@ pub(crate) fn gap_serial() -> std::sync::MutexGuard<'static, ()> {
 	test::serial()
 }
 
-/// Test helper: if `block` contains any transaction with witness data,
-/// ensures its coinbase carries a valid Elements witness commitment output
-/// and 32-byte witness nonce, and updates `block.header.merkle_root`.
+/// Test helper: ensures `block` begins with a coinbase transaction, adds a
+/// valid Elements witness commitment output and 32-byte witness nonce when any
+/// transaction carries witness data, and updates `block.header.merkle_root`.
 #[cfg(test)]
 pub(crate) fn commit_block_witnesses(block: &mut Block) {
 	use elements::hashes::{sha256d, Hash};
-	if !block.txdata.iter().any(Transaction::has_witness) {
-		return;
-	}
-	let is_cb = block.txdata.first().is_some_and(|t| {
-		t.input.len() == 1 && t.input[0].previous_output.is_null()
-	});
-	if !is_cb {
+	if !block.txdata.first().is_some_and(Transaction::is_coinbase) {
 		block.txdata.insert(0, Transaction {
 			version: 2,
 			lock_time: elements::LockTime::from_consensus(block.header.height),
 			input: vec![elements::TxIn {
 				previous_output: OutPoint::null(),
-				script_sig: Script::from(vec![0x01, 0x01]),
+				script_sig: Script::from(block.header.height.to_le_bytes().to_vec()),
 				sequence: elements::Sequence::MAX,
 				..Default::default()
 			}],
 			output: vec![],
 		});
 	}
-	block.txdata[0].input[0].witness.script_witness = vec![vec![0u8; 32]];
-	block.txdata[0].output.push(TxOut::default());
-	let wroot = sequentia_ext::witness_merkle_root(block);
-	let mut buf = [0u8; 64];
-	buf[..32].copy_from_slice(&wroot);
-	let commit = sha256d::Hash::hash(&buf).to_byte_array();
-	let mut spk = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
-	spk.extend_from_slice(&commit);
-	*block.txdata[0].output.last_mut().unwrap() = TxOut {
-		script_pubkey: Script::from(spk),
-		..Default::default()
-	};
+	if block.txdata.iter().any(Transaction::has_witness) {
+		block.txdata[0].input[0].witness.script_witness = vec![vec![0u8; 32]];
+		block.txdata[0].output.push(TxOut::default());
+		let wroot = sequentia_ext::witness_merkle_root(block);
+		let mut buf = [0u8; 64];
+		buf[..32].copy_from_slice(&wroot);
+		let commit = sha256d::Hash::hash(&buf).to_byte_array();
+		let mut spk = vec![0x6a, 0x24, 0xaa, 0x21, 0xa9, 0xed];
+		spk.extend_from_slice(&commit);
+		*block.txdata[0].output.last_mut().unwrap() = TxOut {
+			script_pubkey: Script::from(spk),
+			..Default::default()
+		};
+	}
 	block.header.merkle_root = sequentia_ext::merkle_root(block).expect("non-empty block");
 }
 
@@ -3463,7 +3582,7 @@ mod test {
 				}
 				for (i, txid) in txids.iter().enumerate() {
 					m.view.insert(ChainSource::read_key("getrawtransaction", &[json!(txid), json!(true)]),
-						Ok(json!({"blockhash": hashes[i]})));
+						Ok(json!({"txid": txid, "blockhash": hashes[i]})));
 				}
 			}
 			let valid = first["anchordepth"].as_i64().is_some_and(|d| d >= 1);
@@ -7005,8 +7124,8 @@ mod test {
 			},
 			"getrawtransaction" => {
 				let txid = Txid::from_str(call["params"][0].as_str().unwrap_or("")).ok();
-				match txid.and_then(|t| tx_blocks.get(&t)) {
-					Some((bh, _)) => json!({"blockhash": bh.to_string()}),
+				match txid.and_then(|t| tx_blocks.get(&t).map(|b| (t, b))) {
+					Some((t, (bh, _))) => json!({"txid": t.to_string(), "blockhash": bh.to_string()}),
 					None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such mempool or blockchain transaction"}}),
 				}
 			},
@@ -7817,7 +7936,7 @@ mod test {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
 			input: vec![elements::TxIn {
-				previous_output: OutPoint::null(),
+				previous_output: OutPoint::new(Txid::from_byte_array([tag; 32]), 0),
 				script_sig: Script::from(vec![0x01, tag]),
 				sequence: elements::Sequence::MAX,
 				..Default::default()
@@ -8041,5 +8160,200 @@ mod test {
 		replies.lock().unwrap().header1_verbose_hash = Some(json!(h1_s));
 		assert_eq!(c4.header_finality(hash1).unwrap(), HeaderFinality::Legacy(Some(true)), "header_finality recovers in same view");
 		assert_eq!(c4.header_times(hash1).unwrap().0, 1_800_000_000, "header_times recovers in same view");
+	}
+
+	/// Offline unit test verifying that verbose RPC responses in `tx_block`,
+	/// `finality`, `header_times`, and `fork_height_bounded` cross-check
+	/// against hash-verified headers/txids, evict bad `Memo::view` entries,
+	/// never poison `Memo::headers`, and recover cleanly in the same view.
+	#[test]
+	fn verbose_reads_reject_mismatched_metadata_without_poisoning_cache() {
+		use elements::hashes::Hash;
+		let _serial = serial();
+
+		let mk_tx = |tag: u8| Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([tag; 32]), 0),
+				script_sig: Script::from(vec![0x01, tag]),
+				sequence: elements::Sequence::MAX,
+				..Default::default()
+			}],
+			output: vec![TxOut::default()],
+		};
+		let tx0 = mk_tx(20);
+		let tx1 = mk_tx(21);
+		let tx0_id = tx0.txid();
+		let tx1_id = tx1.txid();
+		let tx0_hex = hex(&elements::encode::serialize(&tx0));
+		let tx1_hex = hex(&elements::encode::serialize(&tx1));
+
+		let mut extra = HashMap::new();
+		extra.insert(1u64, vec![tx0.clone()]);
+		let chain_blocks = make_synthetic_chain(0, 3, BlockHash::all_zeros(), 19, &extra);
+		let (_, hash0, _) = &chain_blocks[0];
+		let (_, hash1, hex1) = &chain_blocks[1];
+		let (_, hash2, hex2) = &chain_blocks[2];
+		let block1: Block = elements::encode::deserialize(&unhex(hex1).unwrap()).unwrap();
+		let block2: Block = elements::encode::deserialize(&unhex(hex2).unwrap()).unwrap();
+		let hdr1_hex = hex(&elements::encode::serialize(&block1.header));
+		let hdr2_hex = hex(&elements::encode::serialize(&block2.header));
+		let (h0_s, h1_s, h2_s) = (hash0.to_string(), hash1.to_string(), hash2.to_string());
+
+		#[derive(Clone)]
+		struct Replies {
+			tip_blocks: u64,
+			tip_hash: String,
+			hash_at_1: String,
+			tx0_verbose: Value,
+			hdr1_verbose: Value,
+			hdr2_verbose: Value,
+		}
+
+		let good_hdr1 = json!({
+			"hash": h1_s,
+			"height": 1,
+			"confirmations": 2,
+			"time": block1.header.time,
+			"mediantime": 1_800_000_000u64,
+			"previousblockhash": h0_s,
+			"poscertified": true,
+		});
+		let good_hdr2 = json!({
+			"hash": h2_s,
+			"height": 2,
+			"confirmations": 1,
+			"time": block2.header.time,
+			"mediantime": 1_800_000_060u64,
+			"previousblockhash": h1_s,
+			"poscertified": true,
+		});
+		let good_tx0 = json!({
+			"txid": tx0_id.to_string(),
+			"hex": tx0_hex,
+			"blockhash": h1_s,
+			"confirmations": 2,
+		});
+		let good = Replies {
+			tip_blocks: 2,
+			tip_hash: h2_s.clone(),
+			hash_at_1: h1_s.clone(),
+			tx0_verbose: good_tx0.clone(),
+			hdr1_verbose: good_hdr1.clone(),
+			hdr2_verbose: good_hdr2.clone(),
+		};
+
+		let replies = Arc::new(Mutex::new(good.clone()));
+		let r_srv = replies.clone();
+		let (h0_srv, h1_srv, h2_srv) = (h0_s.clone(), h1_s.clone(), h2_s.clone());
+		let (hdr1_srv, hdr2_srv) = (hdr1_hex.clone(), hdr2_hex.clone());
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+			let r = r_srv.lock().unwrap().clone();
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "elementsregtest",
+					"blocks": r.tip_blocks,
+					"headers": r.tip_blocks,
+					"bestblockhash": r.tip_hash,
+					"mediantime": 1_800_000_060u64,
+					"initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getblockhash" => match call["params"][0].as_u64() {
+					Some(0) => json!(h0_srv),
+					Some(1) => json!(r.hash_at_1),
+					Some(2) => json!(h2_srv),
+					_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
+				},
+				"getblockheader" => {
+					let q = call["params"][0].as_str().unwrap_or("");
+					if call["params"][1] == json!(false) {
+						if q == h1_srv { json!(hdr1_srv) } else { json!(hdr2_srv) }
+					} else if q == h1_srv {
+						r.hdr1_verbose
+					} else {
+						r.hdr2_verbose
+					}
+				},
+				"getrawtransaction" => r.tx0_verbose,
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+
+		// 1. tx_block refuses missing/mismatched txid, mismatched hex, and missing verbose height,
+		//    evicting Memo::view so a same-view retry recovers cleanly.
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		for bad_tx in [
+			json!({"blockhash": h1_s, "confirmations": 2}),
+			json!({"txid": tx1_id.to_string(), "hex": tx0_hex, "blockhash": h1_s, "confirmations": 2}),
+			json!({"txid": tx0_id.to_string(), "hex": tx1_hex, "blockhash": h1_s, "confirmations": 2}),
+		] {
+			replies.lock().unwrap().tx0_verbose = bad_tx;
+			assert!(c.tx_block(&tx0_id).is_err(), "tx_block must refuse mismatched verbose tx");
+		}
+		replies.lock().unwrap().tx0_verbose = good_tx0.clone();
+		replies.lock().unwrap().hdr1_verbose = json!({"hash": h1_s, "confirmations": 2});
+		assert!(c.tx_block(&tx0_id).is_err(), "tx_block must refuse verbose header missing height");
+		replies.lock().unwrap().hdr1_verbose = good_hdr1.clone();
+		assert_eq!(c.tx_block(&tx0_id).unwrap(), Some((*hash1, 1)), "tx_block recovers in same view");
+
+		// 2. finality refuses verbose header height != raw header height, active-chain mismatch,
+		//    and tip height != tip raw header height, recovering cleanly in the same view.
+		let c2 = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		{
+			let mut r = good.clone();
+			r.hdr1_verbose["height"] = json!(99);
+			*replies.lock().unwrap() = r;
+		}
+		assert!(c2.finality(&tx0_id).is_err(), "finality must refuse verbose height != raw header height");
+
+		{
+			let mut r = good.clone();
+			r.hash_at_1 = h2_s.clone();
+			*replies.lock().unwrap() = r;
+		}
+		assert!(c2.finality(&tx0_id).is_err(), "finality must refuse block hash disagreeing with active chain");
+
+		let c2b = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		{
+			let mut r = good.clone();
+			r.tip_blocks = 50;
+			*replies.lock().unwrap() = r;
+		}
+		assert!(c2b.finality(&tx0_id).is_err(), "finality must refuse tip height != tip raw header height");
+
+		*replies.lock().unwrap() = good.clone();
+		assert!(matches!(c2.finality(&tx0_id).unwrap(), Finality::Settled { height: 1, .. } | Finality::Final { height: 1, .. }));
+		assert!(matches!(c2b.finality(&tx0_id).unwrap(), Finality::Settled { height: 1, .. } | Finality::Final { height: 1, .. }));
+
+		// 3. header_times refuses mismatched previousblockhash, height, or time without poisoning Memo::headers.
+		let c3 = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		for mutator in [
+			Box::new(|v: &mut Value| v["previousblockhash"] = json!(h2_s)) as Box<dyn Fn(&mut Value)>,
+			Box::new(|v: &mut Value| v["height"] = json!(7)),
+			Box::new(|v: &mut Value| v["time"] = json!(999_999_999u64)),
+		] {
+			let mut bad = good_hdr1.clone();
+			mutator(&mut bad);
+			replies.lock().unwrap().hdr1_verbose = bad;
+			assert!(c3.header_times(hash1).is_err(), "header_times must reject header metadata mismatch");
+			assert!(!c3.memo.lock().unwrap().headers.contains_key(hash1), "header_times must not poison Memo::headers");
+		}
+		replies.lock().unwrap().hdr1_verbose = good_hdr1.clone();
+		assert_eq!(c3.header_times(hash1).unwrap(), (1_800_000_000, Some(*hash0)));
+
+		// 4. fork_height_bounded evicts bad verbose header hash from Memo::view so same-view retry succeeds.
+		let c4 = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		{
+			let mut bad = good_hdr1.clone();
+			bad["hash"] = json!(h2_s);
+			replies.lock().unwrap().hdr1_verbose = bad;
+		}
+		assert_eq!(c4.fork_height(hash1, None).unwrap(), None, "mismatched verbose hash yields None");
+		replies.lock().unwrap().hdr1_verbose = good_hdr1;
+		assert_eq!(c4.fork_height(hash1, None).unwrap(), Some((1, *hash1)), "fork_height recovers in same view after eviction");
 	}
 }

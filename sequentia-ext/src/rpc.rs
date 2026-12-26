@@ -473,20 +473,24 @@ mod test {
 		use std::sync::{Arc, Mutex};
 		use elements::hashes::Hash;
 
-		let mk_tx = |tag: u8| Transaction {
+		let mk_tx = |tag: u8, coinbase: bool| Transaction {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
 			input: vec![crate::TxIn {
-				previous_output: crate::OutPoint::null(),
+				previous_output: if coinbase {
+					crate::OutPoint::null()
+				} else {
+					crate::OutPoint::new(Txid::from_byte_array([tag; 32]), 0)
+				},
 				script_sig: crate::Script::from(vec![0x01, tag]),
 				sequence: elements::Sequence::MAX,
 				..Default::default()
 			}],
 			output: vec![crate::TxOut::default()],
 		};
-		let tx0 = mk_tx(1);
-		let tx1 = mk_tx(2);
-		let tx2 = mk_tx(3);
+		let tx0 = mk_tx(1, true);
+		let tx1 = mk_tx(2, false);
+		let tx2 = mk_tx(3, false);
 		let mut block_a = Block {
 			header: BlockHeader {
 				version: 0x20000000,

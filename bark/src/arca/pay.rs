@@ -6243,7 +6243,7 @@ pub(crate) mod tests {
 		let url = format!("http://{}/", listener.local_addr().unwrap());
 		let tx_map: std::collections::HashMap<String, String> = txs.iter()
 			.map(|t| (t.txid().to_string(), hex(&elements::encode::serialize(t)))).collect();
-		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![elements::TxIn::default()], output: vec![] };
 		let genesis_block = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
@@ -6266,21 +6266,7 @@ pub(crate) mod tests {
 			},
 			txdata: txs,
 		};
-		let mut level: Vec<[u8; 32]> = block.txdata.iter().map(|t| t.txid().to_byte_array()).collect();
-		while level.len() > 1 {
-			if level.len() % 2 == 1 {
-				level.push(*level.last().unwrap());
-			}
-			level = level.chunks(2).map(|p| {
-				let mut b = [0u8; 64];
-				b[..32].copy_from_slice(&p[0]);
-				b[32..].copy_from_slice(&p[1]);
-				elements::hashes::sha256d::Hash::hash(&b).to_byte_array()
-			}).collect();
-		}
-		if let Some(root) = level.first() {
-			block.header.merkle_root = elements::TxMerkleNode::from_byte_array(*root);
-		}
+		super::super::chain::commit_block_witnesses(&mut block);
 		let block_hash = block.header.block_hash().to_string();
 		let genesis_hash_str = genesis_hash.to_string();
 		let header_hex = hex(&elements::encode::serialize(&block.header));
@@ -6385,7 +6371,7 @@ pub(crate) mod tests {
 		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
 		let asset = AssetId::from_slice(&[9; 32]).unwrap();
 
-		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![elements::TxIn::default()], output: vec![] };
 		let genesis_block = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
@@ -6407,7 +6393,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -6577,7 +6563,7 @@ pub(crate) mod tests {
 		};
 		let tx = elements::Transaction {
 			version: 2, lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let policy = WalletPolicy::new(arca_covenant::Chain::new(genesis), op, arca_covenant::MedianTime::from_consensus(1_800_000_000).unwrap());
@@ -6703,7 +6689,7 @@ pub(crate) mod tests {
 		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
 		let asset = AssetId::from_slice(&[9; 32]).unwrap();
 
-		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![elements::TxIn::default()], output: vec![] };
 		let genesis_block = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
@@ -6725,7 +6711,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -6837,7 +6823,7 @@ pub(crate) mod tests {
 		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
 		let asset = AssetId::from_slice(&[9; 32]).unwrap();
 
-		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![elements::TxIn::default()], output: vec![] };
 		let genesis_block = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
@@ -6859,7 +6845,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -7064,7 +7050,7 @@ pub(crate) mod tests {
 		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
 		let asset = AssetId::from_slice(&[9; 32]).unwrap();
 
-		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![elements::TxIn::default()], output: vec![] };
 		let genesis_block = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
@@ -7086,7 +7072,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -7538,7 +7524,7 @@ pub(crate) mod tests {
 			}
 			level.first().copied().map(elements::TxMerkleNode::from_byte_array).unwrap_or_else(elements::TxMerkleNode::all_zeros)
 		};
-		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![elements::TxIn::default()], output: vec![] };
 		let genesis_block = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
@@ -7552,7 +7538,7 @@ pub(crate) mod tests {
 		let genesis_hash = genesis_block.header.block_hash();
 		let genesis_hex = hex(&elements::encode::serialize(&genesis_block));
 		let genesis_hdr_hex = hex(&elements::encode::serialize(&genesis_block.header));
-		let block1 = elements::Block {
+		let mut block1 = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000, prev_blockhash: genesis_hash, merkle_root: make_merkle(&txs),
 				time: 1_800_000_000, height: 1, ext: Default::default(),
@@ -7561,13 +7547,14 @@ pub(crate) mod tests {
 			},
 			txdata: txs,
 		};
+		super::super::chain::commit_block_witnesses(&mut block1);
 		let block1_hash = block1.header.block_hash();
 		let block1_hash_str = block1_hash.to_string();
 		let block1_hdr_hex = hex(&elements::encode::serialize(&block1.header));
 		let block1_hex = hex(&elements::encode::serialize(&block1));
 
 		let b2_txs = hidden_tx.into_iter().collect::<Vec<_>>();
-		let block2 = elements::Block {
+		let mut block2 = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000, prev_blockhash: block1_hash, merkle_root: make_merkle(&b2_txs),
 				time: 1_800_000_060, height: 2, ext: Default::default(),
@@ -7576,6 +7563,7 @@ pub(crate) mod tests {
 			},
 			txdata: b2_txs,
 		};
+		super::super::chain::commit_block_witnesses(&mut block2);
 		let block2_hash_str = block2.header.block_hash().to_string();
 		let block2_hdr_hex = hex(&elements::encode::serialize(&block2.header));
 		let block2_hex = hex(&elements::encode::serialize(&block2));
@@ -7713,7 +7701,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -7901,7 +7889,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -8072,7 +8060,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -8273,7 +8261,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -8525,7 +8513,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -8706,7 +8694,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -9009,7 +8997,7 @@ pub(crate) mod tests {
 				};
 				let tx = elements::Transaction {
 					version: 2, lock_time: elements::LockTime::ZERO,
-					input: vec![elements::TxIn::default()],
+					input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 					output: vec![board.output().txout()],
 				};
 				(board, tx)
@@ -9494,7 +9482,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -9807,7 +9795,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			(board, tx)
@@ -10089,7 +10077,7 @@ pub(crate) mod tests {
 		};
 		let in_tx = elements::Transaction {
 			version: 2, lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 			output: vec![in_board.output().txout()],
 		};
 		let (node, _) = mock_pay_node(vec![in_tx.clone()], Some((asset, 100_000_000)));
@@ -10268,7 +10256,7 @@ pub(crate) mod tests {
 		let asset = AssetId::from_slice(&[9; 32]).unwrap();
 		let want_asset = AssetId::from_slice(&[10; 32]).unwrap();
 
-		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_tx = elements::Transaction { version: 2, lock_time: elements::LockTime::ZERO, input: vec![elements::TxIn::default()], output: vec![] };
 		let genesis_block = elements::Block {
 			header: elements::BlockHeader {
 				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
@@ -10297,7 +10285,7 @@ pub(crate) mod tests {
 			};
 			let tx = elements::Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			txs.push(tx.clone());
@@ -11584,7 +11572,7 @@ pub(crate) mod tests {
 		};
 		let board_tx = elements::Transaction {
 			version: 2, lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let mut rec = CoinRecord::Board(board);
@@ -12175,7 +12163,7 @@ pub(crate) mod tests {
 		};
 		let shallow_tx = elements::Transaction {
 			version: 2, lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 			output: vec![shallow_board.output().txout()],
 		};
 		let (deep_rec, deep_valid, deep_tx, deep_nonce) = make_coin_at_depth(&keys, &op_key, genesis, asset, 100_000, 5, 0x60);
@@ -13131,8 +13119,11 @@ pub(crate) mod tests {
 		assert_eq!(ans["acceptance_stands"], json!(true), "{}", ans);
 		assert!(ans.get("refresh").is_some(), "expected fallback to round refresh: {}", ans);
 		assert_eq!(submit_calls.load(Ordering::SeqCst), 1, "expected one round refresh submission");
-		assert_eq!(seen_cosign.lock().unwrap()[1], vec![tiny_id.clone(), big_dp_id.clone()],
-			"must not submit sub-min_leaf shallow coin alone");
+		let mut got = seen_cosign.lock().unwrap()[1].clone();
+		let mut expected = vec![tiny_id.clone(), big_dp_id.clone()];
+		got.sort();
+		expected.sort();
+		assert_eq!(got, expected, "must not submit sub-min_leaf shallow coin alone");
 
 		let _ = std::fs::remove_dir_all(&dir);
 	}
@@ -14141,7 +14132,7 @@ pub(crate) mod tests {
 			};
 			let board_tx = Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			let leaf = NewLeaf { lock_landing: None,
@@ -14643,7 +14634,7 @@ pub(crate) mod tests {
 			};
 			let board_tx = Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xab; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			let leaf = NewLeaf { lock_landing: None,

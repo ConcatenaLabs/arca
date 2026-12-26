@@ -205,6 +205,9 @@ pub fn check_witness_commitment(block: &Block) -> bool {
 	let Some(coinbase) = block.txdata.first() else {
 		return false;
 	};
+	if !coinbase.is_coinbase() || block.txdata[1..].iter().any(Transaction::is_coinbase) {
+		return false;
+	}
 	if coinbase.input.iter().any(|i| {
 		i.witness.amount_rangeproof.is_some()
 			|| i.witness.inflation_keys_rangeproof.is_some()
@@ -403,6 +406,15 @@ mod test {
 		altered.txdata[1].input[0].witness.script_witness[0][0] ^= 0x01;
 		assert_eq!(altered.block_hash(), block.block_hash());
 		assert!(!check_witness_commitment(&altered));
+
+		// Non-coinbase txdata[0] or duplicate coinbase in txdata[1..] fails.
+		let mut non_cb_first = block.clone();
+		non_cb_first.txdata[0].input[0].previous_output = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+		assert!(!check_witness_commitment(&non_cb_first));
+
+		let mut extra_cb = block.clone();
+		extra_cb.txdata[1].input[0].previous_output = OutPoint::null();
+		assert!(!check_witness_commitment(&extra_cb));
 	}
 
 	/// Real anchored regtest block (height 2, 3 transactions: coinbase + 2

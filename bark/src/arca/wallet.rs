@@ -7096,7 +7096,6 @@ mod tests {
 		use std::net::TcpListener;
 		use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 		use elements::BlockHash;
-		use elements::hashes::sha256d;
 
 		let _serial = super::super::chain::gap_serial();
 		let dir = bare_wallet("recheck-union-from-spent");
@@ -7174,28 +7173,12 @@ mod tests {
 		};
 		let conflict_txid = conflict_tx.txid().to_string();
 
-		let compute_mr = |txs: &[Transaction]| -> elements::TxMerkleNode {
-			let mut level: Vec<[u8; 32]> = txs.iter().map(|t| t.txid().to_byte_array()).collect();
-			while level.len() > 1 {
-				if level.len() % 2 == 1 {
-					level.push(*level.last().unwrap());
-				}
-				level = level.chunks(2).map(|p| {
-					let mut buf = [0u8; 64];
-					buf[..32].copy_from_slice(&p[0]);
-					buf[32..].copy_from_slice(&p[1]);
-					sha256d::Hash::hash(&buf).to_byte_array()
-				}).collect();
-			}
-			elements::TxMerkleNode::from_byte_array(level[0])
-		};
 		let make_block = |height: u32, prev: BlockHash, time: u32, txs: Vec<Transaction>| -> elements::Block {
-			let merkle_root = compute_mr(&txs);
-			elements::Block {
+			let mut blk = elements::Block {
 				header: elements::BlockHeader {
 					version: 4,
 					prev_blockhash: prev,
-					merkle_root,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
 					time,
 					height,
 					bitcoin_anchor: Some((height, BlockHash::from_byte_array([height as u8; 32]))),
@@ -7206,7 +7189,9 @@ mod tests {
 					},
 				},
 				txdata: txs,
-			}
+			};
+			super::super::chain::commit_block_witnesses(&mut blk);
+			blk
 		};
 		let b100 = make_block(100, BlockHash::all_zeros(), 1_700_000_000, vec![board_tx.clone(), shared_funding_tx.clone()]);
 		let hash100 = b100.block_hash();

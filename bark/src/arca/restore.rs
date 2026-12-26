@@ -6323,7 +6323,7 @@ pub(crate) mod tests {
 		let board_tx = elements::Transaction {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let actual = board.leaf_id().to_string();
@@ -6624,7 +6624,7 @@ pub(crate) mod tests {
 			let tx = elements::Transaction {
 				version: 2,
 				lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			let id = board.leaf_id().to_string();
@@ -8041,7 +8041,7 @@ pub(crate) mod tests {
 		let tx = elements::Transaction {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let id = board.leaf_id().to_string();
@@ -8708,7 +8708,7 @@ pub(crate) mod tests {
 			let tx = elements::Transaction {
 				version: 2,
 				lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 				output: vec![board.output().txout()],
 			};
 			let rec = CoinRecord::Board(board);
@@ -9947,7 +9947,7 @@ pub(crate) mod tests {
 		let board_tx = elements::Transaction {
 			version: 2,
 			lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xac; 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let board_rec = CoinRecord::Board(board);

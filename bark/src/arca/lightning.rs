@@ -2219,7 +2219,13 @@ mod test {
 		let nl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let node_url = format!("http://{}/", nl.local_addr().unwrap());
 		std::thread::spawn(move || {
-			let tip_hash = "012969b948980ee0017de995ffdf7b26b8852d832af7827e51b5c11d773ceef6".to_string();
+			let tip_hdr = elements::BlockHeader {
+				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
+				merkle_root: elements::TxMerkleNode::all_zeros(), time: 1_899_990_000, height: 100,
+				ext: Default::default(), bitcoin_anchor: Some((100, elements::BlockHash::all_zeros())), pos_witness: None,
+			};
+			let tip_hash = tip_hdr.block_hash().to_string();
+			let tip_hdr_hex = hex(&elements::encode::serialize(&tip_hdr));
 			for c in nl.incoming() {
 				let Ok(mut c) = c else { continue };
 				let mut got = vec![];
@@ -2260,7 +2266,7 @@ mod test {
 						"getblockhash" => json!(tip_hash),
 						"getblockheader" => {
 							if call["params"].get(1) == Some(&json!(false)) {
-								json!("00000020f3618ae0c56f9a5ab4c159d69e139f9e70c73074294609b020041a3b74dc6c46ddaddc61d69d046efbbe8e990c42ddc121e6672fa7ec23cecc8ee0daad8be39b0183ec6a400d0300be6d02003cfa44d44b51f6006b0923d068b931ac204c1f303703dce70016f20a00000000235221020cde0a7aa5dbfeadfecfce3a125ad2973ab5e6d6da85a2fc3ebff21369904b52ac463044022034b82df0d37459d534ba489758a92c35062d7be40c6154601e8afd5901da6da502207433c92b91b8771767124a81c0a77d0017d1a4088fd001b1eba68fbd01f478694c608544a9782ca886fda71d6c80344df162aff5515373f714fe011c27f4f7e6f0f08d56eedf4ab956e6ecffa68c423478aa1634e59a17f7d890094224cb20e052287e39c6f5799bf2cecb9918bc7b75f78250c5db92fba96ed12043e947b5859c74010559")
+								json!(tip_hdr_hex)
 							} else {
 								json!({"hash": tip_hash, "height": 100, "confirmations": 20, "mediantime": mtp_now, "poscertified": true})
 							}
@@ -2269,7 +2275,7 @@ mod test {
 							if let Some((ref tid, ref thex)) = rtx {
 								if p0 == tid {
 									if call["params"].get(1).and_then(|v| v.as_bool()) == Some(true) {
-										json!({"hex": thex, "confirmations": 20, "blockhash": tip_hash})
+										json!({"txid": tid, "hex": thex, "confirmations": 20, "blockhash": tip_hash})
 									} else {
 										json!(thex)
 									}
