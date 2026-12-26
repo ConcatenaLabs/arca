@@ -1399,9 +1399,10 @@ mod test {
 	}
 
 	/// A mock JSON-RPC node for `bond_evidence` tests: holds confirmed base
-	/// transactions at block 0, optionally delays every `getrawtransaction`
-	/// call, optionally returns an RPC error for a chosen txid, and counts
-	/// `getrawtransaction` requests.
+	/// transactions at block 1 (atop a coinbase-only block 0), optionally delays
+	/// every `getrawtransaction` call, optionally fails `getblock` on block 0
+	/// (`fail_block`, simulating a pruned node), optionally returns an RPC error
+	/// for a chosen txid, and counts `getrawtransaction` requests.
 	struct EvidenceNode {
 		url: String,
 		addr: std::net::SocketAddr,
@@ -1426,32 +1427,59 @@ mod test {
 	}
 
 	impl EvidenceNode {
-		fn start(txids: Vec<String>) -> Self {
+		fn start(txs: Vec<Transaction>) -> Self {
 			use std::io::{Read, Write};
 			use std::sync::atomic::{AtomicBool, Ordering};
 			use std::sync::{Arc, Mutex};
 			use elements::hashes::Hash as _;
-			let genesis_tx = Transaction {
+			let txids: Vec<String> = txs.iter().map(|tx| tx.txid().to_string()).collect();
+			let mk_coinbase = |tag: u8| Transaction {
 				version: 2,
 				lock_time: elements::LockTime::ZERO,
-				input: vec![],
+				input: vec![elements::TxIn {
+					previous_output: elements::OutPoint::null(),
+					script_sig: elements::Script::from(vec![tag]),
+					..Default::default()
+				}],
 				output: vec![],
 			};
-			let block = elements::Block {
+			let mut block0 = elements::Block {
 				header: elements::BlockHeader {
 					version: 0x20000000,
 					prev_blockhash: elements::BlockHash::all_zeros(),
-					merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
-					time: 1_800_000_000,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 1_799_999_900,
 					height: 0,
 					ext: Default::default(),
 					bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
 					pos_witness: None,
 				},
-				txdata: vec![genesis_tx],
+				txdata: vec![mk_coinbase(0)],
 			};
-			let block_hash = block.block_hash().to_string();
-			let block_hex = hex(&elements::encode::serialize(&block));
+			block0.header.merkle_root = sequentia_ext::merkle_root(&block0).unwrap();
+			let block0_hash_raw = block0.block_hash();
+			let block0_hash = block0_hash_raw.to_string();
+			let block0_hex = hex(&elements::encode::serialize(&block0));
+
+			let mut txdata = Vec::with_capacity(1 + txs.len());
+			txdata.push(mk_coinbase(1));
+			txdata.extend(txs);
+			let mut block1 = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: block0_hash_raw,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 1_800_000_000,
+					height: 1,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+					pos_witness: None,
+				},
+				txdata,
+			};
+			block1.header.merkle_root = sequentia_ext::merkle_root(&block1).unwrap();
+			let block1_hash = block1.block_hash().to_string();
+			let block1_hex = hex(&elements::encode::serialize(&block1));
 			let known: Arc<BTreeSet<String>> = Arc::new(txids.into_iter().collect());
 			let delay = Arc::new(Mutex::new(std::time::Duration::ZERO));
 			let fail_tx: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1501,23 +1529,46 @@ mod test {
 						let method = call["method"].as_str().unwrap_or("");
 						let result = match method {
 							"getblockchaininfo" => json!({
-								"chain": "elementsregtest", "blocks": 0, "headers": 0,
-								"bestblockhash": block_hash, "mediantime": 1_800_000_000u64,
+								"chain": "elementsregtest", "blocks": 1, "headers": 1,
+								"bestblockhash": block1_hash, "mediantime": 1_800_000_000u64,
 								"initialblockdownload": false,
 							}),
 							"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
 							"getrawmempool" => json!([]),
-							"getblockhash" => json!(block_hash),
-							"getblock" => {
-								if fb.load(Ordering::SeqCst) {
-									return json!({"id": id, "result": null, "error": {"code": -1, "message": "Block not available (pruned data)"}});
-								}
-								json!(block_hex)
+							"getblockhash" => match call["params"][0].as_u64() {
+								Some(0) => json!(block0_hash),
+								Some(1) => json!(block1_hash),
+								_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "Block height out of range"}}),
 							},
-							"getblockheader" => json!({
-								"hash": block_hash, "confirmations": 1, "height": 0,
-								"mediantime": 1_800_000_000u64,
-							}),
+							"getblock" => {
+								let h = call["params"][0].as_str().unwrap_or("");
+								if h == block0_hash {
+									if fb.load(Ordering::SeqCst) {
+										return json!({"id": id, "result": null, "error": {"code": -1, "message": "Block not available (pruned data)"}});
+									}
+									json!(block0_hex)
+								} else if h == block1_hash {
+									json!(block1_hex)
+								} else {
+									return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+								}
+							},
+							"getblockheader" => {
+								let h = call["params"][0].as_str().unwrap_or("");
+								if h == block0_hash {
+									json!({
+										"hash": block0_hash, "confirmations": 2, "height": 0,
+										"mediantime": 1_799_999_900u64,
+									})
+								} else if h == block1_hash {
+									json!({
+										"hash": block1_hash, "confirmations": 1, "height": 1,
+										"mediantime": 1_800_000_000u64,
+									})
+								} else {
+									return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+								}
+							},
 							"scantxoutset" => json!({"success": true, "unspents": []}),
 							"getrawtransaction" => {
 								let txid = call["params"][0].as_str().unwrap_or("").to_string();
@@ -1534,7 +1585,7 @@ mod test {
 									return json!({"id": id, "result": null, "error": {"code": -28, "message": "Loading block index..."}});
 								}
 								if known.contains(&txid) {
-									json!({"txid": txid, "blockhash": block_hash})
+									json!({"txid": txid, "blockhash": block1_hash})
 								} else {
 									return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such mempool or blockchain transaction"}});
 								}
@@ -1645,8 +1696,8 @@ mod test {
 		use std::sync::atomic::Ordering;
 		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
 		let coins: Vec<_> = (1..=10u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
-		let txids: Vec<String> = coins.iter().map(|(_, tx)| tx.txid().to_string()).collect();
-		let node = EvidenceNode::start(txids);
+		let txs: Vec<Transaction> = coins.iter().map(|(_, tx)| tx.clone()).collect();
+		let node = EvidenceNode::start(txs);
 		// 700 ms per coin: 1 coin exceeds a 100 ms watch slice, and the remaining
 		// 9 coins take 6.3 s, safely past the 5 s SCAN_SLICE.
 		*node.delay.lock().unwrap() = std::time::Duration::from_millis(700);
@@ -1681,8 +1732,8 @@ mod test {
 		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
 		let coins: Vec<_> = (1..=3u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
 		// Node knows only the first 2 base transactions; coin 3's base is missing on-chain and not stored.
-		let txids: Vec<String> = coins[..2].iter().map(|(_, tx)| tx.txid().to_string()).collect();
-		let node = EvidenceNode::start(txids);
+		let txs: Vec<Transaction> = coins[..2].iter().map(|(_, tx)| tx.clone()).collect();
+		let node = EvidenceNode::start(txs);
 		let mut w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
 		for (i, (row, base_tx)) in coins.iter().enumerate() {
 			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
@@ -1727,8 +1778,8 @@ mod test {
 	fn bond_evidence_errors_on_transient_rpc_failure_and_keeps_progress() {
 		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
 		let coins: Vec<_> = (1..=5u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
-		let txids: Vec<String> = coins.iter().map(|(_, tx)| tx.txid().to_string()).collect();
-		let node = EvidenceNode::start(txids.clone());
+		let txs: Vec<Transaction> = coins.iter().map(|(_, tx)| tx.clone()).collect();
+		let node = EvidenceNode::start(txs);
 		let w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
 		for (row, base_tx) in &coins {
 			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
@@ -1764,9 +1815,10 @@ mod test {
 		use std::sync::atomic::Ordering;
 		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
 		let coins: Vec<_> = (1..=3u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
-		// Coin 0's base tx is missing locally and the node is pruned, returning RPC error on getblock.
-		let txids: Vec<String> = coins[1..].iter().map(|(_, tx)| tx.txid().to_string()).collect();
-		let node = EvidenceNode::start(txids);
+		// Coin 0's base tx is missing locally and the node is pruned (block 0 unavailable),
+		// returning RPC error on getblock; coins 1 and 2 are confirmed in block 1 and readable.
+		let txs: Vec<Transaction> = coins[1..].iter().map(|(_, tx)| tx.clone()).collect();
+		let node = EvidenceNode::start(txs);
 		node.fail_block.store(true, Ordering::SeqCst);
 		let w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
 		for (i, (row, base_tx)) in coins.iter().enumerate() {
@@ -1796,8 +1848,8 @@ mod test {
 	fn watch_bond_slice_rotates_past_slow_failing_coin() {
 		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
 		let coins: Vec<_> = (1..=3u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
-		let txids: Vec<String> = coins.iter().map(|(_, tx)| tx.txid().to_string()).collect();
-		let node = EvidenceNode::start(txids);
+		let txs: Vec<Transaction> = coins.iter().map(|(_, tx)| tx.clone()).collect();
+		let node = EvidenceNode::start(txs);
 		let w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
 		for (row, base_tx) in &coins {
 			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
@@ -1832,8 +1884,8 @@ mod test {
 		use std::sync::atomic::Ordering;
 		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
 		let coins: Vec<_> = (1..=6u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
-		let txids: Vec<String> = coins.iter().map(|(_, tx)| tx.txid().to_string()).collect();
-		let node = EvidenceNode::start(txids);
+		let txs: Vec<Transaction> = coins.iter().map(|(_, tx)| tx.clone()).collect();
+		let node = EvidenceNode::start(txs);
 		let w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
 		for (row, base_tx) in &coins {
 			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
