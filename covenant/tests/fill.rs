@@ -61,26 +61,32 @@ fn golden_order() -> FillOrder {
 	}
 }
 
-const GOLD_FILL_LEAF: &str = "cdc95188cd76938bd59f63cd76938bce518820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8763cd76938bd1cdca7b8888cd76938bcf518876080065cd1d00000000df6967080000000000000000686708000000000000000068d86976080065cd1d00000000df69080300000000000000d969080600000000000000d769080700000000000000da6977cd7693ce518820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f88cd7693d1518820111111111111111111111111111111111111111111111111111111111111111188cd7693cf51887cdf";
+const GOLD_FILL_LEAF: &str = "cdcc0088cdc95188cd76938bd59f63cd76938bce518820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8763cd76938bd1cdca7b8888cd76938bcf518876080065cd1d00000000df6967080000000000000000686708000000000000000068d86976080065cd1d00000000df69080300000000000000d969080600000000000000d769080700000000000000da6977cd7693ce518820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f88cd7693d1518820111111111111111111111111111111111111111111111111111111111111111188cd7693cf51887cdf";
+const GOLD_LEGACY_FILL_LEAF: &str = "cdc95188cd76938bd59f63cd76938bce518820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f8763cd76938bd1cdca7b8888cd76938bcf518876080065cd1d00000000df6967080000000000000000686708000000000000000068d86976080065cd1d00000000df69080300000000000000d969080600000000000000d769080700000000000000da6977cd7693ce518820202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f88cd7693d1518820111111111111111111111111111111111111111111111111111111111111111188cd7693cf51887cdf";
 const GOLD_REFUND_LEAF: &str = "029001b175202222222222222222222222222222222222222222222222222222222222222222ac";
-const GOLD_FILL_HASH: &str = "4d1a21f10826870560f07e69520416221c532fb8744bc0a0b2bf38032cd03343";
+const GOLD_FILL_HASH: &str = "a55d235d2b6f845f9a9b6bd00cf700755a155c1aa6ceba16c83c7628af5355ab";
+const GOLD_LEGACY_FILL_HASH: &str = "4d1a21f10826870560f07e69520416221c532fb8744bc0a0b2bf38032cd03343";
 const GOLD_REFUND_HASH: &str = "b36045e27b7a5812d8d7339811db86ef98751c7e382a84a1d34949a83b4ae920";
-const GOLD_MERKLE_ROOT: &str = "224a2849e4419e6a81593dad51e14766083c08e31081f0aecaea3d1dc7daf3c3";
-const GOLD_OUTPUT_KEY: &str = "b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa";
-const GOLD_SPK: &str = "5120b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa";
+const GOLD_MERKLE_ROOT: &str = "3a778767f49bf142c1236e38b0f8a18c6cd44fed29ee6adb1a66d543feb2b53d";
+const GOLD_OUTPUT_KEY: &str = "e2efa7e374b19b18b9ec28957013aa2dd746e581e2ba83e850607e0f8f45f15d";
+const GOLD_SPK: &str = "5120e2efa7e374b19b18b9ec28957013aa2dd746e581e2ba83e850607e0f8f45f15d";
+const GOLD_LEGACY_SPK: &str = "5120b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa";
 const GOLD_CTRL_BLOCK: &str = "c550929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0b36045e27b7a5812d8d7339811db86ef98751c7e382a84a1d34949a83b4ae920";
 
 #[test]
 fn the_leaves_and_the_output_equal_seqdex_golden_vector() {
 	let o = golden_order();
 	assert_eq!(hex(o.fill_leaf().as_bytes()), GOLD_FILL_LEAF);
+	assert_eq!(hex(o.legacy_fill_leaf().as_bytes()), GOLD_LEGACY_FILL_LEAF);
 	assert_eq!(hex(o.refund_leaf().as_bytes()), GOLD_REFUND_LEAF);
 	assert_eq!(hex(&arca_covenant::taptree::leaf_hash(&o.fill_leaf()).to_byte_array()), GOLD_FILL_HASH);
+	assert_eq!(hex(&arca_covenant::taptree::leaf_hash(&o.legacy_fill_leaf()).to_byte_array()), GOLD_LEGACY_FILL_HASH);
 	assert_eq!(hex(&o.merkle_path()), GOLD_REFUND_HASH);
 	let tap: TapOutput = o.output();
 	assert_eq!(hex(&tap.merkle_root().unwrap()), GOLD_MERKLE_ROOT);
 	assert_eq!(hex(&tap.program()), GOLD_OUTPUT_KEY);
 	assert_eq!(hex(o.script_pubkey().as_bytes()), GOLD_SPK);
+	assert_eq!(hex(o.legacy_script_pubkey().as_bytes()), GOLD_LEGACY_SPK);
 	assert_eq!(hex(&o.control_block()), GOLD_CTRL_BLOCK);
 	assert_eq!(o.witness(), vec![o.fill_leaf().to_bytes(), o.control_block()]);
 	assert_eq!(o.refund_lock(), RefundLock::Height(400));
@@ -322,6 +328,43 @@ fn the_node_and_the_check_agree_on_round_shaped_fills() {
 	};
 	cases.push(Case { name: "order 2 alone at k=0 in full, no output at 2k+1", tx: s.tx, prevouts: s.prevouts,
 		covenants: vec![(o2.clone(), 0, l2)], at: 0, expect: None });
+	// Issuance and reissuance on a covenant input are refused by the FILL leaf.
+	{
+		let mut s = shape(good.clone());
+		s.tx.input[0].asset_issuance = elements::AssetIssuance {
+			asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+			asset_entropy: [0x42; 32],
+			amount: Value::Explicit(1_000),
+			inflation_keys: Value::Null,
+			..Default::default()
+		};
+		cases.push(Case { name: "order 1 input carries a new asset issuance", tx: s.tx, prevouts: s.prevouts,
+			covenants: vec![(o1.clone(), 0, l1), (o2.clone(), 1, l2)], at: 0, expect: Some("OP_EQUALVERIFY") });
+	}
+	{
+		let mut s = shape(good.clone());
+		s.tx.input[1].asset_issuance = elements::AssetIssuance {
+			asset_blinding_nonce: Tweak::from_slice(&[0x77; 32]).unwrap(),
+			asset_entropy: [0x55; 32],
+			amount: Value::Explicit(500),
+			inflation_keys: Value::Null,
+			..Default::default()
+		};
+		cases.push(Case { name: "order 2 input carries an asset reissuance", tx: s.tx, prevouts: s.prevouts,
+			covenants: vec![(o1.clone(), 0, l1), (o2.clone(), 1, l2)], at: 1, expect: Some("OP_EQUALVERIFY") });
+	}
+	{
+		let mut s = shape(good.clone());
+		s.tx.input[0].asset_issuance = elements::AssetIssuance {
+			asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+			asset_entropy: [0x66; 32],
+			amount: Value::Null,
+			inflation_keys: Value::Explicit(1),
+			..Default::default()
+		};
+		cases.push(Case { name: "order 1 input carries an inflation-keys-only issuance", tx: s.tx, prevouts: s.prevouts,
+			covenants: vec![(o1.clone(), 0, l1), (o2.clone(), 1, l2)], at: 0, expect: Some("OP_EQUALVERIFY") });
+	}
 
 	println!("{:<70} | {}", "case", "verdict (node / check)");
 	let (mut valid, mut refused) = (0, 0);
@@ -346,7 +389,7 @@ fn the_node_and_the_check_agree_on_round_shaped_fills() {
 		}
 	}
 	println!("{} valid, {} refused by the node's interpreter, the check agreeing on each", valid, refused);
-	assert_eq!((valid, refused), (4, 9));
+	assert_eq!((valid, refused), (4, 12));
 }
 
 #[test]
@@ -419,4 +462,50 @@ fn a_take_id_covers_every_part_and_no_other_message() {
 	}
 	assert_ne!(base.id(&Chain::new(BlockHash::from_byte_array([10; 32])), &s), id, "another chain");
 	assert_ne!(base.id(&chain, &xonly(&keypair("another operator"))), id, "another operator");
+	assert_ne!(base.legacy_id(&chain, &s), id, "legacy_id commits legacy_script_pubkey");
+}
+
+#[test]
+fn signed_legacy_refund_verifies_under_consensus_including_opposite_parity() {
+	use arca_covenant::spend::FeeSource;
+	let genesis = BlockHash::all_zeros();
+	let verifier = Verifier::consensus(genesis);
+	let maker = keypair("legacy refund maker");
+	let dest = Script::from(vec![0x51, 0x20].into_iter().chain([0x44u8; 32]).collect::<Vec<u8>>());
+	// Find an order where guarded and legacy taproot output keys have opposite
+	// Y-parities so control-block parity handling is explicitly exercised.
+	let mut opposite = None;
+	for expiry in 400u32..500u32 {
+		let candidate = FillOrder {
+			maker_x: xonly(&maker).serialize(),
+			expiry_locktime: expiry,
+			..golden_order()
+		};
+		let cb_new = candidate.output().control_block(&candidate.refund_leaf()).unwrap();
+		let cb_leg = candidate.legacy_output().control_block(&candidate.refund_leaf()).unwrap();
+		if (cb_new[0] & 1) != (cb_leg[0] & 1) {
+			opposite = Some(candidate);
+			break;
+		}
+	}
+	let o = opposite.expect("found order with opposite guarded vs legacy output-key parity");
+	let at = OutPoint::new(Txid::from_byte_array([0x11; 32]), 0);
+	let locked = 1_000_000_000u64;
+
+	// Reserve-fee legacy REFUND.
+	let ks = o.legacy_refund_tx(at, locked, &[arca_covenant::ExplicitOutput::new(o.asset_a, locked - 5_000, dest.clone())],
+		&FeeSource::Reserve).unwrap();
+	let sg = sig(&maker, &ks.sighash(genesis).unwrap());
+	let prevouts = ks.prevouts.clone();
+	let tx = ks.finish(vec![sg.as_ref().to_vec()]).tx;
+	verifier.verify_input(&prevouts, 0, &tx).expect("consensus accepts signed legacy REFUND (reserve fee)");
+
+	// Fee-coin legacy REFUND.
+	let fee_coin = explicit(o.asset_b, 50_000, dest.clone());
+	let src = FeeSource::Coin { outpoint: OutPoint::new(Txid::from_byte_array([0x22; 32]), 1), coin: fee_coin, fee: 2_000, change: dest.clone() };
+	let ks_coin = o.legacy_refund_tx(at, locked, &[arca_covenant::ExplicitOutput::new(o.asset_a, locked, dest)], &src).unwrap();
+	let sg_coin = sig(&maker, &ks_coin.sighash(genesis).unwrap());
+	let prevouts_coin = ks_coin.prevouts.clone();
+	let tx_coin = ks_coin.finish(vec![sg_coin.as_ref().to_vec()]).tx;
+	verifier.verify_input(&prevouts_coin, 0, &tx_coin).expect("consensus accepts signed legacy REFUND (fee coin)");
 }

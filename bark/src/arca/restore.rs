@@ -4924,14 +4924,21 @@ impl Wallet {
 					return Err(format!("take {} is served with {} leaves and {} fees: a take wants one leaf and pays one fee", pid,
 						wanted.len(), fees.len()));
 				};
-				arca_covenant::Take {
+				let take = arca_covenant::Take {
 					order, terms,
 					locked: amount(&f["locked"], "what the order holds").map_err(|e| e.to_string())?,
 					filled: amount(&f["filled"], "the fill").map_err(|e| e.to_string())?,
 					inputs: inputs.clone(),
 					leaf: arca_covenant::TakeLeaf { asset, value, template, owner, owner_nonce, exit_delay },
 					fee, not_before,
-				}.id(&self.genesis, &self.operator)
+				};
+				let id = take.id(&self.genesis, &self.operator);
+				if hex(&id) == pid {
+					id
+				} else {
+					let leg = take.legacy_id(&self.genesis, &self.operator);
+					if hex(&leg) == pid { leg } else { id }
+				}
 			},
 		};
 		Ok(ServedParticipation { pid, computed, inputs, nonces, wanted_json })

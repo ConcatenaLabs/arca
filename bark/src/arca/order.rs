@@ -113,6 +113,8 @@ struct Standing {
 	state: &'static str,
 	/// Where it rests now, and what it holds there.
 	at: Option<(OutPoint, u64)>,
+	/// True when the order rests under the pre-issuance-guard scriptPubKey.
+	legacy: bool,
 	fills: Vec<Value>,
 	note: Option<String>,
 }
@@ -431,14 +433,33 @@ impl Wallet {
 	/// for fees the operator's watcher, which attaches a coin, unlocks it.
 	fn unlock_order(&self, id: &str, off: &OutPoint, t: &FillOrder, amount: u64, preimage: &[u8; 32]) -> Result<Txid, Error> {
 		let tx = self.chain.transaction(&off.txid)?.ok_or_else(|| Error::Node(format!("the node does not have round {}", off.txid)))?;
-		let held = tx.output.get(off.vout as usize).and_then(|o| o.value.explicit())
+		let out = tx.output.get(off.vout as usize)
+			.ok_or_else(|| Error::Refused(format!("order {}: round {} has no output {}", id, off.txid, off.vout)))?;
+		let held = out.value.explicit()
 			.ok_or_else(|| Error::Refused(format!("order {}: round {} has no explicit output {}", id, off.txid, off.vout)))?;
 		let news: Value = serde_json::from_str(&self.store.participation_news(id)?.unwrap_or_default()).map_err(|e| Error::Store(e.to_string()))?;
 		let units = news["offboards"][0]["reclaim_units"].as_u64().unwrap_or(0) as u16;
-		let policy = OffboardPolicy {
-			unlock_hash: sha256::Hash::hash(preimage).to_byte_array(),
+		let reclaim_delay = RelativeTime::from_units(units).map_err(|e| Error::Refused(e.to_string()))?;
+		let unlock_hash = sha256::Hash::hash(preimage).to_byte_array();
+		let new_policy = OffboardPolicy {
+			unlock_hash,
 			destination: ExplicitOutput::new(t.asset_a, amount, t.script_pubkey()), operator: self.operator,
-			reclaim_delay: RelativeTime::from_units(units).map_err(|e| Error::Refused(e.to_string()))?,
+			reclaim_delay,
+		};
+		let policy = if new_policy.script_pubkey() == out.script_pubkey {
+			new_policy
+		} else {
+			let legacy_policy = OffboardPolicy {
+				unlock_hash,
+				destination: ExplicitOutput::new(t.asset_a, amount, t.legacy_script_pubkey()), operator: self.operator,
+				reclaim_delay,
+			};
+			if legacy_policy.script_pubkey() == out.script_pubkey {
+				legacy_policy
+			} else {
+				return Err(Error::Refused(format!("order {}: round {} output {} pays neither the current nor the pre-issuance-guard offboard script",
+					id, off.txid, off.vout)));
+			}
 		};
 		if self.chain.floor_per_kvb(t.asset_a)?.is_none() {
 			return Err(Error::Refused(format!("the node does not take asset {} for fees now: the operator's watcher unlocks the order, \
@@ -452,7 +473,7 @@ impl Wallet {
 	/// now: followed from the offboard's unlock through every fill, by the
 	/// leaf each spend took (FILL or REFUND), never from a record.
 	fn order_standing(&self, t: &FillOrder, amount: u64, placed_at: Option<&str>, state: &str) -> Result<Standing, Error> {
-		let wait = |s: &'static str, note: &str| Standing { state: s, at: None, fills: vec![], note: Some(note.to_string()) };
+		let wait = |s: &'static str, note: &str| Standing { state: s, at: None, legacy: false, fills: vec![], note: Some(note.to_string()) };
 		let Some(at) = placed_at else {
 			return Ok(match state {
 				"submitting" | "pending" => wait("waiting", "waiting for the operator's round"),
@@ -468,10 +489,18 @@ impl Wallet {
 		};
 		let i = unlock.input.iter().position(|x| x.previous_output == off).expect("it spends it");
 		let made = unlock.output.get(i).and_then(ExplicitOutput::from_txout);
-		if made.as_ref().is_none_or(|o| o.script_pubkey != t.script_pubkey() || o.asset != t.asset_a || o.value != amount) {
-			return Ok(Standing { state: "spent", at: None, fills: vec![], note: Some(format!("the offboard output {} was spent by {}, which pays \
-				no order of these terms at its output {}: reclaimed by the operator after its delay", at, unlock.txid(), i)) });
-		}
+		let (order_spk, fill_leaf, legacy) = match made.as_ref() {
+			Some(o) if o.asset == t.asset_a && o.value == amount && o.script_pubkey == t.script_pubkey() => {
+				(t.script_pubkey(), t.fill_leaf(), false)
+			},
+			Some(o) if o.asset == t.asset_a && o.value == amount && o.script_pubkey == t.legacy_script_pubkey() => {
+				(t.legacy_script_pubkey(), t.legacy_fill_leaf(), true)
+			},
+			_ => {
+				return Ok(Standing { state: "spent", at: None, legacy: false, fills: vec![], note: Some(format!("the offboard output {} was spent by {}, which pays \
+					no order of these terms at its output {}: reclaimed by the operator after its delay", at, unlock.txid(), i)) });
+			},
+		};
 		let mut here = OutPoint::new(unlock.txid(), i as u32);
 		let mut held = amount;
 		let mut from = self.chain.finality(&unlock.txid())?.height().unwrap_or(from);
@@ -479,10 +508,10 @@ impl Wallet {
 		loop {
 			if self.chain.unspent(&here)? {
 				let note = Some(format!("its transaction is {}", self.chain.finality(&here.txid)?.word()));
-				return Ok(Standing { state: "resting", at: Some((here, held)), fills, note });
+				return Ok(Standing { state: "resting", at: Some((here, held)), legacy, fills, note });
 			}
 			let Some((tx, h)) = self.chain.spender(&here, from)? else {
-				return Ok(Standing { state: "spent", at: Some((here, held)), fills, note: Some("spent by a transaction the node no longer has".into()) });
+				return Ok(Standing { state: "spent", at: Some((here, held)), legacy, fills, note: Some("spent by a transaction the node no longer has".into()) });
 			};
 			let k = tx.input.iter().position(|x| x.previous_output == here).expect("it spends it");
 			// The leaf it spent by: the script before the control block, an
@@ -491,14 +520,14 @@ impl Wallet {
 			let leaf = if w.len() >= 2 { w[w.len() - 2].as_slice() } else { &[] };
 			let finality = self.chain.finality(&tx.txid())?.word();
 			if leaf == t.refund_leaf().as_bytes() {
-				return Ok(Standing { state: "refunded", at: None, fills, note: Some(format!("refunded by {} ({})", tx.txid(), finality)) });
+				return Ok(Standing { state: "refunded", at: None, legacy, fills, note: Some(format!("refunded by {} ({})", tx.txid(), finality)) });
 			}
-			if leaf != t.fill_leaf().as_bytes() {
-				return Ok(Standing { state: "spent", at: None, fills, note: Some(format!("spent by {} through neither FILL nor REFUND", tx.txid())) });
+			if leaf != fill_leaf.as_bytes() {
+				return Ok(Standing { state: "spent", at: None, legacy, fills, note: Some(format!("spent by {} through neither FILL nor REFUND", tx.txid())) });
 			}
 			let credit = tx.output.get(2 * k).and_then(|o| o.value.explicit()).unwrap_or(0);
 			let rest = tx.output.get(2 * k + 1).and_then(ExplicitOutput::from_txout)
-				.filter(|o| o.asset == t.asset_a && o.script_pubkey == t.script_pubkey()).map(|o| o.value);
+				.filter(|o| o.asset == t.asset_a && o.script_pubkey == order_spk).map(|o| o.value);
 			let remainder = rest.unwrap_or(0);
 			fills.push(json!({"txid": tx.txid().to_string(), "k": k, "filled": (held - remainder.min(held)).to_string(),
 				"credit_vout": 2 * k, "credited": credit.to_string(), "remainder": remainder.to_string(),
@@ -509,7 +538,7 @@ impl Wallet {
 					held = v;
 					from = h.unwrap_or(from);
 				},
-				None => return Ok(Standing { state: "filled", at: None, fills, note: None }),
+				None => return Ok(Standing { state: "filled", at: None, legacy, fills, note: None }),
 			}
 		}
 	}
@@ -574,13 +603,18 @@ impl Wallet {
 				v["rests_at"] = json!(outpoint_text(&at));
 				v["holds"] = json!(held.to_string());
 				if s.state == "resting" {
-					v["relay"] = t.to_relay(&at);
 					v["final"] = json!(self.chain.finality(&at.txid)?.is_final());
-					v["offer"] = match Self::relay_offer(&id, &t, &at, held, ORDER_MARGIN_SECONDS) {
-						Some(o) => o,
-						None => json!({"note": "not listable on SeqDEX's relay as it rests: its full price is no whole number of atoms, \
-							or its REFUND opens within the operator's order margin"}),
-					};
+					if s.legacy {
+						v["legacy"] = json!(true);
+						v["offer"] = json!({"note": "placed under the pre-issuance-guard FILL script: not listed on SeqDEX's relay (still fillable on chain by anyone with its terms until spent; refund once its REFUND opens)"});
+					} else {
+						v["relay"] = t.to_relay(&at);
+						v["offer"] = match Self::relay_offer(&id, &t, &at, held, ORDER_MARGIN_SECONDS) {
+							Some(o) => o,
+							None => json!({"note": "not listable on SeqDEX's relay as it rests: its full price is no whole number of atoms, \
+								or its REFUND opens within the operator's order margin"}),
+						};
+					}
 				}
 			}
 			if let Some(n) = s.note {
@@ -616,8 +650,12 @@ impl Wallet {
 			Some(_) if fee_asset.is_none_or(|a| a == t.asset_a) => {
 				let mut fee = self.fee_for(t.asset_a, 250)?;
 				loop {
-					let ks = t.refund_tx(at, held, &[ExplicitOutput::new(t.asset_a, held - fee.min(held), to.clone())], &FeeSource::Reserve)
-						.map_err(|e| Error::Refused(e.to_string()))?;
+					let out = [ExplicitOutput::new(t.asset_a, held - fee.min(held), to.clone())];
+					let ks = if s.legacy {
+						t.legacy_refund_tx(at, held, &out, &FeeSource::Reserve)
+					} else {
+						t.refund_tx(at, held, &out, &FeeSource::Reserve)
+					}.map_err(|e| Error::Refused(e.to_string()))?;
 					let needed = self.fee_for(t.asset_a, Self::signed_vsize_with(&ks.tx, &[], &[0]))?;
 					if needed > fee {
 						fee = needed;
@@ -628,7 +666,7 @@ impl Wallet {
 					break ks.finish(vec![sg.as_ref().to_vec()]).tx;
 				}
 			},
-			_ => self.refund_with_coin(&t, at, held, &to, &key, fee_asset)?,
+			_ => self.refund_with_coin(&t, s.legacy, at, held, &to, &key, fee_asset)?,
 		};
 		let txid = self.chain.broadcast(&tx)?;
 		let value = tx.output.iter().find(|o| o.script_pubkey == to).and_then(|o| o.value.explicit()).unwrap_or(0);
@@ -638,7 +676,7 @@ impl Wallet {
 
 	/// The REFUND of the order at `at` with a fee coin of the wallet's: the
 	/// whole of what the order holds to `to`, the fee from the coin.
-	fn refund_with_coin(&self, t: &FillOrder, at: OutPoint, held: u64, to: &Script, key: &elements::secp256k1_zkp::Keypair,
+	fn refund_with_coin(&self, t: &FillOrder, legacy: bool, at: OutPoint, held: u64, to: &Script, key: &elements::secp256k1_zkp::Keypair,
 		fee_asset: Option<AssetId>) -> Result<Transaction, Error>
 	{
 		let holdings = self.fee_holdings()?;
@@ -653,7 +691,12 @@ impl Wallet {
 		let mut fee = self.fee_for(asset, 400)?;
 		loop {
 			let src = FeeSource::Coin { outpoint: op, coin: coin.clone(), fee, change: change.clone() };
-			let ks = t.refund_tx(at, held, &[ExplicitOutput::new(t.asset_a, held, to.clone())], &src).map_err(|e| Error::Refused(e.to_string()))?;
+			let out = [ExplicitOutput::new(t.asset_a, held, to.clone())];
+			let ks = if legacy {
+				t.legacy_refund_tx(at, held, &out, &src)
+			} else {
+				t.refund_tx(at, held, &out, &src)
+			}.map_err(|e| Error::Refused(e.to_string()))?;
 			let needed = self.fee_for(asset, Self::signed_vsize_with(&ks.tx, &[1], &[0]))?;
 			if needed > fee {
 				fee = needed;
@@ -749,5 +792,130 @@ mod test {
 		assert_eq!(v1_program(&v0), None);
 		assert_eq!(parse_outpoint(&format!("{}:3", "ab".repeat(32))).unwrap().vout, 3);
 		assert!(parse_outpoint("nope").is_err());
+	}
+
+	#[test]
+	fn fill_leaf_guards_issuance_and_legacy_refund_stays_spendable() {
+		let mut a = [0u8; 32];
+		let mut b = [0u8; 32];
+		for i in 0..32 {
+			a[i] = i as u8;
+			b[i] = 32 + i as u8;
+		}
+		let o = FillOrder {
+			asset_a: AssetId::from_byte_array(a),
+			asset_b: AssetId::from_byte_array(b),
+			rate_num: 3,
+			rate_den: 7,
+			maker_prog: [0x11; 32],
+			min_lot: 500_000_000,
+			expiry_locktime: 400,
+			maker_x: [0x22; 32],
+		};
+		let leaf = o.fill_leaf();
+		assert!(leaf.as_bytes().starts_with(&[0xcd, 0xcc, 0x00, 0x88]), "FILL leaf must start with issuance guard");
+		assert_eq!(hex(o.script_pubkey().as_bytes()), "5120e2efa7e374b19b18b9ec28957013aa2dd746e581e2ba83e850607e0f8f45f15d");
+		assert_eq!(hex(o.legacy_script_pubkey().as_bytes()), "5120b22544534c99090050a06eece12231a2321f4144661ab3964408d5780821afaa");
+		assert_eq!(o.legacy_fill_leaf().as_bytes(), &leaf.as_bytes()[4..]);
+
+		// FillOrder::check refuses both new issuance and reissuance on the covenant input.
+		let plan = o.plan(1_000_000_000, 1_000_000_000).unwrap();
+		let mut tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![plan.credit.txout()],
+		};
+		assert!(o.check(&tx, 0, 1_000_000_000).is_ok());
+
+		tx.input[0].asset_issuance = elements::AssetIssuance {
+			asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+			asset_entropy: [0x42; 32],
+			amount: elements::confidential::Value::Explicit(100),
+			inflation_keys: elements::confidential::Value::Null,
+			..Default::default()
+		};
+		assert!(o.check(&tx, 0, 1_000_000_000).is_err(), "new issuance must be refused");
+
+		tx.input[0].asset_issuance.asset_blinding_nonce = elements::secp256k1_zkp::Tweak::from_slice(&[0x77; 32]).unwrap();
+		assert!(o.check(&tx, 0, 1_000_000_000).is_err(), "reissuance must be refused");
+
+		// Legacy refund spends legacy_script_pubkey with legacy control block
+		// (sibling = GOLD_LEGACY_FILL_HASH) for both reserve and fee-coin paths.
+		let secp = elements::secp256k1_zkp::Secp256k1::new();
+		let maker_kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[0x22; 32]).unwrap();
+		let mut o_signed = o.clone();
+		o_signed.maker_x = maker_kp.x_only_public_key().0.serialize();
+		let genesis = elements::BlockHash::all_zeros();
+		let at = OutPoint::new(Txid::from_str(&"11".repeat(32)).unwrap(), 0);
+		let dest = elements::script::Builder::new().push_int(1).push_slice(&[0x33; 32]).into_script();
+		let ks_new = o_signed.refund_tx(at, 1_000_000_000, &[ExplicitOutput::new(o_signed.asset_a, 999_995_000, dest.clone())], &FeeSource::Reserve).unwrap();
+		let ks_leg = o_signed.legacy_refund_tx(at, 1_000_000_000, &[ExplicitOutput::new(o_signed.asset_a, 999_995_000, dest.clone())], &FeeSource::Reserve).unwrap();
+		assert_ne!(ks_new.prevouts[0].script_pubkey, ks_leg.prevouts[0].script_pubkey);
+		assert_eq!(ks_leg.prevouts[0].script_pubkey, o_signed.legacy_script_pubkey());
+		assert_eq!(ks_new.prevouts[0].script_pubkey, o_signed.script_pubkey());
+		let sg = arca_covenant::sign::sign_digest(&maker_kp, &ks_leg.sighash(genesis).unwrap(), &[0u8; 32]);
+		let finished = ks_leg.finish(vec![sg.as_ref().to_vec()]);
+		let w = &finished.tx.input[0].witness.script_witness;
+		assert_eq!(w.len(), 3, "signed legacy REFUND witness is [sig, refund_leaf, control_block]");
+		assert_eq!(w[1], o_signed.refund_leaf().to_bytes());
+		let expected_cb = o_signed.legacy_output().control_block(&o_signed.refund_leaf()).unwrap();
+		assert_eq!(w[2], expected_cb);
+		let legacy_fill_hash = arca_covenant::taptree::leaf_hash(&o_signed.legacy_fill_leaf()).to_byte_array();
+		assert_eq!(&w[2][33..65], &legacy_fill_hash, "control block commits legacy FILL sibling hash");
+		// Fee-coin path also uses legacy_script_pubkey and legacy control block.
+		let fee_coin = elements::TxOut {
+			asset: elements::confidential::Asset::Explicit(o_signed.asset_b),
+			value: elements::confidential::Value::Explicit(50_000),
+			nonce: elements::confidential::Nonce::Null,
+			script_pubkey: dest.clone(),
+			witness: Default::default(),
+		};
+		let fee_src = FeeSource::Coin {
+			outpoint: OutPoint::new(Txid::from_str(&"22".repeat(32)).unwrap(), 1),
+			coin: fee_coin,
+			fee: 2_000,
+			change: dest.clone(),
+		};
+		let ks_coin = o_signed.legacy_refund_tx(at, 1_000_000_000, &[ExplicitOutput::new(o_signed.asset_a, 1_000_000_000, dest)], &fee_src).unwrap();
+		assert_eq!(ks_coin.prevouts[0].script_pubkey, o_signed.legacy_script_pubkey());
+		let sg_coin = arca_covenant::sign::sign_digest(&maker_kp, &ks_coin.sighash(genesis).unwrap(), &[1u8; 32]);
+		let fin_coin = ks_coin.finish(vec![sg_coin.as_ref().to_vec()]);
+		assert_eq!(fin_coin.tx.input[0].witness.script_witness[2], expected_cb);
+
+		// Take::legacy_id differs from Take::id and commits legacy_script_pubkey.
+		let take = arca_covenant::Take {
+			order: at,
+			terms: o.clone(),
+			locked: 1_000_000_000,
+			filled: 500_000_000,
+			inputs: vec![LeafId([1; 32])],
+			leaf: arca_covenant::TakeLeaf {
+				asset: o.asset_a,
+				value: 500_000_000,
+				template: arca_covenant::Template::Vtxo1,
+				owner: maker_kp.x_only_public_key().0,
+				owner_nonce: [2; 32],
+				exit_delay: RelativeTime::from_units(10).unwrap(),
+			},
+			fee: (o.asset_b, 500),
+			not_before: None,
+		};
+		let chain = arca_covenant::Chain::new(genesis);
+		let op_key = maker_kp.x_only_public_key().0;
+		assert_ne!(take.id(&chain, &op_key), take.legacy_id(&chain, &op_key));
+
+		// FillOrder::legacy_check accepts a partial fill resting at legacy_script_pubkey
+		// while FillOrder::check refuses it.
+		let part_credit = ExplicitOutput::new(o.asset_b, o.price(500_000_000).unwrap(), o.maker_script_pubkey());
+		let leg_rest = ExplicitOutput::new(o.asset_a, 500_000_000, o.legacy_script_pubkey());
+		let leg_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn::default()],
+			output: vec![part_credit.txout(), leg_rest.txout()],
+		};
+		assert!(o.check(&leg_tx, 0, 1_000_000_000).is_err(), "guarded check must refuse legacy remainder");
+		assert_eq!(o.legacy_check(&leg_tx, 0, 1_000_000_000).unwrap().remainder, 500_000_000);
 	}
 }
