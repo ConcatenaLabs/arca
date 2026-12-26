@@ -995,9 +995,11 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 	r.server.reload(&config).await.unwrap();
 	r.config = config;
 
-	// Fund the operator wallet in both Z and X so rounds and external-fee watcher payouts are funded.
+	// Fund the operator wallet in both Z and multiple X coins so rounds and concurrent external-fee watcher payouts are funded.
 	r.fund_wallet_in(z, 50_000_000).await;
-	r.fund_wallet_in(r.x, 50_000_000).await;
+	for _ in 0..5 {
+		r.fund_wallet_in(r.x, 10_000_000).await;
+	}
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
@@ -1119,7 +1121,6 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 		landing_allowance: Some(0),
 		record_formats: arca_covenant::RECORD_FORMATS.iter().map(|s| (*s).to_string()).collect(),
 	}).await.unwrap();
-	r.server.store.accept_receive(&rx1_hash, &rx1_pid, rx1_timeout, 500).await.unwrap();
 	let rx1_u_pre = random32();
 	r.server.store.insert_participation(&NewParticipation {
 		id: rx1_pid,
@@ -1156,6 +1157,7 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 		record_formats: arca_covenant::RECORD_FORMATS.iter().map(|s| (*s).to_string()).collect(),
 		arriving: vec![],
 	}).await.unwrap();
+	r.server.store.accept_receive(&rx1_hash, &rx1_pid, rx1_timeout, 500).await.unwrap();
 
 	let mixed_round = r.server.rounds.run_round().await.unwrap().expect("mixed round built");
 	r.produce().await;
@@ -1228,6 +1230,8 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 	let paused_p = r.server.store.participation(&rx_pause_pid).await.unwrap().expect("paused participation");
 	assert_eq!(paused_p.state, ParticipationState::Void, "0-input htlc-3 participation must be voided when Z is paused");
 	tokio::task::block_in_place(|| iss.lift(&mut r, pause_op, &pause_target));
+	r.produce().await;
+	r.synced().await;
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
@@ -1332,7 +1336,7 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 	let fc = r.purse.take_coin(r.x);
 	let _rx_leaf_txid = pay_on_chain(&mut r, rx_vl.branch.entry_tx(cur_at, rx_upre, &FeeSource::Coin { outpoint: fc.0, coin: fc.1, fee: 1_000, change: op_true() }).unwrap().tx);
 	r.produce().await;
-	advance_mtp(&r, (rx1_timeout - mtp(&r).to_consensus_u32()) + op_delay.seconds() as u32 + 600).await;
+	advance_mtp(&r, rx1_timeout.saturating_sub(mtp(&r).to_consensus_u32()) + op_delay.seconds() as u32 + 600).await;
 	r.produce().await;
 	r.synced().await;
 	r.server.watcher.pass().await.unwrap();
