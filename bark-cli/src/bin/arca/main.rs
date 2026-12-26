@@ -249,8 +249,8 @@ enum Cmd {
 		spread: bool,
 	},
 	/// Every message the operator key signed that the wallet's coins rest
-	/// on, as evidence lines (`{"lines": […]}`): what the wallet hands a
-	/// watcher.
+	/// on, as evidence lines (`{"lines": […], "unread": N}`): reads every
+	/// coin not kept yet without stopping at a slice, to hand a watcher.
 	BondEvidence,
 	/// Compares the wallet's evidence and every file of others' under each
 	/// salt, reads the chain and the mempool for spends of the coins they
@@ -1725,7 +1725,7 @@ fn run(cli: Cli) -> Result<Value, bark::arca::Error> {
 			Some(o) => return Err(bark::arca::Error::Parse(format!("{:?}: on or off", o)).into()),
 		}),
 		Cmd::Bond => w.bond(),
-		Cmd::BondEvidence => w.bond_evidence().map(|lines| json!({"lines": lines})),
+		Cmd::BondEvidence => w.bond_evidence_all().map(|(lines, unread)| json!({"lines": lines, "unread": unread})),
 		Cmd::InstantBudget { share } => w.set_instant_budget_text(&share),
 		Cmd::InstantLimit { value } => w.set_instant_limit_text(&value),
 		Cmd::CoinPlaces => w.coin_places(),

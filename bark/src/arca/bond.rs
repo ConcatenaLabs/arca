@@ -101,11 +101,15 @@ pub const FIRST_SCAN: u64 = 20_000;
 /// How many blocks `watch-bond` reads before it notes how far it read.
 pub const SCAN_CHUNK: u64 = 128;
 /// The store key prefix under which a coin's evidence is kept once read
-/// (`watch_bond`), by its leaf id: a coin's record never changes.
+/// (`watch_bond`, `bond_evidence`), by its leaf id: a coin's record never changes.
 pub const EVIDENCE_KEY: &str = "bond_evidence:";
+/// The leaf id a sliced [`Wallet::watch_bond`] evidence pass last attempted
+/// before stopping at [`SCAN_SLICE`], so the next slice starts after it and
+/// a slow failing coin cannot starve later coins.
+const EVIDENCE_CURSOR: &str = "bond_evidence_cursor";
 /// How long one `watch-bond` reads blocks, and reads coins' evidence not
 /// kept yet, before it stops and says more is left (`scanned.more`,
-/// `evidence_unread`): the next run reads on from where it stopped.
+/// `evidence.unread`): the next run reads on from where it stopped.
 pub const SCAN_SLICE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// A coin's lifetime, the longest a coin the operator makes lives from its
@@ -188,6 +192,62 @@ pub fn read_line(v: &Value) -> Result<([u8; 32], Signed), Error> {
 	let signature = Signature::from_slice(&unhex(v["signature"].as_str().unwrap_or_default())?)
 		.map_err(|e| Error::Parse(format!("an evidence line's signature: {}", e)))?;
 	Ok((salt, Signed { form, rest, signature }))
+}
+
+/// Expected number of co-signed evidence lines carried by `record`
+/// ([`arca_covenant::bond::cosigned_by`]): two per reassignment input plus
+/// one per in-tree fill order, recursively down its lineage.
+fn expected_evidence_lines(record: &arca_covenant::CoinRecord) -> usize {
+	match record {
+		arca_covenant::CoinRecord::Leaf { .. }
+		| arca_covenant::CoinRecord::Board(_)
+		| arca_covenant::CoinRecord::Accumulator { .. } => 0,
+		arca_covenant::CoinRecord::Transfer(t) => t.inputs.iter().map(|i| 2 + expected_evidence_lines(&i.coin)).sum(),
+		arca_covenant::CoinRecord::Fill(f) => 1 + expected_evidence_lines(&f.fill.order)
+			+ f.fill.inputs.iter().map(|i| 2 + expected_evidence_lines(&i.coin)).sum::<usize>(),
+	}
+}
+
+/// A cached [`EVIDENCE_KEY`] entry read back: requires non-empty `lines`,
+/// `bases`, and `roots` arrays whose entries parse cleanly, whose line count
+/// matches `expected_lines` when known, and whose signatures verify under
+/// `chain` and `operator`, so any corrupted or truncated cache row is rebuilt
+/// from the coin's record rather than silently losing evidence or anchors.
+fn parse_cached_evidence(
+	raw: &str,
+	chain: &arca_covenant::Chain,
+	operator: &XOnlyPublicKey,
+	expected_lines: Option<usize>,
+	verified: &mut BTreeSet<([u8; 32], [u8; 64])>,
+) -> Option<(Vec<Value>, Vec<Txid>, Vec<OutPoint>)> {
+	let k: Value = serde_json::from_str(raw).ok()?;
+	let lines = k.get("lines")?.as_array()?;
+	if lines.is_empty() || expected_lines.is_some_and(|n| lines.len() != n) {
+		return None;
+	}
+	for line in lines {
+		let (salt, signed) = read_line(line).ok()?;
+		let d = bond::digest(chain, signed.form, &salt, &signed.rest);
+		let key = (d, *signed.signature.as_ref());
+		if !verified.contains(&key) {
+			if !arca_covenant::sign::verify_digest(&signed.signature, &d, operator) {
+				return None;
+			}
+			verified.insert(key);
+		}
+	}
+	let bases = k.get("bases")?.as_array()?
+		.iter()
+		.map(|t| t.as_str().and_then(|s| Txid::from_str(s).ok()))
+		.collect::<Option<Vec<Txid>>>()?;
+	let roots = k.get("roots")?.as_array()?
+		.iter()
+		.map(|o| o.as_str().and_then(|s| OutPoint::from_str(s).ok()))
+		.collect::<Option<Vec<OutPoint>>>()?;
+	if bases.is_empty() || roots.is_empty() {
+		return None;
+	}
+	Some((lines.clone(), bases, roots))
 }
 
 /// The asset and amount of the coin a rebindable message's rest names: the
@@ -668,9 +728,24 @@ impl Wallet {
 	}
 
 	/// Every message the operator key signed that the wallet's coins rest
-	/// on, as evidence lines: what the wallet hands a watcher.
+	/// on, as evidence lines: what the wallet hands a watcher. Unlike
+	/// [`Self::watch_bond`], reads every coin not kept yet without stopping
+	/// at [`SCAN_SLICE`]. Omits the count of any coins whose lineage could
+	/// not be read (missing base transaction, undecodable or unresolvable
+	/// record); callers that need to know whether the list is partial should
+	/// use [`Self::bond_evidence_all`].
 	pub fn bond_evidence(&self) -> Result<Vec<Value>, Error> {
-		Ok(self.evidence_by_coin()?.0.into_iter().map(|(line, _, _)| line).collect())
+		Ok(self.bond_evidence_all()?.0)
+	}
+
+	/// [`Self::bond_evidence`], with the count of out-of-round coins whose
+	/// evidence could not be read (for example because a base transaction is
+	/// not on the chain now or a coin record could not be decoded or
+	/// resolved). Node and store errors return `Err` after keeping what was
+	/// already read.
+	pub fn bond_evidence_all(&self) -> Result<(Vec<Value>, usize), Error> {
+		let (rows, unread) = self.evidence_by_coin(None)?;
+		Ok((rows.into_iter().map(|(line, _, _)| line).collect(), unread))
 	}
 
 	/// The evidence of every coin the wallet holds or held out of round:
@@ -678,45 +753,118 @@ impl Wallet {
 	/// transactions and root outputs of the coin's lineage. A coin's record
 	/// never changes, so what it yields is kept in the store by its leaf id
 	/// ([`EVIDENCE_KEY`]) once read, and read again only for coins not kept
-	/// yet: at most for [`SCAN_SLICE`] a call, the rest at the next, so a
-	/// wallet of a long history is never held for minutes ahead of a
-	/// person's command. Answers the evidence and how many coins are left
-	/// unread (their salts are watched from their own base once read, as a
-	/// salt new to a run always is).
-	fn evidence_by_coin(&self) -> Result<(Vec<(Value, Vec<Txid>, Vec<OutPoint>)>, usize), Error> {
-		let now = self.now()?;
+	/// yet. When `slice` is `Some`, stops after that much time once at least
+	/// one uncached coin has been read, so periodic upkeep (`watch_bond`)
+	/// never holds a wallet of a long history for minutes ahead of a
+	/// person's command, and skips per-coin base/record failures without
+	/// aborting the watch (returning only slice-deferred coins in the unread
+	/// count); when `None` (`bond_evidence`), reads every uncached coin,
+	/// propagates node and store errors after keeping progress, and returns
+	/// the count of coins whose record or missing base could not be read.
+	fn evidence_by_coin(&self, slice: Option<std::time::Duration>)
+		-> Result<(Vec<(Value, Vec<Txid>, Vec<OutPoint>)>, usize), Error>
+	{
+		const KEEP_FLUSH: usize = 64;
+		let strict = slice.is_none();
 		let started = web_time::Instant::now();
+		let mut last_flush = started;
+		let mut now: Option<arca_covenant::MedianTime> = None;
 		let mut seen: BTreeMap<([u8; 32], Vec<u8>), usize> = BTreeMap::new();
+		let mut verified: BTreeSet<([u8; 32], [u8; 64])> = BTreeSet::new();
 		let mut out: Vec<(Value, Vec<Txid>, Vec<OutPoint>)> = vec![];
 		let mut left = 0usize;
+		let mut attempted = 0usize;
+		let mut last_attempted: Option<String> = None;
 		let mut keep: Vec<(String, String)> = vec![];
-		for c in self.store.coins()? {
-			if c.kind != "transfer" && c.kind != "fill" {
-				continue;
+		let flush = |keep: &mut Vec<(String, String)>, last_flush: &mut web_time::Instant| -> Result<(), Error> {
+			if !keep.is_empty() {
+				let entries: Vec<(&str, String)> = keep.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+				self.store.set_metas(&entries)?;
+				keep.clear();
+				*last_flush = web_time::Instant::now();
 			}
+			Ok(())
+		};
+		let mut coins: Vec<_> = self.store.coins()?.into_iter()
+			.filter(|c| c.kind == "transfer" || c.kind == "fill")
+			.collect();
+		let cursor = if !strict {
+			self.store.meta(EVIDENCE_CURSOR)?.filter(|s| !s.is_empty())
+		} else {
+			None
+		};
+		if let Some(ref cur) = cursor {
+			if let Some(pos) = coins.iter().position(|c| c.leaf_id == *cur) {
+				let len = coins.len();
+				coins.rotate_left((pos + 1) % len);
+			}
+		}
+		for c in coins {
 			let key = format!("{}{}", EVIDENCE_KEY, c.leaf_id);
-			let kept: Option<Value> = self.store.meta(&key)?.and_then(|v| serde_json::from_str(&v).ok());
-			let (lines, bases, roots): (Vec<Value>, Vec<Txid>, Vec<OutPoint>) = match kept {
-				Some(k) => {
-					let lines = k["lines"].as_array().cloned().unwrap_or_default();
-					let bases = k["bases"].as_array().into_iter().flatten().filter_map(|t| t.as_str().and_then(|t| Txid::from_str(t).ok())).collect();
-					let roots = k["roots"].as_array().into_iter().flatten().filter_map(|o| o.as_str().and_then(|o| OutPoint::from_str(o).ok())).collect();
-					(lines, bases, roots)
+			let decoded = Self::record_of(&c);
+			let expected = decoded.as_ref().ok().map(expected_evidence_lines);
+			let kept = match self.store.meta(&key) {
+				Ok(v) => v.as_deref().and_then(|raw| parse_cached_evidence(raw, &self.genesis, &self.operator, expected, &mut verified)),
+				Err(e) => {
+					let _ = flush(&mut keep, &mut last_flush);
+					return Err(e);
 				},
+			};
+			let (lines, bases, roots): (Vec<Value>, Vec<Txid>, Vec<OutPoint>) = match kept {
+				Some(cached) => cached,
 				None => {
-					if started.elapsed() >= SCAN_SLICE {
+					if attempted > 0 && slice.is_some_and(|limit| started.elapsed() >= limit) {
 						left += 1;
 						continue;
 					}
-					let Ok(record) = Self::record_of(&c) else { continue };
-					let Ok(txs) = self.base_txs(&record) else { continue };
+					let Ok(record) = decoded else {
+						if strict {
+							left += 1;
+						}
+						continue;
+					};
+					attempted += 1;
+					last_attempted = Some(c.leaf_id.clone());
+					let txs = match self.base_txs(&record) {
+						Ok(txs) => txs,
+						Err(_) if !strict => continue,
+						Err(Error::Missing(_) | Error::Parse(_) | Error::Refused(_) | Error::Unread(_)) => {
+							left += 1;
+							continue;
+						},
+						Err(e) => {
+							let _ = flush(&mut keep, &mut last_flush);
+							return Err(e);
+						},
+					};
+					let now = match now {
+						Some(n) => n,
+						None => match self.now() {
+							Ok(n) => {
+								now = Some(n);
+								n
+							},
+							Err(e) => {
+								let _ = flush(&mut keep, &mut last_flush);
+								return Err(e);
+							},
+						},
+					};
 					let policy: WalletPolicy = self.followed_policy(c.expiry, now);
-					let Ok(valid) = self.resolve(&record, &txs, &policy) else { continue };
+					let Ok(valid) = self.resolve(&record, &txs, &policy) else {
+						if strict {
+							left += 1;
+						}
+						continue;
+					};
 					let bases: Vec<Txid> = txs.iter().map(|t| t.txid()).collect();
 					let roots = valid.roots();
 					let lines: Vec<Value> = bond::cosigned_by(&valid).iter().map(|e| evidence_line(&e.salt, &e.signed)).collect();
 					keep.push((key, json!({"lines": lines, "bases": bases.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
 						"roots": roots.iter().map(|o| o.to_string()).collect::<Vec<_>>()}).to_string()));
+					if keep.len() >= KEEP_FLUSH || last_flush.elapsed() >= SCAN_SLICE {
+						flush(&mut keep, &mut last_flush)?;
+					}
 					(lines, bases, roots)
 				},
 			};
@@ -734,10 +882,18 @@ impl Wallet {
 				}
 			}
 		}
-		if !keep.is_empty() {
-			let entries: Vec<(&str, String)> = keep.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
-			self.store.set_metas(&entries)?;
+		if !strict {
+			if left > 0 {
+				if let Some(cur) = last_attempted {
+					keep.push((EVIDENCE_CURSOR.to_string(), cur));
+				}
+			} else if cursor.is_some() {
+				keep.push((EVIDENCE_CURSOR.to_string(), String::new()));
+			}
+		} else if left == 0 && self.store.meta(EVIDENCE_CURSOR)?.is_some_and(|s| !s.is_empty()) {
+			keep.push((EVIDENCE_CURSOR.to_string(), String::new()));
 		}
+		flush(&mut keep, &mut last_flush)?;
 		Ok((out, left))
 	}
 
@@ -766,7 +922,7 @@ impl Wallet {
 		// Every line counts only when the operator key signed it.
 		let mut by_salt: BTreeMap<[u8; 32], Vec<Signed>> = BTreeMap::new();
 		let (mut good, mut bad) = (0usize, 0usize);
-		let (own, unread) = self.evidence_by_coin()?;
+		let (own, unread) = self.evidence_by_coin(Some(SCAN_SLICE))?;
 		// The signatures read from the chain and the mempool before: kept, so
 		// a stretch of the chain noted as read is never read again.
 		let mut found: Vec<Value> = self.store.meta(BOND_FOUND)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
@@ -1240,5 +1396,493 @@ mod test {
 		assert_eq!(check("a kept by one void participation of three hundred"), ids(&[a]));
 		w.store.set_coin_state(d, "given", "participation p3").unwrap();
 		assert_eq!(check("d given again under p3 expired"), ids(&[a, d]));
+	}
+
+	/// A mock JSON-RPC node for `bond_evidence` tests: holds confirmed base
+	/// transactions at block 0, optionally delays every `getrawtransaction`
+	/// call, optionally returns an RPC error for a chosen txid, and counts
+	/// `getrawtransaction` requests.
+	struct EvidenceNode {
+		url: String,
+		addr: std::net::SocketAddr,
+		delay: std::sync::Arc<std::sync::Mutex<std::time::Duration>>,
+		fail_tx: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+		fail_tx_delay: std::sync::Arc<std::sync::Mutex<std::time::Duration>>,
+		fail_block: std::sync::Arc<std::sync::atomic::AtomicBool>,
+		fail_all: std::sync::Arc<std::sync::atomic::AtomicBool>,
+		raw_tx_calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+		stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+		handle: Option<std::thread::JoinHandle<()>>,
+	}
+
+	impl Drop for EvidenceNode {
+		fn drop(&mut self) {
+			self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+			let _ = std::net::TcpStream::connect(self.addr);
+			if let Some(h) = self.handle.take() {
+				let _ = h.join();
+			}
+		}
+	}
+
+	impl EvidenceNode {
+		fn start(txids: Vec<String>) -> Self {
+			use std::io::{Read, Write};
+			use std::sync::atomic::{AtomicBool, Ordering};
+			use std::sync::{Arc, Mutex};
+			use elements::hashes::Hash as _;
+			let genesis_tx = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![],
+				output: vec![],
+			};
+			let block = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: elements::BlockHash::all_zeros(),
+					merkle_root: elements::TxMerkleNode::from_byte_array(genesis_tx.txid().to_byte_array()),
+					time: 1_800_000_000,
+					height: 0,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+					pos_witness: None,
+				},
+				txdata: vec![genesis_tx],
+			};
+			let block_hash = block.block_hash().to_string();
+			let block_hex = hex(&elements::encode::serialize(&block));
+			let known: Arc<BTreeSet<String>> = Arc::new(txids.into_iter().collect());
+			let delay = Arc::new(Mutex::new(std::time::Duration::ZERO));
+			let fail_tx: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+			let fail_tx_delay = Arc::new(Mutex::new(std::time::Duration::ZERO));
+			let fail_block = Arc::new(AtomicBool::new(false));
+			let fail_all = Arc::new(AtomicBool::new(false));
+			let raw_tx_calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+			let stop = Arc::new(AtomicBool::new(false));
+			let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+			let addr = l.local_addr().unwrap();
+			let (d, f, fd, fb, fa, c, st) = (delay.clone(), fail_tx.clone(), fail_tx_delay.clone(), fail_block.clone(), fail_all.clone(), raw_tx_calls.clone(), stop.clone());
+			let handle = std::thread::spawn(move || {
+				for stream in l.incoming() {
+					if st.load(Ordering::SeqCst) {
+						break;
+					}
+					let Ok(mut s) = stream else { continue };
+					let mut got = vec![];
+					let mut buf = [0u8; 4096];
+					let mut body_start = 0usize;
+					loop {
+						let Ok(n) = s.read(&mut buf) else { break };
+						if n == 0 {
+							break;
+						}
+						got.extend_from_slice(&buf[..n]);
+						let text = String::from_utf8_lossy(&got).to_string();
+						if let Some(end) = text.find("\r\n\r\n") {
+							body_start = end + 4;
+							let len = text[..end].lines()
+								.find_map(|h| h.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+								.unwrap_or(0);
+							if got.len() >= body_start + len {
+								break;
+							}
+						}
+					}
+					if got.is_empty() {
+						continue;
+					}
+					let req: Value = serde_json::from_slice(&got[body_start..]).unwrap_or(Value::Null);
+					let answer = |call: &Value| {
+						let id = call["id"].clone();
+						if fa.load(Ordering::SeqCst) {
+							return json!({"id": id, "result": null, "error": {"code": -1, "message": "node offline"}});
+						}
+						let method = call["method"].as_str().unwrap_or("");
+						let result = match method {
+							"getblockchaininfo" => json!({
+								"chain": "elementsregtest", "blocks": 0, "headers": 0,
+								"bestblockhash": block_hash, "mediantime": 1_800_000_000u64,
+								"initialblockdownload": false,
+							}),
+							"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+							"getrawmempool" => json!([]),
+							"getblockhash" => json!(block_hash),
+							"getblock" => {
+								if fb.load(Ordering::SeqCst) {
+									return json!({"id": id, "result": null, "error": {"code": -1, "message": "Block not available (pruned data)"}});
+								}
+								json!(block_hex)
+							},
+							"getblockheader" => json!({
+								"hash": block_hash, "confirmations": 1, "height": 0,
+								"mediantime": 1_800_000_000u64,
+							}),
+							"scantxoutset" => json!({"success": true, "unspents": []}),
+							"getrawtransaction" => {
+								let txid = call["params"][0].as_str().unwrap_or("").to_string();
+								c.lock().unwrap().push(txid.clone());
+								let wait = *d.lock().unwrap();
+								if !wait.is_zero() {
+									std::thread::sleep(wait);
+								}
+								if f.lock().unwrap().as_deref() == Some(txid.as_str()) {
+									let fwait = *fd.lock().unwrap();
+									if !fwait.is_zero() {
+										std::thread::sleep(fwait);
+									}
+									return json!({"id": id, "result": null, "error": {"code": -28, "message": "Loading block index..."}});
+								}
+								if known.contains(&txid) {
+									json!({"txid": txid, "blockhash": block_hash})
+								} else {
+									return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such mempool or blockchain transaction"}});
+								}
+							},
+							_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+						};
+						json!({"id": id, "result": result, "error": null})
+					};
+					let out = match &req {
+						Value::Array(calls) => Value::Array(calls.iter().map(answer).collect()),
+						call => answer(call),
+					}.to_string();
+					let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				}
+			});
+			Self { url: format!("http://{}/", addr), addr, delay, fail_tx, fail_tx_delay, fail_block, fail_all, raw_tx_calls, stop, handle: Some(handle) }
+		}
+	}
+
+	/// A cryptographically valid out-of-round `transfer` coin resting on its
+	/// own board base transaction, signed by the test wallet's pinned operator
+	/// key (`[7; 32]`): resolves cleanly and yields two co-signed evidence
+	/// lines (the board's salt and the checkpoint's salt).
+	fn make_signed_transfer_coin(w: &Wallet, n: u8) -> (super::super::store::CoinRow, Transaction) {
+		use arca_covenant::{BoardRecord, CoinRecord, MedianTime, NewLeaf, Pair, Template, Transfer, TransferInput, TransferPlan};
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		let secp = Secp256k1::new();
+		let op = Keypair::from_seckey_slice(&secp, &[7; 32]).unwrap();
+		let sender = Keypair::from_seckey_slice(&secp, &[n.wrapping_add(10); 32]).unwrap();
+		let delay = w.exit_delay();
+		let board = BoardRecord {
+			template: Template::Board1,
+			owner: sender.x_only_public_key().0,
+			owner_nonce: [n ^ 0x80; 32],
+			operator_nonce: [n ^ 0x40; 32],
+			exit_delay: delay,
+			asset: x(),
+			value: 10_000,
+			chain: w.genesis,
+			operator: w.operator,
+			landing: None,
+		};
+		let base_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_height(n as u32).unwrap(),
+			input: vec![],
+			output: vec![board.output().txout()],
+		};
+		let now = MedianTime::from_consensus(1_800_000_000).unwrap();
+		let policy = w.followed_policy(u32::MAX, now);
+		let board_record = CoinRecord::Board(board);
+		let resolved_board = board_record.resolve(std::slice::from_ref(&base_tx), &policy).unwrap();
+		let owner_nonce = [n; 32];
+		let owner = w.keys.leaf_xonly(&owner_nonce).unwrap();
+		let leaf = NewLeaf {
+			lock_landing: None,
+			owner,
+			owner_nonce,
+			creator_nonce: [n ^ 0x20; 32],
+			exit_delay: delay,
+			htlc: None,
+			landing: None,
+			v2: false,
+			lock: None,
+		};
+		let outputs = vec![ExplicitOutput::new(x(), 9_800, leaf.policy(w.operator, w.genesis).script_pubkey())];
+		let plan = TransferPlan { inputs: vec![(resolved_board, 9_900)], outputs: outputs.clone(), checkpoint_exit: false, locks: vec![] };
+		let pair = |m: arca_covenant::CsfsMessage| Pair {
+			operator: arca_covenant::sign::sign_digest(&op, &m.digest, &[n; 32]),
+			owner: arca_covenant::sign::sign_digest(&sender, &m.digest, &[n ^ 1; 32]),
+		};
+		let record = CoinRecord::Transfer(Box::new(Transfer {
+			inputs: vec![TransferInput {
+				coin: board_record,
+				checkpoint_value: 9_900,
+				checkpoint: pair(plan.checkpoint_message(0).unwrap()),
+				reassignment: pair(plan.reassignment_message(0).unwrap()),
+				exit: false,
+				lock: None,
+			}],
+			outputs,
+			index: 0,
+			leaf,
+		}));
+		let valid = record.resolve(std::slice::from_ref(&base_tx), &policy).unwrap();
+		assert_eq!(bond::cosigned_by(&valid).len(), 2, "each transfer yields board + checkpoint evidence");
+		let leaf_id = valid.id.to_string();
+		let row = super::super::store::CoinRow {
+			leaf_id,
+			owner_nonce,
+			kind: "transfer".into(),
+			asset: x().to_string(),
+			value: 9_800,
+			record: record.to_bytes().unwrap(),
+			salt: valid.leaf.salt,
+			state: "live".into(),
+			note: String::new(),
+			expiry: u32::MAX,
+			bases: vec![base_tx.txid().to_string()],
+			spent_by: None,
+		};
+		(row, base_tx)
+	}
+
+	#[test]
+	fn bond_evidence_reads_every_unread_coin_past_scan_slice() {
+		use std::sync::atomic::Ordering;
+		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+		let coins: Vec<_> = (1..=10u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
+		let txids: Vec<String> = coins.iter().map(|(_, tx)| tx.txid().to_string()).collect();
+		let node = EvidenceNode::start(txids);
+		// 700 ms per coin: 1 coin exceeds a 100 ms watch slice, and the remaining
+		// 9 coins take 6.3 s, safely past the 5 s SCAN_SLICE.
+		*node.delay.lock().unwrap() = std::time::Duration::from_millis(700);
+		let w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
+		for (row, base_tx) in &coins {
+			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
+			w.store.use_nonce(&row.owner_nonce, &row.leaf_id).unwrap();
+			w.store.put_tx(&base_tx.txid().to_string(), &elements::encode::serialize(base_tx), "base").unwrap();
+			w.store.put_coin(row).unwrap();
+		}
+
+		// A single time-sliced watch pass reads only 1 of 10 coins and reports 9 unread.
+		let (sliced, unread) = w.evidence_by_coin(Some(std::time::Duration::from_millis(100))).unwrap();
+		assert_eq!(sliced.len(), 2, "one coin yields 2 co-signed lines");
+		assert_eq!(unread, 9, "the other 9 coins remain unread for the next watch slice");
+
+		// `bond_evidence_all` reads all 9 remaining coins past SCAN_SLICE (5 s) and leaves 0 unread.
+		let (lines, unread) = w.bond_evidence_all().unwrap();
+		assert_eq!(lines.len(), 20, "bond_evidence must read all 10 coins (20 lines), not stop at SCAN_SLICE");
+		assert_eq!(unread, 0);
+
+		// All 10 coins are now cached: `bond_evidence` answers completely without calling the node.
+		node.raw_tx_calls.lock().unwrap().clear();
+		node.fail_all.store(true, Ordering::SeqCst);
+		let cached = w.bond_evidence().unwrap();
+		assert_eq!(cached.len(), 20);
+		assert!(node.raw_tx_calls.lock().unwrap().is_empty());
+	}
+
+	#[test]
+	fn bond_evidence_reports_unread_for_missing_base_and_corrupt_record() {
+		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+		let coins: Vec<_> = (1..=3u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
+		// Node knows only the first 2 base transactions; coin 3's base is missing on-chain and not stored.
+		let txids: Vec<String> = coins[..2].iter().map(|(_, tx)| tx.txid().to_string()).collect();
+		let node = EvidenceNode::start(txids);
+		let mut w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
+		for (i, (row, base_tx)) in coins.iter().enumerate() {
+			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
+			w.store.use_nonce(&row.owner_nonce, &row.leaf_id).unwrap();
+			if i < 2 {
+				w.store.put_tx(&base_tx.txid().to_string(), &elements::encode::serialize(base_tx), "base").unwrap();
+			}
+			w.store.put_coin(row).unwrap();
+		}
+		// Add a 4th transfer coin with corrupt record bytes.
+		let corrupt_nonce = [0xee; 32];
+		let corrupt_id = "ee".repeat(32);
+		w.store.put_nonce(&corrupt_nonce, &w.keys.leaf_xonly(&corrupt_nonce).unwrap().serialize(), "receive").unwrap();
+		w.store.use_nonce(&corrupt_nonce, &corrupt_id).unwrap();
+		w.store.put_coin(&super::super::store::CoinRow {
+			leaf_id: corrupt_id.clone(),
+			owner_nonce: corrupt_nonce,
+			kind: "transfer".into(),
+			asset: x().to_string(),
+			value: 1_000,
+			record: vec![0xff, 0x00, 0x01],
+			salt: [0xee; 32],
+			state: "live".into(),
+			note: String::new(),
+			expiry: u32::MAX,
+			bases: vec![],
+			spent_by: None,
+		}).unwrap();
+
+		let (lines, unread) = w.bond_evidence_all().unwrap();
+		assert_eq!(lines.len(), 4, "2 valid coins yield 4 lines");
+		assert_eq!(unread, 2, "missing-base coin and corrupt-record coin are reported as unread");
+		assert!(w.store.meta(&format!("{}{}", EVIDENCE_KEY, coins[2].0.leaf_id)).unwrap().is_none());
+		assert!(w.store.meta(&format!("{}{}", EVIDENCE_KEY, corrupt_id)).unwrap().is_none());
+
+		let cmd = super::super::command::run(&mut w, "bond_evidence", &json!({})).unwrap();
+		assert_eq!(cmd["result"]["lines"].as_array().unwrap().len(), 4);
+		assert_eq!(cmd["result"]["unread"], json!(2));
+	}
+
+	#[test]
+	fn bond_evidence_errors_on_transient_rpc_failure_and_keeps_progress() {
+		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+		let coins: Vec<_> = (1..=5u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
+		let txids: Vec<String> = coins.iter().map(|(_, tx)| tx.txid().to_string()).collect();
+		let node = EvidenceNode::start(txids.clone());
+		let w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
+		for (row, base_tx) in &coins {
+			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
+			w.store.use_nonce(&row.owner_nonce, &row.leaf_id).unwrap();
+			w.store.put_tx(&base_tx.txid().to_string(), &elements::encode::serialize(base_tx), "base").unwrap();
+			w.store.put_coin(row).unwrap();
+		}
+		// Order coins as `store.coins()` returns them, then fail on the 4th coin.
+		let ordered: Vec<_> = w.store.coins().unwrap();
+		let fail_leaf = ordered[3].leaf_id.clone();
+		let fail_txid = coins.iter().find(|(r, _)| r.leaf_id == fail_leaf).unwrap().1.txid().to_string();
+		*node.fail_tx.lock().unwrap() = Some(fail_txid);
+
+		let err = w.bond_evidence().expect_err("transient RPC error must not silently return partial lines");
+		assert!(matches!(err, Error::Node(_)), "expected Error::Node, got {:?}", err);
+
+		// Coins read before the failure are cached so retrying resumes from the failed coin.
+		for row in &ordered[..3] {
+			assert!(w.store.meta(&format!("{}{}", EVIDENCE_KEY, row.leaf_id)).unwrap().is_some(),
+				"coin {} read before RPC failure should be cached", row.leaf_id);
+		}
+		assert!(w.store.meta(&format!("{}{}", EVIDENCE_KEY, fail_leaf)).unwrap().is_none());
+
+		node.raw_tx_calls.lock().unwrap().clear();
+		*node.fail_tx.lock().unwrap() = None;
+		let lines = w.bond_evidence().unwrap();
+		assert_eq!(lines.len(), 10, "retry reads remaining coins and returns all 10 lines");
+		assert_eq!(node.raw_tx_calls.lock().unwrap().len(), 2, "retry only fetches the 2 uncached coins");
+	}
+
+	#[test]
+	fn watch_bond_slice_skips_failing_coin_and_reads_remaining_coins() {
+		use std::sync::atomic::Ordering;
+		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+		let coins: Vec<_> = (1..=3u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
+		// Coin 0's base tx is missing locally and the node is pruned, returning RPC error on getblock.
+		let txids: Vec<String> = coins[1..].iter().map(|(_, tx)| tx.txid().to_string()).collect();
+		let node = EvidenceNode::start(txids);
+		node.fail_block.store(true, Ordering::SeqCst);
+		let w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
+		for (i, (row, base_tx)) in coins.iter().enumerate() {
+			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
+			w.store.use_nonce(&row.owner_nonce, &row.leaf_id).unwrap();
+			if i > 0 {
+				w.store.put_tx(&base_tx.txid().to_string(), &elements::encode::serialize(base_tx), "base").unwrap();
+			}
+			w.store.put_coin(row).unwrap();
+		}
+
+		// Periodic watch_bond (sliced) must NOT abort on one coin's pruned-node RPC error:
+		// it skips that coin, collects and caches the 2 readable coins, and leaves slice-unread at 0.
+		let (watched, unread) = w.evidence_by_coin(Some(SCAN_SLICE)).unwrap();
+		assert_eq!(watched.len(), 4, "readable coins' evidence must still be collected for slashing");
+		assert_eq!(unread, 0, "permanent coin failure must not loop watch_bond's unread counter forever");
+		assert!(w.store.meta(&format!("{}{}", EVIDENCE_KEY, coins[0].0.leaf_id)).unwrap().is_none());
+		assert!(w.store.meta(&format!("{}{}", EVIDENCE_KEY, coins[1].0.leaf_id)).unwrap().is_some());
+		assert!(w.store.meta(&format!("{}{}", EVIDENCE_KEY, coins[2].0.leaf_id)).unwrap().is_some());
+
+		// Explicit `bond_evidence_all` (unsliced) propagates the node error instead of silently omitting coin 0.
+		let err = w.bond_evidence_all().expect_err("explicit export must report node failure");
+		assert!(matches!(err, Error::Node(_)), "expected Error::Node, got {:?}", err);
+	}
+
+	#[test]
+	fn watch_bond_slice_rotates_past_slow_failing_coin() {
+		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+		let coins: Vec<_> = (1..=3u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
+		let txids: Vec<String> = coins.iter().map(|(_, tx)| tx.txid().to_string()).collect();
+		let node = EvidenceNode::start(txids);
+		let w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
+		for (row, base_tx) in &coins {
+			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
+			w.store.use_nonce(&row.owner_nonce, &row.leaf_id).unwrap();
+			w.store.put_tx(&base_tx.txid().to_string(), &elements::encode::serialize(base_tx), "base").unwrap();
+			w.store.put_coin(row).unwrap();
+		}
+		// Make ONLY the first coin in store order slow (250 ms > 150 ms slice) and failing;
+		// coins 1 and 2 stay fast so without cursor rotation slice 2 would starve them again.
+		let ordered = w.store.coins().unwrap();
+		let first_leaf = ordered[0].leaf_id.clone();
+		let first_txid = coins.iter().find(|(r, _)| r.leaf_id == first_leaf).unwrap().1.txid().to_string();
+		*node.fail_tx.lock().unwrap() = Some(first_txid.clone());
+		*node.fail_tx_delay.lock().unwrap() = std::time::Duration::from_millis(250);
+
+		// Slice 1 attempts the slow failing first coin and defers the remaining 2 coins.
+		let (s1, u1) = w.evidence_by_coin(Some(std::time::Duration::from_millis(150))).unwrap();
+		assert!(s1.is_empty());
+		assert_eq!(u1, 2);
+
+		// Slice 2 rotates past coin 0 (which is STILL slow and failing), reads and caches coins 1 and 2 first.
+		node.raw_tx_calls.lock().unwrap().clear();
+		let (s2, u2) = w.evidence_by_coin(Some(std::time::Duration::from_millis(150))).unwrap();
+		assert_eq!(s2.len(), 4, "coins after a slow failing first coin must not be starved");
+		assert_eq!(u2, 0);
+		assert_ne!(node.raw_tx_calls.lock().unwrap().first().map(String::as_str), Some(first_txid.as_str()),
+			"slice 2 must rotate past the previously attempted failing coin");
+	}
+
+	#[test]
+	fn bond_evidence_rebuilds_malformed_cached_entries() {
+		use std::sync::atomic::Ordering;
+		let seed_w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1/");
+		let coins: Vec<_> = (1..=6u8).map(|n| make_signed_transfer_coin(&seed_w, n)).collect();
+		let txids: Vec<String> = coins.iter().map(|(_, tx)| tx.txid().to_string()).collect();
+		let node = EvidenceNode::start(txids);
+		let w = super::super::wallet::wallet_at_for_tests("http://127.0.0.1:1/", &node.url);
+		for (row, base_tx) in &coins {
+			w.store.put_nonce(&row.owner_nonce, &w.keys.leaf_xonly(&row.owner_nonce).unwrap().serialize(), "receive").unwrap();
+			w.store.use_nonce(&row.owner_nonce, &row.leaf_id).unwrap();
+			w.store.put_tx(&base_tx.txid().to_string(), &elements::encode::serialize(base_tx), "base").unwrap();
+			w.store.put_coin(row).unwrap();
+		}
+		// Build clean cached entries first, then mutate ONLY the field under test on each coin.
+		let (good_all, _) = w.bond_evidence_all().unwrap();
+		assert_eq!(good_all.len(), 12);
+		let raw_of = |i: usize| -> Value {
+			serde_json::from_str(&w.store.meta(&format!("{}{}", EVIDENCE_KEY, coins[i].0.leaf_id)).unwrap().unwrap()).unwrap()
+		};
+		let mut c1_bad_base = raw_of(1);
+		c1_bad_base["bases"] = json!(["not-a-txid"]);
+		let mut c2_bad_root = raw_of(2);
+		c2_bad_root["roots"] = json!(["not-an-outpoint"]);
+		let mut c4_truncated = raw_of(4);
+		c4_truncated["lines"].as_array_mut().unwrap().pop();
+		let mut c5_bad_sig = raw_of(5);
+		let mut sig_bytes = unhex(c5_bad_sig["lines"][0]["signature"].as_str().unwrap()).unwrap();
+		sig_bytes[0] ^= 0xff;
+		c5_bad_sig["lines"][0]["signature"] = json!(hex(&sig_bytes));
+
+		// Seed 6 distinct forms of cache corruption:
+		// 0: invalid line, 1: valid lines + invalid base txid, 2: valid lines + invalid root outpoint,
+		// 3: empty arrays, 4: truncated evidence list, 5: syntactically valid bad signature.
+		w.store.set_meta(&format!("{}{}", EVIDENCE_KEY, coins[0].0.leaf_id), r#"{"lines":[null],"bases":[],"roots":[]}"#).unwrap();
+		w.store.set_meta(&format!("{}{}", EVIDENCE_KEY, coins[1].0.leaf_id), &c1_bad_base.to_string()).unwrap();
+		w.store.set_meta(&format!("{}{}", EVIDENCE_KEY, coins[2].0.leaf_id), &c2_bad_root.to_string()).unwrap();
+		w.store.set_meta(&format!("{}{}", EVIDENCE_KEY, coins[3].0.leaf_id), r#"{"lines":[],"bases":[],"roots":[]}"#).unwrap();
+		w.store.set_meta(&format!("{}{}", EVIDENCE_KEY, coins[4].0.leaf_id), &c4_truncated.to_string()).unwrap();
+		w.store.set_meta(&format!("{}{}", EVIDENCE_KEY, coins[5].0.leaf_id), &c5_bad_sig.to_string()).unwrap();
+
+		let (lines, unread) = w.bond_evidence_all().unwrap();
+		assert_eq!(lines.len(), 12, "all 6 corrupted/truncated cache entries must be reconstructed");
+		assert_eq!(unread, 0);
+
+		// All 6 cache entries were overwritten with valid data and now work offline.
+		let mut verified = BTreeSet::new();
+		for (row, _) in &coins {
+			let raw = w.store.meta(&format!("{}{}", EVIDENCE_KEY, row.leaf_id)).unwrap().unwrap();
+			let parsed = parse_cached_evidence(&raw, &w.genesis, &w.operator, Some(2), &mut verified)
+				.expect("rebuilt cache entry must parse and verify cleanly");
+			assert_eq!(parsed.0.len(), 2);
+			assert_eq!(parsed.1.len(), 1);
+			assert!(!parsed.2.is_empty());
+		}
+		node.fail_all.store(true, Ordering::SeqCst);
+		assert_eq!(w.bond_evidence_all().unwrap(), (lines, 0));
 	}
 }

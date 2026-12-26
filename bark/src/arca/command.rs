@@ -327,7 +327,7 @@ fn command_of(w: &mut Wallet, command: &str, a: &Value) -> Result<Value, Error> 
 		"leaf_template" => w.leaf_template(a["template"].as_str()),
 		"require_checkpoint_exit" => w.require_checkpoint_exit(a["on"].as_bool()),
 		"bond" => w.bond(),
-		"bond_evidence" => w.bond_evidence().map(|l| json!({"lines": l})),
+		"bond_evidence" => w.bond_evidence_all().map(|(l, unread)| json!({"lines": l, "unread": unread})),
 		"instant_budget" => {
 			let share = match &a["share"] {
 				Value::String(t) => t.clone(),
