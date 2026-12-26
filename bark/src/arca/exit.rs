@@ -3581,18 +3581,47 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 			let reject_msg = reject_cl.lock().unwrap().clone();
 			let fee_tx = Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([0xf1; 32]), 0),
+					..Default::default()
+				}],
 				output: vec![ExplicitOutput::new(ext_asset, cur_val, fee_spk_cl.clone()).txout()],
 			};
 			let fee_txid = fee_tx.txid().to_string();
 			let fee_tx_hex = hex(&elements::encode::serialize(&fee_tx));
 			let fee_spk_hex = hex(fee_spk_cl.as_bytes());
+			let mut conf_txs = vec![fee_tx.clone()];
+			conf_txs.extend(conf_list.iter().cloned());
+			let mut conf_blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
+					merkle_root: elements::TxMerkleNode::all_zeros(), time: 1_899_989_900, height: 95,
+					ext: Default::default(), bitcoin_anchor: Some((100, elements::BlockHash::all_zeros())), pos_witness: None,
+				},
+				txdata: conf_txs,
+			};
+			super::chain::commit_block_witnesses(&mut conf_blk);
+			let conf_hash = conf_blk.block_hash().to_string();
+			let conf_hdr_hex = hex(&elements::encode::serialize(&conf_blk.header));
+			let conf_blk_hex = hex(&elements::encode::serialize(&conf_blk));
+			let mut tip_blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000, prev_blockhash: conf_blk.block_hash(),
+					merkle_root: elements::TxMerkleNode::all_zeros(), time: 1_899_990_000, height: 100,
+					ext: Default::default(), bitcoin_anchor: Some((110, elements::BlockHash::all_zeros())), pos_witness: None,
+				},
+				txdata: vec![],
+			};
+			super::chain::commit_block_witnesses(&mut tip_blk);
+			let tip_hash = tip_blk.block_hash().to_string();
+			let tip_hdr_hex = hex(&elements::encode::serialize(&tip_blk.header));
+			let tip_blk_hex = hex(&elements::encode::serialize(&tip_blk));
 			let answer = |call: &Value| {
 				let id = call["id"].clone();
 				let m = call["method"].as_str().unwrap_or("");
 				let p0 = call["params"][0].as_str().unwrap_or("");
 				let res = match m {
-					"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": 100, "headers": 100, "bestblockhash": "00".repeat(31) + "01", "mediantime": 1_899_990_000u64, "initialblockdownload": false}),
+					"getblockchaininfo" => json!({"chain": "elementsregtest", "blocks": 100, "headers": 100, "bestblockhash": tip_hash, "mediantime": 1_899_990_000u64, "initialblockdownload": false}),
 					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
 					"getrawmempool" => {
 						let mut ids: Vec<String> = mp_list.iter().map(|t| t.txid().to_string()).collect();
@@ -3623,12 +3652,16 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 						}
 					},
 					"dumpassetlabels" => json!({}),
-					"getblockhash" => json!("00".repeat(31) + "01"),
+					"getblockhash" => if call["params"][0].as_u64() == Some(95) { json!(conf_hash) } else { json!(tip_hash) },
+					"getblock" => if p0 == conf_hash { json!(conf_blk_hex) } else { json!(tip_blk_hex) },
 					"getblockheader" => {
+						let is_conf = p0 == conf_hash;
 						if call["params"].get(1) == Some(&json!(false)) {
-							json!("00000020f3618ae0c56f9a5ab4c159d69e139f9e70c73074294609b020041a3b74dc6c46ddaddc61d69d046efbbe8e990c42ddc121e6672fa7ec23cecc8ee0daad8be39b0183ec6a400d0300be6d02003cfa44d44b51f6006b0923d068b931ac204c1f303703dce70016f20a00000000235221020cde0a7aa5dbfeadfecfce3a125ad2973ab5e6d6da85a2fc3ebff21369904b52ac463044022034b82df0d37459d534ba489758a92c35062d7be40c6154601e8afd5901da6da502207433c92b91b8771767124a81c0a77d0017d1a4088fd001b1eba68fbd01f478694c608544a9782ca886fda71d6c80344df162aff5515373f714fe011c27f4f7e6f0f08d56eedf4ab956e6ecffa68c423478aa1634e59a17f7d890094224cb20e052287e39c6f5799bf2cecb9918bc7b75f78250c5db92fba96ed12043e947b5859c74010559")
+							if is_conf { json!(conf_hdr_hex) } else { json!(tip_hdr_hex) }
+						} else if is_conf {
+							json!({"hash": conf_hash, "height": 95, "confirmations": 6, "mediantime": 1_899_989_900u64, "poscertified": true})
 						} else {
-							json!({"height": 95, "confirmations": 6, "mediantime": 1_899_989_900u64, "poscertified": true})
+							json!({"hash": tip_hash, "height": 100, "confirmations": 1, "mediantime": 1_899_990_000u64, "poscertified": true})
 						}
 					},
 					"scantxoutset" => {
@@ -3663,13 +3696,13 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 					"getrawtransaction" => {
 						let verbose = call["params"].get(1).and_then(|v| v.as_bool()).unwrap_or(false);
 						if p0 == fee_txid {
-							if verbose { json!({"hex": fee_tx_hex, "confirmations": 10, "blockhash": "00".repeat(31) + "01"}) } else { json!(fee_tx_hex) }
+							if verbose { json!({"txid": fee_txid, "hex": fee_tx_hex, "confirmations": 10, "blockhash": conf_hash}) } else { json!(fee_tx_hex) }
 						} else if let Some(t) = conf_list.iter().find(|t| t.txid().to_string() == p0) {
 							let th = hex(&elements::encode::serialize(t));
-							if verbose { json!({"hex": th, "confirmations": 10, "blockhash": "00".repeat(31) + "01"}) } else { json!(th) }
+							if verbose { json!({"txid": p0, "hex": th, "confirmations": 10, "blockhash": conf_hash}) } else { json!(th) }
 						} else if let Some(t) = mp_list.iter().find(|t| t.txid().to_string() == p0) {
 							let th = hex(&elements::encode::serialize(t));
-							if verbose { json!({"hex": th, "confirmations": 0}) } else { json!(th) }
+							if verbose { json!({"txid": p0, "hex": th, "confirmations": 0}) } else { json!(th) }
 						} else {
 							return json!({"id": id, "result": null, "error": {"code": -5, "message": "No such mempool or blockchain transaction"}});
 						}
@@ -3886,7 +3919,7 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 	let chg_spk1 = super::keys::p2wpkh(&chg_kp1);
 	let unconf_parent = Transaction {
 		version: 2, lock_time: elements::LockTime::ZERO,
-		input: vec![elements::TxIn::default()],
+		input: vec![elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0), ..Default::default() }],
 		output: vec![ExplicitOutput::new(ext_asset, 4_000, chg_spk1.clone()).txout()],
 	};
 	let parent_op = OutPoint::new(unconf_parent.txid(), 0);
@@ -3908,7 +3941,7 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 	let frozen_spk = super::keys::p2wpkh(&frozen_kp);
 	let frozen_unconf = Transaction {
 		version: 2, lock_time: elements::LockTime::ZERO,
-		input: vec![elements::TxIn::default()],
+		input: vec![elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0), ..Default::default() }],
 		output: vec![ExplicitOutput::new(asset, 9_000, frozen_spk.clone()).txout()],
 	};
 	let frozen_op = OutPoint::new(frozen_unconf.txid(), 0);
@@ -3966,7 +3999,7 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 	*utxo_val.lock().unwrap() = 5;
 	let z_utxo_tx = Transaction {
 		version: 2, lock_time: elements::LockTime::ZERO,
-		input: vec![elements::TxIn::default()],
+		input: vec![elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0), ..Default::default() }],
 		output: vec![
 			ExplicitOutput::new(asset, 50_000, chg_spk1.clone()).txout(),
 			ExplicitOutput::new(third_asset, 50_000, chg_spk2.clone()).txout(),
@@ -4045,7 +4078,7 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 	}]).unwrap();
 	let wait_round_tx = Transaction {
 		version: 2, lock_time: elements::LockTime::ZERO,
-		input: vec![elements::TxIn::default()],
+		input: vec![elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0), ..Default::default() }],
 		output: vec![wait_tree.batch_output().txout(), TxOut::new_fee(500, asset)],
 	};
 	let wait_round_raw = elements::encode::serialize(&wait_round_tx);

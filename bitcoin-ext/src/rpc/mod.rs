@@ -360,21 +360,74 @@ pub trait BitcoinRpcExt: RpcApi {
 
 	fn tx_status(&self, txid: Txid) -> Result<TxStatus, Error> {
 		match self.custom_get_raw_transaction_info(txid, None)? {
-			Some(tx) => match tx.blockhash {
-				Some(hash) => {
-					let block = self.get_block_header_info(&hash)?;
-					if block.confirmations > 0 {
-						Ok(TxStatus::Confirmed(BlockRef { height: block.height as BlockHeight, hash: block.hash }))
-					} else {
-						// its block was reorged out: in the mempool only if the mempool took it back
-						match self.call::<serde_json::Value>("getmempoolentry", &[serde_json::to_value(txid).expect("serializable")]) {
-							Ok(_) => Ok(TxStatus::Mempool),
-							Err(e) if e.is_not_found() => Ok(TxStatus::NotFound),
-							Err(e) => Err(e),
+			Some(tx) => {
+				if tx.txid != txid {
+					return Err(Error::ReturnedError(format!(
+						"chain source served transaction {} for txid {}", tx.txid, txid,
+					)));
+				}
+				let decoded: Transaction = bitcoin::consensus::deserialize(&tx.hex)
+					.map_err(|e| Error::ReturnedError(format!(
+						"chain source served undecodable transaction hex for txid {}: {}", txid, e,
+					)))?;
+				let got = decoded.compute_txid();
+				if got != txid {
+					return Err(Error::ReturnedError(format!(
+						"chain source served transaction hex {} for txid {}", got, txid,
+					)));
+				}
+				match tx.blockhash {
+					Some(hash) => {
+						let block = self.get_block_header_info(&hash)?;
+						if block.hash != hash {
+							return Err(Error::ReturnedError(format!(
+								"chain source served block header {} for block {}", block.hash, hash,
+							)));
 						}
-					}
-				},
-				None => Ok(TxStatus::Mempool),
+						if block.confirmations > 0 {
+							let height = BlockHeight::try_from(block.height)
+								.map_err(|_| Error::ReturnedError(format!(
+									"chain source served out-of-range height {} for block {}",
+									block.height, hash,
+								)))?;
+							let active_hash = self.get_block_hash(u64::from(height))?;
+							if active_hash != hash {
+								return Err(Error::ReturnedError(format!(
+									"chain source reported confirmed block {} at height {} (active chain has {})",
+									hash, height, active_hash,
+								)));
+							}
+							let raw_block = self.get_block(&hash)?;
+							let got_hash = raw_block.block_hash();
+							if got_hash != hash {
+								return Err(Error::ReturnedError(format!(
+									"chain source served block {} for block {}", got_hash, hash,
+								)));
+							}
+							if crate::checked_merkle_root(&raw_block) != Some(raw_block.header.merkle_root) {
+								return Err(Error::ReturnedError(format!(
+									"chain source served block {} with transactions its header does not commit to",
+									hash,
+								)));
+							}
+							if !raw_block.txdata.iter().any(|t| t.compute_txid() == txid) {
+								return Err(Error::ReturnedError(format!(
+									"chain source claimed tx {} is in block {}, which does not contain it",
+									txid, hash,
+								)));
+							}
+							Ok(TxStatus::Confirmed(BlockRef { height, hash }))
+						} else {
+							// its block was reorged out: in the mempool only if the mempool took it back
+							match self.call::<serde_json::Value>("getmempoolentry", &[serde_json::to_value(txid).expect("serializable")]) {
+								Ok(_) => Ok(TxStatus::Mempool),
+								Err(e) if e.is_not_found() => Ok(TxStatus::NotFound),
+								Err(e) => Err(e),
+							}
+						}
+					},
+					None => Ok(TxStatus::Mempool),
+				}
 			},
 			None => Ok(TxStatus::NotFound)
 		}
@@ -399,6 +452,12 @@ pub trait BitcoinRpcExt: RpcApi {
 
 		for txid in mempool_txids {
 			let tx = self.get_raw_transaction(&txid, None)?;
+			let got = tx.compute_txid();
+			if got != txid {
+				return Err(Error::ReturnedError(format!(
+					"chain source served mempool transaction {} for txid {}", got, txid,
+				)));
+			}
 			for input in &tx.input {
 				if input.previous_output == outpoint {
 					return Ok(Some(txid));
@@ -499,6 +558,192 @@ impl BitcoinAsyncRpcExt for AsyncClient {
 			Ok(res) => Ok(Some(res)),
 			Err(AsyncClientError::Other(msg)) if msg == ASYNC_CLIENT_NULL_RESULT => Ok(None),
 			Err(e) => Err(e),
+		}
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use super::*;
+
+	use bitcoin::hashes::Hash;
+	use bitcoin::{BlockHash, OutPoint, ScriptBuf, Sequence, TxIn, TxOut, Witness};
+
+	struct MockRpc {
+		handler: Box<dyn Fn(&str, &[serde_json::Value]) -> Result<serde_json::Value, Error>>,
+	}
+
+	impl RpcApi for MockRpc {
+		fn call<T: for<'a> serde::de::Deserialize<'a>>(
+			&self, cmd: &str, args: &[serde_json::Value],
+		) -> Result<T, Error> {
+			let v = (self.handler)(cmd, args)?;
+			serde_json::from_value(v).map_err(Error::Json)
+		}
+	}
+
+	fn sample_tx(tag: u8, spend: OutPoint) -> Transaction {
+		Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::absolute::LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: spend,
+				script_sig: ScriptBuf::from_bytes(vec![tag]),
+				sequence: Sequence::MAX,
+				witness: Witness::new(),
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(1_000),
+				script_pubkey: ScriptBuf::new(),
+			}],
+		}
+	}
+
+	#[test]
+	fn get_mempool_spending_tx_verifies_raw_txid() {
+		let target = OutPoint::new(Txid::from_byte_array([7; 32]), 0);
+		let other = OutPoint::new(Txid::from_byte_array([8; 32]), 0);
+		let genuine = sample_tx(1, target);
+		let forged = sample_tx(2, target);
+		let unrelated = sample_tx(3, other);
+		let genuine_id = genuine.compute_txid();
+		let unrelated_id = unrelated.compute_txid();
+
+		// Genuine mempool tx matches its requested txid and is returned.
+		let g_hex = bitcoin::consensus::encode::serialize_hex(&genuine);
+		let u_hex = bitcoin::consensus::encode::serialize_hex(&unrelated);
+		let rpc_ok = MockRpc {
+			handler: Box::new(move |cmd, args| match cmd {
+				"getrawmempool" => Ok(serde_json::json!([unrelated_id, genuine_id])),
+				"getrawtransaction" if args[0] == serde_json::json!(unrelated_id) => Ok(serde_json::json!(u_hex)),
+				"getrawtransaction" if args[0] == serde_json::json!(genuine_id) => Ok(serde_json::json!(g_hex)),
+				other => Err(Error::ReturnedError(format!("unexpected {}", other))),
+			}),
+		};
+		assert_eq!(rpc_ok.get_mempool_spending_tx(target).unwrap(), Some(genuine_id));
+
+		// Forged raw tx under a different txid is refused.
+		let f_hex = bitcoin::consensus::encode::serialize_hex(&forged);
+		let rpc_bad = MockRpc {
+			handler: Box::new(move |cmd, args| match cmd {
+				"getrawmempool" => Ok(serde_json::json!([genuine_id])),
+				"getrawtransaction" if args[0] == serde_json::json!(genuine_id) => Ok(serde_json::json!(f_hex)),
+				other => Err(Error::ReturnedError(format!("unexpected {}", other))),
+			}),
+		};
+		assert!(rpc_bad.get_mempool_spending_tx(target).is_err());
+	}
+
+	#[test]
+	fn tx_status_rejects_mismatched_txid_hex_header_or_block_inclusion() {
+		use bitcoin::block::{Header, Version};
+		use bitcoin::{Block, CompactTarget};
+
+		let spend = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+		let coinbase = sample_tx(0, OutPoint::null());
+		let tx_a = sample_tx(1, spend);
+		let tx_b = sample_tx(2, spend);
+		let id_a = tx_a.compute_txid();
+		let id_b = tx_b.compute_txid();
+		let hex_a = bitcoin::consensus::encode::serialize_hex(&tx_a);
+		let hex_b = bitcoin::consensus::encode::serialize_hex(&tx_b);
+
+		let mk_block = |txs: Vec<Transaction>| -> Block {
+			let mut blk = Block {
+				header: Header {
+					version: Version::TWO,
+					prev_blockhash: BlockHash::all_zeros(),
+					merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+					time: 1_700_000_000,
+					bits: CompactTarget::from_consensus(0x207fffff),
+					nonce: 0,
+				},
+				txdata: txs,
+			};
+			blk.header.merkle_root = crate::checked_merkle_root(&blk).unwrap();
+			blk
+		};
+
+		let good_block = mk_block(vec![coinbase.clone(), tx_a.clone(), tx_b.clone()]);
+		let hash_a = good_block.block_hash();
+		let block_without_a = mk_block(vec![coinbase.clone(), tx_b.clone()]);
+		let hash_b = block_without_a.block_hash();
+		assert_ne!(hash_a, hash_b);
+
+		let mut mutated_block = good_block.clone();
+		mutated_block.txdata.push(tx_b.clone());
+		assert_eq!(mutated_block.block_hash(), hash_a);
+
+		let good_block_hex = bitcoin::consensus::encode::serialize_hex(&good_block);
+		let without_a_hex = bitcoin::consensus::encode::serialize_hex(&block_without_a);
+		let mutated_hex = bitcoin::consensus::encode::serialize_hex(&mutated_block);
+
+		let make_raw = |txid: Txid, hex: &str, blockhash: BlockHash| serde_json::json!({
+			"hex": hex,
+			"txid": txid,
+			"hash": txid,
+			"size": 100,
+			"vsize": 100,
+			"version": 2,
+			"locktime": 0,
+			"vin": [],
+			"vout": [],
+			"blockhash": blockhash,
+			"confirmations": 2,
+		});
+		let make_hdr = |hash: BlockHash| serde_json::json!({
+			"hash": hash,
+			"confirmations": 2,
+			"height": 10,
+			"version": 2,
+			"merkleroot": bitcoin::TxMerkleNode::all_zeros(),
+			"time": 1_700_000_000,
+			"nonce": 0,
+			"bits": "207fffff",
+			"difficulty": 1.0,
+			"chainwork": "00".repeat(32),
+			"nTx": 3,
+		});
+
+		// Genuine confirmed tx inside verified active-chain block succeeds.
+		let rpc_ok = MockRpc {
+			handler: Box::new({
+				let raw = make_raw(id_a, &hex_a, hash_a);
+				let hdr = make_hdr(hash_a);
+				let blk = good_block_hex.clone();
+				move |cmd, _| match cmd {
+					"getrawtransaction" => Ok(raw.clone()),
+					"getblockheader" => Ok(hdr.clone()),
+					"getblockhash" => Ok(serde_json::json!(hash_a)),
+					"getblock" => Ok(serde_json::json!(blk)),
+					other => Err(Error::ReturnedError(format!("unexpected {}", other))),
+				}
+			}),
+		};
+		assert_eq!(
+			rpc_ok.tx_status(id_a).unwrap(),
+			TxStatus::Confirmed(BlockRef { height: 10, hash: hash_a }),
+		);
+
+		for (label, raw, hdr, active_hash, blk_hex) in [
+			("mismatched txid field", make_raw(id_b, &hex_a, hash_a), make_hdr(hash_a), hash_a, good_block_hex.clone()),
+			("mismatched raw hex", make_raw(id_a, &hex_b, hash_a), make_hdr(hash_a), hash_a, good_block_hex.clone()),
+			("mismatched header hash", make_raw(id_a, &hex_a, hash_a), make_hdr(hash_b), hash_a, good_block_hex.clone()),
+			("active chain mismatch", make_raw(id_a, &hex_a, hash_a), make_hdr(hash_a), hash_b, good_block_hex.clone()),
+			("wrong block hash bytes", make_raw(id_a, &hex_a, hash_a), make_hdr(hash_a), hash_a, without_a_hex.clone()),
+			("cve-2012-2459 mutated block", make_raw(id_a, &hex_a, hash_a), make_hdr(hash_a), hash_a, mutated_hex),
+			("valid block missing txid", make_raw(id_a, &hex_a, hash_b), make_hdr(hash_b), hash_b, without_a_hex),
+		] {
+			let rpc = MockRpc {
+				handler: Box::new(move |cmd, _| match cmd {
+					"getrawtransaction" => Ok(raw.clone()),
+					"getblockheader" => Ok(hdr.clone()),
+					"getblockhash" => Ok(serde_json::json!(active_hash)),
+					"getblock" => Ok(serde_json::json!(blk_hex)),
+					other => Err(Error::ReturnedError(format!("unexpected {}", other))),
+				}),
+			};
+			assert!(rpc.tx_status(id_a).is_err(), "{label} must be refused");
 		}
 	}
 }

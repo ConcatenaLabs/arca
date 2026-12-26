@@ -190,6 +190,34 @@ impl TxStatus {
 	}
 }
 
+/// Computes a Bitcoin block's merkle root, returning `None` for an empty block
+/// or a mutated merkle tree with duplicate adjacent hashes at any level
+/// (CVE-2012-2459).
+pub fn checked_merkle_root(block: &bitcoin::Block) -> Option<bitcoin::TxMerkleNode> {
+	use bitcoin::hashes::{sha256d, Hash};
+	let mut level: Vec<[u8; 32]> = block.txdata.iter()
+		.map(|t| t.compute_txid().to_byte_array())
+		.collect();
+	if level.is_empty() {
+		return None;
+	}
+	while level.len() > 1 {
+		if level.chunks_exact(2).any(|p| p[0] == p[1]) {
+			return None;
+		}
+		if level.len() % 2 == 1 {
+			level.push(*level.last().expect("one at least"));
+		}
+		level = level.chunks(2).map(|p| {
+			let mut buf = [0u8; 64];
+			buf[..32].copy_from_slice(&p[0]);
+			buf[32..].copy_from_slice(&p[1]);
+			sha256d::Hash::hash(&buf).to_byte_array()
+		}).collect();
+	}
+	Some(bitcoin::TxMerkleNode::from_byte_array(level[0]))
+}
+
 #[cfg(test)]
 mod test {
 	use super::*;

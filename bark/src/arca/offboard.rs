@@ -1645,7 +1645,7 @@ mod test {
 	}
 
 	fn genesis_block() -> Block {
-		let genesis_tx = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![] };
+		let genesis_tx = Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![TxIn::default()], output: vec![] };
 		Block {
 			header: BlockHeader {
 				version: 0x20000000, prev_blockhash: BlockHash::all_zeros(),
@@ -1687,11 +1687,11 @@ mod test {
 		let genesis_hdr_hex = hex(&elements::encode::serialize(&genesis.header));
 
 		let block1_txs = if final_txs.is_empty() {
-			vec![Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![], output: vec![] }]
+			vec![Transaction { version: 2, lock_time: LockTime::ZERO, input: vec![TxIn::default()], output: vec![] }]
 		} else {
 			final_txs.clone()
 		};
-		let block1 = Block {
+		let mut block1 = Block {
 			header: BlockHeader {
 				version: 0x20000000, prev_blockhash: genesis_hash, merkle_root: make_merkle(&block1_txs),
 				time: TEST_NOW, height: 1, ext: Default::default(),
@@ -1700,6 +1700,7 @@ mod test {
 			},
 			txdata: block1_txs,
 		};
+		super::super::chain::commit_block_witnesses(&mut block1);
 		let block1_hash = block1.header.block_hash().to_string();
 		let block1_hex = hex(&elements::encode::serialize(&block1));
 		let block1_hdr_hex = hex(&elements::encode::serialize(&block1.header));
@@ -1780,9 +1781,9 @@ mod test {
 						if call["params"].get(1) == Some(&json!(false)) {
 							json!(if is_gen { &genesis_hdr_hex } else { &block1_hdr_hex })
 						} else if is_gen {
-							json!({"confirmations": 2, "height": 0, "mediantime": (TEST_NOW - 1_000) as u64, "poscertified": true})
+							json!({"hash": genesis_hash_str, "confirmations": 2, "height": 0, "mediantime": (TEST_NOW - 1_000) as u64, "poscertified": true})
 						} else {
-							json!({"confirmations": 1, "height": 1, "mediantime": TEST_NOW as u64, "poscertified": true,
+							json!({"hash": block1_hash, "confirmations": 1, "height": 1, "mediantime": TEST_NOW as u64, "poscertified": true,
 								"previousblockhash": genesis_hash_str})
 						}
 					},
@@ -2099,7 +2100,7 @@ mod test {
 		};
 		let tx = Transaction {
 			version: 2, lock_time: LockTime::ZERO,
-			input: vec![TxIn::default()],
+			input: vec![TxIn { previous_output: OutPoint::new(Txid::from_byte_array([nonce_byte.max(1); 32]), 0), ..Default::default() }],
 			output: vec![board.output().txout()],
 		};
 		let leaf_id = board.leaf_id().to_string();
