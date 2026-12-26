@@ -1071,11 +1071,9 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 	r.synced().await;
 	refused("CLAIM-C while bob unfreeze is non-final (lifting)", r.http.post("cosign_transfer", &claim_body), "frozen");
 
-	// Orphan the parent block so the unfreeze block disconnects: mine an empty
-	// block so the disconnected unfreeze tx stays in the mempool and bob is
-	// frozen again on-chain!
+	// Orphan the parent block so the unfreeze block disconnects: the unfreeze
+	// tx stays unconfirmed in the mempool and bob is frozen again on-chain.
 	let _ = tokio::task::block_in_place(|| r.rt.orphan_parent_from(parent_h)).unwrap();
-	tokio::task::block_in_place(|| r.rt.client().generate_block("raw(51)", &[]).unwrap());
 	r.synced().await;
 	assert_eq!(iss.status(&r, &bob.script())["frozen"], json!(true), "unfreeze block reorged out: bob must be frozen again");
 	refused("CLAIM-C after unfreeze block reorged out", r.http.post("cosign_transfer", &claim_body), "frozen");
