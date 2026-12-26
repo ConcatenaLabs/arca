@@ -5,8 +5,9 @@
 //! internal key, so it has no key path, and two tapscript leaves:
 //!
 //! - **FILL**, which needs no signature. For the covenant spent at input
-//!   `k`, it reads output `2k` as the maker's credit and output `2k+1` as the
-//!   order's remainder, and nothing else of the transaction:
+//!   `k`, it refuses any asset issuance or reissuance on input `k` and reads
+//!   output `2k` as the maker's credit and output `2k+1` as the order's
+//!   remainder, and nothing else of the transaction:
 //!   - output `2k+1`, when it exists, must have an explicit asset. When that
 //!     asset is `asset_a` it is the remainder: its scriptPubKey must be the
 //!     covenant's own (the order rests again with its identical script), its
@@ -145,11 +146,20 @@ fn le8(n: u64) -> [u8; 8] {
 }
 
 impl FillOrder {
-	/// The FILL leaf.
-	pub fn fill_leaf(&self) -> Script {
-		let mut b = Builder::new()
-			// The covenant input's own value, explicit.
-			.push_opcode(OP_PUSHCURRENTINPUTINDEX).push_opcode(OP_INSPECTINPUTVALUE)
+	fn build_fill_leaf(&self, guard_issuance: bool) -> Script {
+		let mut b = Builder::new();
+		if guard_issuance {
+			// Refuse any asset issuance or reissuance on this covenant input:
+			// OP_INSPECTINPUTISSUANCE pushes empty bytes (OP_0) iff the input
+			// carries no issuance, and ends with a 32-byte blinding nonce when
+			// it does.
+			b = b.push_opcode(OP_PUSHCURRENTINPUTINDEX)
+				.push_opcode(OP_INSPECTINPUTISSUANCE)
+				.push_int(0)
+				.push_opcode(OP_EQUALVERIFY);
+		}
+		// The covenant input's own value, explicit.
+		b = b.push_opcode(OP_PUSHCURRENTINPUTINDEX).push_opcode(OP_INSPECTINPUTVALUE)
 			.push_int(1).push_opcode(OP_EQUALVERIFY);
 		// The remainder: asset A at 2k+1, or nothing.
 		b = remainder_index(b).push_opcode(OP_INSPECTNUMOUTPUTS).push_opcode(OP_LESSTHAN).push_opcode(OP_IF);
@@ -178,6 +188,18 @@ impl FillOrder {
 		b.into_script()
 	}
 
+	/// The FILL leaf.
+	pub fn fill_leaf(&self) -> Script {
+		self.build_fill_leaf(true)
+	}
+
+	/// The pre-issuance-guard FILL leaf (without the leading
+	/// `OP_INSPECTINPUTISSUANCE` check), solely for tracking or refunding
+	/// orders already funded under that leaf.
+	pub fn legacy_fill_leaf(&self) -> Script {
+		self.build_fill_leaf(false)
+	}
+
 	/// The REFUND leaf.
 	pub fn refund_leaf(&self) -> Script {
 		Builder::new()
@@ -191,10 +213,22 @@ impl FillOrder {
 		TapOutput::new(vec![(1, self.fill_leaf()), (1, self.refund_leaf())])
 	}
 
+	/// The pre-issuance-guard taproot output, solely for tracking or
+	/// refunding orders already funded under that leaf.
+	pub fn legacy_output(&self) -> TapOutput {
+		TapOutput::new(vec![(1, self.legacy_fill_leaf()), (1, self.refund_leaf())])
+	}
+
 	/// The scriptPubKey the order rests at, and rests again at after a
 	/// partial fill.
 	pub fn script_pubkey(&self) -> Script {
 		self.output().script_pubkey()
+	}
+
+	/// The pre-issuance-guard scriptPubKey, solely for tracking or refunding
+	/// orders already funded under that leaf.
+	pub fn legacy_script_pubkey(&self) -> Script {
+		self.legacy_output().script_pubkey()
 	}
 
 	/// The control block that proves the FILL leaf.
@@ -236,6 +270,15 @@ impl FillOrder {
 		let spent = explicit_txout(self.asset_a, value, self.script_pubkey());
 		let lock = LockTime::from_consensus(self.expiry_locktime);
 		KeySpend::build_at(lock, self.output(), self.refund_leaf(), vec![(coin, spent, Sequence(FEE_COIN_SEQUENCE.0))], outputs, fee)
+	}
+
+	/// The maker's REFUND of an order resting under the pre-issuance-guard
+	/// taproot output.
+	pub fn legacy_refund_tx(&self, coin: OutPoint, value: u64, outputs: &[ExplicitOutput], fee: &FeeSource) -> Result<KeySpend, SpendError> {
+		let out = self.legacy_output();
+		let spent = explicit_txout(self.asset_a, value, out.script_pubkey());
+		let lock = LockTime::from_consensus(self.expiry_locktime);
+		KeySpend::build_at(lock, out, self.refund_leaf(), vec![(coin, spent, Sequence(FEE_COIN_SEQUENCE.0))], outputs, fee)
 	}
 
 	/// Refuses terms no fill can satisfy: a rate or lot of zero, the same
@@ -312,10 +355,22 @@ impl FillOrder {
 	/// so a round builder can see before it broadcasts that the node will
 	/// take the spend; the node's interpreter remains the judge.
 	pub fn check(&self, tx: &Transaction, k: usize, locked: u64) -> Result<Filled, FillError> {
+		self.check_with_spk(tx, k, locked, &self.script_pubkey(), true)
+	}
+
+	/// Like [`Self::check`], for an already-broadcast round that filled an
+	/// order resting under the pre-issuance-guard scriptPubKey.
+	pub fn legacy_check(&self, tx: &Transaction, k: usize, locked: u64) -> Result<Filled, FillError> {
+		self.check_with_spk(tx, k, locked, &self.legacy_script_pubkey(), false)
+	}
+
+	fn check_with_spk(&self, tx: &Transaction, k: usize, locked: u64, spk: &Script, guard_issuance: bool) -> Result<Filled, FillError> {
 		let fail = |why: String| FillError::Spend { k, why };
-		let spk = self.script_pubkey();
 		if k >= tx.input.len() {
 			return Err(fail(format!("the transaction has {} inputs", tx.input.len())));
+		}
+		if guard_issuance && (tx.input[k].has_issuance() || !tx.input[k].asset_issuance.is_null()) {
+			return Err(fail("the covenant input carries an asset issuance or reissuance, which the FILL leaf refuses".into()));
 		}
 		if locked > i64::MAX as u64 {
 			return Err(fail(format!("it holds {} atoms, more than the leaf's arithmetic reads", locked)));
@@ -328,7 +383,7 @@ impl FillOrder {
 				if asset != self.asset_a {
 					0
 				} else {
-					if o.script_pubkey != spk {
+					if o.script_pubkey != *spk {
 						return Err(fail(format!("output {} holds the order's asset {} but pays another script than the order's own: \
 							the leaf reads it as the remainder, which must rest again under the identical script", rest_at, asset)));
 					}
@@ -424,6 +479,16 @@ impl Take {
 	/// `S` keep it to one chain and one operator; the order's outpoint and
 	/// script, the fill and its price keep it to one fill of one order.
 	pub fn id(&self, chain: &Chain, operator: &XOnlyPublicKey) -> [u8; 32] {
+		self.id_with_spk(chain, operator, &self.terms.script_pubkey())
+	}
+
+	/// The take's id under the pre-issuance-guard order scriptPubKey, solely
+	/// for verifying historical pre-upgrade takes during wallet restore.
+	pub fn legacy_id(&self, chain: &Chain, operator: &XOnlyPublicKey) -> [u8; 32] {
+		self.id_with_spk(chain, operator, &self.terms.legacy_script_pubkey())
+	}
+
+	fn id_with_spk(&self, chain: &Chain, operator: &XOnlyPublicKey, spk: &Script) -> [u8; 32] {
 		let tag = sha256::Hash::hash(TAKE_TAG);
 		let mut e = sha256::Hash::engine();
 		e.input(tag.as_byte_array());
@@ -432,7 +497,6 @@ impl Take {
 		e.input(&operator.serialize());
 		e.input(&self.order.txid.to_byte_array());
 		e.input(&self.order.vout.to_le_bytes());
-		let spk = self.terms.script_pubkey();
 		e.input(&(spk.len() as u16).to_le_bytes());
 		e.input(spk.as_bytes());
 		e.input(&self.locked.to_le_bytes());

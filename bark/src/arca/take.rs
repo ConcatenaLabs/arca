@@ -307,7 +307,20 @@ impl Wallet {
 		if round.input.get(k).map(|i| i.previous_output) != Some(at) {
 			return Err(Error::Refused(format!("input {} of round {} is not order {}", k, round.txid(), outpoint_text(&at))));
 		}
-		let f = terms.check(round, k, locked).map_err(|e| Error::Refused(format!("round {}: {}", round.txid(), e)))?;
+		// An unbroadcast round (tx served inline before signing forfeits) is
+		// always checked against the issuance-guarded FILL script. For a round
+		// already broadcast on-chain (e.g. a pre-upgrade partial-fill round
+		// finishing across an upgrade), allow legacy_check only when the spent
+		// order output itself carries the pre-issuance-guard scriptPubKey.
+		let is_legacy_broadcast = st["round"]["tx"].is_null()
+			&& self.chain.transaction(&at.txid)?
+				.and_then(|tx| tx.output.get(at.vout as usize).map(|o| o.script_pubkey == terms.legacy_script_pubkey()))
+				.unwrap_or(false);
+		let f = if is_legacy_broadcast {
+			terms.legacy_check(round, k, locked)
+		} else {
+			terms.check(round, k, locked)
+		}.map_err(|e| Error::Refused(format!("round {}: {}", round.txid(), e)))?;
 		let shared = body["share"].as_bool() == Some(true);
 		let sum: Option<u64> = st["fill"]["round_filled"].as_str().and_then(|v| v.parse().ok());
 		match (shared, sum) {
