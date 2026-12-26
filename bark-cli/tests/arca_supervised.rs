@@ -1158,7 +1158,7 @@ async fn supervised_htlc4_locks_watchtower_and_restore_end_to_end() {
 	let hash1 = hex(elements::hashes::sha256::Hash::hash(&pre1).as_byte_array());
 	let req1 = q.ok(&["lock", "request", "--asset", &z, "--amount", "300000", "--hash", &hash1]);
 	assert!(req1["landing"].is_string(), "supervised lock request carries payee landing: {}", req1);
-	let locked1 = p.ok(&["lock", "to", &req1.to_string(), "--timeout-in", "7200"]);
+	let locked1 = p.ok(&["lock", "to", &req1.to_string(), "--timeout-in", "14400"]);
 	let lock1_id = locked1["leaf_id"].as_str().unwrap().to_string();
 	p.ok(&["sync"]);
 	q.ok(&["sync"]);
@@ -1186,6 +1186,7 @@ async fn supervised_htlc4_locks_watchtower_and_restore_end_to_end() {
 	r.bury().await;
 	r.synced().await;
 	p.ok(&["sync"]);
+	q.ok(&["sync"]);
 
 	// Lock 2: freeze Q mid-flight, verify Q's claim is refused, and after timeout unfrozen P refunds!
 	let pre2 = [0x42u8; 32];

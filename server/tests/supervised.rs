@@ -1078,11 +1078,14 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 	assert_eq!(iss.status(&r, &bob.script())["frozen"], json!(true), "unfreeze block reorged out: bob must be frozen again");
 	refused("CLAIM-C after unfreeze block reorged out", r.http.post("cosign_transfer", &claim_body), "frozen");
 
-	// Mine the mempool unfreeze tx and bury it to finality: bob's CLAIM-C now succeeds!
+	// Mine the mempool unfreeze tx, observe the non-final lifting, then bury to finality: bob's CLAIM-C now succeeds!
+	r.produce().await;
+	r.synced().await;
+	assert_eq!(iss.status(&r, &bob.script())["frozen"], json!(false), "unfreeze re-mined on chain");
+	refused("CLAIM-C while re-mined unfreeze is non-final", r.http.post("cosign_transfer", &claim_body), "frozen");
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
-	assert_eq!(iss.status(&r, &bob.script())["frozen"], json!(false), "unfreeze mined and final");
 	let claimed_ok = r.http.post("cosign_transfer", &claim_body).ok();
 	let bob_claimed = coin_from(&r, &claimed_ok, 0, &bob_claim_key, bob_claim_leaf.owner_nonce, lock_coin.bases.clone());
 	assert_eq!(bob_claimed.valid(&r).leaf.template(), Template::Landing2);
