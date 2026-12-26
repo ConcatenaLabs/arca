@@ -5933,8 +5933,9 @@ mod test {
 		let (_, fresh_decoded) = compare_with_block_by_block_new_only(&fresh, &outs, &points, &scripts);
 		println!("a fresh source without it: blocks decoded {}", fresh_decoded);
 		// The five, and the blocks a search finds something in: a payment, a
-		// spend, and the two blocks paying the scripts.
-		assert!(decoded <= 5 + 4, "{} blocks decoded over a kept index, 5 new", decoded);
+		// spend, the funding block verified once by `tx_block` before the
+		// spend search, and the two blocks paying the scripts.
+		assert!(decoded <= 5 + 5, "{} blocks decoded over a kept index, 5 new", decoded);
 		assert!(fresh_decoded > tip, "a fresh source reads the whole chain: {}", fresh_decoded);
 		store.keep_chain_seen(&second.seen_to_keep().0, None).unwrap();
 
@@ -5954,9 +5955,10 @@ mod test {
 		let (n, decoded) = compare_with_block_by_block_new_only(&third, &outs2, &points, &scripts);
 		println!("after a reorganisation of 30 blocks by 31: {} answers agree; blocks decoded {}", n, decoded);
 		// The 31 new blocks, and each block a search finds what it looks for
-		// in, read again for its transactions: two payments, two spends, and
-		// the three blocks paying the scripts.
-		assert!(decoded <= 31 + 7, "{} decoded: the 31 new blocks and the ones found in", decoded);
+		// in, read again for its transactions: two payments, two spends, the
+		// funding block verified once by `tx_block`, and the three blocks
+		// paying the scripts.
+		assert!(decoded <= 31 + 8, "{} decoded: the 31 new blocks and the ones found in", decoded);
 		assert_eq!(third.find_payment(&later.output[0], 0).unwrap().map(|(t, _)| t.txid()), Some(later.txid()));
 
 		// #836: the bytes of another block served for a hash are refused,
