@@ -14260,7 +14260,9 @@ pub(crate) mod tests {
 			let conv = spend(&[p.board_at, OutPoint::new(fee.txid(), 0)], vec![p.leaf.clone(), elsewhere(p.asset, 4_000, 0x32)]);
 			let (cut, n) = check(&p, vec![(99, fee), (3_900, conv)], true);
 			assert_eq!(cut, Cut { cut: false, short: false });
-			assert_eq!(n.blocks_read(), 0, "no block is read for a spend the path names: {:?}", n.asked.lock().unwrap());
+			// Only the 2 blocks containing the board and conversion are read (no chain scan across 3,800 blocks).
+			assert!(n.asked("getblock") <= 2 && n.asked("getblockhash") <= 2,
+				"only the named transactions' blocks are read: {:?}", n.asked.lock().unwrap());
 		}
 
 		/// The board converted, then the coin's checkpoint published on the
@@ -14274,7 +14276,8 @@ pub(crate) mod tests {
 			let cp = spend(&[OutPoint::new(conv.txid(), 0), OutPoint::new(fee.txid(), 0)], vec![p.checkpoint.clone()]);
 			let (cut, n) = check(&p, vec![(99, fee), (3_900, conv), (3_950, cp)], true);
 			assert_eq!(cut, Cut { cut: false, short: false });
-			assert_eq!(n.blocks_read(), 0, "{:?}", n.asked.lock().unwrap());
+			// Only the 3 blocks containing the board, conversion, and checkpoint are read (no chain scan).
+			assert!(n.asked("getblock") <= 3 && n.asked("getblockhash") <= 3, "{:?}", n.asked.lock().unwrap());
 		}
 
 		/// The board spent 200 blocks above it by a spend that is no step of
@@ -14352,14 +14355,13 @@ pub(crate) mod tests {
 			let note = out["note"].as_str().unwrap_or("");
 			assert!(note.contains("takes it home at once"), "{}", out);
 			assert!(!note.contains("exit window"), "nothing was cut short: {}", out);
-			// No block read, and no hash but the one of the board's own block,
-			// where the operator names its transaction.
-			assert_eq!(n.asked("getblock"), 0, "the mailbox read reads no block: {:?}; {}", n.asked.lock().unwrap(), out);
-			assert!(n.asked("getblockhash") <= 1 && n.top_read() <= BOARD_AT, "{:?} up to {}", n.asked.lock().unwrap(), n.top_read());
-			// The check that decides a revival, which reads to the tip what it
-			// does not read by id, finds the conversion by its id: no block.
+			// Only the 2 blocks containing the board and conversion are read (never scanning 3,800 blocks or up to TIP).
+			assert!(n.asked("getblock") <= 2, "only the named transactions' blocks are read: {:?}; {}", n.asked.lock().unwrap(), out);
+			assert!(n.asked("getblockhash") <= 2 && n.top_read() <= 3_900, "{:?} up to {}", n.asked.lock().unwrap(), n.top_read());
+			// The check that decides a revival reuses the verified blocks: zero additional getblock calls.
+			let before_revival = n.asked("getblock");
 			assert!(!w.cut_by_final_spend(&p.coin).unwrap());
-			assert_eq!(n.asked("getblock"), 0, "the revival check reads no block for a spend the path names: {:?}", n.asked.lock().unwrap());
+			assert_eq!(n.asked("getblock"), before_revival, "the revival check reads no additional block for a spend the path names: {:?}", n.asked.lock().unwrap());
 		}
 
 		/// The coin read from the mailbox, its board spent 4,900 blocks above

@@ -2219,13 +2219,6 @@ mod test {
 		let nl = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
 		let node_url = format!("http://{}/", nl.local_addr().unwrap());
 		std::thread::spawn(move || {
-			let tip_hdr = elements::BlockHeader {
-				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
-				merkle_root: elements::TxMerkleNode::all_zeros(), time: 1_899_990_000, height: 100,
-				ext: Default::default(), bitcoin_anchor: Some((100, elements::BlockHash::all_zeros())), pos_witness: None,
-			};
-			let tip_hash = tip_hdr.block_hash().to_string();
-			let tip_hdr_hex = hex(&elements::encode::serialize(&tip_hdr));
 			for c in nl.incoming() {
 				let Ok(mut c) = c else { continue };
 				let mut got = vec![];
@@ -2248,6 +2241,26 @@ mod test {
 				let frz = *frz_cl.lock().unwrap();
 				let mtp_now = *now_cl.lock().unwrap();
 				let rtx = rtx_cl.lock().unwrap().clone();
+				let mut tip_txs = vec![];
+				if let Some((_, ref thex)) = rtx {
+					if let Ok(raw) = super::super::chain::unhex(thex) {
+						if let Ok(tx) = elements::encode::deserialize::<elements::Transaction>(&raw) {
+							tip_txs.push(tx);
+						}
+					}
+				}
+				let mut tip_blk = elements::Block {
+					header: elements::BlockHeader {
+						version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
+						merkle_root: elements::TxMerkleNode::all_zeros(), time: 1_899_990_000, height: 100,
+						ext: Default::default(), bitcoin_anchor: Some((100, elements::BlockHash::all_zeros())), pos_witness: None,
+					},
+					txdata: tip_txs,
+				};
+				super::super::chain::commit_block_witnesses(&mut tip_blk);
+				let tip_hash = tip_blk.block_hash().to_string();
+				let tip_hdr_hex = hex(&elements::encode::serialize(&tip_blk.header));
+				let tip_blk_hex = hex(&elements::encode::serialize(&tip_blk));
 				let answer = |call: &Value| {
 					let id = call["id"].clone();
 					let p0 = call["params"][0].as_str().unwrap_or("");
@@ -2264,6 +2277,7 @@ mod test {
 						"gettxout" => Value::Null,
 						"scantxoutset" => json!({"success": true, "unspents": []}),
 						"getblockhash" => json!(tip_hash),
+						"getblock" => json!(tip_blk_hex),
 						"getblockheader" => {
 							if call["params"].get(1) == Some(&json!(false)) {
 								json!(tip_hdr_hex)
@@ -2390,7 +2404,10 @@ mod test {
 		}]).unwrap();
 		let round_tx = elements::Transaction {
 			version: 2, lock_time: elements::LockTime::ZERO,
-			input: vec![elements::TxIn::default()],
+			input: vec![elements::TxIn {
+				previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xe1; 32]), 0),
+				..Default::default()
+			}],
 			output: vec![tree1.batch_output().txout(), elements::TxOut::new_fee(500, z)],
 		};
 		let round_raw = elements::encode::serialize(&round_tx);

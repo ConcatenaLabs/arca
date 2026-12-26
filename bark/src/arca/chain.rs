@@ -396,6 +396,11 @@ struct Memo {
 	/// chain is (whether the block is in it is read in each view, by its
 	/// transaction's confirmations), so each is read once.
 	headers: HashMap<BlockHash, (u32, Option<BlockHash>)>,
+	/// Verified header and transaction IDs of blocks checked via
+	/// [`ChainSource::raw_block`] for transaction inclusion, keyed by block
+	/// hash. Immutable once verified, so repeated checks across views need
+	/// neither re-fetch the block nor keep its raw hex in [`Memo::named`].
+	verified_tx_blocks: HashMap<BlockHash, (BlockHeader, std::collections::HashSet<Txid>)>,
 	/// What each block read by a search of the chain pays and spends, by its
 	/// hash ([`BlockSeen`]). Neither changes for a hash, whatever the active
 	/// chain is; which blocks are in it is read in each view, from the hash
@@ -1535,9 +1540,13 @@ impl ChainSource {
 			match self.call::<Value>("getrawtransaction", &[json!(t.to_string()), json!(true)]) {
 				Ok(v) => if let Some(h) = v["blockhash"].as_str() {
 					second.push(("getblockheader".to_string(), vec![json!(h), json!(true)]));
-					second.push(("getblockheader".to_string(), vec![json!(h), json!(false)]));
-					// Its height, from its confirmations in this view.
-					if let Some(c) = v["confirmations"].as_u64().filter(|c| *c >= 1 && *c <= info.blocks + 1) {
+					let verified = BlockHash::from_str(h).ok()
+						.is_some_and(|bh| self.memo.lock().expect("the chain memo").verified_tx_blocks.contains_key(&bh));
+					if !verified {
+						second.push(("getblock".to_string(), vec![json!(h), json!(0)]));
+					}
+					// Its height, from its confirmations in this view (tip height needs no getblockhash).
+					if let Some(c) = v["confirmations"].as_u64().filter(|c| *c >= 2 && *c <= info.blocks + 1) {
 						second.push(("getblockhash".to_string(), vec![json!(info.blocks + 1 - c)]));
 					}
 				},
@@ -1589,8 +1598,12 @@ impl ChainSource {
 	}
 
 	/// The raw header of `hash`, refused unless its serialised bytes hash to
-	/// `hash` ([`Self::read_verified`]).
+	/// `hash` ([`Self::read_verified`]). Reuses a header already verified by
+	/// [`Self::verify_tx_in_block`] when present.
 	fn raw_header(&self, hash: &BlockHash) -> Result<BlockHeader, Error> {
+		if let Some((hdr, _)) = self.memo.lock().expect("the chain memo").verified_tx_blocks.get(hash) {
+			return Ok(hdr.clone());
+		}
 		let params = [json!(hash.to_string()), json!(false)];
 		self.read_verified("getblockheader", &params, |v| {
 			let hex = v.as_str().ok_or_else(|| RpcError::Json(format!("expected hex string for block header {}", hash)))?;
@@ -1600,6 +1613,49 @@ impl ChainSource {
 			}
 			Ok(raw)
 		}).map_err(node)
+	}
+
+	/// Verifies cryptographically that `txid` is included in block `hash` (via
+	/// [`Self::raw_block`], caching the verified `(BlockHeader, HashSet<Txid>)`
+	/// in [`Memo::verified_tx_blocks`] without retaining raw block hex in
+	/// [`Memo::named`]).
+	fn verify_tx_in_block(&self, hash: &BlockHash, txid: &Txid) -> Result<BlockHeader, Error> {
+		if let Some((hdr, txids)) = self.memo.lock().expect("the chain memo").verified_tx_blocks.get(hash) {
+			if !txids.contains(txid) {
+				return Err(Error::Node(format!(
+					"the node claimed transaction {} is in block {}, which does not contain it",
+					txid, hash,
+				)));
+			}
+			return Ok(hdr.clone());
+		}
+		let block_key = Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]);
+		let had_named = self.memo.lock().expect("the chain memo").named.contains_key(&block_key);
+		let blk = self.raw_block(hash).map_err(node)?;
+		let hdr = blk.header.clone();
+		let height = u64::from(hdr.height);
+		let seen_entry = Arc::new(BlockSeen::of(&blk, height));
+		let txids: std::collections::HashSet<Txid> = blk.txdata.iter().map(Transaction::txid).collect();
+		let included = txids.contains(txid);
+		{
+			let mut m = self.memo.lock().expect("the chain memo");
+			if !had_named {
+				m.named.remove(&block_key);
+			}
+			m.verified_tx_blocks.insert(*hash, (hdr.clone(), txids));
+			if !m.seen.contains_key(hash) {
+				m.seen.insert(*hash, seen_entry);
+				m.unkept.push(*hash);
+				m.seen_max_height = Some(m.seen_max_height.map_or(height, |cur| cur.max(height)));
+			}
+		}
+		if !included {
+			return Err(Error::Node(format!(
+				"the node claimed transaction {} is in block {}, which does not contain it",
+				txid, hash,
+			)));
+		}
+		Ok(hdr)
 	}
 
 	fn info(&self) -> Result<BlockchainInfo, RpcError> {
@@ -1793,7 +1849,9 @@ impl ChainSource {
 		}
 	}
 
-	/// The active-chain block holding `txid`, and its height.
+	/// The active-chain block holding `txid`, and its height, verified against
+	/// the block's own bytes (hash, merkle root, witness commitment, txid
+	/// inclusion, and committed header height) and the active chain.
 	pub(crate) fn tx_block(&self, txid: &Txid) -> Result<Option<(BlockHash, u64)>, Error> {
 		let params = [json!(txid.to_string()), json!(true)];
 		let v: Value = match self.call("getrawtransaction", &params) {
@@ -1833,15 +1891,47 @@ impl ChainSource {
 				"the node served invalid blockhash {:?} for transaction {}", v["blockhash"], txid,
 			)));
 		};
+		let hdr_params = [json!(hash.to_string()), json!(true)];
 		let h = self.verbose_header(&hash).map_err(node)?;
 		// A block the node holds off its active chain reports -1.
 		if h["confirmations"].as_i64().unwrap_or(-1) < 1 {
 			return Ok(None);
 		}
 		let Some(height) = h["height"].as_u64() else {
-			self.evict_view_call("getblockheader", &[json!(hash.to_string()), json!(true)]);
+			self.evict_view_call("getblockheader", &hdr_params);
 			return Err(Error::Node(format!("the verbose header of block {} names no height", hash)));
 		};
+		let raw_hdr = self.verify_tx_in_block(&hash, txid).map_err(|e| {
+			self.evict_view_call("getrawtransaction", &params);
+			e
+		})?;
+		if u64::from(raw_hdr.height) != height {
+			self.evict_view_call("getblockheader", &hdr_params);
+			return Err(Error::Node(format!(
+				"the node reported height {} for block {} whose header commits to height {}",
+				height, hash, raw_hdr.height,
+			)));
+		}
+		let tip = self.tip()?;
+		if height == tip.height {
+			if hash != tip.hash {
+				self.evict_view_call("getblockchaininfo", &[]);
+				self.evict_view_call("getblockheader", &hdr_params);
+				self.evict_view_call("getrawtransaction", &params);
+				return Err(Error::Node(format!(
+					"the active tip at height {} ({}) disagrees with block {} for transaction {}",
+					height, tip.hash, hash, txid,
+				)));
+			}
+		} else if self.block_hash(height)? != Some(hash) {
+			self.evict_view_call("getblockhash", &[json!(height)]);
+			self.evict_view_call("getblockheader", &hdr_params);
+			self.evict_view_call("getrawtransaction", &params);
+			return Err(Error::Node(format!(
+				"the active chain at height {} disagrees with block {} for transaction {}",
+				height, hash, txid,
+			)));
+		}
 		Ok(Some((hash, height)))
 	}
 
@@ -1951,32 +2041,6 @@ impl ChainSource {
 		};
 		let tip = self.tip()?;
 		let raw = self.raw_header(&block)?;
-		if u64::from(raw.height) != height {
-			self.evict_view_call("getblockheader", &[json!(block.to_string()), json!(true)]);
-			return Err(Error::Node(format!(
-				"the node reported height {} for block {} whose header commits to height {}",
-				height, block, raw.height,
-			)));
-		}
-		if height == tip.height {
-			if block != tip.hash {
-				self.evict_view_call("getblockchaininfo", &[]);
-				self.evict_view_call("getblockheader", &[json!(block.to_string()), json!(true)]);
-				self.evict_view_call("getrawtransaction", &[json!(txid.to_string()), json!(true)]);
-				return Err(Error::Node(format!(
-					"the active tip at height {} ({}) disagrees with block {} for transaction {}",
-					height, tip.hash, block, txid,
-				)));
-			}
-		} else if height > tip.height || self.block_hash(height)? != Some(block) {
-			self.evict_view_call("getblockhash", &[json!(height)]);
-			self.evict_view_call("getblockheader", &[json!(block.to_string()), json!(true)]);
-			self.evict_view_call("getrawtransaction", &[json!(txid.to_string()), json!(true)]);
-			return Err(Error::Node(format!(
-				"the active chain at height {} disagrees with block {} for transaction {}",
-				height, block, txid,
-			)));
-		}
 		let anchor = raw.bitcoin_anchor().height as u64;
 		let proof = self.header_finality(&block)?;
 		if !self.certified(proof, height, tip.height)? {
@@ -3529,18 +3593,33 @@ mod test {
 
 		let chain = ChainSource::new("http://127.0.0.1:1/", None, None, None).held_still();
 		assert_eq!(chain.follow_anchor_depth(Some(0)), 0);
-		let mut prev = BlockHash::all_zeros();
-		let headers: Vec<_> = (1..=3).map(|height| {
-			let header = BlockHeader {
-				version: 0x20000000, prev_blockhash: prev, merkle_root: elements::TxMerkleNode::all_zeros(),
-				time: 0, height, bitcoin_anchor: Some((100, BlockHash::all_zeros())), pos_witness: None,
-				ext: elements::BlockExtData::Proof { challenge: Script::new(), solution: Script::new() },
-			};
-			prev = header.block_hash();
-			header
+		let txs: Vec<Transaction> = [1u8, 2u8].into_iter().map(|tag| Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([tag; 32]), 0),
+				script_sig: Script::from(vec![0x01, tag]),
+				sequence: elements::Sequence::MAX,
+				..Default::default()
+			}],
+			output: vec![TxOut::default()],
 		}).collect();
-		let hashes: Vec<_> = headers.iter().map(|h| json!(h.block_hash())).collect();
-		let txids = [Txid::from_byte_array([1; 32]), Txid::from_byte_array([2; 32])];
+		let txids = [txs[0].txid(), txs[1].txid()];
+		let mut prev = BlockHash::all_zeros();
+		let blocks: Vec<Block> = (1..=3u32).map(|height| {
+			let mut blk = Block {
+				header: BlockHeader {
+					version: 0x20000000, prev_blockhash: prev, merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 0, height, bitcoin_anchor: Some((100, BlockHash::all_zeros())), pos_witness: None,
+					ext: elements::BlockExtData::Proof { challenge: Script::new(), solution: Script::new() },
+				},
+				txdata: txs.get((height - 1) as usize).cloned().into_iter().collect(),
+			};
+			commit_block_witnesses(&mut blk);
+			prev = blk.block_hash();
+			blk
+		}).collect();
+		let hashes: Vec<_> = blocks.iter().map(|b| json!(b.block_hash())).collect();
 		let mut first = json!({"height": 2, "confirmations": 2, "posfinal": true, "anchorstatus": "standing",
 			"unresolvedconflict": false, "chain_operational": true});
 		for depth in [None, Some(Value::Null), Some(json!("1")), Some(json!(true)),
@@ -3563,7 +3642,8 @@ mod test {
 				m.view.insert(ChainSource::read_key("getanchorstatus", &[]), Ok(json!({
 					"validateanchor": true, "anchorstatus": "ok"
 				})));
-				for (i, header) in headers.iter().enumerate() {
+				for (i, blk) in blocks.iter().enumerate() {
+					let header = &blk.header;
 					let hash = hashes[i].clone();
 					let verbose = match i {
 						0 => json!({"hash": hash, "height": 1, "confirmations": 3, "poscertified": false}),
@@ -3577,8 +3657,10 @@ mod test {
 					};
 					m.view.insert(ChainSource::read_key("getblockhash", &[json!(header.height)]), Ok(hash.clone()));
 					m.view.insert(ChainSource::read_key("getblockheader", &[hash.clone(), json!(true)]), Ok(verbose));
-					m.named.insert(ChainSource::read_key("getblockheader", &[hash, json!(false)]),
+					m.named.insert(ChainSource::read_key("getblockheader", &[hash.clone(), json!(false)]),
 						json!(hex(&elements::encode::serialize(header))));
+					m.named.insert(ChainSource::read_key("getblock", &[hash, json!(0)]),
+						json!(hex(&elements::encode::serialize(blk))));
 				}
 				for (i, txid) in txids.iter().enumerate() {
 					m.view.insert(ChainSource::read_key("getrawtransaction", &[json!(txid), json!(true)]),
@@ -7246,12 +7328,17 @@ mod test {
 		let out2 = explicit_out(asset, 20_000, test_script(0x52));
 		let absent = explicit_out(asset, 30_000, test_script(0x5f));
 
-		let watched_op = OutPoint::new(Txid::from_byte_array([0x31; 32]), 0);
+		let watched_funding = spending_tx(
+			&[(OutPoint::new(Txid::from_byte_array([0x31; 32]), 0), u32::MAX)],
+			vec![explicit_out(asset, 5_000, test_script(0x50))],
+		);
+		let watched_op = OutPoint::new(watched_funding.txid(), 0);
 		let pay1 = spending_tx(&[(watched_op, u32::MAX)], vec![out1.clone()]);
 		let pay2_early = spending_tx(&[(OutPoint::new(Txid::from_byte_array([0x32; 32]), 0), u32::MAX)], vec![out2.clone()]);
 		let pay2 = spending_tx(&[(OutPoint::new(Txid::from_byte_array([0x33; 32]), 0), u32::MAX)], vec![out2.clone()]);
 
 		let mut extra: HashMap<u64, Vec<Transaction>> = HashMap::new();
+		extra.insert(1, vec![watched_funding]);
 		extra.insert(5, vec![pay1.clone(), pay2_early.clone()]);
 		extra.insert(85, vec![pay2.clone()]);
 		let chain = make_synthetic_chain(0, 301, BlockHash::all_zeros(), 21, &extra);
@@ -7890,11 +7977,11 @@ mod test {
 		assert_eq!(top_read.load(Ordering::SeqCst), TOP, "the tail is read to the reach's top, no block above it");
 		assert!(asked("getblock") <= TOP - 360, "{} blocks read for the {} of the tail above the index", asked("getblock"), TOP - 360);
 
-		// A spender above it, the same.
+		// A spender above it, the same (tail plus the base transaction's own block).
 		let c = warm();
 		assert!(matches!(c.spender_within(&far_op, 0, TOP - 100 + 1).unwrap(), Search::CutShort { to } if to == TOP));
 		assert_eq!(top_read.load(Ordering::SeqCst), TOP, "the tail is read to the reach's top, no block above it");
-		assert!(asked("getblock") <= TOP - 360);
+		assert!(asked("getblock") <= TOP - 360 + 1);
 
 		// What the tail holds below the reach's top is found, nothing above
 		// the top read.
@@ -8248,6 +8335,7 @@ mod test {
 		let r_srv = replies.clone();
 		let (h0_srv, h1_srv, h2_srv) = (h0_s.clone(), h1_s.clone(), h2_s.clone());
 		let (hdr1_srv, hdr2_srv) = (hdr1_hex.clone(), hdr2_hex.clone());
+		let (blk1_srv, blk2_srv) = (hex1.clone(), hex2.clone());
 		let (url, _) = spawn_mock_rpc(move |call| {
 			let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
 			let r = r_srv.lock().unwrap().clone();
@@ -8267,6 +8355,16 @@ mod test {
 					Some(2) => json!(h2_srv),
 					_ => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
 				},
+				"getblock" => {
+					let q = call["params"][0].as_str().unwrap_or("");
+					if q == h1_srv {
+						json!(blk1_srv)
+					} else if q == h2_srv {
+						json!(blk2_srv)
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "Block not found"}});
+					}
+				},
 				"getblockheader" => {
 					let q = call["params"][0].as_str().unwrap_or("");
 					if call["params"][1] == json!(false) {
@@ -8283,22 +8381,34 @@ mod test {
 			json!({"id": id, "result": res, "error": null})
 		});
 
-		// 1. tx_block refuses missing/mismatched txid, mismatched hex, and missing verbose height,
-		//    evicting Memo::view so a same-view retry recovers cleanly.
+		// 1. tx_block refuses missing/mismatched txid, mismatched hex, genuine txid+hex
+		//    paired with a real active-chain block that does NOT contain txid, and missing
+		//    verbose height, evicting Memo::view so a same-view retry recovers cleanly.
 		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
 		for bad_tx in [
 			json!({"blockhash": h1_s, "confirmations": 2}),
 			json!({"txid": tx1_id.to_string(), "hex": tx0_hex, "blockhash": h1_s, "confirmations": 2}),
 			json!({"txid": tx0_id.to_string(), "hex": tx1_hex, "blockhash": h1_s, "confirmations": 2}),
+			// Genuine tx0 id + hex falsely attributed to active-chain block2 (which does not contain tx0).
+			json!({"txid": tx0_id.to_string(), "hex": tx0_hex, "blockhash": h2_s, "confirmations": 1}),
 		] {
 			replies.lock().unwrap().tx0_verbose = bad_tx;
-			assert!(c.tx_block(&tx0_id).is_err(), "tx_block must refuse mismatched verbose tx");
+			assert!(c.tx_block(&tx0_id).is_err(), "tx_block must refuse mismatched verbose tx or forged block inclusion");
+			assert!(c.finality(&tx0_id).is_err(), "finality must refuse mismatched verbose tx or forged block inclusion");
 		}
 		replies.lock().unwrap().tx0_verbose = good_tx0.clone();
 		replies.lock().unwrap().hdr1_verbose = json!({"hash": h1_s, "confirmations": 2});
 		assert!(c.tx_block(&tx0_id).is_err(), "tx_block must refuse verbose header missing height");
 		replies.lock().unwrap().hdr1_verbose = good_hdr1.clone();
 		assert_eq!(c.tx_block(&tx0_id).unwrap(), Some((*hash1, 1)), "tx_block recovers in same view");
+		assert!(
+			!c.memo.lock().unwrap().named.contains_key(&ChainSource::read_key("getblock", &[json!(h1_s), json!(0)])),
+			"verify_tx_in_block must not retain raw block hex in Memo::named",
+		);
+		assert!(
+			c.memo.lock().unwrap().verified_tx_blocks.contains_key(hash1),
+			"verified block membership is cached in Memo::verified_tx_blocks",
+		);
 
 		// 2. finality refuses verbose header height != raw header height, active-chain mismatch,
 		//    and tip height != tip raw header height, recovering cleanly in the same view.

@@ -385,7 +385,38 @@ pub trait BitcoinRpcExt: RpcApi {
 							)));
 						}
 						if block.confirmations > 0 {
-							Ok(TxStatus::Confirmed(BlockRef { height: block.height as BlockHeight, hash: block.hash }))
+							let height = BlockHeight::try_from(block.height)
+								.map_err(|_| Error::ReturnedError(format!(
+									"chain source served out-of-range height {} for block {}",
+									block.height, hash,
+								)))?;
+							let active_hash = self.get_block_hash(u64::from(height))?;
+							if active_hash != hash {
+								return Err(Error::ReturnedError(format!(
+									"chain source reported confirmed block {} at height {} (active chain has {})",
+									hash, height, active_hash,
+								)));
+							}
+							let raw_block = self.get_block(&hash)?;
+							let got_hash = raw_block.block_hash();
+							if got_hash != hash {
+								return Err(Error::ReturnedError(format!(
+									"chain source served block {} for block {}", got_hash, hash,
+								)));
+							}
+							if crate::checked_merkle_root(&raw_block) != Some(raw_block.header.merkle_root) {
+								return Err(Error::ReturnedError(format!(
+									"chain source served block {} with transactions its header does not commit to",
+									hash,
+								)));
+							}
+							if !raw_block.txdata.iter().any(|t| t.compute_txid() == txid) {
+								return Err(Error::ReturnedError(format!(
+									"chain source claimed tx {} is in block {}, which does not contain it",
+									txid, hash,
+								)));
+							}
+							Ok(TxStatus::Confirmed(BlockRef { height, hash }))
 						} else {
 							// its block was reorged out: in the mempool only if the mempool took it back
 							match self.call::<serde_json::Value>("getmempoolentry", &[serde_json::to_value(txid).expect("serializable")]) {
@@ -604,16 +635,48 @@ mod test {
 	}
 
 	#[test]
-	fn tx_status_rejects_mismatched_txid_hex_or_header_hash() {
+	fn tx_status_rejects_mismatched_txid_hex_header_or_block_inclusion() {
+		use bitcoin::block::{Header, Version};
+		use bitcoin::{Block, CompactTarget};
+
 		let spend = OutPoint::new(Txid::from_byte_array([9; 32]), 0);
+		let coinbase = sample_tx(0, OutPoint::null());
 		let tx_a = sample_tx(1, spend);
 		let tx_b = sample_tx(2, spend);
 		let id_a = tx_a.compute_txid();
 		let id_b = tx_b.compute_txid();
 		let hex_a = bitcoin::consensus::encode::serialize_hex(&tx_a);
 		let hex_b = bitcoin::consensus::encode::serialize_hex(&tx_b);
-		let hash_a = BlockHash::from_byte_array([0x11; 32]);
-		let hash_b = BlockHash::from_byte_array([0x22; 32]);
+
+		let mk_block = |txs: Vec<Transaction>| -> Block {
+			let mut blk = Block {
+				header: Header {
+					version: Version::TWO,
+					prev_blockhash: BlockHash::all_zeros(),
+					merkle_root: bitcoin::TxMerkleNode::all_zeros(),
+					time: 1_700_000_000,
+					bits: CompactTarget::from_consensus(0x207fffff),
+					nonce: 0,
+				},
+				txdata: txs,
+			};
+			blk.header.merkle_root = crate::checked_merkle_root(&blk).unwrap();
+			blk
+		};
+
+		let good_block = mk_block(vec![coinbase.clone(), tx_a.clone(), tx_b.clone()]);
+		let hash_a = good_block.block_hash();
+		let block_without_a = mk_block(vec![coinbase.clone(), tx_b.clone()]);
+		let hash_b = block_without_a.block_hash();
+		assert_ne!(hash_a, hash_b);
+
+		let mut mutated_block = good_block.clone();
+		mutated_block.txdata.push(tx_b.clone());
+		assert_eq!(mutated_block.block_hash(), hash_a);
+
+		let good_block_hex = bitcoin::consensus::encode::serialize_hex(&good_block);
+		let without_a_hex = bitcoin::consensus::encode::serialize_hex(&block_without_a);
+		let mutated_hex = bitcoin::consensus::encode::serialize_hex(&mutated_block);
 
 		let make_raw = |txid: Txid, hex: &str, blockhash: BlockHash| serde_json::json!({
 			"hex": hex,
@@ -639,18 +702,44 @@ mod test {
 			"bits": "207fffff",
 			"difficulty": 1.0,
 			"chainwork": "00".repeat(32),
-			"nTx": 1,
+			"nTx": 3,
 		});
 
-		for (label, raw, hdr) in [
-			("mismatched txid field", make_raw(id_b, &hex_a, hash_a), make_hdr(hash_a)),
-			("mismatched raw hex", make_raw(id_a, &hex_b, hash_a), make_hdr(hash_a)),
-			("mismatched header hash", make_raw(id_a, &hex_a, hash_a), make_hdr(hash_b)),
+		// Genuine confirmed tx inside verified active-chain block succeeds.
+		let rpc_ok = MockRpc {
+			handler: Box::new({
+				let raw = make_raw(id_a, &hex_a, hash_a);
+				let hdr = make_hdr(hash_a);
+				let blk = good_block_hex.clone();
+				move |cmd, _| match cmd {
+					"getrawtransaction" => Ok(raw.clone()),
+					"getblockheader" => Ok(hdr.clone()),
+					"getblockhash" => Ok(serde_json::json!(hash_a)),
+					"getblock" => Ok(serde_json::json!(blk)),
+					other => Err(Error::ReturnedError(format!("unexpected {}", other))),
+				}
+			}),
+		};
+		assert_eq!(
+			rpc_ok.tx_status(id_a).unwrap(),
+			TxStatus::Confirmed(BlockRef { height: 10, hash: hash_a }),
+		);
+
+		for (label, raw, hdr, active_hash, blk_hex) in [
+			("mismatched txid field", make_raw(id_b, &hex_a, hash_a), make_hdr(hash_a), hash_a, good_block_hex.clone()),
+			("mismatched raw hex", make_raw(id_a, &hex_b, hash_a), make_hdr(hash_a), hash_a, good_block_hex.clone()),
+			("mismatched header hash", make_raw(id_a, &hex_a, hash_a), make_hdr(hash_b), hash_a, good_block_hex.clone()),
+			("active chain mismatch", make_raw(id_a, &hex_a, hash_a), make_hdr(hash_a), hash_b, good_block_hex.clone()),
+			("wrong block hash bytes", make_raw(id_a, &hex_a, hash_a), make_hdr(hash_a), hash_a, without_a_hex.clone()),
+			("cve-2012-2459 mutated block", make_raw(id_a, &hex_a, hash_a), make_hdr(hash_a), hash_a, mutated_hex),
+			("valid block missing txid", make_raw(id_a, &hex_a, hash_b), make_hdr(hash_b), hash_b, without_a_hex),
 		] {
 			let rpc = MockRpc {
 				handler: Box::new(move |cmd, _| match cmd {
 					"getrawtransaction" => Ok(raw.clone()),
 					"getblockheader" => Ok(hdr.clone()),
+					"getblockhash" => Ok(serde_json::json!(active_hash)),
+					"getblock" => Ok(serde_json::json!(blk_hex)),
 					other => Err(Error::ReturnedError(format!("unexpected {}", other))),
 				}),
 			};

@@ -3581,24 +3581,41 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 			let reject_msg = reject_cl.lock().unwrap().clone();
 			let fee_tx = Transaction {
 				version: 2, lock_time: elements::LockTime::ZERO,
-				input: vec![elements::TxIn::default()],
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([0xf1; 32]), 0),
+					..Default::default()
+				}],
 				output: vec![ExplicitOutput::new(ext_asset, cur_val, fee_spk_cl.clone()).txout()],
 			};
 			let fee_txid = fee_tx.txid().to_string();
 			let fee_tx_hex = hex(&elements::encode::serialize(&fee_tx));
 			let fee_spk_hex = hex(fee_spk_cl.as_bytes());
-			let mut conf_hdr = elements::BlockHeader {
-				version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
-				merkle_root: elements::TxMerkleNode::all_zeros(), time: 1_899_989_900, height: 95,
-				ext: Default::default(), bitcoin_anchor: Some((100, elements::BlockHash::all_zeros())), pos_witness: None,
+			let mut conf_txs = vec![fee_tx.clone()];
+			conf_txs.extend(conf_list.iter().cloned());
+			let mut conf_blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000, prev_blockhash: elements::BlockHash::all_zeros(),
+					merkle_root: elements::TxMerkleNode::all_zeros(), time: 1_899_989_900, height: 95,
+					ext: Default::default(), bitcoin_anchor: Some((100, elements::BlockHash::all_zeros())), pos_witness: None,
+				},
+				txdata: conf_txs,
 			};
-			let conf_hash = conf_hdr.block_hash().to_string();
-			let conf_hdr_hex = hex(&elements::encode::serialize(&conf_hdr));
-			conf_hdr.height = 100;
-			conf_hdr.time = 1_899_990_000;
-			conf_hdr.bitcoin_anchor = Some((110, elements::BlockHash::all_zeros()));
-			let tip_hash = conf_hdr.block_hash().to_string();
-			let tip_hdr_hex = hex(&elements::encode::serialize(&conf_hdr));
+			super::chain::commit_block_witnesses(&mut conf_blk);
+			let conf_hash = conf_blk.block_hash().to_string();
+			let conf_hdr_hex = hex(&elements::encode::serialize(&conf_blk.header));
+			let conf_blk_hex = hex(&elements::encode::serialize(&conf_blk));
+			let mut tip_blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000, prev_blockhash: conf_blk.block_hash(),
+					merkle_root: elements::TxMerkleNode::all_zeros(), time: 1_899_990_000, height: 100,
+					ext: Default::default(), bitcoin_anchor: Some((110, elements::BlockHash::all_zeros())), pos_witness: None,
+				},
+				txdata: vec![],
+			};
+			super::chain::commit_block_witnesses(&mut tip_blk);
+			let tip_hash = tip_blk.block_hash().to_string();
+			let tip_hdr_hex = hex(&elements::encode::serialize(&tip_blk.header));
+			let tip_blk_hex = hex(&elements::encode::serialize(&tip_blk));
 			let answer = |call: &Value| {
 				let id = call["id"].clone();
 				let m = call["method"].as_str().unwrap_or("");
@@ -3636,6 +3653,7 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 					},
 					"dumpassetlabels" => json!({}),
 					"getblockhash" => if call["params"][0].as_u64() == Some(95) { json!(conf_hash) } else { json!(tip_hash) },
+					"getblock" => if p0 == conf_hash { json!(conf_blk_hex) } else { json!(tip_blk_hex) },
 					"getblockheader" => {
 						let is_conf = p0 == conf_hash;
 						if call["params"].get(1) == Some(&json!(false)) {
@@ -3901,7 +3919,7 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 	let chg_spk1 = super::keys::p2wpkh(&chg_kp1);
 	let unconf_parent = Transaction {
 		version: 2, lock_time: elements::LockTime::ZERO,
-		input: vec![elements::TxIn::default()],
+		input: vec![elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0), ..Default::default() }],
 		output: vec![ExplicitOutput::new(ext_asset, 4_000, chg_spk1.clone()).txout()],
 	};
 	let parent_op = OutPoint::new(unconf_parent.txid(), 0);
@@ -3923,7 +3941,7 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 	let frozen_spk = super::keys::p2wpkh(&frozen_kp);
 	let frozen_unconf = Transaction {
 		version: 2, lock_time: elements::LockTime::ZERO,
-		input: vec![elements::TxIn::default()],
+		input: vec![elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0), ..Default::default() }],
 		output: vec![ExplicitOutput::new(asset, 9_000, frozen_spk.clone()).txout()],
 	};
 	let frozen_op = OutPoint::new(frozen_unconf.txid(), 0);
@@ -3981,7 +3999,7 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 	*utxo_val.lock().unwrap() = 5;
 	let z_utxo_tx = Transaction {
 		version: 2, lock_time: elements::LockTime::ZERO,
-		input: vec![elements::TxIn::default()],
+		input: vec![elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0), ..Default::default() }],
 		output: vec![
 			ExplicitOutput::new(asset, 50_000, chg_spk1.clone()).txout(),
 			ExplicitOutput::new(third_asset, 50_000, chg_spk2.clone()).txout(),
@@ -4060,7 +4078,7 @@ fn htlc3_and_htlc4_claim_vsize_and_role_aware_claim_script() {
 	}]).unwrap();
 	let wait_round_tx = Transaction {
 		version: 2, lock_time: elements::LockTime::ZERO,
-		input: vec![elements::TxIn::default()],
+		input: vec![elements::TxIn { previous_output: OutPoint::new(Txid::from_byte_array([0xf2; 32]), 0), ..Default::default() }],
 		output: vec![wait_tree.batch_output().txout(), TxOut::new_fee(500, asset)],
 	};
 	let wait_round_raw = elements::encode::serialize(&wait_round_tx);

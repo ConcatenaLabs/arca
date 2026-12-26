@@ -6225,18 +6225,23 @@ pub(crate) mod tests {
 		let url = format!("http://{}/", listener.local_addr().unwrap());
 		let txid = board_tx.txid().to_string();
 		let tx_hex = hex(&elements::encode::serialize(&board_tx));
-		let header = elements::BlockHeader {
-			version: 0x20000000,
-			prev_blockhash: elements::BlockHash::all_zeros(),
-			merkle_root: elements::TxMerkleNode::all_zeros(),
-			time: 1_800_000_000,
-			height: 5,
-			ext: Default::default(),
-			bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
-			pos_witness: None,
+		let mut block = elements::Block {
+			header: elements::BlockHeader {
+				version: 0x20000000,
+				prev_blockhash: elements::BlockHash::all_zeros(),
+				merkle_root: elements::TxMerkleNode::all_zeros(),
+				time: 1_800_000_000,
+				height: 5,
+				ext: Default::default(),
+				bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+				pos_witness: None,
+			},
+			txdata: vec![board_tx],
 		};
-		let block_hash = header.block_hash().to_string();
-		let header_hex = hex(&elements::encode::serialize(&header));
+		super::super::chain::commit_block_witnesses(&mut block);
+		let block_hash = block.header.block_hash().to_string();
+		let header_hex = hex(&elements::encode::serialize(&block.header));
+		let block_hex = hex(&elements::encode::serialize(&block));
 		std::thread::spawn(move || {
 			let answer = |call: &Value| -> Value {
 				let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
@@ -6265,6 +6270,7 @@ pub(crate) mod tests {
 						}
 					},
 					"getblockhash" => json!(block_hash),
+					"getblock" => json!(block_hex),
 					"gettxout" => json!({"value": 1}),
 					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
 				};
@@ -16285,7 +16291,7 @@ pub(crate) mod tests {
 			assert!(w.store.participations().unwrap().iter().all(|p| p.4 == "released"), "width {}: every refresh completed", width);
 		}
 		assert_eq!(requests[1], requests[0], "the node is asked as often for four new leaves in four rounds as for one: {:?}", requests);
-		assert!(requests[0] <= 8, "a few batches: the heavy coin's step asked the node {} times", requests[0]);
+		assert!(requests[0] <= 9, "a few batches: the heavy coin's step asked the node {} times", requests[0]);
 	}
 
 	/// A slice takes a coin whose step rebuilds participations only as the
