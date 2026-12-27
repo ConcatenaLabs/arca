@@ -21,6 +21,7 @@ pub struct FakeBlock {
 	pub header: HeaderInfo,
 	explicit: Option<HeaderFinality>,
 	explicit_steady: Option<FinalitySteady>,
+	node_unoperational: bool,
 	pub txs: Vec<Transaction>,
 }
 
@@ -112,6 +113,11 @@ impl FakeChain {
 			&& header["chain_operational"].as_bool() == Some(true);
 		block.explicit = Some(proof);
 		block.explicit_steady = Some(if standing { FinalitySteady::Explicit } else { FinalitySteady::Unsteady });
+		block.node_unoperational = matches!(proof, HeaderFinality::Explicit { finalized: false, .. })
+			&& (header["peers_synced"].as_bool() == Some(false)
+				|| header["escapestall"].as_bool() == Some(true)
+				|| (header["anchorstatus"].as_str() == Some("standing")
+					&& header["chain_operational"].as_bool() == Some(false)));
 		block.header.certified = proof.certified();
 	}
 
@@ -120,6 +126,7 @@ impl FakeChain {
 		let block = i.blocks.get_mut(hash).unwrap();
 		block.explicit = None;
 		block.explicit_steady = None;
+		block.node_unoperational = false;
 		block.header.certified = Some(certified);
 	}
 
@@ -156,7 +163,7 @@ impl Inner {
 			median_time: 1_700_000_000 + height * 60,
 			certified: if self.committee { Some(certified) } else { None },
 		};
-		self.blocks.insert(hash, FakeBlock { header, txs, explicit: None, explicit_steady: None });
+		self.blocks.insert(hash, FakeBlock { header, txs, explicit: None, explicit_steady: None, node_unoperational: false });
 		self.active.push(hash);
 		hash
 	}
@@ -197,6 +204,13 @@ impl ChainSource for FakeChain {
 			Some(HeaderFinality::Explicit { finalized: true, anchor_depth: Some(d) }) if d >= 1 => Ok(Some(d as u64)),
 			_ => Ok(None),
 		}
+	}
+
+	fn header_finality_at_tip(&self, hash: &BlockHash) -> Result<(HeaderFinality, bool), ChainError> {
+		let i = self.inner.lock().unwrap();
+		let b = i.blocks.get(hash).ok_or_else(|| ChainError::Refused("Block not found".into()))?;
+		let proof = b.explicit.unwrap_or_else(|| HeaderFinality::Legacy(b.header.certified));
+		Ok((proof, b.node_unoperational))
 	}
 
 	fn block_txs(&self, hash: &BlockHash) -> Result<Vec<Transaction>, ChainError> {

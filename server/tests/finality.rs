@@ -528,6 +528,13 @@ impl ChainSource for CountingSource {
 		self.wait_gate()?;
 		self.inner.header_finality(hash)
 	}
+	fn header_finality_at_tip(&self, hash: &elements::BlockHash)
+		-> Result<(sequentia_ext::rpc::HeaderFinality, bool), server::chain::ChainError>
+	{
+		self.single_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		self.wait_gate()?;
+		self.inner.header_finality_at_tip(hash)
+	}
 	fn tip_finality_steady(&self, hash: &elements::BlockHash)
 		-> Result<server::chain::FinalitySteady, server::chain::ChainError>
 	{
@@ -1020,4 +1027,116 @@ async fn nursery_pass_uses_explicit_steady_epoch_and_fails_closed_on_sync_error(
 	counted.reset();
 	nursery.pass().await.unwrap();
 	assert_eq!(counted.batch_calls(), 0, "subsequent pass in recovered epoch uses fast path");
+}
+
+#[tokio::test]
+async fn latest_final_short_circuits_node_unoperational_and_batches_explicit_scan() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let genesis = chain.tip().unwrap();
+	let counted = CountingSource::new(chain.clone());
+	let f = FinalityService::new(
+		db.store.clone(),
+		counted.clone() as Arc<dyn ChainSource>,
+		config(Certification::Required),
+	).await.unwrap();
+
+	// Height 1: certified legacy block.
+	let b_legacy = chain.mine(100, true, vec![]);
+	// Heights 2..=16: 15 post-activation explicit blocks.
+	let mut explicit_blocks = Vec::new();
+	for i in 0..15u32 {
+		let b = chain.mine(101 + i, false, vec![]);
+		explicit_blocks.push((2 + u64::from(i), b));
+	}
+	let tip = explicit_blocks.last().unwrap().1;
+
+	// 1. `peers_synced: false` on tip (with non-standing `anchorstatus` so only
+	// `peers_synced` can trigger the shortcut): node-global non-operational state
+	// jumps directly to `highest_certified` (height 1) without walking heights 16..=2.
+	let unop_peers = json!({
+		"posfinal": true, "anchorstatus": "undecided", "unresolvedconflict": false,
+		"peers_synced": false, "escapestall": false, "chain_operational": false, "anchordepth": 10
+	});
+	for (_, b) in &explicit_blocks {
+		chain.set_explicit_header(b, &unop_peers);
+	}
+	f.sync().await.unwrap();
+
+	counted.reset();
+	assert_eq!(f.latest_final().await.unwrap(), Some((1, b_legacy)));
+	assert_eq!(counted.single_calls(), 1, "only tip header_finality_at_tip should be a single call");
+	assert_eq!(counted.batch_calls(), 1, "should jump straight to highest_certified");
+	assert_eq!(counted.batch_sizes(), vec![1]);
+
+	// 2. `escapestall: true` (with non-standing `anchorstatus` and `peers_synced: true`)
+	// also short-circuits cleanly.
+	let unop_stall = json!({
+		"posfinal": true, "anchorstatus": "undecided", "unresolvedconflict": false,
+		"peers_synced": true, "escapestall": true, "chain_operational": false, "anchordepth": 10
+	});
+	for (_, b) in &explicit_blocks {
+		chain.set_explicit_header(b, &unop_stall);
+	}
+	counted.reset();
+	assert_eq!(f.latest_final().await.unwrap(), Some((1, b_legacy)));
+	assert_eq!(counted.single_calls(), 1);
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(counted.batch_sizes(), vec![1]);
+
+	// 3. Untrusted clock (`anchorstatus: "standing"` + `chain_operational: false`)
+	// also short-circuits cleanly.
+	let unop_clock = json!({
+		"posfinal": true, "anchorstatus": "standing", "unresolvedconflict": false,
+		"peers_synced": true, "escapestall": false, "chain_operational": false, "anchordepth": 10
+	});
+	for (_, b) in &explicit_blocks {
+		chain.set_explicit_header(b, &unop_clock);
+	}
+	counted.reset();
+	assert_eq!(f.latest_final().await.unwrap(), Some((1, b_legacy)));
+	assert_eq!(counted.single_calls(), 1);
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(counted.batch_sizes(), vec![1]);
+
+	// 4. Per-block `anchorstatus: "undecided"` on tip (while `peers_synced: true`
+	// and `escapestall: false`) MUST NOT short-circuit past a finalized explicit
+	// ancestor; instead it finds the ancestor via batched `header_finalities`.
+	let (target_h, target_hash) = explicit_blocks[2]; // height 4
+	for (h, b) in &explicit_blocks {
+		if *h <= target_h {
+			chain.set_explicit(b, true, 10);
+		} else {
+			chain.set_explicit(b, false, 1);
+		}
+	}
+	chain.set_explicit_header(&tip, &json!({
+		"posfinal": false, "anchorstatus": "undecided", "unresolvedconflict": false,
+		"peers_synced": true, "escapestall": false, "chain_operational": false, "anchordepth": 1
+	}));
+	counted.reset();
+	assert_eq!(f.latest_final().await.unwrap(), Some((target_h, target_hash)));
+	assert_eq!(counted.single_calls(), 1, "only tip should use single call");
+	// Height 14 (anchor 113 <= 115 - 2) is first candidate (batch 1), then heights 13..=6 (batch 8),
+	// then heights 5..=0 (batch 6 capped by available rows) finds height 4.
+	assert_eq!(counted.batch_sizes(), vec![1, 8, 6]);
+
+	// 5. Normal operational chain with unfinalized suffix also batches reads.
+	chain.set_explicit(&tip, false, 1);
+	counted.reset();
+	assert_eq!(f.latest_final().await.unwrap(), Some((target_h, target_hash)));
+	assert_eq!(counted.single_calls(), 1);
+	assert_eq!(counted.batch_sizes(), vec![1, 8, 6]);
+
+	// 6. Lowered activation height with `peers_synced: false`: even when
+	// `highest_certified` (height 1) itself reports unfinalized explicit proof,
+	// jumping to `highest_certified` still verifies it and walks down to genesis.
+	for (_, b) in &explicit_blocks {
+		chain.set_explicit_header(b, &unop_peers);
+	}
+	chain.set_explicit_header(&b_legacy, &unop_peers);
+	counted.reset();
+	assert_eq!(f.latest_final().await.unwrap(), Some((0, genesis)));
+	assert_eq!(counted.single_calls(), 1);
+	assert_eq!(counted.batch_sizes(), vec![1, 1]);
 }

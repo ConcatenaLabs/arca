@@ -378,21 +378,32 @@ impl Store {
 	pub async fn highest_block_within(&self, max_height: u64, max_anchor: Option<u64>)
 		-> Result<Option<(u64, [u8; 32])>, StoreError>
 	{
+		Ok(self.blocks_within_desc(max_height, max_anchor, 1).await?.into_iter().next())
+	}
+
+	/// Up to `limit` blocks at `max_height` or below (and `anchor_height` at
+	/// `max_anchor` or below when given), ordered by height descending.
+	pub async fn blocks_within_desc(&self, max_height: u64, max_anchor: Option<u64>, limit: usize)
+		-> Result<Vec<(u64, [u8; 32])>, StoreError>
+	{
+		if limit == 0 {
+			return Ok(vec![]);
+		}
 		let conn = self.conn().await?;
-		let row = match max_anchor {
-			Some(a) => conn.query_opt(
-				"SELECT height, hash FROM block WHERE height <= $1 AND anchor_height <= $2 ORDER BY height DESC LIMIT 1",
-				&[&i64_of(max_height), &i64_of(a)],
+		let lim = i64::try_from(limit).unwrap_or(i64::MAX);
+		let rows = match max_anchor {
+			Some(a) => conn.query(
+				"SELECT height, hash FROM block WHERE height <= $1 AND anchor_height <= $2 ORDER BY height DESC LIMIT $3",
+				&[&i64_of(max_height), &i64_of(a), &lim],
 			).await?,
-			None => conn.query_opt(
-				"SELECT height, hash FROM block WHERE height <= $1 ORDER BY height DESC LIMIT 1",
-				&[&i64_of(max_height)],
+			None => conn.query(
+				"SELECT height, hash FROM block WHERE height <= $1 ORDER BY height DESC LIMIT $2",
+				&[&i64_of(max_height), &lim],
 			).await?,
 		};
-		match row {
-			Some(r) => Ok(Some((r.get::<_, i64>(0) as u64, array32(r.get(1), "block hash")?))),
-			None => Ok(None),
-		}
+		rows.into_iter()
+			.map(|r| Ok((r.get::<_, i64>(0) as u64, array32(r.get(1), "block hash")?)))
+			.collect()
 	}
 
 	/// Watches `txid` for `kind`. Watching it again changes nothing.
