@@ -1282,3 +1282,220 @@ async fn statuses_short_circuits_node_unoperational_and_preserves_legacy_boundar
 	assert_eq!(got_nc[&id1], Finality::Final { height: 1, block: b1, depth: 3 });
 	assert_eq!(got_nc[&id2], Finality::Unsettled { height: 2, block: b2 });
 }
+
+#[tokio::test]
+async fn statuses_with_steady_floor_skips_covered_blocks_and_fails_closed() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let counted = CountingSource::new(chain.clone());
+	let f = FinalityService::new(
+		db.store.clone(),
+		counted.clone() as Arc<dyn ChainSource>,
+		config(Certification::Required),
+	).await.unwrap();
+
+	let t_leg_cert = tx("sf-leg-cert");
+	let t_leg_tail = tx("sf-leg-tail");
+	f.watch(t_leg_cert.txid(), "wallet").await.unwrap();
+	f.watch(t_leg_tail.txid(), "wallet").await.unwrap();
+	let b_leg_cert = chain.mine(100, true, vec![t_leg_cert.clone()]);
+	let b_leg_tail = chain.mine(101, false, vec![t_leg_tail.clone()]);
+
+	let mut exp = Vec::new();
+	for i in 0..8u32 {
+		let t = tx(&format!("sf-exp-{i}"));
+		let tid = t.txid();
+		f.watch(tid, "wallet").await.unwrap();
+		let b = chain.mine(102 + i, false, vec![t]);
+		exp.push((tid, 3 + u64::from(i), b, 102 + u64::from(i)));
+	}
+	// Tip is at height 10 with anchor 109. With anchor_depth = 2, heights <= 8
+	// (anchor <= 107) are locally buried; steady ref is height 8 (exp[5]) with depth 2.
+	for &(_, _, b, anchor) in &exp {
+		let d = (109 - anchor).max(1) as i64;
+		chain.set_explicit(&b, true, d);
+	}
+	f.sync().await.unwrap();
+	assert_eq!(f.steady_explicit_floor().await.0, Some(8));
+
+	let mut all_ids = vec![t_leg_cert.txid(), t_leg_tail.txid()];
+	all_ids.extend(exp.iter().map(|(tid, _, _, _)| *tid));
+
+	// 1. Healthy steady chain: blocks <= height 8 (b_leg_tail + exp[0..=5])
+	// resolve via the live-verified steady horizon with zero per-block header
+	// RPCs; only the 2 blocks above the horizon (heights 9 and 10) are fetched.
+	counted.reset();
+	let got = f.statuses_with_steady_floor(&all_ids).await.unwrap();
+	assert_eq!(counted.single_calls(), 0, "no serial header_finality or tip probe needed for 2 remaining blocks");
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(counted.batch_sizes(), vec![2], "only heights 9 and 10 should be fetched");
+	assert_eq!(got[&t_leg_cert.txid()], Finality::Final { height: 1, block: b_leg_cert, depth: 9 });
+	assert_eq!(got[&t_leg_tail.txid()], Finality::Final { height: 2, block: b_leg_tail, depth: 2 });
+	for &(tid, h, b, anchor) in &exp {
+		let local_depth = 109 - anchor;
+		if h <= 8 {
+			assert_eq!(got[&tid], Finality::Final { height: h, block: b, depth: local_depth.min(2) });
+		} else {
+			assert_eq!(got[&tid], Finality::Settled { height: h, block: b, depth: local_depth.min(1) });
+		}
+	}
+
+	// 2. Below STEADY_STATUSES_MIN_COVERED (only 2 explicit blocks): skips
+	// steady short-circuit and fetches exact per-block depths directly.
+	counted.reset();
+	let small = f.statuses_with_steady_floor(&[exp[0].0, exp[1].0]).await.unwrap();
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(counted.batch_sizes(), vec![2]);
+	assert_eq!(small[&exp[0].0], Finality::Final { height: 3, block: exp[0].2, depth: 7 });
+	assert_eq!(small[&exp[1].0], Finality::Final { height: 4, block: exp[1].2, depth: 6 });
+
+	// 3. Tip becomes non-operational (escapestall): live steady check fails
+	// closed, bumps epoch, and falls back to the unoperational short-circuit.
+	let unop = json!({
+		"posfinal": true, "anchorstatus": "undecided", "unresolvedconflict": false,
+		"peers_synced": true, "escapestall": true, "chain_operational": false, "anchordepth": 10
+	});
+	for &(_, _, b, _) in &exp {
+		chain.set_explicit_header(&b, &unop);
+	}
+	counted.reset();
+	let got_unop = f.statuses_with_steady_floor(&all_ids).await.unwrap();
+	assert_eq!(counted.single_calls(), 1, "tip probe catches node-global unoperational state");
+	assert_eq!(counted.batch_calls(), 0);
+	assert_eq!(got_unop[&t_leg_cert.txid()], Finality::Final { height: 1, block: b_leg_cert, depth: 9 });
+	assert_eq!(got_unop[&t_leg_tail.txid()], Finality::Unsettled { height: 2, block: b_leg_tail });
+	for &(tid, h, b, _) in &exp {
+		assert_eq!(got_unop[&tid], Finality::Unsettled { height: h, block: b });
+	}
+
+	// Restore healthy steady state.
+	for &(_, _, b, anchor) in &exp {
+		let d = (109 - anchor).max(1) as i64;
+		chain.set_explicit(&b, true, d);
+	}
+	f.sync().await.unwrap();
+	assert_eq!(f.steady_explicit_floor().await.0, Some(8));
+
+	// 4. Stale anchor degrades live check: clears anchor_ok, falls back to
+	// per-block proofs, and returns Settled (never Final, and still in_chain
+	// for SpendFrom::Confirmed) for all blocks.
+	chain.set_anchor_status(true, "stale");
+	counted.reset();
+	let got_stale = f.statuses_with_steady_floor(&all_ids).await.unwrap();
+	assert!(!f.anchor_ok(), "stale anchor must clear anchor_ok");
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(got_stale.len(), all_ids.len());
+	for (tid, fin) in &got_stale {
+		assert!(matches!(fin, Finality::Settled { .. }), "tx {} must be Settled under stale anchor: {:?}", tid, fin);
+		assert!(fin.in_chain());
+	}
+
+	// Restore anchor + steady state.
+	chain.set_anchor_status(true, "ok");
+	f.sync().await.unwrap();
+	assert_eq!(f.steady_explicit_floor().await.0, Some(8));
+
+	// 5. Reference depth regression (ref height 8 drops from depth 2 to 1):
+	// live check fails closed and falls back to exact per-block proofs.
+	chain.set_explicit(&exp[5].2, true, 1);
+	counted.reset();
+	let got_reg = f.statuses_with_steady_floor(&all_ids).await.unwrap();
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(got_reg[&exp[5].0], Finality::Settled { height: 8, block: exp[5].2, depth: 1 });
+	assert_eq!(got_reg[&exp[0].0], Finality::Final { height: 3, block: exp[0].2, depth: 7 });
+
+	// 6. Stale-epoch horizon with 5 distinct blocks (4..7 range) still triggers
+	// the node-global non-operational tip probe without fetching all 5 headers.
+	for &(_, _, b, _) in &exp {
+		chain.set_explicit_header(&b, &unop);
+	}
+	let five_ids: Vec<_> = exp[0..5].iter().map(|(tid, _, _, _)| *tid).collect();
+	counted.reset();
+	let got_five_unop = f.statuses_with_steady_floor(&five_ids).await.unwrap();
+	assert_eq!(counted.single_calls(), 1);
+	assert_eq!(counted.batch_calls(), 0);
+	for &(tid, h, b, _) in &exp[0..5] {
+		assert_eq!(got_five_unop[&tid], Finality::Unsettled { height: h, block: b });
+	}
+
+	// 7. Restore and verify RPC failure on live steady check falls back cleanly.
+	for &(_, _, b, anchor) in &exp {
+		let d = (109 - anchor).max(1) as i64;
+		chain.set_explicit(&b, true, d);
+	}
+	f.sync().await.unwrap();
+	assert_eq!(f.steady_explicit_floor().await.0, Some(8));
+	counted.set_fail_steady(true);
+	counted.reset();
+	let got_err = f.statuses_with_steady_floor(&all_ids).await.unwrap();
+	counted.set_fail_steady(false);
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(got_err[&exp[0].0], Finality::Final { height: 3, block: exp[0].2, depth: 7 });
+	assert_eq!(got_err[&exp[5].0], Finality::Final { height: 8, block: exp[5].2, depth: 2 });
+
+	// 8. Mid-call concurrent epoch invalidation while residual blocks are being
+	// fetched triggers the `Ok(None)` retry via full per-block `statuses()`.
+	f.sync().await.unwrap();
+	assert_eq!(f.steady_explicit_floor().await.0, Some(8));
+	let gate = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
+	counted.set_gate(Some(gate.clone()));
+	counted.reset();
+	let f_bg = f.clone();
+	let ids_bg = all_ids.clone();
+	let handle = tokio::spawn(async move {
+		f_bg.statuses_with_steady_floor(&ids_bg).await.unwrap()
+	});
+	// Wait until the residual batch (heights 9 and 10) enters `header_finalities`
+	// at the gate, then downgrade the node and invalidate the epoch via a
+	// concurrent `verify_steady_explicit_floor()` before releasing the gate.
+	loop {
+		if *gate.0.lock().unwrap() >= 1 {
+			break;
+		}
+		tokio::task::yield_now().await;
+	}
+	chain.set_explicit(&exp[5].2, true, 1);
+	let (floor_after, _) = f.verify_steady_explicit_floor().await;
+	assert_eq!(floor_after, None, "concurrent verifier must invalidate epoch");
+	// Release the gate without blocking the retry call.
+	counted.set_gate(None);
+	{
+		let mut arrived = gate.0.lock().unwrap();
+		*arrived = 2;
+		gate.1.notify_all();
+	}
+	let retried = handle.await.unwrap();
+	assert_eq!(counted.batch_calls(), 2, "first residual batch + full retry batch");
+	assert_eq!(retried[&exp[5].0], Finality::Settled { height: 8, block: exp[5].2, depth: 1 });
+	assert_eq!(retried[&exp[0].0], Finality::Final { height: 3, block: exp[0].2, depth: 7 });
+
+	// 9. `anchor_depth == 0`: steady horizon still requires positive node
+	// `anchordepth >= 1` and resolves covered blocks as `Final`.
+	let db_zero = TestDb::new().await;
+	let chain_zero = Arc::new(FakeChain::new(true));
+	let counted_zero = CountingSource::new(chain_zero.clone());
+	let mut cfg_zero = config(Certification::Required);
+	cfg_zero.anchor_depth = 0;
+	let f_zero = FinalityService::new(
+		db_zero.store.clone(),
+		counted_zero.clone() as Arc<dyn ChainSource>,
+		cfg_zero,
+	).await.unwrap();
+	let mut zero_ids = Vec::new();
+	for i in 0..5u32 {
+		let t = tx(&format!("sf-zero-{i}"));
+		let tid = t.txid();
+		f_zero.watch(tid, "wallet").await.unwrap();
+		let b = chain_zero.mine(200, false, vec![t]);
+		chain_zero.set_explicit(&b, true, 1);
+		zero_ids.push((tid, 1 + u64::from(i), b));
+	}
+	f_zero.sync().await.unwrap();
+	assert_eq!(f_zero.steady_explicit_floor().await.0, Some(5));
+	counted_zero.reset();
+	let got_zero = f_zero.statuses_with_steady_floor(&zero_ids.iter().map(|(t, _, _)| *t).collect::<Vec<_>>()).await.unwrap();
+	assert_eq!(counted_zero.batch_calls(), 0, "all 5 blocks covered by steady floor at anchor_depth = 0");
+	for &(tid, h, b) in &zero_ids {
+		assert_eq!(got_zero[&tid], Finality::Final { height: h, block: b, depth: 0 });
+	}
+}

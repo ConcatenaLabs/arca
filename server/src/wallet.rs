@@ -398,7 +398,7 @@ impl Wallet {
 
 	/// The coins of `coins` spendable under the configuration, in their
 	/// order, by one reading of finality for all of them
-	/// ([`FinalityService::statuses`]), excluding any coin of a paused
+	/// ([`FinalityService::statuses_with_steady_floor`]), excluding any coin of a paused
 	/// supervised asset or frozen single-owner wallet script: [`Self::spendable`]
 	/// costs three queries a coin, and the wallet holds thousands.
 	async fn spendable_of(&self, coins: Vec<WalletCoin>) -> Result<Vec<WalletCoin>, WalletError> {
@@ -415,7 +415,7 @@ impl Wallet {
 		if txids.is_empty() {
 			return Ok(vec![]);
 		}
-		let statuses = self.finality.statuses(&txids).await.map_err(|e| WalletError::Finality(e.to_string()))?;
+		let statuses = self.finality.statuses_with_steady_floor(&txids).await.map_err(|e| WalletError::Finality(e.to_string()))?;
 		let candidates: Vec<C> = coins.into_iter().filter(|c| {
 			c.in_chain() && c.unspent() && statuses.get(&Txid::from_byte_array(c.txid())).is_some_and(|s| {
 				match self.config.spend_from {
