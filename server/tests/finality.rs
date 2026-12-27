@@ -1238,7 +1238,7 @@ async fn statuses_short_circuits_node_unoperational_and_preserves_legacy_boundar
 	}
 
 	// 4. Operational explicit chain: `tip` is included in `post_txs` and must
-	// reuse `tip_proof` without double-fetching it, returning finalized results.
+	// reuse `tip_proof` without double-fetching it, matching single-tx `status()`.
 	for b in &explicit_blocks {
 		chain.set_explicit(b, true, 10);
 	}
@@ -1249,7 +1249,14 @@ async fn statuses_short_circuits_node_unoperational_and_preserves_legacy_boundar
 	assert_eq!(counted.batch_calls(), 1);
 	assert_eq!(counted.batch_sizes(), vec![9], "9 non-tip blocks fetched; tip reused from probe");
 	for (tid, h, b) in &post_txs {
-		assert_eq!(got[tid], Finality::Final { height: *h, block: *b, depth: 9 });
+		let depth = 11 - *h;
+		let expected = if depth >= 2 {
+			Finality::Final { height: *h, block: *b, depth }
+		} else {
+			Finality::Settled { height: *h, block: *b, depth }
+		};
+		assert_eq!(got[tid], expected);
+		assert_eq!(got[tid], f.status(tid).await.unwrap());
 	}
 
 	// 5. Certification::NotOnThisChain must NOT short-circuit legacy blocks as
