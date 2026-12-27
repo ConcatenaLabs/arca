@@ -1810,6 +1810,13 @@ pub struct Rounds {
 	/// Explicit-finality steady epoch for which [`Self::pass`] has completed a
 	/// full recheck of post-activation final rounds.
 	checked_explicit_epoch: std::sync::atomic::AtomicU64,
+	/// Lost rounds that require no `void_on_chain` work under the recorded
+	/// `(finality_epoch, invalidation_gen)` (either non-held, already in the
+	/// nursery, or proven to have an input spent by a final transaction at or
+	/// below the steady floor). Always bypassed in SQL if a lost round appears
+	/// in `tx_block`, and invalidated (incrementing `invalidation_gen`) on
+	/// disconnect, anchor loss, or epoch change.
+	dead_lost_rounds: std::sync::Mutex<(u64, u64, HashSet<i64>)>,
 }
 
 /// How many of the latest passes and builds [`Rounds::pass_seconds`] keeps.
@@ -1986,6 +1993,20 @@ enum OrdersNow {
 	Taken(Vec<([u8; 32], String)>),
 }
 
+/// Outcome of checking whether a dropped held round still needs an on-chain
+/// kill spend ([`Rounds::void_on_chain_checked`]).
+enum VoidCheck {
+	/// A new kill transaction was submitted to the nursery.
+	Spent(Txid),
+	/// An input of the round is already spent by a transaction final at or
+	/// below the verified steady floor, so no further kill work is needed
+	/// while that finality epoch stands.
+	DeadFinal,
+	/// A competing spend is not yet final under the steady floor, or the kill
+	/// budget deferred the spend; re-check on a subsequent pass.
+	Pending,
+}
+
 /// The size of the operator's issuance of a round's connector asset, with
 /// the connector's own value as its fee: what the connector output holds the
 /// fee for.
@@ -2006,7 +2027,8 @@ impl Rounds {
 			releases: crate::watcher::Releases::new(), fill_due: Arc::new(tokio::sync::Notify::new()),
 			pass_times: std::sync::Mutex::new(Default::default()), serving_since: std::sync::OnceLock::new(),
 			kills: std::sync::Mutex::new(KillBudget::default()),
-			checked_explicit_epoch: std::sync::atomic::AtomicU64::new(0) })
+			checked_explicit_epoch: std::sync::atomic::AtomicU64::new(0),
+			dead_lost_rounds: std::sync::Mutex::new((0, 0, HashSet::new())) })
 	}
 
 	/// Rung when a round held for its forfeits that spends only the operator
@@ -4512,15 +4534,32 @@ impl Rounds {
 		drop(going_out);
 		laps.lap("go out");
 		// A round held as lost that is final again, before anything is
-		// retired: the parent chain decides which round stands. Batch finality
-		// and held lookups so a large lost-round history does not serialize
-		// database or RPC reads.
-		let lost = self.store.rounds_in(RoundState::Lost).await?;
+		// retired: the parent chain decides which round stands. Skip lost rounds
+		// already proven dead under the current verified steady finality epoch
+		// (unless they appear in `tx_block`, which the SQL query always returns).
+		let (lost_floor, lost_epoch) = self.finality.verify_steady_explicit_floor().await;
+		let lost_anchor_ok = self.finality.anchor_ok();
+		let lost_can_cache = lost_anchor_ok
+			&& lost_epoch != 0
+			&& (lost_floor.is_some() || self.finality.config().certification == Certification::NotOnThisChain);
+		let (lost_gen, skip_void_ids): (u64, Vec<i64>) = {
+			let guard = self.dead_lost_rounds.lock().unwrap_or_else(|e| e.into_inner());
+			let ids = if lost_can_cache && guard.0 == lost_epoch {
+				guard.2.iter().copied().collect()
+			} else {
+				Vec::new()
+			};
+			(guard.1, ids)
+		};
+		let lost = self.store.rounds_lost_actionable(&skip_void_ids).await?;
 		if !lost.is_empty() {
 			let lost_txids: Vec<Txid> = lost.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
+			let lost_raw: Vec<[u8; 32]> = lost.iter().map(|r| r.txid).collect();
 			let lost_statuses = self.finality.statuses(&lost_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
 			let lost_ids: Vec<i64> = lost.iter().map(|r| r.round_id).collect();
 			let held_lost = self.store.rounds_held(&lost_ids).await?;
+			let in_nursery = self.store.nursery_present(&lost_raw).await?;
+			let mut newly_dead = Vec::new();
 			for r in lost {
 				let txid = Txid::from_byte_array(r.txid);
 				let fin = lost_statuses.get(&txid).copied()
@@ -4534,10 +4573,31 @@ impl Rounds {
 				// transaction of the wallet's, done again at each pass until one
 				// is under way (after a restart, or when the wallet could not do
 				// it at once).
-				if held_lost.contains(&r.round_id) && self.store.nursery_get(&r.txid).await?.is_none() {
-					if let Err(e) = self.void_on_chain(&r).await {
-						log::warn!("round {} ({}), dropped unbroadcast: its own coin could not be spent now: {}", r.round_id,
-							txid, e);
+				if held_lost.contains(&r.round_id) && !in_nursery.contains(&r.txid) {
+					match self.void_on_chain_checked(&r, lost_floor).await {
+						Ok(VoidCheck::DeadFinal) if !fin.in_chain() => newly_dead.push(r.round_id),
+						Ok(_) => {},
+						Err(e) => {
+							log::warn!("round {} ({}), dropped unbroadcast: its own coin could not be spent now: {}", r.round_id,
+								txid, e);
+						},
+					}
+				} else if !fin.in_chain() {
+					newly_dead.push(r.round_id);
+				}
+			}
+			if lost_can_cache && !newly_dead.is_empty() {
+				let (after_lost_floor, after_lost_epoch) = self.finality.verify_steady_explicit_floor().await;
+				let floor_ok = self.finality.config().certification == Certification::NotOnThisChain
+					|| (lost_floor.is_some() && after_lost_floor.is_some());
+				if self.finality.anchor_ok() && after_lost_epoch == lost_epoch && floor_ok {
+					let mut guard = self.dead_lost_rounds.lock().unwrap_or_else(|e| e.into_inner());
+					if guard.1 == lost_gen {
+						if guard.0 != lost_epoch {
+							guard.0 = lost_epoch;
+							guard.2.clear();
+						}
+						guard.2.extend(newly_dead);
 					}
 				}
 			}
@@ -4798,26 +4858,57 @@ impl Rounds {
 	/// again if it is dropped too), or when an order of it is spent by a
 	/// transaction that is final (it is void already). Returns the spend.
 	async fn void_on_chain(&self, r: &RoundRow) -> Result<Option<Txid>, RoundError> {
+		match self.void_on_chain_checked(r, None).await? {
+			VoidCheck::Spent(txid) => Ok(Some(txid)),
+			VoidCheck::DeadFinal | VoidCheck::Pending => Ok(None),
+		}
+	}
+
+	async fn void_on_chain_checked(&self, r: &RoundRow, steady_floor: Option<u64>) -> Result<VoidCheck, RoundError> {
 		let _one = self.voiding.lock().await;
+		let is_covered_final = |fin: crate::chain::Finality| match fin {
+			crate::chain::Finality::Final { height, .. } => {
+				self.finality.config().certification == Certification::NotOnThisChain
+					|| steady_floor.is_some_and(|f| height <= f)
+			},
+			_ => false,
+		};
 		let round_txid = Txid::from_byte_array(r.txid);
 		let tx: Transaction = deserialize(&r.tx).map_err(|e| RoundError::Internal(e.to_string()))?;
 		let orders = self.store.round_orders(r.round_id).await?;
 		for i in tx.input.iter().take(orders) {
 			let op = i.previous_output;
 			if let Some(by) = self.store.outpoint_spender(&op.txid.to_byte_array(), op.vout).await? {
-				if by != r.txid && self.finality.status(&Txid::from_byte_array(by)).await.map_err(|e| RoundError::Chain(e.to_string()))?.is_final() {
-					return Ok(None);
+				if by != r.txid {
+					let fin = self.finality.status(&Txid::from_byte_array(by)).await
+						.map_err(|e| RoundError::Chain(e.to_string()))?;
+					if fin.is_final() {
+						return Ok(if is_covered_final(fin) { VoidCheck::DeadFinal } else { VoidCheck::Pending });
+					}
 				}
 			}
 		}
 		let mut coins = vec![];
+		let mut already_spent = false;
 		for i in tx.input.iter().skip(orders) {
 			let op = i.previous_output;
 			let Some(c) = self.store.wallet_coin_at(&op.txid.to_byte_array(), op.vout).await? else { continue };
 			match c.spent_by {
-				Some(by) if by != r.txid => return Ok(None),
+				Some(by) if by != r.txid => {
+					already_spent = true;
+					if steady_floor.is_some() || self.finality.config().certification == Certification::NotOnThisChain {
+						let fin = self.finality.status(&Txid::from_byte_array(by)).await
+							.map_err(|e| RoundError::Chain(e.to_string()))?;
+						if is_covered_final(fin) {
+							return Ok(VoidCheck::DeadFinal);
+						}
+					}
+				},
 				_ => coins.push(c),
 			}
+		}
+		if already_spent {
+			return Ok(VoidCheck::Pending);
 		}
 		// Within the kill budget: past it the kill waits for a pass with
 		// room, unless a round spends one of the coins first.
@@ -4829,7 +4920,7 @@ impl Rounds {
 					in the last {} s of median time; a round built meanwhile that spends one of its coins kills it as well", r.round_id,
 					round_txid, KILLS_PER_WINDOW, window);
 			}
-			return Ok(None);
+			return Ok(VoidCheck::Pending);
 		}
 		let fee_asset = AssetId::from_byte_array(r.fee_asset);
 		coins.sort_by_key(|c| (AssetId::from_byte_array(c.asset) != fee_asset, c.value));
@@ -4853,7 +4944,7 @@ impl Rounds {
 						log::warn!("round {} ({}), dropped unbroadcast: its coin {}:{} spent back to the wallet by {} (fee {} of {}): {}; once \
 							that is final the round can never confirm", r.round_id, round_txid, Txid::from_byte_array(coin.txid), coin.vout, txid,
 							built.fee.amount, built.fee.asset, answer);
-						return Ok(Some(txid));
+						return Ok(VoidCheck::Spent(txid));
 					},
 					Err(e @ (WalletError::FeeAssetNotAccepted(_) | WalletError::Insufficient { .. })) => last = e.to_string(),
 					Err(e @ WalletError::Raced) => {
@@ -5268,6 +5359,7 @@ impl Rounds {
 	/// as after any lost round. A round that ran its participations again and
 	/// is in the chain too stays, and its participations with it.
 	async fn restore(&self, r: &RoundRow) -> Result<(), RoundError> {
+		self.dead_lost_rounds.lock().unwrap_or_else(|e| e.into_inner()).2.remove(&r.round_id);
 		let txid = Txid::from_byte_array(r.txid);
 		let mut candidates: BTreeSet<i64> = self.store.reruns_of(r.round_id).await?.into_iter().collect();
 		for (_, now_in) in self.store.earlier_in(r.round_id).await? {
@@ -5568,6 +5660,12 @@ impl Rounds {
 	/// uncredits its leaves at once (the nursery broadcasts it again).
 	pub async fn on_chain_event(&self, event: &ChainEvent) -> Result<(), RoundError> {
 		if let ChainEvent::Disconnected { watched, .. } = event {
+			{
+				let mut guard = self.dead_lost_rounds.lock().unwrap_or_else(|e| e.into_inner());
+				guard.0 = 0;
+				guard.1 = guard.1.wrapping_add(1);
+				guard.2.clear();
+			}
 			for (txid, kind) in watched {
 				if kind != NurseryKind::Round.as_str() {
 					continue;

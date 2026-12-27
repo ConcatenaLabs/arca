@@ -120,6 +120,24 @@ impl Store {
 		Ok(out)
 	}
 
+	/// The subset of `txids` present in the nursery in any state.
+	pub async fn nursery_present(&self, txids: &[[u8; 32]]) -> Result<HashSet<[u8; 32]>, StoreError> {
+		if txids.is_empty() {
+			return Ok(HashSet::new());
+		}
+		let conn = self.conn().await?;
+		let ids: Vec<&[u8]> = txids.iter().map(|t| t.as_slice()).collect();
+		let rows = conn.query(
+			"SELECT txid FROM nursery_tx WHERE txid = ANY($1)",
+			&[&ids],
+		).await?;
+		let mut out = HashSet::with_capacity(rows.len());
+		for r in rows {
+			out.insert(array32(r.get(0), "nursery_tx.txid")?);
+		}
+		Ok(out)
+	}
+
 	/// The transactions in `state`, oldest first, so a parent goes out
 	/// before its child.
 	pub async fn nursery_in(&self, state: NurseryState) -> Result<Vec<NurseryRow>, StoreError> {
