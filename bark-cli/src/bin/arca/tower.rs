@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use bark::arca::chain::{TIP_STALL_WARN_AFTER, TIP_STALL_WARN_EVERY};
 use bark::arca::client::REFUSALS;
 use bark::arca::tower::MAX_DEPOSIT_BYTES;
 use bark::arca::{Error, Wallet};
@@ -269,9 +270,18 @@ pub fn serve(w: &mut Wallet, listen: &str, interval: u64) -> Result<Value, Error
 			Ok(v) => (200, v),
 			Err(e) => refusal(&e),
 		},
-		move || match pass_guard.0.tower_pass_until(Some(&stop_flag)) {
-			Ok(v) => (200, v),
-			Err(e) => (503, json!({"error": e.to_string()})),
+		move || {
+			let res = match pass_guard.0.tower_pass_until(Some(&stop_flag)) {
+				Ok(v) => (200, v),
+				Err(e) => (503, json!({"error": e.to_string()})),
+			};
+			if let Some(notice) = pass_guard.0.check_tip_stall(TIP_STALL_WARN_AFTER, TIP_STALL_WARN_EVERY) {
+				eprintln!("arca watchtower: {}", notice);
+			}
+			if let Err(e) = pass_guard.0.keep_chain_seen() {
+				eprintln!("arca watchtower: failed to persist seen blocks: {}", e);
+			}
+			res
 		},
 	)
 }
