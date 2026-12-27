@@ -443,6 +443,8 @@ struct CountingSource {
 	batch_calls: std::sync::atomic::AtomicUsize,
 	batch_sizes: std::sync::Mutex<Vec<usize>>,
 	gate: std::sync::Mutex<Option<Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>>>,
+	fail_steady: std::sync::atomic::AtomicBool,
+	fail_anchor: std::sync::atomic::AtomicBool,
 }
 
 impl CountingSource {
@@ -453,7 +455,17 @@ impl CountingSource {
 			batch_calls: std::sync::atomic::AtomicUsize::new(0),
 			batch_sizes: std::sync::Mutex::new(vec![]),
 			gate: std::sync::Mutex::new(None),
+			fail_steady: std::sync::atomic::AtomicBool::new(false),
+			fail_anchor: std::sync::atomic::AtomicBool::new(false),
 		})
+	}
+
+	fn set_fail_steady(&self, fail: bool) {
+		self.fail_steady.store(fail, std::sync::atomic::Ordering::SeqCst);
+	}
+
+	fn set_fail_anchor(&self, fail: bool) {
+		self.fail_anchor.store(fail, std::sync::atomic::Ordering::SeqCst);
 	}
 
 	fn reset(&self) {
@@ -516,6 +528,19 @@ impl ChainSource for CountingSource {
 		self.wait_gate()?;
 		self.inner.header_finality(hash)
 	}
+	fn tip_finality_steady(&self, hash: &elements::BlockHash)
+		-> Result<server::chain::FinalitySteady, server::chain::ChainError>
+	{
+		if self.fail_steady.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(server::chain::ChainError::Node("injected rpc error".into()));
+		}
+		self.inner.tip_finality_steady(hash)
+	}
+	fn explicit_final_ref_depth(&self, hash: &elements::BlockHash)
+		-> Result<Option<u64>, server::chain::ChainError>
+	{
+		self.inner.explicit_final_ref_depth(hash)
+	}
 	fn header_finalities(&self, hashes: &[elements::BlockHash])
 		-> Result<Vec<sequentia_ext::rpc::HeaderFinality>, server::chain::ChainError>
 	{
@@ -531,6 +556,9 @@ impl ChainSource for CountingSource {
 		self.inner.tx_block(txid)
 	}
 	fn anchor_status(&self) -> Result<server::chain::AnchorStatus, server::chain::ChainError> {
+		if self.fail_anchor.load(std::sync::atomic::Ordering::SeqCst) {
+			return Err(server::chain::ChainError::Node("injected anchor rpc error".into()));
+		}
 		self.inner.anchor_status()
 	}
 	fn mempool(&self) -> Result<Vec<elements::Txid>, server::chain::ChainError> { self.inner.mempool() }
@@ -735,4 +763,261 @@ async fn stored_legacy_certificate_reverts_when_node_reports_explicit() {
 	assert_eq!(f.statuses(&[t.txid()]).await.unwrap()[&t.txid()], Finality::Unsettled { height: 1, block: b });
 	assert_eq!(f.block_final(&b.to_byte_array()).await.unwrap(), Some(false));
 	assert_eq!(f.latest_final().await.unwrap(), Some((0, genesis)));
+}
+
+#[tokio::test]
+async fn explicit_steady_floor_tracks_health_and_fails_closed_on_regressions() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let f = service(&db, &chain).await;
+
+	// Legacy chain: no explicit steady floor.
+	let b1 = chain.mine(100, true, vec![]);
+	let _ = b1;
+	f.sync().await.unwrap();
+	let (floor, ep0) = f.steady_explicit_floor().await;
+	assert_eq!(floor, None);
+
+	// Activate explicit finality: b2 (height 2, anchor 101) and b3 (height 3, anchor 103)
+	// with anchor_depth = 2 -> b2 is locally buried by 2 and explicit-final with depth 3.
+	let t2 = tx("exp-steady-2");
+	let t3 = tx("exp-steady-3");
+	f.watch(t2.txid(), "nursery").await.unwrap();
+	f.watch(t3.txid(), "nursery").await.unwrap();
+	let b2 = chain.mine(101, false, vec![t2.clone()]);
+	let b3 = chain.mine(103, false, vec![t3.clone()]);
+	chain.set_explicit(&b2, true, 3);
+	chain.set_explicit(&b3, true, 1);
+	f.sync().await.unwrap();
+	let (floor, ep1) = f.steady_explicit_floor().await;
+	assert_eq!(floor, Some(2));
+	assert_eq!(ep1, ep0);
+
+	// Record both txs as final in nursery_tx: with steady_floor = None (unverified),
+	// both post-activation rows are returned; with steady_floor = Some(2), only b3 (unburied) is returned.
+	db.store.nursery_insert(&t2.txid().to_byte_array(), &[1, 2, 3], "round", None, &[]).await.unwrap();
+	db.store.nursery_insert(&t3.txid().to_byte_array(), &[4, 5, 6], "round", None, &[]).await.unwrap();
+	db.store.nursery_set_state(&t2.txid().to_byte_array(), server::store::NurseryState::Final).await.unwrap();
+	db.store.nursery_set_state(&t3.txid().to_byte_array(), server::store::NurseryState::Final).await.unwrap();
+
+	let full = db.store.nursery_final_not_final_above(true, 2, None).await.unwrap();
+	assert_eq!(full.len(), 2, "without steady floor both post-activation final rows are rechecked");
+	let scoped = db.store.nursery_final_not_final_above(true, 2, floor).await.unwrap();
+	assert_eq!(scoped.len(), 1);
+	assert_eq!(scoped[0].txid, t3.txid().to_byte_array());
+
+	// Advance chain steadily: b4 (height 4, anchor 105) buries b3 by 2 -> floor advances to 3 on same epoch.
+	let b4 = chain.mine(105, false, vec![]);
+	chain.set_explicit(&b2, true, 5);
+	chain.set_explicit(&b3, true, 3);
+	chain.set_explicit(&b4, true, 1);
+	f.sync().await.unwrap();
+	let (floor2, ep2) = f.steady_explicit_floor().await;
+	assert_eq!(floor2, Some(3));
+	assert_eq!(ep2, ep1, "monotone advance preserves epoch");
+	assert!(db.store.nursery_final_not_final_above(true, 2, floor2).await.unwrap().is_empty());
+
+	// 1. Drop reference block's anchordepth (3 -> 2): fails closed and bumps epoch.
+	chain.set_explicit(&b3, true, 2);
+	f.sync().await.unwrap();
+	let (floor3, ep3) = f.steady_explicit_floor().await;
+	assert_eq!(floor3, None);
+	assert!(ep3 > ep2, "anchordepth regression must bump epoch");
+
+	// Next healthy pass re-seeds steady floor on ep3 (still > ep2 so consumers recheck once).
+	f.sync().await.unwrap();
+	let (floor4, ep4) = f.steady_explicit_floor().await;
+	assert_eq!(floor4, Some(3));
+	assert_eq!(ep4, ep3);
+
+	// 2. Unresolved conflict on tip: fails closed and bumps epoch.
+	chain.set_explicit_header(&b4, &json!({
+		"posfinal": true, "anchorstatus": "standing",
+		"unresolvedconflict": true, "chain_operational": true, "anchordepth": 1
+	}));
+	f.sync().await.unwrap();
+	let (floor5, ep5) = f.steady_explicit_floor().await;
+	assert_eq!(floor5, None);
+	assert!(ep5 > ep4, "unresolved conflict must bump epoch");
+
+	// Restore tip health and re-seed.
+	chain.set_explicit(&b4, true, 1);
+	f.sync().await.unwrap();
+	let (floor6, ep6) = f.steady_explicit_floor().await;
+	assert_eq!(floor6, Some(3));
+	assert_eq!(ep6, ep5);
+
+	// 3. Stale anchor status: fails closed and bumps epoch.
+	chain.set_anchor_status(true, "stale");
+	f.sync().await.unwrap();
+	let (floor7, ep7) = f.steady_explicit_floor().await;
+	assert_eq!(floor7, None);
+	assert!(ep7 > ep6, "non-ok anchor must bump epoch");
+	chain.set_anchor_status(true, "ok");
+	f.sync().await.unwrap();
+	let (floor8, ep8) = f.steady_explicit_floor().await;
+	assert_eq!(floor8, Some(3));
+	assert_eq!(ep8, ep7);
+
+	// 4. Rollback disconnects blocks above height 2: fails closed and bumps epoch.
+	chain.rewind_to(2);
+	let b3_fork = chain.mine(104, false, vec![]);
+	chain.set_explicit(&b3_fork, true, 1);
+	f.sync().await.unwrap();
+	let (floor9, ep9) = f.steady_explicit_floor().await;
+	assert!(ep9 > ep8, "rollback must bump epoch");
+	assert_eq!(floor9, Some(2));
+
+	// 5. Non-standing anchorstatus and non-operational chain fail closed and bump epoch.
+	chain.set_explicit_header(&b3_fork, &json!({
+		"posfinal": true, "anchorstatus": "replaced",
+		"unresolvedconflict": false, "chain_operational": true, "anchordepth": 1
+	}));
+	f.sync().await.unwrap();
+	let (floor10, ep10) = f.steady_explicit_floor().await;
+	assert_eq!(floor10, None);
+	assert!(ep10 > ep9, "non-standing tip must bump epoch");
+
+	chain.set_explicit(&b3_fork, true, 1);
+	f.sync().await.unwrap();
+	assert_eq!(f.steady_explicit_floor().await, (Some(2), ep10));
+
+	chain.set_explicit_header(&b3_fork, &json!({
+		"posfinal": true, "anchorstatus": "standing",
+		"unresolvedconflict": false, "chain_operational": false, "anchordepth": 1
+	}));
+	f.sync().await.unwrap();
+	let (floor11, ep11) = f.steady_explicit_floor().await;
+	assert_eq!(floor11, None);
+	assert!(ep11 > ep10, "non-operational tip must bump epoch");
+
+	// 6. Explicit-to-legacy transition clears steady floor and bumps epoch.
+	chain.set_explicit(&b3_fork, true, 1);
+	f.sync().await.unwrap();
+	assert_eq!(f.steady_explicit_floor().await, (Some(2), ep11));
+	// An ancestor (non-tip) block must fail tip_finality_steady even when active and explicit-final.
+	assert_eq!(chain.tip_finality_steady(&b2).unwrap(), server::chain::FinalitySteady::Unsteady);
+	assert_eq!(chain.tip_finality_steady(&b3_fork).unwrap(), server::chain::FinalitySteady::Explicit);
+	chain.clear_explicit(&b3_fork, true);
+	f.sync().await.unwrap();
+	let (floor12, ep12) = f.steady_explicit_floor().await;
+	assert_eq!(floor12, None);
+	assert!(ep12 > ep11, "explicit-to-legacy transition must bump epoch");
+}
+
+#[tokio::test]
+async fn nursery_pass_uses_explicit_steady_epoch_and_fails_closed_on_sync_error() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let counted = CountingSource::new(chain.clone());
+	let f = FinalityService::new(
+		db.store.clone(),
+		counted.clone() as Arc<dyn ChainSource>,
+		config(Certification::Required),
+	).await.unwrap();
+	let nursery = server::nursery::Nursery::new(
+		db.store.clone(),
+		f.clone(),
+		None,
+		std::time::Duration::from_secs(60),
+	);
+
+	let t1 = tx("nursery-explicit-1");
+	let t2 = tx("nursery-explicit-2");
+	f.watch(t1.txid(), "round").await.unwrap();
+	f.watch(t2.txid(), "round").await.unwrap();
+	let b1 = chain.mine(100, false, vec![t1.clone()]);
+	let b2 = chain.mine(102, false, vec![t2.clone()]);
+	let b3 = chain.mine(104, false, vec![]);
+	chain.set_explicit(&b1, true, 4);
+	chain.set_explicit(&b2, true, 2);
+	chain.set_explicit(&b3, true, 1);
+	f.sync().await.unwrap();
+	let (floor, ep1) = f.steady_explicit_floor().await;
+	assert_eq!(floor, Some(2));
+
+	let raw1 = elements::encode::serialize(&t1);
+	let raw2 = elements::encode::serialize(&t2);
+	db.store.nursery_insert(&t1.txid().to_byte_array(), &raw1, "round", None, &[]).await.unwrap();
+	db.store.nursery_insert(&t2.txid().to_byte_array(), &raw2, "round", None, &[]).await.unwrap();
+	db.store.nursery_set_state(&t1.txid().to_byte_array(), server::store::NurseryState::Final).await.unwrap();
+	db.store.nursery_set_state(&t2.txid().to_byte_array(), server::store::NurseryState::Final).await.unwrap();
+
+	// First pass must perform a full recheck (checked_explicit_epoch == 0 != ep1),
+	// reading both post-activation blocks in statuses().
+	counted.reset();
+	nursery.pass().await.unwrap();
+	assert_eq!(counted.batch_calls(), 1, "first pass must check all post-activation final rows");
+	assert_eq!(counted.batch_sizes(), vec![2]);
+
+	// Second pass in the same steady epoch skips all rows <= steady_floor (zero RPCs).
+	counted.reset();
+	nursery.pass().await.unwrap();
+	assert_eq!(counted.batch_calls(), 0, "second steady pass must skip covered final rows");
+	assert_eq!(counted.single_calls(), 0);
+
+	// Benign tip advance on the node before sync() catches up preserves the
+	// steady epoch and avoids spurious full rechecks.
+	let b4 = chain.mine(105, false, vec![]);
+	chain.set_explicit(&b4, true, 1);
+	counted.reset();
+	nursery.pass().await.unwrap();
+	assert_eq!(counted.batch_calls(), 0, "benign tip advance before sync must not break steady epoch");
+	assert_eq!(f.steady_explicit_floor().await, (Some(2), ep1));
+	f.sync().await.unwrap();
+
+	// Live proof withdrawal between sync() passes is caught immediately on the next pass.
+	chain.set_explicit(&b2, false, 2);
+	counted.reset();
+	nursery.pass().await.unwrap();
+	assert_eq!(counted.batch_calls(), 1, "live withdrawal between syncs must trigger immediate full recheck");
+	assert_eq!(counted.batch_sizes(), vec![2]);
+	assert_eq!(db.store.nursery_get(&t2.txid().to_byte_array()).await.unwrap().unwrap().state, server::store::NurseryState::Pending);
+	// Restore b2 and re-sync to continue testing probe and sync error handling.
+	chain.set_explicit(&b2, true, 2);
+	f.sync().await.unwrap();
+	db.store.nursery_set_state(&t2.txid().to_byte_array(), server::store::NurseryState::Final).await.unwrap();
+	nursery.pass().await.unwrap();
+	let (_, ep_live) = f.steady_explicit_floor().await;
+	assert!(ep_live > ep1, "live invalidation must bump epoch");
+
+	// A probe RPC error during update_explicit_steady must disable only the
+	// steady optimization (bumping epoch) while letting sync() succeed and
+	// preserving anchor_ok.
+	counted.set_fail_steady(true);
+	f.sync().await.unwrap();
+	assert!(f.anchor_ok(), "steady probe failure must not clear anchor_ok");
+	let (floor_probe_err, ep_probe_err) = f.steady_explicit_floor().await;
+	assert_eq!(floor_probe_err, None);
+	assert!(ep_probe_err > ep_live, "steady probe failure must invalidate floor and bump epoch");
+	counted.set_fail_steady(false);
+
+	// Next pass after steady probe error runs full recheck again.
+	counted.reset();
+	nursery.pass().await.unwrap();
+	assert_eq!(counted.batch_calls(), 1, "pass after probe error must recheck in full");
+	assert_eq!(counted.batch_sizes(), vec![2]);
+
+	// A core sync RPC failure (anchor_status) must fail sync(), invalidate
+	// explicit_steady, and bump epoch without falsely clearing anchor_ok.
+	f.sync().await.unwrap();
+	assert_eq!(f.steady_explicit_floor().await, (Some(2), ep_probe_err));
+	counted.set_fail_anchor(true);
+	assert!(f.sync().await.is_err());
+	assert!(f.anchor_ok(), "transient sync RPC error must not falsely clear anchor_ok");
+	let (floor_err, ep_err) = f.steady_explicit_floor().await;
+	assert_eq!(floor_err, None);
+	assert!(ep_err > ep_probe_err, "sync error must invalidate steady floor and bump epoch");
+
+	// Recovery re-seeds steady floor on ep_err; nursery still runs one full pass
+	// under ep_err before re-entering the fast path.
+	counted.set_fail_anchor(false);
+	f.sync().await.unwrap();
+	assert_eq!(f.steady_explicit_floor().await, (Some(2), ep_err));
+	counted.reset();
+	nursery.pass().await.unwrap();
+	assert_eq!(counted.batch_calls(), 1, "first pass after recovery must complete full recheck");
+	counted.reset();
+	nursery.pass().await.unwrap();
+	assert_eq!(counted.batch_calls(), 0, "subsequent pass in recovered epoch uses fast path");
 }

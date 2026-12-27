@@ -1807,6 +1807,9 @@ pub struct Rounds {
 	serving_since: std::sync::OnceLock<u32>,
 	/// The kill spends of dropped held rounds made lately ([`KillBudget`]).
 	kills: std::sync::Mutex<KillBudget>,
+	/// Explicit-finality steady epoch for which [`Self::pass`] has completed a
+	/// full recheck of post-activation final rounds.
+	checked_explicit_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// How many of the latest passes and builds [`Rounds::pass_seconds`] keeps.
@@ -2002,7 +2005,8 @@ impl Rounds {
 			holders: Mutex::new(Default::default()), active, wake: tokio::sync::Notify::new(), release_wake: tokio::sync::Notify::new(),
 			releases: crate::watcher::Releases::new(), fill_due: Arc::new(tokio::sync::Notify::new()),
 			pass_times: std::sync::Mutex::new(Default::default()), serving_since: std::sync::OnceLock::new(),
-			kills: std::sync::Mutex::new(KillBudget::default()) })
+			kills: std::sync::Mutex::new(KillBudget::default()),
+			checked_explicit_epoch: std::sync::atomic::AtomicU64::new(0) })
 	}
 
 	/// Rung when a round held for its forfeits that spends only the operator
@@ -4473,51 +4477,103 @@ impl Rounds {
 		// [`Self::on_chain_event`]): of those, only the ones the store no
 		// longer places final are looked at, unless the anchor is not ok,
 		// when none is final, as the nursery does.
-		let mut rows = self.store.rounds_in(RoundState::Broadcast).await?;
-		if self.finality.anchor_ok() {
-			let c = self.finality.config();
-			rows.extend(self.store.rounds_final_not_final(c.certification == Certification::Required, c.anchor_depth as u64).await?);
-		} else {
-			rows.extend(self.store.rounds_in(RoundState::Final).await?);
-		}
-		if !rows.is_empty() {
-			let follow_txids: Vec<Txid> = rows.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
-			let follow_statuses = self.finality.statuses(&follow_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
-			let follow_raw: Vec<[u8; 32]> = rows.iter().map(|r| r.txid).collect();
-			let nursery_lost = self.store.nursery_txids_in_state(&follow_raw, NurseryState::Lost).await?;
-			for r in rows {
-				// A fill round the node refused, because another transaction
-				// took an order of it, is resolved from the node's view of its
-				// orders, not the store's index, which never saw that spend.
-				if r.state == RoundState::Broadcast && self.refused_fill_round(&r).await? {
-					continue;
+		let mut anchor_dropped_mid_pass = false;
+		for attempt in 0..2 {
+			let (mut steady_floor, mut steady_epoch) = self.finality.verify_steady_explicit_floor().await;
+			let checked_epoch = self.checked_explicit_epoch.load(std::sync::atomic::Ordering::Acquire);
+			let mut fast_floor = if attempt == 0 && checked_epoch == steady_epoch { steady_floor } else { None };
+			let mut rows = self.store.rounds_in(RoundState::Broadcast).await?;
+			let mut queried_anchor_ok = self.finality.anchor_ok();
+			if queried_anchor_ok {
+				let c = self.finality.config();
+				rows.extend(self.store.rounds_final_not_final_above(
+					c.certification == Certification::Required,
+					c.anchor_depth as u64,
+					fast_floor,
+				).await?);
+				// Re-check that the steady epoch did not invalidate while running the
+				// scoped query; if it did, fall back immediately to a full recheck.
+				if fast_floor.is_some() {
+					let (still_floor, still_epoch) = self.finality.verify_steady_explicit_floor().await;
+					if still_floor.is_none() || still_epoch != steady_epoch {
+						fast_floor = None;
+						steady_floor = still_floor;
+						steady_epoch = still_epoch;
+						rows = self.store.rounds_in(RoundState::Broadcast).await?;
+						queried_anchor_ok = self.finality.anchor_ok();
+						if queried_anchor_ok {
+							rows.extend(self.store.rounds_final_not_final_above(
+								c.certification == Certification::Required,
+								c.anchor_depth as u64,
+								None,
+							).await?);
+						} else {
+							rows.extend(self.store.rounds_in(RoundState::Final).await?);
+						}
+					}
 				}
-				let txid = Txid::from_byte_array(r.txid);
-				let fin = follow_statuses.get(&txid).copied()
-					.ok_or_else(|| RoundError::Internal(format!("finality batch omitted followed round {}", txid)))?;
-				// `nursery_lost` matches `nursery_txids_in_state(..., Lost)`.
-				// Any Broadcast round, or any Final round no longer final in
-				// the batch snapshot, checks `nursery_lost` freshly before
-				// retiring/unfinalizing; Final rounds still final reuse the
-				// batched snapshot (any loss occurring mid-pass is picked up
-				// on the next pass).
-				let lost = if r.state == RoundState::Broadcast || !fin.is_final() {
-					self.nursery_lost(&r).await?
-				} else {
-					nursery_lost.contains(&r.txid)
-				};
-				if lost {
-					self.retire(&r).await?;
-					continue;
-				}
-				self.check_round_with_status(&r, fin).await?;
+			} else {
+				fast_floor = None;
+				rows.extend(self.store.rounds_in(RoundState::Final).await?);
 			}
+			if !rows.is_empty() {
+				let follow_txids: Vec<Txid> = rows.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
+				let follow_statuses = self.finality.statuses(&follow_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
+				let follow_raw: Vec<[u8; 32]> = rows.iter().map(|r| r.txid).collect();
+				let nursery_lost = self.store.nursery_txids_in_state(&follow_raw, NurseryState::Lost).await?;
+				for r in rows {
+					// A fill round the node refused, because another transaction
+					// took an order of it, is resolved from the node's view of its
+					// orders, not the store's index, which never saw that spend.
+					if r.state == RoundState::Broadcast && self.refused_fill_round(&r).await? {
+						continue;
+					}
+					let txid = Txid::from_byte_array(r.txid);
+					let fin = follow_statuses.get(&txid).copied()
+						.ok_or_else(|| RoundError::Internal(format!("finality batch omitted followed round {}", txid)))?;
+					// `nursery_lost` matches `nursery_txids_in_state(..., Lost)`.
+					// Any Broadcast round, or any Final round no longer final in
+					// the batch snapshot, checks `nursery_lost` freshly before
+					// retiring/unfinalizing; Final rounds still final reuse the
+					// batched snapshot (any loss occurring mid-pass is picked up
+					// on the next pass).
+					let lost = if r.state == RoundState::Broadcast || !fin.is_final() {
+						self.nursery_lost(&r).await?
+					} else {
+						nursery_lost.contains(&r.txid)
+					};
+					if lost {
+						self.retire(&r).await?;
+						continue;
+					}
+					self.check_round_with_status(&r, fin).await?;
+				}
+			}
+			let (after_floor, after_epoch) = self.finality.verify_steady_explicit_floor().await;
+			if fast_floor.is_some() {
+				if after_floor.is_none() || after_epoch != steady_epoch {
+					// Epoch invalidated while processing the scoped pass: rerun
+					// immediately in full before proceeding to `release_ready`.
+					continue;
+				}
+				break;
+			}
+			if attempt == 0 && after_epoch != steady_epoch {
+				continue;
+			}
+			if steady_floor.is_some() && after_floor.is_some() && after_epoch == steady_epoch {
+				self.checked_explicit_epoch.store(steady_epoch, std::sync::atomic::Ordering::Release);
+			}
+			anchor_dropped_mid_pass = queried_anchor_ok && !self.finality.anchor_ok();
+			break;
 		}
 		laps.lap("follow");
-		self.release_ready().await?;
-		laps.lap("release");
-		self.expire().await?;
-		laps.lap("expire");
+		if !anchor_dropped_mid_pass {
+			self.release_ready().await?;
+			laps.lap("release");
+			self.expire().await?;
+			laps.lap("expire");
+		}
 		self.void_overdue().await?;
 		laps.lap("void overdue");
 		self.took(laps.done());

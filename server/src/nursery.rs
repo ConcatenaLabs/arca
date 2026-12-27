@@ -115,6 +115,9 @@ pub struct Nursery {
 	/// When each transaction was last broadcast by this process.
 	last: Mutex<std::collections::HashMap<Txid, Instant>>,
 	events: broadcast::Sender<NurseryEvent>,
+	/// Explicit-finality steady epoch for which [`Self::pass`] has completed a
+	/// full recheck of post-activation final nursery transactions.
+	checked_explicit_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Nursery {
@@ -125,6 +128,7 @@ impl Nursery {
 			store, finality, wallet, rebroadcast_interval,
 			last: Mutex::new(Default::default()),
 			events: broadcast::channel(4096).0,
+			checked_explicit_epoch: std::sync::atomic::AtomicU64::new(0),
 		})
 	}
 
@@ -197,73 +201,115 @@ impl Nursery {
 	/// One pass over every transaction not lost: see the [module
 	/// documentation](self).
 	pub async fn pass(&self) -> Result<(), NurseryError> {
-		let mut rows = self.store.nursery_in(NurseryState::Pending).await?;
-		// A transaction final while the tip's anchor is ok stays final until
-		// its block leaves the chain: only those the store no longer places
-		// final are looked at, unless the anchor is not ok, when none is.
-		if self.finality.anchor_ok() {
-			let c = self.finality.config();
-			rows.extend(self.store.nursery_final_not_final(c.certification == Certification::Required, c.anchor_depth as u64).await?);
-		} else {
-			rows.extend(self.store.nursery_in(NurseryState::Final).await?);
-		}
-		let txids: Vec<Txid> = rows.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
-		let statuses = self.finality.statuses(&txids).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
-		for row in rows {
-			let txid = Txid::from_byte_array(row.txid);
-			let status = statuses.get(&txid).copied().unwrap_or(crate::chain::Finality::NotInChain);
-			// Before anything that could broadcast it again.
-			if !status.is_final() && self.names_a_round_gone(&row).await? {
-				self.give_up(&row).await?;
-				continue;
-			}
-			if status.is_final() {
-				if row.state != NurseryState::Final {
-					self.store.nursery_set_state(&row.txid, NurseryState::Final).await?;
-					log::info!("nursery: {} ({}) is final", txid, row.kind);
-					let _ = self.events.send(NurseryEvent::Final { txid });
-				}
-				continue;
-			}
-			if row.state == NurseryState::Final {
-				// Out of finality without a disconnection seen (the service
-				// lagged): back to pending.
-				self.store.nursery_set_state(&row.txid, NurseryState::Pending).await?;
-				let _ = self.events.send(NurseryEvent::Unfinal { txid });
-			}
-			if status.in_chain() {
-				continue;
-			}
-			if let Some(by) = self.final_conflict(&row).await? {
-				self.store.nursery_set_state(&row.txid, NurseryState::Lost).await?;
-				log::warn!("nursery: {} ({}) is lost: {} spent its input and is final", txid, row.kind, by);
-				if row.kind != NurseryKind::Board.as_str() {
-					if let Some(w) = &self.wallet {
-						w.release(&txid).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
+		for attempt in 0..2 {
+			let (mut steady_floor, mut steady_epoch) = self.finality.verify_steady_explicit_floor().await;
+			let checked_epoch = self.checked_explicit_epoch.load(std::sync::atomic::Ordering::Acquire);
+			let mut fast_floor = if attempt == 0 && checked_epoch == steady_epoch { steady_floor } else { None };
+			let mut rows = self.store.nursery_in(NurseryState::Pending).await?;
+			// A transaction final while the tip's anchor is ok stays final until
+			// its block leaves the chain: only those the store no longer places
+			// final are looked at, unless the anchor is not ok, when none is.
+			if self.finality.anchor_ok() {
+				let c = self.finality.config();
+				rows.extend(self.store.nursery_final_not_final_above(
+					c.certification == Certification::Required,
+					c.anchor_depth as u64,
+					fast_floor,
+				).await?);
+				if fast_floor.is_some() {
+					let (still_floor, still_epoch) = self.finality.verify_steady_explicit_floor().await;
+					if still_floor.is_none() || still_epoch != steady_epoch {
+						fast_floor = None;
+						steady_floor = still_floor;
+						steady_epoch = still_epoch;
+						rows = self.store.nursery_in(NurseryState::Pending).await?;
+						if self.finality.anchor_ok() {
+							rows.extend(self.store.nursery_final_not_final_above(
+								c.certification == Certification::Required,
+								c.anchor_depth as u64,
+								None,
+							).await?);
+						} else {
+							rows.extend(self.store.nursery_in(NurseryState::Final).await?);
+						}
 					}
 				}
-				let _ = self.events.send(NurseryEvent::Lost { txid, kind: row.kind.clone(), by });
-				continue;
+			} else {
+				fast_floor = None;
+				rows.extend(self.store.nursery_in(NurseryState::Final).await?);
 			}
-			if row.kind == NurseryKind::Watcher.as_str() {
-				if let Some(missing) = self.orphaned(&row).await? {
-					self.store.nursery_set_state(&row.txid, NurseryState::Lost).await?;
-					log::warn!("nursery: {} ({}) is lost: its input {} is of a transaction in no block, not in the mempool, and none \
-						the nursery could bring back; its work is done again", txid, row.kind, missing);
-					if let Some(w) = &self.wallet {
-						w.release(&txid).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
-					}
-					let _ = self.events.send(NurseryEvent::Orphaned { txid, missing });
+			let txids: Vec<Txid> = rows.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
+			let statuses = self.finality.statuses(&txids).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
+			for row in rows {
+				let txid = Txid::from_byte_array(row.txid);
+				let status = statuses.get(&txid).copied().unwrap_or(crate::chain::Finality::NotInChain);
+				// Before anything that could broadcast it again.
+				if !status.is_final() && self.names_a_round_gone(&row).await? {
+					self.give_up(&row).await?;
 					continue;
 				}
+				if status.is_final() {
+					if row.state != NurseryState::Final {
+						self.store.nursery_set_state(&row.txid, NurseryState::Final).await?;
+						log::info!("nursery: {} ({}) is final", txid, row.kind);
+						let _ = self.events.send(NurseryEvent::Final { txid });
+					}
+					continue;
+				}
+				if row.state == NurseryState::Final {
+					// Out of finality without a disconnection seen (the service
+					// lagged): back to pending.
+					self.store.nursery_set_state(&row.txid, NurseryState::Pending).await?;
+					let _ = self.events.send(NurseryEvent::Unfinal { txid });
+				}
+				if status.in_chain() {
+					continue;
+				}
+				if let Some(by) = self.final_conflict(&row).await? {
+					self.store.nursery_set_state(&row.txid, NurseryState::Lost).await?;
+					log::warn!("nursery: {} ({}) is lost: {} spent its input and is final", txid, row.kind, by);
+					if row.kind != NurseryKind::Board.as_str() {
+						if let Some(w) = &self.wallet {
+							w.release(&txid).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
+						}
+					}
+					let _ = self.events.send(NurseryEvent::Lost { txid, kind: row.kind.clone(), by });
+					continue;
+				}
+				if row.kind == NurseryKind::Watcher.as_str() {
+					if let Some(missing) = self.orphaned(&row).await? {
+						self.store.nursery_set_state(&row.txid, NurseryState::Lost).await?;
+						log::warn!("nursery: {} ({}) is lost: its input {} is of a transaction in no block, not in the mempool, and none \
+							the nursery could bring back; its work is done again", txid, row.kind, missing);
+						if let Some(w) = &self.wallet {
+							w.release(&txid).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
+						}
+						let _ = self.events.send(NurseryEvent::Orphaned { txid, missing });
+						continue;
+					}
+				}
+				let due = match self.last.lock().await.get(&txid) {
+					Some(at) => at.elapsed() >= self.rebroadcast_interval,
+					None => true,
+				};
+				if due {
+					self.broadcast(&row).await?;
+				}
 			}
-			let due = match self.last.lock().await.get(&txid) {
-				Some(at) => at.elapsed() >= self.rebroadcast_interval,
-				None => true,
-			};
-			if due {
-				self.broadcast(&row).await?;
+			let (after_floor, after_epoch) = self.finality.verify_steady_explicit_floor().await;
+			if fast_floor.is_some() {
+				if after_floor.is_none() || after_epoch != steady_epoch {
+					continue;
+				}
+				break;
 			}
+			if attempt == 0 && after_epoch != steady_epoch {
+				continue;
+			}
+			if steady_floor.is_some() && after_floor.is_some() && after_epoch == steady_epoch {
+				self.checked_explicit_epoch.store(steady_epoch, std::sync::atomic::Ordering::Release);
+			}
+			break;
 		}
 		Ok(())
 	}

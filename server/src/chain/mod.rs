@@ -124,6 +124,19 @@ fn target_of(v: &Value) -> Option<[u8; 32]> {
 	Some(out)
 }
 
+/// Finality health of the active chain at its tip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FinalitySteady {
+	/// A legacy chain without explicit finality proofs.
+	Legacy,
+	/// An explicit-finality chain whose active tip reports a standing anchor
+	/// path, an operational chain, and no unresolved conflict.
+	Explicit,
+	/// An explicit-finality chain with an unresolved conflict, a non-standing
+	/// anchor path, an unoperational chain, or an inactive tip: fail closed.
+	Unsteady,
+}
+
 /// Everything the server reads from, or sends to, the chain. Calls block; the
 /// async code runs them on the blocking pool.
 pub trait ChainSource: Send + Sync + 'static {
@@ -139,6 +152,21 @@ pub trait ChainSource: Send + Sync + 'static {
 	/// Read the current proof without fetching the raw header again.
 	fn header_finality(&self, hash: &BlockHash) -> Result<HeaderFinality, ChainError> {
 		Ok(self.header_with_finality(hash)?.1)
+	}
+	/// Finality health at the active chain tip. Defaults to failing closed
+	/// (`Unsteady`) on explicit-finality chains unless overridden.
+	fn tip_finality_steady(&self, hash: &BlockHash) -> Result<FinalitySteady, ChainError> {
+		match self.header_finality(hash)? {
+			HeaderFinality::Legacy(_) => Ok(FinalitySteady::Legacy),
+			HeaderFinality::Explicit { .. } => Ok(FinalitySteady::Unsteady),
+		}
+	}
+	/// Current `anchordepth` of an active-chain block that still carries a
+	/// standing explicit-finality proof (`posfinal == true`, `anchordepth >= 1`),
+	/// or `None` if missing, inactive, legacy, or no longer standing/final.
+	/// Defaults to failing closed (`None`) unless overridden.
+	fn explicit_final_ref_depth(&self, _hash: &BlockHash) -> Result<Option<u64>, ChainError> {
+		Ok(None)
 	}
 	/// Read the current proofs for `hashes`, in the same order.
 	fn header_finalities(&self, hashes: &[BlockHash]) -> Result<Vec<HeaderFinality>, ChainError> {
@@ -236,6 +264,39 @@ impl ChainSource for NodeSource {
 			return Err(ChainError::Answer(format!("getblockheader {} gave no header object", hash)));
 		}
 		Ok(HeaderFinality::from_header(&v))
+	}
+
+	fn tip_finality_steady(&self, hash: &BlockHash) -> Result<FinalitySteady, ChainError> {
+		let v: Value = self.client.call("getblockheader", &[json!(hash.to_string()), json!(true)])?;
+		if !v.is_object() {
+			return Err(ChainError::Answer(format!("getblockheader {} gave no header object", hash)));
+		}
+		if v["posfinal"].is_null() {
+			return Ok(FinalitySteady::Legacy);
+		}
+		let standing = v["confirmations"].as_i64() == Some(1)
+			&& v["anchorstatus"].as_str() == Some("standing")
+			&& v["unresolvedconflict"].as_bool() == Some(false)
+			&& v["chain_operational"].as_bool() == Some(true);
+		Ok(if standing { FinalitySteady::Explicit } else { FinalitySteady::Unsteady })
+	}
+
+	fn explicit_final_ref_depth(&self, hash: &BlockHash) -> Result<Option<u64>, ChainError> {
+		let v: Value = match self.client.call("getblockheader", &[json!(hash.to_string()), json!(true)]) {
+			Ok(v) => v,
+			Err(e) if is_not_found(&e) => return Ok(None),
+			Err(e) => return Err(e.into()),
+		};
+		if !v.is_object() {
+			return Err(ChainError::Answer(format!("getblockheader {} gave no header object", hash)));
+		}
+		if !v["confirmations"].as_i64().is_some_and(|c| c >= 1) {
+			return Ok(None);
+		}
+		match HeaderFinality::from_header(&v) {
+			HeaderFinality::Explicit { finalized: true, anchor_depth: Some(d) } if d >= 1 => Ok(Some(d as u64)),
+			_ => Ok(None),
+		}
 	}
 
 	fn header_finalities(&self, hashes: &[BlockHash]) -> Result<Vec<HeaderFinality>, ChainError> {

@@ -14,12 +14,13 @@ use serde_json::{json, Value as Json};
 
 use sequentia_ext::rpc::HeaderFinality;
 use sequentia_ext::BitcoinAnchor;
-use server::chain::{AnchorStatus, ChainError, ChainSource, HeaderInfo};
+use server::chain::{AnchorStatus, ChainError, ChainSource, FinalitySteady, HeaderInfo};
 
 #[derive(Clone)]
 pub struct FakeBlock {
 	pub header: HeaderInfo,
 	explicit: Option<HeaderFinality>,
+	explicit_steady: Option<FinalitySteady>,
 	pub txs: Vec<Transaction>,
 }
 
@@ -106,8 +107,20 @@ impl FakeChain {
 		let block = i.blocks.get_mut(hash).unwrap();
 		let proof = HeaderFinality::from_header(header);
 		assert!(matches!(proof, HeaderFinality::Explicit { .. }));
+		let standing = header["anchorstatus"].as_str() == Some("standing")
+			&& header["unresolvedconflict"].as_bool() == Some(false)
+			&& header["chain_operational"].as_bool() == Some(true);
 		block.explicit = Some(proof);
+		block.explicit_steady = Some(if standing { FinalitySteady::Explicit } else { FinalitySteady::Unsteady });
 		block.header.certified = proof.certified();
+	}
+
+	pub fn clear_explicit(&self, hash: &BlockHash, certified: bool) {
+		let mut i = self.inner.lock().unwrap();
+		let block = i.blocks.get_mut(hash).unwrap();
+		block.explicit = None;
+		block.explicit_steady = None;
+		block.header.certified = Some(certified);
 	}
 
 	pub fn set_anchor_status(&self, validated: bool, status: &str) {
@@ -143,7 +156,7 @@ impl Inner {
 			median_time: 1_700_000_000 + height * 60,
 			certified: if self.committee { Some(certified) } else { None },
 		};
-		self.blocks.insert(hash, FakeBlock { header, txs, explicit: None });
+		self.blocks.insert(hash, FakeBlock { header, txs, explicit: None, explicit_steady: None });
 		self.active.push(hash);
 		hash
 	}
@@ -163,6 +176,27 @@ impl ChainSource for FakeChain {
 		let i = self.inner.lock().unwrap();
 		let b = i.blocks.get(hash).ok_or_else(|| ChainError::Refused("Block not found".into()))?;
 		Ok((b.header.clone(), b.explicit.unwrap_or(HeaderFinality::Legacy(b.header.certified))))
+	}
+
+	fn tip_finality_steady(&self, hash: &BlockHash) -> Result<FinalitySteady, ChainError> {
+		let i = self.inner.lock().unwrap();
+		let b = i.blocks.get(hash).ok_or_else(|| ChainError::Refused("Block not found".into()))?;
+		if i.active.last() != Some(hash) {
+			return Ok(FinalitySteady::Unsteady);
+		}
+		Ok(b.explicit_steady.unwrap_or(FinalitySteady::Legacy))
+	}
+
+	fn explicit_final_ref_depth(&self, hash: &BlockHash) -> Result<Option<u64>, ChainError> {
+		let i = self.inner.lock().unwrap();
+		let Some(b) = i.blocks.get(hash) else { return Ok(None) };
+		if !i.active.contains(hash) {
+			return Ok(None);
+		}
+		match b.explicit {
+			Some(HeaderFinality::Explicit { finalized: true, anchor_depth: Some(d) }) if d >= 1 => Ok(Some(d as u64)),
+			_ => Ok(None),
+		}
 	}
 
 	fn block_txs(&self, hash: &BlockHash) -> Result<Vec<Transaction>, ChainError> {

@@ -41,7 +41,7 @@
 //! starts more than [`LAG_BLOCKS`] blocks behind the node, is logged.
 
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -205,6 +205,23 @@ pub enum FinalityError {
 	Config(String),
 }
 
+/// Maximum blocks walked backward from the highest locally-buried block when
+/// locating a standing explicit-finality reference block.
+const EXPLICIT_REF_LOOKBACK: u64 = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ExplicitSteady {
+	/// Height of the reference explicit-final block verified standing with
+	/// `anchordepth >= max(1, anchor_depth)`.
+	ref_height: u64,
+	ref_hash: BlockHash,
+	ref_depth: u64,
+	/// `FinalityService::explicit_epoch` value under which this horizon was
+	/// established; any atomic epoch bump immediately invalidates it without
+	/// requiring the write lock.
+	epoch: u64,
+}
+
 #[derive(Debug, Default)]
 struct ChainState {
 	/// Highest stored `certified = true` block height confirmed to still report
@@ -212,7 +229,18 @@ struct ChainState {
 	/// pass. `None` before the first pass or if the node now reports that block
 	/// as `HeaderFinality::Explicit`.
 	verified_legacy: Option<u64>,
+	/// Verified steady explicit-finality horizon on a healthy chain. Valid only
+	/// while its `epoch` matches `FinalityService::explicit_epoch`.
+	explicit_steady: Option<ExplicitSteady>,
 }
+
+/// Packed bit layout for [`FinalityService::finality_state`]:
+/// bit 0 stores `anchor_ok`, bits 1..64 store the monotonic `explicit_epoch`.
+/// Packing both into one atomic word makes anchor publication conditional on
+/// an unchanged epoch via a single linearizable CAS, with zero transient stale
+/// publication and zero cancellation window.
+const ANCHOR_OK_BIT: u64 = 1;
+const EPOCH_SHIFT: u32 = 1;
 
 /// See the [module documentation](self).
 pub struct FinalityService {
@@ -220,9 +248,8 @@ pub struct FinalityService {
 	source: Arc<dyn ChainSource>,
 	config: FinalityConfig,
 	events: broadcast::Sender<ChainEvent>,
-	/// Whether the node last reported its tip's anchor as validated and in
-	/// the parent's active chain.
-	anchor_ok: AtomicBool,
+	/// Packed `(explicit_epoch << 1) | anchor_ok` state word.
+	finality_state: std::sync::atomic::AtomicU64,
 	/// Held exclusively for a whole pass and while a transaction is added to
 	/// the watch list, and shared while finality queries inspect the chain, so
 	/// a pass cannot interleave with a watch or split a snapshot across a
@@ -283,7 +310,7 @@ impl FinalityService {
 		let s = Arc::new(FinalityService {
 			store, source, config,
 			events: broadcast::channel(4096).0,
-			anchor_ok: AtomicBool::new(false),
+			finality_state: std::sync::atomic::AtomicU64::new(1u64 << EPOCH_SHIFT),
 			chain_lock: RwLock::new(ChainState::default()),
 			seen: Mutex::new(HashSet::new()),
 			progress: std::sync::Mutex::new(Progress::default()),
@@ -291,7 +318,9 @@ impl FinalityService {
 		let anchor = s.call(|c| c.anchor_status()).await?;
 		// The anchor's status from the start, so that what is final is final
 		// before the first pass ends, however long it takes.
-		s.anchor_ok.store(anchor.ok(), Ordering::SeqCst);
+		if anchor.ok() {
+			s.publish_anchor_ok_if_epoch(1);
+		}
 		if !anchor.validated {
 			return Err(FinalityError::Config(
 				"the node does not validate its anchors against the parent chain (-validateanchor), \
@@ -323,14 +352,174 @@ impl FinalityService {
 	/// Where the service stands now.
 	pub fn progress(&self) -> Progress {
 		let mut p = self.progress.lock().map(|p| p.clone()).unwrap_or_default();
-		p.anchor_ok = self.anchor_ok.load(Ordering::SeqCst);
+		p.anchor_ok = self.anchor_ok();
 		p
 	}
 
 	/// Whether the node last reported its tip's anchor as ok: while it does
 	/// not, nothing is final.
 	pub fn anchor_ok(&self) -> bool {
-		self.anchor_ok.load(Ordering::SeqCst)
+		(self.finality_state.load(Ordering::SeqCst) & ANCHOR_OK_BIT) != 0
+	}
+
+	fn load_anchor_and_epoch(&self) -> (bool, u64) {
+		let w = self.finality_state.load(Ordering::SeqCst);
+		((w & ANCHOR_OK_BIT) != 0, w >> EPOCH_SHIFT)
+	}
+
+	fn clear_anchor_keep_epoch(&self) {
+		self.finality_state.fetch_and(!ANCHOR_OK_BIT, Ordering::SeqCst);
+	}
+
+	fn bump_explicit_epoch(&self) -> u64 {
+		let mut cur = self.finality_state.load(Ordering::SeqCst);
+		loop {
+			let next_epoch = (cur >> EPOCH_SHIFT).saturating_add(1);
+			let next = (next_epoch << EPOCH_SHIFT) | (cur & ANCHOR_OK_BIT);
+			match self.finality_state.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+				Ok(_) => return next_epoch,
+				Err(actual) => cur = actual,
+			}
+		}
+	}
+
+	fn clear_anchor_and_bump_epoch(&self) -> u64 {
+		let mut cur = self.finality_state.load(Ordering::SeqCst);
+		loop {
+			let next_epoch = (cur >> EPOCH_SHIFT).saturating_add(1);
+			let next = next_epoch << EPOCH_SHIFT;
+			match self.finality_state.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+				Ok(_) => return next_epoch,
+				Err(actual) => cur = actual,
+			}
+		}
+	}
+
+	/// Linearizably sets `anchor_ok = true` only if the packed epoch still
+	/// equals `expected_epoch`. Returns `false` if any concurrent invalidation
+	/// bumped the epoch since `expected_epoch` was observed.
+	fn publish_anchor_ok_if_epoch(&self, expected_epoch: u64) -> bool {
+		let mut cur = self.finality_state.load(Ordering::SeqCst);
+		loop {
+			if (cur >> EPOCH_SHIFT) != expected_epoch {
+				return false;
+			}
+			let next = (expected_epoch << EPOCH_SHIFT) | ANCHOR_OK_BIT;
+			if cur == next {
+				return true;
+			}
+			match self.finality_state.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
+				Ok(_) => return true,
+				Err(actual) => cur = actual,
+			}
+		}
+	}
+
+	fn invalidate_explicit_locked(&self, chain: &mut ChainState, clear_anchor: bool) {
+		chain.explicit_steady = None;
+		if clear_anchor {
+			self.clear_anchor_and_bump_epoch();
+		} else {
+			self.bump_explicit_epoch();
+		}
+	}
+
+	// Keep steady_explicit_floor() alongside verify_steady_explicit_floor() for tests/inspection.
+	pub async fn steady_explicit_floor(&self) -> (Option<u64>, u64) {
+		let chain = self.chain_lock.read().await;
+		let (anchor_ok, epoch) = self.load_anchor_and_epoch();
+		if !anchor_ok {
+			return (None, epoch);
+		}
+		let floor = chain.explicit_steady.filter(|s| s.epoch == epoch).map(|s| s.ref_height);
+		(floor, epoch)
+	}
+
+	/// Live-verifies the current steady explicit-finality floor against the node
+	/// right now (checking tip health, reference block proof/depth, and anchor
+	/// status) without waiting for the next [`Self::sync`] pass.
+	///
+	/// On any live failure, RPC error, or cancellation, atomically updates the
+	/// packed `(explicit_epoch, anchor_ok)` word with no await point in the
+	/// invalidation path and returns `(None, new_epoch)` so callers fall back
+	/// directly to full rechecks without aborting unrelated pass work.
+	pub async fn verify_steady_explicit_floor(&self) -> (Option<u64>, u64) {
+		// Hold `chain_lock.read()` across the entire live verification (declared
+		// before `VerifyGuard` so `VerifyGuard::drop` runs while the read lock
+		// is still held). This prevents overlapping with `sync()`'s exclusive
+		// critical section on normal block arrival while preserving concurrent
+		// reader parallelism and lock-free atomic invalidation.
+		let chain = self.chain_lock.read().await;
+		let (anchor_ok, epoch) = self.load_anchor_and_epoch();
+		if !anchor_ok {
+			return (None, epoch);
+		}
+		let Some(steady) = chain.explicit_steady.filter(|s| s.epoch == epoch) else {
+			return (None, epoch);
+		};
+		struct VerifyGuard<'a> {
+			service: &'a FinalityService,
+			disarmed: bool,
+		}
+		impl Drop for VerifyGuard<'_> {
+			fn drop(&mut self) {
+				if !self.disarmed {
+					self.service.bump_explicit_epoch();
+				}
+			}
+		}
+		let mut vguard = VerifyGuard { service: self, disarmed: false };
+		let min_depth = (self.config.anchor_depth as u64).max(1);
+		let ref_hash = steady.ref_hash;
+		let (anchor_ok_live, live_ok) = match self.call(move |c| {
+			for _ in 0..2 {
+				if !c.anchor_status()?.ok() {
+					return Ok((false, false));
+				}
+				let node_tip = c.tip()?;
+				if c.tip_finality_steady(&node_tip)? != super::FinalitySteady::Explicit {
+					return Ok((true, false));
+				}
+				let depth_ok = c.explicit_final_ref_depth(&ref_hash)?
+					.is_some_and(|d| d >= steady.ref_depth && d >= min_depth);
+				if !depth_ok {
+					return Ok((true, false));
+				}
+				if c.tip()? == node_tip {
+					return Ok((true, true));
+				}
+			}
+			Ok((true, false))
+		}).await {
+			Ok(pair) => pair,
+			Err(e) => {
+				log::warn!("finality: live explicit steady verification failed; falling back to full checks: {}", e);
+				vguard.disarmed = true;
+				let new_epoch = self.bump_explicit_epoch();
+				return (None, new_epoch);
+			},
+		};
+		if !anchor_ok_live {
+			vguard.disarmed = true;
+			let new_epoch = self.clear_anchor_and_bump_epoch();
+			return (None, new_epoch);
+		}
+		if !live_ok {
+			vguard.disarmed = true;
+			let new_epoch = self.bump_explicit_epoch();
+			return (None, new_epoch);
+		}
+		// Ensure no concurrent live verifier invalidated the epoch while our
+		// live check ran, and return the exact verified `steady.ref_height`.
+		let (anchor_ok_now, now_epoch) = self.load_anchor_and_epoch();
+		vguard.disarmed = true;
+		if !anchor_ok_now
+			|| now_epoch != epoch
+			|| chain.explicit_steady.is_none_or(|s| s.epoch != epoch)
+		{
+			return (None, now_epoch);
+		}
+		(Some(steady.ref_height), epoch)
 	}
 
 	/// Changes to the active chain from now on.
@@ -405,6 +594,33 @@ impl FinalityService {
 		let mut chain = self.chain_lock.write().await;
 		let lock_wait = wait_started.elapsed();
 		let started = Instant::now();
+		struct SteadyGuard<'a> {
+			service: &'a FinalityService,
+			chain: &'a mut ChainState,
+			committed: bool,
+		}
+		impl Drop for SteadyGuard<'_> {
+			fn drop(&mut self) {
+				if !self.committed && self.chain.explicit_steady.take().is_some() {
+					self.service.bump_explicit_epoch();
+				}
+			}
+		}
+		let mut guard = SteadyGuard { service: self, chain: &mut chain, committed: false };
+		let res = self.sync_locked(guard.chain, &mut seen, started, lock_wait).await;
+		if res.is_ok() {
+			guard.committed = true;
+		}
+		res
+	}
+
+	async fn sync_locked(
+		&self,
+		chain: &mut ChainState,
+		seen: &mut HashSet<Txid>,
+		started: Instant,
+		lock_wait: Duration,
+	) -> Result<(), FinalityError> {
 		let tip = self.call(|c| c.tip()).await?;
 		let stored = self.store.tip_block().await?;
 
@@ -451,14 +667,14 @@ impl FinalityService {
 		}
 
 		// Disconnect, tip first, every stored block above the fork.
-		let was_ok = self.anchor_ok.load(Ordering::SeqCst);
+		let was_ok = self.anchor_ok();
 		let keep = fork.as_ref().map(|f| f.height);
 		while let Some(top) = self.store.tip_block().await? {
 			if keep.is_some_and(|k| top.height <= k) {
 				break;
 			}
 			chain.verified_legacy = None;
-			self.anchor_ok.store(false, Ordering::SeqCst);
+			self.invalidate_explicit_locked(chain, true);
 			let held = self.store.disconnect_block(&top.hash).await?;
 			let watched = held.into_iter().map(|(t, k)| (Txid::from_byte_array(t), k)).collect::<Vec<_>>();
 			log::info!("disconnected block {} at height {}; it held {} watched transaction(s)",
@@ -476,7 +692,7 @@ impl FinalityService {
 			for tx in &txs {
 				scan.add_tx(tx);
 			}
-			self.anchor_ok.store(false, Ordering::SeqCst);
+			self.clear_anchor_keep_epoch();
 			self.store.connect_block(&Self::row(&h), &scan).await?;
 			let _ = self.events.send(ChainEvent::Connected { height: h.height, hash: h.hash });
 		}
@@ -514,16 +730,24 @@ impl FinalityService {
 			},
 		};
 
+		let (_, pre_anchor_epoch) = self.load_anchor_and_epoch();
 		let anchor = self.call(|c| c.anchor_status()).await?;
-		if !anchor.ok() && was_ok {
+		let anchor_ok_now = if anchor.ok() {
+			self.publish_anchor_ok_if_epoch(pre_anchor_epoch)
+		} else {
+			self.invalidate_explicit_locked(chain, true);
+			false
+		};
+		if !anchor_ok_now && was_ok {
 			log::warn!("the node reports its tip's anchor as {:?}; nothing becomes final until it is ok", anchor.status);
-		} else if anchor.ok() && !was_ok {
+		} else if anchor_ok_now && !was_ok {
 			log::info!("finality service: the node reports its tip's anchor as ok");
 		}
-		self.anchor_ok.store(anchor.ok(), Ordering::SeqCst);
+
+		self.update_explicit_steady(chain, anchor_ok_now, pre_anchor_epoch).await?;
 
 		let tip_connected = self.store.tip_block().await?.map(|b| b.hash);
-		let (scanned, left) = self.scan_mempool(&mut seen, tip_connected).await?;
+		let (scanned, left) = self.scan_mempool(seen, tip_connected).await?;
 
 		let top = self.store.tip_block().await?;
 		if let Some(top) = &top {
@@ -549,6 +773,234 @@ impl FinalityService {
 
 	async fn lowest_stored(&self) -> Result<Option<u64>, StoreError> {
 		self.store.lowest_block_height().await
+	}
+
+	/// Updates `chain.explicit_steady` while holding `chain_lock.write()`.
+	///
+	/// Under Sequentia's explicit-finality fork view (`PosForkView`), a standing
+	/// proof on an active-chain block `p` covers every active-chain ancestor
+	/// `b <= p` with non-decreasing `anchordepth` and `Unresolved(p) == false =>
+	/// Unresolved(b) == false`. While the active tip remains operational,
+	/// standing, and conflict-free, `anchor_ok` holds, no block disconnects, and
+	/// the reference block's own proof and `anchordepth` do not regress, already-
+	/// final items at `height <= ref_height` remain covered (with local anchor
+	/// burial still checked independently in SQL).
+	///
+	/// Fails closed and increments `explicit_epoch` on any non-ok anchor,
+	/// unsteady tip, legacy mode, missing reference, reference proof or
+	/// `anchordepth` regression, or synchronization error (via [`Self::sync`]).
+	async fn update_explicit_steady(&self, chain: &mut ChainState, anchor_ok: bool, epoch_start: u64) -> Result<(), FinalityError> {
+		let prior_valid = chain.explicit_steady.filter(|s| s.epoch == epoch_start);
+		if self.config.certification != Certification::Required {
+			if prior_valid.is_some() {
+				self.invalidate_explicit_locked(chain, false);
+			} else {
+				chain.explicit_steady = None;
+			}
+			return Ok(());
+		}
+		if !anchor_ok {
+			chain.explicit_steady = None;
+			return Ok(());
+		}
+		let Some(top) = self.store.tip_block().await? else {
+			if prior_valid.is_some() {
+				self.invalidate_explicit_locked(chain, false);
+			} else {
+				chain.explicit_steady = None;
+			}
+			return Ok(());
+		};
+		let steady = match self.call(move |c| {
+			let node_tip = c.tip()?;
+			c.tip_finality_steady(&node_tip)
+		}).await {
+			Ok(s) => s,
+			Err(e) => {
+				log::warn!("finality: explicit steady tip probe failed; falling back to full checks: {}", e);
+				if prior_valid.is_some() {
+					self.invalidate_explicit_locked(chain, false);
+				} else {
+					chain.explicit_steady = None;
+				}
+				return Ok(());
+			},
+		};
+		if steady != super::FinalitySteady::Explicit {
+			if prior_valid.is_some() {
+				self.invalidate_explicit_locked(chain, false);
+			} else {
+				chain.explicit_steady = None;
+			}
+			return Ok(());
+		}
+		let min_depth = (self.config.anchor_depth as u64).max(1);
+		let max_anchor = if self.config.anchor_depth == 0 {
+			None
+		} else {
+			match top.anchor_height.checked_sub(self.config.anchor_depth as u64) {
+				Some(a) => Some(a),
+				None => {
+					if prior_valid.is_some() {
+						self.invalidate_explicit_locked(chain, false);
+					} else {
+						chain.explicit_steady = None;
+					}
+					return Ok(());
+				},
+			}
+		};
+
+		// Re-verify any prior reference block first: if its explicit proof was
+		// withdrawn, moved off-chain, or dropped in `anchordepth`, fail closed
+		// for this pass and force every incremental consumer to run a full recheck.
+		let verified_prev = match prior_valid {
+			Some(prev) => {
+				let prev_hash = prev.ref_hash;
+				let prev_anchor_ok = if prev.ref_height > top.height {
+					false
+				} else if let Some(limit) = max_anchor {
+					self.store.block_by_hash(&prev.ref_hash.to_byte_array()).await?
+						.is_some_and(|b| b.anchor_height <= limit)
+				} else {
+					self.store.block_by_hash(&prev.ref_hash.to_byte_array()).await?.is_some()
+				};
+				let depth_now = if prev_anchor_ok {
+					match self.call(move |c| c.explicit_final_ref_depth(&prev_hash)).await {
+						Ok(d) => d,
+						Err(e) => {
+							log::warn!("finality: explicit steady reference probe failed; falling back to full checks: {}", e);
+							self.invalidate_explicit_locked(chain, false);
+							return Ok(());
+						},
+					}
+				} else {
+					None
+				};
+				match depth_now {
+					Some(d) if d >= prev.ref_depth && d >= min_depth => Some(ExplicitSteady {
+						ref_height: prev.ref_height,
+						ref_hash: prev.ref_hash,
+						ref_depth: d,
+						epoch: epoch_start,
+					}),
+					_ => {
+						self.invalidate_explicit_locked(chain, false);
+						return Ok(());
+					},
+				}
+			},
+			None => None,
+		};
+
+		let Some((cand_height, cand_hash_raw)) = self.store.highest_block_within(top.height, max_anchor).await? else {
+			if prior_valid.is_some() {
+				self.invalidate_explicit_locked(chain, false);
+			} else {
+				chain.explicit_steady = None;
+			}
+			return Ok(());
+		};
+
+		// If the locally-buried frontier has not moved past our already-verified
+		// reference block, keep its refreshed depth after confirming the tip
+		// remains steady.
+		let next_steady = if let Some(prev) = verified_prev {
+			if cand_height < prev.ref_height || (cand_height == prev.ref_height && cand_hash_raw != prev.ref_hash.to_byte_array()) {
+				self.invalidate_explicit_locked(chain, false);
+				return Ok(());
+			}
+			if cand_height == prev.ref_height {
+				Some(prev)
+			} else {
+				None
+			}
+		} else {
+			None
+		};
+
+		let next_steady = match next_steady {
+			Some(prev) => Some(prev),
+			None => {
+				// Locate the highest standing explicit-final reference block within
+				// EXPLICIT_REF_LOOKBACK blocks of the buried frontier.
+				let floor = cand_height.saturating_sub(EXPLICIT_REF_LOOKBACK);
+				let stop_at = verified_prev.map_or(floor, |p| floor.max(p.ref_height + 1));
+				let mut found = None;
+				for h in (stop_at..=cand_height).rev() {
+					let hash = if h == cand_height {
+						BlockHash::from_byte_array(cand_hash_raw)
+					} else {
+						let Some(row) = self.store.block_at(h).await? else { break };
+						if max_anchor.is_some_and(|limit| row.anchor_height > limit) {
+							continue;
+						}
+						BlockHash::from_byte_array(row.hash)
+					};
+					match self.call(move |c| c.explicit_final_ref_depth(&hash)).await {
+						Ok(Some(d)) if d >= min_depth => {
+							found = Some(ExplicitSteady { ref_height: h, ref_hash: hash, ref_depth: d, epoch: epoch_start });
+							break;
+						},
+						Ok(_) => {},
+						Err(e) => {
+							log::warn!("finality: explicit steady candidate probe failed; falling back to full checks: {}", e);
+							if prior_valid.is_some() {
+								self.invalidate_explicit_locked(chain, false);
+							} else {
+								chain.explicit_steady = None;
+							}
+							return Ok(());
+						},
+					}
+					if h == 0 {
+						break;
+					}
+				}
+				found.or(verified_prev)
+			},
+		};
+
+		// Re-verify live tip steadiness and reference depth, and confirm no
+		// concurrent live verifier bumped `explicit_epoch` while we inspected
+		// the reference block(s).
+		if let Some(next) = next_steady {
+			let next_hash = next.ref_hash;
+			let next_depth = next.ref_depth;
+			let still_valid = match self.call(move |c| {
+				let node_tip = c.tip()?;
+				if c.tip_finality_steady(&node_tip)? != super::FinalitySteady::Explicit {
+					return Ok(false);
+				}
+				let depth_ok = c.explicit_final_ref_depth(&next_hash)?
+					.is_some_and(|d| d >= next_depth && d >= min_depth);
+				Ok(depth_ok && c.tip()? == node_tip)
+			}).await {
+				Ok(ok) => ok,
+				Err(e) => {
+					log::warn!("finality: explicit steady confirmation failed; falling back to full checks: {}", e);
+					false
+				},
+			};
+			if !still_valid {
+				if prior_valid.is_some() {
+					self.invalidate_explicit_locked(chain, false);
+				} else {
+					chain.explicit_steady = None;
+				}
+				return Ok(());
+			}
+			if self.load_anchor_and_epoch().1 != epoch_start {
+				chain.explicit_steady = None;
+				return Ok(());
+			}
+		} else if self.load_anchor_and_epoch().1 != epoch_start {
+			chain.explicit_steady = None;
+			return Ok(());
+		}
+
+		chain.explicit_steady = next_steady;
+		Ok(())
 	}
 
 	/// Scans transactions new to the mempool for sightings and spends, for at
@@ -621,9 +1073,17 @@ impl FinalityService {
 	/// rule.
 	pub async fn latest_final(&self) -> Result<Option<(u64, BlockHash)>, FinalityError> {
 		let _chain = self.chain_lock.read().await;
-		if !self.anchor_ok.load(Ordering::SeqCst) {
+		if !self.anchor_ok() {
 			return Ok(None);
 		}
+		let res = self.latest_final_locked().await?;
+		if res.is_some() && !self.anchor_ok() {
+			return Ok(None);
+		}
+		Ok(res)
+	}
+
+	async fn latest_final_locked(&self) -> Result<Option<(u64, BlockHash)>, FinalityError> {
 		let Some(tip) = self.store.tip_block().await? else {
 			return Ok(None);
 		};
@@ -690,6 +1150,7 @@ impl FinalityService {
 	pub async fn statuses(&self, txids: &[Txid]) -> Result<std::collections::HashMap<Txid, Finality>, FinalityError> {
 		let chain = self.chain_lock.read().await;
 		let verified_legacy = chain.verified_legacy;
+		let anchor_ok_start = self.anchor_ok();
 		let ids: Vec<[u8; 32]> = txids.iter().map(|t| t.to_byte_array()).collect();
 		let located = self.store.tx_locations(&ids).await?;
 		let mut out = std::collections::HashMap::with_capacity(txids.len());
@@ -711,7 +1172,7 @@ impl FinalityService {
 				continue;
 			}
 			if self.covered_by_legacy_cert(block, verified_legacy) {
-				checked.insert(block.hash, self.legacy_certified_finality(block, &tip));
+				checked.insert(block.hash, self.legacy_certified_finality(block, &tip, anchor_ok_start));
 			} else if seen_fetch.insert(block.hash) {
 				to_fetch.push(block);
 			}
@@ -731,13 +1192,17 @@ impl FinalityService {
 			}
 			let mut activation = None;
 			for (block, proof) in to_fetch.into_iter().zip(proofs) {
-				let f = self.block_status_from_proof(block, proof, &tip, highest, &mut activation).await?;
+				let f = self.block_status_from_proof(block, proof, &tip, highest, &mut activation, anchor_ok_start).await?;
 				checked.insert(block.hash, f);
 			}
 		}
+		let degraded = anchor_ok_start && !self.anchor_ok();
 		for t in txids {
 			let f = match located.get(&t.to_byte_array()) {
-				Some(block) => checked[&block.hash],
+				Some(block) => match checked[&block.hash] {
+					Finality::Final { height, block, depth } if degraded => Finality::Settled { height, block, depth },
+					other => other,
+				},
 				None => Finality::NotInChain,
 			};
 			out.insert(*t, f);
@@ -792,10 +1257,10 @@ impl FinalityService {
 		self.config.certification == Certification::Required && verified_legacy.is_some_and(|h| block.height <= h)
 	}
 
-	fn legacy_certified_finality(&self, block: &BlockRow, tip: &BlockRow) -> Finality {
+	fn legacy_certified_finality(&self, block: &BlockRow, tip: &BlockRow, anchor_ok: bool) -> Finality {
 		let hash = BlockHash::from_byte_array(block.hash);
 		let depth = tip.anchor_height.saturating_sub(block.anchor_height);
-		if depth >= self.config.anchor_depth as u64 && self.anchor_ok.load(Ordering::SeqCst) {
+		if depth >= self.config.anchor_depth as u64 && anchor_ok {
 			Finality::Final { height: block.height, block: hash, depth }
 		} else {
 			Finality::Settled { height: block.height, block: hash, depth }
@@ -803,27 +1268,35 @@ impl FinalityService {
 	}
 
 	async fn block_status(&self, block: BlockRow, verified_legacy: Option<u64>) -> Result<Finality, FinalityError> {
+		let anchor_ok_start = self.anchor_ok();
 		let tip = self.store.tip_block().await?.ok_or_else(|| StoreError::Corrupt("a located block with no tip".into()))?;
-		if self.covered_by_legacy_cert(&block, verified_legacy) {
-			return Ok(self.legacy_certified_finality(&block, &tip));
-		}
-		let highest = match self.config.certification {
-			Certification::NotOnThisChain => None,
-			Certification::Required => self.store.highest_certified().await?,
+		let res = if self.covered_by_legacy_cert(&block, verified_legacy) {
+			self.legacy_certified_finality(&block, &tip, anchor_ok_start)
+		} else {
+			let highest = match self.config.certification {
+				Certification::NotOnThisChain => None,
+				Certification::Required => self.store.highest_certified().await?,
+			};
+			self.block_status_at(&block, &tip, highest, &mut None, anchor_ok_start).await?
 		};
-		self.block_status_at(&block, &tip, highest, &mut None).await
+		if anchor_ok_start && !self.anchor_ok() {
+			if let Finality::Final { height, block, depth } = res {
+				return Ok(Finality::Settled { height, block, depth });
+			}
+		}
+		Ok(res)
 	}
 
 	async fn block_status_at(&self, block: &BlockRow, tip: &BlockRow, highest: Option<u64>,
-		activation: &mut Option<bool>) -> Result<Finality, FinalityError>
+		activation: &mut Option<bool>, anchor_ok: bool) -> Result<Finality, FinalityError>
 	{
 		let hash = BlockHash::from_byte_array(block.hash);
 		let proof = self.call(move |c| c.header_finality(&hash)).await?;
-		self.block_status_from_proof(block, proof, tip, highest, activation).await
+		self.block_status_from_proof(block, proof, tip, highest, activation, anchor_ok).await
 	}
 
 	async fn block_status_from_proof(&self, block: &BlockRow, proof: HeaderFinality, tip: &BlockRow,
-		highest: Option<u64>, activation: &mut Option<bool>) -> Result<Finality, FinalityError>
+		highest: Option<u64>, activation: &mut Option<bool>, anchor_ok: bool) -> Result<Finality, FinalityError>
 	{
 		let hash = BlockHash::from_byte_array(block.hash);
 		let certified = match proof {
@@ -847,7 +1320,7 @@ impl FinalityService {
 		let Some(depth) = proof.depth(tip.anchor_height.saturating_sub(block.anchor_height)) else {
 			return Ok(Finality::Unsettled { height: block.height, block: hash });
 		};
-		if depth >= self.config.anchor_depth as u64 && self.anchor_ok.load(Ordering::SeqCst) {
+		if depth >= self.config.anchor_depth as u64 && anchor_ok {
 			Ok(Finality::Final { height: block.height, block: hash, depth })
 		} else {
 			Ok(Finality::Settled { height: block.height, block: hash, depth })

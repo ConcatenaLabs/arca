@@ -118,7 +118,8 @@ fn i64_of(v: u64) -> i64 {
 pub(super) fn unfinal_with(finals: &str) -> String {
 	format!(
 		"tip AS (SELECT anchor_height AS a FROM block ORDER BY height DESC LIMIT 1),
-		 cert AS (SELECT max(height) AS h FROM block WHERE certified),
+		 cert AS (SELECT CASE WHEN $3::bigint IS NOT NULL THEN $3::bigint
+		                      ELSE (SELECT max(height) FROM block WHERE certified) END AS h),
 		 near AS (SELECT DISTINCT t.txid FROM tx_block t WHERE t.block_hash = ANY (ARRAY(
 		           SELECT hash FROM block WHERE $1 AND height > coalesce((SELECT h FROM cert), -1)
 		           UNION ALL SELECT hash FROM block WHERE anchor_height > (SELECT a FROM tip) - $2))),
