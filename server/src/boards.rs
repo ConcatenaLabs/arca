@@ -120,6 +120,9 @@ pub struct Boards {
 	params: Arc<Params>,
 	/// How long a board never credited may stay out of every block.
 	unconfirmed: Duration,
+	/// Explicit-finality steady epoch for which [`Self::pass`] has completed a
+	/// full recheck of post-activation credited boards.
+	checked_explicit_epoch: std::sync::atomic::AtomicU64,
 }
 
 impl Boards {
@@ -128,7 +131,10 @@ impl Boards {
 	pub fn new(store: Store, finality: Arc<FinalityService>, nursery: Arc<Nursery>, params: Arc<Params>, unconfirmed: Duration)
 		-> Arc<Boards>
 	{
-		Arc::new(Boards { store, finality, nursery, params, unconfirmed })
+		Arc::new(Boards {
+			store, finality, nursery, params, unconfirmed,
+			checked_explicit_epoch: std::sync::atomic::AtomicU64::new(0),
+		})
 	}
 
 	/// The median time of the tip the finality service follows.
@@ -277,59 +283,101 @@ impl Boards {
 	/// registered is dropped: marked lost, its transaction no longer
 	/// broadcast.
 	pub async fn pass(&self) -> Result<(), BoardError> {
-		let mut rows = self.store.boards_in(BoardState::Pending).await?;
-		// A board credited while the tip's anchor is ok stays final until its
-		// block leaves the chain (a disconnection uncredits it at once,
-		// [`Self::on_chain_event`]): of those, only the ones the store no
-		// longer places final are looked at, unless the anchor is not ok,
-		// when none is final, as the nursery does.
-		if self.finality.anchor_ok() {
-			let c = self.finality.config();
-			rows.extend(self.store.boards_credited_not_final(c.certification == Certification::Required, c.anchor_depth as u64).await?);
-		} else {
-			rows.extend(self.store.boards_in(BoardState::Credited).await?);
-		}
-		if !rows.is_empty() {
-			let raw_txids: Vec<[u8; 32]> = rows.iter().map(|b| b.txid).collect();
-			let nursery_lost = self.store.nursery_txids_in_state(&raw_txids, NurseryState::Lost).await?;
-			let mut live = Vec::new();
-			for b in rows {
-				if b.state == BoardState::Lost {
-					continue;
+		for attempt in 0..2 {
+			let (mut steady_floor, mut steady_epoch) = self.finality.verify_steady_explicit_floor().await;
+			let checked_epoch = self.checked_explicit_epoch.load(std::sync::atomic::Ordering::Acquire);
+			let mut fast_floor = if attempt == 0 && checked_epoch == steady_epoch { steady_floor } else { None };
+			let mut rows = self.store.boards_in(BoardState::Pending).await?;
+			// A board credited while the tip's anchor is ok stays final until its
+			// block leaves the chain (a disconnection uncredits it at once,
+			// [`Self::on_chain_event`]): of those, only the ones the store no
+			// longer places final are looked at, unless the anchor is not ok,
+			// when none is final, as the nursery does.
+			if self.finality.anchor_ok() {
+				let c = self.finality.config();
+				rows.extend(self.store.boards_credited_not_final_above(
+					c.certification == Certification::Required,
+					c.anchor_depth as u64,
+					fast_floor,
+				).await?);
+				if fast_floor.is_some() {
+					let (still_floor, still_epoch) = self.finality.verify_steady_explicit_floor().await;
+					if still_floor.is_none() || still_epoch != steady_epoch {
+						fast_floor = None;
+						steady_floor = still_floor;
+						steady_epoch = still_epoch;
+						rows = self.store.boards_in(BoardState::Pending).await?;
+						if self.finality.anchor_ok() {
+							rows.extend(self.store.boards_credited_not_final_above(
+								c.certification == Certification::Required,
+								c.anchor_depth as u64,
+								None,
+							).await?);
+						} else {
+							rows.extend(self.store.boards_in(BoardState::Credited).await?);
+						}
+					}
 				}
-				if nursery_lost.contains(&b.txid) {
-					self.apply_row(&b, true, Finality::NotInChain).await?;
-					continue;
-				}
-				live.push(b);
+			} else {
+				fast_floor = None;
+				rows.extend(self.store.boards_in(BoardState::Credited).await?);
 			}
-			if !live.is_empty() {
-				let live_txids: Vec<Txid> = live.iter().map(|b| Txid::from_byte_array(b.txid)).collect();
-				match self.finality.statuses(&live_txids).await {
-					Ok(statuses) => {
-						for b in live {
-							let txid = Txid::from_byte_array(b.txid);
-							let fin = statuses.get(&txid).copied()
-								.ok_or_else(|| BoardError::Internal(format!("finality batch omitted board {}", txid)))?;
-							// Any state-changing candidate re-runs `check_row`
-							// so both nursery loss and finality are verified
-							// freshly right before crediting or uncrediting.
-							if matches!((b.state, fin.is_final()), (BoardState::Pending, true) | (BoardState::Credited, false)) {
-								self.check_row(&b).await?;
-								continue;
+			if !rows.is_empty() {
+				let raw_txids: Vec<[u8; 32]> = rows.iter().map(|b| b.txid).collect();
+				let nursery_lost = self.store.nursery_txids_in_state(&raw_txids, NurseryState::Lost).await?;
+				let mut live = Vec::new();
+				for b in rows {
+					if b.state == BoardState::Lost {
+						continue;
+					}
+					if nursery_lost.contains(&b.txid) {
+						self.apply_row(&b, true, Finality::NotInChain).await?;
+						continue;
+					}
+					live.push(b);
+				}
+				if !live.is_empty() {
+					let live_txids: Vec<Txid> = live.iter().map(|b| Txid::from_byte_array(b.txid)).collect();
+					match self.finality.statuses(&live_txids).await {
+						Ok(statuses) => {
+							for b in live {
+								let txid = Txid::from_byte_array(b.txid);
+								let fin = statuses.get(&txid).copied()
+									.ok_or_else(|| BoardError::Internal(format!("finality batch omitted board {}", txid)))?;
+								// Any state-changing candidate re-runs `check_row`
+								// so both nursery loss and finality are verified
+								// freshly right before crediting or uncrediting.
+								if matches!((b.state, fin.is_final()), (BoardState::Pending, true) | (BoardState::Credited, false)) {
+									self.check_row(&b).await?;
+									continue;
+								}
+								self.apply_row(&b, false, fin).await?;
 							}
-							self.apply_row(&b, false, fin).await?;
-						}
-					},
-					Err(_) => {
-						// Fall back to per-row checks on batch failure so a single
-						// failing lookup does not block earlier boards' transitions.
-						for b in live {
-							self.check_row(&b).await?;
-						}
-					},
+						},
+						Err(_) => {
+							// Fall back to per-row checks on batch failure so a single
+							// failing lookup does not block earlier boards' transitions.
+							for b in live {
+								self.check_row(&b).await?;
+							}
+						},
+					}
 				}
 			}
+			let (after_floor, after_epoch) = self.finality.verify_steady_explicit_floor().await;
+			if fast_floor.is_some() {
+				if after_floor.is_none() || after_epoch != steady_epoch {
+					continue;
+				}
+				break;
+			}
+			if attempt == 0 && after_epoch != steady_epoch {
+				continue;
+			}
+			if steady_floor.is_some() && after_floor.is_some() && after_epoch == steady_epoch {
+				self.checked_explicit_epoch.store(steady_epoch, std::sync::atomic::Ordering::Release);
+			}
+			break;
 		}
 		for b in self.store.boards_never_credited(self.unconfirmed.as_secs()).await? {
 			let txid = Txid::from_byte_array(b.txid);

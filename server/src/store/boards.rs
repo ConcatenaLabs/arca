@@ -140,11 +140,32 @@ impl Store {
 	/// indexes only (`chain::unfinal_with`).
 	pub async fn boards_credited_not_final(&self, certification: bool, anchor_depth: u64) -> Result<Vec<BoardRow>, StoreError> {
 		let conn = self.conn().await?;
+		let floor: Option<i64> = None;
 		let rows = conn.query(
 			&format!("WITH {} SELECT {} FROM board WHERE state = 'credited' AND txid IN (SELECT txid FROM unfinal)
 				ORDER BY created_at",
 				super::chain::unfinal_with("SELECT txid FROM board WHERE state = 'credited'"), BOARD_COLUMNS),
-			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX)],
+			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
+		).await?;
+		rows.iter().map(board_row).collect()
+	}
+
+	/// Like [`Self::boards_credited_not_final`], treating blocks at or below
+	/// `steady_floor` as covered when a steady explicit-finality floor has been
+	/// verified, and always surfacing credited boards whose nursery transaction
+	/// is marked `lost` regardless of `steady_floor`.
+	pub async fn boards_credited_not_final_above(&self, certification: bool, anchor_depth: u64, steady_floor: Option<u64>)
+		-> Result<Vec<BoardRow>, StoreError>
+	{
+		let conn = self.conn().await?;
+		let floor = steady_floor.map(|h| i64::try_from(h).unwrap_or(i64::MAX));
+		let rows = conn.query(
+			&format!("WITH {} SELECT {} FROM board WHERE state = 'credited'
+				AND (txid IN (SELECT txid FROM unfinal)
+				     OR txid IN (SELECT txid FROM nursery_tx WHERE state = 'lost'))
+				ORDER BY created_at",
+				super::chain::unfinal_with("SELECT txid FROM board WHERE state = 'credited'"), BOARD_COLUMNS),
+			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
 		).await?;
 		rows.iter().map(board_row).collect()
 	}

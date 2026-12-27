@@ -866,11 +866,34 @@ impl Store {
 	pub async fn rounds_final_not_final(&self, certification: bool, anchor_depth: u64) -> Result<Vec<RoundRow>, StoreError> {
 		self.prune_unblocked().await?;
 		let conn = self.conn().await?;
+		let floor: Option<i64> = None;
 		let rows = conn.query(
 			&format!("WITH {} SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id
 				WHERE r.state = 'final' AND r.txid IN (SELECT txid FROM unfinal) ORDER BY r.round_id",
 				super::chain::unfinal_with("SELECT txid FROM round WHERE state = 'final'"), ROUND_COLUMNS),
-			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX)],
+			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
+		).await?;
+		rows.iter().map(round_row).collect()
+	}
+
+	/// Like [`Self::rounds_final_not_final`], treating blocks at or below
+	/// `steady_floor` as covered when a steady explicit-finality floor has been
+	/// verified, and always surfacing final rounds whose nursery transaction is
+	/// marked `lost` regardless of `steady_floor`.
+	pub async fn rounds_final_not_final_above(&self, certification: bool, anchor_depth: u64, steady_floor: Option<u64>)
+		-> Result<Vec<RoundRow>, StoreError>
+	{
+		self.prune_unblocked().await?;
+		let conn = self.conn().await?;
+		let floor = steady_floor.map(|h| i64::try_from(h).unwrap_or(i64::MAX));
+		let rows = conn.query(
+			&format!("WITH {} SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id
+				WHERE r.state = 'final'
+				  AND (r.txid IN (SELECT txid FROM unfinal)
+				       OR r.txid IN (SELECT txid FROM nursery_tx WHERE state = 'lost'))
+				ORDER BY r.round_id",
+				super::chain::unfinal_with("SELECT txid FROM round WHERE state = 'final'"), ROUND_COLUMNS),
+			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
 		).await?;
 		rows.iter().map(round_row).collect()
 	}
