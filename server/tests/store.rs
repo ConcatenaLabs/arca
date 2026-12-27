@@ -904,3 +904,75 @@ async fn wallet_scoped_queries_and_v59_index() {
 	let excl_none = s.wallet_unspent_candidates_limit(&[], 2).await.unwrap();
 	assert_eq!(excl_none.len(), 2);
 }
+
+#[tokio::test]
+async fn rounds_lost_actionable_and_nursery_present() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	let block_hash = [0x44u8; 32];
+	let prev_hash = [0x00u8; 32];
+	let anchor_hash = [0x55u8; 32];
+	let bh: &[u8] = &block_hash;
+	let ph: &[u8] = &prev_hash;
+	let ah: &[u8] = &anchor_hash;
+	conn.execute(
+		"INSERT INTO block (hash, height, prev_hash, anchor_height, anchor_hash, median_time, certified)
+		 VALUES ($1, 1, $2, 100, $3, 1700000000, true)",
+		&[&bh, &ph, &ah],
+	).await.unwrap();
+
+	let fee_asset = [0x11u8; 32];
+	let tx1 = [0xa1u8; 32];
+	let tx2 = [0xa2u8; 32];
+	let tx3 = [0xa3u8; 32];
+	let mut ids = Vec::new();
+	for (i, txid) in [tx1, tx2, tx3].into_iter().enumerate() {
+		let conn_asset = [0xb0u8 + (i as u8); 32];
+		let r = s.insert_round(&server::store::NewRound {
+			txid,
+			tx: vec![1, 2, 3],
+			fee_asset,
+			fee: 100,
+			created_mtp: 1700000000,
+			connector: (0, fee_asset, 1000, conn_asset),
+			batches: vec![],
+			offboards: vec![],
+			participations: vec![],
+			signer_head: None,
+			reruns: vec![],
+			fills: vec![],
+			mint: None,
+			held: true,
+		}).await.unwrap();
+		s.set_round_state(r, server::store::RoundState::Built, server::store::RoundState::Lost).await.unwrap();
+		ids.push(r);
+	}
+
+	// Put tx2 into tx_block and tx1 into nursery_tx.
+	s.watch_tx(&tx2, "round").await.unwrap();
+	s.record_tx_block(&tx2, &block_hash).await.unwrap();
+	s.nursery_insert(&tx1, &[1, 2, 3], "round", None, &[]).await.unwrap();
+
+	// nursery_present returns only tx1.
+	let present = s.nursery_present(&[tx1, tx2, tx3]).await.unwrap();
+	assert_eq!(present.len(), 1);
+	assert!(present.contains(&tx1));
+	assert!(s.nursery_present(&[]).await.unwrap().is_empty());
+
+	// Skipping all three still surfaces tx2 because it is in tx_block.
+	let actionable = s.rounds_lost_actionable(&ids).await.unwrap();
+	assert_eq!(actionable.len(), 1);
+	assert_eq!(actionable[0].round_id, ids[1]);
+
+	// Skipping only tx1 surfaces tx2 and tx3.
+	let actionable2 = s.rounds_lost_actionable(&[ids[0]]).await.unwrap();
+	let got: Vec<i64> = actionable2.iter().map(|r| r.round_id).collect();
+	assert_eq!(got, vec![ids[1], ids[2]]);
+
+	// Empty skip list returns all lost rounds.
+	let all = s.rounds_lost_actionable(&[]).await.unwrap();
+	assert_eq!(all.len(), 3);
+}

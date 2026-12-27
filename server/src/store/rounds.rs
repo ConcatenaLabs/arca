@@ -909,6 +909,28 @@ impl Store {
 		rows.iter().map(round_row).collect()
 	}
 
+	/// Lost rounds that still need attention in [`crate::rounds::Rounds::pass`]:
+	/// every lost round whose transaction is recorded in `tx_block` (so it may
+	/// be restored if final again), plus any lost round not in `skip_void_ids`.
+	pub async fn rounds_lost_actionable(&self, skip_void_ids: &[i64]) -> Result<Vec<RoundRow>, StoreError> {
+		if skip_void_ids.is_empty() {
+			return self.rounds_in(RoundState::Lost).await;
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			&format!(
+				"SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id
+				 WHERE r.state = 'lost'
+				   AND (EXISTS (SELECT 1 FROM tx_block tb WHERE tb.txid = r.txid)
+				        OR NOT (r.round_id = ANY($1)))
+				 ORDER BY r.round_id",
+				ROUND_COLUMNS,
+			),
+			&[&skip_void_ids],
+		).await?;
+		rows.iter().map(round_row).collect()
+	}
+
 	/// Moves the round `round_id` from `from` to `to`; returns whether it was
 	/// in `from`. A round leaving final forgets when it was found final.
 	pub async fn set_round_state(&self, round_id: i64, from: RoundState, to: RoundState) -> Result<bool, StoreError> {
