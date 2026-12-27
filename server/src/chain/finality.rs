@@ -1099,45 +1099,92 @@ impl FinalityService {
 				None => return Ok(None),
 			}
 		};
-		let hash = BlockHash::from_byte_array(tip.hash);
-		let tip_proof = self.call(move |c| c.header_finality(&hash)).await?;
+		let tip_hash = BlockHash::from_byte_array(tip.hash);
+		let (tip_proof, tip_node_unoperational) = self.call(move |c| c.header_finality_at_tip(&tip_hash)).await?;
 		let mut max_height = match (tip_proof, self.config.certification) {
+			(HeaderFinality::Explicit { finalized: false, .. }, Certification::Required)
+				if tip_node_unoperational =>
+			{
+				// Under a node-global non-operational condition (`peers_synced == false`,
+				// `escapestall == true`, or untrusted clock), every explicit-finality
+				// header reports unfinalized (and `activation_final` cannot be true), so
+				// jump directly to the highest legacy-certified candidate instead of
+				// scanning every post-activation block while holding `chain_lock.read()`.
+				match highest {
+					Some(h) => h.min(tip.height),
+					None => return Ok(None),
+				}
+			},
 			(HeaderFinality::Explicit { .. }, _) | (_, Certification::NotOnThisChain) => tip.height,
 			(_, Certification::Required) => match highest {
 				Some(h) => h.min(tip.height),
 				None => return Ok(None),
 			},
 		};
+		// Start with 1 candidate so steady-state calls (or an immediate jump to
+		// `highest_certified`) issue a single RPC, then expand to batched reads
+		// (8, then 64) if the search must walk across unfinalized explicit blocks.
+		let mut batch_size: usize = 1;
 		loop {
-			let candidate = if max_anchor.is_none() && max_height == tip.height {
-				Some((tip.height, tip.hash))
+			let candidates = if max_anchor.is_none() && max_height == tip.height && batch_size == 1 {
+				vec![(tip.height, tip.hash)]
 			} else {
-				self.store.highest_block_within(max_height, max_anchor).await?
+				self.store.blocks_within_desc(max_height, max_anchor, batch_size).await?
 			};
-			let Some((height, hash)) = candidate else { return Ok(None) };
-			let hash = BlockHash::from_byte_array(hash);
-			// The SQL filter checks local burial. Explicit proofs can be withdrawn
-			// independently of the proof on any other block.
-			let proof = if height == tip.height { tip_proof }
-				else { self.call(move |c| c.header_finality(&hash)).await? };
-			match proof {
-				HeaderFinality::Explicit { finalized, .. } => {
-					if finalized && proof.depth(u64::MAX).is_some_and(|d| d >= self.config.anchor_depth as u64) {
-						return Ok(Some((height, hash)));
-					}
-					let Some(previous) = height.checked_sub(1) else { return Ok(None) };
-					max_height = previous;
-				},
-				HeaderFinality::Legacy(_) => {
-					if self.config.certification == Certification::NotOnThisChain || highest.is_some_and(|h| h >= height)
-						|| self.activation_final(height, &tip).await? {
-						return Ok(Some((height, hash)));
-					}
-					let Some(highest) = highest else { return Ok(None) };
-					return Ok(self.store.highest_block_within(highest, max_anchor).await?
-						.map(|(h, hash)| (h, BlockHash::from_byte_array(hash))));
-				},
+			if candidates.is_empty() {
+				return Ok(None);
 			}
+			let to_fetch: Vec<BlockHash> = candidates.iter()
+				.filter(|(h, _)| *h != tip.height)
+				.map(|(_, hash)| BlockHash::from_byte_array(*hash))
+				.collect();
+			let fetched = if to_fetch.is_empty() {
+				vec![]
+			} else {
+				let expected = to_fetch.len();
+				let got = self.call(move |c| c.header_finalities(&to_fetch)).await?;
+				if got.len() != expected {
+					return Err(ChainError::Answer(format!(
+						"header_finalities returned {} entries for {} blocks",
+						got.len(), expected,
+					)).into());
+				}
+				got
+			};
+			let mut fetched_iter = fetched.into_iter();
+			let mut lowest_seen = u64::MAX;
+			for (height, raw_hash) in candidates {
+				lowest_seen = height;
+				let hash = BlockHash::from_byte_array(raw_hash);
+				// The SQL filter checks local burial. Explicit proofs can be withdrawn
+				// independently of the proof on any other block.
+				let proof = if height == tip.height {
+					tip_proof
+				} else {
+					fetched_iter.next().ok_or_else(|| ChainError::Answer(
+						format!("header_finalities omitted block {}", hash),
+					))?
+				};
+				match proof {
+					HeaderFinality::Explicit { finalized, .. } => {
+						if finalized && proof.depth(u64::MAX).is_some_and(|d| d >= self.config.anchor_depth as u64) {
+							return Ok(Some((height, hash)));
+						}
+					},
+					HeaderFinality::Legacy(_) => {
+						if self.config.certification == Certification::NotOnThisChain || highest.is_some_and(|h| h >= height)
+							|| self.activation_final(height, &tip).await? {
+							return Ok(Some((height, hash)));
+						}
+						let Some(highest) = highest else { return Ok(None) };
+						return Ok(self.store.highest_block_within(highest, max_anchor).await?
+							.map(|(h, hash)| (h, BlockHash::from_byte_array(hash))));
+					},
+				}
+			}
+			let Some(previous) = lowest_seen.checked_sub(1) else { return Ok(None) };
+			max_height = previous;
+			batch_size = if batch_size == 1 { 8 } else { 64 };
 		}
 	}
 

@@ -168,6 +168,15 @@ pub trait ChainSource: Send + Sync + 'static {
 	fn explicit_final_ref_depth(&self, _hash: &BlockHash) -> Result<Option<u64>, ChainError> {
 		Ok(None)
 	}
+	/// Read the header finality proof at `hash` and whether the node reports a
+	/// node-global non-operational finality state (`peers_synced == false`,
+	/// `escapestall == true`, or `anchorstatus == "standing"` with
+	/// `chain_operational == false`) under which no explicit-finality block can
+	/// be finalized. Defaults to `(header_finality(hash)?, false)` unless
+	/// overridden.
+	fn header_finality_at_tip(&self, hash: &BlockHash) -> Result<(HeaderFinality, bool), ChainError> {
+		Ok((self.header_finality(hash)?, false))
+	}
 	/// Read the current proofs for `hashes`, in the same order.
 	fn header_finalities(&self, hashes: &[BlockHash]) -> Result<Vec<HeaderFinality>, ChainError> {
 		hashes.iter().map(|h| self.header_finality(h)).collect()
@@ -297,6 +306,20 @@ impl ChainSource for NodeSource {
 			HeaderFinality::Explicit { finalized: true, anchor_depth: Some(d) } if d >= 1 => Ok(Some(d as u64)),
 			_ => Ok(None),
 		}
+	}
+
+	fn header_finality_at_tip(&self, hash: &BlockHash) -> Result<(HeaderFinality, bool), ChainError> {
+		let v: Value = self.client.call("getblockheader", &[json!(hash.to_string()), json!(true)])?;
+		if !v.is_object() {
+			return Err(ChainError::Answer(format!("getblockheader {} gave no header object", hash)));
+		}
+		let proof = HeaderFinality::from_header(&v);
+		let node_unoperational = matches!(proof, HeaderFinality::Explicit { finalized: false, .. })
+			&& (v["peers_synced"].as_bool() == Some(false)
+				|| v["escapestall"].as_bool() == Some(true)
+				|| (v["anchorstatus"].as_str() == Some("standing")
+					&& v["chain_operational"].as_bool() == Some(false)));
+		Ok((proof, node_unoperational))
 	}
 
 	fn header_finalities(&self, hashes: &[BlockHash]) -> Result<Vec<HeaderFinality>, ChainError> {
