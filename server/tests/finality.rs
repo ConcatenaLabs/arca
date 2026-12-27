@@ -218,6 +218,7 @@ async fn rollback_disconnects_and_reports() {
 	chain.mine(104, true, vec![]);
 	f.sync().await.unwrap();
 	assert_eq!(f.status(&txid).await.unwrap(), Finality::Final { height: 2, block: b2, depth: 3 });
+	let gen_before = f.disconnect_gen();
 	drain(&mut rx);
 
 	// The anchor of block 2 is orphaned: the node drops blocks 2 to 4, final
@@ -225,6 +226,7 @@ async fn rollback_disconnects_and_reports() {
 	chain.rewind_to(1);
 	let c2 = chain.mine(102, true, vec![]);
 	f.sync().await.unwrap();
+	assert!(f.disconnect_gen() > gen_before, "disconnect_gen must increment on rollback");
 	let events = drain(&mut rx);
 	let disconnected: Vec<u64> = events.iter().filter_map(|e| match e {
 		ChainEvent::Disconnected { height, .. } => Some(*height),

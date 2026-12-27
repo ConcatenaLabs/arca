@@ -214,6 +214,16 @@ pub trait ChainSource: Send + Sync + 'static {
 	/// confirmations (0 in the mempool), or `None` when it is spent or does
 	/// not exist.
 	fn unspent(&self, outpoint: &OutPoint, mempool: bool) -> Result<Option<u64>, ChainError>;
+	/// Batched [`Self::unspent`] for `outpoints`, returning results in the
+	/// same order.
+	fn unspent_batch(&self, outpoints: &[OutPoint], mempool: bool) -> Result<Vec<Option<u64>>, ChainError> {
+		outpoints.iter().map(|op| self.unspent(op, mempool)).collect()
+	}
+	/// Whether each transaction in `txids` is currently confirmed in a block
+	/// on the active chain, in the same order.
+	fn confirmed_txs(&self, txids: &[Txid]) -> Result<Vec<bool>, ChainError> {
+		txids.iter().map(|t| Ok(self.tx_block(t)?.is_some())).collect()
+	}
 	/// Every supervised asset the node's registry holds now. A source that
 	/// knows of none answers none.
 	fn supervised_assets(&self) -> Result<Vec<SupervisedAsset>, ChainError> {
@@ -447,6 +457,113 @@ impl ChainSource for NodeSource {
 			return Ok(None);
 		}
 		Ok(Some(v["confirmations"].as_u64().ok_or_else(|| ChainError::Answer("gettxout gave no confirmations".into()))?))
+	}
+
+	fn unspent_batch(&self, outpoints: &[OutPoint], mempool: bool) -> Result<Vec<Option<u64>>, ChainError> {
+		if outpoints.is_empty() {
+			return Ok(vec![]);
+		}
+		if outpoints.len() == 1 {
+			return Ok(vec![self.unspent(&outpoints[0], mempool)?]);
+		}
+		let mut out = Vec::with_capacity(outpoints.len());
+		for chunk in outpoints.chunks(HEADER_FINALITY_BATCH) {
+			if chunk.len() == 1 {
+				out.push(self.unspent(&chunk[0], mempool)?);
+				continue;
+			}
+			let calls: Vec<(String, Vec<Value>)> = chunk.iter()
+				.map(|op| ("gettxout".to_string(), vec![json!(op.txid.to_string()), json!(op.vout), json!(mempool)]))
+				.collect();
+			match self.client.batch(&calls) {
+				Ok(replies) => {
+					if replies.len() != chunk.len() {
+						return Err(ChainError::Answer(format!(
+							"gettxout batch returned {} entries for {} outpoints",
+							replies.len(), chunk.len(),
+						)));
+					}
+					for reply in replies {
+						let v = reply?;
+						if v.is_null() {
+							out.push(None);
+						} else {
+							let confs = v["confirmations"].as_u64()
+								.ok_or_else(|| ChainError::Answer("gettxout gave no confirmations".into()))?;
+							out.push(Some(confs));
+						}
+					}
+				},
+				Err(RpcError::Http { .. }) => {
+					for op in chunk {
+						out.push(self.unspent(op, mempool)?);
+					}
+				},
+				Err(e) => return Err(e.into()),
+			}
+		}
+		Ok(out)
+	}
+
+	fn confirmed_txs(&self, txids: &[Txid]) -> Result<Vec<bool>, ChainError> {
+		const CONFIRMED_TX_BATCH: usize = 32;
+		fn tx_confirmed(client: &Client, txid: &Txid) -> Result<bool, ChainError> {
+			match client.call::<Value>("getrawtransaction", &[json!(txid.to_string()), json!(true)]) {
+				Ok(v) => {
+					if !v.is_object() {
+						return Err(ChainError::Answer(format!("getrawtransaction {} gave no object", txid)));
+					}
+					Ok(v["blockhash"].is_string() && v["confirmations"].as_u64().is_some_and(|c| c >= 1))
+				},
+				Err(e) if is_not_found(&e) => Ok(false),
+				Err(e) => Err(e.into()),
+			}
+		}
+		if txids.is_empty() {
+			return Ok(vec![]);
+		}
+		if txids.len() == 1 {
+			return Ok(vec![tx_confirmed(&self.client, &txids[0])?]);
+		}
+		let mut out = Vec::with_capacity(txids.len());
+		for chunk in txids.chunks(CONFIRMED_TX_BATCH) {
+			if chunk.len() == 1 {
+				out.push(tx_confirmed(&self.client, &chunk[0])?);
+				continue;
+			}
+			let calls: Vec<(String, Vec<Value>)> = chunk.iter()
+				.map(|t| ("getrawtransaction".to_string(), vec![json!(t.to_string()), json!(true)]))
+				.collect();
+			match self.client.batch(&calls) {
+				Ok(replies) => {
+					if replies.len() != chunk.len() {
+						return Err(ChainError::Answer(format!(
+							"getrawtransaction batch returned {} entries for {} transactions",
+							replies.len(), chunk.len(),
+						)));
+					}
+					for (txid, reply) in chunk.iter().zip(replies) {
+						match reply {
+							Ok(v) => {
+								if !v.is_object() {
+									return Err(ChainError::Answer(format!("getrawtransaction {} gave no object", txid)));
+								}
+								out.push(v["blockhash"].is_string() && v["confirmations"].as_u64().is_some_and(|c| c >= 1));
+							},
+							Err(e) if is_not_found(&e) => out.push(false),
+							Err(e) => return Err(e.into()),
+						}
+					}
+				},
+				Err(RpcError::Http { .. }) => {
+					for txid in chunk {
+						out.push(tx_confirmed(&self.client, txid)?);
+					}
+				},
+				Err(e) => return Err(e.into()),
+			}
+		}
+		Ok(out)
 	}
 
 	fn supervised_assets(&self) -> Result<Vec<SupervisedAsset>, ChainError> {
