@@ -629,8 +629,11 @@ async fn script_sightings_require_matching_asset_and_value_and_expire_when_evict
 	bad_scan.outputs.push(server::store::ScannedOutput {
 		txid: [0x83; 32], vout: 0, script_pubkey: script.clone(), explicit: None,
 	});
+	let other_script = vec![0x51, 0x20, 0xcc, 0xdd];
 	s.record_mempool_scan(&bad_scan).await.unwrap();
 	assert!(s.sighted(&[script.clone()]).await.unwrap().is_empty(), "fake/dust/wrong-asset/blinded outputs must not create sightings");
+	assert!(!s.any_script_sighted(&[]).await.unwrap());
+	assert!(!s.any_script_sighted(&[script.clone(), other_script.clone()]).await.unwrap());
 
 	// A matching explicit mempool output IS recorded, and lapses once evicted.
 	let mem_txid = [0x84; 32];
@@ -640,12 +643,15 @@ async fn script_sightings_require_matching_asset_and_value_and_expire_when_evict
 	});
 	s.record_mempool_scan(&mem_scan).await.unwrap();
 	assert!(s.sighted(&[script.clone()]).await.unwrap().contains(&script));
+	assert!(s.any_script_sighted(&[other_script.clone(), script.clone()]).await.unwrap());
+	assert!(!s.any_script_sighted(&[other_script.clone()]).await.unwrap());
 	// Still live in mempool -> kept.
 	s.prune_mempool_sightings(&[mem_txid]).await.unwrap();
 	assert!(s.sighted(&[script.clone()]).await.unwrap().contains(&script));
 	// Evicted from mempool -> pruned.
 	s.prune_mempool_sightings(&[]).await.unwrap();
 	assert!(s.sighted(&[script.clone()]).await.unwrap().is_empty(), "evicted mempool sighting must lapse");
+	assert!(!s.any_script_sighted(&[script.clone()]).await.unwrap());
 
 	// A confirmed block sighting survives mempool pruning.
 	let blk_txid = [0x85; 32];
@@ -659,6 +665,7 @@ async fn script_sightings_require_matching_asset_and_value_and_expire_when_evict
 	}, &blk_scan).await.unwrap();
 	s.prune_mempool_sightings(&[]).await.unwrap();
 	assert!(s.sighted(&[script.clone()]).await.unwrap().contains(&script), "confirmed block sighting must persist");
+	assert!(s.any_script_sighted(&[other_script, script]).await.unwrap());
 }
 
 #[tokio::test]

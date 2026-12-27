@@ -462,6 +462,12 @@ pub struct Watcher {
 	/// any rollback (`FinalityService::disconnect_gen()` change) and pruned to
 	/// currently-open sightings so memory stays bounded.
 	dead_sightings: std::sync::Mutex<DeadSightings>,
+	/// Multi-input transfers waiting in [`Watcher::publish_reassignment`] where
+	/// no on-chain checkpoint has an open exit and every missing input
+	/// checkpoint has zero sightings in `script_sighting`. Avoids repeating
+	/// full `CoinRecord` lineage resolution on every watcher pass while still
+	/// checking `script_sighting` live via `Store::any_script_sighted`.
+	waiting_reassignments: std::sync::Mutex<WaitingReassignments>,
 	/// The batches the last whole pass read ([`Watcher::last_read`]).
 	last_read: std::sync::Mutex<Vec<(i64, u32)>>,
 }
@@ -480,6 +486,76 @@ const SIGHTING_BATCH: usize = 64;
 /// warm-up fast enough to complete between blocks and committing progress
 /// incrementally.
 const DEAD_SIGHTING_FILL_CAP: usize = 512;
+
+/// Maximum time a waiting multi-input reassignment stays cached before
+/// re-resolving its `CoinRecord` even when no missing checkpoint was sighted.
+const WAITING_REASSIGNMENT_TTL: Duration = Duration::from_secs(900);
+
+/// Upper bound on cached waiting reassignments in memory.
+const WAITING_REASSIGNMENT_CAP: usize = 8192;
+
+struct WaitingReassignment {
+	missing_scripts: Vec<Vec<u8>>,
+	cached_at: Instant,
+}
+
+#[derive(Default)]
+struct WaitingReassignments {
+	gen: u64,
+	entries: HashMap<[u8; 32], WaitingReassignment>,
+	last_prune: Option<Instant>,
+}
+
+impl WaitingReassignments {
+	fn get(&mut self, gen: u64, now: Instant, transfer_id: &[u8; 32]) -> Option<Vec<Vec<u8>>> {
+		if gen < self.gen {
+			return None;
+		}
+		if self.gen != gen {
+			self.gen = gen;
+			self.entries.clear();
+			self.last_prune = None;
+			return None;
+		}
+		match self.entries.get(transfer_id) {
+			Some(e) if now.saturating_duration_since(e.cached_at) < WAITING_REASSIGNMENT_TTL => {
+				Some(e.missing_scripts.clone())
+			},
+			Some(_) => {
+				self.entries.remove(transfer_id);
+				None
+			},
+			None => None,
+		}
+	}
+
+	fn remove(&mut self, transfer_id: &[u8; 32]) {
+		self.entries.remove(transfer_id);
+	}
+
+	fn insert(&mut self, gen: u64, now: Instant, transfer_id: [u8; 32], missing_scripts: Vec<Vec<u8>>) {
+		if missing_scripts.is_empty() || gen < self.gen {
+			return;
+		}
+		if self.gen != gen {
+			self.gen = gen;
+			self.entries.clear();
+			self.last_prune = None;
+		}
+		if self.entries.len() >= WAITING_REASSIGNMENT_CAP && !self.entries.contains_key(&transfer_id) {
+			let should_prune = self.last_prune
+				.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60));
+			if should_prune {
+				self.last_prune = Some(now);
+				self.entries.retain(|_, e| now.saturating_duration_since(e.cached_at) < WAITING_REASSIGNMENT_TTL);
+			}
+			if self.entries.len() >= WAITING_REASSIGNMENT_CAP {
+				return;
+			}
+		}
+		self.entries.insert(transfer_id, WaitingReassignment { missing_scripts, cached_at: now });
+	}
+}
 
 #[derive(Default)]
 struct DeadSightings {
@@ -595,6 +671,7 @@ impl Watcher {
 			reads: Mutex::new(PassReads::default()),
 			expiry_retries: Mutex::new(ExpiryRetryQueue::default()),
 			dead_sightings: std::sync::Mutex::new(DeadSightings::default()),
+			waiting_reassignments: std::sync::Mutex::new(WaitingReassignments::default()),
 			last_read: std::sync::Mutex::new(vec![]),
 		})
 	}
@@ -2075,14 +2152,32 @@ impl Watcher {
 		if self.store.order_fill_by_transfer(&t).await?.is_some_and(|f| f.signature.is_some()) {
 			return self.answer_fill(&t, false).await;
 		}
+		let gen_before = self.finality.disconnect_gen();
+		let now_inst = Instant::now();
+		let cached_missing = {
+			let mut cache = self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner());
+			cache.get(gen_before, now_inst, &t)
+		};
+		if let Some(missing_scripts) = cached_missing {
+			if !self.store.any_script_sighted(&missing_scripts).await?
+				&& self.finality.disconnect_gen() == gen_before
+			{
+				return Ok(());
+			}
+			self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
+		}
 		let (inputs, outputs) = self.transfer_parts(&t).await?;
 		let mut at = vec![];
 		let mut missing = vec![];
+		let mut missing_scripts = vec![];
+		let mut all_missing_unsighted = true;
 		let mut exit_open = false;
 		for i in &inputs {
 			let script = i.checkpoint_output().script_pubkey;
+			let sightings = self.store.sightings_of(script.as_bytes()).await?;
+			let had_sightings = !sightings.is_empty();
 			let mut found = None;
-			for (txid, vout) in self.store.sightings_of(script.as_bytes()).await? {
+			for (txid, vout) in sightings {
 				let op = OutPoint::new(txid_of(&txid), vout);
 				if self.unspent(op).await?.is_some() {
 					found = Some(op);
@@ -2094,7 +2189,14 @@ impl Watcher {
 					at.push(op);
 				},
 				Some(_) => return Ok(()),
-				None => missing.push(i),
+				None => {
+					if had_sightings {
+						all_missing_unsighted = false;
+					} else {
+						missing_scripts.push(script.as_bytes().to_vec());
+					}
+					missing.push(i);
+				},
 			}
 		}
 		if !missing.is_empty() {
@@ -2104,6 +2206,11 @@ impl Watcher {
 				let now = self.now().await?;
 				let made = self.transfer_coin(&t).await?;
 				Box::pin(self.bring_on_chain(&made, now)).await?;
+			} else if all_missing_unsighted && !missing_scripts.is_empty()
+				&& self.finality.disconnect_gen() == gen_before
+			{
+				let mut cache = self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner());
+				cache.insert(gen_before, Instant::now(), t, missing_scripts);
 			}
 			return Ok(());
 		}
@@ -4299,5 +4406,46 @@ mod tests {
 		assert_eq!(cache.take_fill_window(1, &all, 2), vec![c, a]);
 		assert_eq!(cache.take_fill_window(1, &[], 2), vec![]);
 		assert_eq!(cache.take_fill_window(1, &all, 0), vec![]);
+	}
+
+	#[test]
+	fn waiting_reassignments_caches_per_gen_expires_ttl_and_clears_on_rollback() {
+		let mut cache = super::WaitingReassignments::default();
+		let t1 = [0x11u8; 32];
+		let t2 = [0x22u8; 32];
+		let s1 = vec![vec![0xaa, 0xbb]];
+		let s2 = vec![vec![0xcc, 0xdd]];
+		let t0 = std::time::Instant::now();
+
+		assert_eq!(cache.get(0, t0, &t1), None);
+		cache.insert(0, t0, t1, s1.clone());
+		assert_eq!(cache.get(0, t0 + std::time::Duration::from_secs(30), &t1), Some(s1.clone()));
+
+		// Empty missing_scripts are ignored.
+		cache.insert(0, t0, t2, vec![]);
+		assert_eq!(cache.get(0, t0, &t2), None);
+
+		// TTL expiration evicts the entry, and hits do not refresh TTL.
+		assert_eq!(cache.get(0, t0 + super::WAITING_REASSIGNMENT_TTL - std::time::Duration::from_secs(1), &t1), Some(s1.clone()));
+		let after_ttl = t0 + super::WAITING_REASSIGNMENT_TTL + std::time::Duration::from_secs(1);
+		assert_eq!(cache.get(0, after_ttl, &t1), None);
+		assert!(cache.entries.is_empty());
+
+		// Rollback (disconnect_gen change) clears all entries immediately, and
+		// stale-generation inserts/lookups are ignored.
+		cache.insert(0, after_ttl, t1, s1.clone());
+		cache.insert(0, after_ttl, t2, s2.clone());
+		assert_eq!(cache.get(1, after_ttl, &t1), None);
+		assert!(cache.entries.is_empty());
+		cache.insert(0, after_ttl, t1, s1.clone());
+		assert_eq!(cache.get(1, after_ttl, &t1), None);
+		assert_eq!(cache.get(0, after_ttl, &t1), None);
+
+		// Remove drops only the requested transfer.
+		cache.insert(1, after_ttl, t1, s1.clone());
+		cache.insert(1, after_ttl, t2, s2.clone());
+		cache.remove(&t1);
+		assert_eq!(cache.get(1, after_ttl, &t1), None);
+		assert_eq!(cache.get(1, after_ttl, &t2), Some(s2));
 	}
 }
