@@ -207,9 +207,11 @@ impl Nursery {
 		} else {
 			rows.extend(self.store.nursery_in(NurseryState::Final).await?);
 		}
+		let txids: Vec<Txid> = rows.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
+		let statuses = self.finality.statuses(&txids).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
 		for row in rows {
 			let txid = Txid::from_byte_array(row.txid);
-			let status = self.finality.status(&txid).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
+			let status = statuses.get(&txid).copied().unwrap_or(crate::chain::Finality::NotInChain);
 			// Before anything that could broadcast it again.
 			if !status.is_final() && self.names_a_round_gone(&row).await? {
 				self.give_up(&row).await?;

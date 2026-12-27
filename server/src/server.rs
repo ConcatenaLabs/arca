@@ -623,10 +623,18 @@ pub struct WatcherSection {
 	/// touched or came due).
 	#[serde(default = "default_read_slice")]
 	pub read_slice: i64,
+	/// How many sweepable batches each whole pass checks in `Watcher::expiries`
+	/// in order ([`crate::watcher::EXPIRY_SLICE`] unless set; 0 checks all).
+	#[serde(default = "default_expiry_slice")]
+	pub expiry_slice: i64,
 }
 
 fn default_read_slice() -> i64 {
 	crate::watcher::SLICE
+}
+
+fn default_expiry_slice() -> i64 {
+	crate::watcher::EXPIRY_SLICE as i64
 }
 
 impl Default for WatcherSection {
@@ -635,7 +643,7 @@ impl Default for WatcherSection {
 			enabled: true, reclaim_early: default_true(), max_sweep_inputs: default_sweep_inputs(),
 			recovery_interval_seconds: default_recovery_interval(), max_claim_inputs: default_claim_inputs(),
 			block_share_vbytes: default_block_share(), block_interval_seconds: default_block_interval(), unroll_at_release: true,
-			watchtowers: vec![], read_slice: default_read_slice(),
+			watchtowers: vec![], read_slice: default_read_slice(), expiry_slice: default_expiry_slice(),
 		}
 	}
 }
@@ -2058,6 +2066,8 @@ impl Server {
 		{
 			return Err(StartError("watcher.read_slice is at least 1".into()));
 		}
+		let expiry_slice = u32::try_from(config.watcher.expiry_slice)
+			.map_err(|_| StartError("watcher.expiry_slice must be between 0 and u32::MAX".into()))?;
 		let watcher = Watcher::new(store.clone(), finality.clone(), params.clone(), wallet.clone(), nursery.clone(), signer,
 			rounds.clone(), WatcherConfig {
 				reclaim_early: config.watcher.reclaim_early,
@@ -2068,6 +2078,7 @@ impl Server {
 				block_interval: Duration::from_secs(config.watcher.block_interval_seconds.max(1)),
 				unroll_at_release: config.watcher.unroll_at_release,
 				read_slice: config.watcher.read_slice,
+				expiry_slice,
 				collect_owed_after,
 			});
 

@@ -144,6 +144,10 @@ watchtowers = []
 # touched (64 unless set), so every batch is read again within a bounded
 # number of passes; 0 reads only the batches the change log names.
 # read_slice = 64
+# How many sweepable batches each whole pass checks from the historical expiry
+# backlog in bounded round-robin cycles (32 unless set), beside touched batches
+# and bounded immediate retries; 0 checks every sweepable batch each pass.
+# expiry_slice = 32
 # The most outputs one sweep takes.
 max_sweep_inputs = 50
 # How often the watcher's recovery work (claims, offboards, expiry, reclaims)

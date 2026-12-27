@@ -4437,9 +4437,14 @@ impl Rounds {
 		drop(going_out);
 		laps.lap("go out");
 		// A round held as lost that is final again, before anything is
-		// retired: the parent chain decides which round stands.
-		for r in self.store.rounds_in(RoundState::Lost).await? {
-			if self.finality.status(&Txid::from_byte_array(r.txid)).await.map_err(|e| RoundError::Chain(e.to_string()))?.is_final() {
+		// retired: the parent chain decides which round stands. Batch finality
+		// lookups so a large lost-round history does not serialize RPC reads.
+		let lost = self.store.rounds_in(RoundState::Lost).await?;
+		let lost_txids: Vec<Txid> = lost.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
+		let lost_statuses = self.finality.statuses(&lost_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
+		for r in lost {
+			let txid = Txid::from_byte_array(r.txid);
+			if lost_statuses.get(&txid).is_some_and(|s| s.is_final()) {
 				self.restore(&r).await?;
 				continue;
 			}
@@ -4468,6 +4473,8 @@ impl Rounds {
 		} else {
 			rows.extend(self.store.rounds_in(RoundState::Final).await?);
 		}
+		let follow_txids: Vec<Txid> = rows.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
+		let follow_statuses = self.finality.statuses(&follow_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
 		for r in rows {
 			// A fill round the node refused, because another transaction
 			// took an order of it, is resolved from the node's view of its
@@ -4479,7 +4486,8 @@ impl Rounds {
 				self.retire(&r).await?;
 				continue;
 			}
-			self.check_round(&r).await?;
+			let fin = follow_statuses.get(&Txid::from_byte_array(r.txid)).copied().unwrap_or(crate::chain::Finality::NotInChain);
+			self.check_round_with_status(&r, fin).await?;
 		}
 		laps.lap("follow");
 		self.release_ready().await?;
@@ -5422,9 +5430,8 @@ impl Rounds {
 	}
 
 	/// Follows one round's finality.
-	async fn check_round(&self, r: &RoundRow) -> Result<(), RoundError> {
+	async fn check_round_with_status(&self, r: &RoundRow, fin: crate::chain::Finality) -> Result<(), RoundError> {
 		let txid = Txid::from_byte_array(r.txid);
-		let fin = self.finality.status(&txid).await.map_err(|e| RoundError::Chain(e.to_string()))?;
 		match (r.state, fin.is_final()) {
 			(RoundState::Broadcast, true) if self.store.mark_round_final(r.round_id, self.now().await?.to_consensus_u32()).await? => {
 				let credited = self.store.credit_round(r.round_id).await?;

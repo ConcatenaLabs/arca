@@ -500,6 +500,86 @@ impl Store {
 		Ok(rows.iter().map(|r| (r.get::<_, i64>(0), r.get::<_, i32>(1) as u32)).collect())
 	}
 
+	/// Reads the persisted expiry pagination cursor `(cursor, bound)` atomically
+	/// in one query, validating that vouts fit in `i32` (`-1` sentinel for start).
+	pub async fn expiry_cursor(&self) -> Result<((i64, i32), (i64, i32)), StoreError> {
+		let conn = self.conn().await?;
+		let names: [&str; 4] = ["expiry_round", "expiry_vout", "expiry_bound_round", "expiry_bound_vout"];
+		let rows = conn.query("SELECT name, value FROM watch_cursor WHERE name = ANY($1)", &[&&names[..]]).await?;
+		let mut vals = std::collections::HashMap::with_capacity(4);
+		for r in rows {
+			vals.insert(r.get::<_, String>(0), r.get::<_, i64>(1));
+		}
+		let parse_vout = |name: &str| -> Result<i32, StoreError> {
+			match vals.get(name).copied() {
+				None => Ok(-1),
+				Some(v) => i32::try_from(v)
+					.ok()
+					.filter(|&n| n >= -1)
+					.ok_or_else(|| StoreError::Corrupt(format!("invalid {name} cursor: {v}"))),
+			}
+		};
+		let at = (vals.get("expiry_round").copied().unwrap_or(0), parse_vout("expiry_vout")?);
+		let bound = (vals.get("expiry_bound_round").copied().unwrap_or(0), parse_vout("expiry_bound_vout")?);
+		Ok((at, bound))
+	}
+
+	/// Persists the expiry pagination cursor and cycle high-water mark atomically
+	/// inside a single transaction so a crash cannot expose mixed coordinates.
+	pub async fn set_expiry_cursor(&self, cursor: (i64, i32), bound: (i64, i32)) -> Result<(), StoreError> {
+		let mut conn = self.conn().await?;
+		let tx = conn.transaction().await?;
+		for (name, val) in [
+			("expiry_round", cursor.0),
+			("expiry_vout", cursor.1 as i64),
+			("expiry_bound_round", bound.0),
+			("expiry_bound_vout", bound.1 as i64),
+		] {
+			tx.execute(
+				"INSERT INTO watch_cursor (name, value) VALUES ($1, $2) ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value",
+				&[&name, &val],
+			).await?;
+		}
+		tx.commit().await?;
+		Ok(())
+	}
+
+	/// Highest `(round_id, vout)` among sweepable batches whose token no final
+	/// sweep has taken: fixes the upper bound of one bounded expiry cycle so
+	/// continuous insertions cannot starve wrap-around.
+	pub async fn max_batch_with_a_sweep(&self, no_sweep: &[u8; 32]) -> Result<Option<(i64, i32)>, StoreError> {
+		let conn = self.conn().await?;
+		let row = conn.query_opt(
+			"SELECT b.round_id, b.vout FROM batch b JOIN round r ON r.round_id = b.round_id
+			 WHERE b.token <> $1 AND r.state IN ('broadcast', 'final')
+			   AND NOT EXISTS (SELECT 1 FROM watcher_tx w JOIN nursery_tx n USING (txid)
+			                   WHERE w.kind = 'sweep' AND w.subject = b.token AND n.state = 'final')
+			 ORDER BY 1 DESC, 2 DESC LIMIT 1",
+			&[&&no_sweep[..]],
+		).await?;
+		Ok(row.map(|r| (r.get::<_, i64>(0), r.get::<_, i32>(1))))
+	}
+
+	/// Up to `limit` batches with a sweep in `(at, bound]` whose token no final
+	/// sweep has taken, in order: bounds expiry work per watcher pass and ensures
+	/// each traversal cycle finishes even under continuous insertion.
+	pub async fn batches_with_a_sweep_after(&self, no_sweep: &[u8; 32], at: (i64, i32), bound: (i64, i32), limit: i64)
+		-> Result<Vec<(i64, u32)>, StoreError>
+	{
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT b.round_id, b.vout FROM batch b JOIN round r ON r.round_id = b.round_id
+			 WHERE b.token <> $1 AND r.state IN ('broadcast', 'final')
+			   AND (b.round_id, b.vout) > ($2, $3)
+			   AND (b.round_id, b.vout) <= ($4, $5)
+			   AND NOT EXISTS (SELECT 1 FROM watcher_tx w JOIN nursery_tx n USING (txid)
+			                   WHERE w.kind = 'sweep' AND w.subject = b.token AND n.state = 'final')
+			 ORDER BY 1, 2 LIMIT $6",
+			&[&&no_sweep[..], &at.0, &at.1, &bound.0, &bound.1, &limit],
+		).await?;
+		Ok(rows.iter().map(|r| (r.get::<_, i64>(0), r.get::<_, i32>(1) as u32)).collect())
+	}
+
 	/// The offboard outputs of the participations `ids` that may be unlocked
 	/// now: the participation released, at the attempt and in the round the
 	/// output is of, that round final, and no final transaction of the
