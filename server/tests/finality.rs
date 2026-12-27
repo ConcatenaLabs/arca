@@ -1142,3 +1142,136 @@ async fn latest_final_short_circuits_node_unoperational_and_batches_explicit_sca
 	assert_eq!(counted.single_calls(), 1);
 	assert_eq!(counted.batch_sizes(), vec![1, 1]);
 }
+
+#[tokio::test]
+async fn statuses_short_circuits_node_unoperational_and_preserves_legacy_boundary() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let counted = CountingSource::new(chain.clone());
+	let f = FinalityService::new(
+		db.store.clone(),
+		counted.clone() as Arc<dyn ChainSource>,
+		config(Certification::Required),
+	).await.unwrap();
+
+	let t_leg = tx("status-leg");
+	let id_leg = t_leg.txid();
+	f.watch(id_leg, "round").await.unwrap();
+	let b_legacy = chain.mine(100, true, vec![t_leg]);
+
+	let mut post_txs = Vec::new();
+	let mut explicit_blocks = Vec::new();
+	for i in 0..10u32 {
+		let t = tx(&format!("status-exp-{i}"));
+		let tid = t.txid();
+		f.watch(tid, "round").await.unwrap();
+		let b = chain.mine(101 + i, false, vec![t]);
+		post_txs.push((tid, 2 + u64::from(i), b));
+		explicit_blocks.push(b);
+	}
+
+	// 1. Node-global `escapestall: true`: all 10 post-activation txs resolve as
+	// `Unsettled` via a single `header_finality_at_tip` probe and 0 batch RPCs.
+	let unop_stall = json!({
+		"posfinal": true, "anchorstatus": "undecided", "unresolvedconflict": false,
+		"peers_synced": true, "escapestall": true, "chain_operational": false, "anchordepth": 10
+	});
+	for b in &explicit_blocks {
+		chain.set_explicit_header(b, &unop_stall);
+	}
+	f.sync().await.unwrap();
+
+	let all_post: Vec<_> = post_txs.iter().map(|(tid, _, _)| *tid).collect();
+	counted.reset();
+	let got = f.statuses(&all_post).await.unwrap();
+	assert_eq!(counted.single_calls(), 1, "only one tip probe should run");
+	assert_eq!(counted.batch_calls(), 0, "no header_finalities batch needed above highest_certified");
+	for (tid, h, b) in &post_txs {
+		assert_eq!(got[tid], Finality::Unsettled { height: *h, block: *b });
+	}
+
+	// 2. Same for `peers_synced: false` and `standing` + `!chain_operational`.
+	for unop in [
+		json!({
+			"posfinal": true, "anchorstatus": "undecided", "unresolvedconflict": false,
+			"peers_synced": false, "escapestall": false, "chain_operational": false, "anchordepth": 10
+		}),
+		json!({
+			"posfinal": true, "anchorstatus": "standing", "unresolvedconflict": false,
+			"peers_synced": true, "escapestall": false, "chain_operational": false, "anchordepth": 10
+		}),
+	] {
+		for b in &explicit_blocks {
+			chain.set_explicit_header(b, &unop);
+		}
+		counted.reset();
+		let got = f.statuses(&all_post).await.unwrap();
+		assert_eq!(counted.single_calls(), 1);
+		assert_eq!(counted.batch_calls(), 0);
+		for (tid, h, b) in &post_txs {
+			assert_eq!(got[tid], Finality::Unsettled { height: *h, block: *b });
+		}
+	}
+
+	// 3. Lowered activation height on a fresh service (`verified_legacy == None`):
+	// a block at `highest_certified` (height 1) MUST still be queried via
+	// `header_finalities`, while blocks above `highest_certified` short-circuit.
+	let f_fresh = FinalityService::new(
+		db.store.clone(),
+		counted.clone() as Arc<dyn ChainSource>,
+		config(Certification::Required),
+	).await.unwrap();
+	chain.set_explicit_header(&b_legacy, &unop_stall);
+	for b in &explicit_blocks {
+		chain.set_explicit_header(b, &unop_stall);
+	}
+	let mut mixed = vec![id_leg];
+	mixed.extend_from_slice(&all_post);
+	counted.reset();
+	let got = f_fresh.statuses(&mixed).await.unwrap();
+	assert_eq!(counted.single_calls(), 1, "one tip probe");
+	assert_eq!(counted.batch_calls(), 1, "only block at highest_certified fetched");
+	assert_eq!(counted.batch_sizes(), vec![1]);
+	assert_eq!(got[&id_leg], Finality::Unsettled { height: 1, block: b_legacy });
+	for (tid, h, b) in &post_txs {
+		assert_eq!(got[tid], Finality::Unsettled { height: *h, block: *b });
+	}
+
+	// 4. Operational explicit chain: `tip` is included in `post_txs` and must
+	// reuse `tip_proof` without double-fetching it, returning finalized results.
+	for b in &explicit_blocks {
+		chain.set_explicit(b, true, 10);
+	}
+	f.sync().await.unwrap();
+	counted.reset();
+	let got = f.statuses(&all_post).await.unwrap();
+	assert_eq!(counted.single_calls(), 1, "tip probe reused");
+	assert_eq!(counted.batch_calls(), 1);
+	assert_eq!(counted.batch_sizes(), vec![9], "9 non-tip blocks fetched; tip reused from probe");
+	for (tid, h, b) in &post_txs {
+		assert_eq!(got[tid], Finality::Final { height: *h, block: *b, depth: 9 });
+	}
+
+	// 5. Certification::NotOnThisChain must NOT short-circuit legacy blocks as
+	// Unsettled even when the explicit tip reports node-global non-operational.
+	let db_nocert = TestDb::new().await;
+	let chain_nocert = Arc::new(FakeChain::new(true));
+	let counted_nocert = CountingSource::new(chain_nocert.clone());
+	let f_nocert = FinalityService::new(
+		db_nocert.store.clone(),
+		counted_nocert.clone() as Arc<dyn ChainSource>,
+		config(Certification::NotOnThisChain),
+	).await.unwrap();
+	let t1 = tx("nocert-leg");
+	let t2 = tx("nocert-exp");
+	let (id1, id2) = (t1.txid(), t2.txid());
+	f_nocert.watch(id1, "round").await.unwrap();
+	f_nocert.watch(id2, "round").await.unwrap();
+	let b1 = chain_nocert.mine(100, false, vec![t1]);
+	let b2 = chain_nocert.mine(103, false, vec![t2]);
+	chain_nocert.set_explicit_header(&b2, &unop_stall);
+	f_nocert.sync().await.unwrap();
+	let got_nc = f_nocert.statuses(&[id1, id2]).await.unwrap();
+	assert_eq!(got_nc[&id1], Finality::Final { height: 1, block: b1, depth: 3 });
+	assert_eq!(got_nc[&id2], Finality::Unsettled { height: 2, block: b2 });
+}

@@ -1250,16 +1250,62 @@ impl FinalityService {
 				Certification::NotOnThisChain => None,
 				Certification::Required => self.store.highest_certified().await?,
 			};
-			let hashes: Vec<BlockHash> = to_fetch.iter().map(|b| BlockHash::from_byte_array(b.hash)).collect();
-			let proofs = self.call(move |c| c.header_finalities(&hashes)).await?;
-			if proofs.len() != to_fetch.len() {
-				return Err(ChainError::Answer(format!(
-					"header_finalities returned {} proof(s) for {} block(s)",
-					proofs.len(), to_fetch.len(),
-				)).into());
+			let mut tip_proof = None;
+			if to_fetch.len() > 1
+				&& self.config.certification == Certification::Required
+				&& (chain.explicit_steady.is_none() || to_fetch.len() >= 8)
+			{
+				let tip_hash = BlockHash::from_byte_array(tip.hash);
+				let (tp, node_unoperational) = self.call(move |c| c.header_finality_at_tip(&tip_hash)).await?;
+				if node_unoperational {
+					to_fetch.retain(|b| {
+						if highest.is_some_and(|h| b.height <= h) {
+							true
+						} else {
+							checked.insert(
+								b.hash,
+								Finality::Unsettled { height: b.height, block: BlockHash::from_byte_array(b.hash) },
+							);
+							false
+						}
+					});
+				}
+				tip_proof = Some(tp);
 			}
+			let fetch_list: Vec<&BlockRow> = if tip_proof.is_some() {
+				to_fetch.iter().copied().filter(|b| b.hash != tip.hash).collect()
+			} else {
+				to_fetch.clone()
+			};
+			let fetched = if fetch_list.is_empty() {
+				Vec::new()
+			} else {
+				let hashes: Vec<BlockHash> = fetch_list.iter().map(|b| BlockHash::from_byte_array(b.hash)).collect();
+				let proofs = self.call(move |c| c.header_finalities(&hashes)).await?;
+				if proofs.len() != fetch_list.len() {
+					return Err(ChainError::Answer(format!(
+						"header_finalities returned {} proof(s) for {} block(s)",
+						proofs.len(), fetch_list.len(),
+					)).into());
+				}
+				proofs
+			};
+			let mut fetched_iter = fetched.into_iter();
 			let mut activation = None;
-			for (block, proof) in to_fetch.into_iter().zip(proofs) {
+			for block in to_fetch {
+				let proof = if block.hash == tip.hash {
+					if let Some(tp) = tip_proof {
+						tp
+					} else {
+						fetched_iter.next().ok_or_else(|| ChainError::Answer(
+							format!("header_finalities omitted block {}", BlockHash::from_byte_array(block.hash)),
+						))?
+					}
+				} else {
+					fetched_iter.next().ok_or_else(|| ChainError::Answer(
+						format!("header_finalities omitted block {}", BlockHash::from_byte_array(block.hash)),
+					))?
+				};
 				let f = self.block_status_from_proof(block, proof, &tip, highest, &mut activation, anchor_ok_start).await?;
 				checked.insert(block.hash, f);
 			}

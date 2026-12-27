@@ -4652,23 +4652,34 @@ impl Rounds {
 				let follow_statuses = self.finality.statuses(&follow_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
 				let follow_raw: Vec<[u8; 32]> = rows.iter().map(|r| r.txid).collect();
 				let nursery_lost = self.store.nursery_txids_in_state(&follow_raw, NurseryState::Lost).await?;
+				let broadcast_ids: Vec<i64> = rows.iter()
+					.filter(|r| r.state == RoundState::Broadcast)
+					.map(|r| r.round_id)
+					.collect();
+				let fill_rounds = self.store.rounds_with_fills(&broadcast_ids).await?;
 				for r in rows {
 					// A fill round the node refused, because another transaction
 					// took an order of it, is resolved from the node's view of its
 					// orders, not the store's index, which never saw that spend.
-					if r.state == RoundState::Broadcast && self.refused_fill_round(&r).await? {
+					// `refused_fill_round` returns `false` when `round_fills` is empty,
+					// so `fill_rounds` safely filters out non-fill broadcast rounds.
+					if r.state == RoundState::Broadcast
+						&& fill_rounds.contains(&r.round_id)
+						&& self.refused_fill_round(&r).await?
+					{
 						continue;
 					}
 					let txid = Txid::from_byte_array(r.txid);
 					let fin = follow_statuses.get(&txid).copied()
 						.ok_or_else(|| RoundError::Internal(format!("finality batch omitted followed round {}", txid)))?;
 					// `nursery_lost` matches `nursery_txids_in_state(..., Lost)`.
-					// Any Broadcast round, or any Final round no longer final in
-					// the batch snapshot, checks `nursery_lost` freshly before
-					// retiring/unfinalizing; Final rounds still final reuse the
-					// batched snapshot (any loss occurring mid-pass is picked up
-					// on the next pass).
-					let lost = if r.state == RoundState::Broadcast || !fin.is_final() {
+					// Re-check `nursery_lost` freshly before any state-changing
+					// transition (finalizing a Broadcast round or unfinalizing a
+					// Final round); unchanged rows reuse the batched snapshot (any
+					// loss occurring mid-pass is picked up on the next pass).
+					let lost = if (r.state == RoundState::Broadcast && fin.is_final())
+						|| (r.state == RoundState::Final && !fin.is_final())
+					{
 						self.nursery_lost(&r).await?
 					} else {
 						nursery_lost.contains(&r.txid)
