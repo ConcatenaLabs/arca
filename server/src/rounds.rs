@@ -2080,10 +2080,18 @@ impl Rounds {
 				return Ok(m.clone());
 			}
 		}
-		let balance = self.wallet.balance().await?;
+		let mut mint_rooms = BTreeMap::new();
+		let mut wallet_assets = Vec::new();
+		for (asset, _) in self.params.assets.all() {
+			match self.mint_room(asset).await? {
+				Some(r) => { mint_rooms.insert(asset, r); },
+				None => wallet_assets.push(asset),
+			}
+		}
+		let balance = self.wallet.balance_of(&wallet_assets).await?;
 		let mut out = BTreeMap::new();
 		for (asset, _) in self.params.assets.all() {
-			let v = match self.mint_room(asset).await? {
+			let v = match mint_rooms.get(&asset) {
 				Some(Ok(m)) => m.room,
 				Some(Err(_)) => 0,
 				None => balance.get(&asset).copied().unwrap_or(0),
@@ -2200,7 +2208,8 @@ impl Rounds {
 		let room = if self.config.no_sweep {
 			self.config.holder_batches
 		} else {
-			self.config.holder_batches.min(self.wallet.issuing_coins(None).await?.saturating_sub(assets.len() + reserved))
+			let cap = self.config.holder_batches.saturating_add(assets.len()).saturating_add(reserved);
+			self.config.holder_batches.min(self.wallet.issuing_coins_up_to(None, cap).await?.saturating_sub(assets.len() + reserved))
 		};
 		let out = split_planned_batches(
 			plan_batches(&leaves, room),
@@ -2907,7 +2916,38 @@ impl Rounds {
 	/// The takes of `chosen` the wallet can fund now, in order, as
 	/// [`Self::fundable`] takes participations.
 	async fn fundable_fills(&self, chosen: Vec<ParticipationRow>, now: MedianTime) -> Result<Vec<ParticipationRow>, RoundError> {
-		let balance = self.wallet.balance().await?;
+		if chosen.is_empty() {
+			return Ok(chosen);
+		}
+		// Compute cumulative requirements across all prefixes of `chosen`. If a
+		// single top-16 snapshot covers the per-asset maximum across every
+		// prefix, every take is fundable and we avoid scanning all coins.
+		let mut max_need: BTreeMap<AssetId, u64> = BTreeMap::new();
+		let mut needed_assets: Vec<AssetId> = vec![];
+		let mut prefix: Vec<&ParticipationRow> = Vec::with_capacity(chosen.len());
+		for row in &chosen {
+			prefix.push(row);
+			let pays = self.fill_pays(&prefix, now).await?;
+			for (a, v) in pays {
+				let e = max_need.entry(a).or_insert(0);
+				if v > *e {
+					*e = v;
+				}
+				needed_assets.push(a);
+			}
+			for o in &row.outputs {
+				needed_assets.push(AssetId::from_byte_array(o.asset));
+			}
+			if let Some(f) = &row.fill {
+				let terms = f.order()?;
+				needed_assets.push(terms.asset_a);
+				needed_assets.push(terms.asset_b);
+			}
+		}
+		if self.wallet.spendable_covers_all(&max_need).await? {
+			return Ok(chosen);
+		}
+		let balance = self.wallet.balance_of(&needed_assets).await?;
 		let have = |a: &AssetId| balance.get(a).copied().unwrap_or(0);
 		let mut taken: Vec<ParticipationRow> = vec![];
 		for row in chosen {
@@ -3499,7 +3539,9 @@ impl Rounds {
 	/// spend of that asset. One that does not fit waits, saying why, and the
 	/// ones after it are taken if they fit.
 	async fn fundable(&self, chosen: Vec<ParticipationRow>, now: MedianTime) -> Result<Vec<ParticipationRow>, RoundError> {
-		let balance = self.wallet.balance().await?;
+		if chosen.is_empty() {
+			return Ok(chosen);
+		}
 		// A round of an issuer-operated asset mints what it pays of it: what
 		// it may pay is what the asset's mint limiter allows now.
 		let mut minting: BTreeMap<AssetId, Result<crate::issuer::MintRoom, String>> = BTreeMap::new();
@@ -3512,13 +3554,42 @@ impl Rounds {
 				}
 			}
 		}
+		let all: Vec<&ParticipationRow> = chosen.iter().collect();
+		let whole = self.pays(&all, now).await?;
+		let mut wallet_whole: BTreeMap<AssetId, u64> = BTreeMap::new();
+		let mut mint_fits = true;
+		for (a, v) in &whole {
+			match minting.get(a) {
+				Some(Ok(m)) => {
+					if *v > m.room {
+						mint_fits = false;
+						break;
+					}
+				},
+				Some(Err(_)) => {
+					if *v > 0 {
+						mint_fits = false;
+						break;
+					}
+				},
+				None => {
+					wallet_whole.insert(*a, *v);
+				},
+			}
+		}
+		if mint_fits && self.wallet.spendable_covers_all(&wallet_whole).await? {
+			return Ok(chosen);
+		}
+		let needed_wallet: Vec<AssetId> = whole.keys().copied()
+			.chain(chosen.iter().flat_map(|row| row.outputs.iter().map(|o| AssetId::from_byte_array(o.asset))))
+			.filter(|a| !minting.contains_key(a))
+			.collect();
+		let balance = self.wallet.balance_of(&needed_wallet).await?;
 		let have = |a: &AssetId| match minting.get(a) {
 			Some(Ok(m)) => m.room,
 			Some(Err(_)) => 0,
 			None => balance.get(a).copied().unwrap_or(0),
 		};
-		let all: Vec<&ParticipationRow> = chosen.iter().collect();
-		let whole = self.pays(&all, now).await?;
 		if whole.iter().all(|(a, v)| *v <= have(a)) {
 			return Ok(chosen);
 		}

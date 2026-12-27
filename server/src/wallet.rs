@@ -60,7 +60,31 @@ use arca_covenant::{ConnectorPolicy, ExplicitOutput};
 use sequentia_ext::{explicit_txout, fee_txout, AssetAmount};
 
 use crate::chain::{ChainError, Finality, FinalityService};
-use crate::store::{Store, StoreError, WalletCoin};
+use crate::store::{BalanceCoin, Store, StoreError, WalletCoin};
+
+trait CoinMeta {
+	fn txid(&self) -> [u8; 32];
+	fn asset(&self) -> [u8; 32];
+	fn script_pubkey(&self) -> &[u8];
+	fn in_chain(&self) -> bool;
+	fn unspent(&self) -> bool;
+}
+
+impl CoinMeta for WalletCoin {
+	fn txid(&self) -> [u8; 32] { self.txid }
+	fn asset(&self) -> [u8; 32] { self.asset }
+	fn script_pubkey(&self) -> &[u8] { &self.script_pubkey }
+	fn in_chain(&self) -> bool { self.in_chain }
+	fn unspent(&self) -> bool { self.spent_by.is_none() }
+}
+
+impl CoinMeta for BalanceCoin {
+	fn txid(&self) -> [u8; 32] { self.txid }
+	fn asset(&self) -> [u8; 32] { self.asset }
+	fn script_pubkey(&self) -> &[u8] { &self.script_pubkey }
+	fn in_chain(&self) -> bool { true }
+	fn unspent(&self) -> bool { true }
+}
 
 /// The wallet's derivation chains.
 pub const RECEIVE: u8 = 0;
@@ -314,6 +338,10 @@ impl Wallet {
 	/// Filters `candidates` against both live node freeze/pause state and
 	/// persisted finality-gated `supervision_hold` entries (`PAUSE` and target).
 	async fn filter_supervised_coins(&self, candidates: Vec<WalletCoin>) -> Result<Vec<WalletCoin>, WalletError> {
+		self.filter_supervised_any(candidates).await
+	}
+
+	async fn filter_supervised_any<C: CoinMeta>(&self, candidates: Vec<C>) -> Result<Vec<C>, WalletError> {
 		if candidates.is_empty() {
 			return Ok(candidates);
 		}
@@ -326,7 +354,8 @@ impl Wallet {
 		let mut script_ok: BTreeMap<(AssetId, Vec<u8>), bool> = BTreeMap::new();
 		let mut out = Vec::with_capacity(candidates.len());
 		for c in candidates {
-			let asset = AssetId::from_byte_array(c.asset);
+			let raw_asset = c.asset();
+			let asset = AssetId::from_byte_array(raw_asset);
 			let Some(&paused_now) = sup_map.get(&asset) else {
 				out.push(c);
 				continue;
@@ -337,7 +366,7 @@ impl Wallet {
 			let held_pause = match pause_held.get(&asset).copied() {
 				Some(h) => h,
 				None => {
-					let h = self.store.supervision_hold(&c.asset, &crate::supervision::PAUSE).await?.is_some();
+					let h = self.store.supervision_hold(&raw_asset, &crate::supervision::PAUSE).await?.is_some();
 					pause_held.insert(asset, h);
 					h
 				},
@@ -345,14 +374,14 @@ impl Wallet {
 			if held_pause {
 				continue;
 			}
-			let key = (asset, c.script_pubkey.clone());
+			let key = (asset, c.script_pubkey().to_vec());
 			let ok = match script_ok.get(&key).copied() {
 				Some(v) => v,
 				None => {
-					let spk = Script::from(c.script_pubkey.clone());
+					let spk = Script::from(c.script_pubkey().to_vec());
 					let st = self.finality.call(move |cl| cl.freeze_status(&asset, &spk)).await?;
 					let target_held = match st.target {
-						Some(t) => self.store.supervision_hold(&c.asset, &t).await?.is_some(),
+						Some(t) => self.store.supervision_hold(&raw_asset, &t).await?.is_some(),
 						None => false,
 					};
 					let v = !st.frozen && !st.paused && !target_held;
@@ -373,19 +402,29 @@ impl Wallet {
 	/// supervised asset or frozen single-owner wallet script: [`Self::spendable`]
 	/// costs three queries a coin, and the wallet holds thousands.
 	async fn spendable_of(&self, coins: Vec<WalletCoin>) -> Result<Vec<WalletCoin>, WalletError> {
-		let mut txids: Vec<Txid> = coins.iter().filter(|c| c.in_chain && c.spent_by.is_none()).map(|c| Txid::from_byte_array(c.txid)).collect();
+		self.spendable_of_any(coins).await
+	}
+
+	async fn spendable_of_any<C: CoinMeta>(&self, coins: Vec<C>) -> Result<Vec<C>, WalletError> {
+		let mut txids: Vec<Txid> = coins.iter()
+			.filter(|c| c.in_chain() && c.unspent())
+			.map(|c| Txid::from_byte_array(c.txid()))
+			.collect();
 		txids.sort();
 		txids.dedup();
+		if txids.is_empty() {
+			return Ok(vec![]);
+		}
 		let statuses = self.finality.statuses(&txids).await.map_err(|e| WalletError::Finality(e.to_string()))?;
-		let candidates: Vec<WalletCoin> = coins.into_iter().filter(|c| {
-			c.in_chain && c.spent_by.is_none() && statuses.get(&Txid::from_byte_array(c.txid)).is_some_and(|s| {
+		let candidates: Vec<C> = coins.into_iter().filter(|c| {
+			c.in_chain() && c.unspent() && statuses.get(&Txid::from_byte_array(c.txid())).is_some_and(|s| {
 				match self.config.spend_from {
 					SpendFrom::Final => s.is_final(),
 					SpendFrom::Confirmed => s.in_chain(),
 				}
 			})
 		}).collect();
-		self.filter_supervised_coins(candidates).await
+		self.filter_supervised_any(candidates).await
 	}
 
 	/// Whether the coin `c` is spendable now under the configuration.
@@ -395,16 +434,56 @@ impl Wallet {
 
 	/// How many of the wallet's coins of `asset` it can spend now.
 	pub async fn spendable_count(&self, asset: AssetId) -> Result<usize, WalletError> {
-		Ok(self.spendable_of(self.store.wallet_coins(Some(&asset.into_inner().to_byte_array())).await?).await?.len())
+		Ok(self.spendable_of_any(self.store.wallet_balance_coins(Some(&[asset.into_inner().to_byte_array()])).await?).await?.len())
 	}
 
 	/// What the wallet can spend now, per asset.
 	pub async fn balance(&self) -> Result<BTreeMap<AssetId, u64>, WalletError> {
 		let mut b = BTreeMap::new();
-		for c in self.spendable_of(self.store.wallet_coins(None).await?).await? {
-			*b.entry(AssetId::from_byte_array(c.asset)).or_insert(0) += c.value;
+		for c in self.spendable_of_any(self.store.wallet_balance_coins(None).await?).await? {
+			let e = b.entry(AssetId::from_byte_array(c.asset)).or_insert(0u64);
+			*e = e.saturating_add(c.value);
 		}
 		Ok(b)
+	}
+
+	/// What the wallet can spend now for `assets` alone, skipping unrelated
+	/// assets (such as single-atom sweep tokens) and avoiding `wallet_key` joins.
+	pub async fn balance_of(&self, assets: &[AssetId]) -> Result<BTreeMap<AssetId, u64>, WalletError> {
+		if assets.is_empty() {
+			return Ok(BTreeMap::new());
+		}
+		let mut raw: Vec<[u8; 32]> = assets.iter().map(|a| a.into_inner().to_byte_array()).collect();
+		raw.sort_unstable();
+		raw.dedup();
+		let mut b = BTreeMap::new();
+		for c in self.spendable_of_any(self.store.wallet_balance_coins(Some(&raw)).await?).await? {
+			let e = b.entry(AssetId::from_byte_array(c.asset)).or_insert(0u64);
+			*e = e.saturating_add(c.value);
+		}
+		Ok(b)
+	}
+
+	/// Fast single-snapshot coverage check: returns `Ok(true)` if, within one
+	/// SQL snapshot and one finality batch, the largest 16 unspent in-chain
+	/// coins of every asset in `needs` are spendable and cover its required
+	/// amount. Returns `Ok(false)` when a full [`Self::balance_of`] read is
+	/// required to know exact balances.
+	pub async fn spendable_covers_all(&self, needs: &BTreeMap<AssetId, u64>) -> Result<bool, WalletError> {
+		let raw: Vec<[u8; 32]> = needs.iter()
+			.filter(|(_, &v)| v > 0)
+			.map(|(a, _)| a.into_inner().to_byte_array())
+			.collect();
+		if raw.is_empty() {
+			return Ok(true);
+		}
+		let top = self.store.wallet_balance_coins_largest_many(&raw, 16).await?;
+		let mut sums: BTreeMap<AssetId, u64> = BTreeMap::new();
+		for c in self.spendable_of_any(top).await? {
+			let e = sums.entry(AssetId::from_byte_array(c.asset)).or_insert(0u64);
+			*e = e.saturating_add(c.value);
+		}
+		Ok(needs.iter().all(|(a, &want)| want == 0 || sums.get(a).copied().unwrap_or(0) >= want))
 	}
 
 	/// The operator's coins, per asset: every unspent coin whose transaction
@@ -414,12 +493,15 @@ impl Wallet {
 	/// of (D64) counts it from then.
 	pub async fn holdings(&self) -> Result<BTreeMap<AssetId, u64>, WalletError> {
 		let mut b = BTreeMap::new();
-		for c in self.store.wallet_coins(None).await? {
-			if c.in_chain && c.spent_by.is_none() {
-				*b.entry(AssetId::from_byte_array(c.asset)).or_insert(0) += c.value;
-			}
+		for (asset, total) in self.store.wallet_holdings().await? {
+			b.insert(AssetId::from_byte_array(asset), total);
 		}
 		Ok(b)
+	}
+
+	/// The operator's unspent in-chain coins of one `asset`, final or not.
+	pub async fn holdings_of(&self, asset: AssetId) -> Result<u64, WalletError> {
+		Ok(self.store.wallet_holdings_of(&asset.into_inner().to_byte_array()).await?)
 	}
 
 	/// The fee for `vsize` vbytes in `asset`'s own atoms, from the node's relay
@@ -489,6 +571,35 @@ impl Wallet {
 		Ok(coins.iter().filter(|c| !named.contains(&token_of(c).into_inner().to_byte_array())).count())
 	}
 
+	/// Like [`Self::issuing_coins`], stopping once at least `cap` eligible
+	/// issuing coins are confirmed so callers that only need a small ceiling do
+	/// not scan the entire wallet.
+	pub async fn issuing_coins_up_to(&self, exclude: Option<AssetId>, cap: usize) -> Result<usize, WalletError> {
+		if cap == 0 {
+			return Ok(0);
+		}
+		let connectors = self.store.connector_assets().await?;
+		let mut excluded: Vec<[u8; 32]> = connectors.into_iter().collect();
+		if let Some(x) = exclude {
+			excluded.push(x.into_inner().to_byte_array());
+		}
+		let limit = cap.saturating_mul(4).max(64).min(i64::MAX as usize) as i64;
+		let raw = self.store.wallet_unspent_candidates_limit(&excluded, limit).await?;
+		let raw_len = raw.len();
+		let coins = self.spendable_of(raw).await?;
+		let tokens: Vec<[u8; 32]> = coins.iter().map(|c| token_of(c).into_inner().to_byte_array()).collect();
+		let named = if tokens.is_empty() {
+			std::collections::HashSet::new()
+		} else {
+			self.store.tokens_naming_batches(&tokens).await?
+		};
+		let count = coins.iter().filter(|c| !named.contains(&token_of(c).into_inner().to_byte_array())).count();
+		if count >= cap || raw_len < limit as usize {
+			return Ok(count.min(cap));
+		}
+		Ok(self.issuing_coins(exclude).await?.min(cap))
+	}
+
 	/// Builds and signs a round transaction that creates `batches` batches.
 	/// The wallet chooses one of its spendable coins per batch, each of which
 	/// issues one explicit atom of a new asset, with a zero contract hash and
@@ -514,36 +625,68 @@ impl Wallet {
 				return Err(WalletError::Raced);
 			}
 		}
-		let tied = |c: &WalletCoin| ties.iter().any(|t| (t.txid, t.vout) == (c.txid, c.vout));
-		// A connector asset's atom is the watcher's, for its claims and
-		// reclaims: it never issues a token.
-		let connectors = self.store.connector_assets().await?;
-		// An asset the round mints is never paid from the wallet's coins: an
-		// issuer-operated asset's operator keeps none of it.
-		let excluded = |c: &WalletCoin| exclude.is_some_and(|x| x.into_inner().to_byte_array() == c.asset);
-		let candidates: Vec<WalletCoin> = self.store.wallet_coins(None).await?.into_iter()
-			.filter(|c| !connectors.contains(&c.asset) && !tied(c) && !excluded(c)).collect();
-		let mut coins = self.spendable_of(candidates).await?;
-		if coins.len() < batches {
-			return Err(WalletError::TooFewCoins { need: batches, have: coins.len() });
-		}
-		// A coin whose token already names a batch (the issuing coin of a
-		// round retired or lost, freed again) never issues again: its token
-		// would be that batch's. It can still pay the round as an ordinary
-		// input.
-		let named = self.store.tokens_naming_batches(&coins.iter().map(|c| token_of(c).into_inner().to_byte_array()).collect::<Vec<_>>())
-			.await?;
-		coins.retain(|c| !named.contains(&token_of(c).into_inner().to_byte_array()));
-		if coins.len() < batches {
-			return Err(WalletError::TooFewCoins { need: batches, have: coins.len() });
-		}
-		// The fee asset's coins first, the smallest first: an issuing coin's
-		// value goes on to pay the round like any other, and a large coin
-		// taken only to issue a token would leave the pool's bulk in the
-		// round's change, which no other round spends until it is final.
-		let fee = fee_asset.into_inner().to_byte_array();
-		coins.sort_by(|a, b| (b.asset == fee).cmp(&(a.asset == fee)).then(a.value.cmp(&b.value)).then(a.txid.cmp(&b.txid)).then(a.vout.cmp(&b.vout)));
-		let issuers: Vec<WalletCoin> = coins.into_iter().take(batches).collect();
+		let issuers: Vec<WalletCoin> = if batches == 0 {
+			vec![]
+		} else {
+			let tied = |c: &WalletCoin| ties.iter().any(|t| (t.txid, t.vout) == (c.txid, c.vout));
+			// A connector asset's atom is the watcher's, for its claims and
+			// reclaims: it never issues a token.
+			let connectors = self.store.connector_assets().await?;
+			// An asset the round mints is never paid from the wallet's coins: an
+			// issuer-operated asset's operator keeps none of it.
+			let excluded = |c: &WalletCoin| exclude.is_some_and(|x| x.into_inner().to_byte_array() == c.asset);
+			let fee = fee_asset.into_inner().to_byte_array();
+
+			// Fast path: pick the smallest `batches` spendable, unnamed coins of
+			// `fee_asset` directly via the `(asset, value, txid, vout)` index.
+			// Because Postgres `BYTEA` order matches `[u8; 32]::cmp`, any prefix
+			// yielding at least `batches` eligible `fee_asset` coins selects the
+			// exact same coins as sorting the entire wallet.
+			let mut fast_issuers = None;
+			if !connectors.contains(&fee) && !exclude.is_some_and(|x| x == fee_asset) {
+				let limit = batches.saturating_mul(8).saturating_add(ties.len()).max(64).min(i64::MAX as usize) as i64;
+				let candidates: Vec<WalletCoin> = self.store.wallet_coins_at_least(&fee, 0, limit).await?
+					.into_iter().filter(|c| !tied(c)).collect();
+				let mut coins = self.spendable_of(candidates).await?;
+				if coins.len() >= batches {
+					let tokens: Vec<[u8; 32]> = coins.iter().map(|c| token_of(c).into_inner().to_byte_array()).collect();
+					let named = self.store.tokens_naming_batches(&tokens).await?;
+					coins.retain(|c| !named.contains(&token_of(c).into_inner().to_byte_array()));
+					if coins.len() >= batches {
+						coins.sort_by(|a, b| a.value.cmp(&b.value).then(a.txid.cmp(&b.txid)).then(a.vout.cmp(&b.vout)));
+						fast_issuers = Some(coins.into_iter().take(batches).collect());
+					}
+				}
+			}
+
+			match fast_issuers {
+				Some(picked) => picked,
+				None => {
+					let candidates: Vec<WalletCoin> = self.store.wallet_coins(None).await?.into_iter()
+						.filter(|c| !connectors.contains(&c.asset) && !tied(c) && !excluded(c)).collect();
+					let mut coins = self.spendable_of(candidates).await?;
+					if coins.len() < batches {
+						return Err(WalletError::TooFewCoins { need: batches, have: coins.len() });
+					}
+					// A coin whose token already names a batch (the issuing coin of a
+					// round retired or lost, freed again) never issues again: its token
+					// would be that batch's. It can still pay the round as an ordinary
+					// input.
+					let named = self.store.tokens_naming_batches(&coins.iter().map(|c| token_of(c).into_inner().to_byte_array()).collect::<Vec<_>>())
+						.await?;
+					coins.retain(|c| !named.contains(&token_of(c).into_inner().to_byte_array()));
+					if coins.len() < batches {
+						return Err(WalletError::TooFewCoins { need: batches, have: coins.len() });
+					}
+					// The fee asset's coins first, the smallest first: an issuing coin's
+					// value goes on to pay the round like any other, and a large coin
+					// taken only to issue a token would leave the pool's bulk in the
+					// round's change, which no other round spends until it is final.
+					coins.sort_by(|a, b| (b.asset == fee).cmp(&(a.asset == fee)).then(a.value.cmp(&b.value)).then(a.txid.cmp(&b.txid)).then(a.vout.cmp(&b.vout)));
+					coins.into_iter().take(batches).collect()
+				},
+			}
+		};
 		let tokens: Vec<AssetId> = issuers.iter().map(token_of).collect();
 		let (outputs, made) = make(&tokens).map_err(WalletError::Round)?;
 		for t in &tokens {
@@ -598,14 +741,13 @@ impl Wallet {
 		need.entry(fee_asset).or_insert(0);
 
 		// The spendable coins of every asset involved, the issuers and the
-		// forced coins apart.
+		// forced coins apart, loaded lazily if the single-coin fast path does
+		// not satisfy `target`. `fast_picked` caches single-coin selections
+		// across fee-sizing iterations so selection stays consistent and avoids
+		// redundant queries when the target does not exceed the chosen coin.
 		let taken: Vec<([u8; 32], u32)> = issuers.iter().chain(forced).map(|c| (c.txid, c.vout)).collect();
 		let mut available: BTreeMap<AssetId, Vec<WalletCoin>> = BTreeMap::new();
-		for a in need.keys() {
-			let candidates: Vec<WalletCoin> = self.store.wallet_coins(Some(&a.into_inner().to_byte_array())).await?.into_iter()
-				.filter(|c| !taken.contains(&(c.txid, c.vout))).collect();
-			available.insert(*a, self.spendable_of(candidates).await?);
-		}
+		let mut fast_picked: BTreeMap<AssetId, WalletCoin> = BTreeMap::new();
 
 		// The share of each asset's pool its change is paid in: the pool as
 		// it stands before this transaction (every coin of the asset the
@@ -619,7 +761,7 @@ impl Wallet {
 				if shares.contains_key(&a) {
 					continue;
 				}
-				let unspent: u64 = self.store.wallet_coins(Some(&a.into_inner().to_byte_array())).await?.iter().map(|c| c.value).sum();
+				let unspent = self.store.wallet_unspent_sum(&a.into_inner().to_byte_array()).await?;
 				shares.insert(a, unspent / self.config.pool_coins as u64);
 			}
 		}
@@ -632,13 +774,42 @@ impl Wallet {
 		loop {
 			let mut chosen: Vec<WalletCoin> = issuers.iter().chain(forced).cloned().collect();
 			for (a, amount) in &need {
-				let want = amount + if *a == fee_asset { fee } else { 0 };
-				let sum: u64 = issuers.iter().chain(forced).filter(|c| AssetId::from_byte_array(c.asset) == *a).map(|c| c.value).sum();
+				let sum: u64 = issuers.iter().chain(forced).filter(|c| AssetId::from_byte_array(c.asset) == *a)
+					.fold(0u64, |acc, c| acc.saturating_add(c.value));
+				let Some(want) = amount.checked_add(if *a == fee_asset { fee } else { 0 }) else {
+					short = Some(WalletError::Insufficient { asset: *a, need: u64::MAX, have: sum });
+					break;
+				};
+				let target = want.saturating_sub(sum);
+				if target == 0 {
+					continue;
+				}
+				if !available.contains_key(a) {
+					if let Some(prev) = fast_picked.get(a) {
+						if prev.value >= target {
+							chosen.push(prev.clone());
+							continue;
+						}
+					}
+					let a_bytes = a.into_inner().to_byte_array();
+					let limit = 32usize.saturating_add(taken.len()).min(i64::MAX as usize) as i64;
+					let fast_candidates: Vec<WalletCoin> = self.store.wallet_coins_at_least(&a_bytes, target, limit).await?
+						.into_iter().filter(|c| !taken.contains(&(c.txid, c.vout))).collect();
+					let fast_valid = self.spendable_of(fast_candidates).await?;
+					if let Some(single) = fast_valid.into_iter().next() {
+						fast_picked.insert(*a, single.clone());
+						chosen.push(single);
+						continue;
+					}
+					let candidates: Vec<WalletCoin> = self.store.wallet_coins(Some(&a_bytes)).await?.into_iter()
+						.filter(|c| !taken.contains(&(c.txid, c.vout))).collect();
+					available.insert(*a, self.spendable_of(candidates).await?);
+				}
 				let coins = &available[a];
-				match select(coins, want.saturating_sub(sum)) {
+				match select(coins, target) {
 					Some(picked) => chosen.extend(picked.into_iter().map(|i| coins[i].clone())),
 					None => {
-						let have = sum + coins.iter().map(|c| c.value).sum::<u64>();
+						let have = sum.saturating_add(coins.iter().fold(0u64, |acc, c| acc.saturating_add(c.value)));
 						short = Some(WalletError::Insufficient { asset: *a, need: want, have });
 						break;
 					},
@@ -652,6 +823,7 @@ impl Wallet {
 					shares.clear();
 					min_pieces = 1;
 					change_scripts.clear();
+					fast_picked.clear();
 					fee = self.fee_for(fee_asset, 1).await?;
 					continue;
 				}
@@ -880,19 +1052,60 @@ impl Wallet {
 					pending.push(c);
 				}
 			}
-			let candidates: Vec<WalletCoin> = self.store.wallet_coins(Some(&a)).await?.into_iter()
-				.filter(|c| !pending.iter().any(|k| (k.txid, k.vout) == (c.txid, c.vout))).collect();
+			let pending_ops: Vec<([u8; 32], u32)> = pending.iter().map(|k| (k.txid, k.vout)).collect();
 			pending = self.filter_supervised_coins(pending).await?;
-			let mut finals = self.spendable_of(candidates).await?;
 			let order = |v: &mut Vec<WalletCoin>| v.sort_by(|a, b| a.value.cmp(&b.value).then(a.txid.cmp(&b.txid)).then(a.vout.cmp(&b.vout)));
 			order(&mut pending);
-			order(&mut finals);
 			let enough = fee.saturating_mul(4);
-			let coin = match pending.iter().find(|c| c.value >= enough).or_else(|| finals.iter().find(|c| c.value >= enough))
-				.or_else(|| pending.iter().chain(&finals).max_by_key(|c| c.value))
-			{
-				Some(c) => c.clone(),
-				None => continue,
+			let coin = if let Some(c) = pending.iter().find(|c| c.value >= enough) {
+				c.clone()
+			} else {
+				let in_pending = |c: &WalletCoin| pending_ops.contains(&(c.txid, c.vout));
+				let limit = 32usize.saturating_add(pending_ops.len()).min(i64::MAX as usize) as i64;
+				let fast_enough_raw = self.store.wallet_coins_at_least(&a, enough, limit).await?;
+				let fast_enough_len = fast_enough_raw.len();
+				let fast_enough: Vec<WalletCoin> = fast_enough_raw.into_iter().filter(|c| !in_pending(c)).collect();
+				let mut fast_enough = self.spendable_of(fast_enough).await?;
+				order(&mut fast_enough);
+				if let Some(c) = fast_enough.into_iter().next() {
+					c
+				} else if fast_enough_len < limit as usize {
+					let fast_largest_raw = self.store.wallet_coins_largest(&a, limit).await?;
+					let fast_largest_len = fast_largest_raw.len();
+					let fast_largest: Vec<WalletCoin> = fast_largest_raw.into_iter().filter(|c| !in_pending(c)).collect();
+					let mut fast_largest = self.spendable_of(fast_largest).await?;
+					order(&mut fast_largest);
+					// If finality advanced between the two queries and a coin >= enough
+					// appeared in `fast_largest`, fall back to full selection so the
+					// smallest sufficient coin rule is preserved.
+					let raced_sufficient = fast_largest.iter().any(|c| c.value >= enough);
+					let picked = if !raced_sufficient && (!fast_largest.is_empty() || fast_largest_len < limit as usize) {
+						pending.iter().chain(&fast_largest).max_by_key(|c| c.value).cloned()
+					} else {
+						let candidates: Vec<WalletCoin> = self.store.wallet_coins(Some(&a)).await?.into_iter()
+							.filter(|c| !in_pending(c)).collect();
+						let mut finals = self.spendable_of(candidates).await?;
+						order(&mut finals);
+						finals.iter().find(|c| c.value >= enough)
+							.or_else(|| pending.iter().chain(&finals).max_by_key(|c| c.value))
+							.cloned()
+					};
+					match picked {
+						Some(c) => c,
+						None => continue,
+					}
+				} else {
+					let candidates: Vec<WalletCoin> = self.store.wallet_coins(Some(&a)).await?.into_iter()
+						.filter(|c| !in_pending(c)).collect();
+					let mut finals = self.spendable_of(candidates).await?;
+					order(&mut finals);
+					match finals.iter().find(|c| c.value >= enough)
+						.or_else(|| pending.iter().chain(&finals).max_by_key(|c| c.value))
+					{
+						Some(c) => c.clone(),
+						None => continue,
+					}
+				}
 			};
 			let change = self.new_script(CHANGE).await?;
 			for _ in 0..5 {
