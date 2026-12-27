@@ -549,6 +549,16 @@ impl Store {
 		})).collect()
 	}
 
+	/// The subset of `round_ids` that have at least one `round_fill` row.
+	pub async fn rounds_with_fills(&self, round_ids: &[i64]) -> Result<HashSet<i64>, StoreError> {
+		if round_ids.is_empty() {
+			return Ok(HashSet::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query("SELECT DISTINCT round_id FROM round_fill WHERE round_id = ANY($1)", &[&round_ids]).await?;
+		Ok(rows.iter().map(|r| r.get(0)).collect())
+	}
+
 	/// Whether the round `round_id` is held, built and unbroadcast, until
 	/// every participation in it has handed over its forfeits: one that
 	/// fills on-chain orders, which pays their makers from the operator's

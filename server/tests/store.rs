@@ -975,6 +975,25 @@ async fn rounds_lost_actionable_and_nursery_present() {
 	// Empty skip list returns all lost rounds.
 	let all = s.rounds_lost_actionable(&[]).await.unwrap();
 	assert_eq!(all.len(), 3);
+
+	// rounds_with_fills returns only rounds that have at least one round_fill row.
+	assert!(s.rounds_with_fills(&[]).await.unwrap().is_empty());
+	assert!(s.rounds_with_fills(&ids).await.unwrap().is_empty());
+	let part_id = [0xeeu8; 32];
+	let unlock_hash = [0xefu8; 32];
+	let preimage = [0xf0u8; 32];
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 1, $4, 'issued', 338)",
+		&[&&part_id[..], &&unlock_hash[..], &&preimage[..], &ids[1]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO round_fill (round_id, k, participation_id, attempt) VALUES ($1, 0, $2, 1)",
+		&[&ids[1], &&part_id[..]],
+	).await.unwrap();
+	let fills = s.rounds_with_fills(&ids).await.unwrap();
+	assert_eq!(fills.len(), 1);
+	assert!(fills.contains(&ids[1]));
 }
 
 #[tokio::test]
