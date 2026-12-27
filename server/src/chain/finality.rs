@@ -250,6 +250,10 @@ pub struct FinalityService {
 	events: broadcast::Sender<ChainEvent>,
 	/// Packed `(explicit_epoch << 1) | anchor_ok` state word.
 	finality_state: std::sync::atomic::AtomicU64,
+	/// Monotonic generation incremented on every disconnected block (both
+	/// legacy and explicit-finality chains) so caches of confirmed chain state
+	/// invalidate cleanly on any rollback.
+	disconnect_gen: std::sync::atomic::AtomicU64,
 	/// Held exclusively for a whole pass and while a transaction is added to
 	/// the watch list, and shared while finality queries inspect the chain, so
 	/// a pass cannot interleave with a watch or split a snapshot across a
@@ -311,6 +315,7 @@ impl FinalityService {
 			store, source, config,
 			events: broadcast::channel(4096).0,
 			finality_state: std::sync::atomic::AtomicU64::new(1u64 << EPOCH_SHIFT),
+			disconnect_gen: std::sync::atomic::AtomicU64::new(0),
 			chain_lock: RwLock::new(ChainState::default()),
 			seen: Mutex::new(HashSet::new()),
 			progress: std::sync::Mutex::new(Progress::default()),
@@ -347,6 +352,21 @@ impl FinalityService {
 
 	pub fn source(&self) -> &Arc<dyn ChainSource> {
 		&self.source
+	}
+
+	/// Monotonic counter incremented whenever a stored block is disconnected
+	/// during a rollback.
+	pub fn disconnect_gen(&self) -> u64 {
+		self.disconnect_gen.load(std::sync::atomic::Ordering::Acquire)
+	}
+
+	/// Atomically reads the stored chain tip together with [`Self::disconnect_gen`]
+	/// under the shared chain lock so callers never observe a mid-disconnect
+	/// database tip alongside a pre- or post-disconnect generation.
+	pub async fn synced_tip_and_disconnect_gen(&self) -> Result<(Option<BlockHash>, u64), FinalityError> {
+		let _chain = self.chain_lock.read().await;
+		let tip = self.store.tip_block().await?.map(|b| BlockHash::from_byte_array(b.hash));
+		Ok((tip, self.disconnect_gen()))
 	}
 
 	/// Where the service stands now.
@@ -676,6 +696,7 @@ impl FinalityService {
 			chain.verified_legacy = None;
 			self.invalidate_explicit_locked(chain, true);
 			let held = self.store.disconnect_block(&top.hash).await?;
+			self.disconnect_gen.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
 			let watched = held.into_iter().map(|(t, k)| (Txid::from_byte_array(t), k)).collect::<Vec<_>>();
 			log::info!("disconnected block {} at height {}; it held {} watched transaction(s)",
 				BlockHash::from_byte_array(top.hash), top.height, watched.len());

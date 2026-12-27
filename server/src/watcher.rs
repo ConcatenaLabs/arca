@@ -157,7 +157,7 @@ use arca_covenant::{
 };
 use sequentia_ext::AssetAmount;
 
-use crate::chain::FinalityService;
+use crate::chain::{ChainError, FinalityService};
 use crate::coins;
 use crate::fees;
 use crate::nursery::Nursery;
@@ -457,8 +457,52 @@ pub struct Watcher {
 	/// active/transiently-failing expiries promptly and fairly without coupling
 	/// to [`Self::reclaims`] or accumulating permanently failing ancient batches.
 	expiry_retries: Mutex<ExpiryRetryQueue>,
+	/// Sightings already proven confirmed and spent in a confirmed block at or
+	/// below the synced tip under `disconnect_gen`. Cleared automatically on
+	/// any rollback (`FinalityService::disconnect_gen()` change) and pruned to
+	/// currently-open sightings so memory stays bounded.
+	dead_sightings: std::sync::Mutex<DeadSightings>,
 	/// The batches the last whole pass read ([`Watcher::last_read`]).
 	last_read: std::sync::Mutex<Vec<(i64, u32)>>,
+}
+
+/// Maximum time a confirmed-spent stale-exit sighting stays cached before it is
+/// re-verified against the node, bounding any theoretical tip-ABA window far
+/// below the exit/landing delay.
+const DEAD_SIGHTING_TTL: Duration = Duration::from_secs(300);
+
+/// Chunk size for batched `gettxout` checks in [`Watcher::answer_stale_exits`],
+/// isolating any per-chunk RPC failure so earlier chunks still get answered.
+const SIGHTING_BATCH: usize = 64;
+
+#[derive(Default)]
+struct DeadSightings {
+	gen: u64,
+	spent: HashMap<([u8; 32], u32), Instant>,
+}
+
+impl DeadSightings {
+	fn filter<T>(&mut self, gen: u64, now: Instant, sightings: Vec<T>, key: impl Fn(&T) -> ([u8; 32], u32)) -> Vec<T> {
+		if self.gen != gen {
+			self.gen = gen;
+			self.spent.clear();
+			return sightings;
+		}
+		self.spent.retain(|_, &mut cached_at| now.saturating_duration_since(cached_at) < DEAD_SIGHTING_TTL);
+		if self.spent.len() > sightings.len() {
+			let live: HashSet<([u8; 32], u32)> = sightings.iter().map(&key).collect();
+			self.spent.retain(|k, _| live.contains(k));
+		}
+		sightings.into_iter().filter(|item| !self.spent.contains_key(&key(item))).collect()
+	}
+
+	fn insert_for_gen(&mut self, gen: u64, now: Instant, keys: impl IntoIterator<Item = ([u8; 32], u32)>) {
+		if self.gen == gen {
+			for k in keys {
+				self.spent.insert(k, now);
+			}
+		}
+	}
 }
 
 /// Where the whole pass's reads of the batches stand: the log of what touched
@@ -521,6 +565,7 @@ impl Watcher {
 			acted: std::sync::atomic::AtomicU64::new(0),
 			reads: Mutex::new(PassReads::default()),
 			expiry_retries: Mutex::new(ExpiryRetryQueue::default()),
+			dead_sightings: std::sync::Mutex::new(DeadSightings::default()),
 			last_read: std::sync::Mutex::new(vec![]),
 		})
 	}
@@ -1340,17 +1385,142 @@ impl Watcher {
 	/// Answers every coin given up whose leaf, or whose checkpoint, is on
 	/// the chain unspent.
 	async fn answer_stale_exits(&self) -> Result<(), WatcherError> {
-		for (kind, leaf_id, txid, vout) in self.store.spent_coin_sightings().await? {
-			let op = OutPoint::new(txid_of(&txid), vout);
-			if self.spending(&op).await? || self.unspent(op).await?.is_none() {
-				continue;
-			}
-			let r = match kind {
-				ScriptKind::Leaf => Box::pin(self.answer_leaf(&leaf_id, op)).await,
-				ScriptKind::Checkpoint => Box::pin(self.publish_reassignment(&leaf_id)).await,
-				ScriptKind::Board | ScriptKind::Connector => Ok(()),
+		let tip_snapshot = match self.finality.synced_tip_and_disconnect_gen().await {
+			Ok(pair) => Some(pair),
+			Err(e) => {
+				log::warn!("watcher: skipping dead-sighting cache (tip snapshot failed: {})", e);
+				None
+			},
+		};
+		let sightings = self.store.spent_coin_sightings().await?;
+		if sightings.is_empty() {
+			return Ok(());
+		}
+		let now = Instant::now();
+		// Re-read disconnect_gen right before cache lookup so any rollback
+		// occurring while querying the store clears the cache on this pass.
+		// When tip_snapshot failed, bypass the cache entirely so a DB tip read
+		// error can never skip stale-exit detection.
+		let gen_now = self.finality.disconnect_gen();
+		let candidates = if tip_snapshot.is_some() {
+			let mut cache = self.dead_sightings.lock().unwrap_or_else(|e| e.into_inner());
+			cache.filter(gen_now, now, sightings, |(_, _, txid, vout)| (*txid, *vout))
+		} else {
+			sightings
+		};
+		if candidates.is_empty() {
+			return Ok(());
+		}
+		let mut maybe_dead: Vec<([u8; 32], u32)> = Vec::new();
+		for chunk in candidates.chunks(SIGHTING_BATCH) {
+			let ops: Vec<OutPoint> = chunk.iter()
+				.map(|(_, _, txid, vout)| OutPoint::new(txid_of(txid), *vout))
+				.collect();
+			let batch_res = self.finality.call(move |c| c.unspent_batch(&ops, true)).await;
+			let statuses: Vec<Result<Option<u64>, WatcherError>> = match batch_res {
+				Ok(v) if v.len() == chunk.len() => v.into_iter().map(Ok).collect(),
+				Ok(v) => {
+					log::warn!(
+						"watcher: unspent_batch returned {} entries for {} outpoints; falling back to per-item checks",
+						v.len(), chunk.len(),
+					);
+					let mut per_item = Vec::with_capacity(chunk.len());
+					for (_, _, txid, vout) in chunk {
+						per_item.push(self.unspent(OutPoint::new(txid_of(txid), *vout)).await);
+					}
+					per_item
+				},
+				Err(e) => {
+					log::warn!("watcher: unspent_batch failed ({}); falling back to per-item checks", e);
+					let mut per_item = Vec::with_capacity(chunk.len());
+					for (_, _, txid, vout) in chunk {
+						per_item.push(self.unspent(OutPoint::new(txid_of(txid), *vout)).await);
+					}
+					per_item
+				},
 			};
-			Self::item(&format!("the {:?} of coin {} at {}", kind, hex(&leaf_id), op), r)?;
+			for ((kind, leaf_id, txid, vout), status) in chunk.iter().zip(statuses) {
+				let op = OutPoint::new(txid_of(txid), *vout);
+				let label = format!("the {:?} of coin {} at {}", kind, hex(leaf_id), op);
+				let unspent = match status {
+					Ok(u) => u,
+					Err(e) => {
+						Self::item::<()>(&label, Err(e))?;
+						continue;
+					},
+				};
+				if unspent.is_none() {
+					maybe_dead.push((*txid, *vout));
+					continue;
+				}
+				if self.spending(&op).await? {
+					continue;
+				}
+				let r = match kind {
+					ScriptKind::Leaf => Box::pin(self.answer_leaf(leaf_id, op)).await,
+					ScriptKind::Checkpoint => Box::pin(self.publish_reassignment(leaf_id)).await,
+					ScriptKind::Board | ScriptKind::Connector => Ok(()),
+				};
+				Self::item(&label, r)?;
+			}
+		}
+		if !maybe_dead.is_empty() {
+			if let Some((Some(tip_hash), gen0)) = tip_snapshot {
+				if gen_now == gen0 && self.finality.disconnect_gen() == gen0 {
+					let dead_res = self.finality.call(move |c| -> Result<Vec<([u8; 32], u32)>, ChainError> {
+						if c.tip()? != tip_hash {
+							return Ok(vec![]);
+						}
+						let check_ops: Vec<OutPoint> = maybe_dead.iter()
+							.map(|(txid, vout)| OutPoint::new(txid_of(txid), *vout))
+							.collect();
+						let chain_unspent = c.unspent_batch(&check_ops, false)?;
+						if chain_unspent.len() != maybe_dead.len() {
+							return Err(ChainError::Answer(format!(
+								"unspent_batch returned {} entries for {} outpoints",
+								chain_unspent.len(), maybe_dead.len(),
+							)));
+						}
+						let spent_on_chain: Vec<([u8; 32], u32)> = maybe_dead.into_iter()
+							.zip(chain_unspent)
+							.filter_map(|(k, u)| u.is_none().then_some(k))
+							.collect();
+						if spent_on_chain.is_empty() {
+							return Ok(vec![]);
+						}
+						let mut unique_txids: Vec<Txid> = Vec::new();
+						let mut seen_txids: HashSet<[u8; 32]> = HashSet::new();
+						for (txid, _) in &spent_on_chain {
+							if seen_txids.insert(*txid) {
+								unique_txids.push(txid_of(txid));
+							}
+						}
+						let confirmed_flags = c.confirmed_txs(&unique_txids)?;
+						if confirmed_flags.len() != unique_txids.len() {
+							return Err(ChainError::Answer(format!(
+								"confirmed_txs returned {} entries for {} transactions",
+								confirmed_flags.len(), unique_txids.len(),
+							)));
+						}
+						let confirmed_set: HashSet<[u8; 32]> = unique_txids.into_iter()
+							.zip(confirmed_flags)
+							.filter_map(|(t, ok)| ok.then_some(t.to_byte_array()))
+							.collect();
+						if c.tip()? != tip_hash {
+							return Ok(vec![]);
+						}
+						Ok(spent_on_chain.into_iter().filter(|(txid, _)| confirmed_set.contains(txid)).collect())
+					}).await;
+					match dead_res {
+						Ok(dead) if !dead.is_empty() && self.finality.disconnect_gen() == gen0 => {
+							let mut cache = self.dead_sightings.lock().unwrap_or_else(|e| e.into_inner());
+							cache.insert_for_gen(gen0, Instant::now(), dead);
+						},
+						Ok(_) => {},
+						Err(e) => log::debug!("watcher: skipping dead-sighting cache update: {}", e),
+					}
+				}
+			}
 		}
 		Ok(())
 	}
@@ -4037,5 +4207,33 @@ mod tests {
 		q.apply(&sel, &[((20, 0), false, true)], 3);
 		assert_eq!(q.counts.get(&(20, 0)), None);
 		assert!(q.select(None).is_empty());
+	}
+
+	#[test]
+	fn dead_sightings_caches_per_gen_expires_ttl_prunes_and_clears_on_rollback() {
+		let mut cache = super::DeadSightings::default();
+		let a = ([0x11u8; 32], 0u32);
+		let b = ([0x22u8; 32], 1u32);
+		let c = ([0x33u8; 32], 2u32);
+		let t0 = std::time::Instant::now();
+
+		// First pass at gen 0 returns all sightings.
+		assert_eq!(cache.filter(0, t0, vec![a, b], |x| *x), vec![a, b]);
+		cache.insert_for_gen(0, t0, [a]);
+		// Second pass within TTL at gen 0 skips `a`, keeps `b` and new `c`.
+		assert_eq!(cache.filter(0, t0 + std::time::Duration::from_secs(60), vec![a, b, c], |x| *x), vec![b, c]);
+		// Once TTL expires, `a` is re-verified even without a rollback.
+		let after_ttl = t0 + super::DEAD_SIGHTING_TTL + std::time::Duration::from_secs(1);
+		assert_eq!(cache.filter(0, after_ttl, vec![a, b], |x| *x), vec![a, b]);
+		cache.insert_for_gen(0, after_ttl, [a]);
+		// Rollback clears cache immediately and ignores stale inserts from older gen.
+		assert_eq!(cache.filter(1, after_ttl, vec![a, b], |x| *x), vec![a, b]);
+		cache.insert_for_gen(0, after_ttl, [a]);
+		assert_eq!(cache.filter(1, after_ttl, vec![a, b], |x| *x), vec![a, b]);
+		// Valid insert for gen 1 is retained, and pruned when sightings shrink.
+		cache.insert_for_gen(1, after_ttl, [a, b]);
+		assert_eq!(cache.filter(1, after_ttl, vec![b], |x| *x), vec![]);
+		assert_eq!(cache.spent.len(), 1);
+		assert!(cache.spent.contains_key(&b));
 	}
 }
