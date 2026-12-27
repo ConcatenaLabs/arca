@@ -1338,9 +1338,9 @@ impl FinalityService {
 			}
 		}
 		if !to_fetch.is_empty() {
-			let highest = match self.config.certification {
-				Certification::NotOnThisChain => None,
-				Certification::Required => self.store.highest_certified().await?,
+			let mut highest: Option<Option<u64>> = match self.config.certification {
+				Certification::NotOnThisChain => Some(None),
+				Certification::Required => None,
 			};
 			let mut tip_proof = None;
 			if to_fetch.len() > 1
@@ -1356,8 +1356,9 @@ impl FinalityService {
 					if steady_checked_epoch.is_some() {
 						return Ok(None);
 					}
+					let highest_val = self.highest_certified_lazy(&mut highest).await?;
 					to_fetch.retain(|b| {
-						if highest.is_some_and(|h| b.height <= h) {
+						if highest_val.is_some_and(|h| b.height <= h) {
 							true
 						} else {
 							checked.insert(
@@ -1404,7 +1405,7 @@ impl FinalityService {
 						format!("header_finalities omitted block {}", BlockHash::from_byte_array(block.hash)),
 					))?
 				};
-				let f = self.block_status_from_proof(block, proof, &tip, highest, &mut activation, anchor_ok_start).await?;
+				let f = self.block_status_from_proof(block, proof, &tip, &mut highest, &mut activation, anchor_ok_start).await?;
 				checked.insert(block.hash, f);
 			}
 		}
@@ -1482,17 +1483,29 @@ impl FinalityService {
 		}
 	}
 
+	async fn highest_certified_lazy(&self, cache: &mut Option<Option<u64>>) -> Result<Option<u64>, FinalityError> {
+		if let Some(v) = *cache {
+			return Ok(v);
+		}
+		let v = match self.config.certification {
+			Certification::NotOnThisChain => None,
+			Certification::Required => self.store.highest_certified().await?,
+		};
+		*cache = Some(v);
+		Ok(v)
+	}
+
 	async fn block_status(&self, block: BlockRow, verified_legacy: Option<u64>) -> Result<Finality, FinalityError> {
 		let anchor_ok_start = self.anchor_ok();
 		let tip = self.store.tip_block().await?.ok_or_else(|| StoreError::Corrupt("a located block with no tip".into()))?;
 		let res = if self.covered_by_legacy_cert(&block, verified_legacy) {
 			self.legacy_certified_finality(&block, &tip, anchor_ok_start)
 		} else {
-			let highest = match self.config.certification {
-				Certification::NotOnThisChain => None,
-				Certification::Required => self.store.highest_certified().await?,
+			let mut highest = match self.config.certification {
+				Certification::NotOnThisChain => Some(None),
+				Certification::Required => None,
 			};
-			self.block_status_at(&block, &tip, highest, &mut None, anchor_ok_start).await?
+			self.block_status_at(&block, &tip, &mut highest, &mut None, anchor_ok_start).await?
 		};
 		if anchor_ok_start && !self.anchor_ok() {
 			if let Finality::Final { height, block, depth } = res {
@@ -1502,7 +1515,7 @@ impl FinalityService {
 		Ok(res)
 	}
 
-	async fn block_status_at(&self, block: &BlockRow, tip: &BlockRow, highest: Option<u64>,
+	async fn block_status_at(&self, block: &BlockRow, tip: &BlockRow, highest: &mut Option<Option<u64>>,
 		activation: &mut Option<bool>, anchor_ok: bool) -> Result<Finality, FinalityError>
 	{
 		let hash = BlockHash::from_byte_array(block.hash);
@@ -1511,21 +1524,26 @@ impl FinalityService {
 	}
 
 	async fn block_status_from_proof(&self, block: &BlockRow, proof: HeaderFinality, tip: &BlockRow,
-		highest: Option<u64>, activation: &mut Option<bool>, anchor_ok: bool) -> Result<Finality, FinalityError>
+		highest: &mut Option<Option<u64>>, activation: &mut Option<bool>, anchor_ok: bool) -> Result<Finality, FinalityError>
 	{
 		let hash = BlockHash::from_byte_array(block.hash);
 		let certified = match proof {
 			HeaderFinality::Explicit { finalized, .. } => finalized,
 			HeaderFinality::Legacy(_) => match self.config.certification {
 				Certification::NotOnThisChain => true,
-				Certification::Required if highest.is_some_and(|h| h >= block.height) => true,
-				Certification::Required => match *activation {
-					Some(finalized) => finalized,
-					None => {
-						let finalized = self.activation_final(block.height, tip).await?;
-						*activation = Some(finalized);
-						finalized
-					},
+				Certification::Required => {
+					if self.highest_certified_lazy(highest).await?.is_some_and(|h| h >= block.height) {
+						true
+					} else {
+						match *activation {
+							Some(finalized) => finalized,
+							None => {
+								let finalized = self.activation_final(block.height, tip).await?;
+								*activation = Some(finalized);
+								finalized
+							},
+						}
+					}
 				},
 			},
 		};

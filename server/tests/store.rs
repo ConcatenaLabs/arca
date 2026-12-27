@@ -28,12 +28,12 @@ fn coin(n: u8, nonce: [u8; 32]) -> NewCoin {
 }
 
 /// The newest schema.
-const SCHEMA: i32 = 60;
+const SCHEMA: i32 = 61;
 
 /// What V17 and every migration after it add, taken away again, the latest
 /// first: with it, a test makes a database of an older schema from a new
 /// one, as a server before V17 left it.
-const UNDO_V17: &str = "DROP INDEX IF EXISTS board_not_credited, wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
+const UNDO_V17: &str = "DROP INDEX IF EXISTS block_by_certified_height, board_not_credited, wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
 	ALTER TABLE round DROP COLUMN held; ALTER TABLE lightning_send DROP COLUMN retry_seconds; ALTER TABLE lightning_receive DROP COLUMN early_preimage; DROP TABLE leaf_cursor_epoch; DROP TRIGGER leaf_served_on_leaf ON leaf; DROP TRIGGER leaf_served_on_binding ON leaf_mailbox;
 	DROP TRIGGER leaf_served_on_output ON transfer_output; DROP FUNCTION leaf_served_of_leaf(); DROP FUNCTION leaf_served_of_binding();
 	DROP FUNCTION leaf_served_of_output(); DROP TABLE leaf_served; DROP TABLE leaf_served_claim; DROP FUNCTION leaf_served_claim_done();
@@ -1204,4 +1204,200 @@ async fn transfer_forfeit_pass_prunes_batch_rooted_and_keeps_board_rooted_transf
 		"SELECT count(*) FROM pass_open WHERE pass = 'transfer_forfeit'", &[],
 	).await.unwrap().get(0);
 	assert_eq!(remaining, 1, "batch-rooted and mixed transfers must be pruned from pass_open");
+}
+
+#[tokio::test]
+async fn v61_block_certified_index_and_sighted_htlcs() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	// Verify V61 index on block (certified, height DESC) exists and is valid/ready.
+	let valid: bool = conn.query_one(
+		"SELECT i.indisvalid AND i.indisready
+		 FROM pg_index i
+		 JOIN pg_class c ON c.oid = i.indexrelid
+		 JOIN pg_namespace n ON n.oid = c.relnamespace
+		 WHERE n.nspname = 'public' AND c.relname = 'block_by_certified_height'",
+		&[],
+	).await.unwrap().get(0);
+	assert!(valid, "block_by_certified_height must be valid and ready");
+
+	// Seed legacy certified blocks followed by explicit-finality uncertified blocks
+	// and verify highest_certified / certified_at_or_above results and index plan.
+	assert_eq!(s.highest_certified().await.unwrap(), None);
+	let mut prev = [0u8; 32];
+	for h in 1u64..=30 {
+		let mut hash = [0u8; 32];
+		hash[0..8].copy_from_slice(&h.to_be_bytes());
+		let certified = h <= 10;
+		s.connect_block(&server::store::BlockRow {
+			hash, height: h, prev_hash: prev, anchor_height: h, anchor_hash: hash,
+			median_time: 1_800_000_000 + h, certified,
+		}, &server::store::Scan::default()).await.unwrap();
+		prev = hash;
+	}
+	assert_eq!(s.highest_certified().await.unwrap(), Some(10));
+	assert!(s.certified_at_or_above(10).await.unwrap());
+	assert!(!s.certified_at_or_above(11).await.unwrap());
+
+	conn.batch_execute("ANALYZE block; SET enable_seqscan = off;").await.unwrap();
+	for sql in [
+		"EXPLAIN SELECT height FROM block WHERE certified = true ORDER BY height DESC LIMIT 1",
+		"EXPLAIN SELECT EXISTS (SELECT 1 FROM block WHERE certified = true AND height >= 20)",
+	] {
+		let plan: String = conn.query(sql, &[]).await.unwrap()
+			.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>().join("\n");
+		assert!(plan.contains("block_by_certified_height"), "expected block_by_certified_height in plan:\n{plan}");
+	}
+
+	// Verify sends_paid_sighted excludes unsighted paid sends and those already
+	// spent by a final watcher transaction, while re-surfacing them on demotion.
+	let asset = [0x11u8; 32];
+	let spk_send = vec![0x51, 0x20, 0x01, 0x02];
+	let mut send_leaf = coin(91, s.issue_nonce().await.unwrap());
+	send_leaf.asset = asset;
+	send_leaf.value = 50_000;
+	send_leaf.script_pubkey = spk_send.clone();
+	send_leaf.scripts = vec![NewScript { script_pubkey: spk_send.clone(), kind: ScriptKind::Leaf }];
+	let send_leaf_id = send_leaf.leaf_id;
+	s.insert_coins(&[send_leaf]).await.unwrap();
+	let ph = [0x44u8; 32];
+	let pre = [0x45u8; 32];
+	s.record_send(&server::store::SendRow {
+		payment_hash: ph, asset, invoice: "ln1test".into(), amount: 50_000, fee: 0,
+		transfer_id: [0x46; 32], htlc_leaf_id: send_leaf_id,
+		state: server::store::SendState::Paying, preimage: None, reason: None, retry_seconds: None,
+	}).await.unwrap();
+	assert!(s.decide_send(&ph, Some(&pre), None).await.unwrap());
+	assert!(s.sends_paid_sighted().await.unwrap().is_empty(), "unsighted paid send must be skipped");
+
+	let sight_tx = [0x88u8; 32];
+	let mut scan = server::store::Scan::default();
+	scan.outputs.push(server::store::ScannedOutput {
+		txid: sight_tx, vout: 0, script_pubkey: spk_send.clone(), explicit: Some((asset, 50_000)),
+	});
+	s.record_mempool_scan(&scan).await.unwrap();
+	assert_eq!(s.sends_paid_sighted().await.unwrap().len(), 1, "sighted paid send must be returned");
+
+	let claim_tx = [0x89u8; 32];
+	s.insert_watcher_tx(&server::store::NewWatcherTx {
+		txid: claim_tx, tx: vec![1, 2, 3], fee: None, kind: "htlc_claim",
+		subject: send_leaf_id.to_vec(), detail: "test".into(),
+		inputs: vec![(sight_tx, 0)], round: None,
+	}).await.unwrap();
+	assert_eq!(s.sends_paid_sighted().await.unwrap().len(), 1, "pending watcher claim must still keep send visible");
+	s.nursery_set_state(&claim_tx, server::store::NurseryState::Final).await.unwrap();
+	assert!(s.sends_paid_sighted().await.unwrap().is_empty(), "final watcher claim must filter out paid send");
+
+	// A second unspent sighting for the same script still surfaces the send.
+	let sight_tx2 = [0x8au8; 32];
+	let mut scan2 = server::store::Scan::default();
+	scan2.outputs.push(server::store::ScannedOutput {
+		txid: sight_tx2, vout: 1, script_pubkey: spk_send.clone(), explicit: Some((asset, 50_000)),
+	});
+	s.record_mempool_scan(&scan2).await.unwrap();
+	assert_eq!(s.sends_paid_sighted().await.unwrap().len(), 1, "second unspent sighting must still surface send");
+	s.prune_mempool_sightings(&[sight_tx]).await.unwrap();
+	assert!(s.sends_paid_sighted().await.unwrap().is_empty());
+
+	// Demoting the final watcher claim re-surfaces the original sighting.
+	s.nursery_set_state(&claim_tx, server::store::NurseryState::Pending).await.unwrap();
+	assert_eq!(s.sends_paid_sighted().await.unwrap().len(), 1, "demoted watcher claim must re-surface paid send");
+
+	// Verify receives_unclaimed_sighted covers first-output selection, record
+	// presence, sighting filtering, and final/demoted refund watcher txs.
+	let spk_recv = vec![0x51, 0x20, 0x03, 0x04];
+	let mut recv_leaf = coin(92, s.issue_nonce().await.unwrap());
+	recv_leaf.asset = asset;
+	recv_leaf.value = 60_000;
+	recv_leaf.script_pubkey = spk_recv.clone();
+	recv_leaf.scripts = vec![NewScript { script_pubkey: spk_recv.clone(), kind: ScriptKind::Leaf }];
+	let recv_leaf_id = recv_leaf.leaf_id;
+	s.insert_coins(&[recv_leaf]).await.unwrap();
+	conn.execute("UPDATE leaf SET record = $2 WHERE leaf_id = $1", &[&&recv_leaf_id[..], &&vec![1u8, 2, 3][..]]).await.unwrap();
+
+	let part_id = [0x51u8; 32];
+	let r_ph = [0x52u8; 32];
+	let uhash = [0x53u8; 32];
+	let op_nonce1 = s.issue_nonce().await.unwrap();
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 'pending', 10)",
+		&[&&part_id[..], &&uhash[..], &&[0x59u8; 32][..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO participation_output (participation_id, idx, kind, asset, value, template, owner_key, owner_nonce, exit_delay_units, operator_nonce, leaf_id)
+		 VALUES ($1, 0, 'leaf', $2, 60000, 'htlc-1', $3, $4, 10, $5, $6)",
+		&[&&part_id[..], &&asset[..], &&[0x61u8; 32][..], &&[0x62u8; 32][..], &&op_nonce1[..], &&recv_leaf_id[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO lightning_receive (payment_hash, asset, amount, fee, invoice, expires_at, owner_key, owner_nonce, exit_delay_units, state, participation_id, timeout, htlc_expiry)
+		 VALUES ($1, $2, 60000, 0, 'ln1recv', 1800003600, $3, $4, 10, 'cancelled', $5, 1800000000, 1800003600)",
+		&[&&r_ph[..], &&asset[..], &&[0x61u8; 32][..], &&[0x62u8; 32][..], &&part_id[..]],
+	).await.unwrap();
+
+	// Also add a participation whose idx=0 output has NULL leaf_id and idx=1 has a
+	// distinct sighted leaf; LATERAL ORDER BY idx LIMIT 1 must NOT pick idx=1.
+	let spk_recv2 = vec![0x51, 0x20, 0x05, 0x06];
+	let mut recv_leaf2 = coin(93, s.issue_nonce().await.unwrap());
+	recv_leaf2.asset = asset;
+	recv_leaf2.value = 60_000;
+	recv_leaf2.script_pubkey = spk_recv2.clone();
+	recv_leaf2.scripts = vec![NewScript { script_pubkey: spk_recv2.clone(), kind: ScriptKind::Leaf }];
+	let recv_leaf2_id = recv_leaf2.leaf_id;
+	s.insert_coins(&[recv_leaf2]).await.unwrap();
+	conn.execute("UPDATE leaf SET record = $2 WHERE leaf_id = $1", &[&&recv_leaf2_id[..], &&vec![1u8, 2, 3][..]]).await.unwrap();
+
+	let part_null0 = [0x55u8; 32];
+	let r_ph2 = [0x56u8; 32];
+	let op_nonce2 = s.issue_nonce().await.unwrap();
+	let op_nonce3 = s.issue_nonce().await.unwrap();
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 'pending', 10)",
+		&[&&part_null0[..], &&[0x57u8; 32][..], &&[0x5au8; 32][..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO participation_output (participation_id, idx, kind, asset, value, template, owner_key, owner_nonce, exit_delay_units, operator_nonce, leaf_id)
+		 VALUES ($1, 0, 'leaf', $2, 60000, 'htlc-1', $3, $4, 10, $5, NULL),
+		        ($1, 1, 'leaf', $2, 60000, 'htlc-1', $6, $7, 10, $8, $9)",
+		&[&&part_null0[..], &&asset[..], &&[0x63u8; 32][..], &&[0x64u8; 32][..], &&op_nonce2[..], &&[0x65u8; 32][..], &&[0x66u8; 32][..], &&op_nonce3[..], &&recv_leaf2_id[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO lightning_receive (payment_hash, asset, amount, fee, invoice, expires_at, owner_key, owner_nonce, exit_delay_units, state, participation_id, timeout, htlc_expiry)
+		 VALUES ($1, $2, 60000, 0, 'ln1recv2', 1800003600, $3, $4, 10, 'accepted', $5, 1800000000, 1800003600)",
+		&[&&r_ph2[..], &&asset[..], &&[0x63u8; 32][..], &&[0x64u8; 32][..], &&part_null0[..]],
+	).await.unwrap();
+
+	assert!(s.receives_unclaimed_sighted().await.unwrap().is_empty(), "unsighted receive must be skipped");
+
+	let recv_sight_tx = [0x8bu8; 32];
+	let mut recv_scan = server::store::Scan::default();
+	recv_scan.outputs.push(server::store::ScannedOutput {
+		txid: recv_sight_tx, vout: 0, script_pubkey: spk_recv.clone(), explicit: Some((asset, 60_000)),
+	});
+	recv_scan.outputs.push(server::store::ScannedOutput {
+		txid: recv_sight_tx, vout: 1, script_pubkey: spk_recv2.clone(), explicit: Some((asset, 60_000)),
+	});
+	s.record_mempool_scan(&recv_scan).await.unwrap();
+	assert_eq!(s.receives_unclaimed_sighted().await.unwrap(), vec![recv_leaf_id]);
+
+	// Empty record must be skipped.
+	conn.execute("UPDATE leaf SET record = $2 WHERE leaf_id = $1", &[&&recv_leaf_id[..], &&Vec::<u8>::new()[..]]).await.unwrap();
+	assert!(s.receives_unclaimed_sighted().await.unwrap().is_empty(), "empty record receive must be skipped");
+	conn.execute("UPDATE leaf SET record = $2 WHERE leaf_id = $1", &[&&recv_leaf_id[..], &&vec![1u8, 2, 3][..]]).await.unwrap();
+
+	// Final refund filters out the receive; demoting re-surfaces it.
+	let refund_tx = [0x8cu8; 32];
+	s.insert_watcher_tx(&server::store::NewWatcherTx {
+		txid: refund_tx, tx: vec![4, 5, 6], fee: None, kind: "htlc_refund",
+		subject: recv_leaf_id.to_vec(), detail: "test".into(),
+		inputs: vec![(recv_sight_tx, 0)], round: None,
+	}).await.unwrap();
+	s.nursery_set_state(&refund_tx, server::store::NurseryState::Final).await.unwrap();
+	assert!(s.receives_unclaimed_sighted().await.unwrap().is_empty(), "final watcher refund must filter out receive");
+	s.nursery_set_state(&refund_tx, server::store::NurseryState::Pending).await.unwrap();
+	assert_eq!(s.receives_unclaimed_sighted().await.unwrap(), vec![recv_leaf_id]);
 }
