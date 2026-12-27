@@ -28,12 +28,12 @@ fn coin(n: u8, nonce: [u8; 32]) -> NewCoin {
 }
 
 /// The newest schema.
-const SCHEMA: i32 = 58;
+const SCHEMA: i32 = 59;
 
 /// What V17 and every migration after it add, taken away again, the latest
 /// first: with it, a test makes a database of an older schema from a new
 /// one, as a server before V17 left it.
-const UNDO_V17: &str = "DROP INDEX IF EXISTS participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
+const UNDO_V17: &str = "DROP INDEX IF EXISTS wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
 	ALTER TABLE round DROP COLUMN held; ALTER TABLE lightning_send DROP COLUMN retry_seconds; ALTER TABLE lightning_receive DROP COLUMN early_preimage; DROP TABLE leaf_cursor_epoch; DROP TRIGGER leaf_served_on_leaf ON leaf; DROP TRIGGER leaf_served_on_binding ON leaf_mailbox;
 	DROP TRIGGER leaf_served_on_output ON transfer_output; DROP FUNCTION leaf_served_of_leaf(); DROP FUNCTION leaf_served_of_binding();
 	DROP FUNCTION leaf_served_of_output(); DROP TABLE leaf_served; DROP TABLE leaf_served_claim; DROP FUNCTION leaf_served_claim_done();
@@ -808,13 +808,15 @@ async fn wallet_scoped_queries_and_v59_index() {
 	s.add_wallet_key(0, 0, &spk_a).await.unwrap();
 	s.add_wallet_key(1, 7, &spk_b).await.unwrap();
 	let block_hash = [0x99u8; 32];
+	let prev_hash = [0x00u8; 32];
 	let anchor_hash = [0x88u8; 32];
 	let bh_ref: &[u8] = &block_hash;
+	let ph_ref: &[u8] = &prev_hash;
 	let ah_ref: &[u8] = &anchor_hash;
 	conn.execute(
 		"INSERT INTO block (hash, height, prev_hash, anchor_height, anchor_hash, median_time, certified)
-		 VALUES ($1, 1, NULL, 100, $2, 1700000000, true)",
-		&[&bh_ref, &ah_ref],
+		 VALUES ($1, 1, $2, 100, $3, 1700000000, true)",
+		&[&bh_ref, &ph_ref, &ah_ref],
 	).await.unwrap();
 
 	let asset_a = [0xaau8; 32];
