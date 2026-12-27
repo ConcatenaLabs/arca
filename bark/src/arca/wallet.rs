@@ -1180,6 +1180,21 @@ impl Wallet {
 		self.store.keep_chain_seen(&rows, below)
 	}
 
+	/// Refreshes the node's tip if needed and returns a stalled-tip warning
+	/// (or recovery notice) when the tip has stayed unchanged for at least
+	/// `warn_after`. Returns `None` when the node cannot be reached so RPC
+	/// outages are not misreported as a stalled chain tip.
+	pub fn check_tip_stall(
+		&self,
+		warn_after: std::time::Duration,
+		repeat_every: std::time::Duration,
+	) -> Option<super::chain::TipStallNotice> {
+		if self.chain.tip().is_err() {
+			return None;
+		}
+		self.chain.take_tip_stall_notice(warn_after, repeat_every)
+	}
+
 	/// Whether the wallet asks for `vtxo-2` leaves for itself: in a refresh,
 	/// for its change and in its receive requests ([`Wallet::leaf_template`]).
 	pub(crate) fn asks_vtxo2(&self) -> bool {

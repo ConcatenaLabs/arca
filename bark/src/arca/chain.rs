@@ -110,7 +110,7 @@
 //! answer of the view: it is never kept, and the read waits for the other
 //! scan to end and asks again, for two minutes at most.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -232,6 +232,217 @@ pub struct Tip {
 	pub median_time: u32,
 }
 
+/// How long the node's tip may remain unchanged before [`ChainSource::take_tip_stall_notice`]
+/// emits a stalled-tip warning.
+pub const TIP_STALL_WARN_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How often [`ChainSource::take_tip_stall_notice`] repeats a stalled-tip
+/// warning while the tip stays unchanged.
+pub const TIP_STALL_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// A stalled-tip warning or recovery notice produced by [`ChainSource::take_tip_stall_notice`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TipStallNotice {
+	Stalled {
+		height: Option<u64>,
+		hash: String,
+		stalled_for: std::time::Duration,
+	},
+	Recovered {
+		height: Option<u64>,
+		hash: String,
+		stalled_for: std::time::Duration,
+	},
+}
+
+fn fmt_stall_duration(d: std::time::Duration) -> String {
+	let secs = d.as_secs();
+	let hours = secs / 3600;
+	let mins = (secs % 3600) / 60;
+	let rem = secs % 60;
+	if hours > 0 {
+		format!("{}h {}m {}s", hours, mins, rem)
+	} else if mins > 0 {
+		format!("{}m {}s", mins, rem)
+	} else {
+		format!("{}s", rem)
+	}
+}
+
+impl std::fmt::Display for TipStallNotice {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		match self {
+			Self::Stalled { height, hash, stalled_for } => match height {
+				Some(h) => write!(
+					f,
+					"warning: node tip has not moved for {} (stuck at height {}, hash {})",
+					fmt_stall_duration(*stalled_for), h, hash,
+				),
+				None => write!(
+					f,
+					"warning: node tip has not moved for {} (stuck at hash {})",
+					fmt_stall_duration(*stalled_for), hash,
+				),
+			},
+			Self::Recovered { height, hash, stalled_for } => match height {
+				Some(h) => write!(
+					f,
+					"node tip changed again (height {}, hash {}, after {} stall)",
+					h, hash, fmt_stall_duration(*stalled_for),
+				),
+				None => write!(
+					f,
+					"node tip changed again (hash {}, after {} stall)",
+					hash, fmt_stall_duration(*stalled_for),
+				),
+			},
+		}
+	}
+}
+
+/// Bounds on the in-memory RPC and metadata caches held by [`ChainSource`],
+/// preventing unbounded memory growth during long watchtower uptime or when
+/// the node's tip stops advancing.
+///
+/// Pinned LOOK entries (`getblockchaininfo`, `getanchorstatus`, `getrawmempool`)
+/// are kept for view consistency and accounted separately from the ordinary
+/// cache budgets below.
+pub const VIEW_CACHE_MOST: usize = 4_096;
+pub const VIEW_CACHE_BYTES: usize = 16 * 1024 * 1024;
+pub const POOL_CACHE_MOST: usize = 4_096;
+pub const POOL_CACHE_BYTES: usize = 16 * 1024 * 1024;
+pub const NAMED_CACHE_MOST: usize = 4_096;
+pub const NAMED_CACHE_BYTES: usize = 32 * 1024 * 1024;
+pub const PREFETCHED_CACHE_MOST: usize = 256;
+pub const PREFETCHED_CACHE_BYTES: usize = 16 * 1024 * 1024;
+pub const GONE_CACHE_MOST: usize = 16_384;
+pub const SCANNED_CACHE_MOST: usize = 100_000;
+pub const SCANNED_OUTPUTS_MOST: usize = 250_000;
+pub const HEADERS_CACHE_MOST: usize = 100_000;
+pub const VERIFIED_TX_BLOCKS_MOST: usize = 4_096;
+pub const VERIFIED_TXIDS_MOST: usize = 250_000;
+pub const CERTIFIED_CACHE_MOST: usize = 100_000;
+
+fn json_approx_bytes(v: &Value) -> usize {
+	let mut total = 0usize;
+	let mut stack = vec![v];
+	while let Some(cur) = stack.pop() {
+		match cur {
+			Value::Null | Value::Bool(_) | Value::Number(_) => total = total.saturating_add(16),
+			Value::String(s) => total = total.saturating_add(s.len().saturating_add(24)),
+			Value::Array(a) => {
+				total = total.saturating_add(24);
+				for item in a {
+					stack.push(item);
+				}
+			},
+			Value::Object(o) => {
+				total = total.saturating_add(32);
+				for (k, val) in o {
+					total = total.saturating_add(k.len().saturating_add(24));
+					stack.push(val);
+				}
+			},
+		}
+	}
+	total
+}
+
+fn kept_approx_bytes(k: &str, a: &Kept) -> usize {
+	let v = match a {
+		Ok(val) => json_approx_bytes(val),
+		Err((_, msg)) => msg.len().saturating_add(32),
+	};
+	// Charge for both the map key and the eviction ring key.
+	k.len().saturating_mul(2).saturating_add(48).saturating_add(v)
+}
+
+fn value_entry_bytes(k: &str, v: &Value) -> usize {
+	k.len().saturating_mul(2).saturating_add(48).saturating_add(json_approx_bytes(v))
+}
+
+fn is_pinned_view_key(k: &str) -> bool {
+	k == "getblockchaininfo []" || k == "getanchorstatus []"
+}
+
+fn is_pinned_pool_key(k: &str) -> bool {
+	k == "getrawmempool []"
+}
+
+/// Generation-tagged FIFO eviction ring: replacing or removing a key
+/// invalidates prior queue entries so a re-inserted key is never prematurely
+/// evicted by a stale queue record. Tracks approximate bytes of stale queue
+/// entries so repeated replacement of large keys compacts promptly.
+#[derive(Debug)]
+struct FifoRing<K: Eq + std::hash::Hash + Clone> {
+	order: VecDeque<(u64, K, usize)>,
+	live: HashMap<K, (u64, usize)>,
+	stale_bytes: usize,
+	next_gen: u64,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> Default for FifoRing<K> {
+	fn default() -> Self {
+		Self { order: VecDeque::new(), live: HashMap::new(), stale_bytes: 0, next_gen: 0 }
+	}
+}
+
+const FIFO_STALE_BYTES_MAX: usize = 1024 * 1024;
+
+impl<K: Eq + std::hash::Hash + Clone> FifoRing<K> {
+	fn len(&self) -> usize {
+		self.live.len()
+	}
+
+	fn push_sized(&mut self, k: K, key_bytes: usize) {
+		self.next_gen = self.next_gen.wrapping_add(1);
+		let g = self.next_gen;
+		if let Some((_, old_bytes)) = self.live.remove(&k) {
+			self.stale_bytes = self.stale_bytes.saturating_add(old_bytes);
+		}
+		self.live.insert(k.clone(), (g, key_bytes));
+		self.order.push_back((g, k, key_bytes));
+		self.maybe_compact();
+	}
+
+	fn push(&mut self, k: K) {
+		self.push_sized(k, std::mem::size_of::<K>());
+	}
+
+	fn remove(&mut self, k: &K) {
+		if let Some((_, old_bytes)) = self.live.remove(k) {
+			self.stale_bytes = self.stale_bytes.saturating_add(old_bytes);
+		}
+		self.maybe_compact();
+	}
+
+	fn pop_oldest(&mut self) -> Option<K> {
+		while let Some((g, k, bytes)) = self.order.pop_front() {
+			if self.live.get(&k).is_some_and(|(cur, _)| *cur == g) {
+				self.live.remove(&k);
+				return Some(k);
+			}
+			self.stale_bytes = self.stale_bytes.saturating_sub(bytes);
+		}
+		self.stale_bytes = 0;
+		None
+	}
+
+	fn clear(&mut self) {
+		self.order.clear();
+		self.live.clear();
+		self.stale_bytes = 0;
+	}
+
+	fn maybe_compact(&mut self) {
+		if self.stale_bytes > FIFO_STALE_BYTES_MAX || self.order.len() > self.live.len().saturating_mul(2).saturating_add(64) {
+			let live = &self.live;
+			self.order.retain(|(g, k, _)| live.get(k).is_some_and(|(cur, _)| *cur == *g));
+			self.stale_bytes = 0;
+		}
+	}
+}
+
 /// The node, and the answers it gave in the view they were read in.
 #[derive(Debug, Clone)]
 pub struct ChainSource {
@@ -337,16 +548,21 @@ struct Memo {
 	shared: bool,
 	/// Answers fixed by the view.
 	view: HashMap<String, Kept>,
+	view_order: FifoRing<Arc<str>>,
+	view_bytes: usize,
 	/// Whether each transaction asked of [`ChainSource::gone`] can never
 	/// return, in this view and its mempool: a walk back through parents
 	/// off the chain reads each transaction once, however many coins rest on
 	/// it.
 	gone: HashMap<Txid, bool>,
+	gone_order: FifoRing<Txid>,
 	/// Answers fixed by the view's mempool as well (a mempool entry, an
 	/// output looked up with the mempool's spends, a transaction in no
 	/// block): dropped when the mempool changes, while what is fixed by the
 	/// tip and the anchors alone stays ([`pooled`]).
 	pool: HashMap<String, Kept>,
+	pool_order: FifoRing<Arc<str>>,
+	pool_bytes: usize,
 	/// Answers fixed by what they name, whatever the view: a transaction's
 	/// bytes by its id, a header's or a block's bytes by its hash, a script's
 	/// address. Only what the node found (and, for raw blocks and headers,
@@ -354,11 +570,15 @@ struct Memo {
 	/// commitment; for raw transactions, what decoded and verified against
 	/// its txid) is kept so.
 	named: HashMap<String, Value>,
+	named_order: FifoRing<Arc<str>>,
+	named_bytes: usize,
 	/// Unverified answers to hash-addressed reads (`getblock`, raw
 	/// `getblockheader`, raw `getrawtransaction`) prefetched in a batch
 	/// ([`ChainSource::read_ahead`]): consumed once on read and moved to
 	/// [`Memo::named`] only after decoding and hash verification succeed.
 	prefetched: HashMap<String, Value>,
+	prefetched_order: FifoRing<Arc<str>>,
+	prefetched_bytes: usize,
 	/// Answers the node may change while the view stands (its fee whitelist,
 	/// rates and relay floor): kept within one command, between gaps.
 	command: HashMap<String, Kept>,
@@ -391,16 +611,20 @@ struct Memo {
 	/// (by height, in [`ChainSource::finality`]), so a reorganisation of any
 	/// depth is seen as before; only the header's re-read is spared.
 	certified: std::collections::HashSet<BlockHash>,
+	certified_order: FifoRing<BlockHash>,
 	/// Each block header read for its times, by hash: its median time and
 	/// its parent's hash. Neither changes for a hash, whatever the active
 	/// chain is (whether the block is in it is read in each view, by its
 	/// transaction's confirmations), so each is read once.
 	headers: HashMap<BlockHash, (u32, Option<BlockHash>)>,
+	headers_order: FifoRing<BlockHash>,
 	/// Verified header and transaction IDs of blocks checked via
 	/// [`ChainSource::raw_block`] for transaction inclusion, keyed by block
 	/// hash. Immutable once verified, so repeated checks across views need
 	/// neither re-fetch the block nor keep its raw hex in [`Memo::named`].
 	verified_tx_blocks: HashMap<BlockHash, (BlockHeader, std::collections::HashSet<Txid>)>,
+	verified_tx_blocks_order: FifoRing<BlockHash>,
+	verified_txids_count: usize,
 	/// What each block read by a search of the chain pays and spends, by its
 	/// hash ([`BlockSeen`]). Neither changes for a hash, whatever the active
 	/// chain is; which blocks are in it is read in each view, from the hash
@@ -428,6 +652,8 @@ struct Memo {
 	/// scanned before is answered from here, and one for some new ones scans
 	/// only those.
 	scanned: HashMap<Script, Vec<(OutPoint, u64)>>,
+	scanned_order: FifoRing<Script>,
+	scanned_outputs_count: usize,
 	/// The block at whose tip each answer of [`Memo::scanned`] was read (the
 	/// scan's `bestblock`, or the tip it was carried to): only an answer read
 	/// at the view's own tip is carried to the next view.
@@ -447,6 +673,13 @@ struct Memo {
 	/// scripts' answers it carried into a later view ([`ChainSource::scans`]).
 	scans: u64,
 	carried_count: u64,
+	/// Tip-progress state kept across [`ChainSource::drop_view`] calls so a
+	/// stalled node still triggers warnings even if passes drop the view.
+	tip_observed_hash: Option<String>,
+	tip_observed_height: Option<u64>,
+	tip_observed_since: Option<web_time::Instant>,
+	tip_stall_warned_at: Option<web_time::Instant>,
+	tip_recovered: Option<(Option<u64>, String, std::time::Duration)>,
 	/// Tests only: the source is held still ([`ChainSource::held_still`]).
 	#[cfg(test)]
 	still: Option<Still>,
@@ -622,7 +855,292 @@ impl SeenRow {
 impl Memo {
 	// A conflict can arise or clear without a change of tip or anchor.
 	fn forget_proofs(&mut self) {
-		self.view.retain(|k, a| !(k.starts_with("getblockheader ") && matches!(a, Ok(v) if !v["posfinal"].is_null())));
+		let mut dropped = Vec::new();
+		for (k, a) in &self.view {
+			if k.starts_with("getblockheader ") && matches!(a, Ok(v) if !v["posfinal"].is_null()) {
+				dropped.push(k.clone());
+			}
+		}
+		for k in dropped {
+			self.remove_view(&k);
+		}
+	}
+
+	fn insert_view(&mut self, k: String, a: Kept) {
+		if is_pinned_view_key(&k) {
+			self.view.insert(k, a);
+			return;
+		}
+		let size = kept_approx_bytes(&k, &a);
+		if size > VIEW_CACHE_BYTES / 2 {
+			self.remove_view(&k);
+			return;
+		}
+		let key_len = k.len();
+		let ring_key: Arc<str> = Arc::from(k.as_str());
+		if let Some(old) = self.view.insert(k.clone(), a) {
+			self.view_bytes = self.view_bytes.saturating_sub(kept_approx_bytes(&k, &old));
+		}
+		self.view_bytes = self.view_bytes.saturating_add(size);
+		self.view_order.push_sized(ring_key, key_len);
+		while self.view_order.len() > VIEW_CACHE_MOST || self.view_bytes > VIEW_CACHE_BYTES {
+			let Some(oldest) = self.view_order.pop_oldest() else { break };
+			if let Some(removed) = self.view.remove(oldest.as_ref()) {
+				self.view_bytes = self.view_bytes.saturating_sub(kept_approx_bytes(&oldest, &removed));
+			}
+		}
+	}
+
+	fn remove_view(&mut self, k: &str) {
+		if let Some(removed) = self.view.remove(k) {
+			if !is_pinned_view_key(k) {
+				self.view_bytes = self.view_bytes.saturating_sub(kept_approx_bytes(k, &removed));
+				self.view_order.remove(&Arc::<str>::from(k));
+			}
+		}
+	}
+
+	fn clear_view(&mut self) {
+		self.view.clear();
+		self.view_order.clear();
+		self.view_bytes = 0;
+	}
+
+	fn insert_pool(&mut self, k: String, a: Kept) {
+		if is_pinned_pool_key(&k) {
+			self.pool.insert(k, a);
+			return;
+		}
+		let size = kept_approx_bytes(&k, &a);
+		if size > POOL_CACHE_BYTES / 2 {
+			self.remove_pool(&k);
+			return;
+		}
+		let key_len = k.len();
+		let ring_key: Arc<str> = Arc::from(k.as_str());
+		if let Some(old) = self.pool.insert(k.clone(), a) {
+			self.pool_bytes = self.pool_bytes.saturating_sub(kept_approx_bytes(&k, &old));
+		}
+		self.pool_bytes = self.pool_bytes.saturating_add(size);
+		self.pool_order.push_sized(ring_key, key_len);
+		while self.pool_order.len() > POOL_CACHE_MOST || self.pool_bytes > POOL_CACHE_BYTES {
+			let Some(oldest) = self.pool_order.pop_oldest() else { break };
+			if let Some(removed) = self.pool.remove(oldest.as_ref()) {
+				self.pool_bytes = self.pool_bytes.saturating_sub(kept_approx_bytes(&oldest, &removed));
+			}
+		}
+	}
+
+	fn remove_pool(&mut self, k: &str) {
+		if let Some(removed) = self.pool.remove(k) {
+			if !is_pinned_pool_key(k) {
+				self.pool_bytes = self.pool_bytes.saturating_sub(kept_approx_bytes(k, &removed));
+				self.pool_order.remove(&Arc::<str>::from(k));
+			}
+		}
+	}
+
+	fn clear_pool(&mut self) {
+		self.pool.clear();
+		self.pool_order.clear();
+		self.pool_bytes = 0;
+	}
+
+	fn insert_named(&mut self, k: String, v: Value) {
+		let size = value_entry_bytes(&k, &v);
+		if size > NAMED_CACHE_BYTES / 2 {
+			self.remove_named(&k);
+			return;
+		}
+		let key_len = k.len();
+		let ring_key: Arc<str> = Arc::from(k.as_str());
+		if let Some(old) = self.named.insert(k.clone(), v) {
+			self.named_bytes = self.named_bytes.saturating_sub(value_entry_bytes(&k, &old));
+		}
+		self.named_bytes = self.named_bytes.saturating_add(size);
+		self.named_order.push_sized(ring_key, key_len);
+		while self.named.len() > NAMED_CACHE_MOST || self.named_bytes > NAMED_CACHE_BYTES {
+			let Some(oldest) = self.named_order.pop_oldest() else { break };
+			if let Some(removed) = self.named.remove(oldest.as_ref()) {
+				self.named_bytes = self.named_bytes.saturating_sub(value_entry_bytes(&oldest, &removed));
+			}
+		}
+	}
+
+	fn remove_named(&mut self, k: &str) {
+		if let Some(removed) = self.named.remove(k) {
+			self.named_bytes = self.named_bytes.saturating_sub(value_entry_bytes(k, &removed));
+			self.named_order.remove(&Arc::<str>::from(k));
+		}
+	}
+
+	fn insert_prefetched(&mut self, k: String, v: Value) {
+		let size = value_entry_bytes(&k, &v);
+		if size > PREFETCHED_CACHE_BYTES / 2 {
+			self.take_prefetched(&k);
+			return;
+		}
+		let key_len = k.len();
+		let ring_key: Arc<str> = Arc::from(k.as_str());
+		if let Some(old) = self.prefetched.insert(k.clone(), v) {
+			self.prefetched_bytes = self.prefetched_bytes.saturating_sub(value_entry_bytes(&k, &old));
+		}
+		self.prefetched_bytes = self.prefetched_bytes.saturating_add(size);
+		self.prefetched_order.push_sized(ring_key, key_len);
+		while self.prefetched.len() > PREFETCHED_CACHE_MOST || self.prefetched_bytes > PREFETCHED_CACHE_BYTES {
+			let Some(oldest) = self.prefetched_order.pop_oldest() else { break };
+			if let Some(removed) = self.prefetched.remove(oldest.as_ref()) {
+				self.prefetched_bytes = self.prefetched_bytes.saturating_sub(value_entry_bytes(&oldest, &removed));
+			}
+		}
+	}
+
+	fn take_prefetched(&mut self, k: &str) -> Option<Value> {
+		let removed = self.prefetched.remove(k)?;
+		self.prefetched_bytes = self.prefetched_bytes.saturating_sub(value_entry_bytes(k, &removed));
+		self.prefetched_order.remove(&Arc::<str>::from(k));
+		Some(removed)
+	}
+
+	fn clear_prefetched(&mut self) {
+		self.prefetched.clear();
+		self.prefetched_order.clear();
+		self.prefetched_bytes = 0;
+	}
+
+	fn insert_gone(&mut self, id: Txid, g: bool) {
+		self.gone.insert(id, g);
+		self.gone_order.push(id);
+		while self.gone.len() > GONE_CACHE_MOST {
+			let Some(oldest) = self.gone_order.pop_oldest() else { break };
+			self.gone.remove(&oldest);
+		}
+	}
+
+	fn clear_gone(&mut self) {
+		self.gone.clear();
+		self.gone_order.clear();
+	}
+
+	fn insert_certified(&mut self, hash: BlockHash) {
+		if self.certified.insert(hash) {
+			self.certified_order.push(hash);
+			while self.certified.len() > CERTIFIED_CACHE_MOST {
+				let Some(oldest) = self.certified_order.pop_oldest() else { break };
+				self.certified.remove(&oldest);
+			}
+		}
+	}
+
+	fn insert_header(&mut self, hash: BlockHash, val: (u32, Option<BlockHash>)) {
+		self.headers.insert(hash, val);
+		self.headers_order.push(hash);
+		while self.headers.len() > HEADERS_CACHE_MOST {
+			let Some(oldest) = self.headers_order.pop_oldest() else { break };
+			self.headers.remove(&oldest);
+		}
+	}
+
+	fn insert_verified_tx_block(&mut self, hash: BlockHash, hdr: BlockHeader, txids: std::collections::HashSet<Txid>) {
+		let count = txids.len();
+		if count > VERIFIED_TXIDS_MOST {
+			if let Some((_, old)) = self.verified_tx_blocks.remove(&hash) {
+				self.verified_txids_count = self.verified_txids_count.saturating_sub(old.len());
+				self.verified_tx_blocks_order.remove(&hash);
+			}
+			return;
+		}
+		if let Some((_, old)) = self.verified_tx_blocks.insert(hash, (hdr, txids)) {
+			self.verified_txids_count = self.verified_txids_count.saturating_sub(old.len());
+		}
+		self.verified_txids_count = self.verified_txids_count.saturating_add(count);
+		self.verified_tx_blocks_order.push(hash);
+		while self.verified_tx_blocks.len() > VERIFIED_TX_BLOCKS_MOST || self.verified_txids_count > VERIFIED_TXIDS_MOST {
+			let Some(oldest) = self.verified_tx_blocks_order.pop_oldest() else { break };
+			if let Some((_, removed)) = self.verified_tx_blocks.remove(&oldest) {
+				self.verified_txids_count = self.verified_txids_count.saturating_sub(removed.len());
+			}
+		}
+	}
+
+	fn insert_scanned(&mut self, script: Script, found: Vec<(OutPoint, u64)>, tip: Option<BlockHash>) {
+		let count = found.len();
+		if count > SCANNED_OUTPUTS_MOST {
+			if let Some(old) = self.scanned.remove(&script) {
+				self.scanned_outputs_count = self.scanned_outputs_count.saturating_sub(old.len());
+				self.scanned_at.remove(&script);
+				self.scanned_order.remove(&script);
+			}
+			return;
+		}
+		if let Some(old) = self.scanned.insert(script.clone(), found) {
+			self.scanned_outputs_count = self.scanned_outputs_count.saturating_sub(old.len());
+		}
+		self.scanned_outputs_count = self.scanned_outputs_count.saturating_add(count);
+		match tip {
+			Some(t) => { self.scanned_at.insert(script.clone(), t); },
+			None => { self.scanned_at.remove(&script); },
+		}
+		self.scanned_order.push(script);
+		while self.scanned.len() > SCANNED_CACHE_MOST || self.scanned_outputs_count > SCANNED_OUTPUTS_MOST {
+			let Some(oldest) = self.scanned_order.pop_oldest() else { break };
+			if let Some(removed) = self.scanned.remove(&oldest) {
+				self.scanned_outputs_count = self.scanned_outputs_count.saturating_sub(removed.len());
+				self.scanned_at.remove(&oldest);
+			}
+		}
+	}
+
+	fn clear_scanned(&mut self) {
+		self.scanned.clear();
+		self.scanned_at.clear();
+		self.scanned_order.clear();
+		self.scanned_outputs_count = 0;
+	}
+
+	fn prune_seen_in_memory(&mut self) {
+		if self.seen.len() <= SEEN_MOST {
+			return;
+		}
+		let mut entries: Vec<(u64, BlockHash)> = self.seen.iter().map(|(h, b)| (b.height, *h)).collect();
+		let drop = self.seen.len() - SEEN_MOST * 9 / 10;
+		entries.select_nth_unstable(drop);
+		for (_, h) in &entries[..drop] {
+			self.seen.remove(h);
+		}
+		self.seen_max_height = self.seen.values().map(|b| b.height).max();
+		let seen = &self.seen;
+		self.unkept.retain(|h| seen.contains_key(h));
+	}
+
+	fn note_tip(&mut self, info: &Kept) {
+		let Ok(v) = info else { return };
+		let Some(hash) = v["bestblockhash"].as_str().filter(|s| !s.is_empty()) else { return };
+		let height = v["blocks"].as_u64();
+		let now = self.now();
+		match self.tip_observed_hash.as_deref() {
+			Some(prev) if prev == hash => {
+				if self.tip_observed_height.is_none() {
+					self.tip_observed_height = height;
+				}
+			},
+			Some(_) => {
+				if self.tip_stall_warned_at.is_some() {
+					let stalled_for = self.tip_observed_since.map_or(std::time::Duration::ZERO, |t| self.since(t));
+					self.tip_recovered = Some((height, hash.to_string(), stalled_for));
+				}
+				self.tip_observed_hash = Some(hash.to_string());
+				self.tip_observed_height = height;
+				self.tip_observed_since = Some(now);
+				self.tip_stall_warned_at = None;
+			},
+			None => {
+				self.tip_observed_hash = Some(hash.to_string());
+				self.tip_observed_height = height;
+				self.tip_observed_since = Some(now);
+				self.tip_stall_warned_at = None;
+			},
+		}
 	}
 }
 
@@ -1016,14 +1534,47 @@ impl ChainSource {
 		let mut m = self.memo.lock().expect("the chain memo");
 		m.key = None;
 		m.looked = None;
-		m.view.clear();
-		m.prefetched.clear();
-		m.pool.clear();
-		m.gone.clear();
-		m.scanned.clear();
-		m.scanned_at.clear();
+		m.clear_view();
+		m.clear_prefetched();
+		m.clear_pool();
+		m.clear_gone();
+		m.clear_scanned();
 		m.carried = None;
 		m.view_drops += 1;
+	}
+
+	/// Checks whether the node's chain tip has stopped advancing for at least
+	/// `warn_after` (repeating at most once every `repeat_every`), or has just
+	/// recovered after a prior stalled-tip warning.
+	pub fn take_tip_stall_notice(
+		&self,
+		warn_after: std::time::Duration,
+		repeat_every: std::time::Duration,
+	) -> Option<TipStallNotice> {
+		let mut guard = self.memo.lock().expect("the chain memo");
+		let m = &mut *guard;
+		let hash = m.tip_observed_hash.clone()?;
+		let since = m.tip_observed_since?;
+		let stalled_for = m.since(since);
+		if stalled_for >= warn_after {
+			// If the current tip has already stalled again, discard any older
+			// unconsumed recovery notice and report the active stall.
+			m.tip_recovered = None;
+			if m.tip_stall_warned_at.is_some_and(|last| m.since(last) < repeat_every) {
+				return None;
+			}
+			let notice = TipStallNotice::Stalled {
+				height: m.tip_observed_height,
+				hash,
+				stalled_for,
+			};
+			m.tip_stall_warned_at = Some(m.now());
+			return Some(notice);
+		}
+		if let Some((height, hash, prev_stalled)) = m.tip_recovered.take() {
+			return Some(TipStallNotice::Recovered { height, hash, stalled_for: prev_stalled });
+		}
+		None
 	}
 
 	/// The requests this source made of the node (a batch is one), and the
@@ -1138,29 +1689,29 @@ impl ChainSource {
 		};
 		mempool.sort();
 		let key = ViewKey { tip, anchors: anchors_word, mempool };
+		m.note_tip(&info);
 		match &m.key {
 			// The same tip and anchors, another mempool: only what the mempool
 			// fixes is read again. On a busy chain the mempool changes between
 			// nearly every two looks, and the headers and confirmed
 			// transactions a command reads stay as they were.
-			Some(k) if k.tip == key.tip && k.anchors == key.anchors => if k.mempool != key.mempool { m.pool.clear(); m.gone.clear() },
+			Some(k) if k.tip == key.tip && k.anchors == key.anchors => if k.mempool != key.mempool { m.clear_pool(); m.clear_gone() },
 			_ => {
 				let carried = Self::carried_of(m, &key);
-				m.view.clear();
-				m.prefetched.clear();
-				m.scanned.clear();
-				m.scanned_at.clear();
+				m.clear_view();
+				m.clear_prefetched();
+				m.clear_scanned();
 				m.carried = carried;
 				m.view_drops += 1;
-				m.pool.clear();
-				m.gone.clear();
+				m.clear_pool();
+				m.clear_gone();
 			},
 		}
 		m.forget_proofs();
 		m.key = Some(key);
-		m.view.insert(Self::read_key("getblockchaininfo", &[]), info);
-		m.view.insert(Self::read_key("getanchorstatus", &[]), anchors);
-		m.pool.insert(Self::read_key("getrawmempool", &[]), pool);
+		m.insert_view(Self::read_key("getblockchaininfo", &[]), info);
+		m.insert_view(Self::read_key("getanchorstatus", &[]), anchors);
+		m.insert_pool(Self::read_key("getrawmempool", &[]), pool);
 		m.looked = Some(m.now());
 		m.looked_this_command = true;
 		m.gaps = gaps;
@@ -1220,8 +1771,7 @@ impl ChainSource {
 		m.carried_count += kept.len() as u64;
 		for (s, found) in kept {
 			if !m.scanned.contains_key(&s) {
-				m.scanned_at.insert(s.clone(), tip.hash);
-				m.scanned.insert(s, found);
+				m.insert_scanned(s, found, Some(tip.hash));
 			}
 		}
 	}
@@ -1281,7 +1831,7 @@ impl ChainSource {
 					return Ok(v);
 				}
 				if verify_named {
-					if let Some(v) = m.prefetched.remove(&k) {
+					if let Some(v) = m.take_prefetched(&k) {
 						m.kept += 1;
 						return Ok(v);
 					}
@@ -1343,9 +1893,9 @@ impl ChainSource {
 	/// Keeps `a`, the answer to the read `k`, as `keep` says.
 	fn keep(m: &mut Memo, keep: &Keep, k: String, a: &Kept) {
 		match (keep, a) {
-			(Keep::Named, Ok(v)) => { m.named.insert(k, v.clone()); },
-			(Keep::Named | Keep::View, _) if pooled(&k, a) => { m.pool.insert(k, a.clone()); },
-			(Keep::Named | Keep::View, _) => { m.view.insert(k, a.clone()); },
+			(Keep::Named, Ok(v)) => { m.insert_named(k, v.clone()); },
+			(Keep::Named | Keep::View, _) if pooled(&k, a) => { m.insert_pool(k, a.clone()); },
+			(Keep::Named | Keep::View, _) => { m.insert_view(k, a.clone()); },
 			_ => { m.command.insert(k, a.clone()); },
 		}
 	}
@@ -1374,14 +1924,14 @@ impl ChainSource {
 		match verify(&val) {
 			Ok(parsed) => {
 				if !from_named {
-					self.memo.lock().expect("the chain memo").named.insert(k, val);
+					self.memo.lock().expect("the chain memo").insert_named(k, val);
 				}
 				Ok(parsed)
 			},
 			Err(e) => {
 				let mut m = self.memo.lock().expect("the chain memo");
-				m.named.remove(&k);
-				m.prefetched.clear();
+				m.remove_named(&k);
+				m.clear_prefetched();
 				Err(e)
 			},
 		}
@@ -1511,7 +2061,7 @@ impl ChainSource {
 			let k = Self::read_key(method, params);
 			if needs_hash_check(method, params) {
 				if let Ok(v) = a {
-					m.prefetched.insert(k, v);
+					m.insert_prefetched(k, v);
 					continue;
 				}
 			}
@@ -1564,10 +2114,10 @@ impl ChainSource {
 		serde_json::from_value(v).map_err(|e| {
 			let k = Self::read_key(method, params);
 			let mut m = self.memo.lock().expect("the chain memo");
-			m.view.remove(&k);
-			m.pool.remove(&k);
+			m.remove_view(&k);
+			m.remove_pool(&k);
 			m.command.remove(&k);
-			m.named.remove(&k);
+			m.remove_named(&k);
 			RpcError::Json(e.to_string())
 		})
 	}
@@ -1577,8 +2127,8 @@ impl ChainSource {
 	fn evict_view_call(&self, method: &str, params: &[Value]) {
 		let k = Self::read_key(method, params);
 		let mut m = self.memo.lock().expect("the chain memo");
-		m.view.remove(&k);
-		m.pool.remove(&k);
+		m.remove_view(&k);
+		m.remove_pool(&k);
 	}
 
 	/// Verbose `getblockheader` for `hash`, refusing any response whose `hash`
@@ -1640,13 +2190,14 @@ impl ChainSource {
 		{
 			let mut m = self.memo.lock().expect("the chain memo");
 			if !had_named {
-				m.named.remove(&block_key);
+				m.remove_named(&block_key);
 			}
-			m.verified_tx_blocks.insert(*hash, (hdr.clone(), txids));
+			m.insert_verified_tx_block(*hash, hdr.clone(), txids);
 			if !m.seen.contains_key(hash) {
 				m.seen.insert(*hash, seen_entry);
 				m.unkept.push(*hash);
 				m.seen_max_height = Some(m.seen_max_height.map_or(height, |cur| cur.max(height)));
+				m.prune_seen_in_memory();
 			}
 		}
 		if !included {
@@ -1943,7 +2494,7 @@ impl ChainSource {
 		let v = self.verbose_header(hash).map_err(node)?;
 		let proof = HeaderFinality::from_header(&v);
 		if proof == HeaderFinality::Legacy(Some(true)) {
-			self.memo.lock().expect("the chain memo").certified.insert(*hash);
+			self.memo.lock().expect("the chain memo").insert_certified(*hash);
 		}
 		Ok(proof)
 	}
@@ -2268,9 +2819,9 @@ impl ChainSource {
 	/// recovers cleanly once the node serves the right answer.
 	fn evict_height_lookup(&self, height: u64, hash: &BlockHash) {
 		let mut m = self.memo.lock().expect("the chain memo");
-		m.view.remove(&Self::read_key("getblockhash", &[json!(height)]));
-		m.view.remove(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
-		m.prefetched.clear();
+		m.remove_view(&Self::read_key("getblockhash", &[json!(height)]));
+		m.remove_view(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
+		m.clear_prefetched();
 	}
 
 	/// The active chain's block at `height`, if the chain is that long.
@@ -2366,7 +2917,7 @@ impl ChainSource {
 				)));
 			}
 		}
-		self.memo.lock().expect("the chain memo").headers.insert(*hash, (time, expected_parent));
+		self.memo.lock().expect("the chain memo").insert_header(*hash, (time, expected_parent));
 		Ok((time, expected_parent))
 	}
 
@@ -2402,10 +2953,18 @@ impl ChainSource {
 		let found = loop {
 			// The view as it stands now: a look that is due is made first, and
 			// drops what an earlier view scanned.
-			let (drops, missing, tip, carried) = {
+			let (drops, missing, tip, carried, pre_cached) = {
 				let mut m = self.memo.lock().expect("the chain memo");
 				self.look(&mut m).map_err(node)?;
-				let mut missing: Vec<Script> = scripts.iter().filter(|s| !m.scanned.contains_key(*s)).cloned().collect();
+				let mut pre_cached: HashMap<Script, Vec<(OutPoint, u64)>> = HashMap::new();
+				let mut missing: Vec<Script> = vec![];
+				for s in scripts {
+					if let Some(v) = m.scanned.get(s) {
+						pre_cached.entry(s.clone()).or_insert_with(|| v.clone());
+					} else {
+						missing.push(s.clone());
+					}
+				}
 				// What an earlier view scanned is carried first, where the
 				// blocks since leave it standing ([`Self::carry_scanned`]).
 				let carried = if missing.is_empty() { None } else { m.carried.take() };
@@ -2416,12 +2975,13 @@ impl ChainSource {
 				}
 				missing.sort();
 				missing.dedup();
-				(m.view_drops, missing, m.key.as_ref().and_then(|k| BlockHash::from_str(&k.tip).ok()), carried)
+				(m.view_drops, missing, m.key.as_ref().and_then(|k| BlockHash::from_str(&k.tip).ok()), carried, pre_cached)
 			};
 			if let Some(c) = carried {
 				self.carry_scanned(c, drops);
 				continue;
 			}
+			let mut fresh_by: HashMap<Script, Vec<(OutPoint, u64)>> = HashMap::new();
 			if !missing.is_empty() {
 				// The tip every part of the scan read the set at: an answer is
 				// carried to a later view only when it is the view's own.
@@ -2470,12 +3030,17 @@ impl ChainSource {
 				if m.view_drops != drops {
 					continue;
 				}
-				if let (Some(Some(best)), Some(tip)) = (at, tip) {
-					if best == tip {
-						m.scanned_at.extend(by.keys().map(|s| (s.clone(), tip)));
-					}
+				let best_tip = match (at, tip) {
+					(Some(Some(best)), Some(tip)) if best == tip => Some(tip),
+					_ => None,
+				};
+				// Retain results in the bounded cache, while keeping `fresh_by`
+				// so the current caller receives every requested script even if
+				// bounded eviction drops entries from `m.scanned`.
+				for (s, v) in &by {
+					m.insert_scanned(s.clone(), v.clone(), best_tip);
 				}
-				m.scanned.extend(by);
+				fresh_by = by;
 			}
 			let m = self.memo.lock().expect("the chain memo");
 			if m.view_drops != drops {
@@ -2485,7 +3050,9 @@ impl ChainSource {
 			let mut found = vec![];
 			for s in scripts {
 				if seen.insert(s) {
-					found.extend(m.scanned.get(s).cloned().unwrap_or_default());
+					if let Some(v) = fresh_by.get(s).or_else(|| pre_cached.get(s)).or_else(|| m.scanned.get(s)) {
+						found.extend(v.iter().cloned());
+					}
 				}
 			}
 			break found;
@@ -3251,7 +3818,7 @@ impl ChainSource {
 			};
 			if u64::from(block.header.height) != height {
 				self.evict_height_lookup(height, &hash);
-				self.memo.lock().expect("the chain memo").named.remove(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
+				self.memo.lock().expect("the chain memo").remove_named(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
 				return Err(Error::Node(format!(
 					"the node served block {} at height {} for height {}",
 					hash, block.header.height, height,
@@ -3263,7 +3830,7 @@ impl ChainSource {
 			// block it crossed. A search that finds what it looks for in it
 			// reads the block again.
 			let mut m = self.memo.lock().expect("the chain memo");
-			m.named.remove(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
+			m.remove_named(&Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]));
 			let prev_entry = m.seen.insert(hash, b);
 			if prev_entry.is_none() || prev_entry.as_ref().is_some_and(|old| old.height != height || old.prev == hash) {
 				m.unkept.push(hash);
@@ -3273,6 +3840,7 @@ impl ChainSource {
 			} else {
 				m.seen_max_height = Some(m.seen_max_height.map_or(height, |cur| cur.max(height)));
 			}
+			m.prune_seen_in_memory();
 		}
 		Ok(())
 	}
@@ -3299,6 +3867,8 @@ impl ChainSource {
 			self.read_ahead(hashes.iter().map(|(_, hash)| ("getblock".to_string(), vec![json!(hash.to_string()), json!(0)])).collect());
 			let short = hashes.len() as u64 != end - h + 1;
 			for (x, hash) in hashes {
+				let block_key = Self::read_key("getblock", &[json!(hash.to_string()), json!(0)]);
+				let had_named = self.memo.lock().expect("the chain memo").named.contains_key(&block_key);
 				let block = match self.raw_block(&hash) {
 					Ok(block) => block,
 					Err(e) => {
@@ -3306,6 +3876,9 @@ impl ChainSource {
 						return Err(node(e));
 					},
 				};
+				if !had_named {
+					self.memo.lock().expect("the chain memo").remove_named(&block_key);
+				}
 				if u64::from(block.header.height) != x {
 					self.evict_height_lookup(x, &hash);
 					return Err(Error::Node(format!(
@@ -3372,7 +3945,7 @@ impl ChainSource {
 		walk.cut = false;
 		let g = self.gone_found(tx, walk)?;
 		if g || !walk.cut {
-			self.memo.lock().expect("the chain memo").gone.insert(id, g);
+			self.memo.lock().expect("the chain memo").insert_gone(id, g);
 		}
 		walk.cut |= cut_before;
 		Ok(g)
@@ -8467,5 +9040,212 @@ mod test {
 		assert_eq!(c4.fork_height(hash1, None).unwrap(), None, "mismatched verbose hash yields None");
 		replies.lock().unwrap().hdr1_verbose = good_hdr1;
 		assert_eq!(c4.fork_height(hash1, None).unwrap(), Some((1, *hash1)), "fork_height recovers in same view after eviction");
+	}
+
+	#[test]
+	fn memo_caches_stay_bounded_on_stalled_tip_and_preserve_pinned_look_keys() {
+		use elements::hashes::Hash;
+		let c = ChainSource::new("http://127.0.0.1:1/", None, None, None).held_still();
+		{
+			let mut m = c.memo.lock().unwrap();
+			// Pinned LOOK entries must survive eviction even when view/pool overflow.
+			m.insert_view(
+				ChainSource::read_key("getblockchaininfo", &[]),
+				Ok(json!({"blocks": 265_499, "bestblockhash": "00".repeat(32)})),
+			);
+			m.insert_view(
+				ChainSource::read_key("getanchorstatus", &[]),
+				Ok(json!({"validateanchor": true, "anchorstatus": "ok"})),
+			);
+			m.insert_pool(ChainSource::read_key("getrawmempool", &[]), Ok(json!([])));
+
+			// Overfill Memo::view past VIEW_CACHE_MOST (2 pinned keys live outside ordinary cap).
+			for i in 0..(VIEW_CACHE_MOST + 128) {
+				m.insert_view(format!("gettxout [\"tx{}\",0,false]", i), Ok(json!({"value": i})));
+			}
+			assert!(m.view_order.len() <= VIEW_CACHE_MOST, "ordinary view entries must stay bounded: {}", m.view_order.len());
+			assert!(m.view_bytes <= VIEW_CACHE_BYTES, "view bytes must stay bounded: {}", m.view_bytes);
+			assert!(m.view.contains_key("getblockchaininfo []"), "getblockchaininfo must remain pinned");
+			assert!(m.view.contains_key("getanchorstatus []"), "getanchorstatus must remain pinned");
+
+			// Re-inserting an existing key refreshes its FIFO generation so it is not evicted prematurely.
+			let refreshed = "gettxout [\"refreshed\",0,false]".to_string();
+			m.insert_view(refreshed.clone(), Ok(json!({"value": 1})));
+			m.insert_view(refreshed.clone(), Ok(json!({"value": 2})));
+			for i in 0..(VIEW_CACHE_MOST - 1) {
+				m.insert_view(format!("gettxout [\"after{}\",0,false]", i), Ok(json!({"value": i})));
+			}
+			assert!(m.view.contains_key(&refreshed), "refreshed key must survive eviction of older entries");
+
+			// Oversized single entry (> half budget) is skipped without wiping existing entries.
+			let before_len = m.view.len();
+			let huge = "x".repeat(VIEW_CACHE_BYTES / 2 + 1024);
+			m.insert_view("scantxoutset [\"huge\"]".to_string(), Ok(json!(huge)));
+			assert!(!m.view.contains_key("scantxoutset [\"huge\"]"), "oversized single entry must not be cached");
+			assert_eq!(m.view.len(), before_len, "oversized entry must not evict existing view entries");
+
+			// forget_proofs reconciles view_bytes accurately against recomputed ordinary bytes.
+			let mut fresh = Memo::default();
+			fresh.insert_view("getblockchaininfo []".to_string(), Ok(json!({"blocks": 1})));
+			fresh.insert_view("gettxout [\"k1\",0,false]".to_string(), Ok(json!({"value": 1})));
+			let bytes_before = fresh.view_bytes;
+			fresh.insert_view("getblockheader [\"aa\",true]".to_string(), Ok(json!({"posfinal": true})));
+			assert!(fresh.view_bytes > bytes_before);
+			fresh.forget_proofs();
+			assert_eq!(fresh.view_bytes, bytes_before, "forget_proofs must reconcile view_bytes");
+			let recomputed: usize = fresh.view.iter()
+				.filter(|(k, _)| !is_pinned_view_key(k))
+				.map(|(k, a)| kept_approx_bytes(k, a))
+				.sum();
+			assert_eq!(fresh.view_bytes, recomputed);
+
+			// Repeatedly replacing a large key compacts stale ring entries promptly
+			// and shares the same Arc<str> allocation between `live` and `order`.
+			let big_key = format!("scantxoutset [\"{}\"]", "k".repeat(256 * 1024));
+			for i in 0..20 {
+				fresh.insert_view(big_key.clone(), Ok(json!({"i": i})));
+			}
+			assert!(fresh.view_order.stale_bytes <= FIFO_STALE_BYTES_MAX, "stale ring bytes must stay bounded");
+			assert!(fresh.view_order.order.len() <= 8, "stale large-key ring entries must compact promptly");
+			let (live_key, (live_gen, _)) = fresh.view_order.live.get_key_value(big_key.as_str()).expect("big_key live");
+			let (_, order_key, _) = fresh.view_order.order.iter().rev()
+				.find(|(g, k, _)| g == live_gen && k.as_ref() == big_key.as_str())
+				.expect("big_key in order");
+			assert!(Arc::ptr_eq(live_key, order_key), "live and order must share the same Arc<str> allocation");
+
+			// Byte-bounded eviction in Memo::named with large payloads.
+			let chunk = "a".repeat(512 * 1024);
+			for i in 0..96 {
+				m.insert_named(format!("getrawtransaction [\"{}\"]", i), json!(chunk));
+			}
+			assert!(m.named.len() <= NAMED_CACHE_MOST);
+			assert!(m.named_bytes <= NAMED_CACHE_BYTES, "named bytes must stay bounded: {}", m.named_bytes);
+			assert!(m.named.len() < 96, "byte cap must evict older large named entries");
+
+			// Pool (with pinned getrawmempool accounted separately), prefetched, gone,
+			// certified, headers, scanned outputs, seen tie-heights, and verified_tx_blocks stay bounded.
+			m.insert_pool(ChainSource::read_key("getrawmempool", &[]), Ok(json!(vec!["ff".repeat(32); 5000])));
+			for i in 0..(POOL_CACHE_MOST + 64) {
+				m.insert_pool(format!("getmempoolentry [\"{}\"]", i), Ok(json!({"size": i})));
+			}
+			assert!(m.pool_order.len() <= POOL_CACHE_MOST);
+			assert!(m.pool_bytes <= POOL_CACHE_BYTES);
+			assert!(m.pool.contains_key("getrawmempool []"), "getrawmempool must remain pinned");
+
+			for i in 0..(PREFETCHED_CACHE_MOST + 32) {
+				m.insert_prefetched(format!("getrawtransaction [\"p{}\"]", i), json!("deadbeef"));
+			}
+			assert!(m.prefetched.len() <= PREFETCHED_CACHE_MOST);
+
+			for i in 0..(GONE_CACHE_MOST + 64) {
+				let mut b = [0u8; 32];
+				b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+				m.insert_gone(Txid::from_byte_array(b), true);
+			}
+			assert!(m.gone.len() <= GONE_CACHE_MOST);
+
+			for i in 0..(VERIFIED_TX_BLOCKS_MOST + 32) {
+				let mut b = [0u8; 32];
+				b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+				let bh = BlockHash::from_byte_array(b);
+				let mut txids = std::collections::HashSet::new();
+				txids.insert(Txid::from_byte_array(b));
+				m.insert_verified_tx_block(bh, BlockHeader::default(), txids);
+			}
+			assert!(m.verified_tx_blocks.len() <= VERIFIED_TX_BLOCKS_MOST);
+			assert!(m.verified_txids_count <= VERIFIED_TXIDS_MOST);
+
+			// Scanned output-count bound evicts older scripts when aggregate outpoints exceed cap.
+			let txid0 = Txid::from_byte_array([1u8; 32]);
+			for i in 0..6u32 {
+				let s = Script::from(vec![0x51, (i & 0xff) as u8]);
+				let outs: Vec<(OutPoint, u64)> = (0..60_000u32).map(|v| (OutPoint::new(txid0, v), 1)).collect();
+				m.insert_scanned(s, outs, None);
+			}
+			assert!(m.scanned_outputs_count <= SCANNED_OUTPUTS_MOST, "scanned outputs must stay bounded: {}", m.scanned_outputs_count);
+
+			// prune_seen_in_memory enforces exact 90% retention even when all entries share the same height.
+			let prev0 = BlockHash::from_byte_array([0u8; 32]);
+			for i in 0..(SEEN_MOST + 10) {
+				let mut b = [0u8; 32];
+				b[..8].copy_from_slice(&(i as u64).to_le_bytes());
+				let bh = BlockHash::from_byte_array(b);
+				m.seen.insert(bh, Arc::new(BlockSeen { prev: prev0, height: 42, pays: vec![].into(), spends: vec![].into() }));
+				m.unkept.push(bh);
+			}
+			m.prune_seen_in_memory();
+			assert_eq!(m.seen.len(), SEEN_MOST * 9 / 10, "equal-height seen pruning must still drop to 90%");
+			assert_eq!(m.unkept.len(), SEEN_MOST * 9 / 10, "unkept must drop evicted hashes");
+		}
+	}
+
+	#[test]
+	fn stalled_tip_warns_rate_limits_survives_drop_view_and_reports_recovery() {
+		let tip_state = Arc::new(Mutex::new((265_499u64, "11".repeat(32))));
+		let srv_tip = tip_state.clone();
+		let url = mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let (height, hash) = srv_tip.lock().unwrap().clone();
+			let res = match call["method"].as_str().unwrap_or("") {
+				"getblockchaininfo" => json!({
+					"chain": "test",
+					"blocks": height,
+					"bestblockhash": hash,
+					"mediantime": 1_800_000_000u64,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		let warn_after = std::time::Duration::from_secs(600);
+		let repeat_every = std::time::Duration::from_secs(600);
+
+		assert_eq!(c.tip().unwrap().height, 265_499);
+		assert_eq!(c.take_tip_stall_notice(warn_after, repeat_every), None);
+
+		// Below threshold: no warning yet.
+		c.still_pass(std::time::Duration::from_secs(599));
+		assert_eq!(c.tip().unwrap().height, 265_499);
+		assert_eq!(c.take_tip_stall_notice(warn_after, repeat_every), None);
+
+		// Dropping the view (e.g. after a failed pass) must not reset the stall clock.
+		c.drop_view();
+		c.still_pass(std::time::Duration::from_secs(1));
+		assert_eq!(c.tip().unwrap().height, 265_499);
+		let notice = c.take_tip_stall_notice(warn_after, repeat_every).expect("must warn once threshold reached");
+		assert!(matches!(
+			notice,
+			TipStallNotice::Stalled { height: Some(265_499), ref hash, stalled_for }
+			if hash == &"11".repeat(32) && stalled_for == std::time::Duration::from_secs(600)
+		), "unexpected notice: {:?}", notice);
+		assert!(notice.to_string().contains("265499"));
+
+		// Rate-limited within repeat_every.
+		c.still_pass(std::time::Duration::from_secs(300));
+		assert_eq!(c.tip().unwrap().height, 265_499);
+		assert_eq!(c.take_tip_stall_notice(warn_after, repeat_every), None);
+
+		// Emits again after repeat_every.
+		c.still_pass(std::time::Duration::from_secs(300));
+		assert_eq!(c.tip().unwrap().height, 265_499);
+		assert!(matches!(
+			c.take_tip_stall_notice(warn_after, repeat_every),
+			Some(TipStallNotice::Stalled { height: Some(265_499), .. })
+		));
+
+		// Tip advances: emits a single recovery notice and resets stall state.
+		*tip_state.lock().unwrap() = (265_500, "22".repeat(32));
+		c.still_pass(std::time::Duration::from_secs(10));
+		assert_eq!(c.tip().unwrap().height, 265_500);
+		let rec = c.take_tip_stall_notice(warn_after, repeat_every).expect("must emit recovery notice");
+		assert!(matches!(
+			rec,
+			TipStallNotice::Recovered { height: Some(265_500), ref hash, .. } if hash == &"22".repeat(32)
+		), "unexpected recovery notice: {:?}", rec);
+		assert_eq!(c.take_tip_stall_notice(warn_after, repeat_every), None);
 	}
 }
