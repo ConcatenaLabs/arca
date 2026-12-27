@@ -235,14 +235,24 @@ impl Boards {
 			return Ok(());
 		}
 		let txid = Txid::from_byte_array(b.txid);
-		if let Some(n) = self.store.nursery_get(&b.txid).await? {
-			if n.state == NurseryState::Lost {
-				self.store.lose_board(&b.leaf_id).await?;
-				log::warn!("board {} lost: its transaction {} can no longer confirm", LeafId(b.leaf_id), txid);
-				return Ok(());
-			}
+		let lost = self.store.nursery_get(&b.txid).await?.is_some_and(|n| n.state == NurseryState::Lost);
+		if lost {
+			return self.apply_row(b, true, Finality::NotInChain).await;
 		}
 		let fin = self.finality.status(&txid).await.map_err(|e| BoardError::Internal(e.to_string()))?;
+		self.apply_row(b, false, fin).await
+	}
+
+	async fn apply_row(&self, b: &BoardRow, nursery_lost: bool, fin: Finality) -> Result<(), BoardError> {
+		if b.state == BoardState::Lost {
+			return Ok(());
+		}
+		let txid = Txid::from_byte_array(b.txid);
+		if nursery_lost {
+			self.store.lose_board(&b.leaf_id).await?;
+			log::warn!("board {} lost: its transaction {} can no longer confirm", LeafId(b.leaf_id), txid);
+			return Ok(());
+		}
 		let changed = match (b.state, fin.is_final()) {
 			(BoardState::Pending, true) => self.store.credit_board(&b.leaf_id).await?.then_some("credited"),
 			(BoardState::Credited, false) => self.store.uncredit_board(&b.leaf_id).await?.then_some("uncredited"),
@@ -279,8 +289,47 @@ impl Boards {
 		} else {
 			rows.extend(self.store.boards_in(BoardState::Credited).await?);
 		}
-		for b in rows {
-			self.check_row(&b).await?;
+		if !rows.is_empty() {
+			let raw_txids: Vec<[u8; 32]> = rows.iter().map(|b| b.txid).collect();
+			let nursery_lost = self.store.nursery_txids_in_state(&raw_txids, NurseryState::Lost).await?;
+			let mut live = Vec::new();
+			for b in rows {
+				if b.state == BoardState::Lost {
+					continue;
+				}
+				if nursery_lost.contains(&b.txid) {
+					self.apply_row(&b, true, Finality::NotInChain).await?;
+					continue;
+				}
+				live.push(b);
+			}
+			if !live.is_empty() {
+				let live_txids: Vec<Txid> = live.iter().map(|b| Txid::from_byte_array(b.txid)).collect();
+				match self.finality.statuses(&live_txids).await {
+					Ok(statuses) => {
+						for b in live {
+							let txid = Txid::from_byte_array(b.txid);
+							let fin = statuses.get(&txid).copied()
+								.ok_or_else(|| BoardError::Internal(format!("finality batch omitted board {}", txid)))?;
+							// Any state-changing candidate re-runs `check_row`
+							// so both nursery loss and finality are verified
+							// freshly right before crediting or uncrediting.
+							if matches!((b.state, fin.is_final()), (BoardState::Pending, true) | (BoardState::Credited, false)) {
+								self.check_row(&b).await?;
+								continue;
+							}
+							self.apply_row(&b, false, fin).await?;
+						}
+					},
+					Err(_) => {
+						// Fall back to per-row checks on batch failure so a single
+						// failing lookup does not block earlier boards' transitions.
+						for b in live {
+							self.check_row(&b).await?;
+						}
+					},
+				}
+			}
 		}
 		for b in self.store.boards_never_credited(self.unconfirmed.as_secs()).await? {
 			let txid = Txid::from_byte_array(b.txid);

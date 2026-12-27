@@ -4438,25 +4438,32 @@ impl Rounds {
 		laps.lap("go out");
 		// A round held as lost that is final again, before anything is
 		// retired: the parent chain decides which round stands. Batch finality
-		// lookups so a large lost-round history does not serialize RPC reads.
+		// and held lookups so a large lost-round history does not serialize
+		// database or RPC reads.
 		let lost = self.store.rounds_in(RoundState::Lost).await?;
-		let lost_txids: Vec<Txid> = lost.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
-		let lost_statuses = self.finality.statuses(&lost_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
-		for r in lost {
-			let txid = Txid::from_byte_array(r.txid);
-			if lost_statuses.get(&txid).is_some_and(|s| s.is_final()) {
-				self.restore(&r).await?;
-				continue;
-			}
-			// A held round dropped unbroadcast (one the nursery was never
-			// handed) dies on the chain: one of its own coins spent in a
-			// transaction of the wallet's, done again at each pass until one
-			// is under way (after a restart, or when the wallet could not do
-			// it at once).
-			if self.store.round_held(r.round_id).await? && self.store.nursery_get(&r.txid).await?.is_none() {
-				if let Err(e) = self.void_on_chain(&r).await {
-					log::warn!("round {} ({}), dropped unbroadcast: its own coin could not be spent now: {}", r.round_id,
-						Txid::from_byte_array(r.txid), e);
+		if !lost.is_empty() {
+			let lost_txids: Vec<Txid> = lost.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
+			let lost_statuses = self.finality.statuses(&lost_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
+			let lost_ids: Vec<i64> = lost.iter().map(|r| r.round_id).collect();
+			let held_lost = self.store.rounds_held(&lost_ids).await?;
+			for r in lost {
+				let txid = Txid::from_byte_array(r.txid);
+				let fin = lost_statuses.get(&txid).copied()
+					.ok_or_else(|| RoundError::Internal(format!("finality batch omitted lost round {}", txid)))?;
+				if fin.is_final() {
+					self.restore(&r).await?;
+					continue;
+				}
+				// A held round dropped unbroadcast (one the nursery was never
+				// handed) dies on the chain: one of its own coins spent in a
+				// transaction of the wallet's, done again at each pass until one
+				// is under way (after a restart, or when the wallet could not do
+				// it at once).
+				if held_lost.contains(&r.round_id) && self.store.nursery_get(&r.txid).await?.is_none() {
+					if let Err(e) = self.void_on_chain(&r).await {
+						log::warn!("round {} ({}), dropped unbroadcast: its own coin could not be spent now: {}", r.round_id,
+							txid, e);
+					}
 				}
 			}
 		}
@@ -4473,21 +4480,38 @@ impl Rounds {
 		} else {
 			rows.extend(self.store.rounds_in(RoundState::Final).await?);
 		}
-		let follow_txids: Vec<Txid> = rows.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
-		let follow_statuses = self.finality.statuses(&follow_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
-		for r in rows {
-			// A fill round the node refused, because another transaction
-			// took an order of it, is resolved from the node's view of its
-			// orders, not the store's index, which never saw that spend.
-			if r.state == RoundState::Broadcast && self.refused_fill_round(&r).await? {
-				continue;
+		if !rows.is_empty() {
+			let follow_txids: Vec<Txid> = rows.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
+			let follow_statuses = self.finality.statuses(&follow_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
+			let follow_raw: Vec<[u8; 32]> = rows.iter().map(|r| r.txid).collect();
+			let nursery_lost = self.store.nursery_txids_in_state(&follow_raw, NurseryState::Lost).await?;
+			for r in rows {
+				// A fill round the node refused, because another transaction
+				// took an order of it, is resolved from the node's view of its
+				// orders, not the store's index, which never saw that spend.
+				if r.state == RoundState::Broadcast && self.refused_fill_round(&r).await? {
+					continue;
+				}
+				let txid = Txid::from_byte_array(r.txid);
+				let fin = follow_statuses.get(&txid).copied()
+					.ok_or_else(|| RoundError::Internal(format!("finality batch omitted followed round {}", txid)))?;
+				// `nursery_lost` matches `nursery_txids_in_state(..., Lost)`.
+				// Any Broadcast round, or any Final round no longer final in
+				// the batch snapshot, checks `nursery_lost` freshly before
+				// retiring/unfinalizing; Final rounds still final reuse the
+				// batched snapshot (any loss occurring mid-pass is picked up
+				// on the next pass).
+				let lost = if r.state == RoundState::Broadcast || !fin.is_final() {
+					self.nursery_lost(&r).await?
+				} else {
+					nursery_lost.contains(&r.txid)
+				};
+				if lost {
+					self.retire(&r).await?;
+					continue;
+				}
+				self.check_round_with_status(&r, fin).await?;
 			}
-			if self.nursery_lost(&r).await? {
-				self.retire(&r).await?;
-				continue;
-			}
-			let fin = follow_statuses.get(&Txid::from_byte_array(r.txid)).copied().unwrap_or(crate::chain::Finality::NotInChain);
-			self.check_round_with_status(&r, fin).await?;
 		}
 		laps.lap("follow");
 		self.release_ready().await?;

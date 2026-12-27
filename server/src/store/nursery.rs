@@ -1,5 +1,6 @@
 //! The nursery's transactions, and the outpoints watched for spends.
 
+use std::collections::HashSet;
 use super::{array32, Store, StoreError};
 
 /// Where a transaction in the nursery stands.
@@ -99,6 +100,24 @@ impl Store {
 		let conn = self.conn().await?;
 		let r = conn.query_opt(&format!("SELECT {} FROM nursery_tx WHERE txid = $1", NURSERY_COLUMNS), &[&&txid[..]]).await?;
 		r.as_ref().map(nursery_row).transpose()
+	}
+
+	/// The subset of `txids` present in the nursery with state `state`.
+	pub async fn nursery_txids_in_state(&self, txids: &[[u8; 32]], state: NurseryState) -> Result<HashSet<[u8; 32]>, StoreError> {
+		if txids.is_empty() {
+			return Ok(HashSet::new());
+		}
+		let conn = self.conn().await?;
+		let ids: Vec<&[u8]> = txids.iter().map(|t| t.as_slice()).collect();
+		let rows = conn.query(
+			"SELECT txid FROM nursery_tx WHERE txid = ANY($1) AND state = $2::text::nursery_state",
+			&[&ids, &state.as_str()],
+		).await?;
+		let mut out = HashSet::with_capacity(rows.len());
+		for r in rows {
+			out.insert(array32(r.get(0), "nursery_tx.txid")?);
+		}
+		Ok(out)
 	}
 
 	/// The transactions in `state`, oldest first, so a parent goes out

@@ -179,6 +179,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
 	(55, include_str!("../../schema/V55__round_held.sql")),
 	(56, include_str!("../../schema/V56__plan_quote_terms.sql")),
 	(57, include_str!("../../schema/V57__supervised_htlc.sql")),
+	(58, include_str!("../../schema/V58__active_state_and_mempool_indexes.sql")),
 ];
 
 /// A rebindable message the server asks the signer to sign, recorded before

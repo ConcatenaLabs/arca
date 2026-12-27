@@ -685,7 +685,8 @@ impl FinalityService {
 	/// legacy certificate queries. Legacy blocks already covered by a stored
 	/// certificate need no node read; the remaining distinct blocks are read
 	/// in one batched chain call and share the first explicit descendant's
-	/// verdict within this call.
+	/// verdict within this call. On success, the returned map contains an
+	/// entry for every input txid.
 	pub async fn statuses(&self, txids: &[Txid]) -> Result<std::collections::HashMap<Txid, Finality>, FinalityError> {
 		let chain = self.chain_lock.read().await;
 		let verified_legacy = chain.verified_legacy;
