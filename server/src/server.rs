@@ -1380,7 +1380,7 @@ pub async fn withdraw(config: &Config, asset: &str, atoms: &str, to: &str, fee_a
 	let wallet = Wallet::new(store.clone(), finality.clone(), operator,
 		WalletConfig { mnemonic, fee_multiple: config.fee_multiple, spend_from: SpendFrom::Final, pool_coins: config.pool_coins })
 		.map_err(err("the wallet"))?;
-	let can = wallet.balance().await.map_err(err("the operator's wallet"))?.get(&asset).copied().unwrap_or(0);
+	let can = wallet.balance_of(&[asset]).await.map_err(err("the operator's wallet"))?.get(&asset).copied().unwrap_or(0);
 	let owed = store.owed_totals().await.map_err(err("the database"))?.get(&asset.into_inner().to_byte_array()).map_or(0, |o| o.0);
 	let room = can.saturating_sub(owed);
 	if atoms > room {

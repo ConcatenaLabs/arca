@@ -778,3 +778,127 @@ async fn batch_pass_lookups_and_v58_indexes() {
 		assert_eq!(held_set.contains(&rid), s.round_held(rid).await.unwrap());
 	}
 }
+
+#[tokio::test]
+async fn wallet_scoped_queries_and_v59_index() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	// Verify V59 partial index on wallet_coin exists and is valid.
+	let idx = conn.query_one(
+		"SELECT c.relname, t.relname, i.indisvalid, i.indisready, COALESCE(pg_get_expr(i.indpred, i.indrelid), '')
+		 FROM pg_index i
+		 JOIN pg_class c ON c.oid = i.indexrelid
+		 JOIN pg_class t ON t.oid = i.indrelid
+		 JOIN pg_namespace n ON n.oid = c.relnamespace
+		 WHERE n.nspname = 'public' AND c.relname = 'wallet_coin_by_asset_value'",
+		&[],
+	).await.unwrap();
+	let pred: String = idx.get(4);
+	assert_eq!(idx.get::<_, String>(0), "wallet_coin_by_asset_value");
+	assert_eq!(idx.get::<_, String>(1), "wallet_coin");
+	assert!(idx.get::<_, bool>(2) && idx.get::<_, bool>(3));
+	assert!(pred.contains("spent_by IS NULL") && pred.contains("found_in IS NOT NULL"));
+
+	// Seed keys, a block, and coins across two assets (in-chain, pending, spent).
+	let spk_a = vec![0x00, 0x14, 0x01, 0x02];
+	let spk_b = vec![0x00, 0x14, 0x03, 0x04];
+	s.add_wallet_key(0, 0, &spk_a).await.unwrap();
+	s.add_wallet_key(1, 7, &spk_b).await.unwrap();
+	let block_hash = [0x99u8; 32];
+	let anchor_hash = [0x88u8; 32];
+	let bh_ref: &[u8] = &block_hash;
+	let ah_ref: &[u8] = &anchor_hash;
+	conn.execute(
+		"INSERT INTO block (hash, height, prev_hash, anchor_height, anchor_hash, median_time, certified)
+		 VALUES ($1, 1, NULL, 100, $2, 1700000000, true)",
+		&[&bh_ref, &ah_ref],
+	).await.unwrap();
+
+	let asset_a = [0xaau8; 32];
+	let asset_b = [0xbbu8; 32];
+	let insert_coin = |txid: [u8; 32], vout: i32, asset: [u8; 32], val: i64, spk: Vec<u8>, in_chain: bool, spent: Option<[u8; 32]>| {
+		let conn = &conn;
+		async move {
+			let tx_r: &[u8] = &txid;
+			let a_r: &[u8] = &asset;
+			let spk_r: &[u8] = &spk;
+			let found: Option<&[u8]> = if in_chain { Some(bh_ref) } else { None };
+			let spent_v: Option<Vec<u8>> = spent.map(|x| x.to_vec());
+			conn.execute(
+				"INSERT INTO wallet_coin (txid, vout, asset, value, script_pubkey, found_in, spent_by)
+				 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+				&[&tx_r as &(dyn tokio_postgres::types::ToSql + Sync), &vout, &a_r, &val, &spk_r, &found, &spent_v],
+			).await.unwrap();
+		}
+	};
+	insert_coin([0x02; 32], 0, asset_a, 100, spk_a.clone(), true, None).await;
+	insert_coin([0x01; 32], 1, asset_a, 100, spk_b.clone(), true, None).await;
+	insert_coin([0x01; 32], 0, asset_a, 100, spk_a.clone(), true, None).await;
+	insert_coin([0x03; 32], 0, asset_a, 500, spk_b.clone(), true, None).await;
+	insert_coin([0x04; 32], 0, asset_a, 250, spk_a.clone(), false, None).await; // pending
+	insert_coin([0x05; 32], 0, asset_a, 999, spk_a.clone(), true, Some([0xff; 32])).await; // spent
+	insert_coin([0x10; 32], 0, asset_b, 42, spk_b.clone(), true, None).await;
+
+	// Holdings exclude pending and spent coins.
+	let holdings = s.wallet_holdings().await.unwrap();
+	assert_eq!(holdings.get(&asset_a).copied(), Some(800));
+	assert_eq!(holdings.get(&asset_b).copied(), Some(42));
+	assert_eq!(s.wallet_holdings_of(&asset_a).await.unwrap(), 800);
+	assert_eq!(s.wallet_holdings_of(&asset_b).await.unwrap(), 42);
+	assert_eq!(s.wallet_holdings_of(&[0xcc; 32]).await.unwrap(), 0);
+
+	// Unspent sum includes pending (matches wallet_coins sum) and excludes spent.
+	assert_eq!(s.wallet_unspent_sum(&asset_a).await.unwrap(), 1050);
+
+	// Scoped balance coins filter strictly by asset, spent_by IS NULL, found_in IS NOT NULL.
+	assert!(s.wallet_balance_coins(Some(&[])).await.unwrap().is_empty());
+	let bal_a = s.wallet_balance_coins(Some(&[asset_a])).await.unwrap();
+	assert_eq!(bal_a.len(), 4);
+	assert_eq!(bal_a.iter().map(|c| c.value).sum::<u64>(), 800);
+	let bal_all = s.wallet_balance_coins(None).await.unwrap();
+	assert_eq!(bal_all.len(), 5);
+
+	// Largest balance coins order: (value DESC, txid DESC, vout DESC).
+	let largest_bal = s.wallet_balance_coins_largest(&asset_a, 2).await.unwrap();
+	assert_eq!(largest_bal.len(), 2);
+	assert_eq!((largest_bal[0].value, largest_bal[0].txid), (500, [0x03; 32]));
+	assert_eq!((largest_bal[1].value, largest_bal[1].txid), (100, [0x02; 32]));
+	let largest_many = s.wallet_balance_coins_largest_many(&[asset_a, asset_b, asset_a], 2).await.unwrap();
+	assert_eq!(largest_many.len(), 3, "duplicate asset IDs must not return duplicate coins");
+	assert_eq!(largest_many.iter().filter(|c| c.asset == asset_a).map(|c| c.value).collect::<Vec<_>>(), vec![500, 100]);
+	assert_eq!(largest_many.iter().filter(|c| c.asset == asset_b).map(|c| c.value).collect::<Vec<_>>(), vec![42]);
+	assert!(s.wallet_balance_coins_largest_many(&[], 2).await.unwrap().is_empty());
+
+	// wallet_coins_at_least orders by (value ASC, txid ASC, vout ASC), matching Rust byte order.
+	let asc = s.wallet_coins_at_least(&asset_a, 100, 10).await.unwrap();
+	let asc_keys: Vec<(u64, [u8; 32], u32, u8, u32)> = asc.iter().map(|c| (c.value, c.txid, c.vout, c.chain, c.index)).collect();
+	assert_eq!(asc_keys, vec![
+		(100, [0x01; 32], 0, 0, 0),
+		(100, [0x01; 32], 1, 1, 7),
+		(100, [0x02; 32], 0, 0, 0),
+		(500, [0x03; 32], 0, 1, 7),
+	]);
+	let ge_200 = s.wallet_coins_at_least(&asset_a, 200, 10).await.unwrap();
+	assert_eq!(ge_200.len(), 1);
+	assert_eq!(ge_200[0].value, 500);
+	assert!(s.wallet_coins_at_least(&asset_a, u64::MAX, 10).await.unwrap().is_empty());
+
+	// wallet_coins_largest orders by (value DESC, txid DESC, vout DESC).
+	let desc = s.wallet_coins_largest(&asset_a, 3).await.unwrap();
+	let desc_keys: Vec<(u64, [u8; 32], u32)> = desc.iter().map(|c| (c.value, c.txid, c.vout)).collect();
+	assert_eq!(desc_keys, vec![
+		(500, [0x03; 32], 0),
+		(100, [0x02; 32], 0),
+		(100, [0x01; 32], 1),
+	]);
+
+	// wallet_unspent_candidates_limit respects exclusions and limit.
+	let excl_a = s.wallet_unspent_candidates_limit(&[asset_a], 10).await.unwrap();
+	assert_eq!(excl_a.len(), 1);
+	assert_eq!(excl_a[0].asset, asset_b);
+	let excl_none = s.wallet_unspent_candidates_limit(&[], 2).await.unwrap();
+	assert_eq!(excl_none.len(), 2);
+}

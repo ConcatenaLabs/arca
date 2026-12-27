@@ -115,7 +115,7 @@ pub use rounds::{
 pub(crate) use rounds::{batch_leaves_under_on, batches_on, rounds_on};
 pub use supervision::HoldRow;
 pub use transfers::{NewReassignment, NewTransferInput, NewTransferOutput, RecordHeadRow, StoredInput, TransferRow};
-pub use wallet::{WalletCoin, WalletRefusal};
+pub use wallet::{BalanceCoin, WalletCoin, WalletRefusal};
 pub use watcher::{NewTreeScript, NewWatcherTx, TreeOutput, TreeScriptKind, WatcherTxRow};
 
 /// The migrations, in order: `(version, SQL)`. The schema is squashed into the
@@ -180,6 +180,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
 	(56, include_str!("../../schema/V56__plan_quote_terms.sql")),
 	(57, include_str!("../../schema/V57__supervised_htlc.sql")),
 	(58, include_str!("../../schema/V58__active_state_and_mempool_indexes.sql")),
+	(59, include_str!("../../schema/V59__wallet_coin_asset_value_index.sql")),
 ];
 
 /// A rebindable message the server asks the signer to sign, recorded before
