@@ -1664,7 +1664,7 @@ impl Watcher {
 	/// when its owner takes the coin it gave up home: the stale exit is
 	/// answered by its checkpoint and reassignment, which make it.
 	async fn claim_paid_htlcs(&self) -> Result<(), WatcherError> {
-		for s in self.store.sends_paid().await? {
+		for s in self.store.sends_paid_sighted().await? {
 			let r = self.claim_htlc(&s).await;
 			Self::item(&format!("the htlc-1 coin {} of a paid payment", hex(&s.htlc_leaf_id)), r)?;
 		}
@@ -1676,15 +1676,7 @@ impl Watcher {
 	/// the operator's delay has run since the leaf confirmed. The payment it
 	/// was issued against is failed back, or is to be.
 	async fn refund_unclaimed_receives(&self, now: MedianTime) -> Result<(), WatcherError> {
-		let mut rows = self.store.receives_in(crate::store::ReceiveState::Accepted).await?;
-		rows.extend(self.store.receives_in(crate::store::ReceiveState::Cancelled).await?);
-		for r in rows {
-			let Some(id) = r.participation_id else { continue };
-			let Some(leaf) = self.store.participation(&id).await?.and_then(|p| p.outputs.first().and_then(|o| o.leaf_id)) else { continue };
-			let ready = self.store.leaf(&leaf).await?.is_some_and(|l| !l.record.is_empty());
-			if !ready {
-				continue;
-			}
+		for leaf in self.store.receives_unclaimed_sighted().await? {
 			let res = self.refund_receive(&leaf, now).await;
 			Self::item(&format!("the received htlc-1 coin {}", hex(&leaf)), res)?;
 		}

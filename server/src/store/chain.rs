@@ -119,7 +119,7 @@ pub(super) fn unfinal_with(finals: &str) -> String {
 	format!(
 		"tip AS (SELECT anchor_height AS a FROM block ORDER BY height DESC LIMIT 1),
 		 cert AS (SELECT CASE WHEN $3::bigint IS NOT NULL THEN $3::bigint
-		                      ELSE (SELECT max(height) FROM block WHERE certified) END AS h),
+		                      ELSE (SELECT height FROM block WHERE certified = true ORDER BY height DESC LIMIT 1) END AS h),
 		 near AS (SELECT DISTINCT t.txid FROM tx_block t WHERE t.block_hash = ANY (ARRAY(
 		           SELECT hash FROM block WHERE $1 AND height > coalesce((SELECT h FROM cert), -1)
 		           UNION ALL SELECT hash FROM block WHERE anchor_height > (SELECT a FROM tip) - $2))),
@@ -344,7 +344,7 @@ impl Store {
 	/// without leaving it.
 	pub async fn certified_at_or_above(&self, height: u64) -> Result<bool, StoreError> {
 		let conn = self.conn().await?;
-		let r = conn.query_one("SELECT EXISTS (SELECT 1 FROM block WHERE height >= $1 AND certified)", &[&i64_of(height)]).await?;
+		let r = conn.query_one("SELECT EXISTS (SELECT 1 FROM block WHERE certified = true AND height >= $1)", &[&i64_of(height)]).await?;
 		Ok(r.get(0))
 	}
 
@@ -369,8 +369,8 @@ impl Store {
 	/// The height of the highest certified block the store follows, if any.
 	pub async fn highest_certified(&self) -> Result<Option<u64>, StoreError> {
 		let conn = self.conn().await?;
-		let r = conn.query_one("SELECT max(height) FROM block WHERE certified", &[]).await?;
-		Ok(r.get::<_, Option<i64>>(0).map(|h| h.max(0) as u64))
+		let r = conn.query_opt("SELECT height FROM block WHERE certified = true ORDER BY height DESC LIMIT 1", &[]).await?;
+		Ok(r.map(|r| r.get::<_, i64>(0).max(0) as u64))
 	}
 
 	/// The highest block at `max_height` or below, and with `anchor_height` at

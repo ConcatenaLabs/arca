@@ -125,6 +125,29 @@ impl Store {
 		rows.iter().map(row_of).collect()
 	}
 
+	/// Every `paid` payment whose HTLC leaf currently has at least one row in
+	/// `script_sighting` not already spent by a final watcher transaction,
+	/// oldest first.
+	pub async fn sends_paid_sighted(&self) -> Result<Vec<SendRow>, StoreError> {
+		let conn = self.conn().await?;
+		let cols = "ls.payment_hash, ls.asset, ls.invoice, ls.amount, ls.fee, ls.transfer_id, ls.htlc_leaf_id, ls.state, ls.preimage, ls.reason, ls.retry_seconds";
+		let rows = conn.query(
+			&format!(
+				"SELECT {} FROM lightning_send ls
+				 JOIN leaf l ON l.leaf_id = ls.htlc_leaf_id
+				 WHERE ls.state = 'paid'
+				   AND EXISTS (SELECT 1 FROM script_sighting s
+				               WHERE s.script_pubkey = l.script_pubkey
+				                 AND NOT {})
+				 ORDER BY ls.created_at",
+				cols,
+				super::watcher::spent_final("s.txid", "s.vout"),
+			),
+			&[],
+		).await?;
+		rows.iter().map(row_of).collect()
+	}
+
 	/// Moves a payment that is `paying` to `paid` with its preimage, or to
 	/// `failed` with the reason. A payment decided already stays as it is:
 	/// returns whether this call decided it.
@@ -323,6 +346,35 @@ impl Store {
 		let rows = conn.query(&format!("SELECT {} FROM lightning_receive WHERE state = $1 ORDER BY created_at", RECEIVE_COLUMNS),
 			&[&state.name()]).await?;
 		rows.iter().map(receive_of).collect()
+	}
+
+	/// Leaf ids of `accepted` or `cancelled` receives whose first participation
+	/// output has a stored coin record and at least one sighting in
+	/// `script_sighting` not already spent by a final watcher transaction.
+	pub async fn receives_unclaimed_sighted(&self) -> Result<Vec<[u8; 32]>, StoreError> {
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			&format!(
+				"SELECT po.leaf_id
+				 FROM lightning_receive lr
+				 JOIN LATERAL (
+				     SELECT leaf_id FROM participation_output
+				     WHERE participation_id = lr.participation_id
+				     ORDER BY idx LIMIT 1
+				 ) po ON po.leaf_id IS NOT NULL
+				 JOIN leaf l ON l.leaf_id = po.leaf_id
+				 WHERE lr.state IN ('accepted', 'cancelled')
+				   AND length(l.record) > 0
+				   AND EXISTS (SELECT 1 FROM script_sighting s
+				               WHERE s.script_pubkey = l.script_pubkey
+				                 AND NOT {})
+				 GROUP BY po.leaf_id
+				 ORDER BY min(lr.created_at), po.leaf_id",
+				super::watcher::spent_final("s.txid", "s.vout"),
+			),
+			&[],
+		).await?;
+		rows.iter().map(|r| array32(r.get(0), "leaf id")).collect()
 	}
 
 	/// Every payment into the tree the node has yet to resolve: claimed and
