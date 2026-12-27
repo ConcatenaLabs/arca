@@ -353,8 +353,8 @@ impl Store {
 	pub async fn forfeited_transfer_coins(&self) -> Result<Vec<([u8; 32], Vec<u8>)>, StoreError> {
 		self.open_ready(super::open::Pass::TransferForfeit).await?;
 		let conn = self.conn().await?;
-		let (_, from) = super::open::Pass::TransferForfeit.body(true);
-		let rows = conn.query(&format!("SELECT DISTINCT l.leaf_id, l.record {} ORDER BY l.leaf_id", from), &[]).await?;
+		let (with, from) = super::open::Pass::TransferForfeit.body(true);
+		let rows = conn.query(&format!("{} SELECT DISTINCT l.leaf_id, l.record {} ORDER BY l.leaf_id", with, from), &[]).await?;
 		rows.iter().map(|r| Ok((array32(r.get(0), "leaf id")?, r.get(1)))).collect()
 	}
 
