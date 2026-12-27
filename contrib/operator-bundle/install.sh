@@ -379,6 +379,9 @@ bitcoin-rpcport=$SEQ_RPC_PORT
 bitcoin-rpcconnect=127.0.0.1
 bind-addr=0.0.0.0:$SEQLN_PORT
 plugin=$OPT/seqln/contrib/holdinvoice-seq/holdinvoice.py
+# SeqLN is built from a pinned branch commit rather than a release tag; allow
+# forward schema migrations when upgrading an existing database.
+database-upgrade=true
 log-file=$LOG/seqln.log
 log-level=info
 rpc-file-mode=0660
