@@ -1121,38 +1121,44 @@ async fn transfer_forfeit_pass_prunes_batch_rooted_and_keeps_board_rooted_transf
 		let inputs = inputs.to_vec();
 		async move {
 			let tid = [tx_byte; 32];
+			let req_hash = [tx_byte.wrapping_add(1); 32];
 			conn.execute(
-				"INSERT INTO transfer (transfer_id, kind, tx) VALUES ($1, 'transfer', $2)",
-				&[&&tid[..], &&vec![1u8][..]],
+				"INSERT INTO transfer (transfer_id, request_hash, state) VALUES ($1, $2, 'signed')",
+				&[&&tid[..], &&req_hash[..]],
 			).await.unwrap();
+			let sig = [0x44u8; 64];
 			for (idx, inp) in inputs.iter().enumerate() {
 				conn.execute(
-					"INSERT INTO transfer_input (transfer_id, idx, leaf_id) VALUES ($1, $2, $3)",
-					&[&&tid[..], &(idx as i32), &&inp[..]],
+					"INSERT INTO transfer_input (transfer_id, idx, leaf_id, checkpoint_value, checkpoint_owner_sig, reassignment_owner_sig)
+					 VALUES ($1, $2, $3, 1000, $4, $4)",
+					&[&&tid[..], &(idx as i16), &&inp[..], &&sig[..]],
 				).await.unwrap();
 			}
+			let mailbox = [tx_byte.wrapping_add(2); 32];
 			conn.execute(
-				"INSERT INTO transfer_output (transfer_id, idx, leaf_id) VALUES ($1, 0, $2)",
-				&[&&tid[..], &&out[..]],
+				"INSERT INTO transfer_output (transfer_id, idx, leaf_id, mailbox_key) VALUES ($1, 0::smallint, $2, $3)",
+				&[&&tid[..], &&out[..], &&mailbox[..]],
 			).await.unwrap();
 		}
 	};
 
-	// Base leaves: one board and one batch.
+	// Distinct base leaves (transfer_input.leaf_id is unique).
 	let board_base = insert_leaf(0x11, "board", true).await;
 	let batch_base = insert_leaf(0x12, "batch", true).await;
+	let board_base2 = insert_leaf(0x13, "board", true).await;
+	let batch_base2 = insert_leaf(0x14, "batch", true).await;
 	// Three spent transfer leaves with forfeits:
 	// 1. pure board-rooted (2 hops: board -> hop1 -> board_tf)
 	let hop1 = insert_leaf(0x21, "transfer", true).await;
 	let board_tf = insert_leaf(0x22, "transfer", true).await;
 	insert_transfer(0x81, &[board_base], hop1).await;
-	insert_transfer(0x82, &[hop1], board_tf).await;
+	insert_transfer(0x83, &[hop1], board_tf).await;
 	// 2. pure batch-rooted
 	let batch_tf = insert_leaf(0x23, "transfer", true).await;
-	insert_transfer(0x83, &[batch_base], batch_tf).await;
+	insert_transfer(0x85, &[batch_base], batch_tf).await;
 	// 3. mixed board + batch
 	let mixed_tf = insert_leaf(0x24, "transfer", true).await;
-	insert_transfer(0x84, &[board_base, batch_base], mixed_tf).await;
+	insert_transfer(0x87, &[board_base2, batch_base2], mixed_tf).await;
 
 	// Create a minimal round + participation + forfeit for all three transfers.
 	conn.execute(
@@ -1161,16 +1167,19 @@ async fn transfer_forfeit_pass_prunes_batch_rooted_and_keeps_board_rooted_transf
 		&[&&[0x99u8; 32][..], &&vec![1u8][..], &&[0xaau8; 32][..]],
 	).await.unwrap();
 	let pid = [0x77u8; 32];
+	let uhash = [0x78u8; 32];
+	let preimage = [0x79u8; 32];
 	conn.execute(
-		"INSERT INTO participation (participation_id, round_id, state, expires_at)
-		 VALUES ($1, 1, 'released', now() + interval '1 hour')",
-		&[&&pid[..]],
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, round_id, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 1, 'released', 10)",
+		&[&&pid[..], &&uhash[..], &&preimage[..]],
 	).await.unwrap();
+	let conn_asset = [0xbbu8; 32];
 	for leaf in [board_tf, batch_tf, mixed_tf] {
 		conn.execute(
-			"INSERT INTO forfeit (leaf_id, round_id, participation_id, owner_sig, tx)
-			 VALUES ($1, 1, $2, $3, $4)",
-			&[&&leaf[..], &&pid[..], &&[0x55u8; 64][..], &&vec![2u8][..]],
+			"INSERT INTO forfeit (leaf_id, round_id, participation_id, attempt, owner_sig, refund_delay_units, margin, unlock_hash, connector_asset)
+			 VALUES ($1, 1, $2, 0, $3, 10, 100, $4, $5)",
+			&[&&leaf[..], &&pid[..], &&[0x55u8; 64][..], &&uhash[..], &&conn_asset[..]],
 		).await.unwrap();
 	}
 
