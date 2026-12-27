@@ -27,6 +27,19 @@ impl ParticipationState {
 		}
 	}
 
+	/// Static SQL literal so PostgreSQL proves partial-index predicates
+	/// (a parameter cast `$1::text::participation_state` is STABLE and
+	/// prevents matching `participation_active_state`).
+	fn sql_literal(self) -> &'static str {
+		match self {
+			ParticipationState::Pending => "'pending'::participation_state",
+			ParticipationState::Issued => "'issued'::participation_state",
+			ParticipationState::Released => "'released'::participation_state",
+			ParticipationState::Void => "'void'::participation_state",
+			ParticipationState::Expired => "'expired'::participation_state",
+		}
+	}
+
 	pub(super) fn parse(s: &str) -> Result<ParticipationState, StoreError> {
 		Ok(match s {
 			"pending" => ParticipationState::Pending,
@@ -1320,9 +1333,12 @@ impl Store {
 	pub async fn participations_in(&self, state: ParticipationState) -> Result<Vec<[u8; 32]>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(
-			"SELECT participation_id FROM participation WHERE state = $1::text::participation_state
-			 ORDER BY created_at, participation_id",
-			&[&state.as_str()],
+			&format!(
+				"SELECT participation_id FROM participation WHERE state = {}
+				 ORDER BY created_at, participation_id",
+				state.sql_literal(),
+			),
+			&[],
 		).await?;
 		rows.iter().map(|r| array32(r.get(0), "participation id")).collect()
 	}

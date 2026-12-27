@@ -25,6 +25,15 @@ impl RoundState {
 		}
 	}
 
+	fn sql_literal(self) -> &'static str {
+		match self {
+			RoundState::Built => "'built'",
+			RoundState::Broadcast => "'broadcast'",
+			RoundState::Final => "'final'",
+			RoundState::Lost => "'lost'",
+		}
+	}
+
 	fn parse(s: &str) -> Result<RoundState, StoreError> {
 		Ok(match s {
 			"built" => RoundState::Built,
@@ -902,9 +911,11 @@ impl Store {
 	pub async fn rounds_in(&self, state: RoundState) -> Result<Vec<RoundRow>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(
-			&format!("SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id WHERE r.state = $1 ORDER BY r.round_id",
-				ROUND_COLUMNS),
-			&[&state.as_str()],
+			&format!(
+				"SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id WHERE r.state = {} ORDER BY r.round_id",
+				ROUND_COLUMNS, state.sql_literal(),
+			),
+			&[],
 		).await?;
 		rows.iter().map(round_row).collect()
 	}
@@ -1120,9 +1131,12 @@ impl Store {
 	pub async fn offboards_in(&self, state: RoundState) -> Result<Vec<OffboardRow>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(
-			"SELECT o.round_id, o.vout, o.participation_id, o.output_idx, o.attempt, o.value
-			 FROM round_offboard o JOIN round r ON r.round_id = o.round_id WHERE r.state = $1 ORDER BY o.round_id, o.vout",
-			&[&state.as_str()],
+			&format!(
+				"SELECT o.round_id, o.vout, o.participation_id, o.output_idx, o.attempt, o.value
+				 FROM round_offboard o JOIN round r ON r.round_id = o.round_id WHERE r.state = {} ORDER BY o.round_id, o.vout",
+				state.sql_literal(),
+			),
+			&[],
 		).await?;
 		rows.iter().map(|r| Ok(OffboardRow {
 			round_id: r.get(0),

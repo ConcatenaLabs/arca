@@ -28,12 +28,12 @@ fn coin(n: u8, nonce: [u8; 32]) -> NewCoin {
 }
 
 /// The newest schema.
-const SCHEMA: i32 = 59;
+const SCHEMA: i32 = 60;
 
 /// What V17 and every migration after it add, taken away again, the latest
 /// first: with it, a test makes a database of an older schema from a new
 /// one, as a server before V17 left it.
-const UNDO_V17: &str = "DROP INDEX IF EXISTS wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
+const UNDO_V17: &str = "DROP INDEX IF EXISTS board_not_credited, wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
 	ALTER TABLE round DROP COLUMN held; ALTER TABLE lightning_send DROP COLUMN retry_seconds; ALTER TABLE lightning_receive DROP COLUMN early_preimage; DROP TABLE leaf_cursor_epoch; DROP TRIGGER leaf_served_on_leaf ON leaf; DROP TRIGGER leaf_served_on_binding ON leaf_mailbox;
 	DROP TRIGGER leaf_served_on_output ON transfer_output; DROP FUNCTION leaf_served_of_leaf(); DROP FUNCTION leaf_served_of_binding();
 	DROP FUNCTION leaf_served_of_output(); DROP TABLE leaf_served; DROP TABLE leaf_served_claim; DROP FUNCTION leaf_served_claim_done();
@@ -975,4 +975,89 @@ async fn rounds_lost_actionable_and_nursery_present() {
 	// Empty skip list returns all lost rounds.
 	let all = s.rounds_lost_actionable(&[]).await.unwrap();
 	assert_eq!(all.len(), 3);
+}
+
+#[tokio::test]
+async fn state_queries_and_v60_board_index() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	// Verify V60 partial index on board exists and is valid/ready.
+	let valid: bool = conn.query_one(
+		"SELECT i.indisvalid AND i.indisready
+		 FROM pg_index i
+		 JOIN pg_class c ON c.oid = i.indexrelid
+		 JOIN pg_namespace n ON n.oid = c.relnamespace
+		 WHERE n.nspname = 'public' AND c.relname = 'board_not_credited'",
+		&[],
+	).await.unwrap().get(0);
+	assert!(valid, "board_not_credited must be valid and ready");
+
+	// Verify PostgreSQL proves the partial-index predicates for the literal enum queries.
+	conn.batch_execute("SET enable_seqscan = off;").await.unwrap();
+	for (sql, expected_idx) in [
+		(
+			"EXPLAIN SELECT participation_id FROM participation WHERE state = 'pending'::participation_state ORDER BY created_at, participation_id",
+			"participation_active_state",
+		),
+		(
+			"EXPLAIN SELECT txid FROM nursery_tx WHERE state = 'pending'::nursery_state ORDER BY created_at, txid",
+			"nursery_tx_not_final",
+		),
+		(
+			"EXPLAIN SELECT leaf_id FROM board WHERE state = 'pending'::board_state ORDER BY created_at",
+			"board_not_credited",
+		),
+		(
+			"EXPLAIN SELECT round_id FROM round WHERE state = 'broadcast' ORDER BY round_id",
+			"round_open_state",
+		),
+	] {
+		let plan: String = conn.query(sql, &[]).await.unwrap()
+			.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>().join("\n");
+		assert!(plan.contains(expected_idx), "expected {expected_idx} in plan:\n{plan}");
+	}
+
+	// Exercise literal-enum state queries for nursery, board, and participation.
+	let n_pend = [0xd1u8; 32];
+	let n_fin = [0xd2u8; 32];
+	let n_lost = [0xd3u8; 32];
+	s.nursery_insert(&n_pend, &[1], "round", None, &[]).await.unwrap();
+	s.nursery_insert(&n_fin, &[2], "round", None, &[]).await.unwrap();
+	s.nursery_insert(&n_lost, &[3], "round", None, &[]).await.unwrap();
+	s.nursery_set_state(&n_fin, server::store::NurseryState::Final).await.unwrap();
+	s.nursery_set_state(&n_lost, server::store::NurseryState::Lost).await.unwrap();
+	assert_eq!(s.nursery_in(server::store::NurseryState::Pending).await.unwrap().len(), 1);
+	assert_eq!(s.nursery_in(server::store::NurseryState::Final).await.unwrap().len(), 1);
+	assert_eq!(s.nursery_in(server::store::NurseryState::Lost).await.unwrap().len(), 1);
+	let fin_set = s.nursery_txids_in_state(&[n_pend, n_fin, n_lost], server::store::NurseryState::Final).await.unwrap();
+	assert_eq!(fin_set.len(), 1);
+	assert!(fin_set.contains(&n_fin));
+
+	// Exercise boards_in across all states.
+	assert!(s.boards_in(server::store::BoardState::Pending).await.unwrap().is_empty());
+	assert!(s.boards_in(server::store::BoardState::Credited).await.unwrap().is_empty());
+	assert!(s.boards_in(server::store::BoardState::Lost).await.unwrap().is_empty());
+
+	// Exercise participations_in and rounds_in/offboards_in across all states.
+	for st in [
+		server::store::ParticipationState::Pending,
+		server::store::ParticipationState::Issued,
+		server::store::ParticipationState::Released,
+		server::store::ParticipationState::Void,
+		server::store::ParticipationState::Expired,
+	] {
+		assert!(s.participations_in(st).await.unwrap().is_empty());
+	}
+	for st in [
+		server::store::RoundState::Built,
+		server::store::RoundState::Broadcast,
+		server::store::RoundState::Final,
+		server::store::RoundState::Lost,
+	] {
+		assert!(s.rounds_in(st).await.unwrap().is_empty());
+		assert!(s.offboards_in(st).await.unwrap().is_empty());
+	}
 }
