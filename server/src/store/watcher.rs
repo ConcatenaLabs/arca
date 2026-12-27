@@ -285,6 +285,20 @@ impl Store {
 		rows.iter().map(|r| Ok((array32(r.get(0), "txid")?, r.get::<_, i32>(1) as u32, r.get(2)))).collect()
 	}
 
+	/// Whether `script_sighting` currently holds at least one row for any
+	/// script in `scripts` (probed through `script_sighting_pkey`).
+	pub async fn any_script_sighted(&self, scripts: &[Vec<u8>]) -> Result<bool, StoreError> {
+		if scripts.is_empty() {
+			return Ok(false);
+		}
+		let conn = self.conn().await?;
+		let row = conn.query_one(
+			"SELECT EXISTS (SELECT 1 FROM script_sighting WHERE script_pubkey = ANY($1))",
+			&[&scripts],
+		).await?;
+		Ok(row.get(0))
+	}
+
 	/// The leaves whose forfeits the database holds whole (the operator's
 	/// half in) for more than one round: each two operator signatures under
 	/// one salt, which a signer that let a lost round's participation run
