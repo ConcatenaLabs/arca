@@ -215,6 +215,7 @@ struct ExplicitSteady {
 	/// `anchordepth >= max(1, anchor_depth)`.
 	ref_height: u64,
 	ref_hash: BlockHash,
+	ref_anchor_height: u64,
 	ref_depth: u64,
 	/// `FinalityService::explicit_epoch` value under which this horizon was
 	/// established; any atomic epoch bump immediately invalidates it without
@@ -303,6 +304,11 @@ pub const LAG_BLOCKS: u64 = 3;
 
 /// The most transactions a pass reads from the mempool.
 const MEMPOOL_BATCH: usize = 2_000;
+
+/// Minimum number of distinct blocks covered by the steady explicit-finality
+/// horizon before [`FinalityService::statuses_with_steady_floor`] spends a live
+/// steady probe instead of fetching those blocks directly in one small batch.
+const STEADY_STATUSES_MIN_COVERED: usize = 4;
 
 impl FinalityService {
 	/// A service following `source` into `store`. Refuses a node that does
@@ -470,6 +476,11 @@ impl FinalityService {
 		// critical section on normal block arrival while preserving concurrent
 		// reader parallelism and lock-free atomic invalidation.
 		let chain = self.chain_lock.read().await;
+		let (verified, epoch) = self.verify_steady_explicit_locked(&chain).await;
+		(verified.map(|(ref_height, _, _, _)| ref_height), epoch)
+	}
+
+	async fn verify_steady_explicit_locked(&self, chain: &ChainState) -> (Option<(u64, BlockHash, u64, u64)>, u64) {
 		let (anchor_ok, epoch) = self.load_anchor_and_epoch();
 		if !anchor_ok {
 			return (None, epoch);
@@ -491,25 +502,25 @@ impl FinalityService {
 		let mut vguard = VerifyGuard { service: self, disarmed: false };
 		let min_depth = (self.config.anchor_depth as u64).max(1);
 		let ref_hash = steady.ref_hash;
-		let (anchor_ok_live, live_ok) = match self.call(move |c| {
+		let (anchor_ok_live, live_depth) = match self.call(move |c| {
 			for _ in 0..2 {
 				if !c.anchor_status()?.ok() {
-					return Ok((false, false));
+					return Ok((false, None));
 				}
 				let node_tip = c.tip()?;
 				if c.tip_finality_steady(&node_tip)? != super::FinalitySteady::Explicit {
-					return Ok((true, false));
+					return Ok((true, None));
 				}
-				let depth_ok = c.explicit_final_ref_depth(&ref_hash)?
-					.is_some_and(|d| d >= steady.ref_depth && d >= min_depth);
-				if !depth_ok {
-					return Ok((true, false));
-				}
+				let Some(depth) = c.explicit_final_ref_depth(&ref_hash)?
+					.filter(|&d| d >= steady.ref_depth && d >= min_depth)
+				else {
+					return Ok((true, None));
+				};
 				if c.tip()? == node_tip {
-					return Ok((true, true));
+					return Ok((true, Some(depth)));
 				}
 			}
-			Ok((true, false))
+			Ok((true, None))
 		}).await {
 			Ok(pair) => pair,
 			Err(e) => {
@@ -524,13 +535,13 @@ impl FinalityService {
 			let new_epoch = self.clear_anchor_and_bump_epoch();
 			return (None, new_epoch);
 		}
-		if !live_ok {
+		let Some(live_depth) = live_depth else {
 			vguard.disarmed = true;
 			let new_epoch = self.bump_explicit_epoch();
 			return (None, new_epoch);
-		}
+		};
 		// Ensure no concurrent live verifier invalidated the epoch while our
-		// live check ran, and return the exact verified `steady.ref_height`.
+		// live check ran, and return the exact verified steady horizon.
 		let (anchor_ok_now, now_epoch) = self.load_anchor_and_epoch();
 		vguard.disarmed = true;
 		if !anchor_ok_now
@@ -539,7 +550,7 @@ impl FinalityService {
 		{
 			return (None, now_epoch);
 		}
-		(Some(steady.ref_height), epoch)
+		(Some((steady.ref_height, steady.ref_hash, steady.ref_anchor_height, live_depth)), epoch)
 	}
 
 	/// Changes to the active chain from now on.
@@ -902,6 +913,7 @@ impl FinalityService {
 					Some(d) if d >= prev.ref_depth && d >= min_depth => Some(ExplicitSteady {
 						ref_height: prev.ref_height,
 						ref_hash: prev.ref_hash,
+						ref_anchor_height: prev.ref_anchor_height,
 						ref_depth: d,
 						epoch: epoch_start,
 					}),
@@ -949,18 +961,20 @@ impl FinalityService {
 				let stop_at = verified_prev.map_or(floor, |p| floor.max(p.ref_height + 1));
 				let mut found = None;
 				for h in (stop_at..=cand_height).rev() {
-					let hash = if h == cand_height {
-						BlockHash::from_byte_array(cand_hash_raw)
-					} else {
-						let Some(row) = self.store.block_at(h).await? else { break };
-						if max_anchor.is_some_and(|limit| row.anchor_height > limit) {
-							continue;
-						}
-						BlockHash::from_byte_array(row.hash)
-					};
+					let Some(row) = self.store.block_at(h).await? else { break };
+					if max_anchor.is_some_and(|limit| row.anchor_height > limit) {
+						continue;
+					}
+					let hash = BlockHash::from_byte_array(row.hash);
 					match self.call(move |c| c.explicit_final_ref_depth(&hash)).await {
 						Ok(Some(d)) if d >= min_depth => {
-							found = Some(ExplicitSteady { ref_height: h, ref_hash: hash, ref_depth: d, epoch: epoch_start });
+							found = Some(ExplicitSteady {
+								ref_height: h,
+								ref_hash: hash,
+								ref_anchor_height: row.anchor_height,
+								ref_depth: d,
+								epoch: epoch_start,
+							});
 							break;
 						},
 						Ok(_) => {},
@@ -1216,9 +1230,37 @@ impl FinalityService {
 	/// verdict within this call. On success, the returned map contains an
 	/// entry for every input txid.
 	pub async fn statuses(&self, txids: &[Txid]) -> Result<std::collections::HashMap<Txid, Finality>, FinalityError> {
+		match self.statuses_inner(txids, false).await? {
+			Some(out) => Ok(out),
+			None => unreachable!("statuses_inner(false) always resolves"),
+		}
+	}
+
+	/// Like [`Self::statuses`], but when a large batch includes blocks at or
+	/// below the steady explicit-finality horizon, live-verifies that horizon
+	/// once under `chain_lock.read()` instead of issuing per-block header RPCs
+	/// for every historical explicit-final block. Blocks above the horizon (and
+	/// all blocks whenever live steady verification fails or is concurrently
+	/// invalidated) fall back to per-block proofs.
+	///
+	/// For blocks resolved through the steady horizon, the returned
+	/// [`Finality::Final`] `depth` is a conservative lower bound
+	/// (`min(local_depth, ref_depth) >= anchor_depth`).
+	pub async fn statuses_with_steady_floor(&self, txids: &[Txid]) -> Result<std::collections::HashMap<Txid, Finality>, FinalityError> {
+		if let Some(out) = self.statuses_inner(txids, true).await? {
+			return Ok(out);
+		}
+		self.statuses(txids).await
+	}
+
+	async fn statuses_inner(
+		&self,
+		txids: &[Txid],
+		use_steady_floor: bool,
+	) -> Result<Option<std::collections::HashMap<Txid, Finality>>, FinalityError> {
 		let chain = self.chain_lock.read().await;
 		let verified_legacy = chain.verified_legacy;
-		let anchor_ok_start = self.anchor_ok();
+		let (anchor_ok_start, epoch_start) = self.load_anchor_and_epoch();
 		let ids: Vec<[u8; 32]> = txids.iter().map(|t| t.to_byte_array()).collect();
 		let located = self.store.tx_locations(&ids).await?;
 		let mut out = std::collections::HashMap::with_capacity(txids.len());
@@ -1226,7 +1268,7 @@ impl FinalityService {
 			for t in txids {
 				out.insert(*t, Finality::NotInChain);
 			}
-			return Ok(out);
+			return Ok(Some(out));
 		}
 		let tip = self.store.tip_block().await?.ok_or_else(|| StoreError::Corrupt("a located block with no tip".into()))?;
 		let mut checked = std::collections::HashMap::new();
@@ -1245,6 +1287,56 @@ impl FinalityService {
 				to_fetch.push(block);
 			}
 		}
+		let mut steady_checked_epoch = None;
+		if use_steady_floor
+			&& self.config.certification == Certification::Required
+			&& anchor_ok_start
+			&& to_fetch.len() >= STEADY_STATUSES_MIN_COVERED
+		{
+			let required_depth = self.config.anchor_depth as u64;
+			let covered = chain.explicit_steady
+				.filter(|s| s.epoch == epoch_start)
+				.map_or(0, |s| {
+					to_fetch.iter().filter(|b| {
+						b.height <= s.ref_height
+							&& b.anchor_height <= s.ref_anchor_height
+							&& tip.anchor_height.saturating_sub(b.anchor_height) >= required_depth
+					}).count()
+				});
+			if covered >= STEADY_STATUSES_MIN_COVERED {
+				let (verified, verified_epoch) = self.verify_steady_explicit_locked(&chain).await;
+				if let Some((ref_height, ref_hash, ref_anchor_height, live_ref_depth)) = verified {
+					let stored_matches = self.store.block_at(ref_height).await?
+						.is_some_and(|row| row.hash == ref_hash.to_byte_array());
+					if stored_matches && live_ref_depth >= required_depth {
+						let mut resolved_any = false;
+						to_fetch.retain(|b| {
+							let local_depth = tip.anchor_height.saturating_sub(b.anchor_height);
+							if b.height <= ref_height
+								&& b.anchor_height <= ref_anchor_height
+								&& local_depth >= required_depth
+							{
+								checked.insert(
+									b.hash,
+									Finality::Final {
+										height: b.height,
+										block: BlockHash::from_byte_array(b.hash),
+										depth: local_depth.min(live_ref_depth),
+									},
+								);
+								resolved_any = true;
+								false
+							} else {
+								true
+							}
+						});
+						if resolved_any {
+							steady_checked_epoch = Some(verified_epoch);
+						}
+					}
+				}
+			}
+		}
 		if !to_fetch.is_empty() {
 			let highest = match self.config.certification {
 				Certification::NotOnThisChain => None,
@@ -1253,11 +1345,17 @@ impl FinalityService {
 			let mut tip_proof = None;
 			if to_fetch.len() > 1
 				&& self.config.certification == Certification::Required
-				&& (chain.explicit_steady.is_none() || to_fetch.len() >= 8)
+				&& (chain.explicit_steady.is_none_or(|s| s.epoch != self.load_anchor_and_epoch().1) || to_fetch.len() >= 8)
 			{
 				let tip_hash = BlockHash::from_byte_array(tip.hash);
 				let (tp, node_unoperational) = self.call(move |c| c.header_finality_at_tip(&tip_hash)).await?;
 				if node_unoperational {
+					if chain.explicit_steady.is_some_and(|s| s.epoch == self.load_anchor_and_epoch().1) {
+						self.bump_explicit_epoch();
+					}
+					if steady_checked_epoch.is_some() {
+						return Ok(None);
+					}
 					to_fetch.retain(|b| {
 						if highest.is_some_and(|h| b.height <= h) {
 							true
@@ -1310,6 +1408,9 @@ impl FinalityService {
 				checked.insert(block.hash, f);
 			}
 		}
+		if steady_checked_epoch.is_some_and(|e| self.load_anchor_and_epoch().1 != e) {
+			return Ok(None);
+		}
 		let degraded = anchor_ok_start && !self.anchor_ok();
 		for t in txids {
 			let f = match located.get(&t.to_byte_array()) {
@@ -1321,7 +1422,7 @@ impl FinalityService {
 			};
 			out.insert(*t, f);
 		}
-		Ok(out)
+		Ok(Some(out))
 	}
 
 	/// Where the watched transaction `txid` stands. A transaction never
