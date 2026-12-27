@@ -28,12 +28,13 @@ fn coin(n: u8, nonce: [u8; 32]) -> NewCoin {
 }
 
 /// The newest schema.
-const SCHEMA: i32 = 57;
+const SCHEMA: i32 = 58;
 
 /// What V17 and every migration after it add, taken away again, the latest
 /// first: with it, a test makes a database of an older schema from a new
 /// one, as a server before V17 left it.
-const UNDO_V17: &str = "ALTER TABLE round DROP COLUMN held; ALTER TABLE lightning_send DROP COLUMN retry_seconds; ALTER TABLE lightning_receive DROP COLUMN early_preimage; DROP TABLE leaf_cursor_epoch; DROP TRIGGER leaf_served_on_leaf ON leaf; DROP TRIGGER leaf_served_on_binding ON leaf_mailbox;
+const UNDO_V17: &str = "DROP INDEX IF EXISTS participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
+	ALTER TABLE round DROP COLUMN held; ALTER TABLE lightning_send DROP COLUMN retry_seconds; ALTER TABLE lightning_receive DROP COLUMN early_preimage; DROP TABLE leaf_cursor_epoch; DROP TRIGGER leaf_served_on_leaf ON leaf; DROP TRIGGER leaf_served_on_binding ON leaf_mailbox;
 	DROP TRIGGER leaf_served_on_output ON transfer_output; DROP FUNCTION leaf_served_of_leaf(); DROP FUNCTION leaf_served_of_binding();
 	DROP FUNCTION leaf_served_of_output(); DROP TABLE leaf_served; DROP TABLE leaf_served_claim; DROP FUNCTION leaf_served_claim_done();
 	DROP FUNCTION leaf_served_claim_all(BYTEA[]); DROP FUNCTION leaf_served_claim(BYTEA);
@@ -658,4 +659,122 @@ async fn script_sightings_require_matching_asset_and_value_and_expire_when_evict
 	}, &blk_scan).await.unwrap();
 	s.prune_mempool_sightings(&[]).await.unwrap();
 	assert!(s.sighted(&[script.clone()]).await.unwrap().contains(&script), "confirmed block sighting must persist");
+}
+
+#[tokio::test]
+async fn batch_pass_lookups_and_v58_indexes() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+
+	// V58 partial indexes are installed, valid, ready, and carry their partial predicates.
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+	let idxs: Vec<(String, String, bool, bool, String)> = conn
+		.query(
+			"SELECT c.relname, t.relname, i.indisvalid, i.indisready, COALESCE(pg_get_expr(i.indpred, i.indrelid), '')
+			 FROM pg_index i
+			 JOIN pg_class c ON c.oid = i.indexrelid
+			 JOIN pg_class t ON t.oid = i.indrelid
+			 JOIN pg_namespace n ON n.oid = c.relnamespace
+			 WHERE n.nspname = 'public' AND c.relname = ANY($1)
+			 ORDER BY c.relname",
+			&[&vec![
+				"participation_active_state",
+				"round_open_state",
+				"script_sighting_mempool",
+				"tree_sighting_mempool",
+			]],
+		)
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+		.collect();
+	assert_eq!(idxs.len(), 4);
+	assert_eq!(idxs[0].0, "participation_active_state");
+	assert_eq!(idxs[0].1, "participation");
+	assert!(idxs[0].2 && idxs[0].3 && idxs[0].4.contains("'pending'") && idxs[0].4.contains("'issued'"));
+	assert_eq!(idxs[1].0, "round_open_state");
+	assert_eq!(idxs[1].1, "round");
+	assert!(idxs[1].2 && idxs[1].3 && idxs[1].4.contains("<> 'final'"));
+	assert_eq!(idxs[2].0, "script_sighting_mempool");
+	assert_eq!(idxs[2].1, "script_sighting");
+	assert!(idxs[2].2 && idxs[2].3 && idxs[2].4.contains("= 'mempool'"));
+	assert_eq!(idxs[3].0, "tree_sighting_mempool");
+	assert_eq!(idxs[3].1, "tree_sighting");
+	assert!(idxs[3].2 && idxs[3].3 && idxs[3].4.contains("= 'mempool'"));
+
+	// Empty-slice short-circuits return empty sets without error.
+	assert!(s.nursery_txids_in_state(&[], server::store::NurseryState::Lost).await.unwrap().is_empty());
+	assert!(s.rounds_held(&[]).await.unwrap().is_empty());
+
+	// nursery_txids_in_state filters strictly by state.
+	let tx_pending = [0x11u8; 32];
+	let tx_final = [0x22u8; 32];
+	let tx_lost = [0x33u8; 32];
+	let tx_missing = [0x44u8; 32];
+	for tx in [tx_pending, tx_final, tx_lost] {
+		s.nursery_insert(&tx, &[1, 2, 3], "round", None, &[]).await.unwrap();
+	}
+	s.nursery_set_state(&tx_final, server::store::NurseryState::Final).await.unwrap();
+	s.nursery_set_state(&tx_lost, server::store::NurseryState::Lost).await.unwrap();
+	let all = [tx_pending, tx_final, tx_lost, tx_missing];
+	let lost_set = s.nursery_txids_in_state(&all, server::store::NurseryState::Lost).await.unwrap();
+	assert_eq!(lost_set.len(), 1);
+	assert!(lost_set.contains(&tx_lost));
+	let pending_set = s.nursery_txids_in_state(&all, server::store::NurseryState::Pending).await.unwrap();
+	assert_eq!(pending_set.len(), 1);
+	assert!(pending_set.contains(&tx_pending));
+
+	// rounds_held matches round_held across plain, held=true, no-sweep batch, and round_fill rounds.
+	let insert_round = |txid: [u8; 32], held: bool| {
+		let conn = &conn;
+		async move {
+			let tx_bytes: &[u8] = &[0u8; 4];
+			let fee_asset: &[u8] = &[0xaa; 32];
+			let txid_ref: &[u8] = &txid;
+			let r = conn.query_one(
+				"INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp, held)
+				 VALUES ($1, $2, 'lost', $3, 100, 1000, $4) RETURNING round_id",
+				&[&txid_ref, &tx_bytes, &fee_asset, &held],
+			).await.unwrap();
+			r.get::<_, i64>(0)
+		}
+	};
+	let r_plain = insert_round([0x51; 32], false).await;
+	let r_held = insert_round([0x52; 32], true).await;
+	let r_nosweep = insert_round([0x53; 32], false).await;
+	let r_fill = insert_round([0x54; 32], false).await;
+	let nosweep_tok = arca_covenant::clock::no_sweep_token().into_inner().to_byte_array();
+	let tok_ref: &[u8] = &nosweep_tok;
+	let asset_bytes: &[u8] = &[0xaa; 32];
+	let issuer_bytes: &[u8] = &[0x53; 32];
+	let sched_bytes: &[u8] = &[1u8];
+	conn.execute(
+		"INSERT INTO batch (round_id, vout, asset, value, token, token_vout, issuer_txid, issuer_vout, schedule, burn, radix, reserve_kind, reserve_a, reserve_b, min_leaf)
+		 VALUES ($1, 0, $2, 1000, $3, 1, $4, 0, $5, false, 4, 'fixed', 0, 0, 1)",
+		&[&r_nosweep, &asset_bytes, &tok_ref, &issuer_bytes, &sched_bytes],
+	).await.unwrap();
+	let part_id: &[u8] = &[0x61; 32];
+	let unlock_hash: &[u8] = &[0x62; 32];
+	let preimage: &[u8] = &[0x63; 32];
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 'pending', 10)",
+		&[&part_id, &unlock_hash, &preimage],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO round_fill (round_id, k, participation_id, attempt) VALUES ($1, 0, $2, 0)",
+		&[&r_fill, &part_id],
+	).await.unwrap();
+
+	let held_set = s.rounds_held(&[r_plain, r_held, r_nosweep, r_fill, 999_999]).await.unwrap();
+	assert!(!held_set.contains(&r_plain));
+	assert!(held_set.contains(&r_held));
+	assert!(held_set.contains(&r_nosweep));
+	assert!(held_set.contains(&r_fill));
+	assert_eq!(held_set.len(), 3);
+	for rid in [r_plain, r_held, r_nosweep, r_fill, 999_999] {
+		assert_eq!(held_set.contains(&rid), s.round_held(rid).await.unwrap());
+	}
 }

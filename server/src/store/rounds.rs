@@ -1,6 +1,7 @@
 //! Rounds: the transactions the operator built, their batches with every leaf
 //! the tree builder took, their offboard outputs, and their connector output.
 
+use std::collections::HashSet;
 use super::coins::{insert_coin, NewCoin};
 use super::{array32, hex, Store, StoreError};
 use tokio_postgres::GenericClient;
@@ -546,14 +547,26 @@ impl Store {
 	/// nothing would take back from an owner that never hands its forfeits
 	/// over.
 	pub async fn round_held(&self, round_id: i64) -> Result<bool, StoreError> {
+		Ok(self.rounds_held(&[round_id]).await?.contains(&round_id))
+	}
+
+	/// The subset of `round_ids` that are held rounds: flagged `held`, filling
+	/// an on-chain order (`round_fill`), or carrying a no-sweep batch.
+	pub async fn rounds_held(&self, round_ids: &[i64]) -> Result<HashSet<i64>, StoreError> {
+		if round_ids.is_empty() {
+			return Ok(HashSet::new());
+		}
 		let conn = self.conn().await?;
 		let token = arca_covenant::clock::no_sweep_token().into_inner().to_byte_array();
-		let r = conn.query_one(
-			"SELECT COALESCE((SELECT held FROM round WHERE round_id = $1), FALSE)
-			    OR EXISTS (SELECT 1 FROM round_fill WHERE round_id = $1)
-			    OR EXISTS (SELECT 1 FROM batch WHERE round_id = $1 AND token = $2)",
-			&[&round_id, &&token[..]]).await?;
-		Ok(r.get(0))
+		let rows = conn.query(
+			"SELECT r.round_id FROM round r
+			 WHERE r.round_id = ANY($1)
+			   AND (r.held
+			        OR EXISTS (SELECT 1 FROM round_fill rf WHERE rf.round_id = r.round_id)
+			        OR EXISTS (SELECT 1 FROM batch b WHERE b.round_id = r.round_id AND b.token = $2))",
+			&[&round_ids, &&token[..]],
+		).await?;
+		Ok(rows.iter().map(|r| r.get(0)).collect())
 	}
 
 	/// Whether the operator's half of the forfeits of the round `round_id` is
