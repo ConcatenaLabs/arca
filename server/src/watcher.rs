@@ -469,15 +469,22 @@ pub struct Watcher {
 /// Maximum time a confirmed-spent stale-exit sighting stays cached before it is
 /// re-verified against the node, bounding any theoretical tip-ABA window far
 /// below the exit/landing delay.
-const DEAD_SIGHTING_TTL: Duration = Duration::from_secs(300);
+const DEAD_SIGHTING_TTL: Duration = Duration::from_secs(900);
 
 /// Chunk size for batched `gettxout` checks in [`Watcher::answer_stale_exits`],
 /// isolating any per-chunk RPC failure so earlier chunks still get answered.
 const SIGHTING_BATCH: usize = 64;
 
+/// Maximum uncached spent sightings verified via `getrawtransaction` per
+/// `answer_stale_exits` call (in `SIGHTING_BATCH` sub-batches), keeping cache
+/// warm-up fast enough to complete between blocks and committing progress
+/// incrementally.
+const DEAD_SIGHTING_FILL_CAP: usize = 256;
+
 #[derive(Default)]
 struct DeadSightings {
 	gen: u64,
+	fill_cursor: usize,
 	spent: HashMap<([u8; 32], u32), Instant>,
 }
 
@@ -485,6 +492,7 @@ impl DeadSightings {
 	fn filter<T>(&mut self, gen: u64, now: Instant, sightings: Vec<T>, key: impl Fn(&T) -> ([u8; 32], u32)) -> Vec<T> {
 		if self.gen != gen {
 			self.gen = gen;
+			self.fill_cursor = 0;
 			self.spent.clear();
 			return sightings;
 		}
@@ -494,6 +502,27 @@ impl DeadSightings {
 			self.spent.retain(|k, _| live.contains(k));
 		}
 		sightings.into_iter().filter(|item| !self.spent.contains_key(&key(item))).collect()
+	}
+
+	/// Takes up to `cap` entries from `candidates` starting at the rotating
+	/// `fill_cursor`, advancing the cursor so unconfirmed/uncacheable entries
+	/// never starve confirmed-spent entries behind them.
+	fn take_fill_window(&mut self, gen: u64, candidates: &[([u8; 32], u32)], cap: usize) -> Vec<([u8; 32], u32)> {
+		if candidates.is_empty() || cap == 0 {
+			return vec![];
+		}
+		if self.gen != gen {
+			return vec![];
+		}
+		let n = candidates.len();
+		let take = n.min(cap);
+		let start = self.fill_cursor % n;
+		let mut out = Vec::with_capacity(take);
+		for i in 0..take {
+			out.push(candidates[(start + i) % n]);
+		}
+		self.fill_cursor = (start + take) % n;
+		out
 	}
 
 	fn insert_for_gen(&mut self, gen: u64, now: Instant, keys: impl IntoIterator<Item = ([u8; 32], u32)>) {
@@ -1467,57 +1496,69 @@ impl Watcher {
 		if !maybe_dead.is_empty() {
 			if let Some((Some(tip_hash), gen0)) = tip_snapshot {
 				if gen_now == gen0 && self.finality.disconnect_gen() == gen0 {
-					let dead_res = self.finality.call(move |c| -> Result<Vec<([u8; 32], u32)>, ChainError> {
-						if c.tip()? != tip_hash {
-							return Ok(vec![]);
-						}
-						let check_ops: Vec<OutPoint> = maybe_dead.iter()
-							.map(|(txid, vout)| OutPoint::new(txid_of(txid), *vout))
-							.collect();
-						let chain_unspent = c.unspent_batch(&check_ops, false)?;
-						if chain_unspent.len() != maybe_dead.len() {
-							return Err(ChainError::Answer(format!(
-								"unspent_batch returned {} entries for {} outpoints",
-								chain_unspent.len(), maybe_dead.len(),
-							)));
-						}
-						let spent_on_chain: Vec<([u8; 32], u32)> = maybe_dead.into_iter()
-							.zip(chain_unspent)
-							.filter_map(|(k, u)| u.is_none().then_some(k))
-							.collect();
-						if spent_on_chain.is_empty() {
-							return Ok(vec![]);
-						}
-						let mut unique_txids: Vec<Txid> = Vec::new();
-						let mut seen_txids: HashSet<[u8; 32]> = HashSet::new();
-						for (txid, _) in &spent_on_chain {
-							if seen_txids.insert(*txid) {
-								unique_txids.push(txid_of(txid));
+					let fill_window = {
+						let mut cache = self.dead_sightings.lock().unwrap_or_else(|e| e.into_inner());
+						cache.take_fill_window(gen0, &maybe_dead, DEAD_SIGHTING_FILL_CAP)
+					};
+					if !fill_window.is_empty() {
+						let dead_res = self.finality.call(move |c| -> Result<Vec<([u8; 32], u32)>, ChainError> {
+							let mut confirmed_dead = Vec::new();
+							for chunk in fill_window.chunks(SIGHTING_BATCH) {
+								if c.tip()? != tip_hash {
+									break;
+								}
+								let check_ops: Vec<OutPoint> = chunk.iter()
+									.map(|(txid, vout)| OutPoint::new(txid_of(txid), *vout))
+									.collect();
+								let chain_unspent = c.unspent_batch(&check_ops, false)?;
+								if chain_unspent.len() != chunk.len() {
+									return Err(ChainError::Answer(format!(
+										"unspent_batch returned {} entries for {} outpoints",
+										chain_unspent.len(), chunk.len(),
+									)));
+								}
+								let spent_on_chain: Vec<([u8; 32], u32)> = chunk.iter().copied()
+									.zip(chain_unspent)
+									.filter_map(|(k, u)| u.is_none().then_some(k))
+									.collect();
+								if spent_on_chain.is_empty() {
+									continue;
+								}
+								let mut unique_txids: Vec<Txid> = Vec::new();
+								let mut seen_txids: HashSet<[u8; 32]> = HashSet::new();
+								for (txid, _) in &spent_on_chain {
+									if seen_txids.insert(*txid) {
+										unique_txids.push(txid_of(txid));
+									}
+								}
+								let confirmed_flags = c.confirmed_txs(&unique_txids)?;
+								if confirmed_flags.len() != unique_txids.len() {
+									return Err(ChainError::Answer(format!(
+										"confirmed_txs returned {} entries for {} transactions",
+										confirmed_flags.len(), unique_txids.len(),
+									)));
+								}
+								let confirmed_set: HashSet<[u8; 32]> = unique_txids.into_iter()
+									.zip(confirmed_flags)
+									.filter_map(|(t, ok)| ok.then_some(t.to_byte_array()))
+									.collect();
+								if c.tip()? != tip_hash {
+									break;
+								}
+								confirmed_dead.extend(
+									spent_on_chain.into_iter().filter(|(txid, _)| confirmed_set.contains(txid)),
+								);
 							}
+							Ok(confirmed_dead)
+						}).await;
+						match dead_res {
+							Ok(dead) if !dead.is_empty() && self.finality.disconnect_gen() == gen0 => {
+								let mut cache = self.dead_sightings.lock().unwrap_or_else(|e| e.into_inner());
+								cache.insert_for_gen(gen0, Instant::now(), dead);
+							},
+							Ok(_) => {},
+							Err(e) => log::debug!("watcher: skipping dead-sighting cache update: {}", e),
 						}
-						let confirmed_flags = c.confirmed_txs(&unique_txids)?;
-						if confirmed_flags.len() != unique_txids.len() {
-							return Err(ChainError::Answer(format!(
-								"confirmed_txs returned {} entries for {} transactions",
-								confirmed_flags.len(), unique_txids.len(),
-							)));
-						}
-						let confirmed_set: HashSet<[u8; 32]> = unique_txids.into_iter()
-							.zip(confirmed_flags)
-							.filter_map(|(t, ok)| ok.then_some(t.to_byte_array()))
-							.collect();
-						if c.tip()? != tip_hash {
-							return Ok(vec![]);
-						}
-						Ok(spent_on_chain.into_iter().filter(|(txid, _)| confirmed_set.contains(txid)).collect())
-					}).await;
-					match dead_res {
-						Ok(dead) if !dead.is_empty() && self.finality.disconnect_gen() == gen0 => {
-							let mut cache = self.dead_sightings.lock().unwrap_or_else(|e| e.into_inner());
-							cache.insert_for_gen(gen0, Instant::now(), dead);
-						},
-						Ok(_) => {},
-						Err(e) => log::debug!("watcher: skipping dead-sighting cache update: {}", e),
 					}
 				}
 			}
@@ -4235,5 +4276,14 @@ mod tests {
 		assert_eq!(cache.filter(1, after_ttl, vec![b], |x| *x), vec![]);
 		assert_eq!(cache.spent.len(), 1);
 		assert!(cache.spent.contains_key(&b));
+
+		// Rotating fill window advances across passes without starving later entries,
+		// and a stale generation returns empty without perturbing the active cursor.
+		let all = vec![a, b, c];
+		assert_eq!(cache.take_fill_window(1, &all, 2), vec![a, b]);
+		assert_eq!(cache.take_fill_window(0, &all, 2), vec![]);
+		assert_eq!(cache.take_fill_window(1, &all, 2), vec![c, a]);
+		assert_eq!(cache.take_fill_window(1, &[], 2), vec![]);
+		assert_eq!(cache.take_fill_window(1, &all, 0), vec![]);
 	}
 }
