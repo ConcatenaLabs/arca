@@ -9150,7 +9150,7 @@ mod test {
 				let bh = BlockHash::from_byte_array(b);
 				let mut txids = std::collections::HashSet::new();
 				txids.insert(Txid::from_byte_array(b));
-				m.insert_verified_tx_block(bh, BlockHeader::default(), txids);
+				m.insert_verified_tx_block(bh, first_header(), txids);
 			}
 			assert!(m.verified_tx_blocks.len() <= VERIFIED_TX_BLOCKS_MOST);
 			assert!(m.verified_txids_count <= VERIFIED_TXIDS_MOST);
@@ -9183,15 +9183,17 @@ mod test {
 	fn stalled_tip_warns_rate_limits_survives_drop_view_and_reports_recovery() {
 		let tip_state = Arc::new(Mutex::new((265_499u64, "11".repeat(32))));
 		let srv_tip = tip_state.clone();
-		let url = mock_rpc(move |call| {
+		let (url, _srv) = spawn_mock_rpc(move |call| {
 			let id = call["id"].clone();
 			let (height, hash) = srv_tip.lock().unwrap().clone();
 			let res = match call["method"].as_str().unwrap_or("") {
 				"getblockchaininfo" => json!({
 					"chain": "test",
 					"blocks": height,
+					"headers": height,
 					"bestblockhash": hash,
 					"mediantime": 1_800_000_000u64,
+					"initialblockdownload": false,
 				}),
 				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
 				"getrawmempool" => json!([]),
