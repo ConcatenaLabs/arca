@@ -468,6 +468,10 @@ pub struct Watcher {
 	/// full `CoinRecord` lineage resolution on every watcher pass while still
 	/// checking `script_sighting` live via `Store::any_script_sighted`.
 	waiting_reassignments: std::sync::Mutex<WaitingReassignments>,
+	/// Bounded per-generation cache mapping a spent checkpoint's `leaf_id` to
+	/// its sweep token (`Option<AssetId>`), so `load_checkpoint_index` avoids
+	/// re-resolving no-sweep and non-target checkpoint lineages on every pass.
+	checkpoint_sweeps: std::sync::Mutex<CheckpointSweeps>,
 	/// The batches the last whole pass read ([`Watcher::last_read`]).
 	last_read: std::sync::Mutex<Vec<(i64, u32)>>,
 }
@@ -493,6 +497,95 @@ const WAITING_REASSIGNMENT_TTL: Duration = Duration::from_secs(900);
 
 /// Upper bound on cached waiting reassignments in memory.
 const WAITING_REASSIGNMENT_CAP: usize = 8192;
+
+/// Maximum time a checkpoint's resolved sweep token stays cached before
+/// re-resolving its `CoinRecord`.
+const CHECKPOINT_SWEEP_TTL: Duration = Duration::from_secs(900);
+
+/// Upper bound on cached checkpoint sweep tokens in memory.
+const CHECKPOINT_SWEEP_CAP: usize = 8192;
+
+struct CheckpointSweepEntry {
+	token: Option<AssetId>,
+	cached_at: Instant,
+}
+
+#[derive(Default)]
+struct CheckpointSweeps {
+	gen: u64,
+	entries: HashMap<[u8; 32], CheckpointSweepEntry>,
+	last_prune: Option<Instant>,
+}
+
+impl CheckpointSweeps {
+	fn get(&mut self, gen: u64, now: Instant, leaf_id: &[u8; 32]) -> Option<Option<AssetId>> {
+		if gen < self.gen {
+			return None;
+		}
+		if self.gen != gen {
+			self.gen = gen;
+			self.entries.clear();
+			self.last_prune = None;
+			return None;
+		}
+		match self.entries.get(leaf_id) {
+			Some(e) if now.saturating_duration_since(e.cached_at) < CHECKPOINT_SWEEP_TTL => {
+				Some(e.token)
+			},
+			Some(_) => {
+				self.entries.remove(leaf_id);
+				None
+			},
+			None => None,
+		}
+	}
+
+	fn insert(&mut self, gen: u64, now: Instant, leaf_id: [u8; 32], token: Option<AssetId>) {
+		if gen < self.gen {
+			return;
+		}
+		if self.gen != gen {
+			self.gen = gen;
+			self.entries.clear();
+			self.last_prune = None;
+		}
+		if self.entries.len() >= CHECKPOINT_SWEEP_CAP && !self.entries.contains_key(&leaf_id) {
+			let should_prune = self.last_prune
+				.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60));
+			if should_prune {
+				self.last_prune = Some(now);
+				self.entries.retain(|_, e| now.saturating_duration_since(e.cached_at) < CHECKPOINT_SWEEP_TTL);
+			}
+			if self.entries.len() >= CHECKPOINT_SWEEP_CAP {
+				return;
+			}
+		}
+		self.entries.insert(leaf_id, CheckpointSweepEntry { token, cached_at: now });
+	}
+
+	fn select_checkpoint_candidates(
+		&mut self,
+		gen: u64,
+		now: Instant,
+		live_candidates: Vec<([u8; 32], [u8; 32], u32)>,
+		wanted_tokens: &HashSet<AssetId>,
+	) -> Vec<([u8; 32], OutPoint)> {
+		let mut checked_ops: HashSet<OutPoint> = HashSet::new();
+		let mut to_check: Vec<([u8; 32], OutPoint)> = Vec::new();
+		for (leaf_id, txid, vout) in live_candidates {
+			let op = OutPoint::new(txid_of(&txid), vout);
+			if !checked_ops.insert(op) {
+				continue;
+			}
+			match self.get(gen, now, &leaf_id) {
+				Some(None) => continue,
+				Some(Some(token)) if !wanted_tokens.contains(&token) => continue,
+				_ => to_check.push((leaf_id, op)),
+			}
+		}
+		to_check
+	}
+}
 
 struct WaitingReassignment {
 	missing_scripts: Vec<Vec<u8>>,
@@ -566,6 +659,9 @@ struct DeadSightings {
 
 impl DeadSightings {
 	fn filter<T>(&mut self, gen: u64, now: Instant, sightings: Vec<T>, key: impl Fn(&T) -> ([u8; 32], u32)) -> Vec<T> {
+		if gen < self.gen {
+			return sightings;
+		}
 		if self.gen != gen {
 			self.gen = gen;
 			self.fill_cursor = 0;
@@ -578,6 +674,23 @@ impl DeadSightings {
 			self.spent.retain(|k, _| live.contains(k));
 		}
 		sightings.into_iter().filter(|item| !self.spent.contains_key(&key(item))).collect()
+	}
+
+	/// Filters a subset of sightings (such as checkpoint-only sightings in
+	/// `load_checkpoint_index`) without pruning unrelated cached entries (such
+	/// as dead leaf sightings).
+	fn filter_subset<T>(&mut self, gen: u64, now: Instant, items: Vec<T>, key: impl Fn(&T) -> ([u8; 32], u32)) -> Vec<T> {
+		if gen < self.gen {
+			return items;
+		}
+		if self.gen != gen {
+			self.gen = gen;
+			self.fill_cursor = 0;
+			self.spent.clear();
+			return items;
+		}
+		self.spent.retain(|_, &mut cached_at| now.saturating_duration_since(cached_at) < DEAD_SIGHTING_TTL);
+		items.into_iter().filter(|item| !self.spent.contains_key(&key(item))).collect()
 	}
 
 	/// Takes up to `cap` entries from `candidates` starting at the rotating
@@ -672,6 +785,7 @@ impl Watcher {
 			expiry_retries: Mutex::new(ExpiryRetryQueue::default()),
 			dead_sightings: std::sync::Mutex::new(DeadSightings::default()),
 			waiting_reassignments: std::sync::Mutex::new(WaitingReassignments::default()),
+			checkpoint_sweeps: std::sync::Mutex::new(CheckpointSweeps::default()),
 			last_read: std::sync::Mutex::new(vec![]),
 		})
 	}
@@ -3070,13 +3184,17 @@ impl Watcher {
 		let mut swept: BTreeSet<(i64, u32)> = selected_retries.iter().copied().filter(|k| !have.contains(k)).collect();
 		swept.extend(swept_keys.into_iter().filter(|k| !have.contains(k)));
 		todo.extend(self.batch_rows(&swept).await?);
+		let wanted_tokens: HashSet<AssetId> = todo.iter()
+			.filter(|(r, _)| matches!(r.state, RoundState::Final | RoundState::Broadcast))
+			.filter_map(|(_, b)| ClockSchedule::decode(&b.schedule).ok().map(|s| s.token))
+			.collect();
 		let mut checkpoint_index: Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>> = None;
 		let mut outcomes: Vec<((i64, u32), bool, bool)> = Vec::new();
 		for (round, b) in todo.iter().filter(|(r, _)| matches!(r.state, RoundState::Final | RoundState::Broadcast)) {
 			let key = (round.round_id, b.vout);
 			let what = format!("the expiry of the batch at output {} of round {}", b.vout, round.round_id);
 			let before = self.acted.load(std::sync::atomic::Ordering::SeqCst);
-			let r = Box::pin(self.expire(round, b, now, &mut checkpoint_index)).await.map(|()| Step::Done);
+			let r = Box::pin(self.expire(round, b, now, &wanted_tokens, &mut checkpoint_index)).await.map(|()| Step::Done);
 			let failed = !matches!(r, Ok(Step::Done));
 			Self::item(&what, r)?;
 			let published = self.acted.load(std::sync::atomic::Ordering::SeqCst) != before;
@@ -3113,6 +3231,7 @@ impl Watcher {
 	}
 
 	async fn expire(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime,
+		wanted_tokens: &HashSet<AssetId>,
 		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>) -> Result<(), WatcherError>
 	{
 		let schedule = ClockSchedule::decode(&b.schedule).map_err(build("the schedule"))?;
@@ -3171,7 +3290,7 @@ impl Watcher {
 				{
 					return Ok(());
 				}
-				let swept = self.sweepable(round, b, &schedule, checkpoint_index).await?;
+				let swept = self.sweepable(round, b, &schedule, wanted_tokens, checkpoint_index).await?;
 				if swept.is_empty() {
 					return Ok(());
 				}
@@ -3298,10 +3417,11 @@ impl Watcher {
 	/// every node, entry and checkpoint of it on the chain, unspent, past its
 	/// own notice, that no transaction of the watcher's spends.
 	async fn sweepable(&self, round: &RoundRow, b: &crate::store::BatchRow, schedule: &ClockSchedule,
+		wanted_tokens: &HashSet<AssetId>,
 		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>) -> Result<Vec<Sweepable>, WatcherError>
 	{
 		if b.kind == arca_covenant::BatchKind::Accumulator {
-			return self.accumulator_sweepable(round, b, schedule, checkpoint_index).await;
+			return self.accumulator_sweepable(round, b, schedule, wanted_tokens, checkpoint_index).await;
 		}
 		let tree = self.tree(round, b.vout).await?;
 		let mut out: Vec<Sweepable> = vec![];
@@ -3327,7 +3447,7 @@ impl Watcher {
 			};
 			out.extend(item);
 		}
-		self.checkpoints_sweepable(schedule, &mut out, &mut seen, checkpoint_index).await?;
+		self.checkpoints_sweepable(schedule, wanted_tokens, &mut out, &mut seen, checkpoint_index).await?;
 		Ok(out)
 	}
 
@@ -3336,6 +3456,7 @@ impl Watcher {
 	/// unspent, past its own notice, and the checkpoints of its coins; none
 	/// that a transaction of the watcher's spends.
 	async fn accumulator_sweepable(&self, round: &RoundRow, b: &crate::store::BatchRow, schedule: &ClockSchedule,
+		wanted_tokens: &HashSet<AssetId>,
 		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>)
 		-> Result<Vec<Sweepable>, WatcherError>
 	{
@@ -3358,7 +3479,7 @@ impl Watcher {
 			}
 			out.extend(acc.leaves().get(s.idx as usize).and_then(|l| l.entry.sweepable(op, l.entry_value)));
 		}
-		self.checkpoints_sweepable(schedule, &mut out, &mut seen, checkpoint_index).await?;
+		self.checkpoints_sweepable(schedule, wanted_tokens, &mut out, &mut seen, checkpoint_index).await?;
 		Ok(out)
 	}
 
@@ -3366,23 +3487,88 @@ impl Watcher {
 	/// checkpoints grouped by their batch's sweep token so `checkpoints_sweepable`
 	/// does O(1) lookup per batch instead of scanning every checkpoint sighting
 	/// across the database on every batch in `expiries()`.
-	async fn load_checkpoint_index(&self) -> Result<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>, WatcherError> {
+	///
+	/// Filters out already-known dead sightings (via `dead_sightings` without
+	/// pruning unrelated leaf entries), skips checkpoints cached as having no
+	/// sweep or a non-target sweep token, and batches remaining `gettxout`
+	/// confirmation checks in `SIGHTING_BATCH` chunks.
+	async fn load_checkpoint_index(&self, wanted_tokens: &HashSet<AssetId>)
+		-> Result<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>, WatcherError>
+	{
 		let mut by_token: HashMap<AssetId, Vec<(OutPoint, ValidCoin)>> = HashMap::new();
-		let mut checked_ops: HashSet<OutPoint> = HashSet::new();
-		for (kind, leaf_id, txid, vout) in self.store.spent_coin_sightings().await? {
-			if kind != ScriptKind::Checkpoint {
-				continue;
-			}
-			let op = OutPoint::new(txid_of(&txid), vout);
-			if !checked_ops.insert(op) || !self.confirmed(op).await? || self.spending(&op).await? {
-				continue;
-			}
-			let coin = match self.coin(&leaf_id).await {
-				Ok(c) => c,
-				Err(_) => continue,
+		if wanted_tokens.is_empty() {
+			return Ok(by_token);
+		}
+		let tip_snapshot = match self.finality.synced_tip_and_disconnect_gen().await {
+			Ok(pair) => Some(pair),
+			Err(e) => {
+				log::warn!("watcher: skipping dead-sighting cache in checkpoint index (tip snapshot failed: {})", e);
+				None
+			},
+		};
+		let checkpoints: Vec<([u8; 32], [u8; 32], u32)> = self.store.spent_coin_sightings().await?
+			.into_iter()
+			.filter_map(|(kind, leaf_id, txid, vout)| (kind == ScriptKind::Checkpoint).then_some((leaf_id, txid, vout)))
+			.collect();
+		if checkpoints.is_empty() {
+			return Ok(by_token);
+		}
+		let now = Instant::now();
+		let gen_now = self.finality.disconnect_gen();
+		let live_candidates = if tip_snapshot.is_some() {
+			let mut dead = self.dead_sightings.lock().unwrap_or_else(|e| e.into_inner());
+			dead.filter_subset(gen_now, now, checkpoints, |(_, txid, vout)| (*txid, *vout))
+		} else {
+			checkpoints
+		};
+		let to_check = {
+			let mut sweeps = self.checkpoint_sweeps.lock().unwrap_or_else(|e| e.into_inner());
+			sweeps.select_checkpoint_candidates(gen_now, now, live_candidates, wanted_tokens)
+		};
+		if to_check.is_empty() {
+			return Ok(by_token);
+		}
+		for chunk in to_check.chunks(SIGHTING_BATCH) {
+			let ops: Vec<OutPoint> = chunk.iter().map(|(_, op)| *op).collect();
+			let batch_res = self.finality.call(move |c| c.unspent_batch(&ops, true)).await;
+			let confirmed_flags: Vec<bool> = match batch_res {
+				Ok(v) if v.len() == chunk.len() => v.into_iter().map(|u| u.is_some_and(|c| c > 0)).collect(),
+				Ok(v) => {
+					log::warn!(
+						"watcher: checkpoint index unspent_batch returned {} entries for {} outpoints; falling back to per-item checks",
+						v.len(), chunk.len(),
+					);
+					let mut per_item = Vec::with_capacity(chunk.len());
+					for (_, op) in chunk {
+						per_item.push(self.confirmed(*op).await?);
+					}
+					per_item
+				},
+				Err(e) => {
+					log::warn!("watcher: checkpoint index unspent_batch failed ({}); falling back to per-item checks", e);
+					let mut per_item = Vec::with_capacity(chunk.len());
+					for (_, op) in chunk {
+						per_item.push(self.confirmed(*op).await?);
+					}
+					per_item
+				},
 			};
-			if let Some(sweep) = coin.checkpoint().sweep {
-				by_token.entry(sweep.token).or_default().push((op, coin));
+			for ((leaf_id, op), is_confirmed) in chunk.iter().zip(confirmed_flags) {
+				if !is_confirmed || self.spending(op).await? {
+					continue;
+				}
+				let coin = match self.coin(leaf_id).await {
+					Ok(c) => c,
+					Err(_) => continue,
+				};
+				let sweep_token = coin.checkpoint().sweep.map(|s| s.token);
+				if self.finality.disconnect_gen() == gen_now {
+					let mut sweeps = self.checkpoint_sweeps.lock().unwrap_or_else(|e| e.into_inner());
+					sweeps.insert(gen_now, Instant::now(), *leaf_id, sweep_token);
+				}
+				if let Some(token) = sweep_token.filter(|t| wanted_tokens.contains(t)) {
+					by_token.entry(token).or_default().push((*op, coin));
+				}
 			}
 		}
 		Ok(by_token)
@@ -3390,7 +3576,8 @@ impl Watcher {
 
 	/// Adds to `out` every checkpoint of a coin from the batch of
 	/// `schedule`'s token that a sweep can take now.
-	async fn checkpoints_sweepable(&self, schedule: &ClockSchedule, out: &mut Vec<Sweepable>, seen: &mut HashSet<OutPoint>,
+	async fn checkpoints_sweepable(&self, schedule: &ClockSchedule, wanted_tokens: &HashSet<AssetId>,
+		out: &mut Vec<Sweepable>, seen: &mut HashSet<OutPoint>,
 		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>)
 		-> Result<(), WatcherError>
 	{
@@ -3398,7 +3585,7 @@ impl Watcher {
 			return Ok(());
 		}
 		if checkpoint_index.is_none() {
-			*checkpoint_index = Some(self.load_checkpoint_index().await?);
+			*checkpoint_index = Some(self.load_checkpoint_index(wanted_tokens).await?);
 		}
 		let Some(candidates) = checkpoint_index.as_ref().and_then(|m| m.get(&schedule.token)) else {
 			return Ok(());
@@ -4439,5 +4626,128 @@ mod tests {
 		cache.remove(&t1);
 		assert_eq!(cache.get(1, after_ttl, &t1), None);
 		assert_eq!(cache.get(1, after_ttl, &t2), Some(s2));
+	}
+
+	#[test]
+	fn dead_sightings_filter_subset_preserves_other_entries() {
+		let mut cache = super::DeadSightings::default();
+		let leaf_key = ([0x11u8; 32], 0u32);
+		let cp_dead = ([0x22u8; 32], 1u32);
+		let cp_live = ([0x33u8; 32], 2u32);
+		let t0 = std::time::Instant::now();
+
+		// Prime cache with both a dead leaf sighting and a dead checkpoint sighting.
+		let _ = cache.filter(1, t0, vec![leaf_key, cp_dead, cp_live], |&k| k);
+		cache.insert_for_gen(1, t0, [leaf_key, cp_dead]);
+
+		// Filtering a checkpoint-only subset must filter cp_dead WITHOUT pruning leaf_key.
+		let kept = cache.filter_subset(1, t0 + std::time::Duration::from_secs(10), vec![cp_dead, cp_live], |&k| k);
+		assert_eq!(kept, vec![cp_live]);
+		assert!(cache.spent.contains_key(&leaf_key), "subset filter must not evict unrelated dead leaf sightings");
+
+		// Stale generation (gen < self.gen) returns items unfiltered without rolling back self.gen
+		// for both `filter` and `filter_subset`.
+		let stale = cache.filter_subset(0, t0 + std::time::Duration::from_secs(10), vec![cp_dead, cp_live], |&k| k);
+		assert_eq!(stale, vec![cp_dead, cp_live]);
+		let stale_full = cache.filter(0, t0 + std::time::Duration::from_secs(10), vec![leaf_key, cp_dead, cp_live], |&k| k);
+		assert_eq!(stale_full, vec![leaf_key, cp_dead, cp_live]);
+		assert!(cache.spent.contains_key(&leaf_key));
+
+		// Forward generation bump clears the cache.
+		let after_reorg = cache.filter_subset(2, t0 + std::time::Duration::from_secs(10), vec![cp_dead, cp_live], |&k| k);
+		assert_eq!(after_reorg, vec![cp_dead, cp_live]);
+		assert!(cache.spent.is_empty());
+	}
+
+	#[test]
+	fn checkpoint_sweeps_caches_none_and_some_expires_ttl_and_clears_on_rollback() {
+		let mut cache = super::CheckpointSweeps::default();
+		let l1 = [0x11u8; 32];
+		let l2 = [0x22u8; 32];
+		let tok = elements::AssetId::from_byte_array([0x44u8; 32]);
+		let t0 = std::time::Instant::now();
+
+		assert_eq!(cache.get(0, t0, &l1), None);
+		cache.insert(0, t0, l1, None);
+		cache.insert(0, t0, l2, Some(tok));
+		assert_eq!(cache.get(0, t0 + std::time::Duration::from_secs(30), &l1), Some(None));
+		assert_eq!(cache.get(0, t0 + std::time::Duration::from_secs(30), &l2), Some(Some(tok)));
+
+		// TTL expiration evicts entries and hits do not refresh TTL.
+		let near_ttl = t0 + super::CHECKPOINT_SWEEP_TTL - std::time::Duration::from_secs(1);
+		assert_eq!(cache.get(0, near_ttl, &l1), Some(None));
+		let after_ttl = t0 + super::CHECKPOINT_SWEEP_TTL + std::time::Duration::from_secs(1);
+		assert_eq!(cache.get(0, after_ttl, &l1), None);
+		assert_eq!(cache.get(0, after_ttl, &l2), None);
+		assert!(cache.entries.is_empty());
+
+		// Rollback clears all entries; stale-generation lookups/inserts neither roll back
+		// `self.gen` nor evict gen-1 entries.
+		cache.insert(0, after_ttl, l1, Some(tok));
+		assert_eq!(cache.get(1, after_ttl, &l1), None);
+		assert!(cache.entries.is_empty());
+		cache.insert(1, after_ttl, l2, Some(tok));
+		assert_eq!(cache.get(0, after_ttl, &l2), None);
+		cache.insert(0, after_ttl, l1, Some(tok));
+		assert_eq!(cache.gen, 1);
+		assert_eq!(cache.get(1, after_ttl, &l1), None);
+		assert_eq!(cache.get(1, after_ttl, &l2), Some(Some(tok)));
+
+		// Candidate selection skips cached no-sweep and non-wanted tokens, deduplicates outpoints,
+		// and admits cache misses and wanted tokens.
+		let tok_other = elements::AssetId::from_byte_array([0x55u8; 32]);
+		let l_none = [0x31u8; 32];
+		let l_other = [0x32u8; 32];
+		let l_wanted = [0x33u8; 32];
+		let l_miss = [0x34u8; 32];
+		let mut sel = super::CheckpointSweeps::default();
+		sel.insert(1, after_ttl, l_none, None);
+		sel.insert(1, after_ttl, l_other, Some(tok_other));
+		sel.insert(1, after_ttl, l_wanted, Some(tok));
+		let mut wanted = std::collections::HashSet::new();
+		wanted.insert(tok);
+		let op_wanted = ([0xaa; 32], 0u32);
+		let op_miss = ([0xbb; 32], 1u32);
+		let chosen = sel.select_checkpoint_candidates(1, after_ttl, vec![
+			(l_none, [0x01; 32], 0),
+			(l_other, [0x02; 32], 0),
+			(l_wanted, op_wanted.0, op_wanted.1),
+			(l_miss, op_wanted.0, op_wanted.1), // duplicate outpoint: ignored
+			(l_miss, op_miss.0, op_miss.1),
+		], &wanted);
+		assert_eq!(chosen, vec![
+			(l_wanted, elements::OutPoint::new(super::txid_of(&op_wanted.0), op_wanted.1)),
+			(l_miss, elements::OutPoint::new(super::txid_of(&op_miss.0), op_miss.1)),
+		]);
+
+		// Capacity enforcement and 60s rate-limited TTL pruning on saturation.
+		let mut cap_cache = super::CheckpointSweeps::default();
+		let t_fill = std::time::Instant::now();
+		for i in 0..super::CHECKPOINT_SWEEP_CAP {
+			let mut key = [0u8; 32];
+			key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+			cap_cache.insert(1, t_fill, key, None);
+		}
+		assert_eq!(cap_cache.entries.len(), super::CHECKPOINT_SWEEP_CAP);
+		let overflow_a = [0xeeu8; 32];
+		let overflow_b = [0xefu8; 32];
+		let overflow_c = [0xffu8; 32];
+		// Trigger the first saturation prune 10s before TTL expiry: entries are still live, so
+		// overflow_a is dropped and `last_prune` is recorded.
+		let t_pre_expiry = t_fill + super::CHECKPOINT_SWEEP_TTL - std::time::Duration::from_secs(10);
+		cap_cache.insert(1, t_pre_expiry, overflow_a, Some(tok));
+		assert_eq!(cap_cache.entries.len(), super::CHECKPOINT_SWEEP_CAP);
+		assert_eq!(cap_cache.get(1, t_pre_expiry, &overflow_a), None);
+		// 20s later (past TTL, but only 20s since `last_prune` < 60s cooldown): pruning is
+		// suppressed, so overflow_b is still dropped.
+		let t_cooldown = t_pre_expiry + std::time::Duration::from_secs(20);
+		cap_cache.insert(1, t_cooldown, overflow_b, Some(tok));
+		assert_eq!(cap_cache.entries.len(), super::CHECKPOINT_SWEEP_CAP);
+		assert_eq!(cap_cache.get(1, t_cooldown, &overflow_b), None);
+		// Once >=60s have elapsed since `last_prune`, saturation prunes expired entries and admits overflow_c.
+		let t_after_cooldown = t_pre_expiry + std::time::Duration::from_secs(61);
+		cap_cache.insert(1, t_after_cooldown, overflow_c, Some(tok));
+		assert_eq!(cap_cache.entries.len(), 1);
+		assert_eq!(cap_cache.get(1, t_after_cooldown, &overflow_c), Some(Some(tok)));
 	}
 }
