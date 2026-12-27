@@ -1262,7 +1262,7 @@ async fn statuses_short_circuits_node_unoperational_and_preserves_legacy_boundar
 	// 5. Certification::NotOnThisChain must NOT short-circuit legacy blocks as
 	// Unsettled even when the explicit tip reports node-global non-operational.
 	let db_nocert = TestDb::new().await;
-	let chain_nocert = Arc::new(FakeChain::new(true));
+	let chain_nocert = Arc::new(FakeChain::new(false));
 	let counted_nocert = CountingSource::new(chain_nocert.clone());
 	let f_nocert = FinalityService::new(
 		db_nocert.store.clone(),
