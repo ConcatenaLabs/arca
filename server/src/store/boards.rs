@@ -16,11 +16,14 @@ pub enum BoardState {
 }
 
 impl BoardState {
-	fn as_str(self) -> &'static str {
+	/// Static SQL literal so PostgreSQL proves partial-index predicates
+	/// (`board_not_credited`, `board_credited`), which a STABLE
+	/// `$1::text::board_state` cast prevents.
+	fn sql_literal(self) -> &'static str {
 		match self {
-			BoardState::Pending => "pending",
-			BoardState::Credited => "credited",
-			BoardState::Lost => "lost",
+			BoardState::Pending => "'pending'::board_state",
+			BoardState::Credited => "'credited'::board_state",
+			BoardState::Lost => "'lost'::board_state",
 		}
 	}
 
@@ -126,8 +129,10 @@ impl Store {
 
 	pub async fn boards_in(&self, state: BoardState) -> Result<Vec<BoardRow>, StoreError> {
 		let conn = self.conn().await?;
-		let rows = conn.query(&format!("SELECT {} FROM board WHERE state = $1::text::board_state ORDER BY created_at", BOARD_COLUMNS),
-			&[&state.as_str()]).await?;
+		let rows = conn.query(
+			&format!("SELECT {} FROM board WHERE state = {} ORDER BY created_at", BOARD_COLUMNS, state.sql_literal()),
+			&[],
+		).await?;
 		rows.iter().map(board_row).collect()
 	}
 

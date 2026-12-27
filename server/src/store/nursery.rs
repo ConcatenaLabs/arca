@@ -25,6 +25,17 @@ impl NurseryState {
 		}
 	}
 
+	/// Static SQL literal so PostgreSQL proves partial-index predicates
+	/// (`nursery_tx_not_final`, `nursery_tx_final`), which a STABLE
+	/// `$1::text::nursery_state` cast prevents.
+	fn sql_literal(self) -> &'static str {
+		match self {
+			NurseryState::Pending => "'pending'::nursery_state",
+			NurseryState::Final => "'final'::nursery_state",
+			NurseryState::Lost => "'lost'::nursery_state",
+		}
+	}
+
 	pub(crate) fn parse(s: &str) -> Result<NurseryState, StoreError> {
 		Ok(match s {
 			"pending" => NurseryState::Pending,
@@ -110,8 +121,8 @@ impl Store {
 		let conn = self.conn().await?;
 		let ids: Vec<&[u8]> = txids.iter().map(|t| t.as_slice()).collect();
 		let rows = conn.query(
-			"SELECT txid FROM nursery_tx WHERE txid = ANY($1) AND state = $2::text::nursery_state",
-			&[&ids, &state.as_str()],
+			&format!("SELECT txid FROM nursery_tx WHERE txid = ANY($1) AND state = {}", state.sql_literal()),
+			&[&ids],
 		).await?;
 		let mut out = HashSet::with_capacity(rows.len());
 		for r in rows {
@@ -143,8 +154,11 @@ impl Store {
 	pub async fn nursery_in(&self, state: NurseryState) -> Result<Vec<NurseryRow>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(
-			&format!("SELECT {} FROM nursery_tx WHERE state = $1::text::nursery_state ORDER BY created_at, txid", NURSERY_COLUMNS),
-			&[&state.as_str()],
+			&format!(
+				"SELECT {} FROM nursery_tx WHERE state = {} ORDER BY created_at, txid",
+				NURSERY_COLUMNS, state.sql_literal(),
+			),
+			&[],
 		).await?;
 		rows.iter().map(nursery_row).collect()
 	}
