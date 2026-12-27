@@ -93,14 +93,31 @@ impl Pass {
 				"FROM script_sighting s JOIN arca_script a ON a.script_pubkey = s.script_pubkey JOIN leaf l ON l.leaf_id = a.leaf_id
 				 WHERE a.kind IN ('leaf', 'checkpoint') AND l.state = 'spent' AND NOT {}{}",
 				super::watcher::spent_final("s.txid", "s.vout"), only(k, v))),
-			Pass::TransferForfeit => (String::new(), format!(
-				"FROM leaf l JOIN forfeit f ON f.leaf_id = l.leaf_id
-				 WHERE l.kind = 'transfer' AND l.state = 'spent'
-				   AND NOT EXISTS (SELECT 1 FROM watcher_tx fw
-				                   JOIN watcher_input wi ON wi.prev_txid = fw.txid AND wi.prev_vout = 0
-				                   JOIN watcher_tx cw ON cw.txid = wi.txid AND cw.kind = 'claim'
-				                   JOIN nursery_tx n ON n.txid = cw.txid
-				                   WHERE fw.kind = 'forfeit' AND fw.subject = l.leaf_id AND n.state = 'final'){}", only(k, v))),
+			// Only transfers resting on boards alone are recovered by
+			// `Watcher::recover_board_transfers`; exclude rows with a proven
+			// `batch` ancestor (Rust's `boards_alone` remains the final check).
+			Pass::TransferForfeit => (format!(
+				"WITH RECURSIVE tf_seeds AS MATERIALIZED (
+				   SELECT DISTINCT l.leaf_id FROM leaf l JOIN forfeit f ON f.leaf_id = l.leaf_id
+				   WHERE l.kind = 'transfer' AND l.state = 'spent'
+				     AND NOT EXISTS (SELECT 1 FROM watcher_tx fw
+				                     JOIN watcher_input wi ON wi.prev_txid = fw.txid AND wi.prev_vout = 0
+				                     JOIN watcher_tx cw ON cw.txid = wi.txid AND cw.kind = 'claim'
+				                     JOIN nursery_tx n ON n.txid = cw.txid
+				                     WHERE fw.kind = 'forfeit' AND fw.subject = l.leaf_id AND n.state = 'final'){}),
+				 tf_up (root, leaf_id, depth) AS (
+				   SELECT leaf_id, leaf_id, 0 FROM tf_seeds
+				   UNION
+				   SELECT u.root, p.parent, u.depth + 1 FROM tf_up u
+				   JOIN transfer_output o ON o.leaf_id = u.leaf_id
+				   JOIN LATERAL (SELECT ti.leaf_id AS parent FROM transfer_input ti WHERE ti.transfer_id = o.transfer_id
+				                 UNION ALL SELECT f.order_leaf FROM order_fill f WHERE f.transfer_id = o.transfer_id) p ON true
+				   WHERE u.depth < 16),
+				 tf_has_batch AS MATERIALIZED (
+				   SELECT DISTINCT u.root FROM tf_up u JOIN leaf bl ON bl.leaf_id = u.leaf_id WHERE bl.kind = 'batch')",
+				only(k, v)),
+				"FROM tf_seeds s JOIN leaf l ON l.leaf_id = s.leaf_id
+				 WHERE NOT EXISTS (SELECT 1 FROM tf_has_batch hb WHERE hb.root = l.leaf_id)".into()),
 			Pass::Forfeit => (String::new(), format!(
 				"FROM watcher_tx w JOIN nursery_tx n ON n.txid = w.txid
 				 WHERE w.kind = 'forfeit' AND n.state <> 'lost' AND NOT {}{}", super::watcher::spent_final("w.txid", "0"), only(k, v))),

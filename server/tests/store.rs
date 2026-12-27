@@ -1080,3 +1080,121 @@ async fn state_queries_and_v60_board_index() {
 		assert!(s.offboards_in(st).await.unwrap().is_empty());
 	}
 }
+
+/// `Pass::TransferForfeit` keeps forfeited transfer leaves whose bases are
+/// boards alone and prunes transfer leaves rooted in any batch leaf (pure
+/// batch or mixed board+batch), keeping `pass_open` bounded to board-only
+/// transfer recoveries.
+#[tokio::test]
+async fn transfer_forfeit_pass_prunes_batch_rooted_and_keeps_board_rooted_transfers() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, bg) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = bg.await; });
+
+	let insert_leaf = |id: u8, kind: &'static str, spent: bool| {
+		let conn = &conn;
+		async move {
+			let leaf_id = [id; 32];
+			let mut spk = vec![0x51, 0x20];
+			spk.extend_from_slice(&[id; 32]);
+			let asset = [0xaau8; 32];
+			let owner = [id.wrapping_add(0x40); 32];
+			let script_kind = if kind == "board" { "board" } else { "leaf" };
+			conn.execute(
+				"INSERT INTO arca_script (script_pubkey, kind, leaf_id) VALUES ($1, $2, $3)",
+				&[&spk, &script_kind, &&leaf_id[..]],
+			).await.unwrap();
+			let state = if spent { "spent" } else { "live" };
+			let spent_by: Option<Vec<u8>> = spent.then(|| vec![0xee; 32]);
+			conn.execute(
+				"INSERT INTO leaf (leaf_id, kind, asset, value, owner_key, script_pubkey, hops, record, state, spent_by)
+				 VALUES ($1, $2::text::leaf_kind, $3, 1000, $4, $5, 1, $6, $7::text::leaf_state, $8)",
+				&[&&leaf_id[..], &kind, &&asset[..], &&owner[..], &spk, &&vec![id][..], &state, &spent_by],
+			).await.unwrap();
+			leaf_id
+		}
+	};
+
+	let insert_transfer = |tx_byte: u8, inputs: &[[u8; 32]], out: [u8; 32]| {
+		let conn = &conn;
+		let inputs = inputs.to_vec();
+		async move {
+			let tid = [tx_byte; 32];
+			let req_hash = [tx_byte.wrapping_add(1); 32];
+			conn.execute(
+				"INSERT INTO transfer (transfer_id, request_hash, state) VALUES ($1, $2, 'signed')",
+				&[&&tid[..], &&req_hash[..]],
+			).await.unwrap();
+			let sig = [0x44u8; 64];
+			for (idx, inp) in inputs.iter().enumerate() {
+				conn.execute(
+					"INSERT INTO transfer_input (transfer_id, idx, leaf_id, checkpoint_value, checkpoint_owner_sig, reassignment_owner_sig)
+					 VALUES ($1, $2, $3, 1000, $4, $4)",
+					&[&&tid[..], &(idx as i16), &&inp[..], &&sig[..]],
+				).await.unwrap();
+			}
+			let mailbox = [tx_byte.wrapping_add(2); 32];
+			conn.execute(
+				"INSERT INTO transfer_output (transfer_id, idx, leaf_id, mailbox_key) VALUES ($1, 0::smallint, $2, $3)",
+				&[&&tid[..], &&out[..], &&mailbox[..]],
+			).await.unwrap();
+		}
+	};
+
+	// Distinct base leaves (transfer_input.leaf_id is unique).
+	let board_base = insert_leaf(0x11, "board", true).await;
+	let batch_base = insert_leaf(0x12, "batch", true).await;
+	let board_base2 = insert_leaf(0x13, "board", true).await;
+	let batch_base2 = insert_leaf(0x14, "batch", true).await;
+	// Three spent transfer leaves with forfeits:
+	// 1. pure board-rooted (2 hops: board -> hop1 -> board_tf)
+	let hop1 = insert_leaf(0x21, "transfer", true).await;
+	let board_tf = insert_leaf(0x22, "transfer", true).await;
+	insert_transfer(0x81, &[board_base], hop1).await;
+	insert_transfer(0x83, &[hop1], board_tf).await;
+	// 2. pure batch-rooted
+	let batch_tf = insert_leaf(0x23, "transfer", true).await;
+	insert_transfer(0x85, &[batch_base], batch_tf).await;
+	// 3. mixed board + batch
+	let mixed_tf = insert_leaf(0x24, "transfer", true).await;
+	insert_transfer(0x87, &[board_base2, batch_base2], mixed_tf).await;
+
+	// Create a minimal round + participation + forfeit for all three transfers.
+	conn.execute(
+		"INSERT INTO round (round_id, txid, tx, fee_asset, fee, state, created_mtp)
+		 VALUES (1, $1, $2, $3, 100, 'final', 1000)",
+		&[&&[0x99u8; 32][..], &&vec![1u8][..], &&[0xaau8; 32][..]],
+	).await.unwrap();
+	let pid = [0x77u8; 32];
+	let uhash = [0x78u8; 32];
+	let preimage = [0x79u8; 32];
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, round_id, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 1, 'released', 10)",
+		&[&&pid[..], &&uhash[..], &&preimage[..]],
+	).await.unwrap();
+	let conn_asset = [0xbbu8; 32];
+	for leaf in [board_tf, batch_tf, mixed_tf] {
+		conn.execute(
+			"INSERT INTO forfeit (leaf_id, round_id, participation_id, attempt, owner_sig, refund_delay_units, margin, unlock_hash, connector_asset)
+			 VALUES ($1, 1, $2, 0, $3, 10, 100, $4, $5)",
+			&[&&leaf[..], &&pid[..], &&[0x55u8; 64][..], &&uhash[..], &&conn_asset[..]],
+		).await.unwrap();
+	}
+
+	let pass = server::store::open::Pass::TransferForfeit;
+	s.keep_open(&[pass]).await.unwrap();
+	let (whole, missing) = s.recount_open(pass).await.unwrap();
+	assert_eq!(missing, 0, "recount must find zero missing rows");
+	assert_eq!(whole, 1, "only the board-only transfer belongs in TransferForfeit");
+
+	let coins = s.forfeited_transfer_coins().await.unwrap();
+	assert_eq!(coins.len(), 1);
+	assert_eq!(coins[0].0, board_tf);
+
+	let remaining: i64 = conn.query_one(
+		"SELECT count(*) FROM pass_open WHERE pass = 'transfer_forfeit'", &[],
+	).await.unwrap().get(0);
+	assert_eq!(remaining, 1, "batch-rooted and mixed transfers must be pruned from pass_open");
+}
