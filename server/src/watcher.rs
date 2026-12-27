@@ -479,7 +479,7 @@ const SIGHTING_BATCH: usize = 64;
 /// `answer_stale_exits` call (in `SIGHTING_BATCH` sub-batches), keeping cache
 /// warm-up fast enough to complete between blocks and committing progress
 /// incrementally.
-const DEAD_SIGHTING_FILL_CAP: usize = 256;
+const DEAD_SIGHTING_FILL_CAP: usize = 512;
 
 #[derive(Default)]
 struct DeadSightings {
@@ -1493,12 +1493,26 @@ impl Watcher {
 				Self::item(&label, r)?;
 			}
 		}
-		if !maybe_dead.is_empty() {
-			if let Some((Some(tip_hash), gen0)) = tip_snapshot {
-				if gen_now == gen0 && self.finality.disconnect_gen() == gen0 {
+		if !maybe_dead.is_empty() && tip_snapshot.is_some() {
+			// Re-read the synced tip right before the bounded verification pass
+			// so a normal block advancing during the unspent scan above does not
+			// make `c.tip()? != tip_hash` abort every warm-up chunk. Requiring
+			// `fill_gen == gen_now` still guarantees no rollback happened since
+			// the cache lookup, and matching `c.tip()? == tip_hash` still
+			// guarantees every verified spend sits in a stored block tracked by
+			// `disconnect_gen`.
+			let fill_snapshot = match self.finality.synced_tip_and_disconnect_gen().await {
+				Ok(pair) => Some(pair),
+				Err(e) => {
+					log::warn!("watcher: skipping dead-sighting cache update (tip snapshot failed: {})", e);
+					None
+				},
+			};
+			if let Some((Some(tip_hash), fill_gen)) = fill_snapshot {
+				if fill_gen == gen_now && self.finality.disconnect_gen() == fill_gen {
 					let fill_window = {
 						let mut cache = self.dead_sightings.lock().unwrap_or_else(|e| e.into_inner());
-						cache.take_fill_window(gen0, &maybe_dead, DEAD_SIGHTING_FILL_CAP)
+						cache.take_fill_window(fill_gen, &maybe_dead, DEAD_SIGHTING_FILL_CAP)
 					};
 					if !fill_window.is_empty() {
 						let dead_res = self.finality.call(move |c| -> Result<Vec<([u8; 32], u32)>, ChainError> {
@@ -1552,9 +1566,9 @@ impl Watcher {
 							Ok(confirmed_dead)
 						}).await;
 						match dead_res {
-							Ok(dead) if !dead.is_empty() && self.finality.disconnect_gen() == gen0 => {
+							Ok(dead) if !dead.is_empty() && self.finality.disconnect_gen() == fill_gen => {
 								let mut cache = self.dead_sightings.lock().unwrap_or_else(|e| e.into_inner());
-								cache.insert_for_gen(gen0, Instant::now(), dead);
+								cache.insert_for_gen(fill_gen, Instant::now(), dead);
 							},
 							Ok(_) => {},
 							Err(e) => log::debug!("watcher: skipping dead-sighting cache update: {}", e),
