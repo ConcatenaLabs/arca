@@ -209,6 +209,10 @@ pub struct WatcherConfig {
 	/// How many batches each whole pass reads in order beside those touched
 	/// ([`SLICE`] by default).
 	pub read_slice: i64,
+	/// How many sweepable batches each whole pass checks in [`Watcher::expiries`]
+	/// from the historical backlog in order ([`EXPIRY_SLICE`] by default; 0 checks
+	/// every sweepable batch).
+	pub expiry_slice: u32,
 }
 
 impl Default for WatcherConfig {
@@ -216,7 +220,7 @@ impl Default for WatcherConfig {
 		WatcherConfig {
 			reclaim_early: true, max_sweep_inputs: 50, recovery_interval: Duration::from_secs(30),
 			max_claim_inputs: 200, block_share_vbytes: 45_000, block_interval: Duration::from_secs(60), unroll_at_release: true,
-			collect_owed_after: None, read_slice: SLICE,
+			collect_owed_after: None, read_slice: SLICE, expiry_slice: EXPIRY_SLICE,
 		}
 	}
 }
@@ -449,6 +453,10 @@ pub struct Watcher {
 	acted: std::sync::atomic::AtomicU64,
 	/// Where the whole pass's reads of the batches stand ([`Watcher::batches_to_read`]).
 	reads: Mutex<PassReads>,
+	/// Independent FIFO retry queue for [`Watcher::expiries`]: retries recently
+	/// active/transiently-failing expiries promptly and fairly without coupling
+	/// to [`Self::reclaims`] or accumulating permanently failing ancient batches.
+	expiry_retries: Mutex<ExpiryRetryQueue>,
 	/// The batches the last whole pass read ([`Watcher::last_read`]).
 	last_read: std::sync::Mutex<Vec<(i64, u32)>>,
 }
@@ -484,6 +492,15 @@ enum Step {
 /// passes whatever touched it, a check under the log of touches.
 pub const SLICE: i64 = 64;
 
+/// How many sweepable batches each whole pass inspects in [`Watcher::expiries`]
+/// from the historical backlog in order, so a large backlog of unswept batches
+/// cannot starve [`Watcher::reclaims`] or delay operator float recovery.
+pub const EXPIRY_SLICE: u32 = 32;
+
+/// Maximum consecutive failed immediate retries in [`Watcher::expiries`] before
+/// a batch yields back to the bounded round-robin expiry cursor.
+const MAX_EXPIRY_IMMEDIATE_RETRIES: u8 = 3;
+
 impl Watcher {
 	#[allow(clippy::too_many_arguments)]
 	pub fn new(store: Store, finality: Arc<FinalityService>, params: Arc<Params>, wallet: Arc<Wallet>, nursery: Arc<Nursery>,
@@ -503,6 +520,7 @@ impl Watcher {
 			refused: std::sync::Mutex::new(HashMap::new()),
 			acted: std::sync::atomic::AtomicU64::new(0),
 			reads: Mutex::new(PassReads::default()),
+			expiry_retries: Mutex::new(ExpiryRetryQueue::default()),
 			last_read: std::sync::Mutex::new(vec![]),
 		})
 	}
@@ -578,9 +596,10 @@ impl Watcher {
 		let batches = self.batch_rows(&set).await?;
 		*self.last_read.lock().unwrap_or_else(|e| e.into_inner()) = set.iter().copied().collect();
 		laps.lap(format!("{} batch(es) to read", batches.len()));
-		let mut active = Box::pin(self.expiries(now, &batches)).await?;
-		laps.lap("expiries");
-		active.extend(Box::pin(self.reclaims(now, &batches)).await?);
+		// Run reclaims and collections BEFORE expiries, and keep their retry set
+		// decoupled from expiries so an ancient sweepable-batch backlog never
+		// blocks or starves active float reclaims.
+		let mut active = Box::pin(self.reclaims(now, &batches)).await?;
 		laps.lap("reclaims");
 		active.extend(Box::pin(self.collections(now, &batches)).await?);
 		laps.lap("collections");
@@ -589,6 +608,8 @@ impl Watcher {
 		self.store.set_watch_cursor("due_mtp", now.to_consensus_u32() as i64).await?;
 		*reads = PassReads { from_xid: next, active };
 		drop(reads);
+		Box::pin(self.expiries(now, &batches)).await?;
+		laps.lap("expiries");
 		Box::pin(self.returns()).await?;
 		Box::pin(self.owed()).await?;
 		laps.lap("returns and owed");
@@ -761,21 +782,23 @@ impl Watcher {
 
 	/// Whether an output of `txid`, in a block, has waited `delay` since: the
 	/// tip's median time is at least `delay` past that of the block before
-	/// the one holding it (BIP68's time-based relative lock).
+	/// the one holding it (BIP68's time-based relative lock). Batched into a
+	/// single finality chain call to avoid repeated actor/lock round-trips.
 	async fn waited(&self, txid: Txid, delay: RelativeTime) -> Result<bool, WatcherError> {
-		let at = self.finality.call(move |c| c.tx_block(&txid)).await.map_err(|e| WatcherError::Chain(e.to_string()))?;
-		let b = match at {
-			Some(b) => b,
-			None => return Ok(false),
-		};
-		let h = self.finality.call(move |c| c.header(&b)).await.map_err(|e| WatcherError::Chain(e.to_string()))?;
-		let base = match h.prev {
-			Some(p) => self.finality.call(move |c| c.header(&p)).await.map_err(|e| WatcherError::Chain(e.to_string()))?.median_time,
-			None => 0,
-		};
-		let tip = self.finality.call(|c| c.tip()).await.map_err(|e| WatcherError::Chain(e.to_string()))?;
-		let tip_mtp = self.finality.call(move |c| c.header(&tip)).await.map_err(|e| WatcherError::Chain(e.to_string()))?.median_time;
-		Ok(tip_mtp >= base + delay.seconds())
+		let delay_secs = delay.seconds();
+		self.finality.call(move |c| {
+			let Some(b) = c.tx_block(&txid)? else {
+				return Ok(false);
+			};
+			let h = c.header(&b)?;
+			let base = match h.prev {
+				Some(p) => c.header(&p)?.median_time,
+				None => h.median_time,
+			};
+			let tip = c.tip()?;
+			let tip_mtp = c.header(&tip)?.median_time;
+			Ok(tip_mtp >= base + delay_secs)
+		}).await.map_err(|e| WatcherError::Chain(e.to_string()))
 	}
 
 	/// The wallet's script the watcher pays what it takes to.
@@ -2629,17 +2652,24 @@ impl Watcher {
 	}
 
 	/// Each batch of `set` with its round, the round not lost, in order.
+	/// Loaded in two bulk queries instead of two sequential queries per round.
 	async fn batch_rows(&self, set: &BTreeSet<(i64, u32)>) -> Result<Vec<(RoundRow, crate::store::BatchRow)>, WatcherError> {
-		let mut out = vec![];
-		let mut last: Option<(i64, Option<RoundRow>, Vec<crate::store::BatchRow>)> = None;
-		for &(round_id, vout) in set {
-			if last.as_ref().map(|l| l.0) != Some(round_id) {
-				let round = self.store.round(round_id).await?.filter(|r| r.state != RoundState::Lost);
-				let batches = if round.is_some() { self.store.batches(round_id).await? } else { vec![] };
-				last = Some((round_id, round, batches));
+		if set.is_empty() {
+			return Ok(vec![]);
+		}
+		let mut round_ids: Vec<i64> = Vec::with_capacity(set.len());
+		for &(round_id, _) in set {
+			if round_ids.last() != Some(&round_id) {
+				round_ids.push(round_id);
 			}
-			let Some((_, Some(round), batches)) = &last else { continue };
-			if let Some(b) = batches.iter().find(|b| b.vout == vout) {
+		}
+		let rounds = self.store.rounds_by_ids(&round_ids).await?;
+		let live_ids: Vec<i64> = rounds.keys().copied().collect();
+		let batches = self.store.batches_for_rounds(&live_ids).await?;
+		let mut out = Vec::with_capacity(set.len());
+		for &(round_id, vout) in set {
+			let Some(round) = rounds.get(&round_id) else { continue };
+			if let Some(b) = batches.get(&(round_id, vout)) {
 				out.push((round.clone(), b.clone()));
 			}
 		}
@@ -2665,23 +2695,79 @@ impl Watcher {
 	// -----------------------------------------------------------------------
 
 	/// Releases each batch's token at its expiry and sweeps the batch after
-	/// the notice.
-	async fn expiries(&self, now: MedianTime, batches: &[(RoundRow, crate::store::BatchRow)]) -> Result<BTreeSet<(i64, u32)>, WatcherError> {
-		let mut active = BTreeSet::new();
+	/// the notice. Bounded to at most `expiry_slice` sweepable batches from the
+	/// historical backlog per pass (bounded round-robin via atomic expiry cursors
+	/// and a cycle high-water mark), plus bounded immediate retries of recently
+	/// active/transiently-failing expiries, beside sweepable batches in `batches`.
+	async fn expiries(&self, now: MedianTime, batches: &[(RoundRow, crate::store::BatchRow)]) -> Result<(), WatcherError> {
 		// A batch without a sweep never expires; every batch with a sweep its
-		// last sweep has not taken is read each pass, as its clock runs.
+		// last sweep has not taken is visited in bounded slices as its clock runs.
 		let no_sweep = arca_covenant::clock::no_sweep_token().into_inner().to_byte_array();
 		let mut todo: Vec<(RoundRow, crate::store::BatchRow)> = batches.iter().filter(|(_, b)| b.token != no_sweep).cloned().collect();
 		let have: BTreeSet<(i64, u32)> = todo.iter().map(|(r, b)| (r.round_id, b.vout)).collect();
-		let swept: BTreeSet<(i64, u32)> = self.store.batches_with_a_sweep(&no_sweep).await?.into_iter().filter(|k| !have.contains(k)).collect();
-		todo.extend(self.batch_rows(&swept).await?);
-		for (round, b) in todo.iter().filter(|(r, _)| matches!(r.state, RoundState::Final | RoundState::Broadcast)) {
-			let what = format!("the expiry of the batch at output {} of round {}", b.vout, round.round_id);
-			if Box::pin(self.acted(what, async { Box::pin(self.expire(round, b, now)).await.map(|()| Step::Done) })).await? {
-				active.insert((round.round_id, b.vout));
+		let mut next_cursor_state: Option<((i64, i32), (i64, i32))> = None;
+		let (swept_keys, selected_retries): (Vec<(i64, u32)>, Vec<(i64, u32)>) = if self.config.expiry_slice > 0 {
+			let limit = self.config.expiry_slice as i64;
+			let (mut at, mut bound) = self.store.expiry_cursor().await?;
+			if at == (0, -1) || bound == (0, -1) || at >= bound {
+				at = (0, -1);
+				bound = match self.store.max_batch_with_a_sweep(&no_sweep).await? {
+					Some(b) => b,
+					None => (0, -1),
+				};
 			}
+			let (slice, next_at, next_bound) = if bound == (0, -1) {
+				(vec![], (0, -1), (0, -1))
+			} else {
+				let first = self.store.batches_with_a_sweep_after(&no_sweep, at, bound, limit).await?;
+				let wrapped = if at != (0, -1) && (first.len() as i64) < limit {
+					let rem = limit - first.len() as i64;
+					match self.store.max_batch_with_a_sweep(&no_sweep).await? {
+						Some(fresh_bound) => {
+							let head = self.store.batches_with_a_sweep_after(&no_sweep, (0, -1), fresh_bound, rem).await?;
+							Some((head, fresh_bound))
+						},
+						None => None,
+					}
+				} else {
+					None
+				};
+				advance_expiry_cursor(at, bound, limit, first, wrapped)
+			};
+			next_cursor_state = Some((next_at, next_bound));
+			// Non-destructively snapshot FIFO retries so an aborted pass
+			// (e.g. batch_rows DB error) never drops pending retries.
+			let retries = self.expiry_retries.lock().await.select(Some(self.config.expiry_slice as usize));
+			(slice, retries)
+		} else {
+			let retries = self.expiry_retries.lock().await.select(None);
+			(self.store.batches_with_a_sweep(&no_sweep).await?, retries)
+		};
+		let mut swept: BTreeSet<(i64, u32)> = selected_retries.iter().copied().filter(|k| !have.contains(k)).collect();
+		swept.extend(swept_keys.into_iter().filter(|k| !have.contains(k)));
+		todo.extend(self.batch_rows(&swept).await?);
+		let mut checkpoint_index: Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>> = None;
+		let mut outcomes: Vec<((i64, u32), bool, bool)> = Vec::new();
+		for (round, b) in todo.iter().filter(|(r, _)| matches!(r.state, RoundState::Final | RoundState::Broadcast)) {
+			let key = (round.round_id, b.vout);
+			let what = format!("the expiry of the batch at output {} of round {}", b.vout, round.round_id);
+			let before = self.acted.load(std::sync::atomic::Ordering::SeqCst);
+			let r = Box::pin(self.expire(round, b, now, &mut checkpoint_index)).await.map(|()| Step::Done);
+			let failed = !matches!(r, Ok(Step::Done));
+			Self::item(&what, r)?;
+			let published = self.acted.load(std::sync::atomic::Ordering::SeqCst) != before;
+			outcomes.push((key, published, failed));
 		}
-		Ok(active)
+		{
+			let mut q = self.expiry_retries.lock().await;
+			q.apply(&selected_retries, &outcomes, MAX_EXPIRY_IMMEDIATE_RETRIES);
+		}
+		// Persist the bounded cursor only after loading and processing the page
+		// succeeds, so a mid-pass DB error or crash never skips unprocessed pages.
+		if let Some((next_at, next_bound)) = next_cursor_state {
+			self.store.set_expiry_cursor(next_at, next_bound).await?;
+		}
+		Ok(())
 	}
 
 	/// Where the batch's token is: the outpoint, and the script holding it,
@@ -2702,7 +2788,9 @@ impl Watcher {
 		Ok((op, spk))
 	}
 
-	async fn expire(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime) -> Result<(), WatcherError> {
+	async fn expire(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime,
+		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>) -> Result<(), WatcherError>
+	{
 		let schedule = ClockSchedule::decode(&b.schedule).map_err(build("the schedule"))?;
 		// Nothing moves the token before the first expiry: every clock's is
 		// at least that.
@@ -2759,7 +2847,7 @@ impl Watcher {
 				{
 					return Ok(());
 				}
-				let swept = self.sweepable(round, b, &schedule).await?;
+				let swept = self.sweepable(round, b, &schedule, checkpoint_index).await?;
 				if swept.is_empty() {
 					return Ok(());
 				}
@@ -2885,9 +2973,11 @@ impl Watcher {
 	/// The outputs of the batch a sweep can take now: the batch output, and
 	/// every node, entry and checkpoint of it on the chain, unspent, past its
 	/// own notice, that no transaction of the watcher's spends.
-	async fn sweepable(&self, round: &RoundRow, b: &crate::store::BatchRow, schedule: &ClockSchedule) -> Result<Vec<Sweepable>, WatcherError> {
+	async fn sweepable(&self, round: &RoundRow, b: &crate::store::BatchRow, schedule: &ClockSchedule,
+		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>) -> Result<Vec<Sweepable>, WatcherError>
+	{
 		if b.kind == arca_covenant::BatchKind::Accumulator {
-			return self.accumulator_sweepable(round, b, schedule).await;
+			return self.accumulator_sweepable(round, b, schedule, checkpoint_index).await;
 		}
 		let tree = self.tree(round, b.vout).await?;
 		let mut out: Vec<Sweepable> = vec![];
@@ -2913,7 +3003,7 @@ impl Watcher {
 			};
 			out.extend(item);
 		}
-		self.checkpoints_sweepable(schedule, &mut out, &mut seen).await?;
+		self.checkpoints_sweepable(schedule, &mut out, &mut seen, checkpoint_index).await?;
 		Ok(out)
 	}
 
@@ -2921,7 +3011,8 @@ impl Watcher {
 	/// output where its exits have left it, and every entry an exit paid,
 	/// unspent, past its own notice, and the checkpoints of its coins; none
 	/// that a transaction of the watcher's spends.
-	async fn accumulator_sweepable(&self, round: &RoundRow, b: &crate::store::BatchRow, schedule: &ClockSchedule)
+	async fn accumulator_sweepable(&self, round: &RoundRow, b: &crate::store::BatchRow, schedule: &ClockSchedule,
+		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>)
 		-> Result<Vec<Sweepable>, WatcherError>
 	{
 		let acc = self.accumulator(round, b.vout).await?;
@@ -2943,32 +3034,63 @@ impl Watcher {
 			}
 			out.extend(acc.leaves().get(s.idx as usize).and_then(|l| l.entry.sweepable(op, l.entry_value)));
 		}
-		self.checkpoints_sweepable(schedule, &mut out, &mut seen).await?;
+		self.checkpoints_sweepable(schedule, &mut out, &mut seen, checkpoint_index).await?;
 		Ok(out)
 	}
 
-	/// Adds to `out` every checkpoint of a coin from the batch of
-	/// `schedule`'s token that a sweep can take now.
-	async fn checkpoints_sweepable(&self, schedule: &ClockSchedule, out: &mut Vec<Sweepable>, seen: &mut HashSet<OutPoint>)
-		-> Result<(), WatcherError>
-	{
-		// Checkpoints of coins from this batch.
+	/// Builds the per-pass index of confirmed, unspent, non-spending spent-coin
+	/// checkpoints grouped by their batch's sweep token so `checkpoints_sweepable`
+	/// does O(1) lookup per batch instead of scanning every checkpoint sighting
+	/// across the database on every batch in `expiries()`.
+	async fn load_checkpoint_index(&self) -> Result<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>, WatcherError> {
+		let mut by_token: HashMap<AssetId, Vec<(OutPoint, ValidCoin)>> = HashMap::new();
+		let mut checked_ops: HashSet<OutPoint> = HashSet::new();
 		for (kind, leaf_id, txid, vout) in self.store.spent_coin_sightings().await? {
-			if kind != ScriptKind::Checkpoint || out.len() >= self.config.max_sweep_inputs {
+			if kind != ScriptKind::Checkpoint {
 				continue;
 			}
 			let op = OutPoint::new(txid_of(&txid), vout);
-			if !seen.insert(op) || !self.confirmed(op).await? || self.spending(&op).await? {
+			if !checked_ops.insert(op) || !self.confirmed(op).await? || self.spending(&op).await? {
 				continue;
 			}
 			let coin = match self.coin(&leaf_id).await {
 				Ok(c) => c,
 				Err(_) => continue,
 			};
-			let cp = coin.checkpoint();
-			if cp.sweep.map(|s| s.token) != Some(schedule.token) || !self.waited(op.txid, schedule.notice).await? {
+			if let Some(sweep) = coin.checkpoint().sweep {
+				by_token.entry(sweep.token).or_default().push((op, coin));
+			}
+		}
+		Ok(by_token)
+	}
+
+	/// Adds to `out` every checkpoint of a coin from the batch of
+	/// `schedule`'s token that a sweep can take now.
+	async fn checkpoints_sweepable(&self, schedule: &ClockSchedule, out: &mut Vec<Sweepable>, seen: &mut HashSet<OutPoint>,
+		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>)
+		-> Result<(), WatcherError>
+	{
+		if out.len() >= self.config.max_sweep_inputs {
+			return Ok(());
+		}
+		if checkpoint_index.is_none() {
+			*checkpoint_index = Some(self.load_checkpoint_index().await?);
+		}
+		let Some(candidates) = checkpoint_index.as_ref().and_then(|m| m.get(&schedule.token)) else {
+			return Ok(());
+		};
+		for (op, coin) in candidates {
+			if out.len() >= self.config.max_sweep_inputs {
+				break;
+			}
+			if !seen.insert(*op) {
 				continue;
 			}
+			let cp = coin.checkpoint();
+			if self.spending(op).await? || !self.waited(op.txid, schedule.notice).await? {
+				continue;
+			}
+			let op = *op;
 			let t = self.finality.call(move |c| c.transaction(&op.txid)).await.map_err(|e| WatcherError::Chain(e.to_string()))?;
 			if let Some(v) = t.and_then(|t| t.output.get(op.vout as usize).and_then(|o| o.value.explicit())) {
 				out.extend(cp.sweepable(op, coin.asset, v));
@@ -3696,9 +3818,123 @@ impl Unrolled {
 	}
 }
 
+/// Combines the page read after `at` with an optional wrap-around page from
+/// `(0, -1)` and returns the deduplicated slice plus the next persisted cursor.
+/// Advances the bounded round-robin expiry cursor from `first` (queried in
+/// `(at, bound]`) and an optional wrap-around top-up `(head, fresh_bound)` from
+/// `(0, -1)..=fresh_bound`. Fixing `bound` per cycle ensures continuous row
+/// insertions cannot starve wrap-around. Returns `(keys_to_check, next_at, next_bound)`.
+fn advance_expiry_cursor(
+	at: (i64, i32),
+	bound: (i64, i32),
+	limit: i64,
+	mut first: Vec<(i64, u32)>,
+	wrapped: Option<(Vec<(i64, u32)>, (i64, i32))>,
+) -> (Vec<(i64, u32)>, (i64, i32), (i64, i32)) {
+	let to_coord = |(r, v): (i64, u32)| (r, i32::try_from(v).unwrap_or(i32::MAX));
+	if (first.len() as i64) >= limit {
+		let last = first.last().copied().map(to_coord).unwrap_or((0, -1));
+		if last >= bound {
+			return (first, (0, -1), (0, -1));
+		}
+		return (first, last, bound);
+	}
+	if at != (0, -1) {
+		if let Some((head, fresh_bound)) = wrapped {
+			let rem = limit - first.len() as i64;
+			let head_len = head.len() as i64;
+			let seen: BTreeSet<(i64, u32)> = first.iter().copied().collect();
+			let mut overlapped = false;
+			let mut last_new: Option<(i64, i32)> = None;
+			for k in head {
+				let coord = to_coord(k);
+				if seen.contains(&k) || coord > at {
+					overlapped = true;
+					continue;
+				}
+				last_new = Some(coord);
+				first.push(k);
+			}
+			if overlapped || head_len < rem {
+				return (first, (0, -1), (0, -1));
+			}
+			let next = last_new.unwrap_or((0, -1));
+			if next == (0, -1) || next >= fresh_bound {
+				return (first, (0, -1), (0, -1));
+			}
+			return (first, next, fresh_bound);
+		}
+	}
+	(first, (0, -1), (0, -1))
+}
+
+/// Fair FIFO retry queue for [`Watcher::expiries`]:
+/// - `select()` non-destructively snapshots up to `limit` keys in FIFO order,
+///   so an aborted pass never drops pending retries.
+/// - `apply()` preserves existing failure counts for every processed key
+///   (whether it entered via retries, the historical slice, or touched batches),
+///   explicitly removes inactive/exhausted entries, and pushes re-queued entries
+///   to the back of the queue so low-key batches cannot starve higher-key ones.
+#[derive(Default)]
+struct ExpiryRetryQueue {
+	order: std::collections::VecDeque<(i64, u32)>,
+	counts: HashMap<(i64, u32), u8>,
+}
+
+impl ExpiryRetryQueue {
+	fn select(&self, limit: Option<usize>) -> Vec<(i64, u32)> {
+		match limit {
+			Some(n) => self.order.iter().take(n).copied().collect(),
+			None => self.order.iter().copied().collect(),
+		}
+	}
+
+	fn apply(&mut self, selected: &[(i64, u32)], outcomes: &[((i64, u32), bool, bool)], max_retries: u8) {
+		let selected_set: HashSet<(i64, u32)> = selected.iter().copied().collect();
+		let mut to_remove: HashSet<(i64, u32)> = selected_set.clone();
+		let mut requeue: Vec<((i64, u32), u8)> = Vec::new();
+		for &(key, published, failed) in outcomes {
+			let prior = self.counts.get(&key).copied().unwrap_or(0);
+			if published {
+				if !selected_set.contains(&key) && self.counts.contains_key(&key) {
+					self.counts.insert(key, 0);
+				} else {
+					to_remove.insert(key);
+					requeue.push((key, 0));
+				}
+			} else if failed {
+				let next = prior.saturating_add(1);
+				if next <= max_retries {
+					if !selected_set.contains(&key) && self.counts.contains_key(&key) {
+						self.counts.insert(key, next);
+					} else {
+						to_remove.insert(key);
+						requeue.push((key, next));
+					}
+				} else {
+					to_remove.insert(key);
+				}
+			} else {
+				to_remove.insert(key);
+			}
+		}
+		if !to_remove.is_empty() {
+			self.order.retain(|k| !to_remove.contains(k));
+			for k in &to_remove {
+				self.counts.remove(k);
+			}
+		}
+		for (key, count) in requeue {
+			if self.counts.insert(key, count).is_none() {
+				self.order.push_back(key);
+			}
+		}
+	}
+}
+
 #[cfg(test)]
 mod tests {
-	use super::{unrolls_at_release, Unrolled};
+	use super::{advance_expiry_cursor, unrolls_at_release, ExpiryRetryQueue, Unrolled, WatcherConfig, EXPIRY_SLICE};
 
 	/// A coin a plan names is brought on the chain at its batch's release
 	/// whether or not the operator unrolls every coin there; any other only
@@ -3726,5 +3962,80 @@ mod tests {
 		assert!(!u.sweep_may_follow(), "a coin whose step failed is still where the sweep would take it");
 		u.note(Some(true));
 		assert!(!u.sweep_may_follow(), "however many others were brought");
+	}
+
+	#[test]
+	fn expiry_cursor_caps_and_wraps_cleanly() {
+		assert_eq!(WatcherConfig::default().expiry_slice, EXPIRY_SLICE);
+
+		// Full page strictly before bound advances cursor while preserving cycle bound.
+		let (slice, next, bound) = advance_expiry_cursor((0, -1), (5, 0), 2, vec![(1, 0), (2, 0)], None);
+		assert_eq!(slice, vec![(1, 0), (2, 0)]);
+		assert_eq!(next, (2, 0));
+		assert_eq!(bound, (5, 0));
+
+		// Full page ending exactly at cycle bound resets cursor and bound so continuous
+		// insertions above (5, 0) cannot prevent wrap-around.
+		let (slice, next, bound) = advance_expiry_cursor((3, 0), (5, 0), 2, vec![(4, 0), (5, 0)], None);
+		assert_eq!(slice, vec![(4, 0), (5, 0)]);
+		assert_eq!(next, (0, -1));
+		assert_eq!(bound, (0, -1));
+
+		// Partial page from start wraps cursor and bound back to (0, -1).
+		let (slice, next, bound) = advance_expiry_cursor((0, -1), (2, 0), 4, vec![(1, 0), (2, 0)], None);
+		assert_eq!(slice, vec![(1, 0), (2, 0)]);
+		assert_eq!(next, (0, -1));
+		assert_eq!(bound, (0, -1));
+
+		// Partial page mid-cycle tops up from fresh cycle and advances into fresh_bound.
+		let (slice, next, bound) = advance_expiry_cursor(
+			(2, 0), (3, 0), 3, vec![(3, 0)], Some((vec![(1, 0), (2, 0)], (5, 0))),
+		);
+		assert_eq!(slice, vec![(3, 0), (1, 0), (2, 0)]);
+		assert_eq!(next, (2, 0));
+		assert_eq!(bound, (5, 0));
+
+		// Partial page mid-cycle where total items < limit deduplicates and resets.
+		let (slice, next, bound) = advance_expiry_cursor(
+			(2, 0), (3, 0), 4, vec![(3, 0)], Some((vec![(1, 0), (2, 0), (3, 0)], (3, 0))),
+		);
+		assert_eq!(slice, vec![(3, 0), (1, 0), (2, 0)]);
+		assert_eq!(next, (0, -1));
+		assert_eq!(bound, (0, -1));
+	}
+
+	#[test]
+	fn expiry_retries_preserve_active_rotate_fairly_and_survive_aborts() {
+		let mut q = ExpiryRetryQueue::default();
+		// Published tx stays queued at count 0; first failure enters at count 1; clean no-op stays out.
+		q.apply(&[], &[((10, 0), true, false), ((20, 0), false, true), ((30, 0), false, false)], 3);
+		assert_eq!(q.counts.get(&(10, 0)), Some(&0));
+		assert_eq!(q.counts.get(&(20, 0)), Some(&1));
+		assert_eq!(q.counts.get(&(30, 0)), None);
+
+		// Non-destructive select: an aborted pass that never calls apply() leaves the queue intact.
+		let sel = q.select(Some(1));
+		assert_eq!(sel, vec![(10, 0)]);
+		assert_eq!(q.select(None), vec![(10, 0), (20, 0)]);
+
+		// FIFO rotation with limit=1 and historical overlap on non-selected key (20, 0):
+		// - (10, 0) publishes again and rotates to the back so (20, 0) is selected next.
+		// - (20, 0) arrives via historical slice, preserves its prior count (1 -> 2), and is NOT reset to 1!
+		q.apply(&sel, &[((10, 0), true, false), ((20, 0), false, true)], 3);
+		assert_eq!(q.select(Some(1)), vec![(20, 0)]);
+		assert_eq!(q.counts.get(&(20, 0)), Some(&2));
+
+		// Next pass: (20, 0) selected and fails (2 -> 3); (10, 0) becomes inactive no-op and is removed!
+		let sel = q.select(Some(1));
+		assert_eq!(sel, vec![(20, 0)]);
+		q.apply(&sel, &[((20, 0), false, true), ((10, 0), false, false)], 3);
+		assert_eq!(q.counts.get(&(10, 0)), None);
+		assert_eq!(q.counts.get(&(20, 0)), Some(&3));
+
+		// 4th consecutive failure evicts (20, 0) cleanly back to the round-robin cursor.
+		let sel = q.select(Some(1));
+		q.apply(&sel, &[((20, 0), false, true)], 3);
+		assert_eq!(q.counts.get(&(20, 0)), None);
+		assert!(q.select(None).is_empty());
 	}
 }

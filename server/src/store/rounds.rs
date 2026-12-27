@@ -811,6 +811,28 @@ impl Store {
 		r.as_ref().map(round_row).transpose()
 	}
 
+	/// Every non-lost round whose id is in `round_ids`, in one statement.
+	pub async fn rounds_by_ids(&self, round_ids: &[i64]) -> Result<std::collections::HashMap<i64, RoundRow>, StoreError> {
+		if round_ids.is_empty() {
+			return Ok(std::collections::HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			&format!(
+				"SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id \
+				 WHERE r.round_id = ANY($1) AND r.state <> 'lost'",
+				ROUND_COLUMNS,
+			),
+			&[&round_ids],
+		).await?;
+		let mut out = std::collections::HashMap::with_capacity(rows.len());
+		for r in &rows {
+			let row = round_row(r)?;
+			out.insert(row.round_id, row);
+		}
+		Ok(out)
+	}
+
 	/// The round whose transaction is `txid`.
 	pub async fn round_by_txid(&self, txid: &[u8; 32]) -> Result<Option<RoundRow>, StoreError> {
 		let conn = self.conn().await?;
@@ -914,6 +936,24 @@ impl Store {
 		let conn = self.conn().await?;
 		let rows = conn.query(&format!("SELECT {} FROM batch WHERE round_id = $1 ORDER BY vout", BATCH_COLUMNS), &[&round_id]).await?;
 		rows.iter().map(batch_row).collect()
+	}
+
+	/// Every batch of each round in `round_ids`, keyed by `(round_id, vout)`, in one statement.
+	pub async fn batches_for_rounds(&self, round_ids: &[i64]) -> Result<std::collections::HashMap<(i64, u32), BatchRow>, StoreError> {
+		if round_ids.is_empty() {
+			return Ok(std::collections::HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			&format!("SELECT {} FROM batch WHERE round_id = ANY($1) ORDER BY round_id, vout", BATCH_COLUMNS),
+			&[&round_ids],
+		).await?;
+		let mut out = std::collections::HashMap::with_capacity(rows.len());
+		for r in &rows {
+			let row = batch_row(r)?;
+			out.insert((row.round_id, row.vout), row);
+		}
+		Ok(out)
 	}
 
 	/// The leaf of a batch whose id is `leaf_id`.
