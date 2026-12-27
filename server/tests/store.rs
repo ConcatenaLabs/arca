@@ -929,14 +929,15 @@ async fn rounds_lost_actionable_and_nursery_present() {
 	let tx2 = [0xa2u8; 32];
 	let tx3 = [0xa3u8; 32];
 	let mut ids = Vec::new();
-	for txid in [tx1, tx2, tx3] {
+	for (i, txid) in [tx1, tx2, tx3].into_iter().enumerate() {
+		let conn_asset = [0xb0u8 + (i as u8); 32];
 		let r = s.insert_round(&server::store::NewRound {
 			txid,
 			tx: vec![1, 2, 3],
 			fee_asset,
 			fee: 100,
 			created_mtp: 1700000000,
-			connector: (0, fee_asset, 1000, fee_asset),
+			connector: (0, fee_asset, 1000, conn_asset),
 			batches: vec![],
 			offboards: vec![],
 			participations: vec![],
@@ -951,8 +952,8 @@ async fn rounds_lost_actionable_and_nursery_present() {
 	}
 
 	// Put tx2 into tx_block and tx1 into nursery_tx.
-	let tx2_r: &[u8] = &tx2;
-	conn.execute("INSERT INTO tx_block (txid, block_hash) VALUES ($1, $2)", &[&tx2_r, &bh]).await.unwrap();
+	s.watch_tx(&tx2, "round").await.unwrap();
+	s.record_tx_block(&tx2, &block_hash).await.unwrap();
 	s.nursery_insert(&tx1, &[1, 2, 3], "round", None, &[]).await.unwrap();
 
 	// nursery_present returns only tx1.
