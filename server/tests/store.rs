@@ -2260,3 +2260,136 @@ async fn channel_owner_share_from_terms_uses_signed_state_and_clamps_to_value() 
 	let (share, _) = server::channels::owner_share_from_terms(s, &arca_covenant::LeafId(leaf_id), &terms).await.unwrap();
 	assert_eq!(share, 1_000);
 }
+
+#[tokio::test]
+async fn watcher_pass_batch_queries_match_per_item_semantics() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	// 1. watcher_spends_tx_batch: empty input, latest non-lost spend wins,
+	//    equal-timestamp tie-break by txid DESC matches watcher_spend,
+	//    duplicate requested outpoints & vout > i32::MAX handled cleanly, lost excluded.
+	assert!(s.watcher_spends_tx_batch(&[]).await.unwrap().is_empty());
+	let prev_a = ([0x11u8; 32], 0u32);
+	let prev_tie = ([0x12u8; 32], 1u32);
+	let prev_b = ([0x22u8; 32], 2u32);
+	let prev_c = ([0x33u8; 32], 1u32);
+	let prev_oob = ([0x44u8; 32], u32::MAX);
+	let tx_old = [0xa1u8; 32];
+	let tx_new = [0xa2u8; 32];
+	let tx_lost = [0xa3u8; 32];
+	let tx_b_only_lost = [0xa4u8; 32];
+	let tx_tie_lo = [0xb1u8; 32];
+	let tx_tie_hi = [0xb9u8; 32];
+	for (txid, state) in [
+		(tx_old, server::store::NurseryState::Pending),
+		(tx_new, server::store::NurseryState::Final),
+		(tx_lost, server::store::NurseryState::Lost),
+		(tx_b_only_lost, server::store::NurseryState::Lost),
+		(tx_tie_lo, server::store::NurseryState::Pending),
+		(tx_tie_hi, server::store::NurseryState::Pending),
+	] {
+		s.nursery_insert(&txid, &[0x02, 0x00, txid[0]], "watcher", None, &[]).await.unwrap();
+		if state != server::store::NurseryState::Pending {
+			s.nursery_set_state(&txid, state).await.unwrap();
+		}
+	}
+	conn.execute(
+		"INSERT INTO watcher_tx (txid, kind, subject, detail, created_at)
+		 VALUES ($1, 'release', $7, 'old', '2026-01-01T00:00:00Z'::timestamptz),
+		        ($2, 'release', $7, 'new', '2026-01-01T00:00:05Z'::timestamptz),
+		        ($3, 'release', $7, 'lost', '2026-01-01T00:00:10Z'::timestamptz),
+		        ($4, 'release', $7, 'lost-b', '2026-01-01T00:00:10Z'::timestamptz),
+		        ($5, 'release', $7, 'tie-lo', '2026-01-01T00:00:20Z'::timestamptz),
+		        ($6, 'release', $7, 'tie-hi', '2026-01-01T00:00:20Z'::timestamptz)",
+		&[
+			&&tx_old[..], &&tx_new[..], &&tx_lost[..], &&tx_b_only_lost[..],
+			&&tx_tie_lo[..], &&tx_tie_hi[..], &&[0x55u8; 32][..],
+		],
+	).await.unwrap();
+	for (txid, (ptx, pv)) in [
+		(tx_old, prev_a),
+		(tx_new, prev_a),
+		(tx_lost, prev_a),
+		(tx_b_only_lost, prev_b),
+		(tx_tie_lo, prev_tie),
+		(tx_tie_hi, prev_tie),
+	] {
+		conn.execute(
+			"INSERT INTO watcher_input (prev_txid, prev_vout, txid) VALUES ($1, $2, $3)",
+			&[&&ptx[..], &(pv as i32), &&txid[..]],
+		).await.unwrap();
+	}
+	let batch = s.watcher_spends_tx_batch(&[prev_a, prev_a, prev_tie, prev_b, prev_c, prev_oob]).await.unwrap();
+	assert_eq!(batch.len(), 2);
+	let got_a = batch.get(&prev_a).expect("prev_a has non-lost spend");
+	let single_a = s.watcher_spend(&prev_a.0, prev_a.1).await.unwrap().expect("single prev_a");
+	assert_eq!(got_a.txid, tx_new);
+	assert_eq!(got_a.txid, single_a.txid);
+	assert_eq!(got_a.tx, single_a.tx);
+	let got_tie = batch.get(&prev_tie).expect("prev_tie has deterministic winner");
+	let single_tie = s.watcher_spend(&prev_tie.0, prev_tie.1).await.unwrap().expect("single prev_tie");
+	assert_eq!(got_tie.txid, tx_tie_hi);
+	assert_eq!(got_tie.txid, single_tie.txid);
+	assert!(!batch.contains_key(&prev_b));
+	assert!(s.watcher_spend(&prev_b.0, prev_b.1).await.unwrap().is_none());
+	assert!(!batch.contains_key(&prev_c));
+	assert!(!batch.contains_key(&prev_oob));
+
+	// 2. live_resting_orders_with_records: pairs live orders with exact leaf.record and excludes spent orders.
+	let mut c_live = coin(61, s.issue_nonce().await.unwrap());
+	c_live.state = LeafState::Live;
+	c_live.record = vec![0xde, 0xad, 0xbe, 0xef];
+	let mut c_spent = coin(62, s.issue_nonce().await.unwrap());
+	c_spent.state = LeafState::Live;
+	c_spent.record = vec![0xca, 0xfe];
+	s.insert_coins(&[c_live.clone(), c_spent.clone()]).await.unwrap();
+	conn.execute(
+		"UPDATE leaf SET state = 'spent', spent_by = $2 WHERE leaf_id = $1",
+		&[&&c_spent.leaf_id[..], &&[0x63u8; 32][..]],
+	).await.unwrap();
+	let credit_nonces = [0x44u8; 128];
+	conn.execute(
+		"INSERT INTO resting_order (order_id, maker_key, mailbox_key, record, credit_nonces, current_leaf)
+		 VALUES ($1, $2, $3, $4, $5, $1), ($6, $2, $3, $4, $5, $6)",
+		&[
+			&&c_live.leaf_id[..], &&[0x71u8; 32][..], &&[0x72u8; 32][..],
+			&&vec![1u8, 2, 3][..], &&credit_nonces[..], &&c_spent.leaf_id[..],
+		],
+	).await.unwrap();
+	let with_records = s.live_resting_orders_with_records().await.unwrap();
+	assert_eq!(with_records.len(), 1);
+	assert_eq!(with_records[0].0.order_id, c_live.leaf_id);
+	assert_eq!(with_records[0].1, c_live.record);
+
+	// 3. wallet_balance_coins & largest projections: preserve distinct vout indices on multi-output txs.
+	let asset = [0xeeu8; 32];
+	let blk = [0xfau8; 32];
+	let anchor = [0xfbu8; 32];
+	conn.execute(
+		"INSERT INTO block (hash, height, prev_hash, anchor_height, anchor_hash, median_time, certified)
+		 VALUES ($1, 1, $2, 1, $3, 1800000000, true)",
+		&[&&blk[..], &&[0u8; 32][..], &&anchor[..]],
+	).await.unwrap();
+	let wtx = [0xf1u8; 32];
+	let spk = vec![0x51u8, 0x20, 0x01];
+	s.add_wallet_key(0, 0, &spk).await.unwrap();
+	conn.execute(
+		"INSERT INTO wallet_coin (txid, vout, asset, value, script_pubkey, found_in)
+		 VALUES ($1, 0, $2, 700, $3, $4), ($1, 3, $2, 700, $3, $4), ($1, 1, $2, 500, $3, $4)",
+		&[&&wtx[..], &&asset[..], &spk, &&blk[..]],
+	).await.unwrap();
+	let mut vouts: Vec<(u32, u64)> = s.wallet_balance_coins(Some(&[asset])).await.unwrap()
+		.into_iter().map(|c| (c.vout, c.value)).collect();
+	vouts.sort();
+	assert_eq!(vouts, vec![(0, 700), (1, 500), (3, 700)]);
+	let largest: Vec<(u32, u64)> = s.wallet_balance_coins_largest(&asset, 2).await.unwrap()
+		.into_iter().map(|c| (c.vout, c.value)).collect();
+	assert_eq!(largest, vec![(3, 700), (0, 700)]);
+	let mut largest_many: Vec<(u32, u64)> = s.wallet_balance_coins_largest_many(&[asset], 2).await.unwrap()
+		.into_iter().map(|c| (c.vout, c.value)).collect();
+	largest_many.sort();
+	assert_eq!(largest_many, vec![(0, 700), (3, 700)]);
+}

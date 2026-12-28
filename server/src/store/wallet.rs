@@ -9,6 +9,7 @@ use super::{array32, Store, StoreError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BalanceCoin {
 	pub txid: [u8; 32],
+	pub vout: u32,
 	pub asset: [u8; 32],
 	pub value: u64,
 	pub script_pubkey: Vec<u8>,
@@ -55,13 +56,16 @@ fn coin(r: &tokio_postgres::Row) -> Result<WalletCoin, StoreError> {
 }
 
 fn balance_coin(r: &tokio_postgres::Row) -> Result<BalanceCoin, StoreError> {
-	let value: i64 = r.get(2);
+	let vout: i32 = r.get(1);
+	let vout = u32::try_from(vout).map_err(|_| StoreError::Corrupt(format!("negative wallet coin vout {}", vout)))?;
+	let value: i64 = r.get(3);
 	let value = u64::try_from(value).map_err(|_| StoreError::Corrupt(format!("negative wallet coin value {}", value)))?;
 	Ok(BalanceCoin {
 		txid: array32(r.get(0), "txid")?,
-		asset: array32(r.get(1), "asset")?,
+		vout,
+		asset: array32(r.get(2), "asset")?,
 		value,
-		script_pubkey: r.get(3),
+		script_pubkey: r.get(4),
 	})
 }
 
@@ -155,14 +159,14 @@ impl Store {
 			Some(list) => {
 				let raw: Vec<&[u8]> = list.iter().map(|a| &a[..]).collect();
 				conn.query(
-					"SELECT txid, asset, value, script_pubkey FROM wallet_coin
+					"SELECT txid, vout, asset, value, script_pubkey FROM wallet_coin
 					 WHERE spent_by IS NULL AND found_in IS NOT NULL AND asset = ANY($1)",
 					&[&raw],
 				).await?
 			},
 			None => {
 				conn.query(
-					"SELECT txid, asset, value, script_pubkey FROM wallet_coin
+					"SELECT txid, vout, asset, value, script_pubkey FROM wallet_coin
 					 WHERE spent_by IS NULL AND found_in IS NOT NULL",
 					&[],
 				).await?
@@ -179,7 +183,7 @@ impl Store {
 		}
 		let conn = self.conn().await?;
 		let rows = conn.query(
-			"SELECT txid, asset, value, script_pubkey FROM wallet_coin
+			"SELECT txid, vout, asset, value, script_pubkey FROM wallet_coin
 			 WHERE spent_by IS NULL AND found_in IS NOT NULL AND asset = $1
 			 ORDER BY value DESC, txid DESC, vout DESC
 			 LIMIT $2",
@@ -199,10 +203,10 @@ impl Store {
 		let conn = self.conn().await?;
 		let raw: Vec<&[u8]> = assets.iter().map(|a| &a[..]).collect();
 		let rows = conn.query(
-			"SELECT c.txid, c.asset, c.value, c.script_pubkey
+			"SELECT c.txid, c.vout, c.asset, c.value, c.script_pubkey
 			 FROM (SELECT DISTINCT unnest($1::bytea[]) AS asset) AS a
 			 CROSS JOIN LATERAL (
-			   SELECT txid, asset, value, script_pubkey
+			   SELECT txid, vout, asset, value, script_pubkey
 			   FROM wallet_coin
 			   WHERE spent_by IS NULL AND found_in IS NOT NULL AND asset = a.asset
 			   ORDER BY value DESC, txid DESC, vout DESC

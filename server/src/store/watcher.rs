@@ -235,7 +235,7 @@ impl Store {
 		let conn = self.conn().await?;
 		let r = conn.query_opt(
 			&format!("SELECT {} FROM watcher_input i JOIN watcher_tx w ON w.txid = i.txid JOIN nursery_tx n ON n.txid = w.txid
-				WHERE i.prev_txid = $1 AND i.prev_vout = $2 AND n.state <> 'lost' ORDER BY w.created_at DESC LIMIT 1", WATCHER_COLUMNS),
+				WHERE i.prev_txid = $1 AND i.prev_vout = $2 AND n.state <> 'lost' ORDER BY w.created_at DESC, w.txid DESC LIMIT 1", WATCHER_COLUMNS),
 			&[&&txid[..], &(vout as i32)],
 		).await?;
 		r.as_ref().map(watcher_row).transpose()
@@ -268,6 +268,47 @@ impl Store {
 		let mut out = std::collections::HashSet::with_capacity(rows.len());
 		for r in rows {
 			out.insert((array32(r.get(0), "prev txid")?, r.get::<_, i32>(1) as u32));
+		}
+		Ok(out)
+	}
+
+	/// Latest non-lost watcher transaction spending each outpoint in `ops`,
+	/// matching [`Self::watcher_spend`] in a single batched query.
+	pub async fn watcher_spends_tx_batch(&self, ops: &[([u8; 32], u32)]) -> Result<std::collections::HashMap<([u8; 32], u32), WatcherTxRow>, StoreError> {
+		let mut txids: Vec<&[u8]> = Vec::with_capacity(ops.len());
+		let mut vouts: Vec<i32> = Vec::with_capacity(ops.len());
+		for (txid, vout) in ops {
+			if let Ok(v) = i32::try_from(*vout) {
+				txids.push(&txid[..]);
+				vouts.push(v);
+			}
+		}
+		if txids.is_empty() {
+			return Ok(std::collections::HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			&format!(
+				"SELECT DISTINCT ON (i.prev_txid, i.prev_vout)
+				        {}, i.prev_txid AS batch_prev_txid, i.prev_vout AS batch_prev_vout
+				 FROM UNNEST($1::bytea[], $2::int4[]) AS q(txid, vout)
+				 JOIN watcher_input i ON i.prev_txid = q.txid AND i.prev_vout = q.vout
+				 JOIN watcher_tx w ON w.txid = i.txid
+				 JOIN nursery_tx n ON n.txid = w.txid
+				 WHERE n.state <> 'lost'
+				 ORDER BY i.prev_txid, i.prev_vout, w.created_at DESC, w.txid DESC",
+				WATCHER_COLUMNS,
+			),
+			&[&txids, &vouts],
+		).await?;
+		let mut out = std::collections::HashMap::with_capacity(rows.len());
+		for r in &rows {
+			let row = watcher_row(r)?;
+			let prev_txid = array32(r.get("batch_prev_txid"), "prev txid")?;
+			let raw_vout: i32 = r.get("batch_prev_vout");
+			let prev_vout = u32::try_from(raw_vout)
+				.map_err(|_| StoreError::Corrupt(format!("negative watcher_input prev_vout {}", raw_vout)))?;
+			out.insert((prev_txid, prev_vout), row);
 		}
 		Ok(out)
 	}
