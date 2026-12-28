@@ -1232,9 +1232,11 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 	tokio::task::block_in_place(|| iss.lift(&mut r, pause_op, &pause_target));
 	r.produce().await;
 	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
 
 	// ---- 4. Watcher payout fallback (`FeeSource::Coin` in X) on `allowance == 0` `htlc-3` Send claim & Receive refund ----
 	let arv = alice_rem.valid(&r);
