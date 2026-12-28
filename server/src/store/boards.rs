@@ -166,8 +166,11 @@ impl Store {
 		let floor = steady_floor.map(|h| i64::try_from(h).unwrap_or(i64::MAX));
 		let rows = conn.query(
 			&format!("WITH {} SELECT {} FROM board WHERE state = 'credited'
-				AND (txid IN (SELECT txid FROM unfinal)
-				     OR txid IN (SELECT txid FROM nursery_tx WHERE state = 'lost'))
+				AND txid IN (
+				  SELECT txid FROM unfinal
+				  UNION
+				  SELECT txid FROM nursery_tx WHERE state = 'lost'
+				)
 				ORDER BY created_at",
 				super::chain::unfinal_with("SELECT txid FROM board WHERE state = 'credited'"), BOARD_COLUMNS),
 			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],

@@ -419,3 +419,92 @@ async fn random_changes() {
 	println!("{} checks, {} with rows not final, {} rows in all", w.checks, w.nonempty, w.rows_seen);
 	assert!(w.nonempty > w.checks / 2, "most checks saw rows not final");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn steady_floor_union_and_watcher_unconfirmed() {
+	let mut w = World::new().await;
+	w.all_final().await;
+
+	// Build 12 uncertified blocks (heights 100..=111, anchors 5000..=5011) so
+	// certification=true relies on steady_floor rather than block.certified:
+	// - height 100 (anchor 5000): board tx 0 (2 outputs), round tx 1
+	// - height 101 (anchor 5001): board tx 4 (2 outputs), round tx 6
+	// - height 110 (anchor 5010): board tx 8 (2 outputs), round tx 11
+	// - height 111 (anchor 5011): board tx 12 (2 outputs), round tx 16
+	w.append(5000, false, &[0, 1]).await;
+	w.append(5001, false, &[4, 6]).await;
+	for k in 2..10u64 {
+		w.append(5000 + k, false, &[]).await;
+	}
+	w.append(5010, false, &[8, 11]).await;
+	w.append(5011, false, &[12, 16]).await;
+
+	// Mark buried board tx 4 and round tx 6 as lost in nursery_tx (below
+	// steady_floor=105), and also mark unfinal board tx 12 and round tx 16 as
+	// lost (matching both branches of the UNION to check deduplication).
+	w.nursery(4, NurseryState::Lost).await;
+	w.nursery(6, NurseryState::Lost).await;
+	w.nursery(12, NurseryState::Lost).await;
+	w.nursery(16, NurseryState::Lost).await;
+
+	let steady_floor = Some(105u64);
+	let rounds = w.db.store.rounds_final_not_final_above(true, 2, steady_floor).await.unwrap();
+	let round_ids: Vec<i64> = rounds.iter().map(|r| r.round_id).collect();
+	// round 1001 (tx 1, height 100, final) is buried under steady_floor and not lost -> excluded.
+	// round 1006 (tx 6, height 101, lost) -> included via lost branch.
+	// round 1011 (tx 11, height 110, final) -> included via unfinal branch.
+	// round 1016 (tx 16, height 111, lost) -> included once despite matching both branches.
+	assert!(!round_ids.contains(&1001), "buried non-lost round should stay final: {:?}", round_ids);
+	assert_eq!(round_ids.iter().filter(|&&id| id == 1006).count(), 1, "buried lost round must surface once: {:?}", round_ids);
+	assert_eq!(round_ids.iter().filter(|&&id| id == 1011).count(), 1, "above-floor round must surface once: {:?}", round_ids);
+	assert_eq!(round_ids.iter().filter(|&&id| id == 1016).count(), 1, "both-branch round must not duplicate: {:?}", round_ids);
+	assert!(round_ids.windows(2).all(|p| p[0] < p[1]), "rounds must remain ordered by round_id: {:?}", round_ids);
+
+	let boards = w.db.store.boards_credited_not_final_above(true, 2, steady_floor).await.unwrap();
+	let board_tx_counts = |i: u32| boards.iter().filter(|b| b.txid == txid(i)).count();
+	assert_eq!(board_tx_counts(0), 0, "buried non-lost board should stay final");
+	assert_eq!(board_tx_counts(4), 2, "buried lost board (2 outputs) must surface once each");
+	assert_eq!(board_tx_counts(8), 2, "above-floor board (2 outputs) must surface once each");
+	assert_eq!(board_tx_counts(12), 2, "both-branch board (2 outputs) must not duplicate");
+	let unique_leaves: std::collections::HashSet<[u8; 32]> = boards.iter().map(|b| b.leaf_id).collect();
+	assert_eq!(unique_leaves.len(), boards.len(), "no duplicate board leaves");
+
+	// With steady_floor = None and no certified blocks, buried rows also surface once.
+	let rounds_none = w.db.store.rounds_final_not_final_above(true, 2, None).await.unwrap();
+	assert!(rounds_none.iter().any(|r| r.round_id == 1001), "without steady_floor, uncertified round 1001 must surface");
+	assert_eq!(rounds_none.iter().filter(|r| r.round_id == 1016).count(), 1, "no duplicate with steady_floor=None");
+	let boards_none = w.db.store.boards_credited_not_final_above(true, 2, None).await.unwrap();
+	assert_eq!(boards_none.iter().filter(|b| b.txid == txid(0)).count(), 2, "without steady_floor, uncertified board 0 must surface");
+
+	// watcher_unconfirmed: test pending/final/lost/confirmed/non-watcher matrix.
+	// Use distinct tx payload bytes for txs 20..=24 (20..=23 in watcher_tx, 24 not in watcher_tx).
+	for (idx, tag) in [(20u32, 0x20u8), (21, 0x21), (22, 0x22), (23, 0x23), (24, 0x24)] {
+		let payload = vec![tag];
+		let updated = w.sql.execute("UPDATE nursery_tx SET tx = $2 WHERE txid = $1", &[&&txid(idx)[..], &payload]).await.unwrap();
+		assert_eq!(updated, 1, "expected nursery_tx row for {}", idx);
+	}
+	for idx in 20..=23u32 {
+		w.sql.execute(
+			"INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'forfeit', '\\x01', 'test')",
+			&[&&txid(idx)[..]],
+		).await.unwrap();
+	}
+	// 20: pending watcher tx, NOT in tx_block -> MUST appear
+	// 21: pending watcher tx, IN tx_block (two blocks) -> MUST NOT appear
+	// 22: final watcher tx, NOT in tx_block -> MUST NOT appear
+	// 23: lost watcher tx, NOT in tx_block -> MUST NOT appear
+	// 24: pending non-watcher nursery_tx, NOT in tx_block -> MUST NOT appear
+	w.nursery(20, NurseryState::Pending).await;
+	w.nursery(21, NurseryState::Pending).await;
+	w.nursery(22, NurseryState::Final).await;
+	w.nursery(23, NurseryState::Lost).await;
+	w.nursery(24, NurseryState::Pending).await;
+	w.append(5012, false, &[21]).await;
+	let earlier_block = w.chain[0].hash;
+	w.db.store.record_tx_block(&txid(21), &earlier_block).await.unwrap();
+	let state_21: String = w.sql.query_one("SELECT state::text FROM nursery_tx WHERE txid = $1", &[&&txid(21)[..]]).await.unwrap().get(0);
+	assert_eq!(state_21, "pending", "tx 21 must remain pending to exercise tx_block exclusion");
+
+	let unconf = w.db.store.watcher_unconfirmed().await.unwrap();
+	assert_eq!(unconf, vec![vec![0x20u8]], "only pending unblocked watcher_tx rows must be returned");
+}

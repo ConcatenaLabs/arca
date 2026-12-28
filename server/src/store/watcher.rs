@@ -329,9 +329,16 @@ impl Store {
 	/// block of the active chain holds: those waiting for a block.
 	pub async fn watcher_unconfirmed(&self) -> Result<Vec<Vec<u8>>, StoreError> {
 		let conn = self.conn().await?;
+		// Use LATERAL primary-key probes from `nursery_tx` so stale
+		// `nursery_tx.state` MCV estimates after a backlog spike cannot push
+		// PostgreSQL into a full hash join against `watcher_tx` or a full
+		// sequential scan of `tx_block`.
 		let rows = conn.query(
-			"SELECT n.tx FROM watcher_tx w JOIN nursery_tx n ON n.txid = w.txid
-			 WHERE n.state = 'pending' AND NOT EXISTS (SELECT 1 FROM tx_block t WHERE t.txid = n.txid)",
+			"SELECT n.tx
+			 FROM nursery_tx n
+			 JOIN LATERAL (SELECT 1 FROM watcher_tx w WHERE w.txid = n.txid LIMIT 1) w ON true
+			 LEFT JOIN LATERAL (SELECT 1 AS hit FROM tx_block t WHERE t.txid = n.txid LIMIT 1) tb ON true
+			 WHERE n.state = 'pending' AND tb.hit IS NULL",
 			&[],
 		).await?;
 		Ok(rows.iter().map(|r| r.get(0)).collect())
