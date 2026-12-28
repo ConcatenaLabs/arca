@@ -908,8 +908,11 @@ impl Store {
 		let rows = conn.query(
 			&format!("WITH {} SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id
 				WHERE r.state = 'final'
-				  AND (r.txid IN (SELECT txid FROM unfinal)
-				       OR r.txid IN (SELECT txid FROM nursery_tx WHERE state = 'lost'))
+				  AND r.txid IN (
+				    SELECT txid FROM unfinal
+				    UNION
+				    SELECT txid FROM nursery_tx WHERE state = 'lost'
+				  )
 				ORDER BY r.round_id",
 				super::chain::unfinal_with("SELECT txid FROM round WHERE state = 'final'"), ROUND_COLUMNS),
 			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
