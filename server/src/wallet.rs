@@ -432,13 +432,100 @@ impl Wallet {
 		self.spendable(c).await
 	}
 
+	/// Fast steady-horizon balance/count computation for unsupervised assets
+	/// under [`SpendFrom::Final`]. Avoids loading tens of thousands of buried
+	/// coins and probing `tx_block` for every historical transaction.
+	///
+	/// Returns `Ok(Some(totals_by_asset))` when every requested asset (or the
+	/// entire wallet when `assets` is `None`) is unsupervised and the live
+	/// steady horizon stays valid through the entire read. Returns `Ok(None)`
+	/// whenever any requested asset is supervised, the steady horizon is
+	/// unavailable, or the horizon is invalidated concurrently; callers then
+	/// fall back to the single-snapshot slow path.
+	async fn spendable_totals_via_steady_horizon(
+		&self,
+		assets: Option<&[[u8; 32]]>,
+	) -> Result<Option<BTreeMap<AssetId, (u64, usize)>>, WalletError> {
+		if self.config.spend_from != SpendFrom::Final {
+			return Ok(None);
+		}
+		let Some(horizon) = self.finality.verified_steady_final_horizon().await
+			.map_err(|e| WalletError::Finality(e.to_string()))?
+		else {
+			return Ok(None);
+		};
+		let Some(snap) = self.store.wallet_steady_snapshot(
+			horizon.ref_height,
+			&horizon.ref_hash,
+			horizon.max_anchor_height,
+			assets,
+			false,
+		).await? else {
+			return Ok(None);
+		};
+		if !self.finality.steady_horizon_still_valid(&horizon) {
+			return Ok(None);
+		}
+		let supervised = self.finality.call(|c| c.supervised_assets()).await?;
+		let has_supervised = match assets {
+			Some(list) => {
+				let sup_set: std::collections::HashSet<[u8; 32]> = supervised.iter()
+					.map(|s| s.asset.into_inner().to_byte_array())
+					.collect();
+				list.iter().any(|a| sup_set.contains(a))
+			},
+			None => !supervised.is_empty(),
+		};
+		if has_supervised {
+			return Ok(None);
+		}
+
+		let mut totals = snap.totals;
+		let mut fast_unfinal = Vec::with_capacity(snap.unfinal_coins.len());
+		for c in snap.unfinal_coins {
+			let Some((sum, cnt)) = totals.get_mut(&c.asset) else {
+				return Ok(None);
+			};
+			let (Some(ns), Some(nc)) = (sum.checked_sub(c.value as u128), cnt.checked_sub(1)) else {
+				return Ok(None);
+			};
+			*sum = ns;
+			*cnt = nc;
+			fast_unfinal.push(c);
+		}
+		if !fast_unfinal.is_empty() {
+			for c in self.spendable_of_any(fast_unfinal).await? {
+				let entry = totals.entry(c.asset).or_insert((0, 0));
+				entry.0 = entry.0.saturating_add(c.value as u128);
+				entry.1 = entry.1.saturating_add(1);
+			}
+		}
+		if !self.finality.steady_horizon_still_valid(&horizon) {
+			return Ok(None);
+		}
+		let mut out = BTreeMap::new();
+		for (raw_asset, (sum, cnt)) in totals {
+			if cnt > 0 {
+				out.insert(AssetId::from_byte_array(raw_asset), (sum.min(u64::MAX as u128) as u64, cnt));
+			}
+		}
+		Ok(Some(out))
+	}
+
 	/// How many of the wallet's coins of `asset` it can spend now.
 	pub async fn spendable_count(&self, asset: AssetId) -> Result<usize, WalletError> {
-		Ok(self.spendable_of_any(self.store.wallet_balance_coins(Some(&[asset.into_inner().to_byte_array()])).await?).await?.len())
+		let raw = asset.into_inner().to_byte_array();
+		if let Some(totals) = self.spendable_totals_via_steady_horizon(Some(&[raw])).await? {
+			return Ok(totals.get(&asset).map_or(0, |&(_, cnt)| cnt));
+		}
+		Ok(self.spendable_of_any(self.store.wallet_balance_coins(Some(&[raw])).await?).await?.len())
 	}
 
 	/// What the wallet can spend now, per asset.
 	pub async fn balance(&self) -> Result<BTreeMap<AssetId, u64>, WalletError> {
+		if let Some(totals) = self.spendable_totals_via_steady_horizon(None).await? {
+			return Ok(totals.into_iter().map(|(a, (v, _))| (a, v)).collect());
+		}
 		let mut b = BTreeMap::new();
 		for c in self.spendable_of_any(self.store.wallet_balance_coins(None).await?).await? {
 			let e = b.entry(AssetId::from_byte_array(c.asset)).or_insert(0u64);
@@ -456,6 +543,9 @@ impl Wallet {
 		let mut raw: Vec<[u8; 32]> = assets.iter().map(|a| a.into_inner().to_byte_array()).collect();
 		raw.sort_unstable();
 		raw.dedup();
+		if let Some(totals) = self.spendable_totals_via_steady_horizon(Some(&raw)).await? {
+			return Ok(totals.into_iter().map(|(a, (v, _))| (a, v)).collect());
+		}
 		let mut b = BTreeMap::new();
 		for c in self.spendable_of_any(self.store.wallet_balance_coins(Some(&raw)).await?).await? {
 			let e = b.entry(AssetId::from_byte_array(c.asset)).or_insert(0u64);
@@ -1141,24 +1231,149 @@ impl Wallet {
 
 	/// Batched form of [`Self::fee_pool`] across multiple fee assets at once,
 	/// performing a single batched wallet-coin finality/supervision scan and a
-	/// single batched pending-change supervision filter.
+	/// single batched pending-change supervision filter. Under
+	/// [`SpendFrom::Final`] with a live-verified steady finality horizon,
+	/// unsupervised fee assets are summed in PostgreSQL and only the coins in
+	/// unfinalized blocks and pending watcher change are checked individually.
 	pub async fn fee_pools(&self, assets: &[AssetId]) -> Result<BTreeMap<AssetId, u64>, WalletError> {
 		let mut totals: BTreeMap<AssetId, u64> = BTreeMap::new();
-		let mut active: Vec<[u8; 32]> = Vec::new();
+		let mut unique_raw: Vec<[u8; 32]> = Vec::new();
 		for &asset in assets {
 			if totals.contains_key(&asset) {
 				continue;
 			}
 			totals.insert(asset, 0);
-			if !self.asset_paused(asset).await? {
-				active.push(asset.into_inner().to_byte_array());
-			}
+			unique_raw.push(asset.into_inner().to_byte_array());
 		}
-		if active.is_empty() {
+		if unique_raw.is_empty() {
 			return Ok(totals);
 		}
+		if self.config.spend_from == SpendFrom::Final {
+			if let Some(horizon) = self.finality.verified_steady_final_horizon().await
+				.map_err(|e| WalletError::Finality(e.to_string()))?
+			{
+				if let Some(snap) = self.store.wallet_steady_snapshot(
+					horizon.ref_height,
+					&horizon.ref_hash,
+					horizon.max_anchor_height,
+					Some(&unique_raw),
+					true,
+				).await? {
+					if self.finality.steady_horizon_still_valid(&horizon) {
+						let supervised = self.finality.call(|c| c.supervised_assets()).await?;
+						let sup_map: BTreeMap<[u8; 32], bool> = supervised.iter()
+							.map(|s| (s.asset.into_inner().to_byte_array(), s.paused))
+							.collect();
+						let mut fast_set: std::collections::HashSet<[u8; 32]> = std::collections::HashSet::new();
+						let mut has_active_supervised = false;
+						for &raw in &unique_raw {
+							match sup_map.get(&raw).copied() {
+								Some(true) => {},
+								Some(false) => {
+									if self.store.supervision_hold(&raw, &crate::supervision::PAUSE).await?.is_none() {
+										has_active_supervised = true;
+										break;
+									}
+								},
+								None => {
+									fast_set.insert(raw);
+								},
+							}
+						}
+						if !has_active_supervised {
+							let mut fast_totals: BTreeMap<[u8; 32], (u128, usize)> = snap.totals.into_iter()
+								.filter(|(a, _)| fast_set.contains(a))
+								.collect();
+							let mut fast_unfinal = Vec::new();
+							let mut fast_unfinal_ops: std::collections::HashSet<([u8; 32], u32)> = std::collections::HashSet::new();
+							let mut underflow = false;
+							for c in snap.unfinal_coins {
+								if !fast_set.contains(&c.asset) {
+									continue;
+								}
+								let Some((sum, cnt)) = fast_totals.get_mut(&c.asset) else {
+									underflow = true;
+									break;
+								};
+								let (Some(ns), Some(nc)) = (sum.checked_sub(c.value as u128), cnt.checked_sub(1)) else {
+									underflow = true;
+									break;
+								};
+								*sum = ns;
+								*cnt = nc;
+								fast_unfinal_ops.insert((c.txid, c.vout));
+								fast_unfinal.push(c);
+							}
+							if !underflow {
+								let mut seen = std::collections::HashSet::new();
+								if !fast_unfinal.is_empty() {
+									for c in self.spendable_of_any(fast_unfinal).await? {
+										if seen.insert((c.txid, c.vout)) {
+											let entry = fast_totals.entry(c.asset).or_insert((0, 0));
+											entry.0 = entry.0.saturating_add(c.value as u128);
+											entry.1 = entry.1.saturating_add(1);
+										}
+									}
+								}
+								for (c, depth) in snap.pending_change {
+									if depth >= MAX_PENDING_CHAIN || !fast_set.contains(&c.asset) {
+										continue;
+									}
+									// An in-chain pending-change coin absent from `fast_unfinal_ops`
+									// sits inside the steady horizon and is already counted in `fast_totals`.
+									if c.in_chain && !fast_unfinal_ops.contains(&(c.txid, c.vout)) {
+										continue;
+									}
+									if seen.insert((c.txid, c.vout)) {
+										let entry = fast_totals.entry(c.asset).or_insert((0, 0));
+										entry.0 = entry.0.saturating_add(c.value as u128);
+										entry.1 = entry.1.saturating_add(1);
+									}
+								}
+								if self.finality.steady_horizon_still_valid(&horizon) {
+									for (raw_asset, (sum, _)) in fast_totals {
+										let asset = AssetId::from_byte_array(raw_asset);
+										if let Some(total) = totals.get_mut(&asset) {
+											*total = sum.min(u64::MAX as u128) as u64;
+										}
+									}
+									return Ok(totals);
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		let supervised = self.finality.call(|c| c.supervised_assets()).await?;
+		let sup_map: BTreeMap<[u8; 32], bool> = supervised.iter()
+			.map(|s| (s.asset.into_inner().to_byte_array(), s.paused))
+			.collect();
+		let mut active: Vec<[u8; 32]> = Vec::new();
+		for raw in unique_raw {
+			match sup_map.get(&raw).copied() {
+				Some(true) => {},
+				Some(false) => {
+					if self.store.supervision_hold(&raw, &crate::supervision::PAUSE).await?.is_none() {
+						active.push(raw);
+					}
+				},
+				None => active.push(raw),
+			}
+		}
+		if !active.is_empty() {
+			self.accumulate_fee_pools_slow(&active, &mut totals).await?;
+		}
+		Ok(totals)
+	}
+
+	async fn accumulate_fee_pools_slow(
+		&self,
+		active: &[[u8; 32]],
+		totals: &mut BTreeMap<AssetId, u64>,
+	) -> Result<(), WalletError> {
 		let mut seen = std::collections::HashSet::new();
-		for c in self.spendable_of_any(self.store.wallet_balance_coins(Some(&active)).await?).await? {
+		for c in self.spendable_of_any(self.store.wallet_balance_coins(Some(active)).await?).await? {
 			if seen.insert((c.txid, c.vout)) {
 				let asset = AssetId::from_byte_array(c.asset);
 				if let Some(total) = totals.get_mut(&asset) {
@@ -1167,7 +1382,7 @@ impl Wallet {
 			}
 		}
 		let mut pending = vec![];
-		for (c, depth) in self.store.pending_change_batch(&active).await? {
+		for (c, depth) in self.store.pending_change_batch(active).await? {
 			if depth < MAX_PENDING_CHAIN {
 				pending.push(c);
 			}
@@ -1180,7 +1395,7 @@ impl Wallet {
 				}
 			}
 		}
-		Ok(totals)
+		Ok(())
 	}
 
 	/// The wallet's coins of `asset` in a block of the active chain and not

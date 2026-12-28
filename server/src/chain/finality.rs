@@ -129,6 +129,20 @@ impl Finality {
 	}
 }
 
+/// A live-verified steady explicit-finality horizon: every stored block on the
+/// active chain with `height <= ref_height` and `anchor_height <= max_anchor_height`
+/// is guaranteed `Final` with `depth >= config.anchor_depth` as long as
+/// [`FinalityService::steady_horizon_still_valid`] remains true and
+/// `block_at(ref_height)` still matches `ref_hash`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SteadyFinalHorizon {
+	pub ref_height: u64,
+	pub ref_hash: [u8; 32],
+	pub max_anchor_height: u64,
+	pub epoch: u64,
+	pub disconnect_gen: u64,
+}
+
 /// A change to the active chain, as the service saw it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainEvent {
@@ -1243,6 +1257,67 @@ impl FinalityService {
 			Some(out) => Ok(out),
 			None => unreachable!("statuses_inner(false) always resolves"),
 		}
+	}
+
+	/// Returns true when `horizon` has not been invalidated by anchor
+	/// degradation, an explicit-finality epoch bump, or a block disconnect.
+	pub fn steady_horizon_still_valid(&self, horizon: &SteadyFinalHorizon) -> bool {
+		let (anchor_ok, epoch) = self.load_anchor_and_epoch();
+		anchor_ok && epoch == horizon.epoch && self.disconnect_gen() == horizon.disconnect_gen
+	}
+
+	/// Live-verifies the current steady explicit-finality horizon under
+	/// `chain_lock.read()` so bulk callers (such as wallet balance and fee-pool
+	/// scans) can avoid querying `tx_block` for tens of thousands of historical
+	/// coins already buried below the verified horizon.
+	///
+	/// Returns `Ok(None)` whenever explicit steady certification is not active,
+	/// the anchor is degraded, live verification fails, or the horizon changes
+	/// concurrently; callers must fall back to full per-coin finality checks.
+	pub async fn verified_steady_final_horizon(&self) -> Result<Option<SteadyFinalHorizon>, FinalityError> {
+		if self.config.certification != Certification::Required {
+			return Ok(None);
+		}
+		let chain = self.chain_lock.read().await;
+		let (anchor_ok_start, epoch_start) = self.load_anchor_and_epoch();
+		if !anchor_ok_start {
+			return Ok(None);
+		}
+		let disconnect_gen = self.disconnect_gen();
+		let Some(tip) = self.store.tip_block().await? else {
+			return Ok(None);
+		};
+		let required_depth = self.config.anchor_depth as u64;
+		let Some(local_max_anchor) = tip.anchor_height.checked_sub(required_depth) else {
+			return Ok(None);
+		};
+		if chain.explicit_steady.is_none_or(|s| s.epoch != epoch_start) {
+			return Ok(None);
+		}
+		let (verified, verified_epoch) = self.verify_steady_explicit_locked(&chain).await;
+		let Some((ref_height, ref_hash, ref_anchor_height, live_ref_depth)) = verified else {
+			return Ok(None);
+		};
+		if verified_epoch != epoch_start || live_ref_depth < required_depth {
+			return Ok(None);
+		}
+		let ref_raw = ref_hash.to_byte_array();
+		let stored_matches = self.store.block_at(ref_height).await?
+			.is_some_and(|row| row.hash == ref_raw);
+		if !stored_matches {
+			return Ok(None);
+		}
+		let horizon = SteadyFinalHorizon {
+			ref_height,
+			ref_hash: ref_raw,
+			max_anchor_height: ref_anchor_height.min(local_max_anchor),
+			epoch: verified_epoch,
+			disconnect_gen,
+		};
+		if !self.steady_horizon_still_valid(&horizon) {
+			return Ok(None);
+		}
+		Ok(Some(horizon))
 	}
 
 	/// Like [`Self::statuses`], but when a large batch includes blocks at or

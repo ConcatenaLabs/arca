@@ -18,7 +18,9 @@ use sequentia_ext::{BitcoinAnchor, BlockHeaderExt};
 
 pub mod finality;
 
-pub use finality::{drain, Certification, ChainEvent, Drained, Finality, FinalityConfig, FinalityService, Progress};
+pub use finality::{
+	drain, Certification, ChainEvent, Drained, Finality, FinalityConfig, FinalityService, Progress, SteadyFinalHorizon,
+};
 
 /// Why the chain could not be read or did not accept something.
 #[derive(Debug, Clone, thiserror::Error)]
