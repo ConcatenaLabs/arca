@@ -423,10 +423,10 @@ pub struct Watcher {
 	config: WatcherConfig,
 	/// One pass at a time.
 	running: Mutex<()>,
-	/// Each batch's tree, rebuilt once from its published form.
-	trees: Mutex<HashMap<(i64, u32), Arc<Tree>>>,
-	/// Each accumulator batch, rebuilt once from its published form.
-	accumulators: Mutex<HashMap<(i64, u32), Arc<Accumulator>>>,
+	/// Each batch's tree, rebuilt from its published form (bounded in memory).
+	trees: Mutex<BoundedBatchCache<Arc<Tree>>>,
+	/// Each accumulator batch, rebuilt from its published form (bounded in memory).
+	accumulators: Mutex<BoundedBatchCache<Arc<Accumulator>>>,
 	/// The wallet's script everything the watcher takes for the operator
 	/// is paid to, handed out once: a step the node refuses, and takes again
 	/// on a later pass, hands out no new script each time.
@@ -497,6 +497,65 @@ const WAITING_REASSIGNMENT_TTL: Duration = Duration::from_secs(900);
 
 /// Upper bound on cached waiting reassignments in memory.
 const WAITING_REASSIGNMENT_CAP: usize = 8192;
+
+/// Maximum transfer-lineage recursion depth inspected when certifying an
+/// `exit_open` reassignment as confirmed-exhausted for [`WaitingReassignments`].
+const MAX_EXHAUSTED_LINEAGE_DEPTH: usize = 16;
+
+/// Maximum distinct coins visited when certifying an exhausted reassignment.
+const MAX_EXHAUSTED_COINS: usize = 64;
+
+/// Maximum candidate ancestor outpoints verified per exhausted reassignment.
+const MAX_EXHAUSTED_OPS: usize = 128;
+
+/// Maximum watched scripts recorded per exhausted reassignment cache entry.
+const MAX_EXHAUSTED_WATCH_SCRIPTS: usize = 256;
+
+/// Upper bound on cached rebuilt batch trees in memory.
+const TREE_CACHE_CAP: usize = 512;
+
+/// Upper bound on cached rebuilt accumulator batches in memory.
+const ACCUMULATOR_CACHE_CAP: usize = 256;
+
+/// Bounded FIFO cache for rebuilt immutable batch structures keyed by `(round_id, vout)`.
+struct BoundedBatchCache<V> {
+	cap: usize,
+	entries: HashMap<(i64, u32), V>,
+	order: std::collections::VecDeque<(i64, u32)>,
+}
+
+impl<V> BoundedBatchCache<V> {
+	fn new(cap: usize) -> Self {
+		Self {
+			cap,
+			entries: HashMap::new(),
+			order: std::collections::VecDeque::new(),
+		}
+	}
+
+	fn get(&self, key: &(i64, u32)) -> Option<&V> {
+		self.entries.get(key)
+	}
+
+	fn insert(&mut self, key: (i64, u32), value: V) {
+		if self.cap == 0 {
+			return;
+		}
+		if self.entries.contains_key(&key) {
+			self.entries.insert(key, value);
+			return;
+		}
+		while self.entries.len() >= self.cap {
+			let Some(oldest) = self.order.pop_front() else {
+				self.entries.clear();
+				break;
+			};
+			self.entries.remove(&oldest);
+		}
+		self.order.push_back(key);
+		self.entries.insert(key, value);
+	}
+}
 
 /// Maximum time a checkpoint's resolved sweep token stays cached before
 /// re-resolving its `CoinRecord`.
@@ -738,7 +797,10 @@ impl CheckpointSweeps {
 }
 
 struct WaitingReassignment {
-	missing_scripts: Vec<Vec<u8>>,
+	/// `(script_pubkey, expected_sighting_count)` baselines across both
+	/// `script_sighting` and `tree_sighting` under `gen`: any count change
+	/// (including a new outpoint on an already-sighted script) evicts the entry.
+	watched_scripts: Vec<(Vec<u8>, u64)>,
 	cached_at: Instant,
 }
 
@@ -750,7 +812,7 @@ struct WaitingReassignments {
 }
 
 impl WaitingReassignments {
-	fn get(&mut self, gen: u64, now: Instant, transfer_id: &[u8; 32]) -> Option<Vec<Vec<u8>>> {
+	fn get(&mut self, gen: u64, now: Instant, transfer_id: &[u8; 32]) -> Option<Vec<(Vec<u8>, u64)>> {
 		if gen < self.gen {
 			return None;
 		}
@@ -762,7 +824,7 @@ impl WaitingReassignments {
 		}
 		match self.entries.get(transfer_id) {
 			Some(e) if now.saturating_duration_since(e.cached_at) < WAITING_REASSIGNMENT_TTL => {
-				Some(e.missing_scripts.clone())
+				Some(e.watched_scripts.clone())
 			},
 			Some(_) => {
 				self.entries.remove(transfer_id);
@@ -776,16 +838,16 @@ impl WaitingReassignments {
 		self.entries.remove(transfer_id);
 	}
 
-	/// Collects cached missing scripts for non-fill transfers in `transfers`
-	/// along with their deduplicated script union for a single batched
-	/// `Store::sighted` query.
+	/// Collects cached watched script baselines for non-fill transfers in
+	/// `transfers` along with their deduplicated script union for a single
+	/// batched `Store::sighting_counts` query.
 	fn collect_cached(
 		&mut self,
 		gen: u64,
 		now: Instant,
 		transfers: &[[u8; 32]],
 		signed_fills: &HashSet<[u8; 32]>,
-	) -> (HashMap<[u8; 32], Vec<Vec<u8>>>, Vec<Vec<u8>>) {
+	) -> (HashMap<[u8; 32], Vec<(Vec<u8>, u64)>>, Vec<Vec<u8>>) {
 		if gen < self.gen {
 			return (HashMap::new(), Vec::new());
 		}
@@ -795,45 +857,48 @@ impl WaitingReassignments {
 			self.last_prune = None;
 			return (HashMap::new(), Vec::new());
 		}
-		let mut cached_waiting: HashMap<[u8; 32], Vec<Vec<u8>>> = HashMap::new();
-		let mut missing_union: Vec<Vec<u8>> = Vec::new();
+		let mut cached_waiting: HashMap<[u8; 32], Vec<(Vec<u8>, u64)>> = HashMap::new();
+		let mut watch_union: Vec<Vec<u8>> = Vec::new();
 		let mut seen_scripts: HashSet<Vec<u8>> = HashSet::new();
 		for t in transfers {
 			if signed_fills.contains(t) {
 				continue;
 			}
-			if let Some(scripts) = self.get(gen, now, t) {
-				for s in &scripts {
+			if let Some(watched) = self.get(gen, now, t) {
+				for (s, _) in &watched {
 					if seen_scripts.insert(s.clone()) {
-						missing_union.push(s.clone());
+						watch_union.push(s.clone());
 					}
 				}
-				cached_waiting.insert(*t, scripts);
+				cached_waiting.insert(*t, watched);
 			}
 		}
-		(cached_waiting, missing_union)
+		(cached_waiting, watch_union)
 	}
 
 	/// Returns `true` if cached waiting transfer `transfer_id` can still be
-	/// skipped (none of its missing scripts are sighted and `disconnect_gen`
-	/// has not changed); otherwise evicts it so the caller re-evaluates it.
+	/// skipped (every watched script still has its exact expected sighting count
+	/// across `script_sighting` and `tree_sighting`, and `disconnect_gen` has not
+	/// changed); otherwise evicts it so the caller re-evaluates it.
 	fn should_skip_cached(
 		&mut self,
 		transfer_id: &[u8; 32],
-		missing_scripts: &[Vec<u8>],
-		sighted_missing: &HashSet<Vec<u8>>,
+		watched_scripts: &[(Vec<u8>, u64)],
+		current_counts: &HashMap<Vec<u8>, u64>,
 		wait_gen: u64,
 		current_gen: u64,
 	) -> bool {
-		if current_gen == wait_gen && !missing_scripts.iter().any(|s| sighted_missing.contains(s)) {
+		if current_gen == wait_gen
+			&& watched_scripts.iter().all(|(s, expected)| current_counts.get(s).copied().unwrap_or(0) == *expected)
+		{
 			return true;
 		}
 		self.remove(transfer_id);
 		false
 	}
 
-	fn insert(&mut self, gen: u64, now: Instant, transfer_id: [u8; 32], missing_scripts: Vec<Vec<u8>>) {
-		if missing_scripts.is_empty() || gen < self.gen {
+	fn insert(&mut self, gen: u64, now: Instant, transfer_id: [u8; 32], watched_scripts: Vec<(Vec<u8>, u64)>) {
+		if watched_scripts.is_empty() || gen < self.gen {
 			return;
 		}
 		if self.gen != gen {
@@ -852,7 +917,7 @@ impl WaitingReassignments {
 				return;
 			}
 		}
-		self.entries.insert(transfer_id, WaitingReassignment { missing_scripts, cached_at: now });
+		self.entries.insert(transfer_id, WaitingReassignment { watched_scripts, cached_at: now });
 	}
 }
 
@@ -976,7 +1041,10 @@ impl Watcher {
 	{
 		Arc::new(Watcher {
 			store, finality, params, wallet, nursery, signer, rounds, config,
-			running: Mutex::new(()), trees: Mutex::new(HashMap::new()), accumulators: Mutex::new(HashMap::new()), pay_to: Mutex::new(None),
+			running: Mutex::new(()),
+			trees: Mutex::new(BoundedBatchCache::new(TREE_CACHE_CAP)),
+			accumulators: Mutex::new(BoundedBatchCache::new(ACCUMULATOR_CACHE_CAP)),
+			pay_to: Mutex::new(None),
 			status: std::sync::Mutex::new(FeeStatus {
 				last_pass_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
 				..FeeStatus::default()
@@ -1987,11 +2055,11 @@ impl Watcher {
 			let signed_fills = self.store.signed_order_fills_batch(&distinct_transfers).await?;
 			let wait_gen = self.finality.disconnect_gen();
 			let wait_now = Instant::now();
-			let (cached_waiting, missing_union) = {
+			let (cached_waiting, watch_union) = {
 				let mut cache = self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner());
 				cache.collect_cached(wait_gen, wait_now, &distinct_transfers, &signed_fills)
 			};
-			let sighted_missing = self.store.sighted(&missing_union).await?;
+			let sighting_counts = self.store.sighting_counts(&watch_union).await?;
 			for (kind, leaf_id, txid, vout) in live {
 				if spending_ops.contains(&(txid, vout)) {
 					continue;
@@ -2025,12 +2093,12 @@ impl Watcher {
 							}
 							res
 						} else {
-							if let Some(missing_scripts) = cached_waiting.get(&t) {
+							if let Some(watched_scripts) = cached_waiting.get(&t) {
 								let cur_gen = self.finality.disconnect_gen();
 								let skip = self.waiting_reassignments
 									.lock()
 									.unwrap_or_else(|e| e.into_inner())
-									.should_skip_cached(&t, missing_scripts, &sighted_missing, wait_gen, cur_gen);
+									.should_skip_cached(&t, watched_scripts, &sighting_counts, wait_gen, cur_gen);
 								if skip {
 									seen_transfers.insert(t);
 									continue;
@@ -2731,13 +2799,17 @@ impl Watcher {
 	/// (a forfeit, a payment to it) among them.
 	async fn publish_reassignment_transfer(&self, t: [u8; 32]) -> Result<(), WatcherError> {
 		let gen_before = self.finality.disconnect_gen();
-		let (inputs, outputs) = self.transfer_parts(&t).await?;
+		let made = self.transfer_coin(&t).await?;
+		let (inputs, outputs) = match &made.origin {
+			ValidOrigin::Transfer { inputs, outputs, .. } | ValidOrigin::Fill { inputs, outputs, .. } => (inputs, outputs),
+			_ => return Err(WatcherError::Build(format!("transfer {} made no coin of a transfer", hex(&t)))),
+		};
 		let mut at = vec![];
 		let mut missing = vec![];
 		let mut missing_scripts = vec![];
 		let mut all_missing_unsighted = true;
 		let mut exit_open = false;
-		for i in &inputs {
+		for i in inputs {
 			let script = i.checkpoint_output().script_pubkey;
 			let sightings = self.store.sightings_of(script.as_bytes()).await?;
 			let had_sightings = !sightings.is_empty();
@@ -2769,23 +2841,31 @@ impl Watcher {
 				// A coin the reassignment made brings every input on: a
 				// board's checkpoint from the board output, a leaf's path.
 				let now = self.now().await?;
-				let made = self.transfer_coin(&t).await?;
+				let acted_before = self.acted.load(std::sync::atomic::Ordering::SeqCst);
 				Box::pin(self.bring_on_chain(&made, now)).await?;
+				if self.acted.load(std::sync::atomic::Ordering::SeqCst) == acted_before
+					&& all_missing_unsighted
+					&& !missing_scripts.is_empty()
+					&& self.finality.disconnect_gen() == gen_before
+				{
+					self.maybe_cache_exhausted_reassignment(t, &made, missing_scripts, gen_before).await;
+				}
 			} else if all_missing_unsighted && !missing_scripts.is_empty()
 				&& self.finality.disconnect_gen() == gen_before
 			{
+				let watched = missing_scripts.into_iter().map(|s| (s, 0u64)).collect();
 				let mut cache = self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner());
-				cache.insert(gen_before, Instant::now(), t, missing_scripts);
+				cache.insert(gen_before, Instant::now(), t, watched);
 			}
 			return Ok(());
 		}
 		// The margins of every input, per asset: one pays the fee, or a
 		// wallet coin pays and they go to its change.
 		let mut margins: BTreeMap<AssetId, u64> = BTreeMap::new();
-		for i in &inputs {
+		for i in inputs {
 			*margins.entry(i.coin.asset).or_default() += i.checkpoint_value;
 		}
-		for o in &outputs {
+		for o in outputs {
 			let m = margins.entry(o.asset).or_default();
 			*m = m.saturating_sub(o.value);
 		}
@@ -2795,7 +2875,7 @@ impl Watcher {
 			_ => (outputs[0].asset, 0),
 		};
 		let (u, fee_coin, fee) = self.margin_or_coin(asset, margin, |fee| {
-			let u = arca_covenant::transfer::reassignment_tx(&inputs, &outputs, &at, fee).map_err(|e| e.to_string())?;
+			let u = arca_covenant::transfer::reassignment_tx(inputs, outputs, &at, fee).map_err(|e| e.to_string())?;
 			let tx = u.tx.clone();
 			Ok((u, tx))
 		}).await?;
@@ -2803,6 +2883,260 @@ impl Watcher {
 		self.publish(Ready { tx: u.tx, wallet, fee }, "reassignment", t.to_vec(),
 			format!("the reassignment of transfer {}, every checkpoint on the chain", hex(&t))).await?;
 		Ok(())
+	}
+
+	/// Best-effort certification that an `exit_open` reassignment whose
+	/// [`Self::bring_on_chain`] pass published nothing has every ancestor output
+	/// along its lineage confirmed spent on chain at the store's synced tip,
+	/// allowing [`WaitingReassignments`] to skip redundant lineage re-walks until
+	/// any watched script's sighting count changes across `script_sighting` or
+	/// `tree_sighting`, `disconnect_gen` advances, or `WAITING_REASSIGNMENT_TTL`
+	/// elapses.
+	async fn maybe_cache_exhausted_reassignment(
+		&self,
+		transfer_id: [u8; 32],
+		made: &ValidCoin,
+		missing_scripts: Vec<Vec<u8>>,
+		gen_before: u64,
+	) {
+		let tip_hash = match self.finality.synced_tip_and_disconnect_gen().await {
+			Ok((Some(tip), tip_gen)) if tip_gen == gen_before => tip,
+			_ => return,
+		};
+		let mut watch_counts: HashMap<Vec<u8>, u64> = HashMap::new();
+		for s in missing_scripts {
+			watch_counts.insert(s, 0);
+		}
+		if watch_counts.len() > MAX_EXHAUSTED_WATCH_SCRIPTS {
+			return;
+		}
+		let mut candidate_ops = Vec::new();
+		let mut seen_ops = HashSet::new();
+		let mut visited_coins = HashSet::new();
+		let exhausted = match self.collect_exhausted_lineage(
+			made,
+			0,
+			&mut visited_coins,
+			&mut watch_counts,
+			&mut candidate_ops,
+			&mut seen_ops,
+		).await {
+			Ok(ok) => ok,
+			Err(e) => {
+				log::debug!("watcher: skipping exhausted-reassignment cache for {}: {}", hex(&transfer_id), e);
+				return;
+			},
+		};
+		if !exhausted
+			|| candidate_ops.is_empty()
+			|| candidate_ops.len() > MAX_EXHAUSTED_OPS
+			|| watch_counts.is_empty()
+			|| watch_counts.len() > MAX_EXHAUSTED_WATCH_SCRIPTS
+		{
+			return;
+		}
+		// Require every candidate ancestor outpoint to be confirmed in a block
+		// and confirmed spent on chain at the exact synced Postgres `tip_hash`,
+		// pinning `c.tip() == tip_hash` before and after every RPC chunk so an
+		// unsynced node tip or pre-sync reorg can never certify an entry.
+		let mut unique_txids: Vec<Txid> = Vec::new();
+		let mut seen_txids: HashSet<[u8; 32]> = HashSet::new();
+		for op in &candidate_ops {
+			if seen_txids.insert(op.txid.to_byte_array()) {
+				unique_txids.push(op.txid);
+			}
+		}
+		let ops_for_rpc = candidate_ops;
+		let all_confirmed_spent = match self.finality.call(move |c| -> Result<bool, ChainError> {
+			if c.tip()? != tip_hash {
+				return Ok(false);
+			}
+			for tx_chunk in unique_txids.chunks(SIGHTING_BATCH) {
+				let flags = c.confirmed_txs(tx_chunk)?;
+				if flags.len() != tx_chunk.len() || !flags.iter().all(|&ok| ok) || c.tip()? != tip_hash {
+					return Ok(false);
+				}
+			}
+			for op_chunk in ops_for_rpc.chunks(SIGHTING_BATCH) {
+				let statuses = c.unspent_batch(op_chunk, false)?;
+				if statuses.len() != op_chunk.len() || !statuses.iter().all(Option::is_none) || c.tip()? != tip_hash {
+					return Ok(false);
+				}
+			}
+			Ok(true)
+		}).await {
+			Ok(true) => true,
+			Ok(false) => false,
+			Err(e) => {
+				log::debug!("watcher: skipping exhausted-reassignment cache for {}: {}", hex(&transfer_id), e);
+				return;
+			},
+		};
+		if !all_confirmed_spent {
+			return;
+		}
+		// Verify every watched script's combined sighting count across
+		// `script_sighting` and `tree_sighting` still equals its baseline and
+		// that the synced tip and disconnect generation did not move.
+		let watch_list: Vec<(Vec<u8>, u64)> = watch_counts.into_iter().collect();
+		let watch_keys: Vec<Vec<u8>> = watch_list.iter().map(|(s, _)| s.clone()).collect();
+		let live_counts = match self.store.sighting_counts(&watch_keys).await {
+			Ok(c) => c,
+			Err(_) => return,
+		};
+		if !watch_list.iter().all(|(s, expected)| live_counts.get(s).copied().unwrap_or(0) == *expected) {
+			return;
+		}
+		match self.finality.synced_tip_and_disconnect_gen().await {
+			Ok((Some(tip_after), gen_after)) if tip_after == tip_hash && gen_after == gen_before => {},
+			_ => return,
+		}
+		let mut cache = self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner());
+		cache.insert(gen_before, Instant::now(), transfer_id, watch_list);
+	}
+
+	/// Walks `coin`'s bring-on-chain lineage, collecting every sighted ancestor
+	/// outpoint (plus batch roots and board outpoints) into `candidate_ops` and
+	/// every script along the lineage with its observed sighting count into
+	/// `watch_counts`. Returns `Ok(false)` conservatively on any unsupported
+	/// origin, depth/coin/op/script bound breach, missing round row, nested
+	/// sighted script, or count discrepancy.
+	async fn collect_exhausted_lineage(
+		&self,
+		coin: &ValidCoin,
+		depth: usize,
+		visited_coins: &mut HashSet<[u8; 32]>,
+		watch_counts: &mut HashMap<Vec<u8>, u64>,
+		candidate_ops: &mut Vec<OutPoint>,
+		seen_ops: &mut HashSet<OutPoint>,
+	) -> Result<bool, WatcherError> {
+		if depth > MAX_EXHAUSTED_LINEAGE_DEPTH
+			|| visited_coins.len() >= MAX_EXHAUSTED_COINS
+			|| candidate_ops.len() >= MAX_EXHAUSTED_OPS
+			|| watch_counts.len() > MAX_EXHAUSTED_WATCH_SCRIPTS
+		{
+			return Ok(false);
+		}
+		if !visited_coins.insert(coin.id.0) {
+			return Ok(true);
+		}
+		let record_watch = |spk: &[u8], count: u64, map: &mut HashMap<Vec<u8>, u64>| -> bool {
+			match map.get(spk) {
+				Some(&prev) => prev == count,
+				None => {
+					if map.len() >= MAX_EXHAUSTED_WATCH_SCRIPTS {
+						return false;
+					}
+					map.insert(spk.to_vec(), count);
+					true
+				},
+			}
+		};
+		let push_op = |op: OutPoint, ops: &mut Vec<OutPoint>, seen: &mut HashSet<OutPoint>| -> bool {
+			if seen.insert(op) {
+				if ops.len() >= MAX_EXHAUSTED_OPS {
+					return false;
+				}
+				ops.push(op);
+			}
+			true
+		};
+		match &coin.origin {
+			ValidOrigin::Board { .. } => {
+				let Some((_, at)) = coin.board() else {
+					return Ok(false);
+				};
+				Ok(push_op(at, candidate_ops, seen_ops))
+			},
+			ValidOrigin::Leaf { valid, .. } => {
+				let branch = &valid.branch;
+				let leaf_spk = branch.leaf.script_pubkey();
+				let leaf_sightings = self.store.sightings_of(leaf_spk.as_bytes()).await?;
+				if !record_watch(leaf_spk.as_bytes(), leaf_sightings.len() as u64, watch_counts) {
+					return Ok(false);
+				}
+				for (txid, vout) in leaf_sightings {
+					if !push_op(OutPoint::new(txid_of(&txid), vout), candidate_ops, seen_ops) {
+						return Ok(false);
+					}
+				}
+				let Some(round) = self.store.round_by_txid(&valid.round_txid.to_byte_array()).await? else {
+					return Ok(false);
+				};
+				let seen = self.store.tree_sightings(round.round_id, valid.batch_vout).await?;
+				// Always verify the batch root outpoint independently of `branch.nodes`.
+				if !push_op(OutPoint::new(valid.round_txid, valid.batch_vout), candidate_ops, seen_ops) {
+					return Ok(false);
+				}
+				let entry_spk = branch.entry_output().script_pubkey;
+				let mut entry_ops = Vec::new();
+				for s in &seen {
+					if s.script_pubkey == entry_spk.as_bytes() {
+						entry_ops.push(OutPoint::new(txid_of(&s.txid), s.vout));
+					}
+				}
+				if !record_watch(entry_spk.as_bytes(), entry_ops.len() as u64, watch_counts) {
+					return Ok(false);
+				}
+				for op in entry_ops {
+					if !push_op(op, candidate_ops, seen_ops) {
+						return Ok(false);
+					}
+				}
+				for node in &branch.nodes {
+					let node_spk = node.output().script_pubkey;
+					let mut node_ops = Vec::new();
+					for s in &seen {
+						if s.script_pubkey == node_spk.as_bytes() {
+							node_ops.push(OutPoint::new(txid_of(&s.txid), s.vout));
+						}
+					}
+					if !record_watch(node_spk.as_bytes(), node_ops.len() as u64, watch_counts) {
+						return Ok(false);
+					}
+					for op in node_ops {
+						if !push_op(op, candidate_ops, seen_ops) {
+							return Ok(false);
+						}
+					}
+				}
+				Ok(true)
+			},
+			ValidOrigin::Transfer { inputs, .. } => {
+				if depth > 0 {
+					let leaf_spk = coin.leaf.script_pubkey();
+					if !self.store.sightings_of(leaf_spk.as_bytes()).await?.is_empty() {
+						return Ok(false);
+					}
+					if !record_watch(leaf_spk.as_bytes(), 0, watch_counts) {
+						return Ok(false);
+					}
+					for i in inputs {
+						let cp_spk = i.checkpoint_output().script_pubkey;
+						if !self.store.sightings_of(cp_spk.as_bytes()).await?.is_empty() {
+							return Ok(false);
+						}
+						if !record_watch(cp_spk.as_bytes(), 0, watch_counts) {
+							return Ok(false);
+						}
+					}
+				}
+				for i in inputs {
+					if !Box::pin(self.collect_exhausted_lineage(
+						&i.coin,
+						depth + 1,
+						visited_coins,
+						watch_counts,
+						candidate_ops,
+						seen_ops,
+					)).await? {
+						return Ok(false);
+					}
+				}
+				Ok(true)
+			},
+			ValidOrigin::Accumulator { .. } | ValidOrigin::Fill { .. } => Ok(false),
+		}
 	}
 
 	// -----------------------------------------------------------------------
@@ -6423,15 +6757,15 @@ mod tests {
 		let mut cache = super::WaitingReassignments::default();
 		let t1 = [0x11u8; 32];
 		let t2 = [0x22u8; 32];
-		let s1 = vec![vec![0xaa, 0xbb]];
-		let s2 = vec![vec![0xcc, 0xdd]];
+		let s1 = vec![(vec![0xaa, 0xbb], 0u64)];
+		let s2 = vec![(vec![0xcc, 0xdd], 1u64)];
 		let t0 = std::time::Instant::now();
 
 		assert_eq!(cache.get(0, t0, &t1), None);
 		cache.insert(0, t0, t1, s1.clone());
 		assert_eq!(cache.get(0, t0 + std::time::Duration::from_secs(30), &t1), Some(s1.clone()));
 
-		// Empty missing_scripts are ignored.
+		// Empty watched_scripts are ignored.
 		cache.insert(0, t0, t2, vec![]);
 		assert_eq!(cache.get(0, t0, &t2), None);
 
@@ -6732,9 +7066,9 @@ mod tests {
 		let s2 = vec![0x51, 0x20, 0xbb];
 		let s3 = vec![0x51, 0x20, 0xcc];
 
-		cache.insert(2, t0, tf_a, vec![s1.clone(), s2.clone()]);
-		cache.insert(2, t0, tf_b, vec![s2.clone(), s3.clone()]);
-		cache.insert(2, t0, tf_fill, vec![vec![0x51, 0x20, 0xdd]]);
+		cache.insert(2, t0, tf_a, vec![(s1.clone(), 0), (s2.clone(), 0)]);
+		cache.insert(2, t0, tf_b, vec![(s2.clone(), 1), (s3.clone(), 0)]);
+		cache.insert(2, t0, tf_fill, vec![(vec![0x51, 0x20, 0xdd], 0)]);
 
 		let signed_fills = std::collections::HashSet::from([tf_fill]);
 		let (cached, union) = cache.collect_cached(2, t0 + std::time::Duration::from_secs(10), &[tf_a, tf_b, tf_fill, tf_miss], &signed_fills);
@@ -6746,22 +7080,38 @@ mod tests {
 		// Shared script `s2` appears once in the deduplicated union.
 		assert_eq!(union, vec![s1.clone(), s2.clone(), s3.clone()]);
 
-		// should_skip_cached: unsighted + same gen -> skip and keep cached.
-		let empty_sighted = std::collections::HashSet::new();
-		assert!(cache.should_skip_cached(&tf_a, &cached[&tf_a], &empty_sighted, 2, 2));
+		// should_skip_cached: matching zero baseline + same gen -> skip and keep cached.
+		let empty_counts = std::collections::HashMap::new();
+		assert!(cache.should_skip_cached(&tf_a, &cached[&tf_a], &empty_counts, 2, 2));
 		assert!(cache.get(2, t0, &tf_a).is_some());
 
-		// should_skip_cached: missing script becomes sighted -> evict and do not skip.
-		let sighted_s2 = std::collections::HashSet::from([s2.clone()]);
-		assert!(!cache.should_skip_cached(&tf_a, &cached[&tf_a], &sighted_s2, 2, 2));
+		// should_skip_cached: unsighted script becomes sighted (0 -> 1) -> evict and do not skip.
+		let count_s2_1 = std::collections::HashMap::from([(s2.clone(), 1u64)]);
+		assert!(!cache.should_skip_cached(&tf_a, &cached[&tf_a], &count_s2_1, 2, 2));
 		assert!(cache.get(2, t0, &tf_a).is_none());
 
-		// should_skip_cached: disconnect_gen changed during sighted() -> evict and do not skip.
-		assert!(!cache.should_skip_cached(&tf_b, &cached[&tf_b], &empty_sighted, 2, 3));
+		// should_skip_cached: previously-sighted script at exact baseline (1 == 1) -> skip.
+		assert!(cache.should_skip_cached(&tf_b, &cached[&tf_b], &count_s2_1, 2, 2));
+		assert!(cache.get(2, t0, &tf_b).is_some());
+
+		// should_skip_cached: second outpoint on previously-sighted script (1 -> 2) -> evict.
+		let count_s2_2 = std::collections::HashMap::from([(s2.clone(), 2u64)]);
+		assert!(!cache.should_skip_cached(&tf_b, &cached[&tf_b], &count_s2_2, 2, 2));
+		assert!(cache.get(2, t0, &tf_b).is_none());
+
+		// should_skip_cached: baseline drop (1 -> 0) or disconnect_gen change -> evict.
+		cache.insert(2, t0, tf_b, vec![(s2.clone(), 1), (s3.clone(), 0)]);
+		let (cached_b, _) = cache.collect_cached(2, t0, &[tf_b], &signed_fills);
+		assert!(!cache.should_skip_cached(&tf_b, &cached_b[&tf_b], &empty_counts, 2, 2));
+		assert!(cache.get(2, t0, &tf_b).is_none());
+
+		cache.insert(2, t0, tf_b, vec![(s2.clone(), 1), (s3.clone(), 0)]);
+		let (cached_b2, _) = cache.collect_cached(2, t0, &[tf_b], &signed_fills);
+		assert!(!cache.should_skip_cached(&tf_b, &cached_b2[&tf_b], &count_s2_1, 2, 3));
 		assert!(cache.get(2, t0, &tf_b).is_none());
 
 		// Stale generation returns empty without evicting gen-2 entries.
-		cache.insert(2, t0, tf_a, vec![s1.clone()]);
+		cache.insert(2, t0, tf_a, vec![(s1.clone(), 0)]);
 		let (stale_cached, stale_union) = cache.collect_cached(1, t0, &[tf_a], &signed_fills);
 		assert!(stale_cached.is_empty());
 		assert!(stale_union.is_empty());
@@ -6894,5 +7244,30 @@ mod tests {
 		spent.remove(&root);
 		assert!(!super::tree_outputs_all_confirmed_spent(root, &sightings, &spent, true));
 		assert!(!super::tree_outputs_all_confirmed_spent(root, &sightings, &spent, false));
+	}
+
+	#[test]
+	fn bounded_batch_cache_evicts_oldest_and_preserves_updates() {
+		let mut zero = super::BoundedBatchCache::<u32>::new(0);
+		zero.insert((1, 0), 10);
+		assert_eq!(zero.get(&(1, 0)), None);
+
+		let mut cache = super::BoundedBatchCache::<u32>::new(2);
+		cache.insert((1, 0), 10);
+		cache.insert((2, 0), 20);
+		// Updating an existing key does not evict or duplicate its FIFO slot.
+		cache.insert((1, 0), 11);
+		assert_eq!(cache.get(&(1, 0)), Some(&11));
+		assert_eq!(cache.get(&(2, 0)), Some(&20));
+		assert_eq!(cache.entries.len(), 2);
+		assert_eq!(cache.order.len(), 2);
+
+		// Inserting a third key evicts the oldest key (1, 0).
+		cache.insert((3, 0), 30);
+		assert_eq!(cache.get(&(1, 0)), None);
+		assert_eq!(cache.get(&(2, 0)), Some(&20));
+		assert_eq!(cache.get(&(3, 0)), Some(&30));
+		assert_eq!(cache.entries.len(), 2);
+		assert_eq!(cache.order.len(), 2);
 	}
 }

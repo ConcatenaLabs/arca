@@ -2663,4 +2663,39 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 	assert_eq!(mtps.get(&wtx0), Some(&1700000100), "missing parent falls back conservatively to block MTP");
 	assert_eq!(mtps.get(&wtx1), Some(&1700000100), "lowest holding block (101) uses parent block (100) MTP");
 	assert!(!mtps.contains_key(&wtx_absent));
+
+	// 6. sighting_counts: combines script_sighting and tree_sighting counts,
+	//    counts multiple outpoints per script, tolerates duplicate input scripts,
+	//    and omits unsighted scripts.
+	assert!(s.sighting_counts(&[]).await.unwrap().is_empty());
+	let spk_tree_seen = vec![0x51u8, 0x20, 0xaa, 0xbb, 0x01];
+	let spk_tree_unseen = vec![0x51u8, 0x20, 0xaa, 0xbb, 0x02];
+	let spk_absent = vec![0x51u8, 0x20, 0xaa, 0xbb, 0x03];
+	conn.execute(
+		"INSERT INTO tree_script (script_pubkey, round_id, batch_vout, kind, level, idx, value)
+		 VALUES ($1, $3, 0, 'node', 0, 1, 500), ($2, $3, 0, 'entry', -1, 1, 500)",
+		&[&spk_tree_seen, &spk_tree_unseen, &r_fin],
+	).await.unwrap();
+	let ts_tx1 = [0x91u8; 32];
+	let ts_tx2 = [0x92u8; 32];
+	conn.execute(
+		"INSERT INTO tree_sighting (script_pubkey, txid, vout, seen_in)
+		 VALUES ($1, $2, 0, 'block'), ($1, $3, 1, 'mempool')",
+		&[&spk_tree_seen, &&ts_tx1[..], &&ts_tx2[..]],
+	).await.unwrap();
+	let counts = s.sighting_counts(&[
+		c_none.script_pubkey.clone(),
+		c_mem.script_pubkey.clone(),
+		c_mix.script_pubkey.clone(),
+		spk_tree_seen.clone(),
+		spk_tree_unseen.clone(),
+		spk_absent.clone(),
+		spk_tree_seen.clone(),
+	]).await.unwrap();
+	assert_eq!(counts.get(&c_none.script_pubkey), None);
+	assert_eq!(counts.get(&c_mem.script_pubkey), Some(&1));
+	assert_eq!(counts.get(&c_mix.script_pubkey), Some(&2));
+	assert_eq!(counts.get(&spk_tree_seen), Some(&2));
+	assert_eq!(counts.get(&spk_tree_unseen), None);
+	assert_eq!(counts.get(&spk_absent), None);
 }
