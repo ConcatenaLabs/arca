@@ -1634,6 +1634,306 @@ async fn reclaim_and_collection_batch_store_queries_match_single_lookups() {
 }
 
 #[tokio::test]
+async fn finality_transition_batch_store_methods_match_single_transitions() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	// Empty inputs return empty collections cleanly.
+	assert!(s.nursery_set_states_batch(&[], server::store::NurseryState::Pending, server::store::NurseryState::Final).await.unwrap().is_empty());
+	assert!(s.forfeit_rounds_batch(&[]).await.unwrap().is_empty());
+	assert!(s.finalize_rounds_batch(&[], 1234).await.unwrap().is_empty());
+	assert!(!s.rounds_have_unsigned_forfeits_batch(&[]).await.unwrap());
+	assert!(s.unfinalize_rounds_batch(&[]).await.unwrap().is_empty());
+	assert!(s.credit_boards_batch(&[]).await.unwrap().is_empty());
+	assert!(s.uncredit_boards_batch(&[]).await.unwrap().is_empty());
+
+	// 1. nursery_set_states_batch guarded transitions & deduplication.
+	let n_p1 = [0x11u8; 32];
+	let n_p2 = [0x12u8; 32];
+	let n_fin = [0x13u8; 32];
+	let n_lost = [0x14u8; 32];
+	let n_absent = [0x15u8; 32];
+	for txid in [n_p1, n_p2, n_fin, n_lost] {
+		s.nursery_insert(&txid, &[0x02, 0x00], "watcher", None, &[]).await.unwrap();
+	}
+	s.nursery_set_state(&n_fin, server::store::NurseryState::Final).await.unwrap();
+	s.nursery_set_state(&n_lost, server::store::NurseryState::Lost).await.unwrap();
+
+	let moved = s.nursery_set_states_batch(
+		&[n_p1, n_p2, n_fin, n_lost, n_absent, n_p1],
+		server::store::NurseryState::Pending,
+		server::store::NurseryState::Final,
+	).await.unwrap();
+	assert_eq!(moved, std::collections::HashSet::from([n_p1, n_p2]));
+	assert_eq!(s.nursery_get(&n_p1).await.unwrap().unwrap().state, server::store::NurseryState::Final);
+	assert_eq!(s.nursery_get(&n_lost).await.unwrap().unwrap().state, server::store::NurseryState::Lost);
+	assert!(s.nursery_set_states_batch(&[n_p1], server::store::NurseryState::Final, server::store::NurseryState::Final).await.unwrap().is_empty());
+
+	let back = s.nursery_set_states_batch(
+		&[n_p1, n_fin, n_lost, n_absent],
+		server::store::NurseryState::Final,
+		server::store::NurseryState::Pending,
+	).await.unwrap();
+	assert_eq!(back, std::collections::HashSet::from([n_p1, n_fin]));
+	assert_eq!(s.nursery_get(&n_p1).await.unwrap().unwrap().state, server::store::NurseryState::Pending);
+	assert_eq!(s.nursery_get(&n_p2).await.unwrap().unwrap().state, server::store::NurseryState::Final);
+	assert_eq!(s.nursery_get(&n_lost).await.unwrap().unwrap().state, server::store::NurseryState::Lost);
+
+	// 2. forfeit_rounds_batch parity with forfeit_round.
+	let asset_bytes: &[u8] = &[0xaau8; 32];
+	let tx_bytes: &[u8] = &[0x02u8, 0x00];
+	let insert_round_with_connector = |txid: [u8; 32], state: &'static str, final_mtp: Option<i64>, conn_byte: u8| {
+		let conn = &conn;
+		async move {
+			let txid_ref: &[u8] = &txid;
+			let rid: i64 = conn.query_one(
+				"INSERT INTO round (txid, tx, fee_asset, fee, state, created_mtp, final_mtp)
+				 VALUES ($1, $2, $3, 100, $4, 1000, $5) RETURNING round_id",
+				&[&txid_ref, &tx_bytes, &asset_bytes, &state, &final_mtp],
+			).await.unwrap().get(0);
+			let conn_asset: &[u8] = &[conn_byte; 32];
+			conn.execute(
+				"INSERT INTO connector_output (round_id, vout, asset, value, connector_asset)
+				 VALUES ($1, 0, $2, 100, $3)",
+				&[&rid, &asset_bytes, &conn_asset],
+			).await.unwrap();
+			rid
+		}
+	};
+	let r_live_tx = [0x21u8; 32];
+	let r_lost_tx = [0x22u8; 32];
+	let r_live_id = insert_round_with_connector(r_live_tx, "broadcast", None, 0xc1).await;
+	let r_lost_id = insert_round_with_connector(r_lost_tx, "lost", None, 0xc2).await;
+
+	let f_live = [0x31u8; 32];
+	let f_lost = [0x32u8; 32];
+	let w_reclaim = [0x33u8; 32];
+	for (txid, kind, rid) in [(f_live, "forfeit", Some(r_live_id)), (f_lost, "forfeit", Some(r_lost_id)), (w_reclaim, "reclaim", None)] {
+		s.nursery_insert(&txid, &[0x02, 0x00], "watcher", None, &[]).await.unwrap();
+		conn.execute(
+			"INSERT INTO watcher_tx (txid, kind, subject, detail, round_id) VALUES ($1, $2, $1, 'test', $3)",
+			&[&&txid[..], &kind, &rid],
+		).await.unwrap();
+	}
+	let f_probes = [f_live, f_lost, w_reclaim, n_absent, f_live];
+	let f_map = s.forfeit_rounds_batch(&f_probes).await.unwrap();
+	assert_eq!(f_map.len(), 2);
+	for &txid in &f_probes {
+		assert_eq!(f_map.get(&txid).copied(), s.forfeit_round(&txid).await.unwrap());
+	}
+	assert_eq!(f_map[&f_live], (r_live_tx, false));
+	assert_eq!(f_map[&f_lost], (r_lost_tx, true));
+
+	// 3. finalize_rounds_batch, rounds_have_unsigned_forfeits_batch, and
+	//    unfinalize_rounds_batch (atomic round + leaf transitions).
+	let r_b2_tx = [0x23u8; 32];
+	let r_fin_tx = [0x24u8; 32];
+	let r_b2_id = insert_round_with_connector(r_b2_tx, "broadcast", None, 0xc3).await;
+	let r_fin_id = insert_round_with_connector(r_fin_tx, "final", Some(1000), 0xc4).await;
+	let sched_bytes: &[u8] = &[1u8];
+	for (rid, tok_byte) in [(r_live_id, 0xb1u8), (r_b2_id, 0xb2u8)] {
+		let tok: &[u8] = &[tok_byte; 32];
+		let issuer: &[u8] = &[tok_byte; 32];
+		conn.execute(
+			"INSERT INTO batch (round_id, vout, asset, value, token, token_vout, issuer_txid, issuer_vout, schedule, burn, radix, reserve_kind, reserve_a, reserve_b, min_leaf)
+			 VALUES ($1, 0, $2, 1000, $3, 1, $4, 0, $5, false, 4, 'fixed', 0, 0, 1)",
+			&[&rid, &asset_bytes, &tok, &issuer, &sched_bytes],
+		).await.unwrap();
+	}
+	let p_rel = [0x41u8; 32];
+	let p_iss = [0x42u8; 32];
+	let uh_rel: &[u8] = &[0x43u8; 32];
+	let pre_rel: &[u8] = &[0x44u8; 32];
+	let uh_iss: &[u8] = &[0x45u8; 32];
+	let pre_iss: &[u8] = &[0x46u8; 32];
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 1, $4, 'released', 338),
+		        ($5, $6, $7, 1, $8, 'issued', 338)",
+		&[&&p_rel[..], &uh_rel, &pre_rel, &r_live_id,
+		  &&p_iss[..], &uh_iss, &pre_iss, &r_b2_id],
+	).await.unwrap();
+
+	let nonce1 = s.issue_nonce().await.unwrap();
+	let nonce2 = s.issue_nonce().await.unwrap();
+	let nonce3 = s.issue_nonce().await.unwrap();
+	let mut l_credit = coin(201, nonce1);
+	l_credit.kind = LeafKind::Batch;
+	l_credit.state = LeafState::Pending;
+	l_credit.record = vec![1, 2, 3];
+	let mut l_empty_rec = coin(202, nonce2);
+	l_empty_rec.kind = LeafKind::Batch;
+	l_empty_rec.state = LeafState::Pending;
+	l_empty_rec.record = vec![];
+	let mut l_issued = coin(203, nonce3);
+	l_issued.kind = LeafKind::Batch;
+	l_issued.state = LeafState::Pending;
+	l_issued.record = vec![4, 5, 6];
+	let (id_credit, id_empty_rec, id_issued) = (l_credit.leaf_id, l_empty_rec.leaf_id, l_issued.leaf_id);
+	s.insert_coins(&[l_credit, l_empty_rec, l_issued]).await.unwrap();
+	let owner_key: &[u8] = &[0x55u8; 32];
+	let owner_nonce: &[u8] = &[0x56u8; 32];
+	let rec_bytes: &[u8] = &[1u8];
+	for (lid, rid, idx, out_idx, pid, nonce, uh) in [
+		(id_credit, r_live_id, 0i32, 0i16, p_rel, nonce1, uh_rel),
+		(id_empty_rec, r_live_id, 1i32, 1i16, p_rel, nonce2, uh_rel),
+		(id_issued, r_b2_id, 0i32, 0i16, p_iss, nonce3, uh_iss),
+	] {
+		conn.execute(
+			"INSERT INTO batch_leaf (leaf_id, round_id, vout, idx, participation_id, output_idx, attempt, template, owner_key, owner_nonce, operator_nonce, exit_delay_units, value, unlock_hash, record)
+			 VALUES ($1, $2, 0, $3, $4, $5, 1, 'leaf', $6, $7, $8, 338, 500, $9, $10)",
+			&[&&lid[..], &rid, &idx, &&pid[..], &out_idx, &owner_key, &owner_nonce, &&nonce[..], &uh, &rec_bytes],
+		).await.unwrap();
+	}
+
+	let finalized = s.finalize_rounds_batch(&[r_b2_id, r_live_id, r_fin_id, r_lost_id, r_live_id], 4242).await.unwrap();
+	assert_eq!(finalized, vec![(r_live_id, 1), (r_b2_id, 0)]);
+	assert!(s.finalize_rounds_batch(&[r_live_id, r_b2_id], 4242).await.unwrap().is_empty(), "idempotent second call");
+	assert!(!s.rounds_have_unsigned_forfeits_batch(&[r_live_id, r_b2_id]).await.unwrap(), "no unsigned forfeits yet");
+
+	// Add an unsigned forfeit on r_b2_id (issued participation) and confirm has_unsigned flips true.
+	let mut c_in = coin(204, s.issue_nonce().await.unwrap());
+	c_in.state = LeafState::Live;
+	let id_in = c_in.leaf_id;
+	s.insert_coins(&[c_in]).await.unwrap();
+	let sig_bytes: &[u8] = &[0x66u8; 64];
+	let conn_bytes: &[u8] = &[0xc3u8; 32];
+	conn.execute(
+		"INSERT INTO forfeit (leaf_id, round_id, participation_id, attempt, owner_sig, operator_sig, refund_delay_units, margin, unlock_hash, connector_asset)
+		 VALUES ($1, $2, $3, 1, $4, NULL, 338, 10, $5, $6)",
+		&[&&id_in[..], &r_b2_id, &&p_iss[..], &sig_bytes, &uh_iss, &conn_bytes],
+	).await.unwrap();
+	assert!(s.rounds_have_unsigned_forfeits_batch(&[r_live_id, r_b2_id]).await.unwrap());
+	assert!(!s.rounds_have_unsigned_forfeits_batch(&[r_live_id]).await.unwrap());
+	assert_eq!(s.leaf(&id_credit).await.unwrap().unwrap().state, LeafState::Live);
+	assert_eq!(s.leaf(&id_empty_rec).await.unwrap().unwrap().state, LeafState::Pending);
+	assert_eq!(s.leaf(&id_issued).await.unwrap().unwrap().state, LeafState::Pending);
+	assert_eq!(s.round(r_live_id).await.unwrap().unwrap().final_mtp, Some(4242));
+
+	let unfinalized = s.unfinalize_rounds_batch(&[r_b2_id, r_live_id, r_lost_id, r_live_id]).await.unwrap();
+	assert_eq!(unfinalized, vec![(r_live_id, 1), (r_b2_id, 0)]);
+	assert!(s.unfinalize_rounds_batch(&[r_live_id, r_b2_id]).await.unwrap().is_empty(), "idempotent second unfinalize");
+	assert_eq!(s.leaf(&id_credit).await.unwrap().unwrap().state, LeafState::Pending);
+	let r_live_after = s.round(r_live_id).await.unwrap().unwrap();
+	assert_eq!(r_live_after.state, server::store::RoundState::Broadcast);
+	assert_eq!(r_live_after.final_mtp, None, "leaving final clears final_mtp");
+	assert_eq!(s.round(r_lost_id).await.unwrap().unwrap().state, server::store::RoundState::Lost);
+
+	// Helper: wait until PostgreSQL reports a backend blocked on `holder_pid`.
+	let wait_blocked = |holder_pid: i32| {
+		let conn = &conn;
+		async move {
+			for _ in 0..100 {
+				let blocked: bool = conn.query_one(
+					"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)))",
+					&[&holder_pid],
+				).await.unwrap().get(0);
+				if blocked {
+					return;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+			}
+			panic!("expected a backend to block on pid {}", holder_pid);
+		}
+	};
+
+	// Deterministic lock-serialization test 1: an in-flight release holding FOR SHARE
+	// on `round` blocks `finalize_rounds_batch` until commit, after which
+	// `finalize_rounds_batch` observes the committed `'released'` state and credits the leaf.
+	let (mut conn2, task2) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task2.await; });
+	let holder_pid: i32 = conn2.query_one("SELECT pg_backend_pid()", &[]).await.unwrap().get(0);
+	let tx2 = conn2.transaction().await.unwrap();
+	tx2.query_one("SELECT 1 FROM round WHERE round_id = $1 FOR SHARE", &[&r_b2_id]).await.unwrap();
+	tx2.execute("UPDATE participation SET state = 'released' WHERE participation_id = $1", &[&&p_iss[..]]).await.unwrap();
+	let store_clone = s.clone();
+	let fin_task = tokio::spawn(async move { store_clone.finalize_rounds_batch(&[r_b2_id], 4300).await });
+	wait_blocked(holder_pid).await;
+	assert!(!fin_task.is_finished(), "finalize_rounds_batch must wait on FOR SHARE round lock");
+	tx2.commit().await.unwrap();
+	let fin_res = tokio::time::timeout(std::time::Duration::from_secs(5), fin_task).await.unwrap().unwrap().unwrap();
+	assert_eq!(fin_res, vec![(r_b2_id, 1)]);
+	assert_eq!(s.round(r_b2_id).await.unwrap().unwrap().state, server::store::RoundState::Final);
+	assert_eq!(s.leaf(&id_issued).await.unwrap().unwrap().state, LeafState::Live);
+
+	// Deterministic lock-serialization test 2: real `release_participation` takes
+	// FOR SHARE on `round` and therefore waits on an in-flight finalization holding
+	// FOR NO KEY UPDATE, then observes the committed `'final'` state and credits the leaf.
+	conn.execute("UPDATE participation SET state = 'issued' WHERE participation_id = $1", &[&&p_rel[..]]).await.unwrap();
+	let tx3 = conn2.transaction().await.unwrap();
+	tx3.query_one("SELECT 1 FROM round WHERE round_id = $1 FOR NO KEY UPDATE", &[&r_live_id]).await.unwrap();
+	tx3.execute("UPDATE round SET state = 'final', final_mtp = 4350 WHERE round_id = $1", &[&r_live_id]).await.unwrap();
+	let store_clone2 = s.clone();
+	let rel_task = tokio::spawn(async move { store_clone2.release_participation(&p_rel, 1, r_live_id).await });
+	wait_blocked(holder_pid).await;
+	assert!(!rel_task.is_finished(), "release_participation must wait on FOR NO KEY UPDATE round lock");
+	tx3.commit().await.unwrap();
+	assert!(tokio::time::timeout(std::time::Duration::from_secs(5), rel_task).await.unwrap().unwrap().unwrap());
+	assert_eq!(s.leaf(&id_credit).await.unwrap().unwrap().state, LeafState::Live);
+
+	// Deterministic lock-serialization test 3: on an already-final round, `set_claim_record`
+	// takes FOR NO KEY UPDATE on `round` and waits on an in-flight FOR SHARE release,
+	// observing the committed `'released'` state and crediting the newly-recorded leaf to Live.
+	conn.execute("UPDATE participation SET state = 'issued' WHERE participation_id = $1", &[&&p_rel[..]]).await.unwrap();
+	let tx4 = conn2.transaction().await.unwrap();
+	tx4.query_one("SELECT 1 FROM round WHERE round_id = $1 FOR SHARE", &[&r_live_id]).await.unwrap();
+	tx4.execute("UPDATE participation SET state = 'released' WHERE participation_id = $1", &[&&p_rel[..]]).await.unwrap();
+	let store_clone3 = s.clone();
+	let claim_task = tokio::spawn(async move { store_clone3.set_claim_record(&id_empty_rec, r_live_id, &[9u8, 8, 7]).await });
+	wait_blocked(holder_pid).await;
+	assert!(!claim_task.is_finished(), "set_claim_record must wait on FOR SHARE round lock");
+	tx4.commit().await.unwrap();
+	assert!(tokio::time::timeout(std::time::Duration::from_secs(5), claim_task).await.unwrap().unwrap().unwrap());
+	assert_eq!(s.leaf(&id_empty_rec).await.unwrap().unwrap().state, LeafState::Live);
+
+	// 4. credit_boards_batch & uncredit_boards_batch parity with single board transitions.
+	let mut b_p1 = coin(210, s.issue_nonce().await.unwrap());
+	b_p1.state = LeafState::Pending;
+	let mut b_p2 = coin(211, s.issue_nonce().await.unwrap());
+	b_p2.state = LeafState::Pending;
+	let mut b_lost = coin(212, s.issue_nonce().await.unwrap());
+	b_lost.state = LeafState::Pending;
+	let (bid1, bid2, bid_lost) = (b_p1.leaf_id, b_p2.leaf_id, b_lost.leaf_id);
+	s.insert_board(&b_p1, &[1], &[0x81u8; 32], 0, &[2]).await.unwrap();
+	s.insert_board(&b_p2, &[1], &[0x82u8; 32], 0, &[2]).await.unwrap();
+	s.insert_board(&b_lost, &[1], &[0x83u8; 32], 0, &[2]).await.unwrap();
+	s.lose_board(&bid_lost).await.unwrap();
+
+	let credited_boards = s.credit_boards_batch(&[bid1, bid2, bid_lost, bid1]).await.unwrap();
+	assert_eq!(credited_boards, std::collections::HashSet::from([bid1, bid2]));
+	assert!(s.credit_boards_batch(&[bid1, bid2]).await.unwrap().is_empty(), "idempotent second credit");
+	assert_eq!(s.board(&bid1).await.unwrap().unwrap().state, server::store::BoardState::Credited);
+	assert_eq!(s.leaf(&bid1).await.unwrap().unwrap().state, LeafState::Live);
+	assert_eq!(s.board(&bid_lost).await.unwrap().unwrap().state, server::store::BoardState::Lost);
+	let (credits_b1, credited_at_is_some): (i32, bool) = conn.query_one(
+		"SELECT credits, credited_at IS NOT NULL FROM board WHERE leaf_id = $1",
+		&[&&bid1[..]],
+	).await.map(|r| (r.get(0), r.get(1))).unwrap();
+	assert_eq!(credits_b1, 1);
+	assert!(credited_at_is_some);
+
+	// Spend bid2's leaf so uncredit_boards_batch must leave its leaf spent while uncrediting the board.
+	let spent_by_bytes: &[u8] = &[0x99u8; 32];
+	conn.execute("UPDATE leaf SET state = 'spent', spent_by = $2 WHERE leaf_id = $1", &[&&bid2[..], &spent_by_bytes]).await.unwrap();
+	let uncredited_boards = s.uncredit_boards_batch(&[bid1, bid2, bid_lost, bid1]).await.unwrap();
+	assert_eq!(uncredited_boards, std::collections::HashSet::from([bid1, bid2]));
+	assert!(s.uncredit_boards_batch(&[bid1, bid2]).await.unwrap().is_empty(), "idempotent second uncredit");
+	assert_eq!(s.board(&bid1).await.unwrap().unwrap().state, server::store::BoardState::Pending);
+	assert_eq!(s.leaf(&bid1).await.unwrap().unwrap().state, LeafState::Pending);
+	assert_eq!(s.board(&bid2).await.unwrap().unwrap().state, server::store::BoardState::Pending);
+	assert_eq!(s.leaf(&bid2).await.unwrap().unwrap().state, LeafState::Spent);
+	assert_eq!(s.board(&bid_lost).await.unwrap().unwrap().state, server::store::BoardState::Lost);
+	let (uncredits_b1, credited_at_is_null): (i32, bool) = conn.query_one(
+		"SELECT uncredits, credited_at IS NULL FROM board WHERE leaf_id = $1",
+		&[&&bid1[..]],
+	).await.map(|r| (r.get(0), r.get(1))).unwrap();
+	assert_eq!(uncredits_b1, 1);
+	assert!(credited_at_is_null);
+}
+
+#[tokio::test]
 async fn pool_flow_counts_active_reclaimed_swept_and_orphaned_batches_accurately() {
 	let db = TestDb::new().await;
 	let s = &db.store;

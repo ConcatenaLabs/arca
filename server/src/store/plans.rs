@@ -489,12 +489,23 @@ impl Store {
 	pub async fn finish_step(&self, plan: &[u8; 32], idx: u16) -> Result<bool, StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		let round_id: Option<i64> = t.query_opt(
+			"SELECT p.round_id FROM plan_step s JOIN participation p ON p.participation_id = s.participation_id
+			 WHERE s.plan_id = $1 AND s.idx = $2 AND s.state = 'running' AND p.state = 'issued'",
+			&[&&plan[..], &(idx as i16)],
+		).await?.and_then(|r| r.get(0));
+		let Some(round_id) = round_id else { return Ok(false) };
+		// Lock round FOR SHARE first so concurrent finalize/unfinalize
+		// transitions serialize cleanly without lock-order inversion.
+		if t.query_opt("SELECT 1 FROM round WHERE round_id = $1 AND state = 'final' FOR SHARE", &[&round_id]).await?.is_none() {
+			return Ok(false);
+		}
 		let r = t.query_opt(
 			"SELECT s.participation_id FROM plan_step s JOIN participation p ON p.participation_id = s.participation_id
 			 JOIN round r ON r.round_id = p.round_id
-			 WHERE s.plan_id = $1 AND s.idx = $2 AND s.state = 'running' AND p.state = 'issued' AND r.state = 'final'
+			 WHERE s.plan_id = $1 AND s.idx = $2 AND s.state = 'running' AND p.state = 'issued' AND p.round_id = $3 AND r.state = 'final'
 			 FOR UPDATE OF s, p",
-			&[&&plan[..], &(idx as i16)],
+			&[&&plan[..], &(idx as i16), &round_id],
 		).await?;
 		let Some(r) = r else { return Ok(false) };
 		let pid: Vec<u8> = r.get(0);

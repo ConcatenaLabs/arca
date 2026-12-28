@@ -197,6 +197,53 @@ impl Store {
 		Ok(())
 	}
 
+	/// Batched guarded state transition for many nursery transactions at once:
+	/// locks and moves every transaction in `txids` currently in state `from`
+	/// to `to` in ascending `txid` order, returning the set of txids that
+	/// actually transitioned.
+	pub async fn nursery_set_states_batch(&self, txids: &[[u8; 32]], from: NurseryState, to: NurseryState)
+		-> Result<HashSet<[u8; 32]>, StoreError>
+	{
+		if txids.is_empty() || from == to {
+			return Ok(HashSet::new());
+		}
+		let mut unique: Vec<[u8; 32]> = txids.to_vec();
+		unique.sort_unstable();
+		unique.dedup();
+		let slices: Vec<&[u8]> = unique.iter().map(|t| &t[..]).collect();
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let locked = t.query(
+			&format!(
+				"SELECT txid FROM nursery_tx WHERE txid = ANY($1::bytea[]) AND state = {} ORDER BY txid FOR NO KEY UPDATE",
+				from.sql_literal(),
+			),
+			&[&slices],
+		).await?;
+		if locked.is_empty() {
+			t.commit().await?;
+			return Ok(HashSet::new());
+		}
+		let mut locked_ids = Vec::with_capacity(locked.len());
+		for r in locked {
+			locked_ids.push(array32(r.get(0), "nursery_tx.txid")?);
+		}
+		let locked_slices: Vec<&[u8]> = locked_ids.iter().map(|id| &id[..]).collect();
+		let rows = t.query(
+			&format!(
+				"UPDATE nursery_tx SET state = {} WHERE txid = ANY($1::bytea[]) AND state = {} RETURNING txid",
+				to.sql_literal(), from.sql_literal(),
+			),
+			&[&locked_slices],
+		).await?;
+		let mut updated = HashSet::with_capacity(rows.len());
+		for r in rows {
+			updated.insert(array32(r.get(0), "nursery_tx.txid")?);
+		}
+		t.commit().await?;
+		Ok(updated)
+	}
+
 	/// Records a broadcast of `txid` and what the node said.
 	pub async fn nursery_broadcast(&self, txid: &[u8; 32], result: &str) -> Result<(), StoreError> {
 		let conn = self.conn().await?;

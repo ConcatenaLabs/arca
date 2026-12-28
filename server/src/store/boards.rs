@@ -211,6 +211,132 @@ impl Store {
 		Ok(n == 1)
 	}
 
+	/// Atomically credits every pending board in `leaf_ids` and promotes its
+	/// pending leaf to `live`, locking `board` and `leaf` rows in ascending
+	/// `leaf_id` order to stay deadlock-free against multi-input spenders.
+	/// Returns the set of `leaf_id`s that actually transitioned.
+	pub async fn credit_boards_batch(&self, leaf_ids: &[[u8; 32]]) -> Result<std::collections::HashSet<[u8; 32]>, StoreError> {
+		if leaf_ids.is_empty() {
+			return Ok(std::collections::HashSet::new());
+		}
+		let mut unique: Vec<[u8; 32]> = leaf_ids.to_vec();
+		unique.sort_unstable();
+		unique.dedup();
+		let slices: Vec<&[u8]> = unique.iter().map(|id| &id[..]).collect();
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let locked = t.query(
+			"SELECT leaf_id FROM board WHERE leaf_id = ANY($1::bytea[]) AND state = 'pending'
+			 ORDER BY leaf_id FOR NO KEY UPDATE",
+			&[&slices],
+		).await?;
+		if locked.is_empty() {
+			t.commit().await?;
+			return Ok(std::collections::HashSet::new());
+		}
+		let mut locked_ids = Vec::with_capacity(locked.len());
+		for r in locked {
+			locked_ids.push(array32(r.get(0), "board.leaf_id")?);
+		}
+		let locked_slices: Vec<&[u8]> = locked_ids.iter().map(|id| &id[..]).collect();
+		let rows = t.query(
+			"UPDATE board SET state = 'credited', credits = credits + 1, credited_at = now()
+			 WHERE leaf_id = ANY($1::bytea[]) AND state = 'pending'
+			 RETURNING leaf_id",
+			&[&locked_slices],
+		).await?;
+		let mut transitioned = Vec::with_capacity(rows.len());
+		for r in rows {
+			transitioned.push(array32(r.get(0), "board.leaf_id")?);
+		}
+		if !transitioned.is_empty() {
+			transitioned.sort_unstable();
+			let updated_slices: Vec<&[u8]> = transitioned.iter().map(|id| &id[..]).collect();
+			let locked_leaves = t.query(
+				"SELECT leaf_id FROM leaf WHERE leaf_id = ANY($1::bytea[]) AND state = 'pending'
+				 ORDER BY leaf_id FOR NO KEY UPDATE",
+				&[&updated_slices],
+			).await?;
+			if !locked_leaves.is_empty() {
+				let mut leaf_vec = Vec::with_capacity(locked_leaves.len());
+				for r in locked_leaves {
+					leaf_vec.push(array32(r.get(0), "leaf.leaf_id")?);
+				}
+				let leaf_slices: Vec<&[u8]> = leaf_vec.iter().map(|id| &id[..]).collect();
+				t.execute(
+					"UPDATE leaf SET state = 'live', updated_at = now()
+					 WHERE leaf_id = ANY($1::bytea[]) AND state = 'pending'",
+					&[&leaf_slices],
+				).await?;
+			}
+		}
+		t.commit().await?;
+		Ok(transitioned.into_iter().collect())
+	}
+
+	/// Atomically uncredits every credited board in `leaf_ids` and moves its
+	/// live leaf back to `pending`, locking `board` and `leaf` rows in
+	/// ascending `leaf_id` order to stay deadlock-free against multi-input
+	/// spenders. Returns the set of `leaf_id`s that actually transitioned.
+	pub async fn uncredit_boards_batch(&self, leaf_ids: &[[u8; 32]]) -> Result<std::collections::HashSet<[u8; 32]>, StoreError> {
+		if leaf_ids.is_empty() {
+			return Ok(std::collections::HashSet::new());
+		}
+		let mut unique: Vec<[u8; 32]> = leaf_ids.to_vec();
+		unique.sort_unstable();
+		unique.dedup();
+		let slices: Vec<&[u8]> = unique.iter().map(|id| &id[..]).collect();
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let locked = t.query(
+			"SELECT leaf_id FROM board WHERE leaf_id = ANY($1::bytea[]) AND state = 'credited'
+			 ORDER BY leaf_id FOR NO KEY UPDATE",
+			&[&slices],
+		).await?;
+		if locked.is_empty() {
+			t.commit().await?;
+			return Ok(std::collections::HashSet::new());
+		}
+		let mut locked_ids = Vec::with_capacity(locked.len());
+		for r in locked {
+			locked_ids.push(array32(r.get(0), "board.leaf_id")?);
+		}
+		let locked_slices: Vec<&[u8]> = locked_ids.iter().map(|id| &id[..]).collect();
+		let rows = t.query(
+			"UPDATE board SET state = 'pending', uncredits = uncredits + 1, credited_at = NULL
+			 WHERE leaf_id = ANY($1::bytea[]) AND state = 'credited'
+			 RETURNING leaf_id",
+			&[&locked_slices],
+		).await?;
+		let mut transitioned = Vec::with_capacity(rows.len());
+		for r in rows {
+			transitioned.push(array32(r.get(0), "board.leaf_id")?);
+		}
+		if !transitioned.is_empty() {
+			transitioned.sort_unstable();
+			let updated_slices: Vec<&[u8]> = transitioned.iter().map(|id| &id[..]).collect();
+			let locked_leaves = t.query(
+				"SELECT leaf_id FROM leaf WHERE leaf_id = ANY($1::bytea[]) AND state = 'live'
+				 ORDER BY leaf_id FOR NO KEY UPDATE",
+				&[&updated_slices],
+			).await?;
+			if !locked_leaves.is_empty() {
+				let mut leaf_vec = Vec::with_capacity(locked_leaves.len());
+				for r in locked_leaves {
+					leaf_vec.push(array32(r.get(0), "leaf.leaf_id")?);
+				}
+				let leaf_slices: Vec<&[u8]> = leaf_vec.iter().map(|id| &id[..]).collect();
+				t.execute(
+					"UPDATE leaf SET state = 'pending', updated_at = now()
+					 WHERE leaf_id = ANY($1::bytea[]) AND state = 'live'",
+					&[&leaf_slices],
+				).await?;
+			}
+		}
+		t.commit().await?;
+		Ok(transitioned.into_iter().collect())
+	}
+
 	/// The boards registered more than `seconds` ago, still pending and never
 	/// credited: their transaction has not been final once since.
 	pub async fn boards_never_credited(&self, seconds: u64) -> Result<Vec<BoardRow>, StoreError> {

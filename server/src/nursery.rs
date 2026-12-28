@@ -42,6 +42,7 @@
 //! The nursery decides nothing about finality itself; it asks the finality
 //! service.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -239,62 +240,135 @@ impl Nursery {
 				rows.extend(self.store.nursery_in(NurseryState::Final).await?);
 			}
 			let txids: Vec<Txid> = rows.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
-			let statuses = self.finality.statuses(&txids).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
-			for row in rows {
-				let txid = Txid::from_byte_array(row.txid);
-				let status = statuses.get(&txid).copied().unwrap_or(crate::chain::Finality::NotInChain);
-				// Before anything that could broadcast it again.
-				if !status.is_final() && self.names_a_round_gone(&row).await? {
-					self.give_up(&row).await?;
-					continue;
-				}
-				if status.is_final() {
-					if row.state != NurseryState::Final {
-						self.store.nursery_set_state(&row.txid, NurseryState::Final).await?;
-						log::info!("nursery: {} ({}) is final", txid, row.kind);
-						let _ = self.events.send(NurseryEvent::Final { txid });
+			let statuses = self.finality.statuses_with_steady_floor(&txids).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
+			const NURSERY_STATE_BATCH: usize = 512;
+			let mut pending_to_final: Vec<(Txid, [u8; 32], String)> = Vec::new();
+			let mut pending_to_pending: Vec<(Txid, [u8; 32])> = Vec::new();
+			// Process rows in bounded chunks so forfeit -> round prefetches are
+			// chunk-scoped (earlier chunks commit before later lookups) and
+			// `can_never_return` is always evaluated freshly for non-lost rounds.
+			let mut iter = rows.into_iter().peekable();
+			while iter.peek().is_some() {
+				let chunk: Vec<NurseryRow> = iter.by_ref().take(NURSERY_STATE_BATCH).collect();
+				let watcher_in_chain_non_final: Vec<[u8; 32]> = chunk.iter()
+					.filter(|r| {
+						r.kind == NurseryKind::Watcher.as_str()
+							&& statuses.get(&Txid::from_byte_array(r.txid)).copied()
+								.is_some_and(|s| !s.is_final() && s.in_chain())
+					})
+					.map(|r| r.txid)
+					.collect();
+				let forfeit_rounds: Option<HashMap<[u8; 32], ([u8; 32], bool)>> = if watcher_in_chain_non_final.is_empty() {
+					Some(HashMap::new())
+				} else {
+					match self.store.forfeit_rounds_batch(&watcher_in_chain_non_final).await {
+						Ok(m) => Some(m),
+						Err(e) => {
+							log::warn!("nursery: batched forfeit_rounds lookup failed ({}); falling back to per-row checks", e);
+							None
+						},
 					}
-					continue;
-				}
-				if row.state == NurseryState::Final {
-					// Out of finality without a disconnection seen (the service
-					// lagged): back to pending.
-					self.store.nursery_set_state(&row.txid, NurseryState::Pending).await?;
-					let _ = self.events.send(NurseryEvent::Unfinal { txid });
-				}
-				if status.in_chain() {
-					continue;
-				}
-				if let Some(by) = self.final_conflict(&row).await? {
-					self.store.nursery_set_state(&row.txid, NurseryState::Lost).await?;
-					log::warn!("nursery: {} ({}) is lost: {} spent its input and is final", txid, row.kind, by);
-					if row.kind != NurseryKind::Board.as_str() {
-						if let Some(w) = &self.wallet {
-							w.release(&txid).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
+				};
+				for row in chunk {
+					let txid = Txid::from_byte_array(row.txid);
+					let status = match statuses.get(&txid).copied() {
+						Some(s) => s,
+						None => {
+							self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
+							return Err(NurseryError::Finality(format!("finality batch omitted nursery transaction {}", txid)));
+						},
+					};
+					if status.is_final() {
+						if row.state != NurseryState::Final {
+							if !pending_to_pending.is_empty() {
+								self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
+							}
+							pending_to_final.push((txid, row.txid, row.kind));
+							if pending_to_final.len() >= NURSERY_STATE_BATCH {
+								self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
+							}
 						}
-					}
-					let _ = self.events.send(NurseryEvent::Lost { txid, kind: row.kind.clone(), by });
-					continue;
-				}
-				if row.kind == NurseryKind::Watcher.as_str() {
-					if let Some(missing) = self.orphaned(&row).await? {
-						self.store.nursery_set_state(&row.txid, NurseryState::Lost).await?;
-						log::warn!("nursery: {} ({}) is lost: its input {} is of a transaction in no block, not in the mempool, and none \
-							the nursery could bring back; its work is done again", txid, row.kind, missing);
-						if let Some(w) = &self.wallet {
-							w.release(&txid).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
-						}
-						let _ = self.events.send(NurseryEvent::Orphaned { txid, missing });
 						continue;
 					}
+					if status.in_chain() {
+						let round_gone = if row.kind == NurseryKind::Watcher.as_str() {
+							match &forfeit_rounds {
+								Some(map) => match map.get(&row.txid).copied() {
+									Some((_, true)) => true,
+									Some((round, false)) => {
+										self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
+										self.can_never_return(&Txid::from_byte_array(round)).await?
+									},
+									None => false,
+								},
+								None => {
+									self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
+									self.names_a_round_gone(&row).await?
+								},
+							}
+						} else {
+							false
+						};
+						if round_gone {
+							self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
+							self.give_up(&row).await?;
+							continue;
+						}
+						if row.state == NurseryState::Final {
+							if !pending_to_final.is_empty() {
+								self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
+							}
+							pending_to_pending.push((txid, row.txid));
+							if pending_to_pending.len() >= NURSERY_STATE_BATCH {
+								self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
+							}
+						}
+						continue;
+					}
+					self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
+					// Before anything that could broadcast it again, check freshly.
+					if self.names_a_round_gone(&row).await? {
+						self.give_up(&row).await?;
+						continue;
+					}
+					if row.state == NurseryState::Final {
+						// Out of finality without a disconnection seen (the service
+						// lagged): back to pending.
+						self.store.nursery_set_state(&row.txid, NurseryState::Pending).await?;
+						let _ = self.events.send(NurseryEvent::Unfinal { txid });
+					}
+					if let Some(by) = self.final_conflict(&row).await? {
+						self.store.nursery_set_state(&row.txid, NurseryState::Lost).await?;
+						log::warn!("nursery: {} ({}) is lost: {} spent its input and is final", txid, row.kind, by);
+						if row.kind != NurseryKind::Board.as_str() {
+							if let Some(w) = &self.wallet {
+								w.release(&txid).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
+							}
+						}
+						let _ = self.events.send(NurseryEvent::Lost { txid, kind: row.kind.clone(), by });
+						continue;
+					}
+					if row.kind == NurseryKind::Watcher.as_str() {
+						if let Some(missing) = self.orphaned(&row).await? {
+							self.store.nursery_set_state(&row.txid, NurseryState::Lost).await?;
+							log::warn!("nursery: {} ({}) is lost: its input {} is of a transaction in no block, not in the mempool, and none \
+								the nursery could bring back; its work is done again", txid, row.kind, missing);
+							if let Some(w) = &self.wallet {
+								w.release(&txid).await.map_err(|e| NurseryError::Finality(e.to_string()))?;
+							}
+							let _ = self.events.send(NurseryEvent::Orphaned { txid, missing });
+							continue;
+						}
+					}
+					let due = match self.last.lock().await.get(&txid) {
+						Some(at) => at.elapsed() >= self.rebroadcast_interval,
+						None => true,
+					};
+					if due {
+						self.broadcast(&row).await?;
+					}
 				}
-				let due = match self.last.lock().await.get(&txid) {
-					Some(at) => at.elapsed() >= self.rebroadcast_interval,
-					None => true,
-				};
-				if due {
-					self.broadcast(&row).await?;
-				}
+				self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 			}
 			let (after_floor, after_epoch) = self.finality.verify_steady_explicit_floor().await;
 			if fast_floor.is_some() {
@@ -312,6 +386,38 @@ impl Nursery {
 			break;
 		}
 		Ok(())
+	}
+
+	/// Flushes buffered same-direction nursery state transitions in [`Self::pass`].
+	fn flush_state_batches<'a>(
+		&'a self,
+		pending_to_final: &'a mut Vec<(Txid, [u8; 32], String)>,
+		pending_to_pending: &'a mut Vec<(Txid, [u8; 32])>,
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), NurseryError>> + Send + 'a>> {
+		Box::pin(async move {
+			if !pending_to_final.is_empty() {
+				let batch = std::mem::take(pending_to_final);
+				let raw: Vec<[u8; 32]> = batch.iter().map(|(_, r, _)| *r).collect();
+				let mut updated = self.store.nursery_set_states_batch(&raw, NurseryState::Pending, NurseryState::Final).await?;
+				for (txid, r, kind) in batch {
+					if updated.remove(&r) {
+						log::info!("nursery: {} ({}) is final", txid, kind);
+						let _ = self.events.send(NurseryEvent::Final { txid });
+					}
+				}
+			}
+			if !pending_to_pending.is_empty() {
+				let batch = std::mem::take(pending_to_pending);
+				let raw: Vec<[u8; 32]> = batch.iter().map(|(_, r)| *r).collect();
+				let mut updated = self.store.nursery_set_states_batch(&raw, NurseryState::Final, NurseryState::Pending).await?;
+				for (txid, r) in batch {
+					if updated.remove(&r) {
+						let _ = self.events.send(NurseryEvent::Unfinal { txid });
+					}
+				}
+			}
+			Ok(())
+		})
 	}
 
 	/// Whether the transaction `txid`, a round, cannot confirm while the
