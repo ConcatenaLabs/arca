@@ -1151,6 +1151,24 @@ impl Watcher {
 		Ok(crate::issuer::burns(&self.params, &self.store, asset).await?)
 	}
 
+	/// Configured fee assets excluding `exclude` and any issuer-operated
+	/// (burned) asset, optionally preferring assets not present in
+	/// `prefer_not_in` ahead of non-burned assets that are.
+	async fn non_burned_fee_assets(
+		&self,
+		exclude: Option<AssetId>,
+		prefer_not_in: Option<&BTreeMap<AssetId, u64>>,
+	) -> Result<Vec<AssetId>, WatcherError> {
+		let configured = self.params.fee_assets();
+		let mut burned = HashSet::new();
+		for a in &configured {
+			if exclude == Some(*a) || self.burns(*a).await? {
+				burned.insert(*a);
+			}
+		}
+		Ok(order_burn_sweep_fee_assets(&configured, &burned, prefer_not_in))
+	}
+
 	/// The assets a wallet coin may pay a fee in for a transaction that takes
 	/// in `asset`, which the operator burns: the operator's fee assets but
 	/// `asset`.
@@ -1349,7 +1367,7 @@ impl Watcher {
 			let outs: Vec<ExplicitOutput> = held.iter().map(|(a, v)| if burned.contains(a) { crate_burn(*a, *v) } else {
 				ExplicitOutput::new(*a, *v, to.clone())
 			}).collect();
-			let assets: Vec<AssetId> = self.params.fee_assets().into_iter().filter(|a| !burned.contains(a)).collect();
+			let assets = self.non_burned_fee_assets(None, None).await?;
 			let (made, coin, fee) = self.wallet.with_fee_coin(&assets, |src| {
 				let (made, dummy) = make(&outs, src)?;
 				let mut w = wallet_inputs.to_vec();
@@ -1381,8 +1399,10 @@ impl Watcher {
 			}
 		}
 		let first = *held.keys().next().ok_or_else(|| WatcherError::Build("nothing to pay out".into()))?;
+		let mut fee_assets = vec![first];
+		fee_assets.extend(self.non_burned_fee_assets(Some(first), None).await?);
 		let all = outs(None);
-		let (made, coin, fee) = self.wallet.with_fee_coin(&self.fee_assets(first), |src| {
+		let (made, coin, fee) = self.wallet.with_fee_coin(&fee_assets, |src| {
 			let (made, dummy) = make(&all, src)?;
 			let mut w = wallet_inputs.to_vec();
 			w.extend(fee_input(&dummy, src));
@@ -3409,16 +3429,22 @@ impl Watcher {
 				{
 					return Ok(());
 				}
-				let swept = self.sweepable(round, b, &schedule, wanted_tokens, checkpoint_index).await?;
+				let swept: Vec<_> = self.sweepable(round, b, &schedule, wanted_tokens, checkpoint_index).await?
+					.into_iter()
+					.filter(|s| s.value > 0)
+					.collect();
 				if swept.is_empty() {
 					return Ok(());
 				}
-				let asset = AssetId::from_byte_array(b.asset);
-				let total: u64 = swept.iter().map(|s| s.value).sum();
+				let held = swept_totals(&swept)?;
 				// A burn-only batch: each swept output is burned whole at its
-				// own index, and a coin of another asset pays the fee.
+				// own index, and a coin of a non-burned asset pays the fee
+				// (preferring assets outside `held`, falling back to non-burned
+				// held fee assets so a cross-asset checkpoint never strands the batch).
 				if b.burn {
-					let (sw, coin, fee) = self.wallet.with_fee_coin(&self.fee_assets_but(asset), |src| {
+					let batch_asset = AssetId::from_byte_array(b.asset);
+					let fee_assets = self.non_burned_fee_assets(Some(batch_asset), Some(&held)).await?;
+					let (sw, coin, fee) = self.wallet.with_fee_coin(&fee_assets, |src| {
 						let sw = sweep_tx(&schedule, at, &swept, &[], src).map_err(|e| e.to_string())?;
 						let t = sw.clone().finish(&vec![dummy_sig(); sw.leaves.len()]).map_err(|e| e.to_string())?.tx;
 						let w: Vec<usize> = fee_input(&t, src).into_iter().collect();
@@ -3431,11 +3457,14 @@ impl Watcher {
 					let n = sw.tx.input.len();
 					let u = sw.finish(&sigs).map_err(build("the burn"))?;
 					self.publish(Ready { tx: u.tx, wallet: vec![(n - 1, coin)], fee: Some(fee) }, "sweep", subject,
-						format!("{} output(s) of the burn-only batch at output {} of round {}, {} of {} burned", swept.len(), b.vout,
-							round.round_id, total, asset)).await?;
+						format!("{} output(s) of the burn-only batch at output {} of round {}, {} burned", swept.len(), b.vout,
+							round.round_id, format_held(&held))).await?;
 					return Ok(());
 				}
-				let pay = self.payout(asset, total, &[], |outs, fee| {
+				// Swept checkpoints from cross-asset transfers or resting-order fills
+				// inherit this batch's sweep token while holding another asset, so the
+				// payout must preserve each asset's own total.
+				let pay = self.payout_all(&held, &[], |outs, fee| {
 					let sw = sweep_tx(&schedule, at, &swept, outs, fee).map_err(|e| e.to_string())?;
 					let t = sw.clone().finish(&vec![dummy_sig(); sw.leaves.len()]).map_err(|e| e.to_string())?.tx;
 					Ok((sw, t))
@@ -3449,7 +3478,8 @@ impl Watcher {
 				let u = sw.finish(&sigs).map_err(build("the sweep"))?;
 				let wallet = pay.fee_coin.map(|c| (n - 1, c)).into_iter().collect();
 				self.publish(Ready { tx: u.tx, wallet, fee: Some(pay.fee) }, "sweep", subject,
-					format!("{} output(s) of the batch at output {} of round {}, {} of {}", swept.len(), b.vout, round.round_id, total, asset)).await?;
+					format!("{} output(s) of the batch at output {} of round {}, {}", swept.len(), b.vout, round.round_id,
+						format_held(&held))).await?;
 			},
 		}
 		Ok(())
@@ -3716,17 +3746,78 @@ impl Watcher {
 			if !seen.insert(*op) {
 				continue;
 			}
-			let cp = coin.checkpoint();
 			if self.spending(op).await? || !self.waited(op.txid, schedule.notice).await? {
 				continue;
 			}
 			let op = *op;
 			let t = self.finality.call(move |c| c.transaction(&op.txid)).await.map_err(|e| WatcherError::Chain(e.to_string()))?;
-			if let Some(v) = t.and_then(|t| t.output.get(op.vout as usize).and_then(|o| o.value.explicit())) {
-				out.extend(cp.sweepable(op, coin.asset, v));
+			let Some(o) = t.as_ref().and_then(|tx| tx.output.get(op.vout as usize)) else {
+				continue;
+			};
+			let Some((a, v)) = o.asset.explicit().zip(o.value.explicit()) else {
+				log::warn!("watcher: skipping checkpoint {} for coin {}: non-explicit asset or value", op, coin.id);
+				continue;
+			};
+			if a != coin.asset || a == schedule.token || v == 0 {
+				log::warn!(
+					"watcher: skipping checkpoint {} for coin {}: unexpected output asset/value (got {} of {}, expected non-zero {})",
+					op, coin.id, v, a, coin.asset,
+				);
+				continue;
 			}
+			let Some(cp) = self.checkpoint_policy_for_output(op, coin, &o.script_pubkey).await? else {
+				continue;
+			};
+			out.extend(cp.sweepable(op, a, v));
 		}
 		Ok(())
+	}
+
+	/// Resolves the exact [`arca_covenant::CheckpointPolicy`] matching an
+	/// on-chain checkpoint output `spk`, checking the plain checkpoint first
+	/// and falling back to the spending transfer's `ValidInput` for
+	/// `checkpoint_exit` or `lock` checkpoints. Logs a single warning when
+	/// the output cannot be matched or resolved.
+	async fn checkpoint_policy_for_output(
+		&self,
+		op: OutPoint,
+		coin: &ValidCoin,
+		spk: &Script,
+	) -> Result<Option<arca_covenant::CheckpointPolicy>, WatcherError> {
+		let plain = coin.checkpoint();
+		if plain.script_pubkey() == *spk {
+			return Ok(Some(plain));
+		}
+		let Some(transfer_id) = self.store.spent_by_transfer(&coin.id.0).await? else {
+			log::warn!(
+				"watcher: skipping checkpoint {} for coin {}: on-chain script does not match plain checkpoint and no spending transfer is recorded",
+				op, coin.id,
+			);
+			return Ok(None);
+		};
+		match self.transfer_parts(&transfer_id).await {
+			Ok((inputs, _)) => match inputs
+				.into_iter()
+				.find(|i| i.coin.id == coin.id && i.checkpoint.script_pubkey() == *spk)
+			{
+				Some(i) => Ok(Some(i.checkpoint)),
+				None => {
+					log::warn!(
+						"watcher: skipping checkpoint {} for coin {}: on-chain script does not match spending transfer {} checkpoint policy",
+						op, coin.id, hex(&transfer_id),
+					);
+					Ok(None)
+				},
+			},
+			Err(WatcherError::Store(e)) => Err(WatcherError::Store(e)),
+			Err(e) => {
+				log::warn!(
+					"watcher: skipping checkpoint {} for coin {}: failed to resolve spending transfer {}: {}",
+					op, coin.id, hex(&transfer_id), e,
+				);
+				Ok(None)
+			},
+		}
 	}
 
 	// -----------------------------------------------------------------------
@@ -4562,6 +4653,43 @@ impl ExpiryRetryQueue {
 	}
 }
 
+/// Aggregates swept output totals per asset, failing on arithmetic overflow.
+fn swept_totals(swept: &[Sweepable]) -> Result<BTreeMap<AssetId, u64>, WatcherError> {
+	let mut held: BTreeMap<AssetId, u64> = BTreeMap::new();
+	for s in swept {
+		if s.value == 0 {
+			continue;
+		}
+		let total = held.entry(s.asset).or_default();
+		*total = total.checked_add(s.value)
+			.ok_or_else(|| WatcherError::Build(format!("swept value overflow for asset {}", s.asset)))?;
+	}
+	Ok(held)
+}
+
+/// Orders configured fee assets excluding `burned`, placing assets absent from
+/// `prefer_not_in` ahead of non-burned assets present in `prefer_not_in`.
+fn order_burn_sweep_fee_assets(
+	configured: &[AssetId],
+	burned: &HashSet<AssetId>,
+	prefer_not_in: Option<&BTreeMap<AssetId, u64>>,
+) -> Vec<AssetId> {
+	let eligible = configured.iter().copied().filter(|a| !burned.contains(a));
+	match prefer_not_in {
+		Some(held) => {
+			let (mut free, shared): (Vec<_>, Vec<_>) = eligible.partition(|a| !held.contains_key(a));
+			free.extend(shared);
+			free
+		},
+		None => eligible.collect(),
+	}
+}
+
+/// Formats per-asset swept totals deterministically for watcher logs.
+fn format_held(held: &BTreeMap<AssetId, u64>) -> String {
+	held.iter().map(|(a, v)| format!("{} of {}", v, a)).collect::<Vec<_>>().join(", ")
+}
+
 #[cfg(test)]
 mod tests {
 	use super::{advance_expiry_cursor, unrolls_at_release, ExpiryRetryQueue, Unrolled, WatcherConfig, EXPIRY_SLICE};
@@ -4868,6 +4996,144 @@ mod tests {
 		cap_cache.insert(1, t_after_cooldown, overflow_c, Some(tok));
 		assert_eq!(cap_cache.entries.len(), 1);
 		assert_eq!(cap_cache.get(1, t_after_cooldown, &overflow_c), Some(Some(tok)));
+	}
+
+	#[test]
+	fn swept_totals_groups_by_asset_and_orders_burn_fee_assets() {
+		use arca_covenant::{CheckpointExit, CheckpointPolicy, ClockSchedule, ExplicitOutput, FeeSource, MedianTime, RelativeTime, sweep_tx};
+		use elements::hashes::Hash;
+		use elements::secp256k1_zkp::{Keypair, Secp256k1};
+		use std::collections::HashSet;
+
+		let secp = Secp256k1::new();
+		let kp_a = Keypair::from_seckey_slice(&secp, &[1u8; 32]).unwrap();
+		let kp_s = Keypair::from_seckey_slice(&secp, &[2u8; 32]).unwrap();
+		let asset_a = elements::AssetId::from_byte_array([0x11u8; 32]);
+		let asset_b = elements::AssetId::from_byte_array([0x22u8; 32]);
+		let asset_c = elements::AssetId::from_byte_array([0x33u8; 32]);
+		let asset_z = elements::AssetId::from_byte_array([0x44u8; 32]);
+		let token = elements::AssetId::from_byte_array([0x99u8; 32]);
+		let sched = ClockSchedule::new(
+			token,
+			kp_s.x_only_public_key().0,
+			RelativeTime::from_units(1).unwrap(),
+			vec![MedianTime::from_consensus(1_700_000_000).unwrap()],
+		).unwrap();
+		let cp = CheckpointPolicy {
+			owner: kp_a.x_only_public_key().0,
+			operator: kp_s.x_only_public_key().0,
+			salt: [0x44u8; 32],
+			chain: arca_covenant::Chain::new(elements::BlockHash::all_zeros()),
+			sweep: Some(sched.sweep(true, false)),
+			v2: false,
+			exit: None,
+		};
+		let cp_with_exit = CheckpointPolicy {
+			exit: Some(CheckpointExit::plain(RelativeTime::from_units(2).unwrap())),
+			..cp
+		};
+		assert_ne!(cp.script_pubkey(), cp_with_exit.script_pubkey());
+		let op1 = elements::OutPoint::new(super::txid_of(&[0x01; 32]), 0);
+		let op2 = elements::OutPoint::new(super::txid_of(&[0x02; 32]), 1);
+		let op3 = elements::OutPoint::new(super::txid_of(&[0x03; 32]), 2);
+		let token_op = elements::OutPoint::new(super::txid_of(&[0x04; 32]), 0);
+		let swept = vec![
+			cp.sweepable(op1, asset_a, 1000).unwrap(),
+			cp_with_exit.sweepable(op2, asset_b, 2500).unwrap(),
+			cp.sweepable(op3, asset_a, 500).unwrap(),
+		];
+		let held = super::swept_totals(&swept).unwrap();
+		assert_eq!(held.len(), 2);
+		assert_eq!(held[&asset_a], 1500);
+		assert_eq!(held[&asset_b], 2500);
+
+		// Burn-only fee ordering excludes batch/issuer-burned assets (including a secondary
+		// issuer asset `asset_z` not in `held`), prefers non-held fee assets (`asset_c`),
+		// and falls back to non-burned held fee assets (`asset_b`) rather than stranding.
+		let burned: HashSet<_> = [asset_a, asset_z].into_iter().collect();
+		assert_eq!(
+			super::order_burn_sweep_fee_assets(&[asset_a, asset_b, asset_z, asset_c], &burned, Some(&held)),
+			vec![asset_c, asset_b],
+		);
+		// When `held` covers every non-burned configured fee asset, `asset_b` remains usable.
+		assert_eq!(
+			super::order_burn_sweep_fee_assets(&[asset_a, asset_b], &burned, Some(&held)),
+			vec![asset_b],
+		);
+		let formatted = super::format_held(&held);
+		assert!(formatted.contains(&format!("1500 of {}", asset_a)));
+		assert!(formatted.contains(&format!("2500 of {}", asset_b)));
+
+		// Per-asset payouts assemble a valid multi-asset sweep_tx (including a checkpoint
+		// with an owner exit), while single-asset total payout fails with Overspend.
+		let dest = elements::Script::new_v0_wpkh(&elements::WPubkeyHash::all_zeros());
+		let outs: Vec<ExplicitOutput> = held.iter().map(|(a, v)| {
+			let paid = if *a == asset_a { v - 100 } else { *v };
+			ExplicitOutput::new(*a, paid, dest.clone())
+		}).collect();
+		let sw = sweep_tx(&sched, token_op, &swept, &outs, &FeeSource::Reserve).unwrap();
+		assert_eq!(sw.token_input(), 3);
+		assert_eq!(sw.tx.output.len(), 4); // asset_a, asset_b, token, fee
+
+		// Burn-only multi-asset sweep paid by a fee coin of one of the non-burned swept assets.
+		let burn_cp = CheckpointPolicy { sweep: Some(sched.sweep(true, true)), ..cp };
+		let burn_swept = vec![
+			burn_cp.sweepable(op1, asset_a, 1000).unwrap(),
+			burn_cp.sweepable(op2, asset_b, 2500).unwrap(),
+		];
+		let fee_coin = FeeSource::Coin {
+			outpoint: elements::OutPoint::new(super::txid_of(&[0x05; 32]), 0),
+			coin: sequentia_ext::explicit_txout(sequentia_ext::AssetAmount::new(asset_b, 5000), dest.clone()),
+			fee: 500,
+			change: dest.clone(),
+		};
+		let burn_sw = sweep_tx(&sched, token_op, &burn_swept, &[], &fee_coin).unwrap();
+		assert_eq!(burn_sw.token_input(), 2);
+		assert_eq!(burn_sw.tx.output.len(), 5); // burn A, burn B, token, fee change B, fee B
+		assert_eq!(burn_sw.tx.output[0].asset.explicit(), Some(asset_a));
+		assert_eq!(burn_sw.tx.output[0].value.explicit(), Some(1000));
+		assert!(burn_sw.tx.output[0].script_pubkey.is_op_return());
+		assert_eq!(burn_sw.tx.output[1].asset.explicit(), Some(asset_b));
+		assert_eq!(burn_sw.tx.output[1].value.explicit(), Some(2500));
+		assert!(burn_sw.tx.output[1].script_pubkey.is_op_return());
+		assert_eq!(burn_sw.tx.output[2].asset.explicit(), Some(token));
+		assert_eq!(burn_sw.tx.output[2].value.explicit(), Some(1));
+		assert_eq!(burn_sw.tx.output[2].script_pubkey, sched.r().script_pubkey());
+		assert_eq!(burn_sw.tx.output[3].asset.explicit(), Some(asset_b));
+		assert_eq!(burn_sw.tx.output[3].value.explicit(), Some(4500));
+		assert_eq!(burn_sw.tx.output[3].script_pubkey, dest);
+		assert_eq!(burn_sw.tx.output[4].asset.explicit(), Some(asset_b));
+		assert_eq!(burn_sw.tx.output[4].value.explicit(), Some(500));
+		assert!(burn_sw.tx.output[4].is_fee());
+
+		// Single-asset sum fails with Overspend, reproducing the pre-fix bug.
+		let bad_total: u64 = swept.iter().map(|s| s.value).sum();
+		let bad_outs = vec![ExplicitOutput::new(asset_a, bad_total - 100, dest.clone())];
+		assert!(matches!(
+			sweep_tx(&sched, token_op, &swept, &bad_outs, &FeeSource::Reserve),
+			Err(arca_covenant::SpendError::Overspend { asset, outputs, available })
+				if asset == asset_a && outputs == bad_total - 100 && available == 1500
+		));
+
+		// Overflow must return WatcherError::Build rather than wrapping.
+		let overflow = vec![
+			cp.sweepable(op1, asset_a, u64::MAX).unwrap(),
+			cp.sweepable(op2, asset_a, 1).unwrap(),
+		];
+		assert!(matches!(super::swept_totals(&overflow), Err(super::WatcherError::Build(_))));
+
+		// Distinct assets whose combined values exceed u64::MAX succeed because totals are per-asset.
+		let multi_large = vec![
+			cp.sweepable(op1, asset_a, u64::MAX).unwrap(),
+			cp.sweepable(op2, asset_b, 1).unwrap(),
+		];
+		let held_large = super::swept_totals(&multi_large).unwrap();
+		assert_eq!(held_large[&asset_a], u64::MAX);
+		assert_eq!(held_large[&asset_b], 1);
+
+		// Zero-value entries are ignored in `held`.
+		let zero = vec![cp.sweepable(op1, asset_a, 0).unwrap()];
+		assert!(super::swept_totals(&zero).unwrap().is_empty());
 	}
 
 	#[test]
