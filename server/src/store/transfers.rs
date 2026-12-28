@@ -13,7 +13,7 @@
 //! withdraws the pending outputs, naming why. A request repeated byte for
 //! byte finds its transfer and gets the same answer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::coins::{insert_coin, leaf_row};
 use super::{array32, LeafRow, NewCoin, Store, StoreError};
@@ -314,6 +314,32 @@ impl Store {
 		let conn = self.conn().await?;
 		let rows = conn.query("SELECT DISTINCT script_pubkey FROM script_sighting WHERE script_pubkey = ANY($1)", &[&scripts]).await?;
 		Ok(rows.iter().map(|r| r.get(0)).collect())
+	}
+
+	/// Total sighting counts for each script in `scripts` across both
+	/// `script_sighting` (leaf/checkpoint/board/connector scripts) and
+	/// `tree_sighting` (tree node/entry scripts). Scripts with zero sightings
+	/// are omitted from the returned map.
+	pub async fn sighting_counts(&self, scripts: &[Vec<u8>]) -> Result<HashMap<Vec<u8>, u64>, StoreError> {
+		if scripts.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT script_pubkey, COUNT(*)::bigint
+			 FROM (
+			     SELECT script_pubkey FROM script_sighting WHERE script_pubkey = ANY($1)
+			     UNION ALL
+			     SELECT script_pubkey FROM tree_sighting WHERE script_pubkey = ANY($1)
+			 ) s
+			 GROUP BY script_pubkey",
+			&[&scripts],
+		).await?;
+		rows.iter().map(|r| {
+			let n: i64 = r.get(1);
+			let count = u64::try_from(n).map_err(|_| StoreError::Corrupt(format!("sighting count {}", n)))?;
+			Ok((r.get(0), count))
+		}).collect()
 	}
 
 	/// The transfer that made the coin `leaf_id`, when a transfer did.
