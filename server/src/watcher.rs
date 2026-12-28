@@ -1617,13 +1617,69 @@ impl Watcher {
 	/// the owner what it paid out since; the latest's waits the exit delay
 	/// from its own block.
 	async fn answer_stale_channel_states(&self) -> Result<(), WatcherError> {
-		for (leaf_id, txid, vout) in self.store.live_channel_sightings().await? {
-			let op = OutPoint::new(txid_of(&txid), vout);
-			if self.spending(&op).await? || self.unspent(op).await?.is_none() {
-				continue;
+		let sightings = self.store.live_channel_sightings().await?;
+		if sightings.is_empty() {
+			return Ok(());
+		}
+		for chunk in sightings.chunks(SIGHTING_BATCH) {
+			let gen_before = self.finality.disconnect_gen();
+			let raw_ops: Vec<([u8; 32], u32)> = chunk.iter().map(|(_, txid, vout)| (*txid, *vout)).collect();
+			let spending = self.store.watcher_spends_batch(&raw_ops).await?;
+			let check_ops: Vec<([u8; 32], u32)> = {
+				let mut seen = HashSet::new();
+				chunk.iter()
+					.filter(|(_, txid, vout)| !spending.contains(&(*txid, *vout)))
+					.filter_map(|(_, txid, vout)| seen.insert((*txid, *vout)).then_some((*txid, *vout)))
+					.collect()
+			};
+			let mut unspent_map: HashMap<([u8; 32], u32), Option<u64>> = HashMap::with_capacity(check_ops.len());
+			if !check_ops.is_empty() {
+				let ops: Vec<OutPoint> = check_ops.iter().map(|(txid, vout)| OutPoint::new(txid_of(txid), *vout)).collect();
+				match self.finality.call(move |c| c.unspent_batch(&ops, true)).await {
+					Ok(v) if v.len() == check_ops.len() => {
+						for (raw, status) in check_ops.into_iter().zip(v) {
+							unspent_map.insert(raw, status);
+						}
+					},
+					Ok(v) => {
+						log::warn!(
+							"watcher: channel unspent_batch returned {} entries for {} outpoints; falling back to per-item checks",
+							v.len(), check_ops.len(),
+						);
+					},
+					Err(e) => {
+						log::warn!("watcher: channel unspent_batch failed ({}); falling back to per-item checks", e);
+					},
+				}
 			}
-			let r = self.answer_channel_state(&leaf_id, op).await;
-			Self::item(&format!("the channel coin {} at {}", hex(&leaf_id), op), r)?;
+			for &(leaf_id, txid, vout) in chunk {
+				let raw = (txid, vout);
+				let op = OutPoint::new(txid_of(&txid), vout);
+				if spending.contains(&raw) {
+					// Re-check live nursery state so a spend that became lost
+					// mid-chunk (with or without a rollback) is never skipped.
+					if self.spending(&op).await? {
+						continue;
+					}
+					if self.unspent(op).await?.is_none() {
+						continue;
+					}
+				} else {
+					let unspent = if self.finality.disconnect_gen() == gen_before {
+						match unspent_map.get(&raw) {
+							Some(u) => *u,
+							None => self.unspent(op).await?,
+						}
+					} else {
+						self.unspent(op).await?
+					};
+					if unspent.is_none() || self.spending(&op).await? {
+						continue;
+					}
+				}
+				let r = self.answer_channel_state(&leaf_id, op).await;
+				Self::item(&format!("the channel coin {} at {}", hex(&leaf_id), op), r)?;
+			}
 		}
 		Ok(())
 	}
@@ -2516,12 +2572,13 @@ impl Watcher {
 	/// that is final, from the board output, no faster than the forfeits can
 	/// be claimed: see the [module documentation](self).
 	async fn recover_boards(&self, _now: MedianTime) -> Result<(), WatcherError> {
-		let mut waiting = self.waiting_vbytes().await?;
+		let board_ids = self.store.boards_to_recover().await?;
+		let mut waiting = if board_ids.is_empty() { 0 } else { self.waiting_vbytes().await? };
 		let mut held_back = 0usize;
 		let mut held_for_fees = 0usize;
 		let mut atoms: HashSet<i64> = HashSet::new();
 		let mut pools = self.fee_pools().await?;
-		for id in self.store.boards_to_recover().await? {
+		for id in board_ids {
 			let b = match self.store.board(&id).await? {
 				Some(b) if b.state == BoardState::Credited => b,
 				_ => continue,
@@ -2930,7 +2987,13 @@ impl Watcher {
 	/// Lands every resting order whose maker is not back by its coin's exit
 	/// deadline: see the [module documentation](self).
 	async fn land_orders(&self, now: MedianTime) -> Result<(), WatcherError> {
-		for order in self.store.live_resting_orders().await? {
+		for (order, record_bytes) in self.store.live_resting_orders_with_records().await? {
+			if let Ok(record) = CoinRecord::from_bytes(&record_bytes) {
+				let Some(expiry) = crate::cosign::first_expiry(&record) else { continue };
+				if now.to_consensus_u32() < expiry.saturating_sub(WalletPolicy::EXIT_DEADLINE) {
+					continue;
+				}
+			}
 			let r = self.land_order(&order, now).await;
 			Self::item(&format!("the landing of resting order {}", hex(&order.order_id)), r)?;
 		}
@@ -3328,12 +3391,72 @@ impl Watcher {
 			.filter_map(|(_, b)| ClockSchedule::decode(&b.schedule).ok().map(|s| s.token))
 			.collect();
 		let mut checkpoint_index: Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>> = None;
+		let active_batches: Vec<&(RoundRow, crate::store::BatchRow)> = todo.iter()
+			.filter(|(r, _)| matches!(r.state, RoundState::Final | RoundState::Broadcast))
+			.collect();
+		// Capture disconnect_gen BEFORE prefetching token locations and
+		// batched unspent checks so any rollback invalidates the entire
+		// prefetch snapshot and falls back to scalar resolution.
+		let gen_before_expiry = self.finality.disconnect_gen();
+		let prefetched_tokens = self.prefetch_expiry_tokens(&active_batches, now).await?;
+		// Batch-check unspent + nursery spending for due Clock(j) tokens so
+		// already-spent or already-releasing tokens skip per-item RPCs.
+		let mut clock_ops_raw: Vec<([u8; 32], u32)> = Vec::new();
+		let mut clock_seen: HashSet<([u8; 32], u32)> = HashSet::new();
+		for &(round, b) in &active_batches {
+			let key = (round.round_id, b.vout);
+			let Some((at, spk, _)) = prefetched_tokens.get(&key) else { continue };
+			let Ok(schedule) = ClockSchedule::decode(&b.schedule) else { continue };
+			if let Some(TokenPlace::Clock(j)) = schedule.place(spk) {
+				if now.to_consensus_u32() >= schedule.expiries()[j].to_consensus_u32() {
+					let raw = (at.txid.to_byte_array(), at.vout);
+					if clock_seen.insert(raw) {
+						clock_ops_raw.push(raw);
+					}
+				}
+			}
+		}
+		let mut clock_spending: HashSet<([u8; 32], u32)> = HashSet::new();
+		let mut clock_unspent: HashMap<([u8; 32], u32), Option<u64>> = HashMap::new();
+		for chunk in clock_ops_raw.chunks(SIGHTING_BATCH) {
+			let spent_in_nursery = self.store.watcher_spends_batch(chunk).await?;
+			clock_spending.extend(spent_in_nursery.iter().copied());
+			let live_check: Vec<([u8; 32], u32)> = chunk.iter().copied()
+				.filter(|raw| !spent_in_nursery.contains(raw))
+				.collect();
+			if live_check.is_empty() {
+				continue;
+			}
+			let ops: Vec<OutPoint> = live_check.iter()
+				.map(|(txid, vout)| OutPoint::new(txid_of(txid), *vout))
+				.collect();
+			match self.finality.call(move |c| c.unspent_batch(&ops, true)).await {
+				Ok(statuses) if statuses.len() == live_check.len() => {
+					for (raw, status) in live_check.into_iter().zip(statuses) {
+						clock_unspent.insert(raw, status);
+					}
+				},
+				Ok(statuses) => {
+					log::warn!(
+						"watcher: expiry unspent_batch returned {} entries for {} outpoints; falling back to per-item checks",
+						statuses.len(), live_check.len(),
+					);
+				},
+				Err(e) => {
+					log::warn!("watcher: expiry unspent_batch failed ({}); falling back to per-item checks", e);
+				},
+			}
+		}
 		let mut outcomes: Vec<((i64, u32), bool, bool)> = Vec::new();
-		for (round, b) in todo.iter().filter(|(r, _)| matches!(r.state, RoundState::Final | RoundState::Broadcast)) {
+		for &(round, b) in &active_batches {
 			let key = (round.round_id, b.vout);
 			let what = format!("the expiry of the batch at output {} of round {}", b.vout, round.round_id);
 			let before = self.acted.load(std::sync::atomic::Ordering::SeqCst);
-			let r = Box::pin(self.expire(round, b, now, &wanted_tokens, &mut checkpoint_index)).await.map(|()| Step::Done);
+			let prefetched = prefetched_tokens.get(&key);
+			let r = Box::pin(self.expire(
+				round, b, now, &wanted_tokens, &mut checkpoint_index,
+				prefetched, &clock_spending, &clock_unspent, gen_before_expiry,
+			)).await.map(|()| Step::Done);
 			let failed = !matches!(r, Ok(Step::Done));
 			Self::item(&what, r)?;
 			let published = self.acted.load(std::sync::atomic::Ordering::SeqCst) != before;
@@ -3356,7 +3479,14 @@ impl Watcher {
 	async fn token(&self, round: &RoundRow, b: &crate::store::BatchRow, token: AssetId) -> Result<(OutPoint, Script), WatcherError> {
 		let tx: Transaction = deserialize(&round.tx).map_err(build("the round"))?;
 		let mut op = OutPoint::new(txid_of(&round.txid), b.token_vout);
-		let mut spk = tx.output[b.token_vout as usize].script_pubkey.clone();
+		let mut spk = tx.output.get(b.token_vout as usize)
+			.ok_or_else(|| WatcherError::Build(format!(
+				"token output {} missing from round {} batch {}",
+				b.token_vout, round.round_id, b.vout,
+			)))?
+			.script_pubkey.clone();
+		let mut visited = HashSet::new();
+		visited.insert((op.txid.to_byte_array(), op.vout));
 		while let Some(w) = self.store.watcher_spend(&op.txid.to_byte_array(), op.vout).await? {
 			let t: Transaction = deserialize(&w.tx).map_err(build("a watcher transaction"))?;
 			let i = match t.output.iter().position(|o| o.asset.explicit() == Some(token)) {
@@ -3364,14 +3494,110 @@ impl Watcher {
 				None => break,
 			};
 			op = OutPoint::new(t.txid(), i as u32);
+			if !visited.insert((op.txid.to_byte_array(), op.vout)) {
+				return Err(WatcherError::Build(format!(
+					"cycle following sweep token of round {} batch {} at {}",
+					round.round_id, b.vout, op,
+				)));
+			}
 			spk = t.output[i].script_pubkey.clone();
 		}
 		Ok((op, spk))
 	}
 
+	/// Batch-resolves the current `(OutPoint, Script, hop_txids)` of each due
+	/// batch's sweep token across `batches`, matching [`Self::token`] in one
+	/// batched SQL query per hop instead of per-batch queries. `hop_txids`
+	/// records every watcher transaction followed so `expire()` can re-resolve
+	/// via [`Self::token`] if any hop became `Lost` mid-pass.
+	async fn prefetch_expiry_tokens(
+		&self,
+		batches: &[&(RoundRow, crate::store::BatchRow)],
+		now: MedianTime,
+	) -> Result<HashMap<(i64, u32), (OutPoint, Script, Vec<[u8; 32]>)>, WatcherError> {
+		const MAX_TOKEN_HOPS: usize = 16;
+		struct State {
+			key: (i64, u32),
+			token: AssetId,
+			op: OutPoint,
+			spk: Script,
+			hop_txids: Vec<[u8; 32]>,
+			visited: HashSet<([u8; 32], u32)>,
+		}
+		let mut active: Vec<State> = Vec::new();
+		for &(round, b) in batches {
+			let Ok(schedule) = ClockSchedule::decode(&b.schedule) else { continue };
+			if now.to_consensus_u32() < schedule.expiries()[0].to_consensus_u32() {
+				continue;
+			}
+			let Ok(tx) = deserialize::<Transaction>(&round.tx) else { continue };
+			let Some(out) = tx.output.get(b.token_vout as usize) else { continue };
+			let op = OutPoint::new(txid_of(&round.txid), b.token_vout);
+			let mut visited = HashSet::new();
+			visited.insert((op.txid.to_byte_array(), op.vout));
+			active.push(State {
+				key: (round.round_id, b.vout),
+				token: schedule.token,
+				op,
+				spk: out.script_pubkey.clone(),
+				hop_txids: Vec::new(),
+				visited,
+			});
+		}
+		let mut resolved: HashMap<(i64, u32), (OutPoint, Script, Vec<[u8; 32]>)> = HashMap::with_capacity(active.len());
+		for _ in 0..MAX_TOKEN_HOPS {
+			if active.is_empty() {
+				break;
+			}
+			let mut ops: Vec<([u8; 32], u32)> = Vec::with_capacity(active.len());
+			let mut seen: HashSet<([u8; 32], u32)> = HashSet::with_capacity(active.len());
+			for st in &active {
+				let raw = (st.op.txid.to_byte_array(), st.op.vout);
+				if seen.insert(raw) {
+					ops.push(raw);
+				}
+			}
+			let mut spends: HashMap<([u8; 32], u32), crate::store::WatcherTxRow> = HashMap::new();
+			for chunk in ops.chunks(SIGHTING_BATCH) {
+				spends.extend(self.store.watcher_spends_tx_batch(chunk).await?);
+			}
+			let mut next_active = Vec::new();
+			for mut st in active {
+				let raw = (st.op.txid.to_byte_array(), st.op.vout);
+				let Some(w) = spends.get(&raw) else {
+					resolved.insert(st.key, (st.op, st.spk, st.hop_txids));
+					continue;
+				};
+				let Ok(t) = deserialize::<Transaction>(&w.tx) else {
+					// Let `expire()` -> `self.token()` surface the exact Build error.
+					continue;
+				};
+				let Some(i) = t.output.iter().position(|o| o.asset.explicit() == Some(st.token)) else {
+					resolved.insert(st.key, (st.op, st.spk, st.hop_txids));
+					continue;
+				};
+				let next_op = OutPoint::new(t.txid(), i as u32);
+				let next_raw = (next_op.txid.to_byte_array(), next_op.vout);
+				if !st.visited.insert(next_raw) {
+					continue;
+				}
+				st.hop_txids.push(w.txid);
+				st.op = next_op;
+				st.spk = t.output[i].script_pubkey.clone();
+				next_active.push(st);
+			}
+			active = next_active;
+		}
+		Ok(resolved)
+	}
+
 	async fn expire(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime,
 		wanted_tokens: &HashSet<AssetId>,
-		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>) -> Result<(), WatcherError>
+		checkpoint_index: &mut Option<HashMap<AssetId, Vec<(OutPoint, ValidCoin)>>>,
+		prefetched_token: Option<&(OutPoint, Script, Vec<[u8; 32]>)>,
+		clock_spending: &HashSet<([u8; 32], u32)>,
+		clock_unspent: &HashMap<([u8; 32], u32), Option<u64>>,
+		gen_before_expiry: u64) -> Result<(), WatcherError>
 	{
 		let schedule = ClockSchedule::decode(&b.schedule).map_err(build("the schedule"))?;
 		// Nothing moves the token before the first expiry: every clock's is
@@ -3379,7 +3605,23 @@ impl Watcher {
 		if now.to_consensus_u32() < schedule.expiries()[0].to_consensus_u32() {
 			return Ok(());
 		}
-		let (at, spk) = self.token(round, b, schedule.token).await?;
+		let same_gen = self.finality.disconnect_gen() == gen_before_expiry;
+		let (at, spk, prefetched_valid) = match prefetched_token {
+			Some((op, spk, hops)) if same_gen => {
+				let lost_hop = !hops.is_empty()
+					&& !self.store.nursery_txids_in_state(hops, crate::store::NurseryState::Lost).await?.is_empty();
+				if lost_hop {
+					let (live_op, live_spk) = self.token(round, b, schedule.token).await?;
+					(live_op, live_spk, false)
+				} else {
+					(*op, spk.clone(), true)
+				}
+			},
+			_ => {
+				let (live_op, live_spk) = self.token(round, b, schedule.token).await?;
+				(live_op, live_spk, false)
+			},
+		};
 		let place = match schedule.place(&spk) {
 			Some(p) => p,
 			None => return Ok(()),
@@ -3388,8 +3630,32 @@ impl Watcher {
 		match place {
 			TokenPlace::Clock(j) => {
 				let e = schedule.expiries()[j];
-				if now.to_consensus_u32() < e.to_consensus_u32() || self.unspent(at).await?.is_none() || self.spending(&at).await? {
+				if now.to_consensus_u32() < e.to_consensus_u32() {
 					return Ok(());
+				}
+				let raw = (at.txid.to_byte_array(), at.vout);
+				if prefetched_valid && clock_spending.contains(&raw) {
+					// Re-check live nursery state so a spend that became lost
+					// mid-pass is never skipped; still avoids an unspent RPC
+					// when the nursery spend is active.
+					if self.spending(&at).await? {
+						return Ok(());
+					}
+					if self.unspent(at).await?.is_none() {
+						return Ok(());
+					}
+				} else {
+					let is_unspent = if prefetched_valid && self.finality.disconnect_gen() == gen_before_expiry {
+						match clock_unspent.get(&raw) {
+							Some(opt) => opt.is_some(),
+							None => self.unspent(at).await?.is_some(),
+						}
+					} else {
+						self.unspent(at).await?.is_some()
+					};
+					if !is_unspent || self.spending(&at).await? {
+						return Ok(());
+					}
 				}
 				// A holder away on an offline-refresh plan finds its coin
 				// unswept: the batch holding a plan's current coin waits.

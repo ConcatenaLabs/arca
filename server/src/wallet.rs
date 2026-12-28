@@ -1142,7 +1142,7 @@ impl Wallet {
 		let a = asset.into_inner().to_byte_array();
 		let mut total = 0u64;
 		let mut seen = std::collections::HashSet::new();
-		for c in self.spendable_of(self.store.wallet_coins(Some(&a)).await?).await? {
+		for c in self.spendable_of_any(self.store.wallet_balance_coins(Some(&[a])).await?).await? {
 			if seen.insert((c.txid, c.vout)) {
 				total = total.saturating_add(c.value);
 			}

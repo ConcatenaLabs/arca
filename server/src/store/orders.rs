@@ -167,6 +167,19 @@ impl Store {
 		rows.iter().map(order_row).collect()
 	}
 
+	/// Every live resting order paired with its current live leaf's serialized
+	/// coin record so the watcher can filter by exit deadline in one query.
+	pub async fn live_resting_orders_with_records(&self) -> Result<Vec<(RestingOrderRow, Vec<u8>)>, StoreError> {
+		let conn = self.conn().await?;
+		let cols: Vec<String> = ORDER_COLUMNS.split(", ").map(|c| format!("r.{}", c)).collect();
+		let rec_idx = cols.len();
+		let rows = conn.query(&format!(
+			"SELECT {}, l.record FROM resting_order r JOIN leaf l ON l.leaf_id = r.current_leaf
+			 WHERE l.state = 'live'
+			 ORDER BY r.order_id", cols.join(", ")), &[]).await?;
+		rows.iter().map(|r| Ok((order_row(r)?, r.get::<_, Vec<u8>>(rec_idx)))).collect()
+	}
+
 	/// The resting order a coin is a coin of: its first coin, a coin a fill of
 	/// it spent, a coin a refresh of it gave up or made, or the coin it rests
 	/// at now.
