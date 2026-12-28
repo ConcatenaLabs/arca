@@ -308,6 +308,9 @@ impl Store {
 	/// Which of `scripts` have been seen paid by an output, in the mempool or a
 	/// block.
 	pub async fn sighted(&self, scripts: &[Vec<u8>]) -> Result<HashSet<Vec<u8>>, StoreError> {
+		if scripts.is_empty() {
+			return Ok(HashSet::new());
+		}
 		let conn = self.conn().await?;
 		let rows = conn.query("SELECT DISTINCT script_pubkey FROM script_sighting WHERE script_pubkey = ANY($1)", &[&scripts]).await?;
 		Ok(rows.iter().map(|r| r.get(0)).collect())
@@ -326,6 +329,25 @@ impl Store {
 		let conn = self.conn().await?;
 		let r = conn.query_opt("SELECT transfer_id FROM transfer_input WHERE leaf_id = $1", &[&&leaf_id[..]]).await?;
 		r.map(|r| array32(r.get(0), "transfer id")).transpose()
+	}
+
+	/// Batched [`Self::spent_by_transfer`]: maps each `leaf_id` in `leaf_ids`
+	/// that appears in `transfer_input` to its `transfer_id`.
+	pub async fn spent_by_transfer_batch(&self, leaf_ids: &[[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], [u8; 32]>, StoreError> {
+		if leaf_ids.is_empty() {
+			return Ok(std::collections::HashMap::new());
+		}
+		let ids: Vec<&[u8]> = leaf_ids.iter().map(|l| &l[..]).collect();
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT leaf_id, transfer_id FROM transfer_input WHERE leaf_id = ANY($1)",
+			&[&ids],
+		).await?;
+		let mut out = std::collections::HashMap::with_capacity(rows.len());
+		for r in rows {
+			out.insert(array32(r.get(0), "leaf id")?, array32(r.get(1), "transfer id")?);
+		}
+		Ok(out)
 	}
 }
 
