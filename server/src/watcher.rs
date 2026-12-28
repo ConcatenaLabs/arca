@@ -575,6 +575,115 @@ struct CheckpointSweepEntry {
 	cached_at: Instant,
 }
 
+/// Chunk-wide cap on unique coins prefetched into [`crate::store::CoinReads`]
+/// during a single `reclaims` / `collections` chunk so cold-cache passes keep
+/// memory strictly bounded; coins past this cap fall back to live scalar reads.
+const MAX_DELEGATION_PREFETCH_COINS: usize = 8_192;
+
+/// Pure bounded BFS frontier driver for [`Watcher::prefetch_delegation_coins`]:
+/// fetches unread coins in chunks of `batch_size` (capped at `max_coins`
+/// fetched unique coins total and [`crate::delegations::WALK_READS`] per unit),
+/// aborting and returning `Ok(false)` if `disconnect_gen()` advances relative
+/// to `gen_before`.
+async fn prefetch_delegation_bfs<F, Fut, G>(
+	mut next: BTreeMap<[u8; 32], BTreeSet<usize>>,
+	mut given: HashMap<usize, usize>,
+	batch_size: usize,
+	max_coins: usize,
+	gen_before: u64,
+	mut disconnect_gen: G,
+	mut fetch_chunk: F,
+) -> Result<bool, WatcherError>
+where
+	G: FnMut() -> u64,
+	F: FnMut(Vec<[u8; 32]>) -> Fut,
+	Fut: std::future::Future<Output = Result<Vec<([u8; 32], Option<Vec<[u8; 32]>>)>, WatcherError>>,
+{
+	use crate::delegations::WALK_READS;
+	if next.is_empty() || max_coins == 0 || disconnect_gen() != gen_before {
+		return Ok(false);
+	}
+	let step_batch = batch_size.max(1);
+	let mut steps_cache: HashMap<[u8; 32], Option<Vec<[u8; 32]>>> = HashMap::new();
+	while !next.is_empty() {
+		if disconnect_gen() != gen_before {
+			return Ok(false);
+		}
+		let room = max_coins.saturating_sub(steps_cache.len());
+		let unread: Vec<[u8; 32]> = next.keys()
+			.filter(|c| !steps_cache.contains_key(*c))
+			.take(room)
+			.copied()
+			.collect();
+		for id_chunk in unread.chunks(step_batch) {
+			if disconnect_gen() != gen_before {
+				return Ok(false);
+			}
+			for (id, steps) in fetch_chunk(id_chunk.to_vec()).await? {
+				steps_cache.insert(id, steps);
+			}
+		}
+		if steps_cache.len() >= max_coins {
+			break;
+		}
+		let mut after: BTreeMap<[u8; 32], BTreeSet<usize>> = BTreeMap::new();
+		for (c, units) in &next {
+			let Some(Some(steps)) = steps_cache.get(c) else { continue };
+			for &uid in units {
+				let n = given.entry(uid).or_default();
+				if *n + steps.len() > WALK_READS {
+					continue;
+				}
+				*n += steps.len();
+				for s in steps {
+					after.entry(*s).or_default().insert(uid);
+				}
+			}
+		}
+		next = after;
+	}
+	Ok(disconnect_gen() == gen_before)
+}
+
+/// Negative fast-path filter for delegated-consent resolution: uses a prefetched
+/// check only to skip live queries when it returns `Ok(None)` and
+/// `disconnect_gen()` stayed at `gen_before` across the entire walk; any
+/// positive hit or disconnect advance falls back to `live_check`.
+async fn resolve_delegated_consents<T, FPrefetch, FutPrefetch, FLive, FutLive, G>(
+	has_prefetch: bool,
+	gen_before: u64,
+	mut disconnect_gen: G,
+	mut prefetch_check: FPrefetch,
+	mut live_check: FLive,
+) -> Result<Option<T>, WatcherError>
+where
+	G: FnMut() -> u64,
+	FPrefetch: FnMut() -> FutPrefetch,
+	FutPrefetch: std::future::Future<Output = Result<Option<T>, WatcherError>>,
+	FLive: FnMut() -> FutLive,
+	FutLive: std::future::Future<Output = Result<Option<T>, WatcherError>>,
+{
+	if has_prefetch && disconnect_gen() == gen_before {
+		match prefetch_check().await? {
+			None if disconnect_gen() == gen_before => return Ok(None),
+			_ => {},
+		}
+	}
+	live_check().await
+}
+
+/// Chunk-scoped prefetched store and chain state for [`Watcher::reclaims`].
+/// `confirmed_spent` and `delegation_coins` are gated by `gen_before`, and
+/// `delegation_coins` is used strictly as a negative fast-path filter (any
+/// positive consent hit is re-verified live against the store).
+struct ReclaimPrefetch<'a> {
+	gen_before: u64,
+	fetched_nodes: &'a HashSet<[u8; 32]>,
+	releases_by_node: &'a HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>,
+	confirmed_spent: &'a HashSet<([u8; 32], u32)>,
+	delegation_coins: Option<&'a crate::store::CoinReads>,
+}
+
 /// Chunk-scoped prefetched store state for [`Watcher::collections`],
 /// invalidated automatically if `disconnect_gen` advances mid-chunk.
 struct CollectionPrefetch<'a> {
@@ -586,6 +695,7 @@ struct CollectionPrefetch<'a> {
 	forfeit_states: &'a HashMap<[u8; 32], (RoundState, bool)>,
 	queried_scripts: &'a HashSet<Vec<u8>>,
 	script_sightings: &'a HashMap<Vec<u8>, bool>,
+	delegation_coins: Option<&'a crate::store::CoinReads>,
 }
 
 /// Pass-scoped prefetched store and chain state for [`Watcher::expiries`],
@@ -5517,6 +5627,102 @@ impl Watcher {
 		Ok((fetched, rows))
 	}
 
+	/// Chunk-scoped bounded BFS read-ahead of [`crate::store::CoinReads`] for
+	/// delegated tree batches so [`Self::slots`] filters out non-consenting
+	/// RECLAIM-D nodes via [`crate::delegations::node_consents_with`] without
+	/// per-leaf DB round-trips. Returns `Ok(None)` if `disconnect_gen` advances
+	/// relative to `gen_before` so callers fall back to live scalar reads.
+	async fn prefetch_delegation_coins(
+		&self,
+		delegated_trees: &[((i64, u32), u16)],
+		leaves_by_batch: &HashMap<(i64, u32), Vec<crate::store::BatchLeafRow>>,
+		fetched_nodes: &HashSet<[u8; 32]>,
+		releases_by_node: &HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>,
+		gen_before: u64,
+	) -> Result<Option<crate::store::CoinReads>, WatcherError> {
+		use crate::delegations::steps_from;
+		if delegated_trees.is_empty() || self.finality.disconnect_gen() != gen_before {
+			return Ok(None);
+		}
+		let (next, given): (BTreeMap<[u8; 32], BTreeSet<usize>>, HashMap<usize, usize>) = {
+			let trees = self.trees.lock().await;
+			let mut next: BTreeMap<[u8; 32], BTreeSet<usize>> = BTreeMap::new();
+			let mut given: HashMap<usize, usize> = HashMap::new();
+			let mut unit_id = 0usize;
+			for &(key, radix) in delegated_trees {
+				let Some(leaves) = leaves_by_batch.get(&key) else { continue };
+				if let Some(tree) = trees.get(&key) {
+					for node in &tree.levels()[0] {
+						if !node.policy.delegated() {
+							continue;
+						}
+						let hash = node.policy.children_hash();
+						if fetched_nodes.contains(&hash) {
+							let rows = releases_by_node.get(&hash).map(Vec::as_slice).unwrap_or(&[]);
+							let all_direct = node.leaves.clone().all(|i| {
+								leaves.get(i).is_some_and(|l| rows.iter().any(|r| r.leaf_id == l.leaf_id))
+							});
+							if all_direct {
+								continue;
+							}
+						}
+						let uid = unit_id;
+						unit_id += 1;
+						for i in node.leaves.clone() {
+							if let Some(l) = leaves.get(i) {
+								next.entry(l.leaf_id).or_default().insert(uid);
+								*given.entry(uid).or_default() += 1;
+							}
+						}
+					}
+				} else {
+					// Cold cache: group leaves into lowest-node-sized units by
+					// batch radix so each node shares one `WALK_READS` budget.
+					let width = (radix as usize).max(1);
+					for group in leaves.chunks(width) {
+						let uid = unit_id;
+						unit_id += 1;
+						for l in group {
+							next.entry(l.leaf_id).or_default().insert(uid);
+							*given.entry(uid).or_default() += 1;
+						}
+					}
+				}
+			}
+			(next, given)
+		};
+		if next.is_empty() {
+			return Ok(None);
+		}
+		let coins = std::sync::Mutex::new(crate::store::CoinReads::default());
+		let ok = prefetch_delegation_bfs(
+			next,
+			given,
+			SIGHTING_BATCH,
+			MAX_DELEGATION_PREFETCH_COINS,
+			gen_before,
+			|| self.finality.disconnect_gen(),
+			|ids| {
+				let store = &self.store;
+				let coins = &coins;
+				async move {
+					let fetched = store.coin_reads(&ids).await?;
+					let mut guard = coins.lock().unwrap_or_else(|e| e.into_inner());
+					guard.extend(fetched);
+					let out = ids.into_iter().map(|id| {
+						let steps = steps_from(&guard, &id);
+						(id, steps)
+					}).collect();
+					Ok(out)
+				}
+			},
+		).await?;
+		if !ok {
+			return Ok(None);
+		}
+		Ok(Some(coins.into_inner().unwrap_or_else(|e| e.into_inner())))
+	}
+
 	/// Reclaims every lowest node on the chain whose owners have all
 	/// released it, and with `reclaim_early` unrolls toward them through
 	/// nodes all of whose owners have. A reclaim (a tree's, or an
@@ -5662,6 +5868,30 @@ impl Watcher {
 					.collect()
 			};
 			let (fetched_nodes, releases_by_node) = self.prefetch_tree_releases(&live_tree_keys).await?;
+			let delegated_trees: Vec<((i64, u32), u16)> = chunk.iter()
+				.filter(|(r, b)| {
+					b.kind == arca_covenant::BatchKind::Tree
+						&& b.delegated_reclaim
+						&& !skip_reclaim.contains(&(r.round_id, b.vout))
+				})
+				.map(|(r, b)| ((r.round_id, b.vout), b.radix))
+				.collect();
+			let delegation_coins = match self.prefetch_delegation_coins(
+				&delegated_trees, &leaves_by_batch, &fetched_nodes, &releases_by_node, gen_before,
+			).await {
+				Ok(coins) => coins,
+				Err(e) => {
+					log::warn!("watcher: reclaim delegation prefetch failed ({}); falling back to per-node reads", e);
+					None
+				},
+			};
+			let prefetch = ReclaimPrefetch {
+				gen_before,
+				fetched_nodes: &fetched_nodes,
+				releases_by_node: &releases_by_node,
+				confirmed_spent: &confirmed_spent,
+				delegation_coins: delegation_coins.as_ref(),
+			};
 			for (round, b) in chunk {
 				let key = (round.round_id, b.vout);
 				if b.kind == arca_covenant::BatchKind::Tree
@@ -5674,8 +5904,7 @@ impl Watcher {
 				let prefetched = leaves_by_batch.get(&key).map(Vec::as_slice);
 				let prefetched_seen = sightings_by_batch.get(&key).map(Vec::as_slice).unwrap_or(&[]);
 				if self.acted(what, self.reclaim_batch(
-					round, b, now, prefetched, &fetched_nodes, &releases_by_node,
-					prefetched_seen, gen_before, &confirmed_spent,
+					round, b, now, prefetched, prefetched_seen, &prefetch,
 				)).await? {
 					active.insert(key);
 				}
@@ -5690,11 +5919,8 @@ impl Watcher {
 		b: &crate::store::BatchRow,
 		now: MedianTime,
 		prefetched_leaves: Option<&[crate::store::BatchLeafRow]>,
-		fetched_nodes: &HashSet<[u8; 32]>,
-		releases_by_node: &HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>,
 		prefetched_seen: &[crate::store::TreeOutput],
-		gen_before: u64,
-		confirmed_spent: &HashSet<([u8; 32], u32)>,
+		prefetch: &ReclaimPrefetch<'_>,
 	) -> Result<Step, WatcherError> {
 		if b.kind == arca_covenant::BatchKind::Accumulator {
 			return self.release_slots(round, b).await;
@@ -5711,7 +5937,10 @@ impl Watcher {
 			},
 		};
 		let tree = self.tree(round, b.vout).await?;
-		let (released, consents) = self.slots(b, &tree, leaves, fetched_nodes, releases_by_node).await?;
+		let (released, consents) = self.slots(
+			b, &tree, leaves, prefetch.fetched_nodes, prefetch.releases_by_node,
+			prefetch.delegation_coins, prefetch.gen_before,
+		).await?;
 		if released.is_empty() && consents.is_empty() {
 			return Ok(Step::Done);
 		}
@@ -5725,7 +5954,7 @@ impl Watcher {
 		}
 		let leaf_ids: Vec<[u8; 32]> = leaves.iter().map(|l| l.leaf_id).collect();
 		let fresh_seen;
-		let seen = if self.finality.disconnect_gen() == gen_before {
+		let seen = if self.finality.disconnect_gen() == prefetch.gen_before {
 			prefetched_seen
 		} else {
 			fresh_seen = self.store.tree_sightings(round.round_id, b.vout).await?;
@@ -5761,8 +5990,8 @@ impl Watcher {
 					// unconfirmed, mempool-spent, or uncached candidate
 					// re-verifies both `spending` and `unspent` live right
 					// before building a reclaim or unroll transaction.
-					if self.finality.disconnect_gen() == gen_before
-						&& confirmed_spent.contains(&raw)
+					if self.finality.disconnect_gen() == prefetch.gen_before
+						&& prefetch.confirmed_spent.contains(&raw)
 					{
 						continue;
 					}
@@ -5924,6 +6153,8 @@ impl Watcher {
 		leaves: &[crate::store::BatchLeafRow],
 		fetched_nodes: &HashSet<[u8; 32]>,
 		releases_by_node: &HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>,
+		delegation_coins: Option<&crate::store::CoinReads>,
+		gen_before: u64,
 	) -> Result<(HashMap<usize, crate::store::ReleaseRow>, HashMap<usize, crate::delegations::Consent>), WatcherError>
 	{
 		let missing_hashes: Vec<[u8; 32]> = tree.levels()[0].iter()
@@ -5954,7 +6185,27 @@ impl Watcher {
 				let slots: Option<Vec<([u8; 32], elements::secp256k1_zkp::XOnlyPublicKey)>> = node.leaves.clone()
 					.map(|i| Some((leaves.get(i)?.leaf_id, *node.policy.owners().get(i - start)?))).collect();
 				let Some(slots) = slots else { continue };
-				if let Some(cs) = crate::delegations::node_consents(&self.store, &slots, hash).await? {
+				// Use `delegation_coins` strictly as a negative fast-path filter
+				// for delegated consents: when prefetched data shows no complete
+				// consent and `disconnect_gen` did not advance across the walk,
+				// skip live per-leaf queries; any positive consent hit or
+				// disconnect advance re-verifies live against the store so stale
+				// delegated consents cannot trigger on-chain reclaims or unrolls.
+				let maybe_consents = resolve_delegated_consents(
+					delegation_coins.is_some(),
+					gen_before,
+					|| self.finality.disconnect_gen(),
+					|| async {
+						let ahead = delegation_coins.expect("has_prefetch");
+						Ok(crate::delegations::node_consents_with(
+							crate::delegations::Reads::ahead(&self.store, ahead), &slots, hash,
+						).await?)
+					},
+					|| async {
+						Ok(crate::delegations::node_consents(&self.store, &slots, hash).await?)
+					},
+				).await?;
+				if let Some(cs) = maybe_consents {
 					for (i, c) in node.leaves.clone().zip(cs) {
 						consents.insert(i, c);
 					}
@@ -6026,6 +6277,19 @@ impl Watcher {
 					.collect()
 			};
 			let (fetched_nodes, releases_by_node) = self.prefetch_tree_releases(&tree_keys).await?;
+			let delegated_trees: Vec<((i64, u32), u16)> = live_chunk.iter()
+				.filter(|(_, b, _)| b.kind == arca_covenant::BatchKind::Tree && b.delegated_reclaim)
+				.map(|(r, b, _)| ((r.round_id, b.vout), b.radix))
+				.collect();
+			let delegation_coins = match self.prefetch_delegation_coins(
+				&delegated_trees, &leaves_by_batch, &fetched_nodes, &releases_by_node, gen_before,
+			).await {
+				Ok(coins) => coins,
+				Err(e) => {
+					log::warn!("watcher: collection delegation prefetch failed ({}); falling back to per-node reads", e);
+					None
+				},
+			};
 			let sightings_by_batch = self.store.tree_sightings_batch(&tree_keys).await?;
 			let mut queried_leaves: HashSet<[u8; 32]> = HashSet::new();
 			let mut all_leaf_ids: Vec<[u8; 32]> = Vec::new();
@@ -6060,6 +6324,7 @@ impl Watcher {
 				forfeit_states: &forfeit_states,
 				queried_scripts: &queried_scripts,
 				script_sightings: &script_sightings,
+				delegation_coins: delegation_coins.as_ref(),
 			};
 			for &(round, b, owed_only) in chunk {
 				let key = (round.round_id, b.vout);
@@ -6154,7 +6419,10 @@ impl Watcher {
 		let left: HashSet<usize> = match b.kind {
 			arca_covenant::BatchKind::Tree => {
 				let tree = self.tree(round, b.vout).await?;
-				let (released, consents) = self.slots(b, &tree, leaves, fetched_nodes, releases_by_node).await?;
+				let (released, consents) = self.slots(
+					b, &tree, leaves, fetched_nodes, releases_by_node,
+					prefetch.delegation_coins, prefetch.gen_before,
+				).await?;
 				if released.is_empty() && consents.is_empty() {
 					HashSet::new()
 				} else {
@@ -7491,5 +7759,254 @@ mod tests {
 		assert_eq!(cache.get(&(3, 0)), Some(&30));
 		assert_eq!(cache.entries.len(), 2);
 		assert_eq!(cache.order.len(), 2);
+	}
+
+	#[tokio::test]
+	async fn prefetch_delegation_bfs_bounds_hops_cycles_shared_caps_and_disconnects() {
+		use std::collections::{BTreeMap, BTreeSet, HashMap};
+		use std::sync::atomic::{AtomicU64, Ordering};
+		use std::sync::{Arc, Mutex};
+
+		let id = |n: u32| -> [u8; 32] {
+			let mut b = [0u8; 32];
+			b[..4].copy_from_slice(&n.to_le_bytes());
+			b
+		};
+
+		// 1. Multi-hop chain + shared descendant across two units: shared coin fetched once, chunked at batch_size=2.
+		{
+			let mut graph: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
+			graph.insert(id(1), vec![id(10)]);
+			graph.insert(id(2), vec![id(10)]);
+			graph.insert(id(10), vec![id(20), id(21)]);
+			graph.insert(id(20), vec![id(30)]);
+			let next = BTreeMap::from([
+				(id(1), BTreeSet::from([0])),
+				(id(2), BTreeSet::from([1])),
+			]);
+			let given = HashMap::from([(0, 1), (1, 1)]);
+			let calls: Arc<Mutex<Vec<Vec<[u8; 32]>>>> = Arc::new(Mutex::new(Vec::new()));
+			let calls_c = calls.clone();
+			let ok = super::prefetch_delegation_bfs(
+				next, given, 2, 100, 7, || 7,
+				move |chunk| {
+					let g = graph.clone();
+					let calls_c = calls_c.clone();
+					async move {
+						calls_c.lock().unwrap().push(chunk.clone());
+						Ok(chunk.into_iter().map(|c| (c, g.get(&c).cloned())).collect())
+					}
+				},
+			).await.unwrap();
+			assert!(ok);
+			let fetched: Vec<[u8; 32]> = calls.lock().unwrap().iter().flatten().copied().collect();
+			// Each of {1, 2, 10, 20, 21, 30} fetched exactly once.
+			assert_eq!(fetched.len(), 6);
+			assert_eq!(fetched.iter().copied().collect::<std::collections::HashSet<_>>().len(), 6);
+			assert!(calls.lock().unwrap().iter().all(|c| c.len() <= 2));
+		}
+
+		// 2. 2-coin cycle terminates cleanly under WALK_READS without looping forever.
+		{
+			let graph = HashMap::from([
+				(id(1), vec![id(2)]),
+				(id(2), vec![id(1)]),
+			]);
+			let next = BTreeMap::from([(id(1), BTreeSet::from([0]))]);
+			let given = HashMap::from([(0, 1)]);
+			let fetches = Arc::new(AtomicU64::new(0));
+			let f_c = fetches.clone();
+			let ok = super::prefetch_delegation_bfs(
+				next, given, 16, 100, 1, || 1,
+				move |chunk| {
+					let g = graph.clone();
+					let f_c = f_c.clone();
+					async move {
+						f_c.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+						Ok(chunk.into_iter().map(|c| (c, g.get(&c).cloned())).collect())
+					}
+				},
+			).await.unwrap();
+			assert!(ok);
+			assert_eq!(fetches.load(Ordering::SeqCst), 2);
+		}
+
+		// 3. Global max_coins cap strictly bounds total fetched coins even on wide fan-out.
+		{
+			let mut graph: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
+			graph.insert(id(1), (10..20).map(id).collect());
+			let next = BTreeMap::from([(id(1), BTreeSet::from([0]))]);
+			let given = HashMap::from([(0, 1)]);
+			let fetched = Arc::new(AtomicU64::new(0));
+			let f_c = fetched.clone();
+			let ok = super::prefetch_delegation_bfs(
+				next, given, 4, 5, 1, || 1,
+				move |chunk| {
+					let g = graph.clone();
+					let f_c = f_c.clone();
+					async move {
+						f_c.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+						Ok(chunk.into_iter().map(|c| (c, g.get(&c).cloned())).collect())
+					}
+				},
+			).await.unwrap();
+			assert!(ok);
+			assert_eq!(fetched.load(Ordering::SeqCst), 5);
+		}
+
+		// 4. Mid-BFS disconnect_gen advance aborts and returns Ok(false).
+		{
+			let graph = HashMap::from([(id(1), vec![id(2)])]);
+			let next = BTreeMap::from([(id(1), BTreeSet::from([0]))]);
+			let given = HashMap::from([(0, 1)]);
+			let gen = Arc::new(AtomicU64::new(5));
+			let gen_r = gen.clone();
+			let gen_w = gen.clone();
+			let ok = super::prefetch_delegation_bfs(
+				next, given, 16, 100, 5,
+				move || gen_r.load(Ordering::SeqCst),
+				move |chunk| {
+					let g = graph.clone();
+					let gen_w = gen_w.clone();
+					async move {
+						gen_w.store(6, Ordering::SeqCst);
+						Ok(chunk.into_iter().map(|c| (c, g.get(&c).cloned())).collect())
+					}
+				},
+			).await.unwrap();
+			assert!(!ok);
+		}
+
+		// 5. Store error propagates so caller logs warning and falls back to scalar reads.
+		{
+			let next = BTreeMap::from([(id(1), BTreeSet::from([0]))]);
+			let given = HashMap::from([(0, 1)]);
+			let res = super::prefetch_delegation_bfs(
+				next, given, 16, 100, 1, || 1,
+				|_chunk| async { Err(super::WatcherError::Build("simulated db err".into())) },
+			).await;
+			assert!(res.is_err());
+		}
+
+		// 6. Five-coin frontier splits into exact [2, 2, 1] fetch chunks at batch_size = 2.
+		{
+			let next: BTreeMap<[u8; 32], BTreeSet<usize>> = (1..=5).map(|i| (id(i), BTreeSet::from([0]))).collect();
+			let given = HashMap::from([(0, 5)]);
+			let sizes: Arc<Mutex<Vec<usize>>> = Arc::new(Mutex::new(Vec::new()));
+			let sizes_c = sizes.clone();
+			let ok = super::prefetch_delegation_bfs(
+				next, given, 2, 100, 1, || 1,
+				move |chunk| {
+					let sizes_c = sizes_c.clone();
+					async move {
+						sizes_c.lock().unwrap().push(chunk.len());
+						Ok(chunk.into_iter().map(|c| (c, None)).collect())
+					}
+				},
+			).await.unwrap();
+			assert!(ok);
+			assert_eq!(*sizes.lock().unwrap(), vec![2, 2, 1]);
+		}
+	}
+
+	#[tokio::test]
+	async fn resolve_delegated_consents_filters_negatives_and_rechecks_positives_and_disconnects() {
+		use std::sync::atomic::{AtomicU64, Ordering};
+		use std::sync::Arc;
+
+		// 1. Stable negative prefetch skips live check.
+		{
+			let live_calls = Arc::new(AtomicU64::new(0));
+			let lc = live_calls.clone();
+			let res = super::resolve_delegated_consents(
+				true, 7, || 7,
+				|| async { Ok::<Option<u32>, super::WatcherError>(None) },
+				move || {
+					let lc = lc.clone();
+					async move {
+						lc.fetch_add(1, Ordering::SeqCst);
+						Ok(Some(99))
+					}
+				},
+			).await.unwrap();
+			assert_eq!(res, None);
+			assert_eq!(live_calls.load(Ordering::SeqCst), 0);
+		}
+
+		// 2. Disconnect advancing during a negative prefetched walk falls back to live check.
+		{
+			let gen = Arc::new(AtomicU64::new(7));
+			let gen_r = gen.clone();
+			let gen_w = gen.clone();
+			let live_calls = Arc::new(AtomicU64::new(0));
+			let lc = live_calls.clone();
+			let res = super::resolve_delegated_consents(
+				true, 7,
+				move || gen_r.load(Ordering::SeqCst),
+				move || {
+					let gen_w = gen_w.clone();
+					async move {
+						gen_w.store(8, Ordering::SeqCst);
+						Ok::<Option<u32>, super::WatcherError>(None)
+					}
+				},
+				move || {
+					let lc = lc.clone();
+					async move {
+						lc.fetch_add(1, Ordering::SeqCst);
+						Ok(Some(42))
+					}
+				},
+			).await.unwrap();
+			assert_eq!(res, Some(42));
+			assert_eq!(live_calls.load(Ordering::SeqCst), 1);
+		}
+
+		// 3. Stale positive prefetch is re-verified live and rejected when live returns None.
+		{
+			let live_calls = Arc::new(AtomicU64::new(0));
+			let lc = live_calls.clone();
+			let res = super::resolve_delegated_consents(
+				true, 7, || 7,
+				|| async { Ok::<Option<u32>, super::WatcherError>(Some(1)) },
+				move || {
+					let lc = lc.clone();
+					async move {
+						lc.fetch_add(1, Ordering::SeqCst);
+						Ok(None)
+					}
+				},
+			).await.unwrap();
+			assert_eq!(res, None);
+			assert_eq!(live_calls.load(Ordering::SeqCst), 1);
+		}
+
+		// 4. Already-advanced disconnect_gen or absent prefetch skips prefetch and runs live check.
+		for (has_prefetch, current_gen) in [(true, 8), (false, 7)] {
+			let prefetch_calls = Arc::new(AtomicU64::new(0));
+			let pc = prefetch_calls.clone();
+			let live_calls = Arc::new(AtomicU64::new(0));
+			let lc = live_calls.clone();
+			let res = super::resolve_delegated_consents(
+				has_prefetch, 7, move || current_gen,
+				move || {
+					let pc = pc.clone();
+					async move {
+						pc.fetch_add(1, Ordering::SeqCst);
+						Ok::<Option<u32>, super::WatcherError>(None)
+					}
+				},
+				move || {
+					let lc = lc.clone();
+					async move {
+						lc.fetch_add(1, Ordering::SeqCst);
+						Ok(Some(11))
+					}
+				},
+			).await.unwrap();
+			assert_eq!(res, Some(11));
+			assert_eq!(prefetch_calls.load(Ordering::SeqCst), 0);
+			assert_eq!(live_calls.load(Ordering::SeqCst), 1);
+		}
 	}
 }

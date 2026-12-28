@@ -327,16 +327,30 @@ impl Consent {
 pub fn consent<'a>(store: &'a Store, leaf_id: [u8; 32], key: XOnlyPublicKey, node_hash: [u8; 32], budget: usize)
 	-> Pin<Box<dyn Future<Output = Result<Option<Consent>, StoreError>> + Send + 'a>>
 {
+	consent_with(Reads::of(store), leaf_id, key, node_hash, budget)
+}
+
+/// [`consent`], reading by `reads` (for example [`Reads::ahead`] backed by a
+/// chunk-scoped [`CoinReads`] prefetch).
+pub fn consent_with<'a>(reads: Reads<'a>, leaf_id: [u8; 32], key: XOnlyPublicKey, node_hash: [u8; 32], budget: usize)
+	-> Pin<Box<dyn Future<Output = Result<Option<Consent>, StoreError>> + Send + 'a>>
+{
+	consent_walk(reads, leaf_id, key, node_hash, budget)
+}
+
+fn consent_walk<'a, R: WalkReads + 'a>(reads: R, leaf_id: [u8; 32], key: XOnlyPublicKey, node_hash: [u8; 32], budget: usize)
+	-> Pin<Box<dyn Future<Output = Result<Option<Consent>, StoreError>> + Send + 'a>>
+{
 	Box::pin(async move {
 		if budget == 0 {
 			return Ok(None);
 		}
-		match store.spent_by(&leaf_id).await? {
+		match reads.spent_by_step(&leaf_id).await?.0 {
 			SpentBy::Reassignment { transfer_id, outputs } => {
-				if is_rest(Reads::of(store), &leaf_id).await? != Some(false) {
+				if is_rest_walk(reads, &leaf_id).await? != Some(false) {
 					return Ok(None);
 				}
-				let Some(d) = store.delegation(&leaf_id).await? else { return Ok(None) };
+				let Some(d) = reads.delegation(&leaf_id).await? else { return Ok(None) };
 				if d.transfer_id != transfer_id || outputs.is_empty() {
 					return Ok(None);
 				}
@@ -345,7 +359,7 @@ pub fn consent<'a>(store: &'a Store, leaf_id: [u8; 32], key: XOnlyPublicKey, nod
 				let mut to = Vec::with_capacity(outputs.len());
 				for (out, k) in outputs {
 					let Ok(k) = XOnlyPublicKey::from_slice(&k) else { return Ok(None) };
-					match consent(store, out, k, node_hash, left).await? {
+					match consent_walk(reads, out, k, node_hash, left).await? {
 						Some(c) => {
 							left = left.saturating_sub(c.steps());
 							to.push(c);
@@ -355,34 +369,22 @@ pub fn consent<'a>(store: &'a Store, leaf_id: [u8; 32], key: XOnlyPublicKey, nod
 				}
 				Ok(Some(Consent::Delegation { key, sig, to }))
 			},
-			SpentBy::Other => match is_rest(Reads::of(store), &leaf_id).await? {
-				Some(false) => release_of(leaf_id, key, store.holder_releases(&leaf_id, &node_hash).await?),
+			SpentBy::Other => match is_rest_walk(reads, &leaf_id).await? {
+				Some(false) => release_of(leaf_id, key, reads.holder_releases(&leaf_id, &node_hash).await?),
 				_ => Ok(None),
 			},
 			// The htlc-1 leaf of a payment out of the tree that was paid is
 			// the operator's, and its sender's key releases it.
-			SpentBy::Nothing => match store.send_of_leaf(&leaf_id).await? {
-				Some(s) if s.state == SendState::Paid => release_of(leaf_id, key, store.paid_send_releases(&leaf_id, &node_hash).await?),
+			SpentBy::Nothing => match reads.send_of_leaf(&leaf_id).await? {
+				Some(s) if s.state == SendState::Paid => release_of(leaf_id, key, reads.paid_send_releases(&leaf_id, &node_hash).await?),
 				_ => Ok(None),
 			},
 		}
 	})
 }
 
-/// Whether the coin `leaf` is an order resting again after a fill, by its
-/// record; `None` for a coin the store does not hold. Its key is its
-/// order's, which delegated at the fill, so it consents to no reclaim: not
-/// by a release of its own, and not by a delegation into its next move,
-/// which would fit the order's first coin's slot as well as its own
-/// ([`arca_covenant::ValidCoin::is_rest`]). A delegation a wallet signed for
-/// one before wallets stopped signing them may be in the store; it is never
-/// followed.
-async fn is_rest(reads: Reads<'_>, leaf: &[u8; 32]) -> Result<Option<bool>, StoreError> {
-	Ok(reads.leaf(leaf).await?.map(|row| rests(&row.record)))
-}
-
 /// Whether the coin of leaf record `record` is an order resting again
-/// ([`is_rest`]).
+/// ([`is_rest_walk`]).
 fn rests(record: &[u8]) -> bool {
 	matches!(arca_covenant::CoinRecord::from_bytes(record),
 		Ok(arca_covenant::CoinRecord::Fill(f)) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }))
@@ -423,10 +425,19 @@ fn release_of(leaf_id: [u8; 32], key: XOnlyPublicKey, rows: Vec<HolderReleaseRow
 /// The consents of every slot of a lowest node, in owner order, when all
 /// of them have one within RECLAIM-D's steps.
 pub async fn node_consents(store: &Store, slots: &[([u8; 32], XOnlyPublicKey)], node_hash: [u8; 32]) -> Result<Option<Vec<Consent>>, StoreError> {
+	node_consents_with(Reads::of(store), slots, node_hash).await
+}
+
+/// [`node_consents`], reading by `reads`.
+pub async fn node_consents_with(reads: Reads<'_>, slots: &[([u8; 32], XOnlyPublicKey)], node_hash: [u8; 32]) -> Result<Option<Vec<Consent>>, StoreError> {
+	node_consents_walk(reads, slots, node_hash).await
+}
+
+async fn node_consents_walk<R: WalkReads>(reads: R, slots: &[([u8; 32], XOnlyPublicKey)], node_hash: [u8; 32]) -> Result<Option<Vec<Consent>>, StoreError> {
 	let mut left = RECLAIM_STEPS;
 	let mut out = Vec::with_capacity(slots.len());
 	for (leaf, key) in slots {
-		match consent(store, *leaf, *key, node_hash, left).await? {
+		match consent_walk(reads, *leaf, *key, node_hash, left).await? {
 			Some(c) => {
 				left = left.saturating_sub(c.steps());
 				out.push(c);
@@ -594,6 +605,14 @@ impl<C: GenericClient + Sync> WalkReads for StepReads<'_, C> {
 	}
 }
 
+/// Whether the coin `leaf` is an order resting again after a fill, by its
+/// record; `None` for a coin the store does not hold. Its key is its
+/// order's, which delegated at the fill, so it consents to no reclaim: not
+/// by a release of its own, and not by a delegation into its next move,
+/// which would fit the order's first coin's slot as well as its own
+/// ([`arca_covenant::ValidCoin::is_rest`]). A delegation a wallet signed for
+/// one before wallets stopped signing them may be in the store; it is never
+/// followed.
 async fn is_rest_walk<R: WalkReads>(reads: R, leaf: &[u8; 32]) -> Result<Option<bool>, StoreError> {
 	Ok(reads.leaf(leaf).await?.map(|row| rests(&row.record)))
 }
@@ -1527,5 +1546,129 @@ mod tests {
 			t1.await.unwrap();
 			t2.await.unwrap();
 		}).await.expect("striped locks must not deadlock");
+	}
+
+	/// `node_consents_walk` resolves direct releases, nested multi-hop
+	/// delegations, paid lightning sends, resting-order refusals (on both
+	/// `SpentBy::Other` and `SpentBy::Reassignment`), mismatched delegations,
+	/// and exact subtree/node step-budget boundaries identically to `consent`.
+	#[tokio::test]
+	async fn node_consents_walk_covers_delegation_paid_send_rest_and_budget() {
+		let node = [0xdd; 32];
+		let key = XOnlyPublicKey::from_slice(&[2; 32]).unwrap();
+		let sig_del = Signature::from_slice(&[3; 64]).unwrap();
+		let sig_rel1 = Signature::from_slice(&[4; 64]).unwrap();
+		let sig_rel2 = Signature::from_slice(&[5; 64]).unwrap();
+		let sig_paid = Signature::from_slice(&[6; 64]).unwrap();
+		let conn_a = [0x11; 32];
+		let conn_b = [0x22; 32];
+		let conn_c = [0x33; 32];
+
+		let mut m = MockReads::default();
+		let s0 = m.new_leaf();
+		let s1 = m.new_leaf();
+		let s2 = m.new_leaf();
+		// Slot 0: 2-hop nested delegation (s0 -> mid -> [leaf_a, leaf_b]),
+		// totaling 4 RECLAIM-D steps (1 + 1 + 1 + 1).
+		let hop1 = m.reassign(&[s0], 1, true);
+		let mid = hop1[0];
+		let outs = m.reassign(&[mid], 2, true);
+		m.spent.insert(outs[0], (SpentBy::Other, false));
+		m.spent.insert(outs[1], (SpentBy::Other, false));
+		m.releases.insert((outs[0], node), vec![
+			HolderReleaseRow { round_id: 1, connector_asset: conn_a, signature: [9; 64] },
+			HolderReleaseRow { round_id: 2, connector_asset: conn_a, signature: [4; 64] },
+		]);
+		m.releases.insert((outs[1], node), vec![
+			HolderReleaseRow { round_id: 3, connector_asset: conn_b, signature: [5; 64] },
+		]);
+		// Slot 1: direct refresh release (1 step).
+		m.spent.insert(s1, (SpentBy::Other, false));
+		m.releases.insert((s1, node), vec![
+			HolderReleaseRow { round_id: 4, connector_asset: conn_b, signature: [5; 64] },
+		]);
+		// Slot 2: unspent htlc-1 leaf paid out of the tree with a final paid_send_release (1 step).
+		m.sends.insert(s2, SendRow {
+			payment_hash: [0x77; 32],
+			asset: [1; 32],
+			invoice: "lnseq1...".into(),
+			amount: 1_000,
+			fee: 10,
+			transfer_id: [0x88; 32],
+			htlc_leaf_id: s2,
+			state: SendState::Paid,
+			preimage: Some([0x99; 32]),
+			reason: None,
+			retry_seconds: None,
+		});
+		m.paid_releases.insert((s2, node), vec![
+			HolderReleaseRow { round_id: 5, connector_asset: conn_c, signature: [6; 64] },
+		]);
+
+		let slots = [(s0, key), (s1, key), (s2, key)];
+		let got = node_consents_walk(&m, &slots, node).await.unwrap().expect("all three slots consent");
+		assert_eq!(got, vec![
+			Consent::Delegation {
+				key,
+				sig: sig_del,
+				to: vec![Consent::Delegation {
+					key,
+					sig: sig_del,
+					to: vec![
+						Consent::Release { leaf_id: outs[0], key, sig: sig_rel1, round_id: 2, connector: AssetId::from_slice(&conn_a).unwrap() },
+						Consent::Release { leaf_id: outs[1], key, sig: sig_rel2, round_id: 3, connector: AssetId::from_slice(&conn_b).unwrap() },
+					],
+				}],
+			},
+			Consent::Release { leaf_id: s1, key, sig: sig_rel2, round_id: 4, connector: AssetId::from_slice(&conn_b).unwrap() },
+			Consent::Release { leaf_id: s2, key, sig: sig_paid, round_id: 5, connector: AssetId::from_slice(&conn_c).unwrap() },
+		]);
+
+		// Exact subtree step-budget boundary on 2-hop slot s0 (requires 4 steps).
+		assert!(consent_walk(&m, s0, key, node, 4).await.unwrap().is_some());
+		assert_eq!(consent_walk(&m, s0, key, node, 3).await.unwrap(), None);
+		assert_eq!(consent_walk(&m, s1, key, node, 0).await.unwrap(), None);
+
+		// Unpaid lightning send refuses consent.
+		m.sends.get_mut(&s2).unwrap().state = SendState::Paying;
+		assert_eq!(node_consents_walk(&m, &slots, node).await.unwrap(), None);
+		m.sends.get_mut(&s2).unwrap().state = SendState::Paid;
+
+		// Order resting again after fill refuses consent on BOTH SpentBy::Other and SpentBy::Reassignment.
+		m.add_leaf(s1, MockReads::fill_rest_record());
+		assert_eq!(node_consents_walk(&m, &slots, node).await.unwrap(), None);
+		m.add_leaf(s1, vec![]);
+		m.add_leaf(s0, MockReads::fill_rest_record());
+		assert_eq!(node_consents_walk(&m, &slots, node).await.unwrap(), None);
+		m.add_leaf(s0, vec![]);
+
+		// Mismatched delegation transfer_id refuses consent.
+		m.delegations.get_mut(&s0).unwrap().transfer_id = [0xff; 32];
+		assert_eq!(node_consents_walk(&m, &slots, node).await.unwrap(), None);
+
+		// Cumulative multi-slot budget boundary: 32 steps succeeds, 33 steps fails.
+		let mut mb = MockReads::default();
+		let bslots = [mb.new_leaf(), mb.new_leaf(), mb.new_leaf(), mb.new_leaf()];
+		let mut live = bslots.to_vec();
+		for _ in 0..7 {
+			let c = live.remove(0);
+			live.extend(mb.reassign(&[c], 4, true));
+		}
+		// 4 + 7*4 = 32 steps total; give every terminal leaf a release.
+		for &l in &live {
+			mb.spent.insert(l, (SpentBy::Other, false));
+			mb.releases.insert((l, node), vec![
+				HolderReleaseRow { round_id: 1, connector_asset: conn_a, signature: [4; 64] },
+			]);
+		}
+		let bslot_pairs: Vec<_> = bslots.iter().map(|&l| (l, key)).collect();
+		assert!(node_consents_walk(&mb, &bslot_pairs, node).await.unwrap().is_some(), "32 steps fits RECLAIM_STEPS");
+		// One more 1-output delegation pushes total to 33 > RECLAIM_STEPS => None.
+		let extra = mb.reassign(&[live[0]], 1, true);
+		mb.spent.insert(extra[0], (SpentBy::Other, false));
+		mb.releases.insert((extra[0], node), vec![
+			HolderReleaseRow { round_id: 1, connector_asset: conn_a, signature: [4; 64] },
+		]);
+		assert_eq!(node_consents_walk(&mb, &bslot_pairs, node).await.unwrap(), None, "33 steps exceeds RECLAIM_STEPS");
 	}
 }
