@@ -2412,8 +2412,9 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 	let c_mem = coin(211, s.issue_nonce().await.unwrap());
 	let c_blk = coin(212, s.issue_nonce().await.unwrap());
 	let c_mix = coin(213, s.issue_nonce().await.unwrap());
+	let c_fin_unrel = coin(214, s.issue_nonce().await.unwrap());
 	let absent_leaf = [0x99u8; 32];
-	s.insert_coins(&[c_none.clone(), c_mem.clone(), c_blk.clone(), c_mix.clone()]).await.unwrap();
+	s.insert_coins(&[c_none.clone(), c_mem.clone(), c_blk.clone(), c_mix.clone(), c_fin_unrel.clone()]).await.unwrap();
 
 	let leaves = s.leaves_by_ids(&[c_none.leaf_id, c_mem.leaf_id, absent_leaf, c_none.leaf_id]).await.unwrap();
 	assert_eq!(leaves.len(), 2);
@@ -2512,50 +2513,56 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 	let p_bcast = [0xd2u8; 32];
 	let p_lost = [0xd3u8; 32];
 	let p_mismatch = [0xd4u8; 32];
+	let p_fin_unrel = [0xd5u8; 32];
 	let uh1 = [0x51u8; 32];
 	let uh2 = [0x52u8; 32];
 	let uh3 = [0x53u8; 32];
 	let uh4 = [0x54u8; 32];
+	let uh5 = [0x55u8; 32];
 	conn.execute(
 		"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
-		 VALUES ($1, $5, $5, 1, $9, 'released', 338),
-		        ($2, $6, $6, 1, $10, 'issued', 338),
-		        ($3, $7, $7, 1, $11, 'issued', 338),
-		        ($4, $8, $8, 2, $9, 'issued', 338)",
-		&[&&p_fin[..], &&p_bcast[..], &&p_lost[..], &&p_mismatch[..],
-		  &&uh1[..], &&uh2[..], &&uh3[..], &&uh4[..],
+		 VALUES ($1, $6, $6, 1, $11, 'released', 338),
+		        ($2, $7, $7, 1, $12, 'issued', 338),
+		        ($3, $8, $8, 1, $13, 'issued', 338),
+		        ($4, $9, $9, 2, $11, 'issued', 338),
+		        ($5, $10, $10, 1, $11, 'issued', 338)",
+		&[&&p_fin[..], &&p_bcast[..], &&p_lost[..], &&p_mismatch[..], &&p_fin_unrel[..],
+		  &&uh1[..], &&uh2[..], &&uh3[..], &&uh4[..], &&uh5[..],
 		  &r_fin, &r_bcast, &r_lost],
 	).await.unwrap();
 	let sig = [0x77u8; 64];
 	let hash32 = [0x88u8; 32];
-	// c_none: two eligible forfeits with identical created_at (r_bcast < r_fin) -> tie breaks by round_id DESC -> picks Final
-	// c_mem: older eligible broadcast forfeit + newer lost forfeit -> filters lost before DISTINCT ON -> picks Broadcast
+	// c_none: two eligible forfeits with identical created_at (r_bcast < r_fin) -> tie breaks by round_id DESC -> picks (Final, true)
+	// c_mem: older eligible broadcast forfeit + newer lost forfeit -> filters lost before DISTINCT ON -> picks (Broadcast, false)
 	// c_blk: unsigned forfeit (operator_sig IS NULL) in final round + lost forfeit -> None
 	// c_mix: forfeit on attempt 1 while participation is at attempt 2 -> None
+	// c_fin_unrel: signed forfeit in Final round whose participation is still 'issued' -> picks (Final, false)
 	conn.execute(
 		"INSERT INTO forfeit (leaf_id, round_id, participation_id, attempt, owner_sig, operator_sig, refund_delay_units, margin, unlock_hash, connector_asset, created_at)
-		 VALUES ($1, $6, $9, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
-		        ($1, $5, $8, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
-		        ($2, $6, $9, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:00Z'),
-		        ($2, $7, $10, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
-		        ($3, $5, $8, 1, $12, NULL, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
-		        ($3, $7, $10, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
-		        ($4, $5, $11, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z')",
+		 VALUES ($1, $7, $10, 1, $14, $14, 10, 100, $15, $15, '2026-01-01T00:00:10Z'),
+		        ($1, $6, $9, 1, $14, $14, 10, 100, $15, $15, '2026-01-01T00:00:10Z'),
+		        ($2, $7, $10, 1, $14, $14, 10, 100, $15, $15, '2026-01-01T00:00:00Z'),
+		        ($2, $8, $11, 1, $14, $14, 10, 100, $15, $15, '2026-01-01T00:00:10Z'),
+		        ($3, $6, $9, 1, $14, NULL, 10, 100, $15, $15, '2026-01-01T00:00:10Z'),
+		        ($3, $8, $11, 1, $14, $14, 10, 100, $15, $15, '2026-01-01T00:00:10Z'),
+		        ($4, $6, $12, 1, $14, $14, 10, 100, $15, $15, '2026-01-01T00:00:10Z'),
+		        ($5, $6, $13, 1, $14, $14, 10, 100, $15, $15, '2026-01-01T00:00:10Z')",
 		&[
-			&&c_none.leaf_id[..], &&c_mem.leaf_id[..], &&c_blk.leaf_id[..], &&c_mix.leaf_id[..],
+			&&c_none.leaf_id[..], &&c_mem.leaf_id[..], &&c_blk.leaf_id[..], &&c_mix.leaf_id[..], &&c_fin_unrel.leaf_id[..],
 			&r_fin, &r_bcast, &r_lost,
-			&&p_fin[..], &&p_bcast[..], &&p_lost[..], &&p_mismatch[..],
+			&&p_fin[..], &&p_bcast[..], &&p_lost[..], &&p_mismatch[..], &&p_fin_unrel[..],
 			&&sig[..], &&hash32[..],
 		],
 	).await.unwrap();
-	let probe_leaves = [c_none.leaf_id, c_mem.leaf_id, c_blk.leaf_id, c_mix.leaf_id, absent_leaf];
+	let probe_leaves = [c_none.leaf_id, c_mem.leaf_id, c_blk.leaf_id, c_mix.leaf_id, c_fin_unrel.leaf_id, absent_leaf];
 	let fstates = s.live_forfeit_round_states(&probe_leaves).await.unwrap();
-	assert_eq!(fstates.get(&c_none.leaf_id), Some(&server::store::RoundState::Final));
-	assert_eq!(fstates.get(&c_mem.leaf_id), Some(&server::store::RoundState::Broadcast));
+	assert_eq!(fstates.get(&c_none.leaf_id), Some(&(server::store::RoundState::Final, true)));
+	assert_eq!(fstates.get(&c_mem.leaf_id), Some(&(server::store::RoundState::Broadcast, false)));
 	assert_eq!(fstates.get(&c_blk.leaf_id), None);
 	assert_eq!(fstates.get(&c_mix.leaf_id), None);
+	assert_eq!(fstates.get(&c_fin_unrel.leaf_id), Some(&(server::store::RoundState::Final, false)));
 	assert_eq!(fstates.get(&absent_leaf), None);
-	// Direct scalar equivalence check mirroring Watcher::live_forfeit + round lookup.
+	// Direct scalar equivalence check mirroring Watcher::live_forfeit + round/participation lookup.
 	for lid in probe_leaves {
 		let mut scalar = None;
 		for f in s.forfeits_of(&lid).await.unwrap().into_iter().rev() {
@@ -2565,11 +2572,12 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 			}
 			let r_state: Option<String> = conn.query_opt("SELECT state FROM round WHERE round_id = $1", &[&f.round_id]).await.unwrap().map(|r| r.get(0));
 			if let Some(st) = r_state.filter(|st| st != "lost") {
-				scalar = Some(match st.as_str() {
+				let rs = match st.as_str() {
 					"final" => server::store::RoundState::Final,
 					"broadcast" => server::store::RoundState::Broadcast,
 					_ => server::store::RoundState::Built,
-				});
+				};
+				scalar = Some((rs, p.state == server::store::ParticipationState::Released));
 				break;
 			}
 		}

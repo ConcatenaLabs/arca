@@ -547,6 +547,15 @@ impl Store {
 	{
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		// Lock the round FOR SHARE before locking the participation (matching
+		// `complete_participation` and `release_participation`), so concurrent
+		// `drop_unbroadcast_round` (which locks `round FOR UPDATE`) never
+		// deadlocks or leaves an orphaned forfeit row on a dropped round.
+		let r_state: Option<String> = t.query_opt("SELECT state FROM round WHERE round_id = $1 FOR SHARE", &[&round_id]).await?
+			.map(|r| r.get(0));
+		if r_state.is_none() || r_state.as_deref() == Some("lost") {
+			return Err(StoreError::NotInRound("lost"));
+		}
 		lock_in_round(&t, id, attempt, round_id).await?;
 		for f in forfeits {
 			t.execute(
@@ -567,12 +576,40 @@ impl Store {
 	}
 
 	/// The operator's half of the forfeit of `leaf_id` for the round
-	/// `round_id`, filled in where it is missing.
-	pub async fn set_forfeit_operator_sig(&self, leaf_id: &[u8; 32], round_id: i64, sig: &[u8; 64]) -> Result<(), StoreError> {
-		let conn = self.conn().await?;
-		conn.execute("UPDATE forfeit SET operator_sig = $3 WHERE leaf_id = $1 AND round_id = $2 AND operator_sig IS NULL",
-			&[&&leaf_id[..], &round_id, &&sig[..]]).await?;
-		Ok(())
+	/// `round_id`, filled in where it is missing. Locks the participation row
+	/// `FOR SHARE` inside a transaction so concurrent `expire_participation`
+	/// (which locks `participation FOR UPDATE`) serializes cleanly under
+	/// `READ COMMITTED`. Returns whether a row was updated.
+	pub async fn set_forfeit_operator_sig(&self, leaf_id: &[u8; 32], round_id: i64, sig: &[u8; 64]) -> Result<bool, StoreError> {
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let row = t.query_opt(
+			"SELECT p.state::text, p.round_id, p.attempt, f.attempt
+			 FROM forfeit f
+			 JOIN participation p ON p.participation_id = f.participation_id
+			 WHERE f.leaf_id = $1 AND f.round_id = $2
+			 FOR SHARE OF p",
+			&[&&leaf_id[..], &round_id],
+		).await?;
+		let Some(r) = row else {
+			t.commit().await?;
+			return Ok(false);
+		};
+		let state: String = r.get(0);
+		let p_round: Option<i64> = r.get(1);
+		let p_attempt: i32 = r.get(2);
+		let f_attempt: i32 = r.get(3);
+		if !matches!(state.as_str(), "issued" | "released") || p_round != Some(round_id) || p_attempt != f_attempt {
+			t.commit().await?;
+			return Ok(false);
+		}
+		let n = t.execute(
+			"UPDATE forfeit SET operator_sig = $3
+			 WHERE leaf_id = $1 AND round_id = $2 AND operator_sig IS NULL",
+			&[&&leaf_id[..], &round_id, &&sig[..]],
+		).await?;
+		t.commit().await?;
+		Ok(n > 0)
 	}
 
 	/// Every forfeit recorded without the operator's half for an active
@@ -1455,6 +1492,18 @@ impl Store {
 	/// it expired and stores nothing: a co-signature the signer gave it then
 	/// is dropped with the request. Returns whether it expired.
 	pub async fn expire_participation(&self, id: &[u8; 32], cutoff: u32) -> Result<bool, StoreError> {
+		self.expire_participation_when(id, cutoff, None).await
+	}
+
+	/// Like [`Self::expire_participation`], but refuses to expire (returning
+	/// `Ok(false)`) if the locked `whole` forfeit count differs from
+	/// `expected_whole`, serializing against concurrent
+	/// [`Self::set_forfeit_operator_sig`] (which locks `participation FOR SHARE`).
+	pub async fn expire_participation_if_whole(&self, id: &[u8; 32], cutoff: u32, expected_whole: i64) -> Result<bool, StoreError> {
+		self.expire_participation_when(id, cutoff, Some(expected_whole)).await
+	}
+
+	async fn expire_participation_when(&self, id: &[u8; 32], cutoff: u32, expected_whole: Option<i64>) -> Result<bool, StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
 		let row = t.query_opt(
@@ -1473,8 +1522,15 @@ impl Store {
 		// it, so it stays given up, its owner's way home its exit. And no coin
 		// is given back while a forfeit of the participation is whole: that
 		// forfeit's claim reveals the preimage that opens every new leaf.
-		let whole = t.query_opt("SELECT 1 FROM forfeit WHERE participation_id = $1 AND round_id = $2 AND operator_sig IS NOT NULL",
-			&[&&id[..], &round_id]).await?.is_some();
+		let whole_count: i64 = t.query_one(
+			"SELECT COUNT(*) FROM forfeit WHERE participation_id = $1 AND round_id = $2 AND operator_sig IS NOT NULL",
+			&[&&id[..], &round_id],
+		).await?.get(0);
+		if expected_whole.is_some_and(|w| whole_count != w) {
+			t.commit().await?;
+			return Ok(false);
+		}
+		let whole = whole_count > 0;
 		if !whole {
 			give_back(&t, id).await?;
 		}

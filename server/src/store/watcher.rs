@@ -501,18 +501,19 @@ impl Store {
 		}).collect()
 	}
 
-	/// For each leaf in `leaf_ids`, the state of the round of its latest whole
-	/// non-lost forfeit whose participation is still at that `(round_id, attempt)`
-	/// (matching `Watcher::live_forfeit` + `Watcher::given_up_final` in a single
-	/// query).
-	pub async fn live_forfeit_round_states(&self, leaf_ids: &[[u8; 32]]) -> Result<HashMap<[u8; 32], RoundState>, StoreError> {
+	/// For each leaf in `leaf_ids`, returns `(round_state, released)` of its
+	/// latest live forfeit (matching `Watcher::live_forfeit`: the participation's
+	/// current `round_id` and `attempt`, `operator_sig IS NOT NULL`, and the
+	/// round not `lost`), where `released` is `p.state = 'released'`. Leaves
+	/// with no live forfeit are omitted.
+	pub async fn live_forfeit_round_states(&self, leaf_ids: &[[u8; 32]]) -> Result<HashMap<[u8; 32], (RoundState, bool)>, StoreError> {
 		if leaf_ids.is_empty() {
 			return Ok(HashMap::new());
 		}
 		let conn = self.conn().await?;
 		let list: Vec<&[u8]> = leaf_ids.iter().map(|id| &id[..]).collect();
 		let rows = conn.query(
-			"SELECT DISTINCT ON (f.leaf_id) f.leaf_id, r.state
+			"SELECT DISTINCT ON (f.leaf_id) f.leaf_id, r.state, (p.state = 'released')
 			 FROM forfeit f
 			 JOIN participation p ON p.participation_id = f.participation_id
 			   AND p.round_id = f.round_id AND p.attempt = f.attempt
@@ -525,7 +526,7 @@ impl Store {
 		).await?;
 		let mut out = HashMap::with_capacity(rows.len());
 		for r in &rows {
-			out.insert(array32(r.get(0), "leaf id")?, RoundState::parse(r.get(1))?);
+			out.insert(array32(r.get(0), "leaf id")?, (RoundState::parse(r.get(1))?, r.get::<_, bool>(2)));
 		}
 		Ok(out)
 	}
