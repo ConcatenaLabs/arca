@@ -62,21 +62,75 @@ pub struct PoolFlow {
 /// `collect_mtp` branch of `back` to one asset. Because `held` joins
 /// `batch_leaf` and `batch` on `b.asset = u.asset`, filtering `swept` and the
 /// batch-scoped `back` branch by `b.asset = $1` is exact.
-pub(super) fn in_flight_with(given: &str, asset_filter: bool) -> String {
-	let only = |e: &str| if given.is_empty() { String::new() } else { format!(" AND {} IN (SELECT leaf_id FROM lineage)", e) };
-	let (rl, nr, bl) = (only("rl.leaf_id"), only("nr.leaf_id"), only("bl.leaf_id"));
-	let batches = if given.is_empty() { "" } else {
-		" AND (b.round_id, b.vout) IN (SELECT bl.round_id, bl.vout FROM lineage x JOIN batch_leaf bl ON bl.leaf_id = x.leaf_id)"
-	};
+/// When `include_record` is false (used by [`Store::in_flight`] and
+/// [`super::open::Pass::Flight`]), `batch_leaf.record` is omitted from `held`
+/// so PostgreSQL avoids fetching wide leaf records when only `root` is read.
+pub(super) fn in_flight_with(given: &str, asset_filter: bool, include_record: bool) -> String {
 	let pi_asset = if asset_filter { " AND pi.asset = $1" } else { "" };
 	let b_asset = if asset_filter { " AND b.asset = $1" } else { "" };
+	let bl_record = if include_record { ", bl.record" } else { "" };
+	let lb_record = if include_record { ", lb.record" } else { "" };
+	if given.is_empty() {
+		return format!(
+			"WITH RECURSIVE given AS MATERIALIZED (
+			   SELECT pi.leaf_id, pi.asset, pi.value FROM participation_input pi
+			   JOIN participation p USING (participation_id) JOIN round r ON r.round_id = p.round_id
+			   WHERE pi.active AND p.state IN ('issued', 'released') AND r.state IN ('built', 'broadcast', 'final'){pi_asset}),
+			 up (root, asset, leaf_id, depth) AS (
+			   SELECT leaf_id, asset, leaf_id, 0 FROM given
+			   UNION
+			   SELECT u.root, u.asset, p.parent, u.depth + 1 FROM up u
+			   JOIN transfer_output o ON o.leaf_id = u.leaf_id
+			   JOIN LATERAL (SELECT ti.leaf_id AS parent FROM transfer_input ti WHERE ti.transfer_id = o.transfer_id
+			                 UNION ALL SELECT f.order_leaf FROM order_fill f WHERE f.transfer_id = o.transfer_id) p ON true
+			   WHERE u.depth < 8),
+			 swept AS MATERIALIZED (
+			   SELECT DISTINCT b.round_id, b.vout FROM batch b JOIN watcher_tx w ON w.subject = b.token JOIN nursery_tx n USING (txid)
+			   WHERE w.kind = 'sweep' AND n.state = 'final'{b_asset}),
+			 back AS MATERIALIZED (
+			   SELECT rl.leaf_id FROM reclaimed_leaf rl JOIN nursery_tx n USING (txid) WHERE n.state <> 'lost'
+			   UNION
+			   SELECT nr.leaf_id FROM node_release nr JOIN watcher_tx w ON w.kind = 'reclaim' AND w.subject = nr.node_hash
+			   JOIN nursery_tx n ON n.txid = w.txid WHERE n.state <> 'lost'
+			   UNION
+			   -- A leaf of a batch without a sweep, collected: brought down to its
+			   -- leaf and forfeited on the chain, the forfeit final.
+			   SELECT bl.leaf_id FROM batch_leaf bl JOIN batch b ON b.round_id = bl.round_id AND b.vout = bl.vout
+			   JOIN watcher_tx w ON w.kind = 'forfeit' AND w.subject = bl.leaf_id JOIN nursery_tx n ON n.txid = w.txid
+			   WHERE b.collect_mtp IS NOT NULL AND n.state = 'final'{b_asset}),
+			 -- A coin given up whose own forfeit is final on the chain: the
+			 -- collection brought it down to its leaf, through its lineage's
+			 -- reassignments when it was paid on out of round, and forfeited it.
+			 forfeited AS MATERIALIZED (
+			   SELECT g.leaf_id FROM given g JOIN watcher_tx w ON w.kind = 'forfeit' AND w.subject = g.leaf_id
+			   JOIN nursery_tx n ON n.txid = w.txid WHERE n.state = 'final'),
+			 held AS MATERIALIZED (
+			   SELECT u.root, bl.leaf_id, bl.round_id, bl.vout{bl_record} FROM up u
+			   JOIN batch_leaf bl ON bl.leaf_id = u.leaf_id JOIN batch b ON b.round_id = bl.round_id AND b.vout = bl.vout
+			   JOIN round r ON r.round_id = b.round_id
+			   WHERE b.asset = u.asset AND r.state IN ('broadcast', 'final')
+			     AND NOT EXISTS (SELECT 1 FROM swept s WHERE s.round_id = bl.round_id AND s.vout = bl.vout)
+			     AND NOT EXISTS (SELECT 1 FROM back k WHERE k.leaf_id = bl.leaf_id)
+			     AND NOT EXISTS (SELECT 1 FROM forfeited f WHERE f.leaf_id = u.root))"
+		);
+	}
+	// Logged steady-state path (`given` narrows to `pass_open`):
+	// 1) Exclude already-forfeited roots before walking transfer lineage.
+	// 2) Resolve `lineage` -> `(batch_leaf, batch, round)` once via LATERAL
+	//    index probes into `lineage_bl` so PostgreSQL does not mis-estimate
+	//    the recursive `up` CTE and fall back to scanning all of `batch_leaf`
+	//    and `batch`, and so `swept`/`back`/`held` share one lookup pass.
 	format!(
 		"WITH RECURSIVE given AS MATERIALIZED (
 		   SELECT pi.leaf_id, pi.asset, pi.value FROM participation_input pi
 		   JOIN participation p USING (participation_id) JOIN round r ON r.round_id = p.round_id
 		   WHERE pi.active AND p.state IN ('issued', 'released') AND r.state IN ('built', 'broadcast', 'final'){given}{pi_asset}),
+		 forfeited AS MATERIALIZED (
+		   SELECT g.leaf_id FROM given g JOIN watcher_tx w ON w.kind = 'forfeit' AND w.subject = g.leaf_id
+		   JOIN nursery_tx n ON n.txid = w.txid WHERE n.state = 'final'),
 		 up (root, asset, leaf_id, depth) AS (
-		   SELECT leaf_id, asset, leaf_id, 0 FROM given
+		   SELECT g.leaf_id, g.asset, g.leaf_id, 0 FROM given g
+		   WHERE NOT EXISTS (SELECT 1 FROM forfeited f WHERE f.leaf_id = g.leaf_id)
 		   UNION
 		   SELECT u.root, u.asset, p.parent, u.depth + 1 FROM up u
 		   JOIN transfer_output o ON o.leaf_id = u.leaf_id
@@ -84,34 +138,41 @@ pub(super) fn in_flight_with(given: &str, asset_filter: bool) -> String {
 		                 UNION ALL SELECT f.order_leaf FROM order_fill f WHERE f.transfer_id = o.transfer_id) p ON true
 		   WHERE u.depth < 8),
 		 lineage AS MATERIALIZED (SELECT DISTINCT leaf_id FROM up),
+		 lineage_bl AS MATERIALIZED (
+		   SELECT bl.leaf_id, bl.round_id, bl.vout{bl_record}, b.asset, b.token, b.collect_mtp
+		   FROM lineage x
+		   JOIN LATERAL (SELECT bl.leaf_id, bl.round_id, bl.vout{bl_record} FROM batch_leaf bl WHERE bl.leaf_id = x.leaf_id) bl ON true
+		   JOIN LATERAL (SELECT b.asset, b.token, b.collect_mtp FROM batch b WHERE b.round_id = bl.round_id AND b.vout = bl.vout) b ON true
+		   JOIN round r ON r.round_id = bl.round_id
+		   WHERE r.state IN ('broadcast', 'final'){b_asset}),
 		 swept AS MATERIALIZED (
-		   SELECT DISTINCT b.round_id, b.vout FROM batch b JOIN watcher_tx w ON w.subject = b.token JOIN nursery_tx n USING (txid)
-		   WHERE w.kind = 'sweep' AND n.state = 'final'{b_asset}{batches}),
+		   SELECT lb.round_id, lb.vout
+		   FROM (SELECT DISTINCT round_id, vout, token FROM lineage_bl) lb
+		   WHERE EXISTS (SELECT 1 FROM watcher_tx w JOIN nursery_tx n USING (txid)
+		                 WHERE w.kind = 'sweep' AND w.subject = lb.token AND n.state = 'final')),
 		 back AS MATERIALIZED (
-		   SELECT rl.leaf_id FROM reclaimed_leaf rl JOIN nursery_tx n USING (txid) WHERE n.state <> 'lost'{rl}
+		   SELECT rl.leaf_id FROM lineage_bl lb
+		   JOIN reclaimed_leaf rl ON rl.leaf_id = lb.leaf_id
+		   JOIN nursery_tx n ON n.txid = rl.txid WHERE n.state <> 'lost'
 		   UNION
-		   SELECT nr.leaf_id FROM node_release nr JOIN watcher_tx w ON w.kind = 'reclaim' AND w.subject = nr.node_hash
-		   JOIN nursery_tx n ON n.txid = w.txid WHERE n.state <> 'lost'{nr}
+		   SELECT nr.leaf_id FROM lineage_bl lb
+		   JOIN node_release nr ON nr.leaf_id = lb.leaf_id
+		   JOIN watcher_tx w ON w.kind = 'reclaim' AND w.subject = nr.node_hash
+		   JOIN nursery_tx n ON n.txid = w.txid WHERE n.state <> 'lost'
 		   UNION
-		   -- A leaf of a batch without a sweep, collected: brought down to its
-		   -- leaf and forfeited on the chain, the forfeit final.
-		   SELECT bl.leaf_id FROM batch_leaf bl JOIN batch b ON b.round_id = bl.round_id AND b.vout = bl.vout
-		   JOIN watcher_tx w ON w.kind = 'forfeit' AND w.subject = bl.leaf_id JOIN nursery_tx n ON n.txid = w.txid
-		   WHERE b.collect_mtp IS NOT NULL AND n.state = 'final'{b_asset}{bl}),
-		 -- A coin given up whose own forfeit is final on the chain: the
-		 -- collection brought it down to its leaf, through its lineage's
-		 -- reassignments when it was paid on out of round, and forfeited it.
-		 forfeited AS MATERIALIZED (
-		   SELECT g.leaf_id FROM given g JOIN watcher_tx w ON w.kind = 'forfeit' AND w.subject = g.leaf_id
-		   JOIN nursery_tx n ON n.txid = w.txid WHERE n.state = 'final'),
+		   SELECT lb.leaf_id FROM lineage_bl lb
+		   JOIN watcher_tx w ON w.kind = 'forfeit' AND w.subject = lb.leaf_id
+		   JOIN nursery_tx n ON n.txid = w.txid
+		   WHERE lb.collect_mtp IS NOT NULL AND n.state = 'final'),
+		 live_bl AS MATERIALIZED (
+		   SELECT lb.leaf_id, lb.round_id, lb.vout{lb_record}, lb.asset
+		   FROM lineage_bl lb
+		   WHERE NOT EXISTS (SELECT 1 FROM swept s WHERE s.round_id = lb.round_id AND s.vout = lb.vout)
+		     AND NOT EXISTS (SELECT 1 FROM back k WHERE k.leaf_id = lb.leaf_id)),
 		 held AS MATERIALIZED (
-		   SELECT u.root, bl.leaf_id, bl.round_id, bl.vout, bl.record FROM up u
-		   JOIN batch_leaf bl ON bl.leaf_id = u.leaf_id JOIN batch b ON b.round_id = bl.round_id AND b.vout = bl.vout
-		   JOIN round r ON r.round_id = b.round_id
-		   WHERE b.asset = u.asset AND r.state IN ('broadcast', 'final')
-		     AND NOT EXISTS (SELECT 1 FROM swept s WHERE s.round_id = bl.round_id AND s.vout = bl.vout)
-		     AND NOT EXISTS (SELECT 1 FROM back k WHERE k.leaf_id = bl.leaf_id)
-		     AND NOT EXISTS (SELECT 1 FROM forfeited f WHERE f.leaf_id = u.root))"
+		   SELECT u.root, lb.leaf_id, lb.round_id, lb.vout{lb_record}
+		   FROM up u
+		   JOIN live_bl lb ON lb.leaf_id = u.leaf_id AND lb.asset = u.asset)"
 	)
 }
 
@@ -294,7 +355,7 @@ impl Store {
 	pub async fn in_flight(&self) -> Result<BTreeMap<[u8; 32], u64>, StoreError> {
 		self.open_ready(super::open::Pass::Flight).await?;
 		let conn = self.conn().await?;
-		let rows = conn.query(&format!("{} {}", in_flight_with(super::open::FLIGHT_LOGGED, false), IN_FLIGHT), &[]).await?;
+		let rows = conn.query(&format!("{} {}", in_flight_with(super::open::FLIGHT_LOGGED, false, false), IN_FLIGHT), &[]).await?;
 		rows.iter().map(|r| Ok((array32(r.get(0), "asset")?, r.get::<_, i64>(1).max(0) as u64))).collect()
 	}
 
@@ -307,7 +368,7 @@ impl Store {
 	pub async fn in_flight_slots(&self) -> Result<Vec<InFlightSlot>, StoreError> {
 		self.open_ready(super::open::Pass::Flight).await?;
 		let conn = self.conn().await?;
-		let rows = conn.query(&format!("{} {}", in_flight_with(super::open::FLIGHT_LOGGED, false), IN_FLIGHT_SLOTS), &[]).await?;
+		let rows = conn.query(&format!("{} {}", in_flight_with(super::open::FLIGHT_LOGGED, false, true), IN_FLIGHT_SLOTS), &[]).await?;
 		rows.iter().map(in_flight_slot_from_row).collect()
 	}
 
@@ -318,7 +379,7 @@ impl Store {
 	pub async fn in_flight_slots_of(&self, asset: &[u8; 32]) -> Result<Vec<InFlightSlot>, StoreError> {
 		self.open_ready(super::open::Pass::Flight).await?;
 		let conn = self.conn().await?;
-		let rows = conn.query(&format!("{} {}", in_flight_with(super::open::FLIGHT_LOGGED, true), IN_FLIGHT_SLOTS), &[&&asset[..]]).await?;
+		let rows = conn.query(&format!("{} {}", in_flight_with(super::open::FLIGHT_LOGGED, true, true), IN_FLIGHT_SLOTS), &[&&asset[..]]).await?;
 		rows.iter().map(in_flight_slot_from_row).collect()
 	}
 }
@@ -330,27 +391,35 @@ mod tests {
 
 	#[test]
 	fn in_flight_with_asset_filter_scopes_given_swept_and_collected() {
-		for given in ["", FLIGHT_LOGGED] {
-			let all = in_flight_with(given, false);
-			assert!(!all.contains("$1"));
+		for include_record in [false, true] {
+			let all_whole = in_flight_with("", false, include_record);
+			assert!(!all_whole.contains("$1"));
+			let filtered_whole = in_flight_with("", true, include_record);
+			assert_eq!(filtered_whole.matches("AND pi.asset = $1").count(), 1);
+			assert_eq!(filtered_whole.matches("AND b.asset = $1").count(), 2);
 
-			let filtered = in_flight_with(given, true);
-			assert_eq!(filtered.matches("AND pi.asset = $1").count(), 1);
-			assert_eq!(filtered.matches("AND b.asset = $1").count(), 2);
+			let all_logged = in_flight_with(FLIGHT_LOGGED, false, include_record);
+			assert!(!all_logged.contains("$1"));
+			let filtered_logged = in_flight_with(FLIGHT_LOGGED, true, include_record);
+			assert_eq!(filtered_logged.matches("AND pi.asset = $1").count(), 1);
+			assert_eq!(filtered_logged.matches("AND b.asset = $1").count(), 1);
+			assert_eq!(all_logged.contains("bl.record"), include_record);
+			assert_eq!(all_whole.contains("bl.record"), include_record);
 		}
 	}
 
 	#[test]
 	fn in_flight_with_logged_coins_limits_given_and_what_came_back() {
-		let whole = in_flight_with("", false);
+		let whole = in_flight_with("", false, false);
 		assert!(!whole.contains("pass_open"));
-		assert!(!whole.contains("IN (SELECT leaf_id FROM lineage)"));
+		assert!(!whole.contains("lineage_bl"));
 
 		for asset_filter in [false, true] {
-			let logged = in_flight_with(FLIGHT_LOGGED, asset_filter);
+			let logged = in_flight_with(FLIGHT_LOGGED, asset_filter, true);
 			assert_eq!(logged.matches(FLIGHT_LOGGED).count(), 1);
-			assert_eq!(logged.matches("IN (SELECT leaf_id FROM lineage)").count(), 3);
-			assert_eq!(logged.matches("FROM lineage x JOIN batch_leaf bl").count(), 1);
+			assert!(logged.contains("lineage_bl AS MATERIALIZED"));
+			assert!(logged.contains("live_bl AS MATERIALIZED"));
+			assert!(logged.contains("JOIN LATERAL (SELECT bl.leaf_id"));
 		}
 	}
 }
