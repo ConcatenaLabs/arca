@@ -34,7 +34,7 @@ impl RoundState {
 		}
 	}
 
-	fn parse(s: &str) -> Result<RoundState, StoreError> {
+	pub(super) fn parse(s: &str) -> Result<RoundState, StoreError> {
 		Ok(match s {
 			"built" => RoundState::Built,
 			"broadcast" => RoundState::Broadcast,

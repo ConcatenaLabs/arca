@@ -1,9 +1,12 @@
 //! What the watcher reads and writes: the outputs above every leaf of a
 //! batch and their sightings, and the transactions the watcher publishes.
 
+use std::collections::{HashMap, HashSet};
+
 use super::coins::ScriptKind;
 use super::nursery::NurseryState;
 use super::participations::{ForfeitRow, NewForfeit};
+use super::rounds::RoundState;
 use super::{array32, Store, StoreError};
 
 /// What an output above a leaf is.
@@ -118,7 +121,7 @@ impl Store {
 		let rows = conn.query(
 			"SELECT t.script_pubkey, t.kind, t.level, t.idx, t.value, s.txid, s.vout
 			 FROM tree_script t JOIN tree_sighting s ON s.script_pubkey = t.script_pubkey
-			 WHERE t.round_id = $1 AND t.batch_vout = $2 ORDER BY t.level DESC, t.idx, s.seen_at",
+			 WHERE t.round_id = $1 AND t.batch_vout = $2 ORDER BY t.level DESC, t.idx, s.seen_at, s.txid, s.vout",
 			&[&round_id, &(batch_vout as i32)],
 		).await?;
 		rows.iter().map(|r| Ok(TreeOutput {
@@ -130,6 +133,51 @@ impl Store {
 			txid: array32(r.get(5), "txid")?,
 			vout: r.get::<_, i32>(6) as u32,
 		})).collect()
+	}
+
+	/// Batched form of [`Self::tree_sightings`] for many `(round_id, batch_vout)`
+	/// batches in a single query, preserving the same per-batch order.
+	pub async fn tree_sightings_batch(&self, keys: &[(i64, u32)]) -> Result<HashMap<(i64, u32), Vec<TreeOutput>>, StoreError> {
+		if keys.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let mut seen = HashSet::with_capacity(keys.len());
+		let mut round_ids: Vec<i64> = Vec::with_capacity(keys.len());
+		let mut vouts: Vec<i32> = Vec::with_capacity(keys.len());
+		for &(round_id, batch_vout) in keys {
+			if let Ok(v) = i32::try_from(batch_vout) {
+				if seen.insert((round_id, batch_vout)) {
+					round_ids.push(round_id);
+					vouts.push(v);
+				}
+			}
+		}
+		if round_ids.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT t.round_id, t.batch_vout, t.script_pubkey, t.kind, t.level, t.idx, t.value, s.txid, s.vout
+			 FROM UNNEST($1::bigint[], $2::int4[]) AS q(round_id, batch_vout)
+			 JOIN tree_script t ON t.round_id = q.round_id AND t.batch_vout = q.batch_vout
+			 JOIN tree_sighting s ON s.script_pubkey = t.script_pubkey
+			 ORDER BY t.round_id, t.batch_vout, t.level DESC, t.idx, s.seen_at, s.txid, s.vout",
+			&[&round_ids, &vouts],
+		).await?;
+		let mut out: HashMap<(i64, u32), Vec<TreeOutput>> = HashMap::new();
+		for r in &rows {
+			let key = (r.get::<_, i64>(0), r.get::<_, i32>(1) as u32);
+			out.entry(key).or_default().push(TreeOutput {
+				script_pubkey: r.get(2),
+				kind: TreeScriptKind::parse(r.get(3))?,
+				level: r.get(4),
+				idx: r.get::<_, i32>(5) as u32,
+				value: r.get::<_, i64>(6) as u64,
+				txid: array32(r.get(7), "txid")?,
+				vout: r.get::<_, i32>(8) as u32,
+			});
+		}
+		Ok(out)
 	}
 
 	/// Takes a transaction of the watcher's into the nursery (kind
@@ -430,7 +478,7 @@ impl Store {
 		let rows = conn.query(
 			"SELECT leaf_id, owner_sig, operator_sig, refund_delay_units, margin, unlock_hash, connector_asset, round_id,
 			        participation_id, attempt
-			 FROM forfeit WHERE leaf_id = $1 AND operator_sig IS NOT NULL ORDER BY created_at",
+			 FROM forfeit WHERE leaf_id = $1 AND operator_sig IS NOT NULL ORDER BY created_at, round_id",
 			&[&&leaf_id[..]],
 		).await?;
 		rows.iter().map(|r| {
@@ -451,6 +499,58 @@ impl Store {
 				attempt: r.get::<_, i32>(9) as u32,
 			})
 		}).collect()
+	}
+
+	/// For each leaf in `leaf_ids`, the state of the round of its latest whole
+	/// non-lost forfeit whose participation is still at that `(round_id, attempt)`
+	/// (matching `Watcher::live_forfeit` + `Watcher::given_up_final` in a single
+	/// query).
+	pub async fn live_forfeit_round_states(&self, leaf_ids: &[[u8; 32]]) -> Result<HashMap<[u8; 32], RoundState>, StoreError> {
+		if leaf_ids.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let list: Vec<&[u8]> = leaf_ids.iter().map(|id| &id[..]).collect();
+		let rows = conn.query(
+			"SELECT DISTINCT ON (f.leaf_id) f.leaf_id, r.state
+			 FROM forfeit f
+			 JOIN participation p ON p.participation_id = f.participation_id
+			   AND p.round_id = f.round_id AND p.attempt = f.attempt
+			 JOIN round r ON r.round_id = f.round_id
+			 WHERE f.leaf_id = ANY($1::bytea[])
+			   AND f.operator_sig IS NOT NULL
+			   AND r.state <> 'lost'
+			 ORDER BY f.leaf_id, f.created_at DESC, f.round_id DESC",
+			&[&list],
+		).await?;
+		let mut out = HashMap::with_capacity(rows.len());
+		for r in &rows {
+			out.insert(array32(r.get(0), "leaf id")?, RoundState::parse(r.get(1))?);
+		}
+		Ok(out)
+	}
+
+	/// For each script in `scripts` that currently has at least one row in
+	/// `script_sighting`, returns whether at least one sighting was confirmed
+	/// in a block (`seen_in = 'block'`). Scripts absent from the map have zero
+	/// sightings.
+	pub async fn script_sighting_presence_batch(&self, scripts: &[Vec<u8>]) -> Result<HashMap<Vec<u8>, bool>, StoreError> {
+		if scripts.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT script_pubkey, COALESCE(bool_or(seen_in = 'block'), false)
+			 FROM script_sighting
+			 WHERE script_pubkey = ANY($1::bytea[])
+			 GROUP BY script_pubkey",
+			&[&scripts],
+		).await?;
+		let mut out = HashMap::with_capacity(rows.len());
+		for r in &rows {
+			out.insert(r.get(0), r.get(1));
+		}
+		Ok(out)
 	}
 
 	/// The preimage participation `id` had at `attempt`: its current one, or

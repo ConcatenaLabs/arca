@@ -510,6 +510,19 @@ struct CheckpointSweepEntry {
 	cached_at: Instant,
 }
 
+/// Chunk-scoped prefetched store state for [`Watcher::collections`],
+/// invalidated automatically if `disconnect_gen` advances mid-chunk.
+struct CollectionPrefetch<'a> {
+	gen_before: u64,
+	tree_sightings: &'a HashMap<(i64, u32), Vec<crate::store::TreeOutput>>,
+	queried_leaves: &'a HashSet<[u8; 32]>,
+	leaves: &'a HashMap<[u8; 32], crate::store::LeafRow>,
+	queried_spent: &'a HashSet<[u8; 32]>,
+	forfeit_states: &'a HashMap<[u8; 32], RoundState>,
+	queried_scripts: &'a HashSet<Vec<u8>>,
+	script_sightings: &'a HashMap<Vec<u8>, bool>,
+}
+
 #[derive(Default)]
 struct CheckpointSweeps {
 	gen: u64,
@@ -4144,10 +4157,102 @@ impl Watcher {
 					.collect()
 			};
 			let (fetched_nodes, releases_by_node) = self.prefetch_tree_releases(&tree_keys).await?;
+			// Capture disconnect_gen BEFORE reading tree sightings and
+			// batch-checking confirmed-spent candidate outpoints so any
+			// rollback invalidates both snapshots and falls back to live
+			// scalar checks. Only outputs proven confirmed on the active
+			// chain (`confirmed_txs`) and absent from the confirmed UTXO
+			// set (`unspent_batch(..., false)`) enter `confirmed_spent`, so
+			// neither unconfirmed outputs nor mempool evictions can produce
+			// a false-negative skip.
+			let gen_before = self.finality.disconnect_gen();
+			let sightings_by_batch = self.store.tree_sightings_batch(&tree_keys).await?;
+			let mut candidate_ops: Vec<OutPoint> = Vec::new();
+			let mut seen_ops: HashSet<([u8; 32], u32)> = HashSet::new();
+			let mut candidate_txids: Vec<Txid> = Vec::new();
+			let mut seen_txids: HashSet<[u8; 32]> = HashSet::new();
+			for &(round, b) in chunk {
+				if b.kind != arca_covenant::BatchKind::Tree {
+					continue;
+				}
+				let root_raw = (round.txid, b.vout);
+				if seen_ops.insert(root_raw) {
+					let txid = txid_of(&round.txid);
+					candidate_ops.push(OutPoint::new(txid, b.vout));
+					if seen_txids.insert(round.txid) {
+						candidate_txids.push(txid);
+					}
+				}
+				if let Some(seen) = sightings_by_batch.get(&(round.round_id, b.vout)) {
+					for s in seen {
+						if s.kind == TreeScriptKind::Node {
+							let raw = (s.txid, s.vout);
+							if seen_ops.insert(raw) {
+								let txid = txid_of(&s.txid);
+								candidate_ops.push(OutPoint::new(txid, s.vout));
+								if seen_txids.insert(s.txid) {
+									candidate_txids.push(txid);
+								}
+							}
+						}
+					}
+				}
+			}
+			let mut confirmed_txids: HashSet<[u8; 32]> = HashSet::new();
+			for tx_chunk in candidate_txids.chunks(SIGHTING_BATCH) {
+				let batch_txids = tx_chunk.to_vec();
+				match self.finality.call(move |c| c.confirmed_txs(&batch_txids)).await {
+					Ok(v) if v.len() == tx_chunk.len() => {
+						for (txid, confirmed) in tx_chunk.iter().zip(v) {
+							if confirmed {
+								confirmed_txids.insert(txid.to_byte_array());
+							}
+						}
+					},
+					Ok(v) => {
+						log::warn!(
+							"watcher: reclaim confirmed_txs returned {} entries for {} txids; falling back to per-item checks",
+							v.len(), tx_chunk.len(),
+						);
+					},
+					Err(e) => {
+						log::warn!("watcher: reclaim confirmed_txs failed ({}); falling back to per-item checks", e);
+					},
+				}
+			}
+			let confirmed_ops: Vec<OutPoint> = candidate_ops.into_iter()
+				.filter(|op| confirmed_txids.contains(&op.txid.to_byte_array()))
+				.collect();
+			let mut confirmed_spent: HashSet<([u8; 32], u32)> = HashSet::new();
+			for op_chunk in confirmed_ops.chunks(SIGHTING_BATCH) {
+				let batch_ops = op_chunk.to_vec();
+				match self.finality.call(move |c| c.unspent_batch(&batch_ops, false)).await {
+					Ok(v) if v.len() == op_chunk.len() => {
+						for (op, status) in op_chunk.iter().zip(v) {
+							if status.is_none() {
+								confirmed_spent.insert((op.txid.to_byte_array(), op.vout));
+							}
+						}
+					},
+					Ok(v) => {
+						log::warn!(
+							"watcher: reclaim unspent_batch returned {} entries for {} outpoints; falling back to per-item checks",
+							v.len(), op_chunk.len(),
+						);
+					},
+					Err(e) => {
+						log::warn!("watcher: reclaim unspent_batch failed ({}); falling back to per-item checks", e);
+					},
+				}
+			}
 			for (round, b) in chunk {
 				let what = format!("the reclaim of the batch at output {} of round {}", b.vout, round.round_id);
 				let prefetched = leaves_by_batch.get(&(round.round_id, b.vout)).map(Vec::as_slice);
-				if self.acted(what, self.reclaim_batch(round, b, now, prefetched, &fetched_nodes, &releases_by_node)).await? {
+				let prefetched_seen = sightings_by_batch.get(&(round.round_id, b.vout)).map(Vec::as_slice).unwrap_or(&[]);
+				if self.acted(what, self.reclaim_batch(
+					round, b, now, prefetched, &fetched_nodes, &releases_by_node,
+					prefetched_seen, gen_before, &confirmed_spent,
+				)).await? {
 					active.insert((round.round_id, b.vout));
 				}
 			}
@@ -4163,6 +4268,9 @@ impl Watcher {
 		prefetched_leaves: Option<&[crate::store::BatchLeafRow]>,
 		fetched_nodes: &HashSet<[u8; 32]>,
 		releases_by_node: &HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>,
+		prefetched_seen: &[crate::store::TreeOutput],
+		gen_before: u64,
+		confirmed_spent: &HashSet<([u8; 32], u32)>,
 	) -> Result<Step, WatcherError> {
 		if b.kind == arca_covenant::BatchKind::Accumulator {
 			return self.release_slots(round, b).await;
@@ -4182,7 +4290,13 @@ impl Watcher {
 			return Ok(Step::Done);
 		}
 		let leaf_ids: Vec<[u8; 32]> = leaves.iter().map(|l| l.leaf_id).collect();
-		let seen = self.store.tree_sightings(round.round_id, b.vout).await?;
+		let fresh_seen;
+		let seen = if self.finality.disconnect_gen() == gen_before {
+			prefetched_seen
+		} else {
+			fresh_seen = self.store.tree_sightings(round.round_id, b.vout).await?;
+			fresh_seen.as_slice()
+		};
 		let depth = tree.levels().len();
 		// A batch without a sweep never expires: its token is no output. Only
 		// read the token when an upper node is actually eligible for early unroll.
@@ -4207,6 +4321,17 @@ impl Watcher {
 					candidates.push(OutPoint::new(txid_of(&round.txid), b.vout));
 				}
 				for op in candidates {
+					let raw = (op.txid.to_byte_array(), op.vout);
+					// Skip only outputs proven confirmed-created and
+					// confirmed-spent under unchanged `disconnect_gen`; any
+					// unconfirmed, mempool-spent, or uncached candidate
+					// re-verifies both `spending` and `unspent` live right
+					// before building a reclaim or unroll transaction.
+					if self.finality.disconnect_gen() == gen_before
+						&& confirmed_spent.contains(&raw)
+					{
+						continue;
+					}
 					if self.spending(&op).await? || self.unspent(op).await?.is_none() {
 						continue;
 					}
@@ -4445,11 +4570,47 @@ impl Watcher {
 				.map(|(b, l)| ((b.round_id, b.vout), l))
 				.collect();
 			let (fetched_nodes, releases_by_node) = self.prefetch_tree_releases(&tree_keys).await?;
+			let gen_before = self.finality.disconnect_gen();
+			let sightings_by_batch = self.store.tree_sightings_batch(&tree_keys).await?;
+			let mut queried_leaves: HashSet<[u8; 32]> = HashSet::new();
+			let mut all_leaf_ids: Vec<[u8; 32]> = Vec::new();
+			for bls in leaves_by_batch.values() {
+				for bl in bls {
+					if queried_leaves.insert(bl.leaf_id) {
+						all_leaf_ids.push(bl.leaf_id);
+					}
+				}
+			}
+			let leaves_map = self.store.leaves_by_ids(&all_leaf_ids).await?;
+			let mut queried_spent: HashSet<[u8; 32]> = HashSet::new();
+			let mut spent_ids: Vec<[u8; 32]> = Vec::new();
+			let mut queried_scripts: HashSet<Vec<u8>> = HashSet::new();
+			let mut scripts: Vec<Vec<u8>> = Vec::new();
+			for row in leaves_map.values() {
+				if row.state == LeafState::Spent && queried_spent.insert(row.leaf_id) {
+					spent_ids.push(row.leaf_id);
+				}
+				if matches!(row.state, LeafState::Live | LeafState::Spent) && queried_scripts.insert(row.script_pubkey.clone()) {
+					scripts.push(row.script_pubkey.clone());
+				}
+			}
+			let forfeit_states = self.store.live_forfeit_round_states(&spent_ids).await?;
+			let script_sightings = self.store.script_sighting_presence_batch(&scripts).await?;
+			let prefetch = CollectionPrefetch {
+				gen_before,
+				tree_sightings: &sightings_by_batch,
+				queried_leaves: &queried_leaves,
+				leaves: &leaves_map,
+				queried_spent: &queried_spent,
+				forfeit_states: &forfeit_states,
+				queried_scripts: &queried_scripts,
+				script_sightings: &script_sightings,
+			};
 			for &(round, b, owed_only) in chunk {
 				let what = format!("the collection of the batch at output {} of round {}", b.vout, round.round_id);
 				let prefetched = leaves_by_batch.get(&(round.round_id, b.vout)).map(Vec::as_slice);
 				if Box::pin(self.acted(what, Box::pin(self.collect_batch(
-					round, b, owed_only, now, prefetched, &fetched_nodes, &releases_by_node,
+					round, b, owed_only, now, prefetched, &fetched_nodes, &releases_by_node, &prefetch,
 				)))).await? {
 					active.insert((round.round_id, b.vout));
 				}
@@ -4509,6 +4670,7 @@ impl Watcher {
 		prefetched_leaves: Option<&[crate::store::BatchLeafRow]>,
 		fetched_nodes: &HashSet<[u8; 32]>,
 		releases_by_node: &HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>,
+		prefetch: &CollectionPrefetch<'_>,
 	) -> Result<Step, WatcherError>
 	{
 		let Some(leaves) = prefetched_leaves else { return Ok(Step::Done) };
@@ -4530,8 +4692,19 @@ impl Watcher {
 					// A lowest node already unrolled (an entry under it seen, by a
 					// holder's exit or an earlier collection) can no longer be
 					// reclaimed: its coins are collected as any others, or none
-					// of them would ever come back.
-					let seen = self.store.tree_sightings(round.round_id, b.vout).await?;
+					// of them would ever come back. Re-check live if the prefetched
+					// sightings contain any Entry (in case a mempool-only entry was
+					// evicted since chunk start) or if `disconnect_gen` advanced.
+					let fresh_seen;
+					let pref = prefetch.tree_sightings.get(&(round.round_id, b.vout)).map(Vec::as_slice).unwrap_or(&[]);
+					let seen = if self.finality.disconnect_gen() == prefetch.gen_before
+						&& !pref.iter().any(|s| s.kind == TreeScriptKind::Entry)
+					{
+						pref
+					} else {
+						fresh_seen = self.store.tree_sightings(round.round_id, b.vout).await?;
+						fresh_seen.as_slice()
+					};
 					let unrolled = |n: &arca_covenant::tree::TreeNode| seen.iter()
 						.any(|s| s.kind == TreeScriptKind::Entry && n.leaves.contains(&(s.idx as usize)));
 					tree.levels()[0].iter()
@@ -4583,33 +4756,104 @@ impl Watcher {
 			if !visited.insert(leaf) {
 				continue;
 			}
-			let Some(row) = self.store.leaf(&leaf).await? else { continue };
-			let forfeited = match row.state {
+			let snap_valid = self.finality.disconnect_gen() == prefetch.gen_before;
+			let mut used_prefetch = false;
+			let owned_row;
+			let row = if snap_valid && prefetch.queried_leaves.contains(&leaf) {
+				used_prefetch = true;
+				match prefetch.leaves.get(&leaf) {
+					Some(r) => r,
+					None => continue,
+				}
+			} else {
+				match self.store.leaf(&leaf).await? {
+					Some(r) => {
+						owned_row = r;
+						&owned_row
+					},
+					None => continue,
+				}
+			};
+			let mut forfeited = match row.state {
 				// A claim leaf nobody took up: its lapse, or its return, pays
 				// the payer.
 				LeafState::Live if claims.contains(&leaf) => continue,
 				LeafState::Live if early => continue,
 				LeafState::Live => false,
-				LeafState::Spent if early && self.live_forfeit(&leaf).await?.is_some() => {
-					if !self.given_up_final(&leaf).await? {
-						continue;
-					}
-					true
-				},
-				LeafState::Spent if self.live_forfeit(&leaf).await?.is_some() => true,
 				LeafState::Spent => {
-					let outs = self.store.transfer_outputs_of(&leaf).await?;
-					if early && !(self.all_given_up(&outs).await?
-						&& self.store.transfer_inputs_beside(&leaf).await?.iter().all(|i| here.contains(i)))
-					{
-						continue;
+					let forfeit_state = if snap_valid && prefetch.queried_spent.contains(&leaf) {
+						used_prefetch = true;
+						prefetch.forfeit_states.get(&leaf).copied()
+					} else {
+						self.live_forfeit_round_state(&leaf).await?
+					};
+					match (early, forfeit_state) {
+						(true, Some(RoundState::Final)) => true,
+						(true, Some(_)) => continue,
+						(false, Some(_)) => true,
+						(_, None) => {
+							let outs = self.store.transfer_outputs_of(&leaf).await?;
+							if early && !(self.all_given_up(&outs).await?
+								&& self.store.transfer_inputs_beside(&leaf).await?.iter().all(|i| here.contains(i)))
+							{
+								continue;
+							}
+							stack.extend(outs);
+							continue;
+						},
 					}
-					stack.extend(outs);
-					continue;
 				},
 				_ => continue,
 			};
-			if !self.store.sightings_of(&row.script_pubkey).await?.is_empty() {
+			let sighted = if snap_valid && prefetch.queried_scripts.contains(&row.script_pubkey) {
+				match prefetch.script_sightings.get(&row.script_pubkey) {
+					Some(&true) => true,
+					None => {
+						used_prefetch = true;
+						false
+					},
+					// Mempool-only sighting at chunk start: re-check live in
+					// case mempool pruning dropped it concurrently.
+					Some(&false) => !self.store.sightings_of(&row.script_pubkey).await?.is_empty(),
+				}
+			} else {
+				!self.store.sightings_of(&row.script_pubkey).await?.is_empty()
+			};
+			if sighted {
+				continue;
+			}
+			// Prefetch is strictly a negative fast-path filter: before actually
+			// bringing any coin on-chain, re-verify its live leaf state, forfeit
+			// round state, and sightings so concurrent non-disconnect mutations
+			// (round unfinalization/loss, new sightings, transfers) never act on
+			// stale chunk state.
+			if used_prefetch {
+				let Some(live_row) = self.store.leaf(&leaf).await? else { continue };
+				forfeited = match live_row.state {
+					LeafState::Live if claims.contains(&leaf) => continue,
+					LeafState::Live if early => continue,
+					LeafState::Live => false,
+					LeafState::Spent => match (early, self.live_forfeit_round_state(&leaf).await?) {
+						(true, Some(RoundState::Final)) => true,
+						(true, Some(_)) => continue,
+						(false, Some(_)) => true,
+						(_, None) => {
+							let outs = self.store.transfer_outputs_of(&leaf).await?;
+							if early && !(self.all_given_up(&outs).await?
+								&& self.store.transfer_inputs_beside(&leaf).await?.iter().all(|i| here.contains(i)))
+							{
+								continue;
+							}
+							stack.extend(outs);
+							continue;
+						},
+					},
+					_ => continue,
+				};
+				if !self.store.sightings_of(&live_row.script_pubkey).await?.is_empty() {
+					continue;
+				}
+			} else if early && forfeited && !self.given_up_final(&leaf).await? {
 				continue;
 			}
 			let r = async {
@@ -4651,24 +4895,27 @@ impl Watcher {
 	/// Whether every coin of `ids` was given up in a round that is final,
 	/// its forfeit stored: none is live or paid on again.
 	async fn all_given_up(&self, ids: &[[u8; 32]]) -> Result<bool, WatcherError> {
-		for id in ids {
-			let given = match self.store.leaf(id).await? {
-				Some(row) if row.state == LeafState::Spent => self.given_up_final(id).await?,
-				_ => false,
-			};
-			if !given {
-				return Ok(false);
-			}
+		if ids.is_empty() {
+			return Ok(false);
 		}
-		Ok(!ids.is_empty())
+		let leaves = self.store.leaves_by_ids(ids).await?;
+		if ids.iter().any(|id| !leaves.get(id).is_some_and(|row| row.state == LeafState::Spent)) {
+			return Ok(false);
+		}
+		let states = self.store.live_forfeit_round_states(ids).await?;
+		Ok(ids.iter().all(|id| states.get(id) == Some(&RoundState::Final)))
+	}
+
+	/// The state of the round of `leaf`'s latest live forfeit, if any.
+	async fn live_forfeit_round_state(&self, leaf: &[u8; 32]) -> Result<Option<RoundState>, WatcherError> {
+		Ok(self.store.live_forfeit_round_states(&[*leaf]).await?.get(leaf).copied())
 	}
 
 	/// Whether the coin `leaf` was given up in a round that is final, its
 	/// forfeit stored: an early collection brings nothing down for a forfeit
 	/// whose round could still be lost.
 	async fn given_up_final(&self, leaf: &[u8; 32]) -> Result<bool, WatcherError> {
-		let Some(f) = self.live_forfeit(leaf).await? else { return Ok(false) };
-		Ok(self.store.round(f.round_id).await?.is_some_and(|r| r.state == RoundState::Final))
+		Ok(self.live_forfeit_round_state(leaf).await? == Some(RoundState::Final))
 	}
 
 	/// Whether the outcome of the `htlc-1` coin `leaf` under `terms` is the

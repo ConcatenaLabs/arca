@@ -368,6 +368,22 @@ impl Store {
 		leaf_on(&**conn, leaf_id).await
 	}
 
+	/// The coins with leaf ids in `ids`, keyed by `leaf_id`, in a single query.
+	pub async fn leaves_by_ids(&self, ids: &[[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], LeafRow>, StoreError> {
+		if ids.is_empty() {
+			return Ok(std::collections::HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let list: Vec<&[u8]> = ids.iter().map(|id| &id[..]).collect();
+		let rows = conn.query(&format!("SELECT {} FROM leaf WHERE leaf_id = ANY($1::bytea[])", LEAF_COLUMNS), &[&list]).await?;
+		let mut out = std::collections::HashMap::with_capacity(rows.len());
+		for r in &rows {
+			let row = leaf_row(r)?;
+			out.insert(row.leaf_id, row);
+		}
+		Ok(out)
+	}
+
 	/// The coins owned by `key` (one that is not lost at most: a key owns one
 	/// leaf), as their owner may see them. A batch leaf's record holds its
 	/// participation's preimage, so it is served empty until that preimage
