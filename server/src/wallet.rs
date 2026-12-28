@@ -1136,29 +1136,51 @@ impl Wallet {
 	/// and the change of its own pending transactions, as
 	/// [`Wallet::with_fee_coin`] takes them.
 	pub async fn fee_pool(&self, asset: AssetId) -> Result<u64, WalletError> {
-		if self.asset_paused(asset).await? {
-			return Ok(0);
+		Ok(self.fee_pools(&[asset]).await?.remove(&asset).unwrap_or(0))
+	}
+
+	/// Batched form of [`Self::fee_pool`] across multiple fee assets at once,
+	/// performing a single batched wallet-coin finality/supervision scan and a
+	/// single batched pending-change supervision filter.
+	pub async fn fee_pools(&self, assets: &[AssetId]) -> Result<BTreeMap<AssetId, u64>, WalletError> {
+		let mut totals: BTreeMap<AssetId, u64> = BTreeMap::new();
+		let mut active: Vec<[u8; 32]> = Vec::new();
+		for &asset in assets {
+			if totals.contains_key(&asset) {
+				continue;
+			}
+			totals.insert(asset, 0);
+			if !self.asset_paused(asset).await? {
+				active.push(asset.into_inner().to_byte_array());
+			}
 		}
-		let a = asset.into_inner().to_byte_array();
-		let mut total = 0u64;
+		if active.is_empty() {
+			return Ok(totals);
+		}
 		let mut seen = std::collections::HashSet::new();
-		for c in self.spendable_of_any(self.store.wallet_balance_coins(Some(&[a])).await?).await? {
+		for c in self.spendable_of_any(self.store.wallet_balance_coins(Some(&active)).await?).await? {
 			if seen.insert((c.txid, c.vout)) {
-				total = total.saturating_add(c.value);
+				let asset = AssetId::from_byte_array(c.asset);
+				if let Some(total) = totals.get_mut(&asset) {
+					*total = total.saturating_add(c.value);
+				}
 			}
 		}
 		let mut pending = vec![];
-		for (c, depth) in self.store.pending_change(&a).await? {
+		for (c, depth) in self.store.pending_change_batch(&active).await? {
 			if depth < MAX_PENDING_CHAIN {
 				pending.push(c);
 			}
 		}
 		for c in self.filter_supervised_coins(pending).await? {
 			if seen.insert((c.txid, c.vout)) {
-				total = total.saturating_add(c.value);
+				let asset = AssetId::from_byte_array(c.asset);
+				if let Some(total) = totals.get_mut(&asset) {
+					*total = total.saturating_add(c.value);
+				}
 			}
 		}
-		Ok(total)
+		Ok(totals)
 	}
 
 	/// The wallet's coins of `asset` in a block of the active chain and not

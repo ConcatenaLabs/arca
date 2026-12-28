@@ -424,9 +424,12 @@ pub struct Watcher {
 	/// One pass at a time.
 	running: Mutex<()>,
 	/// Each batch's tree, rebuilt from its published form (bounded in memory).
-	trees: Mutex<BoundedBatchCache<Arc<Tree>>>,
+	trees: Mutex<BoundedCache<(i64, u32), Arc<Tree>>>,
 	/// Each accumulator batch, rebuilt from its published form (bounded in memory).
-	accumulators: Mutex<BoundedBatchCache<Arc<Accumulator>>>,
+	accumulators: Mutex<BoundedCache<(i64, u32), Arc<Accumulator>>>,
+	/// Immutable mapping `(channel leaf_id, sighted script_pubkey) -> state.number`
+	/// for already-parsed channel states (bounded in memory).
+	channel_state_numbers: std::sync::Mutex<BoundedCache<([u8; 32], Vec<u8>), u64>>,
 	/// The wallet's script everything the watcher takes for the operator
 	/// is paid to, handed out once: a step the node refuses, and takes again
 	/// on a later pass, hands out no new script each time.
@@ -517,14 +520,17 @@ const TREE_CACHE_CAP: usize = 512;
 /// Upper bound on cached rebuilt accumulator batches in memory.
 const ACCUMULATOR_CACHE_CAP: usize = 256;
 
-/// Bounded FIFO cache for rebuilt immutable batch structures keyed by `(round_id, vout)`.
-struct BoundedBatchCache<V> {
+/// Upper bound on cached `(channel leaf_id, script_pubkey) -> state.number` mappings.
+const CHANNEL_STATE_CACHE_CAP: usize = 1024;
+
+/// Bounded FIFO cache for immutable watcher derivations keyed by `K`.
+struct BoundedCache<K, V> {
 	cap: usize,
-	entries: HashMap<(i64, u32), V>,
-	order: std::collections::VecDeque<(i64, u32)>,
+	entries: HashMap<K, V>,
+	order: std::collections::VecDeque<K>,
 }
 
-impl<V> BoundedBatchCache<V> {
+impl<K: Eq + std::hash::Hash + Clone, V> BoundedCache<K, V> {
 	fn new(cap: usize) -> Self {
 		Self {
 			cap,
@@ -533,11 +539,11 @@ impl<V> BoundedBatchCache<V> {
 		}
 	}
 
-	fn get(&self, key: &(i64, u32)) -> Option<&V> {
+	fn get(&self, key: &K) -> Option<&V> {
 		self.entries.get(key)
 	}
 
-	fn insert(&mut self, key: (i64, u32), value: V) {
+	fn insert(&mut self, key: K, value: V) {
 		if self.cap == 0 {
 			return;
 		}
@@ -552,7 +558,7 @@ impl<V> BoundedBatchCache<V> {
 			};
 			self.entries.remove(&oldest);
 		}
-		self.order.push_back(key);
+		self.order.push_back(key.clone());
 		self.entries.insert(key, value);
 	}
 }
@@ -1042,8 +1048,9 @@ impl Watcher {
 		Arc::new(Watcher {
 			store, finality, params, wallet, nursery, signer, rounds, config,
 			running: Mutex::new(()),
-			trees: Mutex::new(BoundedBatchCache::new(TREE_CACHE_CAP)),
-			accumulators: Mutex::new(BoundedBatchCache::new(ACCUMULATOR_CACHE_CAP)),
+			trees: Mutex::new(BoundedCache::new(TREE_CACHE_CAP)),
+			accumulators: Mutex::new(BoundedCache::new(ACCUMULATOR_CACHE_CAP)),
+			channel_state_numbers: std::sync::Mutex::new(BoundedCache::new(CHANNEL_STATE_CACHE_CAP)),
 			pay_to: Mutex::new(None),
 			status: std::sync::Mutex::new(FeeStatus {
 				last_pass_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -1817,13 +1824,39 @@ impl Watcher {
 	async fn channel_state_at(&self, leaf_id: &[u8; 32], policy: &arca_covenant::ChannelPolicy, op: OutPoint)
 		-> Result<arca_covenant::State, WatcherError>
 	{
-		let mut states = vec![policy.opening()];
-		states.extend(self.store.channel_states(leaf_id).await?.into_iter().map(|r| r.state));
-		for s in states {
+		self.channel_state_at_for_script(leaf_id, policy, op, None).await
+	}
+
+	async fn channel_state_at_for_script(
+		&self,
+		leaf_id: &[u8; 32],
+		policy: &arca_covenant::ChannelPolicy,
+		op: OutPoint,
+		sighted_spk: Option<&[u8]>,
+	) -> Result<arca_covenant::State, WatcherError> {
+		let states = self.store.channel_states(leaf_id).await?;
+		// Search newest states first so already-latest resting channels match
+		// immediately without deriving every historical state script.
+		let iter = states.into_iter().rev().map(|r| r.state).chain(std::iter::once(policy.opening()));
+		for s in iter {
 			let spk = policy.script_pubkey(&s);
-			let at = self.store.sightings_of(spk.as_bytes()).await?;
-			if at.iter().any(|(t, v)| txid_of(t) == op.txid && *v == op.vout) {
-				return Ok(s);
+			if let Some(target_spk) = sighted_spk {
+				if spk.as_bytes() == target_spk {
+					self.channel_state_numbers
+						.lock()
+						.unwrap_or_else(|e| e.into_inner())
+						.insert((*leaf_id, target_spk.to_vec()), s.number);
+					return Ok(s);
+				}
+			} else {
+				let at = self.store.sightings_of(spk.as_bytes()).await?;
+				if at.iter().any(|(t, v)| txid_of(t) == op.txid && *v == op.vout) {
+					self.channel_state_numbers
+						.lock()
+						.unwrap_or_else(|e| e.into_inner())
+						.insert((*leaf_id, spk.as_bytes().to_vec()), s.number);
+					return Ok(s);
+				}
 			}
 		}
 		Err(WatcherError::Build(format!("output {} of channel coin {} pays no state the operator knows", op, hex(leaf_id))))
@@ -1841,13 +1874,13 @@ impl Watcher {
 		}
 		for chunk in sightings.chunks(SIGHTING_BATCH) {
 			let gen_before = self.finality.disconnect_gen();
-			let raw_ops: Vec<([u8; 32], u32)> = chunk.iter().map(|(_, txid, vout)| (*txid, *vout)).collect();
+			let raw_ops: Vec<([u8; 32], u32)> = chunk.iter().map(|(_, txid, vout, _)| (*txid, *vout)).collect();
 			let spending = self.store.watcher_spends_batch(&raw_ops).await?;
 			let check_ops: Vec<([u8; 32], u32)> = {
 				let mut seen = HashSet::new();
 				chunk.iter()
-					.filter(|(_, txid, vout)| !spending.contains(&(*txid, *vout)))
-					.filter_map(|(_, txid, vout)| seen.insert((*txid, *vout)).then_some((*txid, *vout)))
+					.filter(|(_, txid, vout, _)| !spending.contains(&(*txid, *vout)))
+					.filter_map(|(_, txid, vout, _)| seen.insert((*txid, *vout)).then_some((*txid, *vout)))
 					.collect()
 			};
 			let mut unspent_map: HashMap<([u8; 32], u32), Option<u64>> = HashMap::with_capacity(check_ops.len());
@@ -1870,9 +1903,10 @@ impl Watcher {
 					},
 				}
 			}
-			for &(leaf_id, txid, vout) in chunk {
-				let raw = (txid, vout);
-				let op = OutPoint::new(txid_of(&txid), vout);
+			let mut live: Vec<([u8; 32], OutPoint, Vec<u8>)> = Vec::new();
+			for (leaf_id, txid, vout, spk) in chunk {
+				let raw = (*txid, *vout);
+				let op = OutPoint::new(txid_of(txid), *vout);
 				if spending.contains(&raw) {
 					// Re-check live nursery state so a spend that became lost
 					// mid-chunk (with or without a rollback) is never skipped.
@@ -1895,14 +1929,41 @@ impl Watcher {
 						continue;
 					}
 				}
-				let r = self.answer_channel_state(&leaf_id, op).await;
+				live.push((*leaf_id, op, spk.clone()));
+			}
+			if live.is_empty() {
+				continue;
+			}
+			let live_leaves: Vec<[u8; 32]> = {
+				let mut seen = HashSet::new();
+				live.iter().filter_map(|(lid, _, _)| seen.insert(*lid).then_some(*lid)).collect()
+			};
+			let latest_states = self.store.channel_latest_batch(&live_leaves).await?;
+			let pending_leaves = self.store.pending_participations_batch(&live_leaves).await?;
+			for (leaf_id, op, spk) in live {
+				let cached_num = self.channel_state_numbers
+					.lock()
+					.unwrap_or_else(|e| e.into_inner())
+					.get(&(leaf_id, spk.clone()))
+					.copied();
+				if let Some(at_num) = cached_num {
+					if !pending_leaves.contains(&leaf_id)
+						&& latest_states.get(&leaf_id).is_some_and(|row| row.operator_sig.is_some() && at_num >= row.state.number)
+					{
+						continue;
+					}
+				}
+				if self.finality.disconnect_gen() != gen_before && self.unspent(op).await?.is_none() {
+					continue;
+				}
+				let r = self.answer_channel_state(&leaf_id, op, Some(&spk)).await;
 				Self::item(&format!("the channel coin {} at {}", hex(&leaf_id), op), r)?;
 			}
 		}
 		Ok(())
 	}
 
-	async fn answer_channel_state(&self, leaf_id: &[u8; 32], op: OutPoint) -> Result<(), WatcherError> {
+	async fn answer_channel_state(&self, leaf_id: &[u8; 32], op: OutPoint, sighted_spk: Option<&[u8]>) -> Result<(), WatcherError> {
 		if self.live_forfeit(leaf_id).await?.is_some() {
 			return Ok(());
 		}
@@ -1935,7 +1996,7 @@ impl Watcher {
 			}
 		}
 		let Some(latest) = self.store.channel_latest_signed(leaf_id).await? else { return Ok(()) };
-		let at = self.channel_state_at(leaf_id, &policy, op).await?;
+		let at = self.channel_state_at_for_script(leaf_id, &policy, op, sighted_spk).await?;
 		if at.number >= latest.state.number {
 			return Ok(());
 		}
@@ -2490,7 +2551,7 @@ impl Watcher {
 		// A spent channel coin with no plan, fill, live forfeit, or transfer
 		// (e.g. held by a pending participation) must still have any stale
 		// on-chain state answered with its latest co-signed state.
-		self.answer_channel_state(leaf_id, op).await?;
+		self.answer_channel_state(leaf_id, op, None).await?;
 		Ok(())
 	}
 
@@ -3303,11 +3364,14 @@ impl Watcher {
 				pools.entry(fa).or_insert((0, 0)).1 += claim;
 			}
 		}
+		let mut accepted_assets = Vec::new();
 		for fa in self.params.fee_assets() {
 			if self.accepted(fa).await?.is_some() {
-				let pool = self.wallet.fee_pool(fa).await?;
-				pools.entry(fa).or_insert((0, 0)).0 = pool;
+				accepted_assets.push(fa);
 			}
+		}
+		for (fa, pool) in self.wallet.fee_pools(&accepted_assets).await? {
+			pools.entry(fa).or_insert((0, 0)).0 = pool;
 		}
 		Ok(pools)
 	}
@@ -7248,11 +7312,11 @@ mod tests {
 
 	#[test]
 	fn bounded_batch_cache_evicts_oldest_and_preserves_updates() {
-		let mut zero = super::BoundedBatchCache::<u32>::new(0);
+		let mut zero = super::BoundedCache::<(i64, u32), u32>::new(0);
 		zero.insert((1, 0), 10);
 		assert_eq!(zero.get(&(1, 0)), None);
 
-		let mut cache = super::BoundedBatchCache::<u32>::new(2);
+		let mut cache = super::BoundedCache::<(i64, u32), u32>::new(2);
 		cache.insert((1, 0), 10);
 		cache.insert((2, 0), 20);
 		// Updating an existing key does not evict or duplicate its FIFO slot.
