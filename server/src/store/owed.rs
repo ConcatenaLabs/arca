@@ -281,6 +281,32 @@ impl Store {
 		).await?.iter().map(|r| array32(r.get(0), "leaf id")).collect()
 	}
 
+	/// Batched form of [`Self::transfer_outputs_of`] for many input leaves at
+	/// once: maps each input `leaf_id` that was spent by a transfer to its
+	/// output `leaf_id`s in deterministic `idx` order.
+	pub async fn transfer_outputs_batch(&self, leaves: &[[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], Vec<[u8; 32]>>, StoreError> {
+		if leaves.is_empty() {
+			return Ok(std::collections::HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let ids: Vec<&[u8]> = leaves.iter().map(|l| &l[..]).collect();
+		let rows = conn.query(
+			"SELECT i.leaf_id, o.leaf_id
+			 FROM transfer_input i
+			 JOIN transfer_output o USING (transfer_id)
+			 WHERE i.leaf_id = ANY($1)
+			 ORDER BY i.leaf_id, i.transfer_id, o.idx",
+			&[&ids],
+		).await?;
+		let mut out: std::collections::HashMap<[u8; 32], Vec<[u8; 32]>> = std::collections::HashMap::new();
+		for r in rows {
+			out.entry(array32(r.get(0), "input leaf id")?)
+				.or_default()
+				.push(array32(r.get(1), "output leaf id")?);
+		}
+		Ok(out)
+	}
+
 	/// Every coin the transfer or fill that spent `leaf` spends: its inputs,
 	/// `leaf` among them, and a fill's order coin.
 	pub async fn transfer_inputs_beside(&self, leaf: &[u8; 32]) -> Result<Vec<[u8; 32]>, StoreError> {

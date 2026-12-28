@@ -375,6 +375,15 @@ impl FinalityService {
 		Ok((tip, self.disconnect_gen()))
 	}
 
+	/// Atomically reads the stored chain tip's median time together with
+	/// [`Self::disconnect_gen`] under the shared chain lock so callers never
+	/// observe a mid-disconnect database tip alongside a mismatched generation.
+	pub async fn synced_tip_mtp_and_disconnect_gen(&self) -> Result<(Option<u64>, u64), FinalityError> {
+		let _chain = self.chain_lock.read().await;
+		let mtp = self.store.tip_block().await?.map(|b| b.median_time);
+		Ok((mtp, self.disconnect_gen()))
+	}
+
 	/// Where the service stands now.
 	pub fn progress(&self) -> Progress {
 		let mut p = self.progress.lock().map(|p| p.clone()).unwrap_or_default();
