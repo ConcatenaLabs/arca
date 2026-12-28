@@ -52,6 +52,7 @@ use rand::RngCore;
 use arca_covenant::sign::verify_digest;
 use arca_covenant::{Chain, LeafId, Template};
 
+use crate::chain::FinalityService;
 use crate::params::{FeeSchedule, Params};
 use crate::participations::{key_proof_digest, OutputRequest, ParticipationRequest};
 use crate::store::{ClaimOutcome, NewParticipation, OwedState, ParticipationOutput, Store, StoreError, WantedKind};
@@ -109,6 +110,8 @@ pub enum OwedError {
 	#[error("the key the leaf is wanted under is the operator's")]
 	OperatorKey,
 	#[error(transparent)]
+	Supervision(#[from] crate::supervision::SupervisionError),
+	#[error(transparent)]
 	Store(#[from] StoreError),
 }
 
@@ -125,6 +128,7 @@ impl OwedError {
 			OwedError::Template(_) => "template",
 			OwedError::KeyReused => "key_reused",
 			OwedError::OperatorKey => "operator_key",
+			OwedError::Supervision(e) => e.code(),
 			OwedError::Store(_) => "internal",
 		}
 	}
@@ -151,7 +155,7 @@ pub fn repayment_id(chain: &Chain, operator: &XOnlyPublicKey, leaf: &OutputReque
 /// Takes a claim: see the [module documentation](self). Returns the
 /// repayment participation's id, recorded now or before for this very
 /// claim.
-pub async fn claim(store: &Store, params: &Params, req: &ClaimRequest) -> Result<[u8; 32], OwedError> {
+pub async fn claim(store: &Store, finality: &FinalityService, params: &Params, req: &ClaimRequest) -> Result<[u8; 32], OwedError> {
 	let entry = store.owed_entry(&req.coin.0).await?.ok_or(OwedError::Unknown(req.coin))?;
 	let OutputRequest::Leaf { asset, value, template, owner, owner_nonce, exit_delay, order, landing, channel } = &req.leaf else {
 		return Err(OwedError::Template("offboard".into()));
@@ -161,18 +165,30 @@ pub async fn claim(store: &Store, params: &Params, req: &ClaimRequest) -> Result
 	if !verify_digest(&req.signature, &claim_digest(&params.chain, &params.operator, &req.coin, &id), &coin_owner) {
 		return Err(OwedError::BadSignature);
 	}
+	let entry_asset = AssetId::from_byte_array(entry.asset);
 	match entry.state {
-		OwedState::Claimed if entry.participation_id == Some(id) => return Ok(id),
+		OwedState::Claimed if entry.participation_id == Some(id) => {
+			// A supervised coin or output landing frozen since the claim was
+			// taken is refused even on an idempotent retry.
+			crate::supervision::gate(store, finality, params, &[req.coin]).await?;
+			if let Some(l) = landing {
+				crate::supervision::check_program(store, finality, params, entry_asset, &l.program).await?;
+			}
+			return Ok(id);
+		},
 		OwedState::Claimed | OwedState::Repaid => return Err(OwedError::Claimed(req.coin, entry.state.as_str(),
 			entry.participation_id.map(|p| format!(" by participation {}", crate::signer::hex(&p))).unwrap_or_default())),
 		OwedState::Withdrawn => return Err(OwedError::Withdrawn(req.coin, elements::Txid::from_byte_array(entry.sweep_txid).to_string())),
 		OwedState::Owed => {},
 	}
+	// A swept coin of a supervised asset whose holder is frozen cannot be
+	// repaid into a fresh leaf until the freeze is lifted and final.
+	crate::supervision::gate(store, finality, params, &[req.coin]).await?;
 	// The leaf: in the coin's asset, holding exactly what is owed, a
 	// template a round makes for a plain holding, within the bounds.
 	if asset.into_inner().to_byte_array() != entry.asset {
 		return Err(OwedError::OutOfBounds(format!("a leaf in asset {}; coin {} was of asset {}", asset, req.coin,
-			AssetId::from_byte_array(entry.asset))));
+			entry_asset)));
 	}
 	if *value != entry.owed() {
 		return Err(OwedError::OutOfBounds(format!("a leaf of {}; what is owed for coin {} is {} ({} less the late-refresh fee {})",
@@ -184,6 +200,9 @@ pub async fn claim(store: &Store, params: &Params, req: &ClaimRequest) -> Result
 		_ => return Err(OwedError::Template(template.to_string())),
 	}
 	params.check_landing(*asset, *value, landing.as_ref()).map_err(OwedError::OutOfBounds)?;
+	if let Some(l) = landing {
+		crate::supervision::check_program(store, finality, params, *asset, &l.program).await?;
+	}
 	if !params.exit_delay_ok(*exit_delay) {
 		return Err(OwedError::OutOfBounds(format!("an exit delay of {} units; the operator takes {} to {}", exit_delay.units(),
 			params.min_exit_delay.units(), params.max_exit_delay.units())));
