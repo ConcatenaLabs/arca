@@ -1612,12 +1612,18 @@ async fn held_round_supervised_coin_respects_freeze_and_supervision_hold() {
 	let ak0 = keypair("held alice board");
 	let (arec, atx, aok) = board_z(&mut r, z, &ak0, VALUE, Some(alice.landing2(0)));
 	aok.ok();
+	let bk0 = keypair("held bob board");
+	let (brec, btx, bok) = board_z(&mut r, z, &bk0, VALUE, Some(bob.landing2(0)));
+	bok.ok();
 	r.produce().await;
 	r.bury().await;
 	let aid = arec.leaf_id();
+	let bid = brec.leaf_id();
 	let http = r.http.clone();
 	r.wait("alice board credited", || http.board_status(&aid).json["state"] == "credited").await;
+	r.wait("bob board credited", || http.board_status(&bid).json["state"] == "credited").await;
 	let a_board = Coin { held: Held { key: ak0, nonce: arec.owner_nonce, id: aid, record: CoinRecord::Board(arec) }, bases: vec![atx] };
+	let b_board = Coin { held: Held { key: bk0, nonce: brec.owner_nonce, id: bid, record: CoinRecord::Board(brec) }, bases: vec![btx] };
 
 	let submit_held = |r: &Running, coin: &Held, new_key: &Keypair, to: Landing| -> [u8; 32] {
 		let (w, _) = want_landing(new_key, z, VALUE, to);
@@ -1627,16 +1633,20 @@ async fn held_round_supervised_coin_respects_freeze_and_supervision_hold() {
 		id
 	};
 
-	// 1. Pre-broadcast freeze: Alice hands over her forfeit before broadcast,
-	//    then the issuer freezes Alice before `rounds.pass()` broadcasts the
-	//    held round. `forfeits_ready` drops the held round unbroadcast and
-	//    voids Alice's participation instead of broadcasting it.
+	// 1. Pre-broadcast freeze: Alice and Bob join held round 1; Alice hands over
+	//    her forfeit while Bob has not yet handed his over (keeping background
+	//    `rounds.spawn()` from broadcasting before the freeze lands), then the
+	//    issuer freezes Alice. `forfeits_ready` checks supervision before missing
+	//    forfeits, drops the held round unbroadcast, voids Alice's participation,
+	//    and returns Bob's participation to `pending` without striking it.
 	let ak1 = keypair("held alice out 1");
+	let bk1 = keypair("held bob out 1");
 	let pid1 = submit_held(&r, &a_board.held, &ak1, bob.landing2(0));
+	let pid1_bob = submit_held(&r, &b_board.held, &bk1, bob.landing2(0));
 	let built1 = r.server.rounds.run_round().await.unwrap().expect("held round 1 built");
 	assert!(built1.broadcast.starts_with("held"), "{}", built1.broadcast);
 	assert!(!node::in_mempool(&r.rt, &built1.tx.txid()));
-	assert_eq!(common::rounds::hand_over_held(&r, &built1.tx.txid()).await, 1);
+	common::rounds::hand_over(&r, &pid1, &common::client::made(&pid1).unwrap()).await;
 
 	let (f1_op, f1_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&alice.script())));
 	r.produce().await;
@@ -1647,8 +1657,12 @@ async fn held_round_supervised_coin_respects_freeze_and_supervision_hold() {
 	r.server.rounds.pass().await.unwrap();
 	assert!(!node::in_mempool(&r.rt, &built1.tx.txid()), "frozen held round must never be broadcast");
 	assert_eq!(status(&r, &pid1)["state"], "void", "pre-broadcast frozen participation must be voided");
+	assert_eq!(status(&r, &pid1_bob)["state"], "pending", "unfrozen co-participant must return to pending");
 	let r1_row = r.server.store.round_by_txid(&built1.tx.txid().to_byte_array()).await.unwrap().unwrap();
 	assert_eq!(r1_row.state, server::store::RoundState::Lost);
+	// Clear Bob's rerun participation (`Standing::Rerun`) so Section 2 starts
+	// with both Alice and Bob at `Standing::Fresh` in the same held round.
+	assert!(r.server.store.void_participation(&pid1_bob, "section 1 cleanup").await.unwrap());
 
 	// Lift freeze 1 and bury to finality so Alice's board coin can run again.
 	tokio::task::block_in_place(|| iss.lift(&mut r, f1_op, &f1_target));
@@ -1663,20 +1677,28 @@ async fn held_round_supervised_coin_respects_freeze_and_supervision_hold() {
 
 	// 2. Post-broadcast `supervision_hold` in `fill_unsigned` (deterministic,
 	//    isolated from background `rounds.spawn()` and `fill_due`): build held
-	//    round 2, take Alice's forfeit, watch its txid, and mark it `Broadcast`
-	//    (not yet in mempool) BEFORE freezing Alice so `rounds.spawn()` cannot
-	//    drop it in `forfeits_ready` and `fill_unsigned` sees `WaitsForBroadcast`.
-	//    Then freeze + unfinalized-lift Alice, broadcast round 2 into mempool,
-	//    and verify `fill_unsigned` still holds back while live `isassetfrozen`
-	//    is false and `supervision_hold` is active.
+	//    round 2 with fresh Alice (`pid2`) and fresh Bob (`pid2_bob`), hand over
+	//    ONLY Alice's forfeit so `rounds.spawn()` cannot broadcast `built2`
+	//    early, watch its txid and mark it `Broadcast` (still not in mempool)
+	//    BEFORE freezing Alice so `forfeits_ready` cannot drop it and
+	//    `fill_unsigned` sees `WaitsForBroadcast`. Then freeze + unfinalized-lift
+	//    Alice, broadcast round 2 into mempool, and verify `fill_unsigned` still
+	//    holds back while live `isassetfrozen` is false and `supervision_hold`
+	//    is active.
 	let ak2 = keypair("held alice leaf 2");
+	let bk2 = keypair("held bob out 2");
 	let pid2 = submit_held(&r, &a_board.held, &ak2, alice.landing2(0));
+	let pid2_bob = submit_held(&r, &b_board.held, &bk2, bob.landing2(0));
 	let built2 = r.server.rounds.run_round().await.unwrap().expect("held round 2 built");
 	assert!(built2.broadcast.starts_with("held"), "{}", built2.broadcast);
-	assert_eq!(common::rounds::hand_over_held(&r, &built2.tx.txid()).await, 1);
 	let r2_row = r.server.store.round_by_txid(&built2.tx.txid().to_byte_array()).await.unwrap().unwrap();
+	let r2_parts = r.server.store.round_participations(r2_row.round_id).await.unwrap();
+	assert!(r2_parts.contains(&pid2) && r2_parts.contains(&pid2_bob),
+		"built2 must include both Alice and Bob to keep it unbroadcast until marked Broadcast");
+	common::rounds::hand_over(&r, &pid2, &common::client::made(&pid2).unwrap()).await;
 	r.server.finality.watch(built2.tx.txid(), "round").await.unwrap();
 	r.server.store.set_round_state(r2_row.round_id, server::store::RoundState::Built, server::store::RoundState::Broadcast).await.unwrap();
+	assert!(!node::in_mempool(&r.rt, &built2.tx.txid()), "round 2 must remain unbroadcast until lifting hold is active");
 
 	let (f2_op, f2_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&alice.script())));
 	r.produce().await;
