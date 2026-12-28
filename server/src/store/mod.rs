@@ -115,7 +115,7 @@ pub use rounds::{
 pub(crate) use rounds::{batch_leaves_under_on, batches_on, rounds_on};
 pub use supervision::HoldRow;
 pub use transfers::{NewReassignment, NewTransferInput, NewTransferOutput, RecordHeadRow, StoredInput, TransferRow};
-pub use wallet::{BalanceCoin, WalletCoin, WalletRefusal};
+pub use wallet::{BalanceCoin, WalletCoin, WalletRefusal, WalletSteadySnapshot};
 pub use watcher::{NewTreeScript, NewWatcherTx, TreeOutput, TreeScriptKind, WatcherTxRow};
 
 /// The migrations, in order: `(version, SQL)`. The schema is squashed into the

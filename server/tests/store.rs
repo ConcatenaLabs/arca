@@ -2803,4 +2803,57 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 	scalar_norm.extend(summary(&s.pending_change(&pc_asset2).await.unwrap()));
 	scalar_norm.sort();
 	assert_eq!(batch_norm, scalar_norm);
+
+	// 8. wallet_steady_snapshot: verifies ref_height/ref_hash, partitions
+	//    unfinal coins by both height > ref_height and anchor_height > max_anchor_height,
+	//    excludes spent coins, and includes pending_change when requested.
+	let bh3 = [0x13u8; 32];
+	let wtx2 = [0x33u8; 32];
+	conn.execute(
+		"INSERT INTO block (hash, height, prev_hash, anchor_height, anchor_hash, median_time, certified)
+		 VALUES ($1, 103, $2, 60, $3, 1700000400, true)",
+		&[&&bh3[..], &&bh2[..], &&ah[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO watched_tx (txid, kind) VALUES ($1, 'wallet')",
+		&[&&wtx2[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO tx_block (txid, block_hash) VALUES ($1, $2)",
+		&[&&wtx2[..], &&bh3[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO wallet_coin (txid, vout, asset, value, script_pubkey, found_in, spent_by)
+		 VALUES ($1, 0, $4, 1000, $6, $7, NULL),
+		        ($2, 0, $4, 400,  $6, $8, NULL),
+		        ($3, 0, $5, 600,  $6, $9, NULL),
+		        ($2, 1, $5, 300,  $6, $8, $10)",
+		&[
+			&&wtx0[..], &&wtx1[..], &&wtx2[..],
+			&&pc_asset1[..], &&pc_asset2[..], &wk_spk,
+			&&bh0[..], &&bh1[..], &&bh3[..], &&tx_done[..],
+		],
+	).await.unwrap();
+
+	assert!(s.wallet_steady_snapshot(100, &bh1, 50, Some(&[pc_asset1, pc_asset2]), false).await.unwrap().is_none());
+	assert!(s.wallet_steady_snapshot(999, &bh0, 50, Some(&[pc_asset1, pc_asset2]), false).await.unwrap().is_none());
+
+	let snap = s.wallet_steady_snapshot(100, &bh0, 50, Some(&[pc_asset1, pc_asset2]), true).await.unwrap().unwrap();
+	assert_eq!(snap.totals.get(&pc_asset1), Some(&(1400, 2)));
+	assert_eq!(snap.totals.get(&pc_asset2), Some(&(600, 1)));
+	let mut unfinal_ids: Vec<([u8; 32], u32, [u8; 32], u64)> = snap.unfinal_coins
+		.iter().map(|c| (c.txid, c.vout, c.asset, c.value)).collect();
+	unfinal_ids.sort();
+	assert_eq!(unfinal_ids, vec![(wtx1, 0, pc_asset1, 400), (wtx2, 0, pc_asset2, 600)]);
+	let mut snap_pc_norm = summary(&snap.pending_change);
+	snap_pc_norm.sort();
+	assert_eq!(snap_pc_norm, batch_norm);
+
+	let snap_anchor = s.wallet_steady_snapshot(103, &bh3, 55, None, false).await.unwrap().unwrap();
+	assert_eq!(snap_anchor.totals.get(&pc_asset1), Some(&(1400, 2)));
+	assert_eq!(snap_anchor.totals.get(&pc_asset2), Some(&(600, 1)));
+	let anchor_unfinal: Vec<([u8; 32], u32, [u8; 32], u64)> = snap_anchor.unfinal_coins
+		.iter().map(|c| (c.txid, c.vout, c.asset, c.value)).collect();
+	assert_eq!(anchor_unfinal, vec![(wtx2, 0, pc_asset2, 600)]);
+	assert!(snap_anchor.pending_change.is_empty());
 }

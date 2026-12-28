@@ -2,7 +2,24 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use tokio_postgres::GenericClient;
+
 use super::{array32, Store, StoreError};
+
+/// Single-snapshot read of unspent in-chain wallet totals plus only the coins
+/// whose holding block falls outside a verified steady finality horizon.
+#[derive(Debug, Clone)]
+pub struct WalletSteadySnapshot {
+	/// `(sum_value_u128, coin_count)` across all unspent in-chain coins
+	/// (`spent_by IS NULL AND found_in IS NOT NULL`) for the requested assets.
+	pub totals: BTreeMap<[u8; 32], (u128, usize)>,
+	/// Unspent in-chain coins whose `found_in` block lies outside the horizon
+	/// (`height > ref_height OR anchor_height > max_anchor_height`).
+	pub unfinal_coins: Vec<BalanceCoin>,
+	/// Pending watcher change coins for the requested assets (populated only
+	/// when `include_pending` is true and `assets` is `Some`).
+	pub pending_change: Vec<(WalletCoin, u32)>,
+}
 
 /// Lightweight projection of an unspent in-chain wallet coin used for balance
 /// and coverage checks without joining `wallet_key`.
@@ -72,6 +89,13 @@ fn balance_coin(r: &tokio_postgres::Row) -> Result<BalanceCoin, StoreError> {
 fn parse_u64_sum(text: &str) -> Result<u64, StoreError> {
 	if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
 		return Ok(text.parse::<u64>().unwrap_or(u64::MAX));
+	}
+	Err(StoreError::Corrupt(format!("wallet sum {:?}", text)))
+}
+
+fn parse_u128_sum(text: &str) -> Result<u128, StoreError> {
+	if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+		return Ok(text.parse::<u128>().unwrap_or(u128::MAX));
 	}
 	Err(StoreError::Corrupt(format!("wallet sum {:?}", text)))
 }
@@ -146,6 +170,119 @@ impl Store {
 		).await?;
 		let total: String = r.get(0);
 		parse_u64_sum(&total)
+	}
+
+	/// Single-snapshot (`REPEATABLE READ`) read of wallet totals + only the
+	/// unspent coins in blocks outside `(ref_height, max_anchor_height)` (and
+	/// optionally pending watcher change for `assets`).
+	///
+	/// Verifies inside the same snapshot that `block(ref_height).hash == ref_hash`;
+	/// returns `Ok(None)` if not (e.g. a concurrent reorg moved the tip).
+	pub async fn wallet_steady_snapshot(
+		&self,
+		ref_height: u64,
+		ref_hash: &[u8; 32],
+		max_anchor_height: u64,
+		assets: Option<&[[u8; 32]]>,
+		include_pending: bool,
+	) -> Result<Option<WalletSteadySnapshot>, StoreError> {
+		if let Some([]) = assets {
+			return Ok(Some(WalletSteadySnapshot {
+				totals: BTreeMap::new(),
+				unfinal_coins: vec![],
+				pending_change: vec![],
+			}));
+		}
+		let (Ok(ref_h), Ok(max_a)) = (i64::try_from(ref_height), i64::try_from(max_anchor_height)) else {
+			return Ok(None);
+		};
+		let mut conn = self.conn().await?;
+		let tx = conn.build_transaction()
+			.isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+			.read_only(true)
+			.start().await?;
+		let ref_row = tx.query_opt("SELECT hash FROM block WHERE height = $1", &[&ref_h]).await?;
+		let Some(ref_row) = ref_row else {
+			return Ok(None);
+		};
+		if array32(ref_row.get(0), "block hash")? != *ref_hash {
+			return Ok(None);
+		}
+		let outside_rows = tx.query(
+			"SELECT hash FROM block WHERE height > $1 OR anchor_height > $2",
+			&[&ref_h, &max_a],
+		).await?;
+		let outside_hashes: Vec<Vec<u8>> = outside_rows.iter().map(|r| r.get(0)).collect();
+
+		let total_rows = match assets {
+			Some(list) => {
+				let raw: Vec<&[u8]> = list.iter().map(|a| &a[..]).collect();
+				tx.query(
+					"SELECT asset, COALESCE(SUM(value), 0)::TEXT, COUNT(*)
+					 FROM wallet_coin
+					 WHERE spent_by IS NULL AND found_in IS NOT NULL AND asset = ANY($1)
+					 GROUP BY asset",
+					&[&raw],
+				).await?
+			},
+			None => {
+				tx.query(
+					"SELECT asset, COALESCE(SUM(value), 0)::TEXT, COUNT(*)
+					 FROM wallet_coin
+					 WHERE spent_by IS NULL AND found_in IS NOT NULL
+					 GROUP BY asset",
+					&[],
+				).await?
+			},
+		};
+		let mut totals = BTreeMap::new();
+		for r in &total_rows {
+			let asset = array32(r.get(0), "asset")?;
+			let sum_text: String = r.get(1);
+			let count = usize::try_from(r.get::<_, i64>(2))
+				.map_err(|_| StoreError::Corrupt("negative wallet coin count".into()))?;
+			totals.insert(asset, (parse_u128_sum(&sum_text)?, count));
+		}
+
+		let unfinal_coins = if outside_hashes.is_empty() {
+			vec![]
+		} else {
+			let rows = match assets {
+				Some(list) => {
+					let raw: Vec<&[u8]> = list.iter().map(|a| &a[..]).collect();
+					tx.query(
+						"SELECT c.txid, c.vout, c.asset, c.value, c.script_pubkey
+						 FROM tx_block tb
+						 JOIN wallet_coin c ON c.txid = tb.txid AND c.found_in = tb.block_hash
+						 WHERE tb.block_hash = ANY($1) AND c.spent_by IS NULL AND c.asset = ANY($2)",
+						&[&outside_hashes, &raw],
+					).await?
+				},
+				None => {
+					tx.query(
+						"SELECT c.txid, c.vout, c.asset, c.value, c.script_pubkey
+						 FROM tx_block tb
+						 JOIN wallet_coin c ON c.txid = tb.txid AND c.found_in = tb.block_hash
+						 WHERE tb.block_hash = ANY($1) AND c.spent_by IS NULL",
+						&[&outside_hashes],
+					).await?
+				},
+			};
+			rows.iter().map(balance_coin).collect::<Result<Vec<_>, _>>()?
+		};
+
+		let pending_change = if include_pending {
+			if let Some(list) = assets {
+				pending_change_batch_on(&tx, list).await?
+			} else {
+				vec![]
+			}
+		} else {
+			vec![]
+		};
+
+		tx.commit().await?;
+		Ok(Some(WalletSteadySnapshot { totals, unfinal_coins, pending_change }))
 	}
 
 	/// Unspent in-chain coins for `assets` (or all assets when `None`),
@@ -372,38 +509,7 @@ impl Store {
 			return Ok(vec![]);
 		}
 		let conn = self.conn().await?;
-		let raw: Vec<&[u8]> = assets.iter().map(|a| &a[..]).collect();
-		let rows = conn.query(
-			&format!("{} JOIN watcher_tx w ON w.txid = c.txid JOIN nursery_tx n ON n.txid = c.txid
-				WHERE c.spent_by IS NULL AND c.asset = ANY($1) AND n.state = 'pending'
-				ORDER BY c.value DESC", COIN_QUERY),
-			&[&raw],
-		).await?;
-		let mut depths: HashMap<[u8; 32], u32> = HashMap::new();
-		let mut out = Vec::with_capacity(rows.len());
-		for r in &rows {
-			let c = coin(r)?;
-			let depth = if let Some(&d) = depths.get(&c.txid) {
-				d
-			} else {
-				let row = conn.query_one(
-					"WITH RECURSIVE anc(txid, d) AS (
-					   SELECT $1::bytea, 0
-					   UNION
-					   SELECT wi.prev_txid, anc.d + 1 FROM anc
-					   JOIN watcher_input wi ON wi.txid = anc.txid
-					   JOIN nursery_tx n ON n.txid = wi.prev_txid AND n.state = 'pending'
-					   WHERE anc.d < 50 AND NOT EXISTS (SELECT 1 FROM tx_block t WHERE t.txid = wi.prev_txid))
-					 SELECT count(DISTINCT txid) FROM anc",
-					&[&&c.txid[..]],
-				).await?;
-				let d = row.get::<_, i64>(0) as u32;
-				depths.insert(c.txid, d);
-				d
-			};
-			out.push((c, depth));
-		}
-		Ok(out)
+		pending_change_batch_on(&**conn, assets).await
 	}
 
 	/// Forgets the coins `txid` made that no block holds: the transaction
@@ -480,4 +586,45 @@ impl Store {
 		let rows = conn.query("SELECT DISTINCT token FROM batch WHERE token = ANY($1)", &[&list]).await?;
 		rows.iter().map(|r| super::array32(r.get(0), "token")).collect()
 	}
+}
+
+async fn pending_change_batch_on<C: GenericClient>(
+	conn: &C,
+	assets: &[[u8; 32]],
+) -> Result<Vec<(WalletCoin, u32)>, StoreError> {
+	if assets.is_empty() {
+		return Ok(vec![]);
+	}
+	let raw: Vec<&[u8]> = assets.iter().map(|a| &a[..]).collect();
+	let rows = conn.query(
+		&format!("{} JOIN watcher_tx w ON w.txid = c.txid JOIN nursery_tx n ON n.txid = c.txid
+			WHERE c.spent_by IS NULL AND c.asset = ANY($1) AND n.state = 'pending'
+			ORDER BY c.value DESC", COIN_QUERY),
+		&[&raw],
+	).await?;
+	let mut depths: HashMap<[u8; 32], u32> = HashMap::new();
+	let mut out = Vec::with_capacity(rows.len());
+	for r in &rows {
+		let c = coin(r)?;
+		let depth = if let Some(&d) = depths.get(&c.txid) {
+			d
+		} else {
+			let row = conn.query_one(
+				"WITH RECURSIVE anc(txid, d) AS (
+				   SELECT $1::bytea, 0
+				   UNION
+				   SELECT wi.prev_txid, anc.d + 1 FROM anc
+				   JOIN watcher_input wi ON wi.txid = anc.txid
+				   JOIN nursery_tx n ON n.txid = wi.prev_txid AND n.state = 'pending'
+				   WHERE anc.d < 50 AND NOT EXISTS (SELECT 1 FROM tx_block t WHERE t.txid = wi.prev_txid))
+				 SELECT count(DISTINCT txid) FROM anc",
+				&[&&c.txid[..]],
+			).await?;
+			let d = row.get::<_, i64>(0) as u32;
+			depths.insert(c.txid, d);
+			d
+		};
+		out.push((c, depth));
+	}
+	Ok(out)
 }
