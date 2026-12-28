@@ -1100,15 +1100,46 @@ fn builder_cases(f: &F, book: &mut Book) {
 	let sigs: Vec<_> = (0..2).map(|i| sign_digest(&f.s, &sw.sighash(i, f.genesis).unwrap(), &[0; 32])).collect();
 	book.pass("builder/sweep of the batch output, a fee coin of another asset paying", &spend_of(sw.finish(&sigs).unwrap(), Some(2)));
 
-	// Burn-only: the builder pays each input whole to an OP_RETURN at its index.
+	// Multi-asset sweep: a cross-asset transfer or resting-order fill checkpoint
+	// inherits the batch's sweep token while holding a different asset Y (`f.y`).
+	let y_val = 77_000;
+	let multi = vec![
+		batch.sweepable(fake_outpoint("multi batch"), value).unwrap(),
+		cp.sweepable(fake_outpoint("multi checkpoint y"), f.y, y_val).unwrap(),
+	];
+	let to_multi_reserve = vec![
+		ExplicitOutput::new(f.x, value - FEE, f.operator_spk()),
+		ExplicitOutput::new(f.y, y_val, f.operator_spk()),
+	];
+	let sw = sweep_tx(&f.schedule, at_r, &multi, &to_multi_reserve, &FeeSource::Reserve).unwrap();
+	assert_eq!(sw.token_input(), 2);
+	let sigs: Vec<_> = (0..3).map(|i| sign_digest(&f.s, &sw.sighash(i, f.genesis).unwrap(), &[0; 32])).collect();
+	book.pass("builder/multi-asset sweep paying fee from one asset reserve", &spend_of(sw.finish(&sigs).unwrap(), None));
+	let to_multi_coin = vec![
+		ExplicitOutput::new(f.x, value, f.operator_spk()),
+		ExplicitOutput::new(f.y, y_val, f.operator_spk()),
+	];
+	let sw = sweep_tx(&f.schedule, at_r, &multi, &to_multi_coin, &fee_coin_source(f, "multi fee coin", 9_000, 900)).unwrap();
+	let sigs: Vec<_> = (0..3).map(|i| sign_digest(&f.s, &sw.sighash(i, f.genesis).unwrap(), &[0; 32])).collect();
+	book.pass("builder/multi-asset sweep with external fee coin", &spend_of(sw.finish(&sigs).unwrap(), Some(3)));
+
+	// Burn-only: the builder pays each input whole to an OP_RETURN at its index;
+	// here `fee_coin_source` pays in `f.y`, which is also the asset of the swept checkpoint.
 	let burn_lowest = NodePolicy::new(children.clone(), xonly(&f.s), keys.clone(), Some(f.schedule.sweep(true, true)), Some(f.chain)).unwrap();
 	let burn_batch = NodePolicy::new(children.clone(), xonly(&f.s), keys.clone(), Some(f.schedule.sweep(false, true)), None).unwrap();
-	let burnt = vec![burn_batch.sweepable(fake_outpoint("burn batch"), value).unwrap(), burn_lowest.sweepable(fake_outpoint("burn lowest"), value).unwrap()];
+	let burn_cp = CheckpointPolicy { exit: None, owner: xonly(&f.a), operator: xonly(&f.s), salt: label32("burn cp salt"), chain: f.chain,
+		sweep: Some(f.schedule.sweep(true, true)), v2: false };
+	let burnt = vec![
+		burn_batch.sweepable(fake_outpoint("burn batch"), value).unwrap(),
+		burn_lowest.sweepable(fake_outpoint("burn lowest"), value).unwrap(),
+		burn_cp.sweepable(fake_outpoint("burn cp y"), f.y, y_val).unwrap(),
+	];
 	let sw = sweep_tx(&f.schedule, at_r, &burnt, &[], &fee_coin_source(f, "fee coin", 9_000, 900)).unwrap();
 	assert_eq!(sw.tx.output[0], explicit(f.x, value, Script::from(vec![0x6a])));
 	assert_eq!(sw.tx.output[1], explicit(f.x, value, Script::from(vec![0x6a])));
-	let sigs: Vec<_> = (0..3).map(|i| sign_digest(&f.s, &sw.sighash(i, f.genesis).unwrap(), &[0; 32])).collect();
-	book.pass("builder/burn-only sweep of the batch output and a lowest node", &spend_of(sw.finish(&sigs).unwrap(), Some(3)));
+	assert_eq!(sw.tx.output[2], explicit(f.y, y_val, Script::from(vec![0x6a])));
+	let sigs: Vec<_> = (0..4).map(|i| sign_digest(&f.s, &sw.sighash(i, f.genesis).unwrap(), &[0; 32])).collect();
+	book.pass("builder/burn-only sweep of the batch output, lowest node, and cross-asset checkpoint", &spend_of(sw.finish(&sigs).unwrap(), Some(4)));
 
 	// A margin larger than the fee: the fee is paid from it and the rest goes
 	// to the broadcaster's change, after the outputs the signers committed
