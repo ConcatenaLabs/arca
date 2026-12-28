@@ -126,7 +126,7 @@ impl Pass {
 				 WHERE b.state = 'credited' AND l.state = 'spent'
 				   AND EXISTS (SELECT 1 FROM forfeit f WHERE f.leaf_id = b.leaf_id) AND NOT {}{}",
 				super::watcher::spent_final("b.txid", "b.vout"), only(k, v))),
-			Pass::Flight => (super::pool::in_flight_with(if logged { FLIGHT_LOGGED } else { "" }, false), "FROM held h".into()),
+			Pass::Flight => (super::pool::in_flight_with(if logged { FLIGHT_LOGGED } else { "" }, false, false), "FROM held h".into()),
 		}
 	}
 
