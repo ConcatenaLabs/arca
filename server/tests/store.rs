@@ -2393,3 +2393,186 @@ async fn watcher_pass_batch_queries_match_per_item_semantics() {
 	largest_many.sort();
 	assert_eq!(largest_many, vec![(0, 700), (3, 700)]);
 }
+
+#[tokio::test]
+async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	// Empty inputs return empty maps.
+	assert!(s.leaves_by_ids(&[]).await.unwrap().is_empty());
+	assert!(s.tree_sightings_batch(&[]).await.unwrap().is_empty());
+	assert!(s.live_forfeit_round_states(&[]).await.unwrap().is_empty());
+	assert!(s.script_sighting_presence_batch(&[]).await.unwrap().is_empty());
+
+	// 1. leaves_by_ids & script_sighting_presence_batch (none / mempool-only / block / mixed).
+	let c_none = coin(210, s.issue_nonce().await.unwrap());
+	let c_mem = coin(211, s.issue_nonce().await.unwrap());
+	let c_blk = coin(212, s.issue_nonce().await.unwrap());
+	let c_mix = coin(213, s.issue_nonce().await.unwrap());
+	let absent_leaf = [0x99u8; 32];
+	s.insert_coins(&[c_none.clone(), c_mem.clone(), c_blk.clone(), c_mix.clone()]).await.unwrap();
+
+	let leaves = s.leaves_by_ids(&[c_none.leaf_id, c_mem.leaf_id, absent_leaf, c_none.leaf_id]).await.unwrap();
+	assert_eq!(leaves.len(), 2);
+	assert_eq!(leaves[&c_none.leaf_id].script_pubkey, s.leaf(&c_none.leaf_id).await.unwrap().unwrap().script_pubkey);
+	assert_eq!(leaves[&c_mem.leaf_id].value, s.leaf(&c_mem.leaf_id).await.unwrap().unwrap().value);
+
+	let tx_a = [0xa1u8; 32];
+	let tx_b = [0xa2u8; 32];
+	conn.execute(
+		"INSERT INTO script_sighting (script_pubkey, txid, vout, seen_in)
+		 VALUES ($1, $4, 0, 'mempool'),
+		        ($2, $4, 1, 'block'),
+		        ($3, $4, 2, 'mempool'),
+		        ($3, $5, 0, 'block')",
+		&[&c_mem.script_pubkey, &c_blk.script_pubkey, &c_mix.script_pubkey, &&tx_a[..], &&tx_b[..]],
+	).await.unwrap();
+	let presence = s.script_sighting_presence_batch(&[
+		c_none.script_pubkey.clone(),
+		c_mem.script_pubkey.clone(),
+		c_blk.script_pubkey.clone(),
+		c_mix.script_pubkey.clone(),
+	]).await.unwrap();
+	assert_eq!(presence.get(&c_none.script_pubkey), None);
+	assert_eq!(presence.get(&c_mem.script_pubkey), Some(&false));
+	assert_eq!(presence.get(&c_blk.script_pubkey), Some(&true));
+	assert_eq!(presence.get(&c_mix.script_pubkey), Some(&true));
+	for spk in [&c_none.script_pubkey, &c_mem.script_pubkey, &c_blk.script_pubkey, &c_mix.script_pubkey] {
+		let rows = s.sightings_with_source(spk).await.unwrap();
+		let expected = (!rows.is_empty()).then(|| rows.iter().any(|(_, _, seen_in)| seen_in == "block"));
+		assert_eq!(presence.get(spk).copied(), expected);
+	}
+
+	// 2. tree_sightings_batch matches scalar tree_sightings in exact order (including seen_at ties) & deduplicates keys.
+	let asset_bytes: &[u8] = &[0xeeu8; 32];
+	let raw_tx: &[u8] = &[0x02u8, 0x00];
+	let r_bcast: i64 = conn.query_one(
+		"INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp)
+		 VALUES ($1, $2, 'broadcast', $3, 1, 1000) RETURNING round_id",
+		&[&&[0xb2u8; 32][..], &raw_tx, &asset_bytes],
+	).await.unwrap().get(0);
+	let r_fin: i64 = conn.query_one(
+		"INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp)
+		 VALUES ($1, $2, 'final', $3, 1, 1001) RETURNING round_id",
+		&[&&[0xb1u8; 32][..], &raw_tx, &asset_bytes],
+	).await.unwrap().get(0);
+	let r_lost: i64 = conn.query_one(
+		"INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp)
+		 VALUES ($1, $2, 'lost', $3, 1, 1002) RETURNING round_id",
+		&[&&[0xb3u8; 32][..], &raw_tx, &asset_bytes],
+	).await.unwrap().get(0);
+	let sched_bytes: &[u8] = &[1u8];
+	for (rid, tok_byte) in [(r_fin, 0xc1u8), (r_bcast, 0xc2u8)] {
+		let tok: &[u8] = &[tok_byte; 32];
+		conn.execute(
+			"INSERT INTO batch (round_id, vout, asset, value, token, token_vout, issuer_txid, issuer_vout, schedule, burn, radix, reserve_kind, reserve_a, reserve_b, min_leaf)
+			 VALUES ($1, 0, $2, 1000, $3, 1, $3, 0, $4, false, 4, 'fixed', 0, 0, 1)",
+			&[&rid, &asset_bytes, &tok, &sched_bytes],
+		).await.unwrap();
+	}
+	let spk_hi = vec![0x51u8, 0x20, 0x10];
+	let spk_lo = vec![0x51u8, 0x20, 0x11];
+	let spk_b2 = vec![0x51u8, 0x20, 0x12];
+	conn.execute(
+		"INSERT INTO tree_script (script_pubkey, round_id, batch_vout, kind, level, idx, value)
+		 VALUES ($1, $4, 0, 'node', 1, 0, 1000),
+		        ($2, $4, 0, 'node', 0, 0, 500),
+		        ($3, $5, 0, 'entry', -1, 0, 500)",
+		&[&spk_hi, &spk_lo, &spk_b2, &r_fin, &r_bcast],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO tree_sighting (script_pubkey, txid, vout, seen_in, seen_at)
+		 VALUES ($1, $5, 0, 'block', '2026-01-01T00:00:00Z'),
+		        ($1, $4, 3, 'block', '2026-01-01T00:00:00Z'),
+		        ($1, $4, 1, 'block', '2026-01-01T00:00:00Z'),
+		        ($2, $5, 1, 'block', '2026-01-01T00:00:01Z'),
+		        ($3, $5, 2, 'mempool', '2026-01-01T00:00:02Z')",
+		&[&spk_hi, &spk_lo, &spk_b2, &&tx_a[..], &&tx_b[..]],
+	).await.unwrap();
+	let ts_batch = s.tree_sightings_batch(&[(r_fin, 0), (r_bcast, 0), (r_fin, 0), (r_lost, 0)]).await.unwrap();
+	for key in [(r_fin, 0u32), (r_bcast, 0), (r_lost, 0)] {
+		let got = ts_batch.get(&key).map(Vec::as_slice).unwrap_or(&[]);
+		let single = s.tree_sightings(key.0, key.1).await.unwrap();
+		assert_eq!(got.len(), single.len());
+		for (a, b) in got.iter().zip(single.iter()) {
+			assert_eq!((&a.script_pubkey, a.kind, a.level, a.idx, a.value, a.txid, a.vout),
+				(&b.script_pubkey, b.kind, b.level, b.idx, b.value, b.txid, b.vout));
+		}
+	}
+	assert_eq!((ts_batch[&(r_fin, 0)][0].txid, ts_batch[&(r_fin, 0)][0].vout), (tx_a, 1), "seen_at + txid tie breaks deterministically by vout");
+	assert_eq!((ts_batch[&(r_fin, 0)][1].txid, ts_batch[&(r_fin, 0)][1].vout), (tx_a, 3));
+	assert_eq!((ts_batch[&(r_fin, 0)][2].txid, ts_batch[&(r_fin, 0)][2].vout), (tx_b, 0));
+
+	// 3. live_forfeit_round_states: matches scalar forfeits_of/participation/round selection,
+	//    skips newer lost/unsigned/attempt-mismatched forfeits, and picks latest eligible round.
+	let p_fin = [0xd1u8; 32];
+	let p_bcast = [0xd2u8; 32];
+	let p_lost = [0xd3u8; 32];
+	let p_mismatch = [0xd4u8; 32];
+	let uh1 = [0x51u8; 32];
+	let uh2 = [0x52u8; 32];
+	let uh3 = [0x53u8; 32];
+	let uh4 = [0x54u8; 32];
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
+		 VALUES ($1, $5, $5, 1, $9, 'released', 338),
+		        ($2, $6, $6, 1, $10, 'issued', 338),
+		        ($3, $7, $7, 1, $11, 'issued', 338),
+		        ($4, $8, $8, 2, $9, 'issued', 338)",
+		&[&&p_fin[..], &&p_bcast[..], &&p_lost[..], &&p_mismatch[..],
+		  &&uh1[..], &&uh2[..], &&uh3[..], &&uh4[..],
+		  &r_fin, &r_bcast, &r_lost],
+	).await.unwrap();
+	let sig = [0x77u8; 64];
+	let hash32 = [0x88u8; 32];
+	// c_none: two eligible forfeits with identical created_at (r_bcast < r_fin) -> tie breaks by round_id DESC -> picks Final
+	// c_mem: older eligible broadcast forfeit + newer lost forfeit -> filters lost before DISTINCT ON -> picks Broadcast
+	// c_blk: unsigned forfeit (operator_sig IS NULL) in final round + lost forfeit -> None
+	// c_mix: forfeit on attempt 1 while participation is at attempt 2 -> None
+	conn.execute(
+		"INSERT INTO forfeit (leaf_id, round_id, participation_id, attempt, owner_sig, operator_sig, refund_delay_units, margin, unlock_hash, connector_asset, created_at)
+		 VALUES ($1, $6, $9, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
+		        ($1, $5, $8, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
+		        ($2, $6, $9, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:00Z'),
+		        ($2, $7, $10, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
+		        ($3, $5, $8, 1, $12, NULL, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
+		        ($3, $7, $10, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z'),
+		        ($4, $5, $11, 1, $12, $12, 10, 100, $13, $13, '2026-01-01T00:00:10Z')",
+		&[
+			&&c_none.leaf_id[..], &&c_mem.leaf_id[..], &&c_blk.leaf_id[..], &&c_mix.leaf_id[..],
+			&r_fin, &r_bcast, &r_lost,
+			&&p_fin[..], &&p_bcast[..], &&p_lost[..], &&p_mismatch[..],
+			&&sig[..], &&hash32[..],
+		],
+	).await.unwrap();
+	let probe_leaves = [c_none.leaf_id, c_mem.leaf_id, c_blk.leaf_id, c_mix.leaf_id, absent_leaf];
+	let fstates = s.live_forfeit_round_states(&probe_leaves).await.unwrap();
+	assert_eq!(fstates.get(&c_none.leaf_id), Some(&server::store::RoundState::Final));
+	assert_eq!(fstates.get(&c_mem.leaf_id), Some(&server::store::RoundState::Broadcast));
+	assert_eq!(fstates.get(&c_blk.leaf_id), None);
+	assert_eq!(fstates.get(&c_mix.leaf_id), None);
+	assert_eq!(fstates.get(&absent_leaf), None);
+	// Direct scalar equivalence check mirroring Watcher::live_forfeit + round lookup.
+	for lid in probe_leaves {
+		let mut scalar = None;
+		for f in s.forfeits_of(&lid).await.unwrap().into_iter().rev() {
+			let Some(p) = s.participation(&f.participation_id).await.unwrap() else { continue };
+			if p.round_id != Some(f.round_id) || p.attempt != f.attempt {
+				continue;
+			}
+			let r_state: Option<String> = conn.query_opt("SELECT state FROM round WHERE round_id = $1", &[&f.round_id]).await.unwrap().map(|r| r.get(0));
+			if let Some(st) = r_state.filter(|st| st != "lost") {
+				scalar = Some(match st.as_str() {
+					"final" => server::store::RoundState::Final,
+					"broadcast" => server::store::RoundState::Broadcast,
+					_ => server::store::RoundState::Built,
+				});
+				break;
+			}
+		}
+		assert_eq!(fstates.get(&lid).copied(), scalar, "mismatch for leaf {:?}", lid);
+	}
+}
