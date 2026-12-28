@@ -2202,3 +2202,61 @@ async fn pool_flow_counts_active_reclaimed_swept_and_orphaned_batches_accurately
 	assert_eq!(fb.reclaimed_last_hour, 1_950);
 	assert_eq!(fb.swept_last_hour, 0);
 }
+
+#[tokio::test]
+async fn channel_owner_share_from_terms_uses_signed_state_and_clamps_to_value() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	let leaf_id = [0xc1u8; 32];
+	let payer = [0xc2u8; 32];
+	let sig = [0x77u8; 64];
+	let terms = arca_covenant::channel::Channel {
+		capacity: 400,
+		window: arca_covenant::RelativeTime::from_units(10).unwrap(),
+	}.terms(1_000);
+
+	// 1. No signed state or note yet -> opening balance (value - capacity = 600).
+	let (share, seen) = server::channels::owner_share_from_terms(s, &arca_covenant::LeafId(leaf_id), &terms).await.unwrap();
+	assert_eq!(share, 600);
+	assert_eq!((seen.number, seen.credit), (0, 0));
+
+	// 2. Unsigned state & unsigned note are ignored.
+	conn.execute(
+		"INSERT INTO channel_state (leaf_id, number, owner_balance, operator_balance, folded, owner_sig, operator_sig)
+		 VALUES ($1, 1, 800, 200, 0, $2, NULL)",
+		&[&&leaf_id[..], &&sig[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO channel_note (leaf_id, credit, signature, by_leaf, by_number)
+		 VALUES ($1, 150, NULL, $2, 1)",
+		&[&&leaf_id[..], &&payer[..]],
+	).await.unwrap();
+	let (share, _) = server::channels::owner_share_from_terms(s, &arca_covenant::LeafId(leaf_id), &terms).await.unwrap();
+	assert_eq!(share, 600);
+
+	// 3. Signed state (owner=550, folded=50) + signed note (credit=150) -> 550 + (150 - 50) = 650.
+	conn.execute(
+		"UPDATE channel_state SET owner_balance = 550, operator_balance = 450, folded = 50, operator_sig = $2
+		 WHERE leaf_id = $1 AND number = 1",
+		&[&&leaf_id[..], &&sig[..]],
+	).await.unwrap();
+	conn.execute(
+		"UPDATE channel_note SET signature = $2 WHERE leaf_id = $1 AND credit = 150",
+		&[&&leaf_id[..], &&sig[..]],
+	).await.unwrap();
+	let (share, seen) = server::channels::owner_share_from_terms(s, &arca_covenant::LeafId(leaf_id), &terms).await.unwrap();
+	assert_eq!(share, 650);
+	assert_eq!((seen.number, seen.credit), (1, 150));
+
+	// 4. Signed credit exceeding remaining operator balance is clamped to terms.value (1_000).
+	conn.execute(
+		"INSERT INTO channel_note (leaf_id, credit, signature, by_leaf, by_number)
+		 VALUES ($1, 900, $2, $3, 2)",
+		&[&&leaf_id[..], &&sig[..], &&payer[..]],
+	).await.unwrap();
+	let (share, _) = server::channels::owner_share_from_terms(s, &arca_covenant::LeafId(leaf_id), &terms).await.unwrap();
+	assert_eq!(share, 1_000);
+}

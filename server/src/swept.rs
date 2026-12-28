@@ -114,13 +114,31 @@ impl Watcher {
 						continue;
 					};
 					match unhanded_owed(&row, &bl) {
-						Ok(Some(owed)) => {
+						Ok(Unhanded::Plain { owner, asset, value, nonce }) => {
 							log::warn!("watcher: the sweep {} took leaf {}, whose holder never handed over its unroll authorisations: \
 								owed as its row and its batch's leaf record hold it", Txid::from_byte_array(*sweep), LeafId(leaf));
-							owed
+							(owner, asset, value, nonce)
 						},
-						Ok(None) => {
-							log::info!("watcher: the sweep {} took leaf {}, an htlc-1 or channel-1 leaf with no coin record: nothing is \
+						Ok(Unhanded::Channel { owner, asset, channel, nonce }) => {
+							if channel.capacity >= row.value {
+								log::warn!("watcher: the sweep {} took unhanded channel-1 leaf {} with invalid capacity {} >= value {}: \
+									nothing is recorded for it", Txid::from_byte_array(*sweep), LeafId(leaf), channel.capacity, row.value);
+								continue;
+							}
+							let (share, _) = crate::channels::owner_share_from_terms(
+								&self.store, &LeafId(leaf), &channel.terms(row.value),
+							).await?;
+							if share > 0 {
+								log::warn!("watcher: the sweep {} took unhanded channel-1 leaf {}: owed owner share {} from its row and channel state",
+									Txid::from_byte_array(*sweep), LeafId(leaf), share);
+							} else {
+								log::info!("watcher: the sweep {} took unhanded channel-1 leaf {}: owner share is 0, nothing is owed",
+									Txid::from_byte_array(*sweep), LeafId(leaf));
+							}
+							(owner, asset, share, nonce)
+						},
+						Ok(Unhanded::Htlc) => {
+							log::info!("watcher: the sweep {} took leaf {}, an htlc-1 leaf with no coin record: nothing is \
 								recorded for it", Txid::from_byte_array(*sweep), LeafId(leaf));
 							continue;
 						},
@@ -137,15 +155,36 @@ impl Watcher {
 							Txid::from_byte_array(*sweep), LeafId(leaf), e);
 						continue;
 					};
-					if htlc_of(&record) || channel_of(&record) {
-						log::warn!("watcher: the sweep {} took coin {}, whose record does not resolve ({}), an htlc-1 or channel-1 leaf: \
+					if htlc_of(&record) {
+						log::warn!("watcher: the sweep {} took coin {}, whose record does not resolve ({}), an htlc-1 leaf: \
 							nothing is recorded for it", Txid::from_byte_array(*sweep), LeafId(leaf), e);
 						continue;
 					}
 					let Some(nonce) = owner_nonce_of(&record) else { continue };
-					log::warn!("watcher: the sweep {} took coin {}, whose record does not resolve ({}): owed as its row holds it",
-						Txid::from_byte_array(*sweep), LeafId(leaf), e);
-					(row.owner_key, AssetId::from_byte_array(row.asset), row.value, nonce)
+					let value = if let Some(channel) = channel_of(&record) {
+						if channel.capacity >= row.value {
+							log::warn!("watcher: the sweep {} took channel-1 coin {} whose record does not resolve ({}) and has invalid \
+								capacity {} >= value {}: nothing is recorded for it",
+								Txid::from_byte_array(*sweep), LeafId(leaf), e, channel.capacity, row.value);
+							continue;
+						}
+						let (share, _) = crate::channels::owner_share_from_terms(
+							&self.store, &LeafId(leaf), &channel.terms(row.value),
+						).await?;
+						if share > 0 {
+							log::warn!("watcher: the sweep {} took channel-1 coin {}, whose record does not resolve ({}): owed owner share {} from \
+								its row and channel state", Txid::from_byte_array(*sweep), LeafId(leaf), e, share);
+						} else {
+							log::info!("watcher: the sweep {} took channel-1 coin {}, whose record does not resolve ({}): owner share is 0, \
+								nothing is owed", Txid::from_byte_array(*sweep), LeafId(leaf), e);
+						}
+						share
+					} else {
+						log::warn!("watcher: the sweep {} took coin {}, whose record does not resolve ({}): owed as its row holds it",
+							Txid::from_byte_array(*sweep), LeafId(leaf), e);
+						row.value
+					};
+					(row.owner_key, AssetId::from_byte_array(row.asset), value, nonce)
 				},
 			};
 			if value == 0 {
@@ -183,30 +222,39 @@ impl Watcher {
 	}
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum Unhanded {
+	Plain { owner: [u8; 32], asset: AssetId, value: u64, nonce: [u8; 32] },
+	Channel { owner: [u8; 32], asset: AssetId, channel: arca_covenant::channel::Channel, nonce: [u8; 32] },
+	Htlc,
+}
+
 /// What a sweep owes for the batch leaf `row`, whose coin record is empty (a
 /// leaf a plan's step made, its holder's unroll authorisations never handed
 /// over), by its leaf record in the batch `bl`: its owner key, asset and
-/// value as its row holds them, and the owner nonce the batch names, which
-/// the holder's wallet derives the key from. `None` for an `htlc-1` or
-/// `channel-1` leaf, whose own paths settle it, as for a coin with a record;
-/// an error when the leaf record cannot be read.
-fn unhanded_owed(row: &crate::store::LeafRow, bl: &crate::store::BatchLeafRow)
-	-> Result<Option<([u8; 32], AssetId, u64, [u8; 32])>, String>
-{
+/// value (or channel terms for a `channel-1` leaf) as its row holds them, and
+/// the owner nonce the batch names, which the holder's wallet derives the key
+/// from. `Unhanded::Htlc` for an `htlc-1` leaf, whose own paths settle it; an
+/// error when the leaf record cannot be read.
+fn unhanded_owed(row: &crate::store::LeafRow, bl: &crate::store::BatchLeafRow) -> Result<Unhanded, String> {
 	let (htlc, channel) = match bl.kind {
 		arca_covenant::BatchKind::Tree => {
 			let r = arca_covenant::LeafRecord::from_bytes(&bl.record).map_err(|e| e.to_string())?;
-			(r.htlc.is_some(), r.channel.is_some())
+			(r.htlc.is_some(), r.channel)
 		},
 		arca_covenant::BatchKind::Accumulator => {
 			let r = arca_covenant::AccumulatorRecord::from_bytes(&bl.record).map_err(|e| e.to_string())?;
-			(r.htlc.is_some(), false)
+			(r.htlc.is_some(), None)
 		},
 	};
-	if htlc || channel {
-		return Ok(None);
+	if htlc {
+		return Ok(Unhanded::Htlc);
 	}
-	Ok(Some((row.owner_key, AssetId::from_byte_array(row.asset), row.value, bl.owner_nonce)))
+	let asset = AssetId::from_byte_array(row.asset);
+	if let Some(channel) = channel {
+		return Ok(Unhanded::Channel { owner: row.owner_key, asset, channel, nonce: bl.owner_nonce });
+	}
+	Ok(Unhanded::Plain { owner: row.owner_key, asset, value: row.value, nonce: bl.owner_nonce })
 }
 
 /// Whether a coin's own leaf is an `htlc-1` leaf, as its record names it.
@@ -219,10 +267,12 @@ fn htlc_of(record: &CoinRecord) -> bool {
 	}
 }
 
-/// Whether a coin is a `channel-1` leaf, whose owner's side only its
-/// resolved policy gives.
-fn channel_of(record: &CoinRecord) -> bool {
-	matches!(record, CoinRecord::Leaf { record, .. } if record.channel.is_some())
+/// The channel descriptor of a `channel-1` leaf, as its record names it.
+fn channel_of(record: &CoinRecord) -> Option<arca_covenant::channel::Channel> {
+	match record {
+		CoinRecord::Leaf { record, .. } => record.channel,
+		CoinRecord::Transfer(_) | CoinRecord::Board(_) | CoinRecord::Fill(_) | CoinRecord::Accumulator { .. } => None,
+	}
 }
 
 /// The nonce a coin's owner key comes from, as its record names it.
@@ -246,7 +296,7 @@ mod tests {
 	use arca_covenant::htlc::{HtlcDirection, HtlcTerms};
 	use arca_covenant::{BatchKind, Chain, ClockSchedule, LeafSpec, MedianTime, RelativeTime, ReserveRule, Template, Tree, TreeParams};
 
-	use super::unhanded_owed;
+	use super::{channel_of, unhanded_owed, Unhanded};
 	use crate::store::{BatchLeafRow, LeafKind, LeafRow, LeafState};
 
 	/// The record of a leaf of `template` (with `htlc` or `channel` terms)
@@ -284,27 +334,49 @@ mod tests {
 	}
 
 	/// A swept leaf with no coin record is owed to its holder by its row and
-	/// its batch's owner nonce, unless its leaf record is an `htlc-1` or a
-	/// `channel-1` leaf, which nothing is recorded for, as before.
+	/// its batch's owner nonce (carrying channel terms for a `channel-1` leaf so
+	/// the owner's share at sweep time is repaid), unless its leaf record is an
+	/// `htlc-1` leaf, which its payment's own paths settle.
 	#[test]
 	fn a_swept_leaf_its_holder_never_took_up_is_owed_by_its_batch_record() {
 		let (row, bl) = unhanded(leaf_record(Template::Vtxo1, None, None, 0x21), 0x21);
-		let (owner, asset, value, nonce) = unhanded_owed(&row, &bl).unwrap().expect("owed");
-		assert_eq!(owner, [0x21; 32], "the row's owner key");
-		assert_eq!(asset, AssetId::from_byte_array([9; 32]), "the row's asset");
-		assert_eq!(value, 1_000, "the row's value");
-		assert_eq!(nonce, [0x21; 32], "the owner nonce the batch names, which the holder's key comes from");
+		assert_eq!(
+			unhanded_owed(&row, &bl),
+			Ok(Unhanded::Plain {
+				owner: [0x21; 32],
+				asset: AssetId::from_byte_array([9; 32]),
+				value: 1_000,
+				nonce: [0x21; 32],
+			}),
+		);
 
 		let htlc = HtlcTerms {
 			direction: HtlcDirection::Send, payment_hash: [5; 32], timeout: MedianTime::from_consensus(1_900_000_000).unwrap(),
 			operator_delay: RelativeTime::from_units(1).unwrap(),
 		};
 		let (row, bl) = unhanded(leaf_record(Template::Htlc1, Some(htlc), None, 0x22), 0x22);
-		assert_eq!(unhanded_owed(&row, &bl), Ok(None), "an htlc-1 leaf: its payment's own paths settle it");
+		assert_eq!(unhanded_owed(&row, &bl), Ok(Unhanded::Htlc), "an htlc-1 leaf: its payment's own paths settle it");
 
 		let channel = Channel { capacity: 400, window: RelativeTime::from_units(254).unwrap() };
-		let (row, bl) = unhanded(leaf_record(Template::Channel1, None, Some(channel), 0x23), 0x23);
-		assert_eq!(unhanded_owed(&row, &bl), Ok(None), "a channel-1 leaf, as a coin with a record");
+		let rec_bytes = leaf_record(Template::Channel1, None, Some(channel), 0x23);
+		let (row, bl) = unhanded(rec_bytes.clone(), 0x23);
+		assert_eq!(
+			unhanded_owed(&row, &bl),
+			Ok(Unhanded::Channel {
+				owner: [0x23; 32],
+				asset: AssetId::from_byte_array([9; 32]),
+				channel,
+				nonce: [0x23; 32],
+			}),
+			"a channel-1 leaf carries its channel terms so its owner share is owed",
+		);
+		let leaf_rec = arca_covenant::LeafRecord::from_bytes(&rec_bytes).unwrap();
+		let coin_rec = arca_covenant::CoinRecord::Leaf {
+			record: leaf_rec,
+			preimage: [1; 32],
+			auths: vec![],
+		};
+		assert_eq!(channel_of(&coin_rec), Some(channel));
 
 		let (row, mut bl) = unhanded(leaf_record(Template::Vtxo1, None, None, 0x24), 0x24);
 		bl.record = vec![0xff; 3];
