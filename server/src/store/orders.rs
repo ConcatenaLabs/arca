@@ -282,6 +282,24 @@ impl Store {
 		r.map(|r| fill_row(&r)).transpose()
 	}
 
+	/// Subset of `transfer_ids` that belong to a signed `order_fill` row.
+	pub async fn signed_order_fills_batch(&self, transfer_ids: &[[u8; 32]]) -> Result<std::collections::HashSet<[u8; 32]>, StoreError> {
+		if transfer_ids.is_empty() {
+			return Ok(std::collections::HashSet::new());
+		}
+		let ids: Vec<&[u8]> = transfer_ids.iter().map(|t| &t[..]).collect();
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT transfer_id FROM order_fill WHERE transfer_id = ANY($1) AND signature IS NOT NULL",
+			&[&ids],
+		).await?;
+		let mut out = std::collections::HashSet::with_capacity(rows.len());
+		for r in rows {
+			out.insert(array32(r.get(0), "transfer id")?);
+		}
+		Ok(out)
+	}
+
 	/// Records a fill before anything of it is signed: first acquires the
 	/// two-argument RECLAIM-D node advisory locks and runs the final
 	/// in-transaction step-bound check when `steps.check` is set, then records
