@@ -4665,82 +4665,6 @@ impl Rounds {
 				const ROUND_FINALITY_BATCH: usize = 256;
 				let mut to_finalize: Vec<RoundRow> = Vec::new();
 				let mut to_unfinalize: Vec<RoundRow> = Vec::new();
-				macro_rules! flush_round_batches {
-					() => {
-						if !to_finalize.is_empty() {
-							let batch = std::mem::take(&mut to_finalize);
-							let chunk_raw: Vec<[u8; 32]> = batch.iter().map(|r| r.txid).collect();
-							let fresh_lost = self.store.nursery_txids_in_state(&chunk_raw, NurseryState::Lost).await?;
-							// Commit each contiguous non-lost run before retiring any newly-lost
-							// round so earlier transitions preserve order and survive a retire error.
-							let mut pos = 0;
-							while pos < batch.len() {
-								if fresh_lost.contains(&batch[pos].txid) {
-									self.retire(&batch[pos]).await?;
-									pos += 1;
-									continue;
-								}
-								let start = pos;
-								while pos < batch.len() && !fresh_lost.contains(&batch[pos].txid) {
-									pos += 1;
-								}
-								let run = &batch[start..pos];
-								let ids: Vec<i64> = run.iter().map(|r| r.round_id).collect();
-								let txid_by_round: HashMap<i64, Txid> = run.iter()
-									.map(|r| (r.round_id, Txid::from_byte_array(r.txid)))
-									.collect();
-								let mtp = self.now().await?.to_consensus_u32();
-								let transitioned = self.store.finalize_rounds_batch(&ids, mtp).await?;
-								if !transitioned.is_empty() {
-									let mut transitioned_ids = Vec::with_capacity(transitioned.len());
-									for (round_id, n) in transitioned {
-										transitioned_ids.push(round_id);
-										if let Some(txid) = txid_by_round.get(&round_id) {
-											log::info!("round {} ({}) is final; {} leaf/leaves credited", round_id, txid, n);
-										}
-									}
-									match self.store.rounds_have_unsigned_forfeits_batch(&transitioned_ids).await {
-										Ok(true) => self.fill_due.notify_one(),
-										Ok(false) => {},
-										Err(e) => {
-											log::warn!("rounds {:?}: checking unsigned forfeits after finality: {}; waking filler",
-												transitioned_ids, e);
-											self.fill_due.notify_one();
-										},
-									}
-								}
-							}
-						}
-						if !to_unfinalize.is_empty() {
-							let batch = std::mem::take(&mut to_unfinalize);
-							let chunk_raw: Vec<[u8; 32]> = batch.iter().map(|r| r.txid).collect();
-							let fresh_lost = self.store.nursery_txids_in_state(&chunk_raw, NurseryState::Lost).await?;
-							let mut pos = 0;
-							while pos < batch.len() {
-								if fresh_lost.contains(&batch[pos].txid) {
-									self.retire(&batch[pos]).await?;
-									pos += 1;
-									continue;
-								}
-								let start = pos;
-								while pos < batch.len() && !fresh_lost.contains(&batch[pos].txid) {
-									pos += 1;
-								}
-								let run = &batch[start..pos];
-								let ids: Vec<i64> = run.iter().map(|r| r.round_id).collect();
-								let txid_by_round: HashMap<i64, Txid> = run.iter()
-									.map(|r| (r.round_id, Txid::from_byte_array(r.txid)))
-									.collect();
-								let transitioned = self.store.unfinalize_rounds_batch(&ids).await?;
-								for (round_id, n) in transitioned {
-									if let Some(txid) = txid_by_round.get(&round_id) {
-										log::warn!("round {} ({}) is no longer final: {} leaf/leaves uncredited", round_id, txid, n);
-									}
-								}
-							}
-						}
-					};
-				}
 				for r in rows {
 					// A fill round the node refused, because another transaction
 					// took an order of it, is resolved from the node's view of its
@@ -4748,7 +4672,7 @@ impl Rounds {
 					// `refused_fill_round` returns `false` when `round_fills` is empty,
 					// so `fill_rounds` safely filters out non-fill broadcast rounds.
 					if r.state == RoundState::Broadcast && fill_rounds.contains(&r.round_id) {
-						flush_round_batches!();
+						self.flush_round_batches(&mut to_finalize, &mut to_unfinalize).await?;
 						if self.refused_fill_round(&r).await? {
 							continue;
 						}
@@ -4757,38 +4681,38 @@ impl Rounds {
 					let fin = match follow_statuses.get(&txid).copied() {
 						Some(fin) => fin,
 						None => {
-							flush_round_batches!();
+							self.flush_round_batches(&mut to_finalize, &mut to_unfinalize).await?;
 							return Err(RoundError::Internal(format!("finality batch omitted followed round {}", txid)));
 						},
 					};
 					if r.state == RoundState::Broadcast && fin.is_final() {
 						if !to_unfinalize.is_empty() {
-							flush_round_batches!();
+							self.flush_round_batches(&mut to_finalize, &mut to_unfinalize).await?;
 						}
 						to_finalize.push(r);
 						if to_finalize.len() >= ROUND_FINALITY_BATCH {
-							flush_round_batches!();
+							self.flush_round_batches(&mut to_finalize, &mut to_unfinalize).await?;
 						}
 						continue;
 					}
 					if r.state == RoundState::Final && !fin.is_final() {
 						if !to_finalize.is_empty() {
-							flush_round_batches!();
+							self.flush_round_batches(&mut to_finalize, &mut to_unfinalize).await?;
 						}
 						to_unfinalize.push(r);
 						if to_unfinalize.len() >= ROUND_FINALITY_BATCH {
-							flush_round_batches!();
+							self.flush_round_batches(&mut to_finalize, &mut to_unfinalize).await?;
 						}
 						continue;
 					}
 					// Unchanged rows reuse the batched `nursery_lost` snapshot
 					// (any loss occurring mid-pass is picked up on the next pass).
 					if nursery_lost.contains(&r.txid) {
-						flush_round_batches!();
+						self.flush_round_batches(&mut to_finalize, &mut to_unfinalize).await?;
 						self.retire(&r).await?;
 					}
 				}
-				flush_round_batches!();
+				self.flush_round_batches(&mut to_finalize, &mut to_unfinalize).await?;
 			}
 			let (after_floor, after_epoch) = self.finality.verify_steady_explicit_floor().await;
 			if fast_floor.is_some() {
@@ -5748,6 +5672,89 @@ impl Rounds {
 			}
 		}
 		Ok(None)
+	}
+
+	/// Flushes buffered same-direction finality transitions in [`Self::pass`],
+	/// committing each contiguous non-lost run before retiring any newly-lost
+	/// round so earlier transitions preserve order and survive a retire error.
+	fn flush_round_batches<'a>(
+		&'a self,
+		to_finalize: &'a mut Vec<RoundRow>,
+		to_unfinalize: &'a mut Vec<RoundRow>,
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), RoundError>> + Send + 'a>> {
+		Box::pin(async move {
+			if !to_finalize.is_empty() {
+				let batch = std::mem::take(to_finalize);
+				let chunk_raw: Vec<[u8; 32]> = batch.iter().map(|r| r.txid).collect();
+				let fresh_lost = self.store.nursery_txids_in_state(&chunk_raw, NurseryState::Lost).await?;
+				let mut pos = 0;
+				while pos < batch.len() {
+					if fresh_lost.contains(&batch[pos].txid) {
+						self.retire(&batch[pos]).await?;
+						pos += 1;
+						continue;
+					}
+					let start = pos;
+					while pos < batch.len() && !fresh_lost.contains(&batch[pos].txid) {
+						pos += 1;
+					}
+					let run = &batch[start..pos];
+					let ids: Vec<i64> = run.iter().map(|r| r.round_id).collect();
+					let txid_by_round: HashMap<i64, Txid> = run.iter()
+						.map(|r| (r.round_id, Txid::from_byte_array(r.txid)))
+						.collect();
+					let mtp = self.now().await?.to_consensus_u32();
+					let transitioned = self.store.finalize_rounds_batch(&ids, mtp).await?;
+					if !transitioned.is_empty() {
+						let mut transitioned_ids = Vec::with_capacity(transitioned.len());
+						for (round_id, n) in transitioned {
+							transitioned_ids.push(round_id);
+							if let Some(txid) = txid_by_round.get(&round_id) {
+								log::info!("round {} ({}) is final; {} leaf/leaves credited", round_id, txid, n);
+							}
+						}
+						match self.store.rounds_have_unsigned_forfeits_batch(&transitioned_ids).await {
+							Ok(true) => self.fill_due.notify_one(),
+							Ok(false) => {},
+							Err(e) => {
+								log::warn!("rounds {:?}: checking unsigned forfeits after finality: {}; waking filler",
+									transitioned_ids, e);
+								self.fill_due.notify_one();
+							},
+						}
+					}
+				}
+			}
+			if !to_unfinalize.is_empty() {
+				let batch = std::mem::take(to_unfinalize);
+				let chunk_raw: Vec<[u8; 32]> = batch.iter().map(|r| r.txid).collect();
+				let fresh_lost = self.store.nursery_txids_in_state(&chunk_raw, NurseryState::Lost).await?;
+				let mut pos = 0;
+				while pos < batch.len() {
+					if fresh_lost.contains(&batch[pos].txid) {
+						self.retire(&batch[pos]).await?;
+						pos += 1;
+						continue;
+					}
+					let start = pos;
+					while pos < batch.len() && !fresh_lost.contains(&batch[pos].txid) {
+						pos += 1;
+					}
+					let run = &batch[start..pos];
+					let ids: Vec<i64> = run.iter().map(|r| r.round_id).collect();
+					let txid_by_round: HashMap<i64, Txid> = run.iter()
+						.map(|r| (r.round_id, Txid::from_byte_array(r.txid)))
+						.collect();
+					let transitioned = self.store.unfinalize_rounds_batch(&ids).await?;
+					for (round_id, n) in transitioned {
+						if let Some(txid) = txid_by_round.get(&round_id) {
+							log::warn!("round {} ({}) is no longer final: {} leaf/leaves uncredited", round_id, txid, n);
+						}
+					}
+				}
+			}
+			Ok(())
+		})
 	}
 
 	/// A round that was final and no longer is: back to broadcast, its live

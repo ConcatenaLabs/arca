@@ -244,31 +244,6 @@ impl Nursery {
 			const NURSERY_STATE_BATCH: usize = 512;
 			let mut pending_to_final: Vec<(Txid, [u8; 32], String)> = Vec::new();
 			let mut pending_to_pending: Vec<(Txid, [u8; 32])> = Vec::new();
-			macro_rules! flush_batches {
-				() => {
-					if !pending_to_final.is_empty() {
-						let batch = std::mem::take(&mut pending_to_final);
-						let raw: Vec<[u8; 32]> = batch.iter().map(|(_, r, _)| *r).collect();
-						let mut updated = self.store.nursery_set_states_batch(&raw, NurseryState::Pending, NurseryState::Final).await?;
-						for (txid, r, kind) in batch {
-							if updated.remove(&r) {
-								log::info!("nursery: {} ({}) is final", txid, kind);
-								let _ = self.events.send(NurseryEvent::Final { txid });
-							}
-						}
-					}
-					if !pending_to_pending.is_empty() {
-						let batch = std::mem::take(&mut pending_to_pending);
-						let raw: Vec<[u8; 32]> = batch.iter().map(|(_, r)| *r).collect();
-						let mut updated = self.store.nursery_set_states_batch(&raw, NurseryState::Final, NurseryState::Pending).await?;
-						for (txid, r) in batch {
-							if updated.remove(&r) {
-								let _ = self.events.send(NurseryEvent::Unfinal { txid });
-							}
-						}
-					}
-				};
-			}
 			// Process rows in bounded chunks so forfeit -> round prefetches are
 			// chunk-scoped (earlier chunks commit before later lookups) and
 			// `can_never_return` is always evaluated freshly for non-lost rounds.
@@ -299,18 +274,18 @@ impl Nursery {
 					let status = match statuses.get(&txid).copied() {
 						Some(s) => s,
 						None => {
-							flush_batches!();
+							self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 							return Err(NurseryError::Finality(format!("finality batch omitted nursery transaction {}", txid)));
 						},
 					};
 					if status.is_final() {
 						if row.state != NurseryState::Final {
 							if !pending_to_pending.is_empty() {
-								flush_batches!();
+								self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 							}
 							pending_to_final.push((txid, row.txid, row.kind));
 							if pending_to_final.len() >= NURSERY_STATE_BATCH {
-								flush_batches!();
+								self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 							}
 						}
 						continue;
@@ -321,13 +296,13 @@ impl Nursery {
 								Some(map) => match map.get(&row.txid).copied() {
 									Some((_, true)) => true,
 									Some((round, false)) => {
-										flush_batches!();
+										self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 										self.can_never_return(&Txid::from_byte_array(round)).await?
 									},
 									None => false,
 								},
 								None => {
-									flush_batches!();
+									self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 									self.names_a_round_gone(&row).await?
 								},
 							}
@@ -335,22 +310,22 @@ impl Nursery {
 							false
 						};
 						if round_gone {
-							flush_batches!();
+							self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 							self.give_up(&row).await?;
 							continue;
 						}
 						if row.state == NurseryState::Final {
 							if !pending_to_final.is_empty() {
-								flush_batches!();
+								self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 							}
 							pending_to_pending.push((txid, row.txid));
 							if pending_to_pending.len() >= NURSERY_STATE_BATCH {
-								flush_batches!();
+								self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 							}
 						}
 						continue;
 					}
-					flush_batches!();
+					self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 					// Before anything that could broadcast it again, check freshly.
 					if self.names_a_round_gone(&row).await? {
 						self.give_up(&row).await?;
@@ -393,7 +368,7 @@ impl Nursery {
 						self.broadcast(&row).await?;
 					}
 				}
-				flush_batches!();
+				self.flush_state_batches(&mut pending_to_final, &mut pending_to_pending).await?;
 			}
 			let (after_floor, after_epoch) = self.finality.verify_steady_explicit_floor().await;
 			if fast_floor.is_some() {
@@ -411,6 +386,38 @@ impl Nursery {
 			break;
 		}
 		Ok(())
+	}
+
+	/// Flushes buffered same-direction nursery state transitions in [`Self::pass`].
+	fn flush_state_batches<'a>(
+		&'a self,
+		pending_to_final: &'a mut Vec<(Txid, [u8; 32], String)>,
+		pending_to_pending: &'a mut Vec<(Txid, [u8; 32])>,
+	) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), NurseryError>> + Send + 'a>> {
+		Box::pin(async move {
+			if !pending_to_final.is_empty() {
+				let batch = std::mem::take(pending_to_final);
+				let raw: Vec<[u8; 32]> = batch.iter().map(|(_, r, _)| *r).collect();
+				let mut updated = self.store.nursery_set_states_batch(&raw, NurseryState::Pending, NurseryState::Final).await?;
+				for (txid, r, kind) in batch {
+					if updated.remove(&r) {
+						log::info!("nursery: {} ({}) is final", txid, kind);
+						let _ = self.events.send(NurseryEvent::Final { txid });
+					}
+				}
+			}
+			if !pending_to_pending.is_empty() {
+				let batch = std::mem::take(pending_to_pending);
+				let raw: Vec<[u8; 32]> = batch.iter().map(|(_, r)| *r).collect();
+				let mut updated = self.store.nursery_set_states_batch(&raw, NurseryState::Final, NurseryState::Pending).await?;
+				for (txid, r) in batch {
+					if updated.remove(&r) {
+						let _ = self.events.send(NurseryEvent::Unfinal { txid });
+					}
+				}
+			}
+			Ok(())
+		})
 	}
 
 	/// Whether the transaction `txid`, a round, cannot confirm while the
