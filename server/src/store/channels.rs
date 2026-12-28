@@ -6,6 +6,8 @@
 //! transaction, so a state, a payment into the channel and the coin's being
 //! given up in a participation happen one at a time.
 
+use std::collections::{HashMap, HashSet};
+
 use tokio_postgres::GenericClient;
 
 use super::{array32, Store, StoreError};
@@ -187,6 +189,25 @@ impl Store {
 		latest_state(&**conn, leaf).await
 	}
 
+	/// Batched [`Self::channel_latest`] for many channels at once.
+	pub async fn channel_latest_batch(&self, leaves: &[[u8; 32]]) -> Result<HashMap<[u8; 32], ChannelStateRow>, StoreError> {
+		if leaves.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let ids: Vec<&[u8]> = leaves.iter().map(|id| &id[..]).collect();
+		let rows = conn.query(
+			&format!("SELECT DISTINCT ON (leaf_id) {} FROM channel_state WHERE leaf_id = ANY($1) ORDER BY leaf_id, number DESC", STATE_COLUMNS),
+			&[&ids],
+		).await?;
+		let mut out = HashMap::with_capacity(rows.len());
+		for r in &rows {
+			let row = state_row(r)?;
+			out.insert(row.leaf_id, row);
+		}
+		Ok(out)
+	}
+
 	/// The latest signed state of channel `leaf` past its opening.
 	pub async fn channel_latest_signed(&self, leaf: &[u8; 32]) -> Result<Option<ChannelStateRow>, StoreError> {
 		let conn = self.conn().await?;
@@ -217,14 +238,14 @@ impl Store {
 	/// Every output of a channel coin's scripts sighted on the chain
 	/// (its leaf, or the output of one of its states) that has no live forfeit,
 	/// where the channel has a state past its opening that both sides signed:
-	/// `(leaf id, txid, vout)`, oldest first. Includes coins currently marked
-	/// `spent` by a pending participation that has not yet signed a forfeit so
-	/// a deferred participation cannot shield a stale state from the watcher
-	/// ([`crate::watcher`]).
-	pub async fn live_channel_sightings(&self) -> Result<Vec<([u8; 32], [u8; 32], u32)>, StoreError> {
+	/// `(leaf id, txid, vout, script_pubkey)`, oldest first. Includes coins
+	/// currently marked `spent` by a pending participation that has not yet
+	/// signed a forfeit so a deferred participation cannot shield a stale state
+	/// from the watcher ([`crate::watcher`]).
+	pub async fn live_channel_sightings(&self) -> Result<Vec<([u8; 32], [u8; 32], u32, Vec<u8>)>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(
-			"SELECT a.leaf_id, s.txid, s.vout FROM script_sighting s
+			"SELECT a.leaf_id, s.txid, s.vout, s.script_pubkey FROM script_sighting s
 			 JOIN arca_script a ON a.script_pubkey = s.script_pubkey
 			 JOIN leaf l ON l.leaf_id = a.leaf_id
 			 WHERE a.kind = 'leaf' AND l.state IN ('live', 'spent')
@@ -234,7 +255,7 @@ impl Store {
 			 ORDER BY s.seen_at, s.txid, s.vout",
 			&[],
 		).await?;
-		rows.iter().map(|r| Ok((array32(r.get(0), "leaf id")?, array32(r.get(1), "txid")?, r.get::<_, i32>(2) as u32))).collect()
+		rows.iter().map(|r| Ok((array32(r.get(0), "leaf id")?, array32(r.get(1), "txid")?, r.get::<_, i32>(2) as u32, r.get(3)))).collect()
 	}
 
 	/// The active pending participation (with no forfeit) currently holding
@@ -249,6 +270,23 @@ impl Store {
 			&[&&leaf_id[..]],
 		).await?;
 		row.map(|r| array32(r.get(0), "participation id")).transpose()
+	}
+
+	/// Batched form of [`Self::pending_participation_of`]: returns the subset
+	/// of `leaves` currently held by an active `pending` participation.
+	pub async fn pending_participations_batch(&self, leaves: &[[u8; 32]]) -> Result<HashSet<[u8; 32]>, StoreError> {
+		if leaves.is_empty() {
+			return Ok(HashSet::new());
+		}
+		let conn = self.conn().await?;
+		let ids: Vec<&[u8]> = leaves.iter().map(|id| &id[..]).collect();
+		let rows = conn.query(
+			"SELECT DISTINCT pi.leaf_id FROM participation_input pi
+			 JOIN participation p ON p.participation_id = pi.participation_id
+			 WHERE pi.leaf_id = ANY($1) AND pi.active AND p.state = 'pending'",
+			&[&ids],
+		).await?;
+		rows.iter().map(|r| array32(r.get(0), "leaf id")).collect()
 	}
 
 	/// The highest credit note of channel `leaf`, signed or not.

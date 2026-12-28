@@ -2698,4 +2698,109 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 	assert_eq!(counts.get(&spk_tree_seen), Some(&2));
 	assert_eq!(counts.get(&spk_tree_unseen), None);
 	assert_eq!(counts.get(&spk_absent), None);
+
+	// 7. channel_latest_batch & pending_participations_batch & pending_change_batch
+	//    match scalar equivalents cleanly.
+	assert!(s.channel_latest_batch(&[]).await.unwrap().is_empty());
+	assert!(s.pending_participations_batch(&[]).await.unwrap().is_empty());
+	assert!(s.pending_change_batch(&[]).await.unwrap().is_empty());
+	let ch_sig = [0x42u8; 64];
+	conn.execute(
+		"INSERT INTO channel_state (leaf_id, number, owner_balance, operator_balance, folded, owner_sig, operator_sig)
+		 VALUES ($1, 1, 100, 100, 0, $3, $3),
+		        ($1, 2, 120, 80, 0, $3, NULL),
+		        ($2, 1, 50, 50, 0, $3, $3)",
+		&[&&c_none.leaf_id[..], &&c_mem.leaf_id[..], &&ch_sig[..]],
+	).await.unwrap();
+	let latest_batch = s.channel_latest_batch(&[c_none.leaf_id, c_mem.leaf_id, c_blk.leaf_id, absent_leaf, c_none.leaf_id]).await.unwrap();
+	for lid in [c_none.leaf_id, c_mem.leaf_id, c_blk.leaf_id, absent_leaf] {
+		assert_eq!(latest_batch.get(&lid).cloned(), s.channel_latest(&lid).await.unwrap(), "channel_latest_batch mismatch for {:?}", lid);
+	}
+	assert_eq!(latest_batch[&c_none.leaf_id].state.number, 2);
+	assert!(latest_batch[&c_none.leaf_id].operator_sig.is_none());
+	assert_eq!(latest_batch[&c_mem.leaf_id].state.number, 1);
+	assert!(latest_batch[&c_mem.leaf_id].operator_sig.is_some());
+
+	let p_pend_ch = [0xd9u8; 32];
+	let uh_pend_ch = [0x59u8; 32];
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
+		 VALUES ($1, $2, $2, 1, NULL, 'pending', 338)",
+		&[&&p_pend_ch[..], &&uh_pend_ch[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO participation_input (participation_id, idx, leaf_id, asset, value, margin, attestation, active)
+		 VALUES ($1, 0, $2, $4, 1000, 100, $5, true), ($1, 1, $3, $4, 1000, 100, $5, false)",
+		&[&&p_pend_ch[..], &&c_none.leaf_id[..], &&c_mem.leaf_id[..], &asset_bytes, &&ch_sig[..]],
+	).await.unwrap();
+	let pend_set = s.pending_participations_batch(&[c_none.leaf_id, c_mem.leaf_id, absent_leaf, c_none.leaf_id]).await.unwrap();
+	for lid in [c_none.leaf_id, c_mem.leaf_id, absent_leaf] {
+		assert_eq!(pend_set.contains(&lid), s.pending_participation_of(&lid).await.unwrap().is_some(), "pending_participations_batch mismatch for {:?}", lid);
+	}
+	assert!(pend_set.contains(&c_none.leaf_id));
+	assert!(!pend_set.contains(&c_mem.leaf_id));
+
+	// Populate multi-asset pending watcher change coins (including shared-txid outputs,
+	// a 2-hop pending parent chain, a confirmed ancestor stopping recursion, a spent coin,
+	// and a non-pending nursery tx) and verify exact depths, value-DESC ordering,
+	// duplicate-asset deduplication, and normalized equivalence with scalar pending_change.
+	let pc_asset1 = [0xeeu8; 32];
+	let pc_asset2 = [0xefu8; 32];
+	let wk_spk = vec![0x51u8, 0x20, 0xfe, 0x01];
+	let tx_p1 = [0x61u8; 32];
+	let tx_p2 = [0x62u8; 32];
+	let tx_done = [0x63u8; 32];
+	conn.execute(
+		"INSERT INTO wallet_key (chain, idx, script_pubkey) VALUES (0, 999, $1)",
+		&[&wk_spk],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO watcher_tx (txid, kind, subject, detail)
+		 VALUES ($1, 'sweep', $1, 'p1'), ($2, 'sweep', $2, 'p2'), ($3, 'sweep', $3, 'done')",
+		&[&&tx_p1[..], &&tx_p2[..], &&tx_done[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO nursery_tx (txid, tx, kind, state)
+		 VALUES ($1, $5, 'watcher', 'pending'),
+		        ($2, $5, 'watcher', 'pending'),
+		        ($3, $5, 'watcher', 'pending'),
+		        ($4, $5, 'watcher', 'final')",
+		&[&&wtx0[..], &&tx_p1[..], &&tx_p2[..], &&tx_done[..], &raw_tx],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO watcher_input (prev_txid, prev_vout, txid)
+		 VALUES ($1, 0, $2), ($2, 0, $3)",
+		&[&&wtx0[..], &&tx_p1[..], &&tx_p2[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO wallet_coin (txid, vout, asset, value, script_pubkey, found_in, spent_by)
+		 VALUES ($1, 0, $4, 500,  $6, NULL, NULL),
+		        ($1, 1, $5, 900,  $6, NULL, NULL),
+		        ($2, 0, $4, 700,  $6, NULL, NULL),
+		        ($2, 1, $5, 1200, $6, NULL, $3),
+		        ($3, 0, $4, 2000, $6, NULL, NULL)",
+		&[&&tx_p1[..], &&tx_p2[..], &&tx_done[..], &&pc_asset1[..], &&pc_asset2[..], &wk_spk],
+	).await.unwrap();
+
+	let pc_batch = s.pending_change_batch(&[pc_asset1, pc_asset2]).await.unwrap();
+	let pc_dup = s.pending_change_batch(&[pc_asset1, pc_asset2, pc_asset1]).await.unwrap();
+	assert_eq!(pc_batch, pc_dup, "duplicate assets must not duplicate pending_change_batch rows");
+	let summary = |rows: &[(server::store::WalletCoin, u32)]| -> Vec<([u8; 32], u32, [u8; 32], u64, u32)> {
+		rows.iter().map(|(c, d)| (c.txid, c.vout, c.asset, c.value, *d)).collect()
+	};
+	assert_eq!(
+		summary(&pc_batch),
+		vec![
+			(tx_p1, 1, pc_asset2, 900, 1),
+			(tx_p2, 0, pc_asset1, 700, 2),
+			(tx_p1, 0, pc_asset1, 500, 1),
+		],
+		"pending_change_batch must order globally by value DESC with exact ancestor depths",
+	);
+	let mut batch_norm = summary(&pc_batch);
+	batch_norm.sort();
+	let mut scalar_norm = summary(&s.pending_change(&pc_asset1).await.unwrap());
+	scalar_norm.extend(summary(&s.pending_change(&pc_asset2).await.unwrap()));
+	scalar_norm.sort();
+	assert_eq!(batch_norm, scalar_norm);
 }

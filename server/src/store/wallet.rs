@@ -1,6 +1,6 @@
 //! The on-chain wallet's keys and coins.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::{array32, Store, StoreError};
 
@@ -362,28 +362,46 @@ impl Store {
 	/// not final), each with how many of the watcher's transactions it rests
 	/// on, its own included, whether or not a block holds them.
 	pub async fn pending_change(&self, asset: &[u8; 32]) -> Result<Vec<(WalletCoin, u32)>, StoreError> {
+		self.pending_change_batch(&[*asset]).await
+	}
+
+	/// Batched form of [`Self::pending_change`] across all requested `assets`,
+	/// deduplicating ancestor-depth queries by `txid`.
+	pub async fn pending_change_batch(&self, assets: &[[u8; 32]]) -> Result<Vec<(WalletCoin, u32)>, StoreError> {
+		if assets.is_empty() {
+			return Ok(vec![]);
+		}
 		let conn = self.conn().await?;
+		let raw: Vec<&[u8]> = assets.iter().map(|a| &a[..]).collect();
 		let rows = conn.query(
 			&format!("{} JOIN watcher_tx w ON w.txid = c.txid JOIN nursery_tx n ON n.txid = c.txid
-				WHERE c.spent_by IS NULL AND c.asset = $1 AND n.state = 'pending'
+				WHERE c.spent_by IS NULL AND c.asset = ANY($1) AND n.state = 'pending'
 				ORDER BY c.value DESC", COIN_QUERY),
-			&[&&asset[..]],
+			&[&raw],
 		).await?;
-		let mut out = vec![];
+		let mut depths: HashMap<[u8; 32], u32> = HashMap::new();
+		let mut out = Vec::with_capacity(rows.len());
 		for r in &rows {
 			let c = coin(r)?;
-			let depth = conn.query_one(
-				"WITH RECURSIVE anc(txid, d) AS (
-				   SELECT $1::bytea, 0
-				   UNION
-				   SELECT wi.prev_txid, anc.d + 1 FROM anc
-				   JOIN watcher_input wi ON wi.txid = anc.txid
-				   JOIN nursery_tx n ON n.txid = wi.prev_txid AND n.state = 'pending'
-				   WHERE anc.d < 50 AND NOT EXISTS (SELECT 1 FROM tx_block t WHERE t.txid = wi.prev_txid))
-				 SELECT count(DISTINCT txid) FROM anc",
-				&[&&c.txid[..]],
-			).await?;
-			out.push((c, depth.get::<_, i64>(0) as u32));
+			let depth = if let Some(&d) = depths.get(&c.txid) {
+				d
+			} else {
+				let row = conn.query_one(
+					"WITH RECURSIVE anc(txid, d) AS (
+					   SELECT $1::bytea, 0
+					   UNION
+					   SELECT wi.prev_txid, anc.d + 1 FROM anc
+					   JOIN watcher_input wi ON wi.txid = anc.txid
+					   JOIN nursery_tx n ON n.txid = wi.prev_txid AND n.state = 'pending'
+					   WHERE anc.d < 50 AND NOT EXISTS (SELECT 1 FROM tx_block t WHERE t.txid = wi.prev_txid))
+					 SELECT count(DISTINCT txid) FROM anc",
+					&[&&c.txid[..]],
+				).await?;
+				let d = row.get::<_, i64>(0) as u32;
+				depths.insert(c.txid, d);
+				d
+			};
+			out.push((c, depth));
 		}
 		Ok(out)
 	}
