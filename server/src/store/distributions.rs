@@ -139,6 +139,27 @@ impl Store {
 		Ok(conn.query_opt("SELECT 1 FROM distribution WHERE participation_id = $1", &[&&id[..]]).await?.is_some())
 	}
 
+	/// Batched equivalent of [`Store::is_distribution`]: returns the subset of
+	/// `ids` that are distributions.
+	pub async fn distribution_ids_batch(&self, ids: &[[u8; 32]]) -> Result<std::collections::HashSet<[u8; 32]>, StoreError> {
+		if ids.is_empty() {
+			return Ok(std::collections::HashSet::new());
+		}
+		let mut unique: Vec<&[u8]> = Vec::with_capacity(ids.len());
+		let mut seen: std::collections::HashSet<&[u8; 32]> = std::collections::HashSet::with_capacity(ids.len());
+		for id in ids {
+			if seen.insert(id) {
+				unique.push(&id[..]);
+			}
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT participation_id FROM distribution WHERE participation_id = ANY($1::bytea[])",
+			&[&unique],
+		).await?;
+		rows.iter().map(|r| array32(r.get(0), "participation id")).collect()
+	}
+
 	/// Every claim under one of `keys`, the newest distribution first, at
 	/// most `limit`.
 	pub async fn claims_named(&self, keys: &[[u8; 32]], limit: i64) -> Result<Vec<ClaimRow>, StoreError> {
