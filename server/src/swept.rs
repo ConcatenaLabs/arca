@@ -91,8 +91,8 @@ impl Watcher {
 			// row, so one coin never keeps a sweep from being counted.
 			let (owner, asset, value, owner_nonce) = match coins::resolve(&self.store, &policy, &LeafId(leaf)).await {
 				Ok(c) => {
-					if c.coin.leaf.htlc.is_some() {
-						log::info!("watcher: the sweep {} took htlc-1 leaf {}, which its payment's own paths settle: nothing is owed for it",
+					if c.coin.leaf.htlc.is_some() || c.coin.leaf.lock.is_some() {
+						log::info!("watcher: the sweep {} took htlc/lock leaf {}, which its payment's own paths settle: nothing is owed for it",
 							Txid::from_byte_array(*sweep), LeafId(leaf));
 						continue;
 					}
@@ -257,12 +257,13 @@ fn unhanded_owed(row: &crate::store::LeafRow, bl: &crate::store::BatchLeafRow) -
 	Ok(Unhanded::Plain { owner: row.owner_key, asset, value: row.value, nonce: bl.owner_nonce })
 }
 
-/// Whether a coin's own leaf is an `htlc-1` leaf, as its record names it.
+/// Whether a coin's own leaf is an HTLC or lock leaf (`htlc-1`..`htlc-4`),
+/// as its record names it.
 fn htlc_of(record: &CoinRecord) -> bool {
 	match record {
 		CoinRecord::Leaf { record, .. } => record.htlc.is_some(),
 		CoinRecord::Accumulator { record, .. } => record.htlc.is_some(),
-		CoinRecord::Transfer(t) => t.leaf.htlc.is_some(),
+		CoinRecord::Transfer(t) => t.leaf.htlc.is_some() || t.leaf.lock.is_some(),
 		CoinRecord::Fill(_) | CoinRecord::Board(_) => false,
 	}
 }

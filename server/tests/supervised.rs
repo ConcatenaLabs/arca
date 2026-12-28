@@ -1356,3 +1356,211 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 	assert_eq!(refund_tx.output[0].asset.explicit(), Some(z));
 	assert_eq!(refund_tx.output[0].value.explicit(), Some(200_000), "zero-allowance htlc-3 refund lands full Z value");
 }
+
+/// A swept coin of a supervised asset cannot bypass a freeze through
+/// `owed_claim`, round construction (`Rounds::still_good`), or preimage
+/// release (`Forfeits::forfeit_leaves`), and an unfrozen swept coin cannot be
+/// repaid into a frozen landing. Once the freeze is lifted and the lifting
+/// block is final, the claim completes normally.
+#[tokio::test(flavor = "multi_thread")]
+async fn swept_supervised_coin_respects_freezes_across_claim_round_and_release() {
+	use common::client::output_json;
+	use common::rounds::advance_mtp;
+
+	let mut r = Running::start_with(|c, _| {
+		c.watcher.unroll_at_release = false;
+		c.batches.no_sweep = false;
+	}).await;
+	let iss = tokio::task::block_in_place(|| issue_supervised(&mut r));
+	let z = iss.z;
+	let cookie = r.signer.dir.join("node.cookie");
+	std::fs::write(&cookie, "arca:arca").unwrap();
+	let genesis = r.chain.genesis_hash();
+	let node_url = format!("http://127.0.0.1:{}/", r.rt.node.rpc_port());
+	tokio::task::block_in_place(|| r.signer.restart_with(genesis, &["--supervision-node".into(), node_url,
+		"--supervision-cookie".into(), cookie.to_str().unwrap().into()]));
+	let mut config = r.config.clone();
+	let mut z_sec = AssetSection::new(z, MIN_LEAF);
+	z_sec.supervised = Some(SupervisedSection { landing_allowance: Some("0".into()) });
+	config.assets.push(z_sec);
+	r.server.reload(&config).await.unwrap();
+	r.config = config;
+
+	r.fund_wallet_in(z, 50_000_000).await;
+	for _ in 0..4 {
+		r.fund_wallet_in(r.x, 10_000_000).await;
+	}
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+
+	let (alice, bob, carol) = (Holder::new("owed alice"), Holder::new("owed bob"), Holder::new("owed carol"));
+	let ak0 = keypair("owed alice board");
+	let (arec, atx, aok) = board_z(&mut r, z, &ak0, VALUE, Some(alice.landing2(0)));
+	aok.ok();
+	let ck0 = keypair("owed carol board");
+	let (crec, ctx, cok) = board_z(&mut r, z, &ck0, VALUE, Some(carol.landing2(0)));
+	cok.ok();
+	r.produce().await;
+	r.bury().await;
+	let (aid, cid) = (arec.leaf_id(), crec.leaf_id());
+	let http = r.http.clone();
+	r.wait("alice and carol boards credited", || {
+		http.board_status(&aid).json["state"] == "credited" && http.board_status(&cid).json["state"] == "credited"
+	}).await;
+	let a_board = Coin { held: Held { key: ak0, nonce: arec.owner_nonce, id: aid, record: CoinRecord::Board(arec) }, bases: vec![atx] };
+	let c_board = Coin { held: Held { key: ck0, nonce: crec.owner_nonce, id: cid, record: CoinRecord::Board(crec) }, bases: vec![ctx] };
+
+	// Refresh Alice and Carol into round batch leaves, then stay away past expiry so the batch is swept.
+	let ak1 = keypair("owed alice leaf");
+	let (a_leaf, _) = refresh_landing(&mut r, &a_board, &ak1, alice.landing2(0)).await;
+	let ck1 = keypair("owed carol leaf");
+	let (c_leaf, _) = refresh_landing(&mut r, &c_board, &ck1, carol.landing2(0)).await;
+
+	// Advance past batch expiry, release, and sweep notice; run watcher + bury so both coins become owed.
+	advance_mtp(&r, 32 * 86_400).await;
+	r.produce().await;
+	for _ in 0..6 {
+		r.synced().await;
+		r.server.watcher.pass().await.unwrap();
+		common::flow::broadcast_all(&r).await;
+		r.produce().await;
+		r.bury().await;
+		r.synced().await;
+		r.server.nursery.pass().await.unwrap();
+		r.server.watcher.pass().await.unwrap();
+		if r.server.store.owed_entry(&a_leaf.held.id.0).await.unwrap().is_some()
+			&& r.server.store.owed_entry(&c_leaf.held.id.0).await.unwrap().is_some()
+		{
+			break;
+		}
+		advance_mtp(&r, 2 * 86_400).await;
+		r.produce().await;
+	}
+	let a_owed = r.server.store.owed_entry(&a_leaf.held.id.0).await.unwrap().expect("alice swept coin must be owed");
+	let c_owed = r.server.store.owed_entry(&c_leaf.held.id.0).await.unwrap().expect("carol swept coin must be owed");
+	assert_eq!(a_owed.state, server::store::OwedState::Owed, "alice swept coin must be in owed state");
+	assert_eq!(c_owed.state, server::store::OwedState::Owed, "carol swept coin must be in owed state");
+
+	let make_claim = |r: &Running, coin: &LeafId, signer: &Keypair, leaf: &server::participations::OutputRequest, leaf_key: &Keypair| {
+		let id = server::owed::repayment_id(&r.chain, &xonly(&r.s), leaf);
+		let mut l = output_json(leaf)["leaf"].clone();
+		l["key_proof"] = json!(hex(sign_digest(leaf_key, &server::participations::key_proof_digest(&id), &random32()).as_ref()));
+		let digest = server::owed::claim_digest(&r.chain, &xonly(&r.s), coin, &id);
+		(json!({"leaf_id": coin.to_string(), "leaf": l, "signature": hex(sign_digest(signer, &digest, &random32()).as_ref())}), id)
+	};
+
+	// 1. Freeze Alice: Alice cannot claim her swept coin into Bob's unfrozen landing,
+	//    and unfrozen Carol cannot claim into Alice's frozen landing.
+	let (f1_op, f1_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&alice.script())));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+
+	let ak_try1 = keypair("owed alice bypass");
+	let (w_bypass, _) = want_landing(&ak_try1, z, a_owed.owed(), bob.landing2(0));
+	let (body_bypass, _) = make_claim(&r, &a_leaf.held.id, &ak1, &w_bypass, &ak_try1);
+	refused("frozen alice claiming swept coin into bob's unfrozen landing", r.http.post("owed_claim", &body_bypass), "frozen");
+
+	let ck_try1 = keypair("owed carol to frozen alice");
+	let (w_to_frozen, _) = want_landing(&ck_try1, z, c_owed.owed(), alice.landing2(0));
+	let (body_to_frozen, _) = make_claim(&r, &c_leaf.held.id, &ck1, &w_to_frozen, &ck_try1);
+	refused("unfrozen carol claiming swept coin into alice's frozen landing", r.http.post("owed_claim", &body_to_frozen), "frozen");
+
+	// 2. Lift Alice's freeze: while the lifting block is NOT yet final, the
+	//    supervision_hold must still refuse `owed_claim`. Once buried final,
+	//    Alice's claim succeeds (pending).
+	tokio::task::block_in_place(|| iss.lift(&mut r, f1_op, &f1_target));
+	r.produce().await;
+	r.synced().await;
+	// First observe records the lifting block height while it is not yet buried final.
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	refused("alice claiming swept coin during non-final lifting hold", r.http.post("owed_claim", &body_bypass), "frozen");
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+
+	let ak_claim1 = keypair("owed alice claim1");
+	let (w_c1, _) = want_landing(&ak_claim1, z, a_owed.owed(), bob.landing2(0));
+	let (body_c1, pid1) = make_claim(&r, &a_leaf.held.id, &ak1, &w_c1, &ak_claim1);
+	assert_eq!(r.http.post("owed_claim", &body_c1).ok()["state"], "pending");
+
+	// 3. Re-freeze Alice BEFORE round build: idempotent retry is refused (`frozen`)
+	//    and `run_round` voids the repayment participation (`Rounds::still_good`),
+	//    after which `watcher.pass()` (`settle_owed`) returns the entry to `owed`.
+	let (f2_op, f2_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&alice.script())));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	refused("idempotent retry of claimed owed coin after re-freeze", r.http.post("owed_claim", &body_c1), "frozen");
+	let _ = r.server.rounds.run_round().await.unwrap();
+	assert_eq!(status(&r, &pid1)["state"], "void", "re-frozen swept coin repayment must be voided by still_good");
+	r.server.watcher.pass().await.unwrap();
+	assert_eq!(r.server.store.owed_entry(&a_leaf.held.id.0).await.unwrap().unwrap().state, server::store::OwedState::Owed);
+
+	// 4. Lift freeze (final), claim again, build and finalize the round, then re-freeze
+	//    BEFORE `forfeit_leaves`: preimage release must be refused (`frozen`).
+	tokio::task::block_in_place(|| iss.lift(&mut r, f2_op, &f2_target));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+
+	let ak_claim2 = keypair("owed alice claim2");
+	let (w_c2, nonce_c2) = want_landing(&ak_claim2, z, a_owed.owed(), bob.landing2(0));
+	let (body_c2, pid2) = make_claim(&r, &a_leaf.held.id, &ak1, &w_c2, &ak_claim2);
+	assert_eq!(r.http.post("owed_claim", &body_c2).ok()["state"], "pending");
+	let built = r.server.rounds.run_round().await.unwrap().expect("round builds for unfrozen repayment");
+	r.produce().await;
+	r.bury().await;
+	round_final(&r, &built.tx.txid()).await;
+	let (valid2, record2, _) = validate_new_leaf(&r, &pid2, 0, &ak_claim2, &nonce_c2);
+
+	let (f3_op, f3_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&alice.script())));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	let release_body = json!({"participation_id": hex(&pid2), "forfeits": [],
+		"leaves": [auths_json(&valid2, &ak_claim2, created(&record2))]});
+	refused("forfeit_leaves on repayment after swept coin re-frozen", r.http.post("forfeit_leaves", &release_body), "frozen");
+
+	// 5. Lift Alice's freeze (final), then freeze Bob's OUTPUT landing before
+	//    `forfeit_leaves`: preimage release must STILL be refused (`frozen`) by
+	//    the zero-input output-landing check. Once Bob is unfrozen (final),
+	//    `forfeit_leaves` releases the preimage and `watcher.pass()` marks the
+	//    owed entry `repaid`.
+	tokio::task::block_in_place(|| iss.lift(&mut r, f3_op, &f3_target));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+
+	let (f4_op, f4_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&bob.script())));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	refused("forfeit_leaves on repayment after output landing (bob) frozen", r.http.post("forfeit_leaves", &release_body), "frozen");
+
+	tokio::task::block_in_place(|| iss.lift(&mut r, f4_op, &f4_target));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+
+	let done = r.http.post("forfeit_leaves", &release_body).ok();
+	assert_eq!(done["state"], "released", "{}", done);
+	r.server.watcher.pass().await.unwrap();
+	assert_eq!(r.server.store.owed_entry(&a_leaf.held.id.0).await.unwrap().unwrap().state, server::store::OwedState::Repaid);
+}

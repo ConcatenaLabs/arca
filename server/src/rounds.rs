@@ -2342,6 +2342,29 @@ impl Rounds {
 			},
 		}
 		if p.inputs.is_empty() {
+			// A repayment participation has no input coins: re-check the swept
+			// coin it repays against supervision freezes before including it in
+			// a round, so a freeze after `owed_claim` cannot be bypassed.
+			if let Some(owed) = self.store.owed_repaid_by(&p.id).await? {
+				match crate::supervision::gate(&self.store, &self.finality, &self.params, &[LeafId(owed.leaf_id)]).await {
+					Ok(()) => {},
+					Err(e @ (crate::supervision::SupervisionError::Frozen { .. }
+						| crate::supervision::SupervisionError::FrozenProgram { .. }
+						| crate::supervision::SupervisionError::NotLanding { .. })) =>
+					{
+						let why = e.to_string();
+						let voided = self.store.void_participation(&p.id, &why).await?;
+						log::warn!("participation {} is voided (voided: {}): {}", crate::signer::hex(&p.id), voided, why);
+						return Ok(false);
+					},
+					Err(crate::supervision::SupervisionError::Store(e)) => return Err(e.into()),
+					Err(e) => {
+						log::warn!("participation {} waits: {}", crate::signer::hex(&p.id), e);
+						self.store.set_waiting(&p.id, Some(&format!("the freeze of its owed coin could not be read: {}", e))).await?;
+						return Ok(false);
+					},
+				}
+			}
 			for o in &p.outputs {
 				let asset = AssetId::from_byte_array(o.asset);
 				if let WantedKind::Leaf { landing: Some(l), .. } = &o.kind {

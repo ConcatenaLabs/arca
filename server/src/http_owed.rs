@@ -74,7 +74,7 @@ pub(super) async fn owed_claim(State(app): State<Arc<App>>, body: Result<Bytes, 
 	}
 	let key_proof = sig(l.key_proof.as_deref().ok_or_else(|| Refusal::malformed("the leaf wanted carries no key proof"))?)?;
 	let binding = binding(&app, &owner, l.mailbox.as_deref(), l.mailbox_proof.as_deref())?;
-	let id = crate::owed::claim(&app.store, &app.params, &ClaimRequest { coin: leaf_id(&req.leaf_id)?, leaf, key_proof,
+	let id = crate::owed::claim(&app.store, app.rounds.finality(), &app.params, &ClaimRequest { coin: leaf_id(&req.leaf_id)?, leaf, key_proof,
 		signature: sig(&req.signature)? }).await?;
 	if let Some((mailbox, proof)) = binding {
 		app.store.bind_mailbox(&owner.serialize(), &mailbox.serialize(), proof.as_ref()).await?;

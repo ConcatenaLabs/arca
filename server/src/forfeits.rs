@@ -296,7 +296,8 @@ impl Forfeits {
 		// A repayment of a swept coin completes only while the sweep that
 		// took the coin is final: while a rollback holds it out, the coin is
 		// back in its batch, its holder's there.
-		if let Some(o) = self.store.owed_repaid_by(&id).await? {
+		let owed = self.store.owed_repaid_by(&id).await?;
+		if let Some(o) = &owed {
 			if o.state == crate::store::OwedState::Withdrawn {
 				return Err(ForfeitError::SweepNotFinal(Txid::from_byte_array(o.sweep_txid).to_string()));
 			}
@@ -332,9 +333,22 @@ impl Forfeits {
 
 		// A coin whose holder was frozen since the participation was taken
 		// is given up for nothing: no forfeit of it is taken, as nothing has
-		// moved until one is.
+		// moved until one is. For a zero-input repayment or receive, re-check
+		// both the swept coin (if any) and the output landings before releasing
+		// the preimage.
 		if p.state != ParticipationState::Released {
 			crate::supervision::gate(&self.store, &self.finality, &self.params, &given).await?;
+			if let Some(o) = &owed {
+				crate::supervision::gate(&self.store, &self.finality, &self.params, &[LeafId(o.leaf_id)]).await?;
+			}
+			if p.inputs.is_empty() {
+				for o in &p.outputs {
+					if let crate::store::WantedKind::Leaf { landing: Some(l), .. } = &o.kind {
+						crate::supervision::check_program(&self.store, &self.finality, &self.params,
+							AssetId::from_byte_array(o.asset), &l.program).await?;
+					}
+				}
+			}
 		}
 
 		// Each forfeit, verified against the one the server builds.

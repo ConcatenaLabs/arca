@@ -147,12 +147,40 @@ pub async fn gate_inputs(store: &Store, finality: &FinalityService, params: &Par
 			continue;
 		}
 		let rec = CoinRecord::from_bytes(&row.record).ok();
-		let landing = match (&rec, lock_spend) {
-			(Some(r), Some(arca_covenant::LockSpend::Refund)) => r.refund_landing().or_else(|| r.landing()),
-			(Some(r), _) => r.landing(),
-			(None, _) => None,
+		let (landing, extra_landing) = match (&rec, lock_spend) {
+			(Some(r), Some(arca_covenant::LockSpend::Refund)) => (r.refund_landing().or_else(|| r.landing()), None),
+			(Some(r), Some(arca_covenant::LockSpend::Claim { .. })) => (r.landing(), None),
+			// Without an explicit lock spend path, fail closed on both payee
+			// and payer landings for an `htlc-4` lock coin.
+			(Some(r), None) => (r.landing(), r.refund_landing()),
+			(None, spend) if row.record.is_empty() && !matches!(spend, Some(arca_covenant::LockSpend::Refund)) => {
+				let l = match store.batch_leaf(&id.0).await? {
+					Some(bl) => match bl.kind {
+						arca_covenant::BatchKind::Tree => match arca_covenant::LeafRecord::from_bytes(&bl.record) {
+							Ok(r) => r.leaf().landing,
+							Err(e) => {
+								log::warn!("supervision: batch leaf {} record could not be decoded: {}", id, e);
+								None
+							},
+						},
+						arca_covenant::BatchKind::Accumulator => match arca_covenant::AccumulatorRecord::from_bytes(&bl.record) {
+							Ok(r) => r.leaf().landing,
+							Err(e) => {
+								log::warn!("supervision: batch accumulator {} record could not be decoded: {}", id, e);
+								None
+							},
+						},
+					},
+					None => None,
+				};
+				(l, None)
+			},
+			(None, _) => (None, None),
 		};
 		check(store, finality, id, asset, landing.as_ref()).await?;
+		if let Some(extra) = extra_landing.as_ref() {
+			check(store, finality, id, asset, Some(extra)).await?;
+		}
 	}
 	Ok(())
 }
