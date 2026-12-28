@@ -2907,4 +2907,148 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 	assert_eq!(wc_batch.get(&(wtx1, 1)), Some(&tx_done));
 	assert_eq!(wc_batch.get(&(wtx1, 1)).copied(), s.wallet_coin_at(&wtx1, 1).await.unwrap().and_then(|c| c.spent_by));
 	assert_eq!(wc_batch.get(&(wtx1, 0)).copied(), s.wallet_coin_at(&wtx1, 0).await.unwrap().and_then(|c| c.spent_by));
+
+	// 10. node_consents_with(Reads::ahead(&s, &coins), ...) matches scalar node_consents(&s, ...)
+	//     across a 2-hop delegation chain + direct release with multiple releases per coin,
+	//     ignoring decoy-node and retired releases, and serves the identical consent from
+	//     prefetched CoinReads after deleting both node_release and delegation rows.
+	let secp = elements::secp256k1_zkp::Secp256k1::new();
+	let xonly = |seed: u8| {
+		elements::secp256k1_zkp::SecretKey::from_slice(&[seed; 32]).unwrap()
+			.x_only_public_key(&secp).0
+	};
+	let nc_node = [0xd1u8; 32];
+	let nc_decoy_node = [0xd2u8; 32];
+	let nc_key0 = xonly(11);
+	let nc_key_mid = xonly(12);
+	let nc_key_out = xonly(13);
+	let nc_key1 = xonly(14);
+	let mut nc_c0 = coin(240, s.issue_nonce().await.unwrap());
+	let mut nc_cmid = coin(241, s.issue_nonce().await.unwrap());
+	let mut nc_cout = coin(242, s.issue_nonce().await.unwrap());
+	let mut nc_c1 = coin(243, s.issue_nonce().await.unwrap());
+	for (c, k) in [
+		(&mut nc_c0, nc_key0),
+		(&mut nc_cmid, nc_key_mid),
+		(&mut nc_cout, nc_key_out),
+		(&mut nc_c1, nc_key1),
+	] {
+		c.owner_key = k.serialize();
+		c.record = vec![];
+	}
+	s.insert_coins(&[nc_c0.clone(), nc_cmid.clone(), nc_cout.clone(), nc_c1.clone()]).await.unwrap();
+	let nc_slot0 = nc_c0.leaf_id;
+	let nc_mid0 = nc_cmid.leaf_id;
+	let nc_out0 = nc_cout.leaf_id;
+	let nc_slot1 = nc_c1.leaf_id;
+	let nc_tid1 = [0xd5u8; 32];
+	let nc_tid2 = [0xd6u8; 32];
+	let nc_req1 = [0xd7u8; 32];
+	let nc_req2 = [0xd8u8; 32];
+	let nc_conn_old = [0xd9u8; 32];
+	let nc_conn_new = [0xdau8; 32];
+	let nc_conn_decoy = [0xdbu8; 32];
+	let nc_sig_del1 = [0x03u8; 64];
+	let nc_sig_del2 = [0x04u8; 64];
+	let nc_sig_rel_old = [0x05u8; 64];
+	let nc_sig_rel_new = [0x06u8; 64];
+	for (lid, sb) in [(nc_slot0, nc_tid1), (nc_mid0, nc_tid2), (nc_out0, [0xdeu8; 32]), (nc_slot1, [0xdfu8; 32])] {
+		conn.execute(
+			"UPDATE leaf SET state = 'spent', spent_by = $2 WHERE leaf_id = $1",
+			&[&&lid[..], &&sb[..]],
+		).await.unwrap();
+	}
+	// 2-hop signed transfer chain: nc_slot0 -tid1-> nc_mid0 -tid2-> nc_out0.
+	for (tid, req, inp, out, out_key, sig) in [
+		(nc_tid1, nc_req1, nc_slot0, nc_mid0, nc_key_mid.serialize(), nc_sig_del1),
+		(nc_tid2, nc_req2, nc_mid0, nc_out0, nc_key_out.serialize(), nc_sig_del2),
+	] {
+		conn.execute(
+			"INSERT INTO transfer (transfer_id, request_hash, state) VALUES ($1, $2, 'signed')",
+			&[&&tid[..], &&req[..]],
+		).await.unwrap();
+		conn.execute(
+			"INSERT INTO transfer_input (transfer_id, idx, leaf_id, checkpoint_value, checkpoint_owner_sig, reassignment_owner_sig)
+			 VALUES ($1, 0, $2, 1000, $3, $3)",
+			&[&&tid[..], &&inp[..], &&sig[..]],
+		).await.unwrap();
+		conn.execute(
+			"INSERT INTO transfer_output (transfer_id, idx, leaf_id, mailbox_key) VALUES ($1, 0, $2, $3)",
+			&[&&tid[..], &&out[..], &&out_key[..]],
+		).await.unwrap();
+		conn.execute(
+			"INSERT INTO delegation (leaf_id, transfer_id, signature) VALUES ($1, $2, $3)",
+			&[&&inp[..], &&tid[..], &&sig[..]],
+		).await.unwrap();
+	}
+	// Two non-retired releases on nc_out0 (r_bcast < r_fin -> must pick latest r_fin),
+	// a newer retired release (r_lost > r_fin) on nc_node and a newer decoy-node release
+	// on nc_decoy_node (both must be ignored), plus one active release on nc_slot1.
+	conn.execute(
+		"INSERT INTO node_release (leaf_id, round_id, participation_id, node_hash, connector_asset, signature, retired)
+		 VALUES ($1, $2, $3, $6, $7, $8, false),
+		        ($1, $4, $3, $6, $9, $10, false),
+		        ($1, $15, $12, $6, $13, $8, true),
+		        ($1, $15, $12, $14, $13, $8, false),
+		        ($5, $4, $11, $6, $9, $10, false)",
+		&[
+			&&nc_out0[..], &r_bcast, &&rf_p1[..], &r_fin, &&nc_slot1[..],
+			&&nc_node[..], &&nc_conn_old[..], &&nc_sig_rel_old[..], &&nc_conn_new[..], &&nc_sig_rel_new[..],
+			&&rf_p2[..], &&rf_p3[..], &&nc_conn_decoy[..], &&nc_decoy_node[..], &r_lost,
+		],
+	).await.unwrap();
+	let mut nc_coins = s.coin_reads(&[nc_slot0, nc_slot1]).await.unwrap();
+	let hop1 = server::delegations::steps_from(&nc_coins, &nc_slot0).expect("hop 1 from slot0");
+	assert_eq!(hop1, vec![nc_mid0]);
+	nc_coins.extend(s.coin_reads(&hop1).await.unwrap());
+	let hop2 = server::delegations::steps_from(&nc_coins, &nc_mid0).expect("hop 2 from mid0");
+	assert_eq!(hop2, vec![nc_out0]);
+	nc_coins.extend(s.coin_reads(&hop2).await.unwrap());
+	for cid in [nc_slot0, nc_mid0, nc_out0, nc_slot1] {
+		assert!(nc_coins.has(&cid));
+	}
+	let nc_slots = [(nc_slot0, nc_key0), (nc_slot1, nc_key1)];
+	let scalar_consents = server::delegations::node_consents(&s, &nc_slots, nc_node).await.unwrap();
+	let ahead_consents = server::delegations::node_consents_with(
+		server::delegations::Reads::ahead(&s, &nc_coins), &nc_slots, nc_node,
+	).await.unwrap();
+	let expected_conn = elements::AssetId::from_slice(&nc_conn_new).unwrap();
+	let consents = scalar_consents.as_ref().expect("both slots consent on nc_node");
+	assert_eq!(consents.len(), 2);
+	match &consents[0] {
+		server::delegations::Consent::Delegation { to: hop1_to, .. } => match &hop1_to[0] {
+			server::delegations::Consent::Delegation { to: hop2_to, .. } => match &hop2_to[0] {
+				server::delegations::Consent::Release { leaf_id, round_id, connector, .. } => {
+					assert_eq!(*leaf_id, nc_out0);
+					assert_eq!(*round_id, r_fin);
+					assert_eq!(*connector, expected_conn);
+				},
+				other => panic!("expected terminal Release on nc_out0, got {other:?}"),
+			},
+			other => panic!("expected hop-2 Delegation, got {other:?}"),
+		},
+		other => panic!("expected hop-1 Delegation, got {other:?}"),
+	}
+	match &consents[1] {
+		server::delegations::Consent::Release { leaf_id, round_id, connector, .. } => {
+			assert_eq!(*leaf_id, nc_slot1);
+			assert_eq!(*round_id, r_fin);
+			assert_eq!(*connector, expected_conn);
+		},
+		other => panic!("expected direct Release on nc_slot1, got {other:?}"),
+	}
+	assert_eq!(ahead_consents, scalar_consents);
+	// Delete both node_release and delegation rows and re-run Reads::ahead:
+	// identical result proves zero scalar DB fallback on releases or delegations,
+	// while live scalar node_consents now returns None.
+	conn.execute("DELETE FROM node_release WHERE node_hash = $1", &[&&nc_node[..]]).await.unwrap();
+	conn.execute(
+		"DELETE FROM delegation WHERE leaf_id IN ($1, $2)",
+		&[&&nc_slot0[..], &&nc_mid0[..]],
+	).await.unwrap();
+	let cached_after_delete = server::delegations::node_consents_with(
+		server::delegations::Reads::ahead(&s, &nc_coins), &nc_slots, nc_node,
+	).await.unwrap();
+	assert_eq!(cached_after_delete, scalar_consents);
+	assert_eq!(server::delegations::node_consents(&s, &nc_slots, nc_node).await.unwrap(), None);
 }
