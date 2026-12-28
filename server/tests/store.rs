@@ -1932,3 +1932,273 @@ async fn finality_transition_batch_store_methods_match_single_transitions() {
 	assert_eq!(uncredits_b1, 1);
 	assert!(credited_at_is_null);
 }
+
+#[tokio::test]
+async fn pool_flow_counts_active_reclaimed_swept_and_orphaned_batches_accurately() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	let wallet_spk = vec![0x00u8, 0x14, 0xaa, 0xbb];
+	s.add_wallet_key(0, 0, &wallet_spk).await.unwrap();
+	let block_hash = [0x99u8; 32];
+	conn.execute(
+		"INSERT INTO block (hash, height, prev_hash, anchor_height, anchor_hash, median_time, certified)
+		 VALUES ($1, 1, $2, 100, $3, 1700000000, true)",
+		&[&&block_hash[..], &&[0x00u8; 32][..], &&[0x88u8; 32][..]],
+	).await.unwrap();
+
+	let asset_a = [0xaau8; 32];
+	let asset_b = [0xbbu8; 32];
+	let round_id: i64 = conn.query_one(
+		"INSERT INTO round (txid, tx, fee_asset, fee, state, created_mtp)
+		 VALUES ($1, $2, $3, 100, 'final', 1000) RETURNING round_id",
+		&[&&[0x11u8; 32][..], &&vec![0x02u8, 0x00][..], &&asset_a[..]],
+	).await.unwrap().get(0);
+	let pid = [0x21u8; 32];
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 1, $4, 'released', 338)",
+		&[&&pid[..], &&[0x22u8; 32][..], &&[0x23u8; 32][..], &round_id],
+	).await.unwrap();
+
+	// Batches for asset_a:
+	// 0 (tree, radix 2, 1000): 2 leaves — fully reclaimed (overlapping node_release + reclaimed_leaf).
+	// 1 (tree, radix 2, 4000): 4 leaves — node A (idx 0,1) pending-reclaimed; node B (idx 2,3) released + orphaned rows.
+	// 2 (tree, radix 2, 6000): 4 leaves — transferred, lost-reclaim released, signed order_fill + retired release, unsigned order_fill; pending sweep.
+	// 3 (accumulator, radix 0, 4000): 2 leaves — active slot_release + retired slot_release.
+	// 4 (tree, radix 2, 5000): swept by final sweep -> excluded from live.
+	// Batch for asset_b:
+	// 5 (tree, radix 2, 2000): 1 leaf — fully reclaimed via reclaimed_leaf.
+	for (vout, asset, value, tok, radix, kind) in [
+		(0i32, asset_a, 1000i64, [0xb0u8; 32], 2i16, "tree"),
+		(1i32, asset_a, 4000i64, [0xb1u8; 32], 2i16, "tree"),
+		(2i32, asset_a, 6000i64, [0xb2u8; 32], 2i16, "tree"),
+		(3i32, asset_a, 4000i64, [0xb3u8; 32], 0i16, "accumulator"),
+		(4i32, asset_a, 5000i64, [0xb4u8; 32], 2i16, "tree"),
+		(5i32, asset_b, 2000i64, [0xb5u8; 32], 2i16, "tree"),
+	] {
+		conn.execute(
+			"INSERT INTO batch (round_id, vout, asset, value, token, token_vout, issuer_txid, issuer_vout, schedule, burn, radix, reserve_kind, reserve_a, reserve_b, min_leaf, kind)
+			 VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, false, $9, 'fixed', 0, 0, 1, $10)",
+			&[&round_id, &vout, &&asset[..], &value, &&tok[..], &(vout + 10), &&[0x19u8; 32][..], &&vec![0u8][..], &radix, &kind],
+		).await.unwrap();
+	}
+
+	let leaf_specs: &[(u8, [u8; 32], i32, i32, i64)] = &[
+		(210, asset_a, 0, 0, 500),  // 0: batch 0 idx 0
+		(211, asset_a, 0, 1, 500),  // 1: batch 0 idx 1
+		(212, asset_a, 1, 0, 1000), // 2: batch 1 idx 0 (node A)
+		(213, asset_a, 1, 1, 1000), // 3: batch 1 idx 1 (node A)
+		(214, asset_a, 1, 2, 1000), // 4: batch 1 idx 2 (node B)
+		(215, asset_a, 1, 3, 1000), // 5: batch 1 idx 3 (node B)
+		(216, asset_a, 2, 0, 1500), // 6: batch 2 idx 0 (transferred)
+		(217, asset_a, 2, 1, 1500), // 7: batch 2 idx 1 (released, lost reclaim)
+		(218, asset_a, 2, 2, 1500), // 8: batch 2 idx 2 (signed order_fill, retired release)
+		(219, asset_a, 2, 3, 1500), // 9: batch 2 idx 3 (unsigned order_fill)
+		(220, asset_a, 3, 0, 2500), // 10: batch 3 idx 0 (active slot_release)
+		(221, asset_a, 3, 1, 1500), // 11: batch 3 idx 1 (retired slot_release)
+		(222, asset_b, 5, 0, 2000), // 12: batch 5 idx 0 (asset_b fully reclaimed)
+	];
+	let mut coins = Vec::new();
+	let mut nonces = Vec::new();
+	for &(tag, asset, _, _, val) in leaf_specs {
+		let op_nonce = s.issue_nonce().await.unwrap();
+		let mut c = coin(tag, op_nonce);
+		c.kind = LeafKind::Batch;
+		c.asset = asset;
+		c.value = val as u64;
+		c.state = LeafState::Live;
+		c.scripts = vec![NewScript { script_pubkey: c.script_pubkey.clone(), kind: ScriptKind::Leaf }];
+		nonces.push(op_nonce);
+		coins.push(c);
+	}
+	let ids: Vec<[u8; 32]> = coins.iter().map(|c| c.leaf_id).collect();
+	s.insert_coins(&coins).await.unwrap();
+	for (i, &(_, _, vout, idx, val)) in leaf_specs.iter().enumerate() {
+		conn.execute(
+			"INSERT INTO batch_leaf (leaf_id, round_id, vout, idx, participation_id, output_idx, attempt, template, owner_key, owner_nonce, operator_nonce, exit_delay_units, value, unlock_hash, record)
+			 VALUES ($1, $2, $3, $4, $5, $6, 1, 'pay', $7, $8, $9, 10, $10, $11, $12)",
+			&[
+				&&ids[i][..], &round_id, &vout, &idx, &&pid[..], &(i as i16),
+				&&coins[i].owner_key[..], &&[0x56u8; 32][..], &&nonces[i][..],
+				&val, &&[0x57u8; 32][..], &&vec![1u8][..],
+			],
+		).await.unwrap();
+	}
+
+	// Batch 0: reclaimed via BOTH node_release + final reclaim watcher_tx AND overlapping reclaimed_leaf
+	// sharing rec_tx0 -> wallet_coin (950) must be subtracted once, not doubled.
+	let node0 = [0xc0u8; 32];
+	let rec_tx0 = [0xd0u8; 32];
+	s.nursery_insert(&rec_tx0, &[0x02, 0x00], "watcher", None, &[]).await.unwrap();
+	s.nursery_set_state(&rec_tx0, server::store::NurseryState::Final).await.unwrap();
+	conn.execute(
+		"INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'reclaim', $2, 'test')",
+		&[&&rec_tx0[..], &&node0[..]],
+	).await.unwrap();
+	for lid in [ids[0], ids[1]] {
+		conn.execute(
+			"INSERT INTO node_release (leaf_id, round_id, participation_id, node_hash, connector_asset, signature)
+			 VALUES ($1, $2, $3, $4, $5, $6)",
+			&[&&lid[..], &round_id, &&pid[..], &&node0[..], &&[0xeeu8; 32][..], &&[0x77u8; 64][..]],
+		).await.unwrap();
+	}
+	conn.execute("INSERT INTO reclaimed_leaf (txid, leaf_id) VALUES ($1, $2)", &[&&rec_tx0[..], &&ids[0][..]]).await.unwrap();
+	conn.execute(
+		"INSERT INTO wallet_coin (txid, vout, asset, value, script_pubkey, found_in)
+		 VALUES ($1, 0, $2, 950, $3, $4)",
+		&[&&rec_tx0[..], &&asset_a[..], &wallet_spk, &&block_hash[..]],
+	).await.unwrap();
+
+	// Batch 1: partially reclaimed multi-node tree.
+	// Node A (ids[2], ids[3]) reclaimed via PENDING nursery_tx returning 1900 (unconfirmed -> reduces locked, not reclaimed_last_hour).
+	let node1a = [0xc1u8; 32];
+	let rec_tx1_pend = [0xd1u8; 32];
+	s.nursery_insert(&rec_tx1_pend, &[0x02, 0x00], "watcher", None, &[]).await.unwrap();
+	conn.execute(
+		"INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'reclaim', $2, 'pending')",
+		&[&&rec_tx1_pend[..], &&node1a[..]],
+	).await.unwrap();
+	for lid in [ids[2], ids[3]] {
+		conn.execute(
+			"INSERT INTO node_release (leaf_id, round_id, participation_id, node_hash, connector_asset, signature)
+			 VALUES ($1, $2, $3, $4, $5, $6)",
+			&[&&lid[..], &round_id, &&pid[..], &&node1a[..], &&[0xeeu8; 32][..], &&[0x77u8; 64][..]],
+		).await.unwrap();
+	}
+	conn.execute(
+		"INSERT INTO wallet_coin (txid, vout, asset, value, script_pubkey, found_in)
+		 VALUES ($1, 0, $2, 1900, $3, NULL)",
+		&[&&rec_tx1_pend[..], &&asset_a[..], &wallet_spk],
+	).await.unwrap();
+	// Node B (ids[4], ids[5]) released, with ORPHANED reclaimed_leaf and ORPHANED watcher_tx (no nursery_tx)
+	// which MUST NOT be treated as reclaimed.
+	let node1b = [0xc2u8; 32];
+	for lid in [ids[4], ids[5]] {
+		conn.execute(
+			"INSERT INTO node_release (leaf_id, round_id, participation_id, node_hash, connector_asset, signature)
+			 VALUES ($1, $2, $3, $4, $5, $6)",
+			&[&&lid[..], &round_id, &&pid[..], &&node1b[..], &&[0xeeu8; 32][..], &&[0x77u8; 64][..]],
+		).await.unwrap();
+	}
+	conn.execute("INSERT INTO reclaimed_leaf (txid, leaf_id) VALUES ($1, $2)", &[&&[0xd2u8; 32][..], &&ids[5][..]]).await.unwrap();
+	conn.execute(
+		"INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'reclaim', $2, 'orphan')",
+		&[&&[0xd3u8; 32][..], &&node1b[..]],
+	).await.unwrap();
+
+	// Batch 2: idx 0 transferred; idx 1 released with LOST reclaim; idx 2 signed order_fill + retired release;
+	// idx 3 unsigned order_fill; plus a PENDING sweep that must NOT exclude batch 2 from live.
+	let t_xfer = [0xe0u8; 32];
+	let t_signed_fill = [0xe1u8; 32];
+	let t_unsigned_fill = [0xe2u8; 32];
+	for tid in [t_xfer, t_signed_fill, t_unsigned_fill] {
+		conn.execute("INSERT INTO transfer (transfer_id, request_hash, state) VALUES ($1, $1, 'signed')", &[&&tid[..]]).await.unwrap();
+	}
+	conn.execute(
+		"INSERT INTO transfer_input (transfer_id, idx, leaf_id, checkpoint_value, checkpoint_owner_sig, reassignment_owner_sig)
+		 VALUES ($1, 0, $2, 1500, $3, $3)",
+		&[&&t_xfer[..], &&ids[6][..], &&[0x77u8; 64][..]],
+	).await.unwrap();
+	let node2a = [0xc3u8; 32];
+	let rec_tx_lost = [0xd4u8; 32];
+	s.nursery_insert(&rec_tx_lost, &[0x02, 0x00], "watcher", None, &[]).await.unwrap();
+	s.nursery_set_state(&rec_tx_lost, server::store::NurseryState::Lost).await.unwrap();
+	conn.execute(
+		"INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'reclaim', $2, 'lost')",
+		&[&&rec_tx_lost[..], &&node2a[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO node_release (leaf_id, round_id, participation_id, node_hash, connector_asset, signature)
+		 VALUES ($1, $2, $3, $4, $5, $6)",
+		&[&&ids[7][..], &round_id, &&pid[..], &&node2a[..], &&[0xeeu8; 32][..], &&[0x77u8; 64][..]],
+	).await.unwrap();
+	let node2b = [0xc4u8; 32];
+	conn.execute(
+		"INSERT INTO node_release (leaf_id, round_id, participation_id, node_hash, connector_asset, signature, retired)
+		 VALUES ($1, $2, $3, $4, $5, $6, true)",
+		&[&&ids[8][..], &round_id, &&pid[..], &&node2b[..], &&[0xeeu8; 32][..], &&[0x77u8; 64][..]],
+	).await.unwrap();
+	let credit_nonces = [0x44u8; 128];
+	conn.execute(
+		"INSERT INTO resting_order (order_id, maker_key, mailbox_key, record, credit_nonces, current_leaf)
+		 VALUES ($1, $2, $3, $4, $5, $1), ($6, $2, $3, $4, $5, $6)",
+		&[&&ids[8][..], &&[0x88u8; 32][..], &&[0x89u8; 32][..], &&vec![1u8, 2, 3][..], &&credit_nonces[..], &&ids[9][..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO order_fill (transfer_id, order_id, order_leaf, seq, filled, credited, partial, m, signature)
+		 VALUES ($1, $2, $2, 0, 100, 100, false, 2, $3), ($4, $5, $5, 0, 100, 100, false, 2, NULL)",
+		&[&&t_signed_fill[..], &&ids[8][..], &&[0x99u8; 64][..], &&t_unsigned_fill[..], &&ids[9][..]],
+	).await.unwrap();
+	let sweep_pend = [0xd5u8; 32];
+	s.nursery_insert(&sweep_pend, &[0x02, 0x00], "watcher", None, &[]).await.unwrap();
+	conn.execute(
+		"INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'sweep', $2, 'pending-sweep')",
+		&[&&sweep_pend[..], &&[0xb2u8; 32][..]],
+	).await.unwrap();
+
+	// Batch 3 (accumulator): active slot_release (+2500 released & reclaimable) + retired slot_release (+0).
+	conn.execute(
+		"INSERT INTO slot_release (leaf_id, round_id, participation_id, connector_asset, signature, retired)
+		 VALUES ($1, $2, $3, $4, $5, false), ($6, $2, $3, $4, $5, true)",
+		&[&&ids[10][..], &round_id, &&pid[..], &&[0xeeu8; 32][..], &&[0x77u8; 64][..], &&ids[11][..]],
+	).await.unwrap();
+
+	// Batch 4: swept by FINAL sweep -> excluded from live, counted in drawn_last_hour and swept_last_hour.
+	let sweep_fin = [0xd6u8; 32];
+	s.nursery_insert(&sweep_fin, &[0x02, 0x00], "watcher", None, &[]).await.unwrap();
+	s.nursery_set_state(&sweep_fin, server::store::NurseryState::Final).await.unwrap();
+	conn.execute(
+		"INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'sweep', $2, 'final-sweep')",
+		&[&&sweep_fin[..], &&[0xb4u8; 32][..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO wallet_coin (txid, vout, asset, value, script_pubkey, found_in)
+		 VALUES ($1, 0, $2, 4900, $3, $4)",
+		&[&&sweep_fin[..], &&asset_a[..], &wallet_spk, &&block_hash[..]],
+	).await.unwrap();
+
+	// Batch 5 (asset_b): single leaf fully reclaimed via reclaimed_leaf + final nursery_tx.
+	let rec_tx_b = [0xd7u8; 32];
+	s.nursery_insert(&rec_tx_b, &[0x02, 0x00], "watcher", None, &[]).await.unwrap();
+	s.nursery_set_state(&rec_tx_b, server::store::NurseryState::Final).await.unwrap();
+	conn.execute(
+		"INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES ($1, 'reclaim', $2, 'reclaim-b')",
+		&[&&rec_tx_b[..], &&ids[12][..]],
+	).await.unwrap();
+	conn.execute("INSERT INTO reclaimed_leaf (txid, leaf_id) VALUES ($1, $2)", &[&&rec_tx_b[..], &&ids[12][..]]).await.unwrap();
+	conn.execute(
+		"INSERT INTO wallet_coin (txid, vout, asset, value, script_pubkey, found_in)
+		 VALUES ($1, 0, $2, 1950, $3, $4)",
+		&[&&rec_tx_b[..], &&asset_b[..], &wallet_spk, &&block_hash[..]],
+	).await.unwrap();
+
+	let flow = s.pool_flow().await.unwrap();
+	assert_eq!(flow.len(), 2);
+
+	let fa = &flow[&asset_a];
+	// live batches = 1000 + 4000 + 6000 + 4000 = 15000; back = 950 + 1900 = 2850 -> locked = 12150.
+	assert_eq!(fa.locked, 12_150);
+	// released (unreclaimed) = batch1 nodeB (2000) + batch2 idx1 (1500) + batch3 idx0 (2500) = 6000.
+	assert_eq!(fa.released, 6_000);
+	// reclaimable = batch1 nodeB (2000) + batch3 idx0 (2500) = 4500.
+	assert_eq!(fa.reclaimable, 4_500);
+	// transferred (unreclaimed) = batch2 idx0 (1500) + batch2 idx2 signed order_fill (1500) = 3000.
+	assert_eq!(fa.transferred, 3_000);
+	// drawn_last_hour = all 5 asset_a batches = 20000.
+	assert_eq!(fa.drawn_last_hour, 20_000);
+	// reclaimed_last_hour = confirmed rec_tx0 only (950; rec_tx1_pend has found_in = NULL).
+	assert_eq!(fa.reclaimed_last_hour, 950);
+	assert_eq!(fa.swept_last_hour, 4_900);
+
+	let fb = &flow[&asset_b];
+	assert_eq!(fb.locked, 50);
+	assert_eq!(fb.released, 0);
+	assert_eq!(fb.reclaimable, 0);
+	assert_eq!(fb.transferred, 0);
+	assert_eq!(fb.drawn_last_hour, 2_000);
+	assert_eq!(fb.reclaimed_last_hour, 1_950);
+	assert_eq!(fb.swept_last_hour, 0);
+}
