@@ -180,13 +180,28 @@ pub fn follows(from: &State, to: &State, amount: u64, credit: u64) -> Result<(),
 /// note it was read from; `None` for a coin that is no channel.
 pub async fn owner_share(store: &Store, id: &LeafId, leaf: &arca_covenant::LeafPolicy) -> Result<Option<(u64, ChannelSeen)>, StoreError> {
 	let Some(policy) = leaf.channel_policy() else { return Ok(None) };
+	Ok(Some(owner_share_from_terms(store, id, &policy.terms).await?))
+}
+
+/// The owner's current share of channel `id` from its [`arca_covenant::channel::ChannelTerms`]
+/// and persisted signed state/credit note, clamped to `terms.value`. Used both
+/// when the coin's policy resolves normally and as a sweep fallback when a
+/// `channel-1` coin's record no longer resolves under current round bounds.
+pub async fn owner_share_from_terms(store: &Store, id: &LeafId, terms: &arca_covenant::channel::ChannelTerms)
+	-> Result<(u64, ChannelSeen), StoreError>
+{
 	let state = match store.channel_latest_signed(&id.0).await? {
 		Some(r) => r.state,
-		None => policy.opening(),
+		None => arca_covenant::channel::State {
+			number: 0,
+			owner: terms.value.saturating_sub(terms.capacity),
+			operator: terms.capacity.min(terms.value),
+			folded: 0,
+		},
 	};
 	let credit = store.channel_note_signed(&id.0).await?.map_or(0, |n| n.credit);
-	let share = state.owner.saturating_add(credit.saturating_sub(state.folded));
-	Ok(Some((share, ChannelSeen { leaf_id: id.0, number: state.number, credit })))
+	let share = state.owner.saturating_add(credit.saturating_sub(state.folded)).min(terms.value);
+	Ok((share, ChannelSeen { leaf_id: id.0, number: state.number, credit }))
 }
 
 impl Channels {
