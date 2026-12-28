@@ -213,6 +213,37 @@ impl Store {
 		r.as_ref().map(watcher_row).transpose()
 	}
 
+	/// Subset of `ops` currently spent by a non-lost watcher transaction in the
+	/// nursery, matching [`Self::watcher_spend`] in a single batched query.
+	pub async fn watcher_spends_batch(&self, ops: &[([u8; 32], u32)]) -> Result<std::collections::HashSet<([u8; 32], u32)>, StoreError> {
+		let mut txids: Vec<&[u8]> = Vec::with_capacity(ops.len());
+		let mut vouts: Vec<i32> = Vec::with_capacity(ops.len());
+		for (txid, vout) in ops {
+			if let Ok(v) = i32::try_from(*vout) {
+				txids.push(&txid[..]);
+				vouts.push(v);
+			}
+		}
+		if txids.is_empty() {
+			return Ok(std::collections::HashSet::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT DISTINCT i.prev_txid, i.prev_vout
+			 FROM UNNEST($1::bytea[], $2::int4[]) AS q(txid, vout)
+			 JOIN watcher_input i ON i.prev_txid = q.txid AND i.prev_vout = q.vout
+			 JOIN watcher_tx w ON w.txid = i.txid
+			 JOIN nursery_tx n ON n.txid = w.txid
+			 WHERE n.state <> 'lost'",
+			&[&txids, &vouts],
+		).await?;
+		let mut out = std::collections::HashSet::with_capacity(rows.len());
+		for r in rows {
+			out.insert((array32(r.get(0), "prev txid")?, r.get::<_, i32>(1) as u32));
+		}
+		Ok(out)
+	}
+
 	/// The watcher's transactions of `kind` acting for `subject`, oldest
 	/// first, lost ones included.
 	pub async fn watcher_txs(&self, kind: &str, subject: &[u8]) -> Result<Vec<WatcherTxRow>, StoreError> {

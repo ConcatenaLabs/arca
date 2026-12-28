@@ -1401,3 +1401,149 @@ async fn v61_block_certified_index_and_sighted_htlcs() {
 	s.nursery_set_state(&refund_tx, server::store::NurseryState::Pending).await.unwrap();
 	assert_eq!(s.receives_unclaimed_sighted().await.unwrap(), vec![recv_leaf_id]);
 }
+
+#[tokio::test]
+async fn stale_exit_batch_store_queries_match_single_lookups() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+
+	assert!(s.watcher_spends_batch(&[]).await.unwrap().is_empty());
+	assert!(s.spent_by_transfer_batch(&[]).await.unwrap().is_empty());
+	assert!(s.signed_order_fills_batch(&[]).await.unwrap().is_empty());
+	assert!(s.sighted(&[]).await.unwrap().is_empty());
+
+	// watcher_spends_batch: includes pending and final spends, excludes lost-only
+	// spends and out-of-range vouts, and matches single-row watcher_spend on every key.
+	let prev_pending = [0x11u8; 32];
+	let prev_lost_only = [0x12u8; 32];
+	let prev_final = [0x13u8; 32];
+	let prev_lost_and_pending = [0x14u8; 32];
+	let prev_absent = [0x15u8; 32];
+	let wtx_pending = [0x21u8; 32];
+	let wtx_lost = [0x22u8; 32];
+	let wtx_final = [0x23u8; 32];
+	let wtx_lost2 = [0x24u8; 32];
+	let wtx_pending2 = [0x25u8; 32];
+	s.insert_watcher_tx(&server::store::NewWatcherTx {
+		txid: wtx_pending, tx: vec![1, 2, 3], fee: None, kind: "forfeit",
+		subject: vec![0xaa; 32], detail: "pending".into(),
+		inputs: vec![(prev_pending, 0)], round: None,
+	}).await.unwrap();
+	s.insert_watcher_tx(&server::store::NewWatcherTx {
+		txid: wtx_lost, tx: vec![4, 5, 6], fee: None, kind: "forfeit",
+		subject: vec![0xbb; 32], detail: "lost".into(),
+		inputs: vec![(prev_lost_only, 1)], round: None,
+	}).await.unwrap();
+	s.nursery_set_state(&wtx_lost, server::store::NurseryState::Lost).await.unwrap();
+	s.insert_watcher_tx(&server::store::NewWatcherTx {
+		txid: wtx_final, tx: vec![7, 8, 9], fee: None, kind: "forfeit",
+		subject: vec![0xcc; 32], detail: "final".into(),
+		inputs: vec![(prev_final, 2)], round: None,
+	}).await.unwrap();
+	s.nursery_set_state(&wtx_final, server::store::NurseryState::Final).await.unwrap();
+	s.insert_watcher_tx(&server::store::NewWatcherTx {
+		txid: wtx_lost2, tx: vec![10, 11], fee: None, kind: "forfeit",
+		subject: vec![0xdd; 32], detail: "lost2".into(),
+		inputs: vec![(prev_lost_and_pending, 0)], round: None,
+	}).await.unwrap();
+	s.nursery_set_state(&wtx_lost2, server::store::NurseryState::Lost).await.unwrap();
+	s.insert_watcher_tx(&server::store::NewWatcherTx {
+		txid: wtx_pending2, tx: vec![12, 13], fee: None, kind: "forfeit",
+		subject: vec![0xdd; 32], detail: "pending2".into(),
+		inputs: vec![(prev_lost_and_pending, 0)], round: None,
+	}).await.unwrap();
+
+	let spend_probes = [
+		(prev_pending, 0),
+		(prev_pending, 0), // duplicate
+		(prev_lost_only, 1),
+		(prev_final, 2),
+		(prev_lost_and_pending, 0),
+		(prev_absent, 0),
+		(prev_pending, u32::MAX), // > i32::MAX -> skipped safely
+	];
+	let spending = s.watcher_spends_batch(&spend_probes).await.unwrap();
+	assert_eq!(spending, std::collections::HashSet::from([
+		(prev_pending, 0),
+		(prev_final, 2),
+		(prev_lost_and_pending, 0),
+	]));
+	for &(txid, vout) in &spend_probes {
+		assert_eq!(
+			spending.contains(&(txid, vout)),
+			s.watcher_spend(&txid, vout).await.unwrap().is_some(),
+			"watcher_spends_batch mismatch for vout {}", vout,
+		);
+	}
+
+	// spent_by_transfer_batch & signed_order_fills_batch against exact V1/V27 schema,
+	// with differential parity against spent_by_transfer and order_fill_by_transfer.
+	let c1 = coin(110, s.issue_nonce().await.unwrap());
+	let c2 = coin(111, s.issue_nonce().await.unwrap());
+	let c3 = coin(112, s.issue_nonce().await.unwrap());
+	let c_ord1 = coin(113, s.issue_nonce().await.unwrap());
+	let c_ord2 = coin(114, s.issue_nonce().await.unwrap());
+	let (l1, l2, l3, ord1, ord2) = (c1.leaf_id, c2.leaf_id, c3.leaf_id, c_ord1.leaf_id, c_ord2.leaf_id);
+	let spk_sighted = c1.script_pubkey.clone();
+	let spk_unsighted = c2.script_pubkey.clone();
+	let asset = c1.asset;
+	let value = c1.value;
+	s.insert_coins(&[c1, c2, c3, c_ord1, c_ord2]).await.unwrap();
+
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+	let t1 = [0x31u8; 32];
+	let t2 = [0x32u8; 32];
+	let t_absent = [0x33u8; 32];
+	for t in [t1, t2] {
+		conn.execute(
+			"INSERT INTO transfer (transfer_id, request_hash, state) VALUES ($1, $1, 'recorded')",
+			&[&&t[..]],
+		).await.unwrap();
+	}
+	conn.execute(
+		"INSERT INTO transfer_input (transfer_id, idx, leaf_id, checkpoint_value, checkpoint_owner_sig, reassignment_owner_sig)
+		 VALUES ($1, 0, $2, 1000, $3, $3), ($4, 0, $5, 1000, $3, $3)",
+		&[&&t1[..], &&l1[..], &&[0x77u8; 64][..], &&t2[..], &&l2[..]],
+	).await.unwrap();
+
+	let leaf_probes = [l1, l2, l3, l1];
+	let map = s.spent_by_transfer_batch(&leaf_probes).await.unwrap();
+	assert_eq!(map.len(), 2);
+	for &lid in &leaf_probes {
+		assert_eq!(map.get(&lid).copied(), s.spent_by_transfer(&lid).await.unwrap());
+	}
+
+	let credit_nonces = [0x44u8; 128];
+	conn.execute(
+		"INSERT INTO resting_order (order_id, maker_key, mailbox_key, record, credit_nonces, current_leaf)
+		 VALUES ($1, $2, $3, $4, $5, $1), ($6, $2, $3, $4, $5, $6)",
+		&[&&ord1[..], &&[0x88u8; 32][..], &&[0x89u8; 32][..], &&vec![1u8, 2, 3][..], &&credit_nonces[..], &&ord2[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO order_fill (transfer_id, order_id, order_leaf, seq, filled, credited, partial, m, signature)
+		 VALUES ($1, $2, $2, 0, 100, 100, false, 2, $3), ($4, $5, $5, 0, 100, 100, false, 2, NULL)",
+		&[&&t1[..], &&ord1[..], &&[0x99u8; 64][..], &&t2[..], &&ord2[..]],
+	).await.unwrap();
+
+	let fill_probes = [t1, t2, t_absent, t1];
+	let fills = s.signed_order_fills_batch(&fill_probes).await.unwrap();
+	assert_eq!(fills, std::collections::HashSet::from([t1]));
+	for &tid in &fill_probes {
+		assert_eq!(
+			fills.contains(&tid),
+			s.order_fill_by_transfer(&tid).await.unwrap().is_some_and(|f| f.signature.is_some()),
+		);
+	}
+
+	// sighted() vs any_script_sighted() parity on sighted + unsighted scripts.
+	let mut scan = server::store::Scan::default();
+	scan.outputs.push(server::store::ScannedOutput {
+		txid: [0x8eu8; 32], vout: 0, script_pubkey: spk_sighted.clone(), explicit: Some((asset, value)),
+	});
+	s.record_mempool_scan(&scan).await.unwrap();
+	let got_sighted = s.sighted(&[spk_sighted.clone(), spk_unsighted.clone(), spk_sighted.clone()]).await.unwrap();
+	assert_eq!(got_sighted, std::collections::HashSet::from([spk_sighted.clone()]));
+	assert_eq!(got_sighted.contains(&spk_sighted), s.any_script_sighted(&[spk_sighted]).await.unwrap());
+	assert_eq!(got_sighted.contains(&spk_unsighted), s.any_script_sighted(&[spk_unsighted]).await.unwrap());
+}

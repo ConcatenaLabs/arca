@@ -462,11 +462,11 @@ pub struct Watcher {
 	/// any rollback (`FinalityService::disconnect_gen()` change) and pruned to
 	/// currently-open sightings so memory stays bounded.
 	dead_sightings: std::sync::Mutex<DeadSightings>,
-	/// Multi-input transfers waiting in [`Watcher::publish_reassignment`] where
+	/// Multi-input transfers waiting in [`Watcher::publish_reassignment_transfer`] where
 	/// no on-chain checkpoint has an open exit and every missing input
 	/// checkpoint has zero sightings in `script_sighting`. Avoids repeating
 	/// full `CoinRecord` lineage resolution on every watcher pass while still
-	/// checking `script_sighting` live via `Store::any_script_sighted`.
+	/// checking `script_sighting` live via `Store::sighted`.
 	waiting_reassignments: std::sync::Mutex<WaitingReassignments>,
 	/// Bounded per-generation cache mapping a spent checkpoint's `leaf_id` to
 	/// its sweep token (`Option<AssetId>`), so `load_checkpoint_index` avoids
@@ -624,6 +624,62 @@ impl WaitingReassignments {
 
 	fn remove(&mut self, transfer_id: &[u8; 32]) {
 		self.entries.remove(transfer_id);
+	}
+
+	/// Collects cached missing scripts for non-fill transfers in `transfers`
+	/// along with their deduplicated script union for a single batched
+	/// `Store::sighted` query.
+	fn collect_cached(
+		&mut self,
+		gen: u64,
+		now: Instant,
+		transfers: &[[u8; 32]],
+		signed_fills: &HashSet<[u8; 32]>,
+	) -> (HashMap<[u8; 32], Vec<Vec<u8>>>, Vec<Vec<u8>>) {
+		if gen < self.gen {
+			return (HashMap::new(), Vec::new());
+		}
+		if self.gen != gen {
+			self.gen = gen;
+			self.entries.clear();
+			self.last_prune = None;
+			return (HashMap::new(), Vec::new());
+		}
+		let mut cached_waiting: HashMap<[u8; 32], Vec<Vec<u8>>> = HashMap::new();
+		let mut missing_union: Vec<Vec<u8>> = Vec::new();
+		let mut seen_scripts: HashSet<Vec<u8>> = HashSet::new();
+		for t in transfers {
+			if signed_fills.contains(t) {
+				continue;
+			}
+			if let Some(scripts) = self.get(gen, now, t) {
+				for s in &scripts {
+					if seen_scripts.insert(s.clone()) {
+						missing_union.push(s.clone());
+					}
+				}
+				cached_waiting.insert(*t, scripts);
+			}
+		}
+		(cached_waiting, missing_union)
+	}
+
+	/// Returns `true` if cached waiting transfer `transfer_id` can still be
+	/// skipped (none of its missing scripts are sighted and `disconnect_gen`
+	/// has not changed); otherwise evicts it so the caller re-evaluates it.
+	fn should_skip_cached(
+		&mut self,
+		transfer_id: &[u8; 32],
+		missing_scripts: &[Vec<u8>],
+		sighted_missing: &HashSet<Vec<u8>>,
+		wait_gen: u64,
+		current_gen: u64,
+	) -> bool {
+		if current_gen == wait_gen && !missing_scripts.iter().any(|s| sighted_missing.contains(s)) {
+			return true;
+		}
+		self.remove(transfer_id);
+		false
 	}
 
 	fn insert(&mut self, gen: u64, now: Instant, transfer_id: [u8; 32], missing_scripts: Vec<Vec<u8>>) {
@@ -1632,6 +1688,7 @@ impl Watcher {
 			return Ok(());
 		}
 		let mut maybe_dead: Vec<([u8; 32], u32)> = Vec::new();
+		let mut seen_transfers: HashSet<[u8; 32]> = HashSet::new();
 		for chunk in candidates.chunks(SIGHTING_BATCH) {
 			let ops: Vec<OutPoint> = chunk.iter()
 				.map(|(_, _, txid, vout)| OutPoint::new(txid_of(txid), *vout))
@@ -1659,6 +1716,7 @@ impl Watcher {
 					per_item
 				},
 			};
+			let mut live: Vec<(ScriptKind, [u8; 32], [u8; 32], u32)> = Vec::new();
 			for ((kind, leaf_id, txid, vout), status) in chunk.iter().zip(statuses) {
 				let op = OutPoint::new(txid_of(txid), *vout);
 				let label = format!("the {:?} of coin {} at {}", kind, hex(leaf_id), op);
@@ -1673,12 +1731,92 @@ impl Watcher {
 					maybe_dead.push((*txid, *vout));
 					continue;
 				}
-				if self.spending(&op).await? {
+				live.push((*kind, *leaf_id, *txid, *vout));
+			}
+			if live.is_empty() {
+				continue;
+			}
+			// Batch all per-sighting store lookups within this chunk so earlier
+			// chunks still answer stale exits if a later chunk hits an RPC error:
+			// 1) nursery spends, 2) checkpoint -> transfer_id, 3) signed fills,
+			// 4) sighted missing scripts for cached waiting reassignments.
+			let live_ops: Vec<([u8; 32], u32)> = live.iter().map(|(_, _, txid, vout)| (*txid, *vout)).collect();
+			let spending_ops = self.store.watcher_spends_batch(&live_ops).await?;
+			let cp_leaves: Vec<[u8; 32]> = {
+				let mut seen = HashSet::new();
+				live.iter()
+					.filter(|(kind, _, txid, vout)| *kind == ScriptKind::Checkpoint && !spending_ops.contains(&(*txid, *vout)))
+					.filter_map(|(_, leaf_id, _, _)| seen.insert(*leaf_id).then_some(*leaf_id))
+					.collect()
+			};
+			let leaf_to_transfer = self.store.spent_by_transfer_batch(&cp_leaves).await?;
+			let distinct_transfers: Vec<[u8; 32]> = {
+				let mut seen = HashSet::new();
+				live.iter()
+					.filter(|(kind, _, txid, vout)| *kind == ScriptKind::Checkpoint && !spending_ops.contains(&(*txid, *vout)))
+					.filter_map(|(_, leaf_id, _, _)| leaf_to_transfer.get(leaf_id).copied())
+					.filter(|t| !seen_transfers.contains(t) && seen.insert(*t))
+					.collect()
+			};
+			let signed_fills = self.store.signed_order_fills_batch(&distinct_transfers).await?;
+			let wait_gen = self.finality.disconnect_gen();
+			let wait_now = Instant::now();
+			let (cached_waiting, missing_union) = {
+				let mut cache = self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner());
+				cache.collect_cached(wait_gen, wait_now, &distinct_transfers, &signed_fills)
+			};
+			let sighted_missing = self.store.sighted(&missing_union).await?;
+			for (kind, leaf_id, txid, vout) in live {
+				if spending_ops.contains(&(txid, vout)) {
 					continue;
 				}
+				let op = OutPoint::new(txid_of(&txid), vout);
+				let label = format!("the {:?} of coin {} at {}", kind, hex(&leaf_id), op);
 				let r = match kind {
-					ScriptKind::Leaf => Box::pin(self.answer_leaf(leaf_id, op)).await,
-					ScriptKind::Checkpoint => Box::pin(self.publish_reassignment(leaf_id)).await,
+					ScriptKind::Leaf => {
+						// Re-check live spending before answering a leaf so a
+						// multi-input answer earlier in this pass (e.g.
+						// answer_plan_coin) cannot trigger a conflicting spend.
+						if self.spending(&op).await? {
+							continue;
+						}
+						Box::pin(self.answer_leaf(&leaf_id, op)).await
+					},
+					ScriptKind::Checkpoint => {
+						let Some(&t) = leaf_to_transfer.get(&leaf_id) else {
+							continue;
+						};
+						if seen_transfers.contains(&t) {
+							continue;
+						}
+						if signed_fills.contains(&t) {
+							if self.spending(&op).await? {
+								continue;
+							}
+							let res = Box::pin(self.answer_fill(&t, false)).await;
+							if res.is_ok() {
+								seen_transfers.insert(t);
+							}
+							res
+						} else {
+							if let Some(missing_scripts) = cached_waiting.get(&t) {
+								let cur_gen = self.finality.disconnect_gen();
+								let skip = self.waiting_reassignments
+									.lock()
+									.unwrap_or_else(|e| e.into_inner())
+									.should_skip_cached(&t, missing_scripts, &sighted_missing, wait_gen, cur_gen);
+								if skip {
+									seen_transfers.insert(t);
+									continue;
+								}
+							}
+							let res = Box::pin(self.publish_reassignment_transfer(t)).await;
+							if res.is_ok() {
+								seen_transfers.insert(t);
+							}
+							res
+						}
+					},
 					ScriptKind::Board | ScriptKind::Connector => Ok(()),
 				};
 				Self::item(&label, r)?;
@@ -2239,8 +2377,9 @@ impl Watcher {
 		Ok(())
 	}
 
-	/// Publishes the reassignment of the transfer that spent the coin
-	/// `input_leaf`, once every checkpoint it spends is on the chain unspent.
+	/// Publishes the reassignment for non-fill transfer `t`, once every
+	/// checkpoint it spends is on the chain unspent, caching `t` in
+	/// `waiting_reassignments` when every missing input checkpoint is unsighted.
 	///
 	/// A checkpoint with its owner's exit ([`arca_covenant::checkpoint`])
 	/// gives its coin back to its owner once its exit delay has run, so one
@@ -2250,28 +2389,8 @@ impl Watcher {
 	/// out once all are there, inside the delay. Unanswered, the owner's exit
 	/// would void every coin the reassignment made, those the operator holds
 	/// (a forfeit, a payment to it) among them.
-	async fn publish_reassignment(&self, input_leaf: &[u8; 32]) -> Result<(), WatcherError> {
-		let t = match self.store.spent_by_transfer(input_leaf).await? {
-			Some(t) => t,
-			None => return Ok(()),
-		};
-		if self.store.order_fill_by_transfer(&t).await?.is_some_and(|f| f.signature.is_some()) {
-			return self.answer_fill(&t, false).await;
-		}
+	async fn publish_reassignment_transfer(&self, t: [u8; 32]) -> Result<(), WatcherError> {
 		let gen_before = self.finality.disconnect_gen();
-		let now_inst = Instant::now();
-		let cached_missing = {
-			let mut cache = self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner());
-			cache.get(gen_before, now_inst, &t)
-		};
-		if let Some(missing_scripts) = cached_missing {
-			if !self.store.any_script_sighted(&missing_scripts).await?
-				&& self.finality.disconnect_gen() == gen_before
-			{
-				return Ok(());
-			}
-			self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner()).remove(&t);
-		}
 		let (inputs, outputs) = self.transfer_parts(&t).await?;
 		let mut at = vec![];
 		let mut missing = vec![];
@@ -4749,5 +4868,61 @@ mod tests {
 		cap_cache.insert(1, t_after_cooldown, overflow_c, Some(tok));
 		assert_eq!(cap_cache.entries.len(), 1);
 		assert_eq!(cap_cache.get(1, t_after_cooldown, &overflow_c), Some(Some(tok)));
+	}
+
+	#[test]
+	fn waiting_reassignments_collect_cached_skips_fills_dedups_and_handles_gen() {
+		let mut cache = super::WaitingReassignments::default();
+		let t0 = std::time::Instant::now();
+		let tf_a = [0x01u8; 32];
+		let tf_b = [0x02u8; 32];
+		let tf_fill = [0x03u8; 32];
+		let tf_miss = [0x04u8; 32];
+		let s1 = vec![0x51, 0x20, 0xaa];
+		let s2 = vec![0x51, 0x20, 0xbb];
+		let s3 = vec![0x51, 0x20, 0xcc];
+
+		cache.insert(2, t0, tf_a, vec![s1.clone(), s2.clone()]);
+		cache.insert(2, t0, tf_b, vec![s2.clone(), s3.clone()]);
+		cache.insert(2, t0, tf_fill, vec![vec![0x51, 0x20, 0xdd]]);
+
+		let signed_fills = std::collections::HashSet::from([tf_fill]);
+		let (cached, union) = cache.collect_cached(2, t0 + std::time::Duration::from_secs(10), &[tf_a, tf_b, tf_fill, tf_miss], &signed_fills);
+		assert_eq!(cached.len(), 2);
+		assert!(cached.contains_key(&tf_a));
+		assert!(cached.contains_key(&tf_b));
+		assert!(!cached.contains_key(&tf_fill));
+		assert!(!cached.contains_key(&tf_miss));
+		// Shared script `s2` appears once in the deduplicated union.
+		assert_eq!(union, vec![s1.clone(), s2.clone(), s3.clone()]);
+
+		// should_skip_cached: unsighted + same gen -> skip and keep cached.
+		let empty_sighted = std::collections::HashSet::new();
+		assert!(cache.should_skip_cached(&tf_a, &cached[&tf_a], &empty_sighted, 2, 2));
+		assert!(cache.get(2, t0, &tf_a).is_some());
+
+		// should_skip_cached: missing script becomes sighted -> evict and do not skip.
+		let sighted_s2 = std::collections::HashSet::from([s2.clone()]);
+		assert!(!cache.should_skip_cached(&tf_a, &cached[&tf_a], &sighted_s2, 2, 2));
+		assert!(cache.get(2, t0, &tf_a).is_none());
+
+		// should_skip_cached: disconnect_gen changed during sighted() -> evict and do not skip.
+		assert!(!cache.should_skip_cached(&tf_b, &cached[&tf_b], &empty_sighted, 2, 3));
+		assert!(cache.get(2, t0, &tf_b).is_none());
+
+		// Stale generation returns empty without evicting gen-2 entries.
+		cache.insert(2, t0, tf_a, vec![s1.clone()]);
+		let (stale_cached, stale_union) = cache.collect_cached(1, t0, &[tf_a], &signed_fills);
+		assert!(stale_cached.is_empty());
+		assert!(stale_union.is_empty());
+		assert_eq!(cache.gen, 2);
+		assert!(cache.get(2, t0, &tf_a).is_some());
+
+		// Rollback generation clears cache even when transfer slice is empty.
+		let (rolled_cached, rolled_union) = cache.collect_cached(3, t0, &[], &signed_fills);
+		assert!(rolled_cached.is_empty());
+		assert!(rolled_union.is_empty());
+		assert_eq!(cache.gen, 3);
+		assert!(cache.entries.is_empty());
 	}
 }
