@@ -157,47 +157,66 @@ impl Store {
 	pub async fn pool_flow(&self) -> Result<BTreeMap<[u8; 32], PoolFlow>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(
-			"WITH live AS (
+			"WITH non_final_live_tx AS MATERIALIZED (
+			   SELECT txid FROM nursery_tx WHERE state <> 'final' AND state <> 'lost'),
+			 swept_token AS MATERIALIZED (
+			   SELECT DISTINCT w.subject AS token FROM watcher_tx w JOIN nursery_tx n USING (txid)
+			   WHERE w.kind = 'sweep' AND n.state = 'final'),
+			 live AS MATERIALIZED (
 			   SELECT b.round_id, b.vout, b.asset, b.value, b.radix, b.kind FROM batch b JOIN round r USING (round_id)
 			   WHERE r.state IN ('broadcast', 'final')
-			     AND NOT EXISTS (SELECT 1 FROM watcher_tx w JOIN nursery_tx n USING (txid)
-			                     WHERE w.kind = 'sweep' AND w.subject = b.token AND n.state = 'final')),
-			 reclaimed_node AS (
-			   SELECT DISTINCT w.subject AS node_hash, w.txid FROM watcher_tx w JOIN nursery_tx n USING (txid)
-			   WHERE w.kind = 'reclaim' AND n.state <> 'lost'),
-			 -- Each leaf's standing comes from a set of leaf ids built once and
-			 -- joined by hash, never from a subquery run for every leaf: a
-			 -- subquery per leaf over the reclaimed nodes grows with the
-			 -- product of the two, and held a connection for most of a minute
-			 -- once the operator kept some 50,000 batch leaves.
-			 released_ids AS (
-			   SELECT leaf_id FROM node_release WHERE NOT retired
-			   UNION
-			   SELECT leaf_id FROM slot_release WHERE NOT retired),
+			     AND NOT EXISTS (SELECT 1 FROM swept_token s WHERE s.token = b.token)),
+			 -- Probe the partial indexes (`nursery_tx_final` and `nursery_tx_not_final`)
+			 -- instead of scanning the full `nursery_tx` table twice for `state <> 'lost'`,
+			 -- while still requiring a matching `nursery_tx` row.
+			 reclaimed_node AS MATERIALIZED (
+			   SELECT DISTINCT w.subject AS node_hash, w.txid FROM watcher_tx w
+			   WHERE w.kind = 'reclaim'
+			     AND (EXISTS (SELECT 1 FROM nursery_tx n WHERE n.txid = w.txid AND n.state = 'final')
+			          OR w.txid IN (SELECT txid FROM non_final_live_tx))),
+			 live_reclaimed_leaf AS (
+			   SELECT rl.leaf_id, rl.txid FROM reclaimed_leaf rl
+			   WHERE EXISTS (SELECT 1 FROM nursery_tx n WHERE n.txid = rl.txid AND n.state = 'final')
+			      OR rl.txid IN (SELECT txid FROM non_final_live_tx)),
+			 -- Join on `leaf_id` (single-column key) before joining `live` on
+			 -- `(round_id, vout)` so PostgreSQL does not underestimate the two-column
+			 -- join and fall into nested loops over `node_release` and `reclaimed_leaf`.
+			 batch_reclaimed AS MATERIALIZED (
+			   SELECT bl.round_id, bl.vout, bl.leaf_id, rlt.txid
+			   FROM batch_leaf bl
+			   JOIN (
+			     SELECT nr.leaf_id, k.txid FROM node_release nr JOIN reclaimed_node k USING (node_hash)
+			     UNION ALL
+			     SELECT rl.leaf_id, rl.txid FROM live_reclaimed_leaf rl
+			   ) rlt ON rlt.leaf_id = bl.leaf_id),
 			 reclaimed_ids AS (
-			   SELECT nr.leaf_id FROM node_release nr JOIN reclaimed_node k USING (node_hash)
-			   UNION
-			   SELECT rl.leaf_id FROM reclaimed_leaf rl JOIN nursery_tx n USING (txid) WHERE n.state <> 'lost'),
-			 transferred_ids AS (
-			   SELECT leaf_id FROM transfer_input
-			   UNION
-			   SELECT order_leaf FROM order_fill WHERE signature IS NOT NULL),
-			 leaves AS (
-			   SELECT bl.round_id, bl.vout, bl.idx, bl.value, live.radix, live.kind,
-			          rel.leaf_id IS NOT NULL AS released, rec.leaf_id IS NOT NULL AS reclaimed,
-			          tr.leaf_id IS NOT NULL AS transferred
-			   FROM batch_leaf bl JOIN live USING (round_id, vout)
-			   LEFT JOIN released_ids rel ON rel.leaf_id = bl.leaf_id
-			   LEFT JOIN reclaimed_ids rec ON rec.leaf_id = bl.leaf_id
-			   LEFT JOIN transferred_ids tr ON tr.leaf_id = bl.leaf_id),
+			   SELECT DISTINCT leaf_id FROM batch_reclaimed),
+			 -- A batch every leaf of which is already reclaimed contributes 0 to
+			 -- `released`, `transferred`, and `reclaimable`, so only batches with at
+			 -- least one unreclaimed leaf enter the per-leaf/per-node spread CTEs.
+			 active_leaves AS MATERIALIZED (
+			   SELECT bl.round_id, bl.vout, bl.idx, bl.leaf_id, bl.value, live.radix, live.kind,
+			          (EXISTS (SELECT 1 FROM node_release nr WHERE nr.leaf_id = bl.leaf_id AND NOT nr.retired)
+			           OR EXISTS (SELECT 1 FROM slot_release sr WHERE sr.leaf_id = bl.leaf_id AND NOT sr.retired)) AS released,
+			          (rec.leaf_id IS NOT NULL) AS reclaimed,
+			          (EXISTS (SELECT 1 FROM transfer_input ti WHERE ti.leaf_id = bl.leaf_id)
+			           OR EXISTS (SELECT 1 FROM order_fill ofl WHERE ofl.order_leaf = bl.leaf_id AND ofl.signature IS NOT NULL)) AS transferred
+			   FROM (
+			     SELECT DISTINCT bl2.round_id, bl2.vout
+			     FROM batch_leaf bl2
+			     LEFT JOIN reclaimed_ids r ON r.leaf_id = bl2.leaf_id
+			     WHERE r.leaf_id IS NULL
+			   ) ub
+			   JOIN live USING (round_id, vout)
+			   JOIN batch_leaf bl USING (round_id, vout)
+			   LEFT JOIN reclaimed_ids rec ON rec.leaf_id = bl.leaf_id),
 			 per_batch AS (
 			   SELECT l.round_id, l.vout,
 			          coalesce(sum(l.value) FILTER (WHERE l.released AND NOT l.reclaimed), 0) AS released,
-			          coalesce(sum(l.value) FILTER (WHERE l.transferred AND NOT l.reclaimed), 0) AS transferred,
-			          bool_and(l.released) AS all_released
-			   FROM leaves l GROUP BY 1, 2),
+			          coalesce(sum(l.value) FILTER (WHERE l.transferred AND NOT l.reclaimed), 0) AS transferred
+			   FROM active_leaves l GROUP BY 1, 2),
 			 sized AS (
-			   SELECT l.*, count(*) OVER (PARTITION BY l.round_id, l.vout) AS n FROM leaves l WHERE l.kind = 'tree'),
+			   SELECT l.*, count(*) OVER (PARTITION BY l.round_id, l.vout) AS n FROM active_leaves l WHERE l.kind = 'tree'),
 			 spread AS (
 			   SELECT s.*, (s.n + s.radix - 1) / s.radix AS k FROM sized s),
 			 placed AS (
@@ -212,18 +231,15 @@ impl Store {
 			   SELECT round_id, vout, sum(released) AS reclaimable FROM per_node WHERE all_released GROUP BY 1, 2
 			   UNION ALL
 			   -- A slot of an accumulator batch is released on its own.
-			   SELECT l.round_id, l.vout, sum(l.value) FROM leaves l WHERE l.kind = 'accumulator' AND l.released AND NOT l.reclaimed
+			   SELECT l.round_id, l.vout, sum(l.value) FROM active_leaves l WHERE l.kind = 'accumulator' AND l.released AND NOT l.reclaimed
 			   GROUP BY 1, 2),
+			 back_txs AS MATERIALIZED (
+			   SELECT DISTINCT br.round_id, br.vout, b.asset, br.txid
+			   FROM batch_reclaimed br
+			   JOIN live b USING (round_id, vout)),
 			 back AS (
 			   SELECT x.round_id, x.vout, sum(c.value) AS v
-			   FROM (SELECT b.round_id, b.vout, b.asset, k.txid FROM live b
-			         JOIN batch_leaf bl USING (round_id, vout)
-			         JOIN node_release nr ON nr.leaf_id = bl.leaf_id
-			         JOIN reclaimed_node k ON k.node_hash = nr.node_hash
-			         UNION
-			         SELECT b.round_id, b.vout, b.asset, k.txid FROM live b
-			         JOIN batch_leaf bl USING (round_id, vout)
-			         JOIN reclaimed_leaf k ON k.leaf_id = bl.leaf_id JOIN nursery_tx n ON n.txid = k.txid WHERE n.state <> 'lost') x
+			   FROM back_txs x
 			   JOIN wallet_coin c ON c.txid = x.txid AND c.asset = x.asset
 			   GROUP BY 1, 2),
 			 locked AS (
