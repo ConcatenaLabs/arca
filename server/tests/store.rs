@@ -2575,4 +2575,84 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 		}
 		assert_eq!(fstates.get(&lid).copied(), scalar, "mismatch for leaf {:?}", lid);
 	}
+
+	// 4. transfer_outputs_batch: empty input, duplicate leaves, multi-output idx ordering,
+	//    and scalar equivalence against transfer_outputs_of.
+	assert!(s.transfer_outputs_batch(&[]).await.unwrap().is_empty());
+	let tx_tr1 = [0xf1u8; 32];
+	let tx_tr2 = [0xf2u8; 32];
+	let mb = [0x99u8; 32];
+	conn.execute(
+		"INSERT INTO transfer (transfer_id, request_hash, state)
+		 VALUES ($1, $1, 'recorded'), ($2, $2, 'recorded')",
+		&[&&tx_tr1[..], &&tx_tr2[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO transfer_input (transfer_id, idx, leaf_id, checkpoint_value, checkpoint_owner_sig, reassignment_owner_sig)
+		 VALUES ($1, 0, $3, 100, $6, $6),
+		        ($1, 1, $4, 100, $6, $6),
+		        ($2, 0, $5, 100, $6, $6)",
+		&[&&tx_tr1[..], &&tx_tr2[..], &&c_none.leaf_id[..], &&c_mem.leaf_id[..], &&c_blk.leaf_id[..], &&sig[..]],
+	).await.unwrap();
+	// Insert idx=1 before idx=0 to verify deterministic ORDER BY o.idx.
+	conn.execute(
+		"INSERT INTO transfer_output (transfer_id, idx, leaf_id, mailbox_key)
+		 VALUES ($1, 1, $4, $6),
+		        ($1, 0, $3, $6),
+		        ($2, 0, $5, $6)",
+		&[&&tx_tr1[..], &&tx_tr2[..], &&c_blk.leaf_id[..], &&c_mix.leaf_id[..], &&c_none.leaf_id[..], &&mb[..]],
+	).await.unwrap();
+	let batch_outs = s.transfer_outputs_batch(&[c_none.leaf_id, c_mem.leaf_id, c_blk.leaf_id, c_mix.leaf_id, absent_leaf, c_none.leaf_id]).await.unwrap();
+	for lid in [c_none.leaf_id, c_mem.leaf_id, c_blk.leaf_id, c_mix.leaf_id, absent_leaf] {
+		let got = batch_outs.get(&lid).cloned().unwrap_or_default();
+		let scalar = s.transfer_outputs_of(&lid).await.unwrap();
+		assert_eq!(got, scalar, "transfer_outputs_batch mismatch for leaf {:?}", lid);
+	}
+	assert_eq!(batch_outs[&c_none.leaf_id], vec![c_blk.leaf_id, c_mix.leaf_id]);
+	assert_eq!(batch_outs[&c_mem.leaf_id], vec![c_blk.leaf_id, c_mix.leaf_id]);
+	assert_eq!(batch_outs[&c_blk.leaf_id], vec![c_none.leaf_id]);
+	assert!(!batch_outs.contains_key(&c_mix.leaf_id));
+	assert!(!batch_outs.contains_key(&absent_leaf));
+
+	// 5. tx_parent_mtp_batch: empty input, block with parent (uses parent's MTP),
+	//    lowest stored block without parent (falls back conservatively to own MTP),
+	//    and absent txid.
+	assert!(s.tx_parent_mtp_batch(&[]).await.unwrap().is_empty());
+	let bh0 = [0x10u8; 32];
+	let bh1 = [0x11u8; 32];
+	let bh2 = [0x12u8; 32];
+	let ah = [0x20u8; 32];
+	conn.execute(
+		"INSERT INTO block (hash, height, prev_hash, anchor_height, anchor_hash, median_time, certified)
+		 VALUES ($1, 100, $4, 50, $4, 1700000100, true),
+		        ($2, 101, $1, 50, $4, 1700000200, true),
+		        ($3, 102, $2, 50, $4, 1700000300, true)",
+		&[&&bh0[..], &&bh1[..], &&bh2[..], &&ah[..]],
+	).await.unwrap();
+	let wtx0 = [0x30u8; 32];
+	let wtx1 = [0x31u8; 32];
+	let wtx_absent = [0x32u8; 32];
+	conn.execute(
+		"INSERT INTO watched_tx (txid, kind) VALUES ($1, 'watcher'), ($2, 'watcher')",
+		&[&&wtx0[..], &&wtx1[..]],
+	).await.unwrap();
+	conn.execute(
+		"INSERT INTO tx_block (txid, block_hash) VALUES ($1, $3), ($2, $4), ($2, $5)",
+		&[&&wtx0[..], &&wtx1[..], &&bh0[..], &&bh1[..], &&bh2[..]],
+	).await.unwrap();
+	let mtps = s.tx_parent_mtp_batch(&[wtx0, wtx1, wtx_absent, wtx1]).await.unwrap();
+	for txid in [wtx0, wtx1, wtx_absent] {
+		let scalar = match s.tx_location(&txid).await.unwrap() {
+			Some(loc) => Some(
+				s.block_by_hash(&loc.prev_hash).await.unwrap()
+					.map(|p| p.median_time)
+					.unwrap_or(loc.median_time),
+			),
+			None => None,
+		};
+		assert_eq!(mtps.get(&txid).copied(), scalar, "tx_parent_mtp_batch mismatch for {:?}", txid);
+	}
+	assert_eq!(mtps.get(&wtx0), Some(&1700000100), "missing parent falls back conservatively to block MTP");
+	assert_eq!(mtps.get(&wtx1), Some(&1700000100), "lowest holding block (101) uses parent block (100) MTP");
+	assert!(!mtps.contains_key(&wtx_absent));
 }

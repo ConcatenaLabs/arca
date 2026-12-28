@@ -366,6 +366,33 @@ impl Store {
 		rows.iter().map(|r| Ok((array32(r.get(7), "txid")?, block_row(r)?))).collect()
 	}
 
+	/// For each transaction in `txids` recorded in `tx_block`, returns the
+	/// median time of the parent of the lowest stored block holding it
+	/// (falling back to the block's own median time when the parent is below
+	/// the store's start height or genesis — conservative for BIP68 relative
+	/// locktime since MTP is monotonically non-decreasing).
+	pub async fn tx_parent_mtp_batch(&self, txids: &[[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], u64>, StoreError> {
+		if txids.is_empty() {
+			return Ok(Default::default());
+		}
+		let conn = self.conn().await?;
+		let ids: Vec<&[u8]> = txids.iter().map(|t| &t[..]).collect();
+		let rows = conn.query(
+			"SELECT DISTINCT ON (t.txid) t.txid, COALESCE(p.median_time, b.median_time)
+			 FROM tx_block t
+			 JOIN block b ON b.hash = t.block_hash
+			 LEFT JOIN block p ON p.hash = b.prev_hash
+			 WHERE t.txid = ANY($1)
+			 ORDER BY t.txid, b.height",
+			&[&ids],
+		).await?;
+		rows.iter().map(|r| {
+			let v: i64 = r.get(1);
+			let mtp = u64::try_from(v).map_err(|_| StoreError::Corrupt(format!("median time {}", v)))?;
+			Ok((array32(r.get(0), "txid")?, mtp))
+		}).collect()
+	}
+
 	/// The height of the highest certified block the store follows, if any.
 	pub async fn highest_certified(&self) -> Result<Option<u64>, StoreError> {
 		let conn = self.conn().await?;
