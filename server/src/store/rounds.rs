@@ -1,7 +1,7 @@
 //! Rounds: the transactions the operator built, their batches with every leaf
 //! the tree builder took, their offboard outputs, and their connector output.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use super::coins::{insert_coin, NewCoin};
 use super::{array32, hex, Store, StoreError};
 use tokio_postgres::GenericClient;
@@ -799,6 +799,28 @@ impl Store {
 		let conn = self.conn().await?;
 		let r = conn.query_one("SELECT count(DISTINCT k) FROM round_fill WHERE round_id = $1", &[&round_id]).await?;
 		Ok(r.get::<_, i64>(0) as usize)
+	}
+
+	/// Batched [`Self::round_orders`]: returns `round_id -> distinct order count`
+	/// for every round in `round_ids` that has at least one `round_fill` row
+	/// (rounds absent from the map fill zero orders).
+	pub async fn round_orders_batch(&self, round_ids: &[i64]) -> Result<HashMap<i64, usize>, StoreError> {
+		if round_ids.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT round_id, count(DISTINCT k) FROM round_fill
+			 WHERE round_id = ANY($1) GROUP BY round_id",
+			&[&round_ids],
+		).await?;
+		let mut out = HashMap::with_capacity(rows.len());
+		for r in rows {
+			let rid: i64 = r.get(0);
+			let cnt: i64 = r.get(1);
+			out.insert(rid, cnt.max(0) as usize);
+		}
+		Ok(out)
 	}
 
 	/// The lost rounds round `round_id` runs participations of again, each

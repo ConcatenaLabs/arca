@@ -1,6 +1,6 @@
 //! The nursery's transactions, and the outpoints watched for spends.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use super::{array32, Store, StoreError};
 
 /// Where a transaction in the nursery stands.
@@ -292,5 +292,44 @@ impl Store {
 			Some(r) => r.get::<_, Option<Vec<u8>>>(0).map(|v| array32(v, "spending txid")).transpose(),
 			None => Ok(None),
 		}
+	}
+
+	/// Batched [`Self::outpoint_spender`]: returns `(txid, vout) -> spent_by`
+	/// for every queried outpoint with a recorded non-NULL `spent_by`.
+	pub async fn outpoint_spenders_batch(
+		&self,
+		outpoints: &[([u8; 32], u32)],
+	) -> Result<HashMap<([u8; 32], u32), [u8; 32]>, StoreError> {
+		if outpoints.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let mut txids: Vec<&[u8]> = Vec::with_capacity(outpoints.len());
+		let mut vouts: Vec<i32> = Vec::with_capacity(outpoints.len());
+		for (t, v) in outpoints {
+			if let Ok(vi) = i32::try_from(*v) {
+				txids.push(&t[..]);
+				vouts.push(vi);
+			}
+		}
+		if txids.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT DISTINCT w.txid, w.vout, w.spent_by
+			 FROM unnest($1::bytea[], $2::int4[]) AS q(txid, vout)
+			 JOIN watched_outpoint w ON w.txid = q.txid AND w.vout = q.vout
+			 WHERE w.spent_by IS NOT NULL",
+			&[&txids, &vouts],
+		).await?;
+		let mut out = HashMap::with_capacity(rows.len());
+		for r in rows {
+			let txid = array32(r.get(0), "watched_outpoint txid")?;
+			let vout = u32::try_from(r.get::<_, i32>(1))
+				.map_err(|_| StoreError::Corrupt("negative watched_outpoint vout".into()))?;
+			let spent_by = array32(r.get(2), "spending txid")?;
+			out.insert((txid, vout), spent_by);
+		}
+		Ok(out)
 	}
 }

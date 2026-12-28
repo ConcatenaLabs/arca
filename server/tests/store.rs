@@ -2856,4 +2856,55 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 		.iter().map(|c| (c.txid, c.vout, c.asset, c.value)).collect();
 	assert_eq!(anchor_unfinal, vec![(wtx2, 0, pc_asset2, 600)]);
 	assert!(snap_anchor.pending_change.is_empty());
+
+	// 9. round_orders_batch, outpoint_spenders_batch, and wallet_coin_spenders_batch:
+	//    empty slices, duplicate inputs, NULL spent_by exclusion, and scalar equivalence.
+	assert!(s.round_orders_batch(&[]).await.unwrap().is_empty());
+	assert!(s.outpoint_spenders_batch(&[]).await.unwrap().is_empty());
+	assert!(s.wallet_coin_spenders_batch(&[]).await.unwrap().is_empty());
+
+	let rf_p1 = [0x91u8; 32];
+	let rf_p2 = [0x92u8; 32];
+	let rf_p3 = [0x93u8; 32];
+	for (pid, pre) in [(rf_p1, [0xa1u8; 32]), (rf_p2, [0xa2u8; 32]), (rf_p3, [0xa3u8; 32])] {
+		conn.execute(
+			"INSERT INTO participation (participation_id, state, unlock_hash, preimage, refund_delay_units, round_id, attempt)
+			 VALUES ($1, 'released', $2, $3, 144, $4, 1)",
+			&[&&pid[..], &&pre[..], &&pre[..], &r_fin],
+		).await.unwrap();
+	}
+	// Two participations sharing order k=0 plus one on k=1 => 2 distinct orders on r_fin, 0 on r_bcast.
+	conn.execute(
+		"INSERT INTO round_fill (round_id, k, participation_id, attempt)
+		 VALUES ($1, 0, $2, 1), ($1, 0, $3, 1), ($1, 1, $4, 1)",
+		&[&r_fin, &&rf_p1[..], &&rf_p2[..], &&rf_p3[..]],
+	).await.unwrap();
+	let orders_batch = s.round_orders_batch(&[r_fin, r_bcast, r_fin]).await.unwrap();
+	assert_eq!(orders_batch.get(&r_fin).copied().unwrap_or(0), s.round_orders(r_fin).await.unwrap());
+	assert_eq!(orders_batch.get(&r_fin), Some(&2));
+	assert_eq!(orders_batch.get(&r_bcast), None);
+	assert_eq!(s.round_orders(r_bcast).await.unwrap(), 0);
+
+	let wo_spent_tx = [0xb1u8; 32];
+	let wo_unspent_tx = [0xb2u8; 32];
+	let wo_by = [0xb3u8; 32];
+	conn.execute(
+		"INSERT INTO watched_outpoint (txid, vout, kind, watched_for, spent_by)
+		 VALUES ($1, 0, 'nursery', $1, $3), ($2, 1, 'nursery', $2, NULL)",
+		&[&&wo_spent_tx[..], &&wo_unspent_tx[..], &&wo_by[..]],
+	).await.unwrap();
+	let wo_query = vec![(wo_spent_tx, 0), (wo_spent_tx, 0), (wo_unspent_tx, 1), ([0xbf; 32], 0)];
+	let wo_batch = s.outpoint_spenders_batch(&wo_query).await.unwrap();
+	assert_eq!(wo_batch.len(), 1);
+	assert_eq!(wo_batch.get(&(wo_spent_tx, 0)).copied(), s.outpoint_spender(&wo_spent_tx, 0).await.unwrap());
+	assert_eq!(wo_batch.get(&(wo_spent_tx, 0)), Some(&wo_by));
+	assert_eq!(wo_batch.get(&(wo_unspent_tx, 1)).copied(), s.outpoint_spender(&wo_unspent_tx, 1).await.unwrap());
+
+	// wallet_coin: (wtx1, 1) has spent_by = tx_done; (wtx1, 0) and (wtx0, 0) have spent_by = NULL.
+	let wc_query = vec![(wtx1, 1), (wtx1, 1), (wtx1, 0), (wtx0, 0), ([0xcf; 32], 0)];
+	let wc_batch = s.wallet_coin_spenders_batch(&wc_query).await.unwrap();
+	assert_eq!(wc_batch.len(), 1);
+	assert_eq!(wc_batch.get(&(wtx1, 1)), Some(&tx_done));
+	assert_eq!(wc_batch.get(&(wtx1, 1)).copied(), s.wallet_coin_at(&wtx1, 1).await.unwrap().and_then(|c| c.spent_by));
+	assert_eq!(wc_batch.get(&(wtx1, 0)).copied(), s.wallet_coin_at(&wtx1, 0).await.unwrap().and_then(|c| c.spent_by));
 }

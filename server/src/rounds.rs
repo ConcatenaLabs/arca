@@ -1995,6 +1995,7 @@ enum OrdersNow {
 
 /// Outcome of checking whether a dropped held round still needs an on-chain
 /// kill spend ([`Rounds::void_on_chain_checked`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VoidCheck {
 	/// A new kill transaction was submitted to the nursery.
 	Spent(Txid),
@@ -2005,6 +2006,63 @@ enum VoidCheck {
 	/// A competing spend is not yet final under the steady floor, or the kill
 	/// budget deferred the spend; re-check on a subsequent pass.
 	Pending,
+}
+
+/// Read-only context for classifying held unbroadcast lost rounds in batch,
+/// matching [`Rounds::void_on_chain_checked`].
+struct HeldLostVoidClassifier<'a> {
+	order_spenders: &'a HashMap<([u8; 32], u32), [u8; 32]>,
+	wallet_spenders: &'a HashMap<([u8; 32], u32), [u8; 32]>,
+	spender_statuses: &'a HashMap<Txid, crate::chain::Finality>,
+	certification: Certification,
+	steady_floor: Option<u64>,
+}
+
+impl HeldLostVoidClassifier<'_> {
+	/// Pure read-only classification matching [`Rounds::void_on_chain_checked`]:
+	/// returns `Some(VoidCheck::DeadFinal | VoidCheck::Pending)` when prefetched
+	/// order/wallet spends already decide the round without needing a live kill
+	/// transaction, or `None` when the caller must fall through to
+	/// [`Rounds::void_on_chain_checked`].
+	fn classify(&self, round_txid: [u8; 32], inputs: &[([u8; 32], u32)], orders: usize) -> Option<VoidCheck> {
+		let is_covered_final = |fin: crate::chain::Finality| match fin {
+			crate::chain::Finality::Final { height, .. } => {
+				self.certification == Certification::NotOnThisChain
+					|| self.steady_floor.is_some_and(|f| height <= f)
+			},
+			_ => false,
+		};
+		for raw in inputs.iter().take(orders) {
+			if let Some(&by) = self.order_spenders.get(raw) {
+				if by != round_txid {
+					let fin = self.spender_statuses.get(&Txid::from_byte_array(by)).copied()?;
+					if fin.is_final() {
+						return Some(if is_covered_final(fin) { VoidCheck::DeadFinal } else { VoidCheck::Pending });
+					}
+				}
+			}
+		}
+		let check_wallet_final = self.steady_floor.is_some() || self.certification == Certification::NotOnThisChain;
+		let mut already_spent = false;
+		for raw in inputs.iter().skip(orders) {
+			if let Some(&by) = self.wallet_spenders.get(raw) {
+				if by != round_txid {
+					already_spent = true;
+					if check_wallet_final {
+						let fin = self.spender_statuses.get(&Txid::from_byte_array(by)).copied()?;
+						if is_covered_final(fin) {
+							return Some(VoidCheck::DeadFinal);
+						}
+					}
+				}
+			}
+		}
+		if already_spent {
+			Some(VoidCheck::Pending)
+		} else {
+			None
+		}
+	}
 }
 
 /// The size of the operator's issuance of a round's connector asset, with
@@ -4560,6 +4618,7 @@ impl Rounds {
 		// retired: the parent chain decides which round stands. Skip lost rounds
 		// already proven dead under the current verified steady finality epoch
 		// (unless they appear in `tx_block`, which the SQL query always returns).
+		let lost_gen_before = self.finality.disconnect_gen();
 		let (lost_floor, lost_epoch) = self.finality.verify_steady_explicit_floor().await;
 		let lost_anchor_ok = self.finality.anchor_ok();
 		let lost_can_cache = lost_anchor_ok
@@ -4578,10 +4637,30 @@ impl Rounds {
 		if !lost.is_empty() {
 			let lost_txids: Vec<Txid> = lost.iter().map(|r| Txid::from_byte_array(r.txid)).collect();
 			let lost_raw: Vec<[u8; 32]> = lost.iter().map(|r| r.txid).collect();
-			let lost_statuses = self.finality.statuses(&lost_txids).await.map_err(|e| RoundError::Chain(e.to_string()))?;
+			let lost_statuses = self.finality.statuses_with_steady_floor(&lost_txids).await
+				.map_err(|e| RoundError::Chain(e.to_string()))?;
 			let lost_ids: Vec<i64> = lost.iter().map(|r| r.round_id).collect();
 			let held_lost = self.store.rounds_held(&lost_ids).await?;
 			let in_nursery = self.store.nursery_present(&lost_raw).await?;
+			let held_unbroadcast: Vec<&RoundRow> = lost.iter()
+				.filter(|r| {
+					let txid = Txid::from_byte_array(r.txid);
+					!lost_statuses.get(&txid).is_some_and(|fin| fin.is_final())
+						&& held_lost.contains(&r.round_id)
+						&& !in_nursery.contains(&r.txid)
+				})
+				.collect();
+			let prefetched_void = match self.prefetch_held_lost_void_checks(
+				&held_unbroadcast,
+				lost_floor,
+				lost_gen_before,
+			).await {
+				Ok(map) => map,
+				Err(e) => {
+					log::warn!("rounds: held lost void prefetch failed ({}); falling back to per-round checks", e);
+					HashMap::new()
+				},
+			};
 			let mut newly_dead = Vec::new();
 			for r in lost {
 				let txid = Txid::from_byte_array(r.txid);
@@ -4597,7 +4676,15 @@ impl Rounds {
 				// is under way (after a restart, or when the wallet could not do
 				// it at once).
 				if held_lost.contains(&r.round_id) && !in_nursery.contains(&r.txid) {
-					match self.void_on_chain_checked(&r, lost_floor).await {
+					let check = if self.finality.disconnect_gen() == lost_gen_before {
+						match prefetched_void.get(&r.round_id).copied() {
+							Some(c) => Ok(c),
+							None => self.void_on_chain_checked(&r, lost_floor).await,
+						}
+					} else {
+						self.void_on_chain_checked(&r, lost_floor).await
+					};
+					match check {
 						Ok(VoidCheck::DeadFinal) if !fin.in_chain() => newly_dead.push(r.round_id),
 						Ok(_) => {},
 						Err(e) => {
@@ -5007,6 +5094,115 @@ impl Rounds {
 			VoidCheck::Spent(txid) => Ok(Some(txid)),
 			VoidCheck::DeadFinal | VoidCheck::Pending => Ok(None),
 		}
+	}
+
+	/// Batched read-only pre-check for [`Self::void_on_chain_checked`] across
+	/// all held unbroadcast lost rounds in a pass: classifies rounds whose
+	/// order or wallet inputs are already spent by another transaction into
+	/// [`VoidCheck::DeadFinal`] or [`VoidCheck::Pending`] using chunked batched
+	/// DB and finality calls instead of per-round queries. Rounds that still
+	/// need a live kill spend (or fail deserialization / race a disconnect
+	/// relative to `gen_before`) are omitted so the caller falls through to
+	/// [`Self::void_on_chain_checked`].
+	async fn prefetch_held_lost_void_checks(
+		&self,
+		held_unbroadcast: &[&RoundRow],
+		steady_floor: Option<u64>,
+		gen_before: u64,
+	) -> Result<HashMap<i64, VoidCheck>, RoundError> {
+		const BATCH: usize = 512;
+		if held_unbroadcast.is_empty() || self.finality.disconnect_gen() != gen_before {
+			return Ok(HashMap::new());
+		}
+		let mut parsed: Vec<(&RoundRow, Vec<([u8; 32], u32)>)> = Vec::with_capacity(held_unbroadcast.len());
+		let mut round_ids: Vec<i64> = Vec::with_capacity(held_unbroadcast.len());
+		for &r in held_unbroadcast {
+			let Ok(tx) = deserialize::<Transaction>(&r.tx) else { continue };
+			let inputs: Vec<([u8; 32], u32)> = tx.input.iter()
+				.map(|i| (i.previous_output.txid.to_byte_array(), i.previous_output.vout))
+				.collect();
+			round_ids.push(r.round_id);
+			parsed.push((r, inputs));
+		}
+		if parsed.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let mut orders_by_round: HashMap<i64, usize> = HashMap::new();
+		for chunk in round_ids.chunks(BATCH) {
+			orders_by_round.extend(self.store.round_orders_batch(chunk).await?);
+		}
+		let mut order_ops: Vec<([u8; 32], u32)> = Vec::new();
+		let mut seen_order_ops: HashSet<([u8; 32], u32)> = HashSet::new();
+		let mut wallet_ops: Vec<([u8; 32], u32)> = Vec::new();
+		let mut seen_wallet_ops: HashSet<([u8; 32], u32)> = HashSet::new();
+		for (r, inputs) in &parsed {
+			let orders = orders_by_round.get(&r.round_id).copied().unwrap_or(0);
+			for &op in inputs.iter().take(orders) {
+				if seen_order_ops.insert(op) {
+					order_ops.push(op);
+				}
+			}
+			for &op in inputs.iter().skip(orders) {
+				if seen_wallet_ops.insert(op) {
+					wallet_ops.push(op);
+				}
+			}
+		}
+		let mut order_spenders: HashMap<([u8; 32], u32), [u8; 32]> = HashMap::new();
+		for chunk in order_ops.chunks(BATCH) {
+			order_spenders.extend(self.store.outpoint_spenders_batch(chunk).await?);
+		}
+		let mut wallet_spenders: HashMap<([u8; 32], u32), [u8; 32]> = HashMap::new();
+		for chunk in wallet_ops.chunks(BATCH) {
+			wallet_spenders.extend(self.store.wallet_coin_spenders_batch(chunk).await?);
+		}
+		let cert = self.finality.config().certification;
+		let check_wallet_final = steady_floor.is_some() || cert == Certification::NotOnThisChain;
+		let mut spender_txids: Vec<Txid> = Vec::new();
+		let mut seen_spenders: HashSet<[u8; 32]> = HashSet::new();
+		for (r, inputs) in &parsed {
+			let orders = orders_by_round.get(&r.round_id).copied().unwrap_or(0);
+			for op in inputs.iter().take(orders) {
+				if let Some(&by) = order_spenders.get(op) {
+					if by != r.txid && seen_spenders.insert(by) {
+						spender_txids.push(Txid::from_byte_array(by));
+					}
+				}
+			}
+			if check_wallet_final {
+				for op in inputs.iter().skip(orders) {
+					if let Some(&by) = wallet_spenders.get(op) {
+						if by != r.txid && seen_spenders.insert(by) {
+							spender_txids.push(Txid::from_byte_array(by));
+						}
+					}
+				}
+			}
+		}
+		let spender_statuses = if spender_txids.is_empty() {
+			HashMap::new()
+		} else {
+			self.finality.statuses_with_steady_floor(&spender_txids).await
+				.map_err(|e| RoundError::Chain(e.to_string()))?
+		};
+		if self.finality.disconnect_gen() != gen_before {
+			return Ok(HashMap::new());
+		}
+		let classifier = HeldLostVoidClassifier {
+			order_spenders: &order_spenders,
+			wallet_spenders: &wallet_spenders,
+			spender_statuses: &spender_statuses,
+			certification: cert,
+			steady_floor,
+		};
+		let mut out = HashMap::with_capacity(parsed.len());
+		for (r, inputs) in &parsed {
+			let orders = orders_by_round.get(&r.round_id).copied().unwrap_or(0);
+			if let Some(check) = classifier.classify(r.txid, inputs, orders) {
+				out.insert(r.round_id, check);
+			}
+		}
+		Ok(out)
 	}
 
 	async fn void_on_chain_checked(&self, r: &RoundRow, steady_floor: Option<u64>) -> Result<VoidCheck, RoundError> {
@@ -8321,5 +8517,72 @@ mod tests {
 			assert!(view_single.open.contains(&h_a) && !view_single.open.contains(&h_b));
 			assert_eq!(direct_single.queries(), vec![Query::Of(a)]);
 		}
+	}
+
+	#[test]
+	fn held_lost_void_classifier_matches_scalar_rules() {
+		use crate::chain::Finality;
+		use elements::BlockHash;
+		use elements::hashes::Hash as _;
+
+		let rtx = [0x01u8; 32];
+		let rtx2 = [0x02u8; 32];
+		let ord_op = ([0x10u8; 32], 0u32);
+		let wal_op1 = ([0x20u8; 32], 0u32);
+		let wal_op2 = ([0x21u8; 32], 1u32);
+		let sp_ord = [0x30u8; 32];
+		let sp_wal1 = [0x40u8; 32];
+		let sp_wal2 = [0x41u8; 32];
+		let bh = BlockHash::from_byte_array([0x55u8; 32]);
+		let inputs = vec![ord_op, wal_op1, wal_op2];
+		let empty = HashMap::new();
+
+		let order_sp = HashMap::from([(ord_op, sp_ord)]);
+		let wallet_sp = HashMap::from([(wal_op1, sp_wal1), (wal_op2, sp_wal2)]);
+		let mixed_wallet_sp = HashMap::from([(wal_op1, sp_wal1)]);
+		let mut statuses = HashMap::new();
+
+		let run = |r: [u8; 32], ord: &HashMap<([u8; 32], u32), [u8; 32]>, wal: &HashMap<([u8; 32], u32), [u8; 32]>,
+			st: &HashMap<Txid, Finality>, cert: Certification, floor: Option<u64>| {
+			HeldLostVoidClassifier {
+				order_spenders: ord,
+				wallet_spenders: wal,
+				spender_statuses: st,
+				certification: cert,
+				steady_floor: floor,
+			}.classify(r, &inputs, 1)
+		};
+
+		// 1. Order spender final below or exactly at steady floor => DeadFinal.
+		statuses.insert(Txid::from_byte_array(sp_ord), Finality::Final { height: 90, block: bh, depth: 5 });
+		assert_eq!(run(rtx, &order_sp, &empty, &statuses, Certification::Required, Some(100)), Some(VoidCheck::DeadFinal));
+		assert_eq!(run(rtx, &order_sp, &empty, &statuses, Certification::Required, Some(90)), Some(VoidCheck::DeadFinal));
+		// 2. Order spender final above steady floor (or no floor under Required) => Pending; under NotOnThisChain => DeadFinal.
+		assert_eq!(run(rtx, &order_sp, &empty, &statuses, Certification::Required, Some(80)), Some(VoidCheck::Pending));
+		assert_eq!(run(rtx, &order_sp, &empty, &statuses, Certification::Required, None), Some(VoidCheck::Pending));
+		assert_eq!(run(rtx, &order_sp, &empty, &statuses, Certification::NotOnThisChain, None), Some(VoidCheck::DeadFinal));
+		// 3. Missing order spender status => conservative None fallback.
+		assert_eq!(run(rtx, &order_sp, &empty, &HashMap::new(), Certification::Required, Some(100)), None);
+		// 4. Order spender unfinal => falls through to wallet inputs; if wallet unspent => None (must run scalar kill).
+		statuses.insert(Txid::from_byte_array(sp_ord), Finality::Unsettled { height: 90, block: bh });
+		assert_eq!(run(rtx, &order_sp, &empty, &statuses, Certification::Required, Some(100)), None);
+		// 5. Self-spent wallet coin (`by == rtx`) does NOT count as already_spent for rtx,
+		//    while another round `rtx2` sharing the same wallet coin sees it as spent by `rtx`!
+		let self_sp = HashMap::from([(wal_op1, rtx)]);
+		statuses.insert(Txid::from_byte_array(rtx), Finality::Final { height: 85, block: bh, depth: 5 });
+		assert_eq!(run(rtx, &order_sp, &self_sp, &statuses, Certification::Required, Some(100)), None);
+		assert_eq!(run(rtx2, &order_sp, &self_sp, &statuses, Certification::Required, Some(100)), Some(VoidCheck::DeadFinal));
+		// 6. Mixed spent + unspent wallet inputs (wal_op1 unfinal spent, wal_op2 unspent) => Pending (matches scalar `already_spent`).
+		statuses.insert(Txid::from_byte_array(sp_wal1), Finality::NotInChain);
+		assert_eq!(run(rtx, &order_sp, &mixed_wallet_sp, &statuses, Certification::Required, Some(100)), Some(VoidCheck::Pending));
+		// 7. When steady_floor is None under Certification::Required, spent wallet coin resolves Pending without needing spender status.
+		assert_eq!(run(rtx, &order_sp, &wallet_sp, &statuses, Certification::Required, None), Some(VoidCheck::Pending));
+		// 8. Wallet input 1 unfinal, input 2 final at/below steady floor (or NotOnThisChain) => continues loop and returns DeadFinal.
+		statuses.insert(Txid::from_byte_array(sp_wal2), Finality::Final { height: 100, block: bh, depth: 5 });
+		assert_eq!(run(rtx, &order_sp, &wallet_sp, &statuses, Certification::Required, Some(100)), Some(VoidCheck::DeadFinal));
+		assert_eq!(run(rtx, &order_sp, &wallet_sp, &statuses, Certification::NotOnThisChain, None), Some(VoidCheck::DeadFinal));
+		// 9. Missing status for wallet spender when check_wallet_final is true => conservative None fallback.
+		statuses.remove(&Txid::from_byte_array(sp_wal1));
+		assert_eq!(run(rtx, &order_sp, &wallet_sp, &statuses, Certification::Required, Some(100)), None);
 	}
 }

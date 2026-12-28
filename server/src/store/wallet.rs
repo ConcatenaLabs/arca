@@ -445,6 +445,45 @@ impl Store {
 		r.as_ref().map(coin).transpose()
 	}
 
+	/// Batched `spent_by` lookup on `wallet_coin`: returns `(txid, vout) -> spent_by`
+	/// for every queried wallet coin that already has a non-NULL `spent_by`.
+	pub async fn wallet_coin_spenders_batch(
+		&self,
+		outpoints: &[([u8; 32], u32)],
+	) -> Result<HashMap<([u8; 32], u32), [u8; 32]>, StoreError> {
+		if outpoints.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let mut txids: Vec<&[u8]> = Vec::with_capacity(outpoints.len());
+		let mut vouts: Vec<i32> = Vec::with_capacity(outpoints.len());
+		for (t, v) in outpoints {
+			if let Ok(vi) = i32::try_from(*v) {
+				txids.push(&t[..]);
+				vouts.push(vi);
+			}
+		}
+		if txids.is_empty() {
+			return Ok(HashMap::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT DISTINCT c.txid, c.vout, c.spent_by
+			 FROM unnest($1::bytea[], $2::int4[]) AS q(txid, vout)
+			 JOIN wallet_coin c ON c.txid = q.txid AND c.vout = q.vout
+			 WHERE c.spent_by IS NOT NULL",
+			&[&txids, &vouts],
+		).await?;
+		let mut out = HashMap::with_capacity(rows.len());
+		for r in rows {
+			let txid = array32(r.get(0), "wallet_coin txid")?;
+			let vout = u32::try_from(r.get::<_, i32>(1))
+				.map_err(|_| StoreError::Corrupt("negative wallet_coin vout".into()))?;
+			let spent_by = array32(r.get(2), "wallet_coin spent_by")?;
+			out.insert((txid, vout), spent_by);
+		}
+		Ok(out)
+	}
+
 	/// The wallet's coins that `txid` pays, spent or not.
 	pub async fn wallet_coins_of_tx(&self, txid: &[u8; 32]) -> Result<Vec<WalletCoin>, StoreError> {
 		let conn = self.conn().await?;
