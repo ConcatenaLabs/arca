@@ -1564,3 +1564,256 @@ async fn swept_supervised_coin_respects_freezes_across_claim_round_and_release()
 	r.server.watcher.pass().await.unwrap();
 	assert_eq!(r.server.store.owed_entry(&a_leaf.held.id.0).await.unwrap().unwrap().state, server::store::OwedState::Repaid);
 }
+
+/// Held (`no_sweep`) rounds enforce supervision freezes and finality-gated
+/// `supervision_hold` entries across all four post-acceptance gates:
+/// 1. `Rounds::forfeits_ready` drops an unbroadcast held round if a participant
+///    is frozen after handing over its forfeits (voiding it without broadcasting).
+/// 2. `Forfeits::fill_unsigned` / `sign_forfeit` refuses to co-sign a held
+///    round's forfeit while a non-final freeze lifting hold is active (even
+///    though live `isassetfrozen` is false).
+/// 3. `Rounds::release_held` refuses to voluntarily release the preimage of a
+///    finalized held round whose forfeits were already signed if the holder is
+///    frozen or under a non-final lifting hold.
+/// 4. `Watcher::answer_leaf` / `claimable` / `collect_batch` refuse to publish
+///    or claim a forfeit (which would reveal the preimage on-chain) while an
+///    unreleased participation's input coin is frozen or under a lifting hold;
+///    once the lift is final, the participation releases cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn held_round_supervised_coin_respects_freeze_and_supervision_hold() {
+	let mut r = Running::start_with(|c, _| {
+		c.watcher.unroll_at_release = false;
+		c.batches.no_sweep = true;
+	}).await;
+	let iss = tokio::task::block_in_place(|| issue_supervised(&mut r));
+	let z = iss.z;
+	let cookie = r.signer.dir.join("node.cookie");
+	std::fs::write(&cookie, "arca:arca").unwrap();
+	let genesis = r.chain.genesis_hash();
+	let node_url = format!("http://127.0.0.1:{}/", r.rt.node.rpc_port());
+	tokio::task::block_in_place(|| r.signer.restart_with(genesis, &["--supervision-node".into(), node_url,
+		"--supervision-cookie".into(), cookie.to_str().unwrap().into()]));
+	let mut config = r.config.clone();
+	let mut z_sec = AssetSection::new(z, MIN_LEAF);
+	z_sec.supervised = Some(SupervisedSection { landing_allowance: Some("0".into()) });
+	config.assets.push(z_sec);
+	r.server.reload(&config).await.unwrap();
+	r.config = config;
+
+	r.fund_wallet_in(z, 50_000_000).await;
+	for _ in 0..4 {
+		r.fund_wallet_in(r.x, 10_000_000).await;
+	}
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+
+	let (alice, bob) = (Holder::new("held alice"), Holder::new("held bob"));
+	let ak0 = keypair("held alice board");
+	let (arec, atx, aok) = board_z(&mut r, z, &ak0, VALUE, Some(alice.landing2(0)));
+	aok.ok();
+	r.produce().await;
+	r.bury().await;
+	let aid = arec.leaf_id();
+	let http = r.http.clone();
+	r.wait("alice board credited", || http.board_status(&aid).json["state"] == "credited").await;
+	let a_board = Coin { held: Held { key: ak0, nonce: arec.owner_nonce, id: aid, record: CoinRecord::Board(arec) }, bases: vec![atx] };
+
+	let submit_held = |r: &Running, coin: &Held, new_key: &Keypair, to: Landing| -> [u8; 32] {
+		let (w, _) = want_landing(new_key, z, VALUE, to);
+		let (mut body, id) = participation_body(&[coin], &[w], &[], None, xonly(&r.s), r.chain);
+		body["forfeits_before_broadcast"] = json!(true);
+		assert_eq!(r.http.post("submit_participation", &body).ok()["state"], "pending");
+		id
+	};
+
+	// 1. Pre-broadcast freeze: Alice hands over her forfeit before broadcast,
+	//    then the issuer freezes Alice before `rounds.pass()` broadcasts the
+	//    held round. `forfeits_ready` drops the held round unbroadcast and
+	//    voids Alice's participation instead of broadcasting it.
+	let ak1 = keypair("held alice out 1");
+	let pid1 = submit_held(&r, &a_board.held, &ak1, bob.landing2(0));
+	let built1 = r.server.rounds.run_round().await.unwrap().expect("held round 1 built");
+	assert!(built1.broadcast.starts_with("held"), "{}", built1.broadcast);
+	assert!(!node::in_mempool(&r.rt, &built1.tx.txid()));
+	assert_eq!(common::rounds::hand_over_held(&r, &built1.tx.txid()).await, 1);
+
+	let (f1_op, f1_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&alice.script())));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+
+	r.server.rounds.pass().await.unwrap();
+	assert!(!node::in_mempool(&r.rt, &built1.tx.txid()), "frozen held round must never be broadcast");
+	assert_eq!(status(&r, &pid1)["state"], "void", "pre-broadcast frozen participation must be voided");
+	let r1_row = r.server.store.round_by_txid(&built1.tx.txid().to_byte_array()).await.unwrap().unwrap();
+	assert_eq!(r1_row.state, server::store::RoundState::Lost);
+
+	// Lift freeze 1 and bury to finality so Alice's board coin can run again.
+	tokio::task::block_in_place(|| iss.lift(&mut r, f1_op, &f1_target));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+
+	// 2. Post-broadcast `supervision_hold` in `fill_unsigned` (deterministic,
+	//    isolated from background `rounds.spawn()` and `fill_due`): build held
+	//    round 2, take Alice's forfeit, watch its txid, and mark it `Broadcast`
+	//    (not yet in mempool) BEFORE freezing Alice so `rounds.spawn()` cannot
+	//    drop it in `forfeits_ready` and `fill_unsigned` sees `WaitsForBroadcast`.
+	//    Then freeze + unfinalized-lift Alice, broadcast round 2 into mempool,
+	//    and verify `fill_unsigned` still holds back while live `isassetfrozen`
+	//    is false and `supervision_hold` is active.
+	let ak2 = keypair("held alice leaf 2");
+	let pid2 = submit_held(&r, &a_board.held, &ak2, alice.landing2(0));
+	let built2 = r.server.rounds.run_round().await.unwrap().expect("held round 2 built");
+	assert!(built2.broadcast.starts_with("held"), "{}", built2.broadcast);
+	assert_eq!(common::rounds::hand_over_held(&r, &built2.tx.txid()).await, 1);
+	let r2_row = r.server.store.round_by_txid(&built2.tx.txid().to_byte_array()).await.unwrap().unwrap();
+	r.server.finality.watch(built2.tx.txid(), "round").await.unwrap();
+	r.server.store.set_round_state(r2_row.round_id, server::store::RoundState::Built, server::store::RoundState::Broadcast).await.unwrap();
+
+	let (f2_op, f2_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&alice.script())));
+	r.produce().await;
+	r.synced().await;
+	let alice_hash: [u8; 32] = Vec::<u8>::from_hex(iss.status(&r, &alice.script())["targethash"].as_str().unwrap()).unwrap().try_into().unwrap();
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	tokio::task::block_in_place(|| iss.lift(&mut r, f2_op, &f2_target));
+	r.produce().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	// Confirm live node says unfrozen while server holds the non-final lifting block.
+	let live_st = iss.status(&r, &alice.script());
+	assert_eq!(live_st["frozen"], json!(false), "live node must report unfrozen during lifting hold: {}", live_st);
+	assert_eq!(live_st["paused"], json!(false), "live node must report unpaused during lifting hold: {}", live_st);
+	assert!(r.server.store.supervision_hold(&z.into_inner().to_byte_array(), &alice_hash).await.unwrap().is_some(),
+		"supervision_hold must be active for non-final lift");
+
+	// Broadcast round 2 into mempool now that the non-final lifting hold is active.
+	r.rt.client().send_raw_transaction(&built2.tx).unwrap();
+	assert_eq!(r.server.forfeits.fill_unsigned().await.unwrap(), 0,
+		"fill_unsigned must respect non-final supervision_hold even when live isassetfrozen is false");
+	assert_eq!(r.server.store.forfeit_count(&pid2, r2_row.round_id).await.unwrap(), (1, 0, 1));
+
+	// Finalize the lift: round 2's forfeit signs and pid2 releases into Alice's
+	// batch leaf `a_leaf` (wait cleanly regardless of whether background or
+	// explicit pass finishes first).
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	let _ = r.server.forfeits.fill_unsigned().await.unwrap();
+	let _ = r.server.rounds.pass().await.unwrap();
+	r.wait("pid2 released after lift finalizes", || status(&r, &pid2)["state"] == "released").await;
+	assert_eq!(r.server.store.forfeit_count(&pid2, r2_row.round_id).await.unwrap(), (1, 1, 0));
+	let m2 = common::client::made(&pid2).unwrap();
+	let nonce2 = m2.leaves[0].unwrap().1;
+	let (valid2, _, _) = validate_new_leaf(&r, &pid2, 0, &ak2, &nonce2);
+	let a_leaf = Coin { held: held_by(&r, &ak2, nonce2, valid2.leaf_id), bases: vec![built2.tx.clone()] };
+
+	// 3. Post-signing freeze before `release_held` + Watcher preimage-bypass guard:
+	//    Build held round 3 refreshing `a_leaf` to Bob, broadcast into mempool,
+	//    and wait for its forfeit to be co-signed (`(1, 1, 0)`) while round 3 is
+	//    still unfinalized in the mempool.
+	let ak3 = keypair("held alice out 3");
+	let pid3 = submit_held(&r, &a_leaf.held, &ak3, bob.landing2(0));
+	let built3 = r.server.rounds.run_round().await.unwrap().expect("held round 3 built");
+	assert!(built3.broadcast.starts_with("held"), "{}", built3.broadcast);
+	assert_eq!(common::rounds::hand_over_held(&r, &built3.tx.txid()).await, 1);
+	r.server.rounds.pass().await.unwrap();
+	assert!(node::in_mempool(&r.rt, &built3.tx.txid()), "held round 3 enters mempool");
+	let r3_row = r.server.store.round_by_txid(&built3.tx.txid().to_byte_array()).await.unwrap().unwrap();
+	let _ = r.server.forfeits.fill_unsigned().await.unwrap();
+	assert_eq!(r.server.store.forfeit_count(&pid3, r3_row.round_id).await.unwrap(), (1, 1, 0),
+		"forfeit co-signed while held round 3 is still in mempool");
+	assert_eq!(status(&r, &pid3)["state"], "issued", "unfinalized held round 3 is not yet released");
+
+	// Freeze Alice BEFORE round 3 reaches finality (mining both in the same
+	// block, then burying to finality). `rounds.pass()` marks round 3 `Final`,
+	// but `release_held()` must keep `pid3` `issued` while Alice is frozen.
+	let (f3_op, f3_target) = tokio::task::block_in_place(|| iss.record(&mut r, "freeze", Some(&alice.script())));
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	r.server.rounds.pass().await.unwrap();
+	let r3_final = r.server.store.round(r3_row.round_id).await.unwrap().unwrap();
+	assert_eq!(r3_final.state, server::store::RoundState::Final, "round 3 must be Final");
+	assert!(r.server.rounds.release_held().await.unwrap().is_empty(),
+		"release_held must not release preimage while input holder is frozen");
+	assert_eq!(status(&r, &pid3)["state"], "issued");
+
+	// Even if frozen Alice unrolls `a_leaf` on-chain to try to trigger
+	// `answer_stale_exits` -> `claim_forfeits` (which would reveal the
+	// preimage on-chain), the watcher must defer publishing/claiming the
+	// unreleased participation's forfeit while Alice is frozen.
+	let pay_on_chain = |r: &mut Running, mut u_tx: Transaction| -> elements::Txid {
+		for inp in u_tx.input.iter_mut().skip(1) {
+			inp.witness.script_witness = vec![];
+		}
+		let tid = r.rt.client().send_raw_transaction(&u_tx).unwrap();
+		for (j, o) in u_tx.output.iter().enumerate() {
+			if o.script_pubkey == op_true() && !o.is_fee() {
+				r.purse.put((OutPoint::new(tid, j as u32), o.clone()));
+			}
+		}
+		tid
+	};
+	let a_leaf_v = a_leaf.valid(&r);
+	let arca_covenant::ValidOrigin::Leaf { valid: ref a_vl, preimage: ref a_upre, auths: ref a_auths } = a_leaf_v.origin else { unreachable!() };
+	let mut cur_at = OutPoint::new(a_vl.round_txid, a_vl.batch_vout);
+	for (node, auth) in a_vl.branch.nodes.iter().zip(a_auths) {
+		let fc = r.purse.take_coin(r.x);
+		let u = node.unroll_tx(cur_at, auth, &arca_covenant::FeeSource::Coin { outpoint: fc.0, coin: fc.1, fee: 1_000, change: op_true() }).unwrap();
+		let tid = pay_on_chain(&mut r, u.tx);
+		cur_at = OutPoint::new(tid, node.index as u32);
+	}
+	let fc = r.purse.take_coin(r.x);
+	let entry_tx = a_vl.branch.entry_tx(cur_at, a_upre,
+		&arca_covenant::FeeSource::Coin { outpoint: fc.0, coin: fc.1, fee: 1_000, change: op_true() }).unwrap().tx;
+	let _ = pay_on_chain(&mut r, entry_tx);
+	r.produce().await;
+	r.synced().await;
+	r.server.watcher.pass().await.unwrap();
+	assert!(r.server.store.watcher_txs("forfeit", &a_leaf.held.id.0).await.unwrap().is_empty(),
+		"watcher must not publish forfeit of unreleased frozen participation");
+	assert_eq!(status(&r, &pid3)["state"], "issued");
+
+	// Non-final lift: still held by `supervision_hold` in both `release_held` and watcher.
+	tokio::task::block_in_place(|| iss.lift(&mut r, f3_op, &f3_target));
+	r.produce().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	assert!(r.server.rounds.release_held().await.unwrap().is_empty(),
+		"release_held must respect non-final supervision_hold");
+	r.server.watcher.pass().await.unwrap();
+	assert!(r.server.store.watcher_txs("forfeit", &a_leaf.held.id.0).await.unwrap().is_empty(),
+		"watcher must not publish forfeit during non-final lifting hold");
+	assert_eq!(status(&r, &pid3)["state"], "issued");
+
+	// Finalize the lift: now watcher answers `a_leaf` with its forfeit and
+	// claims it, releasing `pid3` cleanly.
+	r.bury().await;
+	r.synced().await;
+	server::supervision::observe(&r.server.store, &r.server.finality, &[z]).await.unwrap();
+	for _ in 0..4 {
+		r.server.watcher.pass().await.unwrap();
+		common::flow::broadcast_all(&r).await;
+		r.produce().await;
+		r.bury().await;
+		r.synced().await;
+		r.server.nursery.pass().await.unwrap();
+		r.server.rounds.pass().await.unwrap();
+		if status(&r, &pid3)["state"] == "released" {
+			break;
+		}
+	}
+	assert!(!r.server.store.watcher_txs("forfeit", &a_leaf.held.id.0).await.unwrap().is_empty(),
+		"watcher must publish forfeit once lifting block is final");
+	assert_eq!(status(&r, &pid3)["state"], "released", "pid3 must release once lifting block is final");
+}

@@ -689,6 +689,38 @@ impl UnsignedForfeitBackend for Forfeits {
 	async fn sign_forfeit(&self, row: &crate::store::ForfeitRow) -> Result<bool, ForfeitError> {
 		let f = &row.forfeit;
 		let leaf = LeafId(f.leaf_id);
+		// Enforce server-side supervision freezes and finality-gated
+		// `supervision_hold` entries before asking the signer: the signer only
+		// checks live `isassetfrozen` and does not observe unfinalized lift
+		// holds. Fail closed if the participation is missing or no longer
+		// active (`issued` / `released`), and check every input of an
+		// unreleased participation together. Per-forfeit freeze or chain-check
+		// errors return `Ok(false)` so healthy rounds are never stalled.
+		let Some(p) = self.store.participation(&row.participation_id).await? else {
+			log::warn!("the forfeit of coin {} for round {} waits: participation {} not found",
+				leaf, row.round_id, hex(&row.participation_id));
+			return Ok(false);
+		};
+		if !matches!(p.state, ParticipationState::Issued | ParticipationState::Released)
+			|| p.round_id != Some(row.round_id) || p.attempt != row.attempt
+		{
+			return Ok(false);
+		}
+		if p.state != ParticipationState::Released {
+			let mut given: Vec<LeafId> = p.inputs.iter().map(|i| LeafId(i.leaf_id)).collect();
+			if !given.contains(&leaf) {
+				given.push(leaf);
+			}
+			match crate::supervision::gate(&self.store, &self.finality, &self.params, &given).await {
+				Ok(()) => {},
+				Err(crate::supervision::SupervisionError::Store(e)) => return Err(e.into()),
+				Err(e) => {
+					log::warn!("the forfeit of coin {} for round {} waits without the operator's half: {}",
+						leaf, row.round_id, e);
+					return Ok(false);
+				},
+			}
+		}
 		let built = async {
 			let now = self.now().await?;
 			let policy = WalletPolicy { horizon: 0, ..self.params.taken_policy(now) };
@@ -712,9 +744,11 @@ impl UnsignedForfeitBackend for Forfeits {
 			Ok(operator_sig) => {
 				forfeit.verify(&Pair { operator: operator_sig, owner: owner_sig })
 					.map_err(|_| ForfeitError::Internal("the signer signed another message than the server built".into()))?;
-				self.store.set_forfeit_operator_sig(&f.leaf_id, row.round_id, operator_sig.as_ref()).await?;
-				log::info!("the forfeit of coin {} for round {}: the operator's half filled in", leaf, row.round_id);
-				Ok(true)
+				let updated = self.store.set_forfeit_operator_sig(&f.leaf_id, row.round_id, operator_sig.as_ref()).await?;
+				if updated {
+					log::info!("the forfeit of coin {} for round {}: the operator's half filled in", leaf, row.round_id);
+				}
+				Ok(updated)
 			},
 			// One the signer refuses for good stays without, and the
 			// others are still filled in.
