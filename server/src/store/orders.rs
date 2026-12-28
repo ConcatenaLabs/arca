@@ -161,9 +161,11 @@ impl Store {
 	/// could fill, and one its maker could still cancel, refresh or land.
 	pub async fn live_resting_orders(&self) -> Result<Vec<RestingOrderRow>, StoreError> {
 		let conn = self.conn().await?;
+		let cols: Vec<String> = ORDER_COLUMNS.split(", ").map(|c| format!("r.{}", c)).collect();
 		let rows = conn.query(&format!(
-			"SELECT {} FROM resting_order r WHERE EXISTS (SELECT 1 FROM leaf l WHERE l.leaf_id = r.current_leaf AND l.state = 'live')
-			 ORDER BY r.order_id", ORDER_COLUMNS.split(", ").map(|c| format!("r.{}", c)).collect::<Vec<_>>().join(", ")), &[]).await?;
+			"SELECT {} FROM leaf l JOIN resting_order r ON r.current_leaf = l.leaf_id
+			 WHERE l.state = 'live'::leaf_state
+			 ORDER BY r.order_id", cols.join(", ")), &[]).await?;
 		rows.iter().map(order_row).collect()
 	}
 
@@ -171,12 +173,19 @@ impl Store {
 	/// coin record so the watcher can filter by exit deadline in one query.
 	pub async fn live_resting_orders_with_records(&self) -> Result<Vec<(RestingOrderRow, Vec<u8>)>, StoreError> {
 		let conn = self.conn().await?;
-		let cols: Vec<String> = ORDER_COLUMNS.split(", ").map(|c| format!("r.{}", c)).collect();
-		let rec_idx = cols.len();
+		let r_cols: Vec<String> = ORDER_COLUMNS.split(", ").map(|c| format!("r.{}", c)).collect();
+		let lo_cols: Vec<String> = ORDER_COLUMNS.split(", ").map(|c| format!("lo.{}", c)).collect();
+		let rec_idx = lo_cols.len();
+		// Keep the live-order join separate from `leaf.record` retrieval so the
+		// planner can match live orders via `leaf_live` and `resting_order_current`,
+		// then fetch `leaf.record` only for the matched orders.
 		let rows = conn.query(&format!(
-			"SELECT {}, l.record FROM resting_order r JOIN leaf l ON l.leaf_id = r.current_leaf
-			 WHERE l.state = 'live'
-			 ORDER BY r.order_id", cols.join(", ")), &[]).await?;
+			"WITH live_orders AS MATERIALIZED (
+				SELECT {} FROM leaf l JOIN resting_order r ON r.current_leaf = l.leaf_id
+				WHERE l.state = 'live'::leaf_state
+			)
+			SELECT {}, l.record FROM live_orders lo JOIN leaf l ON l.leaf_id = lo.current_leaf
+			ORDER BY lo.order_id", r_cols.join(", "), lo_cols.join(", ")), &[]).await?;
 		rows.iter().map(|r| Ok((order_row(r)?, r.get::<_, Vec<u8>>(rec_idx)))).collect()
 	}
 

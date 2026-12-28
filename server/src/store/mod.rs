@@ -183,6 +183,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
 	(59, include_str!("../../schema/V59__wallet_coin_asset_value_index.sql")),
 	(60, include_str!("../../schema/V60__board_not_credited_index.sql")),
 	(61, include_str!("../../schema/V61__block_certified_height_index.sql")),
+	(62, include_str!("../../schema/V62__leaf_live_index.sql")),
 ];
 
 /// A rebindable message the server asks the signer to sign, recorded before
