@@ -1547,3 +1547,88 @@ async fn stale_exit_batch_store_queries_match_single_lookups() {
 	assert_eq!(got_sighted.contains(&spk_sighted), s.any_script_sighted(&[spk_sighted]).await.unwrap());
 	assert_eq!(got_sighted.contains(&spk_unsighted), s.any_script_sighted(&[spk_unsighted]).await.unwrap());
 }
+
+#[tokio::test]
+async fn reclaim_and_collection_batch_store_queries_match_single_lookups() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	// Empty inputs return empty collections cleanly.
+	assert!(s.releases_batch(&[]).await.unwrap().is_empty());
+	assert!(s.distribution_ids_batch(&[]).await.unwrap().is_empty());
+
+	// Seed a round + two participations (one distribution, one non-distribution) + leaves + node_release rows.
+	let round_id: i64 = conn.query_one(
+		"INSERT INTO round (txid, tx, fee_asset, fee, state, created_mtp)
+		 VALUES ($1, $2, $3, 100, 'final', 1000) RETURNING round_id",
+		&[&&[0x11u8; 32][..], &&vec![0x02u8, 0x00][..], &&[0x12u8; 32][..]],
+	).await.unwrap().get(0);
+	let p_dist = [0x21u8; 32];
+	let p_plain = [0x22u8; 32];
+	let p_absent = [0x23u8; 32];
+	for (pid, uh, pre) in [(p_dist, [0x31u8; 32], [0x41u8; 32]), (p_plain, [0x32u8; 32], [0x42u8; 32])] {
+		conn.execute(
+			"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
+			 VALUES ($1, $2, $3, 1, $4, 'issued', 338)",
+			&[&&pid[..], &&uh[..], &&pre[..], &round_id],
+		).await.unwrap();
+	}
+	conn.execute(
+		"INSERT INTO distribution (participation_id, return_script) VALUES ($1, $2)",
+		&[&&p_dist[..], &&vec![0x51u8, 0x20, 0x01][..]],
+	).await.unwrap();
+
+	let dist_probes = [p_dist, p_plain, p_absent, p_dist];
+	let got_dists = s.distribution_ids_batch(&dist_probes).await.unwrap();
+	assert_eq!(got_dists, std::collections::HashSet::from([p_dist]));
+	for &pid in &dist_probes {
+		assert_eq!(got_dists.contains(&pid), s.is_distribution(&pid).await.unwrap());
+	}
+
+	let mut c1 = coin(120, s.issue_nonce().await.unwrap());
+	let mut c2 = coin(121, s.issue_nonce().await.unwrap());
+	let mut c_ret = coin(122, s.issue_nonce().await.unwrap());
+	let mut c_b = coin(123, s.issue_nonce().await.unwrap());
+	c1.leaf_id = [0xf2u8; 32];
+	c2.leaf_id = [0x01u8; 32];
+	c_ret.leaf_id = [0x05u8; 32];
+	c_b.leaf_id = [0x99u8; 32];
+	let (leaf_hi, leaf_lo, leaf_ret, leaf_b) = (c1.leaf_id, c2.leaf_id, c_ret.leaf_id, c_b.leaf_id);
+	s.insert_coins(&[c1, c2, c_ret, c_b]).await.unwrap();
+
+	let node_a = [0xa1u8; 32];
+	let node_b = [0xa2u8; 32];
+	let node_empty = [0xa3u8; 32];
+	let conn_asset = [0xccu8; 32];
+	let sig = [0x77u8; 64];
+	conn.execute(
+		"INSERT INTO node_release (leaf_id, round_id, participation_id, node_hash, connector_asset, signature, retired)
+		 VALUES ($1, $2, $3, $4, $5, $6, false),
+		        ($7, $2, $3, $4, $5, $6, false),
+		        ($8, $2, $3, $4, $5, $6, true),
+		        ($9, $2, $3, $10, $5, $6, true)",
+		&[
+			&&leaf_hi[..], &round_id, &&p_plain[..], &&node_a[..], &&conn_asset[..], &&sig[..],
+			&&leaf_lo[..], &&leaf_ret[..], &&leaf_b[..], &&node_b[..],
+		],
+	).await.unwrap();
+
+	let rel_probes = [node_a, node_b, node_empty, node_a];
+	let got_rels = s.releases_batch(&rel_probes).await.unwrap();
+	assert_eq!(got_rels.len(), 1);
+	for &nh in &rel_probes {
+		let batched = got_rels.get(&nh).map(Vec::as_slice).unwrap_or(&[]);
+		let single = s.releases(&nh).await.unwrap();
+		assert_eq!(batched.len(), single.len());
+		for (a, b) in batched.iter().zip(single.iter()) {
+			assert_eq!(a.leaf_id, b.leaf_id);
+			assert_eq!(a.round_id, b.round_id);
+			assert_eq!(a.connector_asset, b.connector_asset);
+			assert_eq!(a.signature, b.signature);
+		}
+	}
+	assert_eq!(got_rels[&node_a][0].leaf_id, leaf_lo);
+	assert_eq!(got_rels[&node_a][1].leaf_id, leaf_hi);
+}

@@ -3824,6 +3824,36 @@ impl Watcher {
 	// 7. Reclaim
 	// -----------------------------------------------------------------------
 
+	/// Prefetches all lowest-node releases for cached tree batches in `keys` in
+	/// one SQL statement, returning the set of prefetched `node_hash`es and their
+	/// release rows. Uncached trees fall back cleanly inside [`Self::slots`].
+	async fn prefetch_tree_releases(&self, keys: &[(i64, u32)])
+		-> Result<(HashSet<[u8; 32]>, HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>), WatcherError>
+	{
+		let node_hashes: Vec<[u8; 32]> = {
+			let trees = self.trees.lock().await;
+			let mut hashes = Vec::new();
+			let mut seen = HashSet::new();
+			for key in keys {
+				if let Some(tree) = trees.get(key) {
+					for node in &tree.levels()[0] {
+						let h = node.policy.children_hash();
+						if seen.insert(h) {
+							hashes.push(h);
+						}
+					}
+				}
+			}
+			hashes
+		};
+		if node_hashes.is_empty() {
+			return Ok((HashSet::new(), HashMap::new()));
+		}
+		let rows = self.store.releases_batch(&node_hashes).await?;
+		let fetched: HashSet<[u8; 32]> = node_hashes.into_iter().collect();
+		Ok((fetched, rows))
+	}
+
 	/// Reclaims every lowest node on the chain whose owners have all
 	/// released it, and with `reclaim_early` unrolls toward them through
 	/// nodes all of whose owners have. A reclaim (a tree's, or an
@@ -3834,45 +3864,63 @@ impl Watcher {
 	/// goes out.
 	async fn reclaims(&self, now: MedianTime, batches: &[(RoundRow, crate::store::BatchRow)]) -> Result<BTreeSet<(i64, u32)>, WatcherError> {
 		let mut active = BTreeSet::new();
-		for (round, b) in batches.iter().filter(|(r, _)| r.state == RoundState::Final) {
-			let what = format!("the reclaim of the batch at output {} of round {}", b.vout, round.round_id);
-			if self.acted(what, self.reclaim_batch(round, b, now)).await? {
-				active.insert((round.round_id, b.vout));
+		let final_batches: Vec<&(RoundRow, crate::store::BatchRow)> = batches.iter().filter(|(r, _)| r.state == RoundState::Final).collect();
+		for chunk in final_batches.chunks(SIGHTING_BATCH) {
+			let tree_keys: Vec<(i64, u32)> = chunk.iter()
+				.filter(|(_, b)| b.kind == arca_covenant::BatchKind::Tree)
+				.map(|(r, b)| (r.round_id, b.vout))
+				.collect();
+			let leaves_by_batch: HashMap<(i64, u32), Vec<crate::store::BatchLeafRow>> = if tree_keys.is_empty() {
+				HashMap::new()
+			} else {
+				self.store.batches_of(&tree_keys).await?.into_iter()
+					.map(|(b, l)| ((b.round_id, b.vout), l))
+					.collect()
+			};
+			let (fetched_nodes, releases_by_node) = self.prefetch_tree_releases(&tree_keys).await?;
+			for (round, b) in chunk {
+				let what = format!("the reclaim of the batch at output {} of round {}", b.vout, round.round_id);
+				let prefetched = leaves_by_batch.get(&(round.round_id, b.vout)).map(Vec::as_slice);
+				if self.acted(what, self.reclaim_batch(round, b, now, prefetched, &fetched_nodes, &releases_by_node)).await? {
+					active.insert((round.round_id, b.vout));
+				}
 			}
 		}
 		Ok(active)
 	}
 
-	async fn reclaim_batch(&self, round: &RoundRow, b: &crate::store::BatchRow, now: MedianTime) -> Result<Step, WatcherError> {
+	async fn reclaim_batch(
+		&self,
+		round: &RoundRow,
+		b: &crate::store::BatchRow,
+		now: MedianTime,
+		prefetched_leaves: Option<&[crate::store::BatchLeafRow]>,
+		fetched_nodes: &HashSet<[u8; 32]>,
+		releases_by_node: &HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>,
+	) -> Result<Step, WatcherError> {
 		if b.kind == arca_covenant::BatchKind::Accumulator {
 			return self.release_slots(round, b).await;
 		}
-		let schedule = ClockSchedule::decode(&b.schedule).map_err(build("the schedule"))?;
-		// A batch without a sweep never expires: its token is no output.
-		let expired = schedule.expires() && {
-			let (_, spk) = self.token(round, b, schedule.token).await?;
-			match schedule.place(&spk) {
-				Some(TokenPlace::Clock(j)) => now.to_consensus_u32() >= schedule.expiries()[j].to_consensus_u32(),
-				_ => true,
-			}
-		};
+		let Some(leaves) = prefetched_leaves else { return Ok(Step::Done) };
 		let tree = self.tree(round, b.vout).await?;
-		let leaves = match self.store.batch(&round.txid, b.vout).await? {
-			Some((_, l)) => l,
-			None => return Ok(Step::Done),
-		};
-		let (released, consents) = self.slots(b, &tree, &leaves).await?;
+		let (released, consents) = self.slots(b, &tree, leaves, fetched_nodes, releases_by_node).await?;
 		if released.is_empty() && consents.is_empty() {
 			return Ok(Step::Done);
 		}
-		let leaf_ids: Vec<[u8; 32]> = leaves.iter().map(|l| l.leaf_id).collect();
-		let seen = self.store.tree_sightings(round.round_id, b.vout).await?;
-		let depth = tree.levels().len();
 		// The lowest nodes every slot of which consents (its owner's release,
 		// or its holders' through RECLAIM-D), by their leaf ranges: those the
 		// watcher reclaims, and toward which it unrolls.
 		let done = |n: &arca_covenant::tree::TreeNode| n.leaves.clone().all(|i| released.contains_key(&i) || consents.contains_key(&i));
 		let complete: Vec<std::ops::Range<usize>> = tree.levels()[0].iter().filter(|n| done(n)).map(|n| n.leaves.clone()).collect();
+		if complete.is_empty() {
+			return Ok(Step::Done);
+		}
+		let leaf_ids: Vec<[u8; 32]> = leaves.iter().map(|l| l.leaf_id).collect();
+		let seen = self.store.tree_sightings(round.round_id, b.vout).await?;
+		let depth = tree.levels().len();
+		// A batch without a sweep never expires: its token is no output. Only
+		// read the token when an upper node is actually eligible for early unroll.
+		let mut expired: Option<bool> = None;
 		let mut step = Step::Done;
 		for level in (0..depth).rev() {
 			for (k, node) in tree.levels()[level].iter().enumerate() {
@@ -3908,8 +3956,25 @@ impl Watcher {
 							let cs: Vec<&crate::delegations::Consent> = node.leaves.clone().map(|i| &consents[&i]).collect();
 							self.reclaim_node_delegated(node, op, &cs, ids, &records).await?
 						});
-					} else if let Some(by) = toward.filter(|_| self.config.reclaim_early && !expired) {
-						self.unroll_released(node, level, depth, op, &leaves, by).await?;
+					} else if let Some(by) = toward.filter(|_| self.config.reclaim_early) {
+						let is_expired = match expired {
+							Some(v) => v,
+							None => {
+								let schedule = ClockSchedule::decode(&b.schedule).map_err(build("the schedule"))?;
+								let v = schedule.expires() && {
+									let (_, spk) = self.token(round, b, schedule.token).await?;
+									match schedule.place(&spk) {
+										Some(TokenPlace::Clock(j)) => now.to_consensus_u32() >= schedule.expiries()[j].to_consensus_u32(),
+										_ => true,
+									}
+								};
+								expired = Some(v);
+								v
+							},
+						};
+						if !is_expired {
+							self.unroll_released(node, level, depth, op, leaves, by).await?;
+						}
 					}
 					break;
 				}
@@ -4027,13 +4092,33 @@ impl Watcher {
 	/// Each leaf's release of its lowest node, by leaf index, and, on a node
 	/// with RECLAIM-D one of whose leaves moved out of round, every slot's
 	/// consent, by leaf index, once each has one.
-	async fn slots(&self, b: &crate::store::BatchRow, tree: &Tree, leaves: &[crate::store::BatchLeafRow])
-		-> Result<(HashMap<usize, crate::store::ReleaseRow>, HashMap<usize, crate::delegations::Consent>), WatcherError>
+	async fn slots(
+		&self,
+		b: &crate::store::BatchRow,
+		tree: &Tree,
+		leaves: &[crate::store::BatchLeafRow],
+		fetched_nodes: &HashSet<[u8; 32]>,
+		releases_by_node: &HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>,
+	) -> Result<(HashMap<usize, crate::store::ReleaseRow>, HashMap<usize, crate::delegations::Consent>), WatcherError>
 	{
+		let missing_hashes: Vec<[u8; 32]> = tree.levels()[0].iter()
+			.map(|n| n.policy.children_hash())
+			.filter(|h| !fetched_nodes.contains(h))
+			.collect();
+		let fallback_releases = if missing_hashes.is_empty() {
+			HashMap::new()
+		} else {
+			self.store.releases_batch(&missing_hashes).await?
+		};
 		let mut released: HashMap<usize, crate::store::ReleaseRow> = HashMap::new();
 		let mut consents: HashMap<usize, crate::delegations::Consent> = HashMap::new();
 		for node in &tree.levels()[0] {
-			let rows = self.store.releases(&node.policy.children_hash()).await?;
+			let hash = node.policy.children_hash();
+			let rows = if fetched_nodes.contains(&hash) {
+				releases_by_node.get(&hash).map(Vec::as_slice).unwrap_or(&[])
+			} else {
+				fallback_releases.get(&hash).map(Vec::as_slice).unwrap_or(&[])
+			};
 			for i in node.leaves.clone() {
 				if let Some(r) = rows.iter().find(|r| leaves.get(i).is_some_and(|l| l.leaf_id == r.leaf_id)) {
 					released.insert(i, r.clone());
@@ -4044,7 +4129,7 @@ impl Watcher {
 				let slots: Option<Vec<([u8; 32], elements::secp256k1_zkp::XOnlyPublicKey)>> = node.leaves.clone()
 					.map(|i| Some((leaves.get(i)?.leaf_id, *node.policy.owners().get(i - start)?))).collect();
 				let Some(slots) = slots else { continue };
-				if let Some(cs) = crate::delegations::node_consents(&self.store, &slots, node.policy.children_hash()).await? {
+				if let Some(cs) = crate::delegations::node_consents(&self.store, &slots, hash).await? {
 					for (i, c) in node.leaves.clone().zip(cs) {
 						consents.insert(i, c);
 					}
@@ -4065,10 +4150,10 @@ impl Watcher {
 	/// and not past its horizon yet: see [`Self::collect_batch`].
 	async fn collections(&self, now: MedianTime, batches: &[(RoundRow, crate::store::BatchRow)]) -> Result<BTreeSet<(i64, u32)>, WatcherError> {
 		let no_sweep = arca_covenant::clock::no_sweep_token().into_inner().to_byte_array();
-		let mut active = BTreeSet::new();
-		for (round, b) in batches.iter().filter(|(r, _)| r.state == RoundState::Final) {
-			{
-				let Some(at) = b.collect_mtp else { continue };
+		let eligible: Vec<(&RoundRow, &crate::store::BatchRow, bool)> = batches.iter()
+			.filter(|(r, _)| r.state == RoundState::Final)
+			.filter_map(|(round, b)| {
+				let at = b.collect_mtp?;
 				let owed_only = if now.to_consensus_u32() >= at {
 					// A batch with a sweep is only ever collected early.
 					b.token != no_sweep
@@ -4077,10 +4162,29 @@ impl Watcher {
 				{
 					true
 				} else {
-					continue;
+					return None;
 				};
+				Some((round, b, owed_only))
+			})
+			.collect();
+		let mut active = BTreeSet::new();
+		for chunk in eligible.chunks(SIGHTING_BATCH) {
+			let keys: Vec<(i64, u32)> = chunk.iter().map(|(r, b, _)| (r.round_id, b.vout)).collect();
+			let tree_keys: Vec<(i64, u32)> = chunk.iter()
+				.filter(|(_, b, _)| b.kind == arca_covenant::BatchKind::Tree)
+				.map(|(r, b, _)| (r.round_id, b.vout))
+				.collect();
+			let leaves_by_batch: HashMap<(i64, u32), Vec<crate::store::BatchLeafRow>> = self.store.batches_of(&keys).await?
+				.into_iter()
+				.map(|(b, l)| ((b.round_id, b.vout), l))
+				.collect();
+			let (fetched_nodes, releases_by_node) = self.prefetch_tree_releases(&tree_keys).await?;
+			for &(round, b, owed_only) in chunk {
 				let what = format!("the collection of the batch at output {} of round {}", b.vout, round.round_id);
-				if Box::pin(self.acted(what, Box::pin(self.collect_batch(round, b, owed_only, now)))).await? {
+				let prefetched = leaves_by_batch.get(&(round.round_id, b.vout)).map(Vec::as_slice);
+				if Box::pin(self.acted(what, Box::pin(self.collect_batch(
+					round, b, owed_only, now, prefetched, &fetched_nodes, &releases_by_node,
+				)))).await? {
 					active.insert((round.round_id, b.vout));
 				}
 			}
@@ -4130,28 +4234,44 @@ impl Watcher {
 	/// it was published (a fee, the signer, the chain), or a coin's outcome
 	/// waits on what touches no batch ([`Self::htlc_waits`]): the batch is
 	/// read again on the next pass, whatever touches it.
-	async fn collect_batch(&self, round: &RoundRow, b: &crate::store::BatchRow, owed_only: bool, now: MedianTime)
-		-> Result<Step, WatcherError>
+	async fn collect_batch(
+		&self,
+		round: &RoundRow,
+		b: &crate::store::BatchRow,
+		owed_only: bool,
+		now: MedianTime,
+		prefetched_leaves: Option<&[crate::store::BatchLeafRow]>,
+		fetched_nodes: &HashSet<[u8; 32]>,
+		releases_by_node: &HashMap<[u8; 32], Vec<crate::store::ReleaseRow>>,
+	) -> Result<Step, WatcherError>
 	{
-		let Some((_, leaves)) = self.store.batch(&round.txid, b.vout).await? else { return Ok(Step::Done) };
+		let Some(leaves) = prefetched_leaves else { return Ok(Step::Done) };
 		let early = owed_only;
+		// Loaded lazily inside this batch only when an `htlc-1` coin reaches
+		// collection, avoiding scanning `lightning_send` on non-HTLC batches
+		// while keeping per-batch freshness.
+		let mut paid_cache: Option<HashSet<[u8; 32]>> = None;
 		// What is left to its reclaim: a tree's lowest nodes every slot of
 		// which consents, an accumulator batch's slots whose owners released
 		// them.
 		let left: HashSet<usize> = match b.kind {
 			arca_covenant::BatchKind::Tree => {
 				let tree = self.tree(round, b.vout).await?;
-				let (released, consents) = self.slots(b, &tree, &leaves).await?;
-				// A lowest node already unrolled (an entry under it seen, by a
-				// holder's exit or an earlier collection) can no longer be
-				// reclaimed: its coins are collected as any others, or none
-				// of them would ever come back.
-				let seen = self.store.tree_sightings(round.round_id, b.vout).await?;
-				let unrolled = |n: &arca_covenant::tree::TreeNode| seen.iter()
-					.any(|s| s.kind == TreeScriptKind::Entry && n.leaves.contains(&(s.idx as usize)));
-				tree.levels()[0].iter()
-					.filter(|n| !unrolled(n) && n.leaves.clone().all(|j| released.contains_key(&j) || consents.contains_key(&j)))
-					.flat_map(|n| n.leaves.clone()).collect()
+				let (released, consents) = self.slots(b, &tree, leaves, fetched_nodes, releases_by_node).await?;
+				if released.is_empty() && consents.is_empty() {
+					HashSet::new()
+				} else {
+					// A lowest node already unrolled (an entry under it seen, by a
+					// holder's exit or an earlier collection) can no longer be
+					// reclaimed: its coins are collected as any others, or none
+					// of them would ever come back.
+					let seen = self.store.tree_sightings(round.round_id, b.vout).await?;
+					let unrolled = |n: &arca_covenant::tree::TreeNode| seen.iter()
+						.any(|s| s.kind == TreeScriptKind::Entry && n.leaves.contains(&(s.idx as usize)));
+					tree.levels()[0].iter()
+						.filter(|n| !unrolled(n) && n.leaves.clone().all(|j| released.contains_key(&j) || consents.contains_key(&j)))
+						.flat_map(|n| n.leaves.clone()).collect()
+				}
 			},
 			arca_covenant::BatchKind::Accumulator => {
 				if !self.accumulator(round, b.vout).await?.policy().no_sweep() {
@@ -4165,20 +4285,22 @@ impl Watcher {
 		// one collected early spends only this batch's leaves, so nothing of
 		// another batch moves.
 		let here: HashSet<[u8; 32]> = leaves.iter().map(|l| l.leaf_id).collect();
+		let part_ids: Vec<[u8; 32]> = leaves.iter().enumerate()
+			.filter(|(i, _)| !reclaimed(*i))
+			.map(|(_, bl)| bl.participation_id)
+			.collect();
+		let dist_ids = self.store.distribution_ids_batch(&part_ids).await?;
 		let mut stack = vec![];
 		let mut claims = HashSet::new();
 		for (i, bl) in leaves.iter().enumerate() {
 			if reclaimed(i) {
 				continue;
 			}
-			if self.store.is_distribution(&bl.participation_id).await? {
+			if dist_ids.contains(&bl.participation_id) {
 				claims.insert(bl.leaf_id);
 			}
 			stack.push(bl.leaf_id);
 		}
-		// The htlc-1 coins of paid payments: the operator paid the invoice,
-		// and claims each once it is on the chain.
-		let paid: HashSet<[u8; 32]> = self.store.sends_paid().await?.into_iter().map(|s| s.htlc_leaf_id).collect();
 		let mut visited = HashSet::new();
 		let (mut live, mut given) = (0usize, 0usize);
 		// A coin whose step failed before anything was published, or whose
@@ -4227,7 +4349,11 @@ impl Watcher {
 			let r = async {
 				let coin = self.coin_or_plan_leaf(&leaf).await?;
 				if let Some(terms) = &coin.leaf.htlc {
-					if !self.htlc_decided(&leaf, terms, &paid, now).await? {
+					if paid_cache.is_none() {
+						paid_cache = Some(self.store.sends_paid().await?.into_iter().map(|s| s.htlc_leaf_id).collect());
+					}
+					let paid = paid_cache.as_ref().expect("populated above");
+					if !self.htlc_decided(&leaf, terms, paid, now).await? {
 						return Ok(Collected::Left(if self.htlc_waits(terms).await? { Step::Retry } else { Step::Done }));
 					}
 				}

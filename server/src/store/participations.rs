@@ -815,6 +815,39 @@ impl Store {
 		}).collect()
 	}
 
+	/// Batched equivalent of [`Store::releases`] for many lowest nodes at once,
+	/// keyed by `node_hash` with each node's rows ordered by `leaf_id`.
+	pub async fn releases_batch(&self, node_hashes: &[[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], Vec<ReleaseRow>>, StoreError> {
+		if node_hashes.is_empty() {
+			return Ok(std::collections::HashMap::new());
+		}
+		let mut unique: Vec<&[u8]> = Vec::with_capacity(node_hashes.len());
+		let mut seen: std::collections::HashSet<&[u8; 32]> = std::collections::HashSet::with_capacity(node_hashes.len());
+		for h in node_hashes {
+			if seen.insert(h) {
+				unique.push(&h[..]);
+			}
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT node_hash, leaf_id, round_id, connector_asset, signature FROM node_release
+			 WHERE node_hash = ANY($1::bytea[]) AND NOT retired ORDER BY node_hash, leaf_id",
+			&[&unique],
+		).await?;
+		let mut out: std::collections::HashMap<[u8; 32], Vec<ReleaseRow>> = std::collections::HashMap::new();
+		for r in &rows {
+			let node_hash = array32(r.get(0), "node hash")?;
+			let sig: Vec<u8> = r.get(4);
+			out.entry(node_hash).or_default().push(ReleaseRow {
+				leaf_id: array32(r.get(1), "leaf id")?,
+				round_id: r.get(2),
+				connector_asset: array32(r.get(3), "connector asset")?,
+				signature: sig.try_into().map_err(|_| StoreError::Corrupt("signature".into()))?,
+			});
+		}
+		Ok(out)
+	}
+
 	/// Uncredits the live new leaves of the round `round_id`, which is no
 	/// longer final: each goes back to pending until the round is final
 	/// again. A leaf already spent stays spent; what rests on it is refused
