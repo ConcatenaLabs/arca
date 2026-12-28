@@ -807,12 +807,13 @@ struct WaitingReassignment {
 	/// `script_sighting` and `tree_sighting` under `gen`: any count change
 	/// (including a new outpoint on an already-sighted script) evicts the entry.
 	watched_scripts: Vec<(Vec<u8>, u64)>,
-	cached_at: Instant,
+	expires_at: Instant,
 }
 
 #[derive(Default)]
 struct WaitingReassignments {
 	gen: u64,
+	insert_seq: u64,
 	entries: HashMap<[u8; 32], WaitingReassignment>,
 	last_prune: Option<Instant>,
 }
@@ -824,12 +825,13 @@ impl WaitingReassignments {
 		}
 		if self.gen != gen {
 			self.gen = gen;
+			self.insert_seq = 0;
 			self.entries.clear();
 			self.last_prune = None;
 			return None;
 		}
 		match self.entries.get(transfer_id) {
-			Some(e) if now.saturating_duration_since(e.cached_at) < WAITING_REASSIGNMENT_TTL => {
+			Some(e) if now < e.expires_at => {
 				Some(e.watched_scripts.clone())
 			},
 			Some(_) => {
@@ -859,6 +861,7 @@ impl WaitingReassignments {
 		}
 		if self.gen != gen {
 			self.gen = gen;
+			self.insert_seq = 0;
 			self.entries.clear();
 			self.last_prune = None;
 			return (HashMap::new(), Vec::new());
@@ -909,6 +912,7 @@ impl WaitingReassignments {
 		}
 		if self.gen != gen {
 			self.gen = gen;
+			self.insert_seq = 0;
 			self.entries.clear();
 			self.last_prune = None;
 		}
@@ -917,13 +921,20 @@ impl WaitingReassignments {
 				.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(60));
 			if should_prune {
 				self.last_prune = Some(now);
-				self.entries.retain(|_, e| now.saturating_duration_since(e.cached_at) < WAITING_REASSIGNMENT_TTL);
+				self.entries.retain(|_, e| now < e.expires_at);
 			}
 			if self.entries.len() >= WAITING_REASSIGNMENT_CAP {
 				return;
 			}
 		}
-		self.entries.insert(transfer_id, WaitingReassignment { watched_scripts, cached_at: now });
+		// Stagger expirations across 16 buckets in [TTL, 2 * TTL) so entries
+		// warmed during startup do not expire in a single thundering-herd pass.
+		const BUCKETS: u64 = 16;
+		let bucket = self.insert_seq % BUCKETS;
+		self.insert_seq = self.insert_seq.wrapping_add(1);
+		let stagger_ms = (bucket * WAITING_REASSIGNMENT_TTL.as_millis() as u64) / BUCKETS;
+		let expires_at = now + WAITING_REASSIGNMENT_TTL + Duration::from_millis(stagger_ms);
+		self.entries.insert(transfer_id, WaitingReassignment { watched_scripts, expires_at });
 	}
 }
 
@@ -945,7 +956,7 @@ impl DeadSightings {
 			self.spent.clear();
 			return sightings;
 		}
-		self.spent.retain(|_, &mut cached_at| now.saturating_duration_since(cached_at) < DEAD_SIGHTING_TTL);
+		self.spent.retain(|_, &mut expires_at| now < expires_at);
 		if self.spent.len() > sightings.len() {
 			let live: HashSet<([u8; 32], u32)> = sightings.iter().map(&key).collect();
 			self.spent.retain(|k, _| live.contains(k));
@@ -966,7 +977,7 @@ impl DeadSightings {
 			self.spent.clear();
 			return items;
 		}
-		self.spent.retain(|_, &mut cached_at| now.saturating_duration_since(cached_at) < DEAD_SIGHTING_TTL);
+		self.spent.retain(|_, &mut expires_at| now < expires_at);
 		items.into_iter().filter(|item| !self.spent.contains_key(&key(item))).collect()
 	}
 
@@ -993,8 +1004,14 @@ impl DeadSightings {
 
 	fn insert_for_gen(&mut self, gen: u64, now: Instant, keys: impl IntoIterator<Item = ([u8; 32], u32)>) {
 		if self.gen == gen {
-			for k in keys {
-				self.spent.insert(k, now);
+			let keys: Vec<([u8; 32], u32)> = keys.into_iter().collect();
+			let n = keys.len() as u64;
+			let ttl_ms = DEAD_SIGHTING_TTL.as_millis() as u64;
+			for (idx, k) in keys.into_iter().enumerate() {
+				// Spread batch expirations evenly across [TTL, 2 * TTL) so a
+				// cold-start fill batch does not expire all at once.
+				let stagger_ms = if n <= 1 { 0 } else { ((idx as u64) * ttl_ms) / n };
+				self.spent.insert(k, now + DEAD_SIGHTING_TTL + Duration::from_millis(stagger_ms));
 			}
 		}
 	}
@@ -2867,15 +2884,16 @@ impl Watcher {
 		};
 		let mut at = vec![];
 		let mut missing = vec![];
-		let mut missing_scripts = vec![];
-		let mut all_missing_unsighted = true;
+		let mut missing_watch: HashMap<Vec<u8>, u64> = HashMap::new();
+		let mut missing_spent_ops: Vec<OutPoint> = vec![];
+		let mut missing_seen_ops: HashSet<OutPoint> = HashSet::new();
+		let mut can_cache = true;
 		let mut exit_open = false;
 		for i in inputs {
 			let script = i.checkpoint_output().script_pubkey;
 			let sightings = self.store.sightings_of(script.as_bytes()).await?;
-			let had_sightings = !sightings.is_empty();
 			let mut found = None;
-			for (txid, vout) in sightings {
+			for &(txid, vout) in &sightings {
 				let op = OutPoint::new(txid_of(&txid), vout);
 				if self.unspent(op).await?.is_some() {
 					found = Some(op);
@@ -2888,10 +2906,30 @@ impl Watcher {
 				},
 				Some(_) => return Ok(()),
 				None => {
-					if had_sightings {
-						all_missing_unsighted = false;
-					} else {
-						missing_scripts.push(script.as_bytes().to_vec());
+					if can_cache {
+						let key = script.as_bytes().to_vec();
+						let cnt = sightings.len() as u64;
+						match missing_watch.get(&key) {
+							Some(&prev) if prev != cnt => can_cache = false,
+							Some(_) => {},
+							None if missing_watch.len() >= MAX_EXHAUSTED_WATCH_SCRIPTS => can_cache = false,
+							None => {
+								missing_watch.insert(key, cnt);
+							},
+						}
+						if can_cache {
+							for (txid, vout) in sightings {
+								let op = OutPoint::new(txid_of(&txid), vout);
+								if !missing_seen_ops.contains(&op) {
+									if missing_spent_ops.len() >= MAX_EXHAUSTED_OPS {
+										can_cache = false;
+										break;
+									}
+									missing_seen_ops.insert(op);
+									missing_spent_ops.push(op);
+								}
+							}
+						}
 					}
 					missing.push(i);
 				},
@@ -2899,24 +2937,41 @@ impl Watcher {
 		}
 		if !missing.is_empty() {
 			if exit_open {
-				// A coin the reassignment made brings every input on: a
-				// board's checkpoint from the board output, a leaf's path.
+				// Bring only the missing inputs on the chain: inputs already in
+				// `at` have unspent checkpoints on the chain.
 				let now = self.now().await?;
 				let acted_before = self.acted.load(std::sync::atomic::Ordering::SeqCst);
-				Box::pin(self.bring_on_chain(&made, now)).await?;
+				for i in &missing {
+					Box::pin(self.bring_transfer_input(i, now)).await?;
+				}
 				if self.acted.load(std::sync::atomic::Ordering::SeqCst) == acted_before
-					&& all_missing_unsighted
-					&& !missing_scripts.is_empty()
+					&& can_cache
+					&& !missing_watch.is_empty()
 					&& self.finality.disconnect_gen() == gen_before
 				{
-					self.maybe_cache_exhausted_reassignment(t, &made, missing_scripts, gen_before).await;
+					self.maybe_cache_exhausted_reassignment(
+						t,
+						&missing,
+						missing_watch,
+						missing_spent_ops,
+						missing_seen_ops,
+						gen_before,
+					).await;
 				}
-			} else if all_missing_unsighted && !missing_scripts.is_empty()
-				&& self.finality.disconnect_gen() == gen_before
-			{
-				let watched = missing_scripts.into_iter().map(|s| (s, 0u64)).collect();
-				let mut cache = self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner());
-				cache.insert(gen_before, Instant::now(), t, watched);
+			} else if can_cache && !missing_watch.is_empty() && self.finality.disconnect_gen() == gen_before {
+				let watch_list: Vec<(Vec<u8>, u64)> = missing_watch.into_iter().collect();
+				if missing_spent_ops.is_empty() {
+					let mut cache = self.waiting_reassignments.lock().unwrap_or_else(|e| e.into_inner());
+					cache.insert(gen_before, Instant::now(), t, watch_list);
+				} else {
+					self.certify_and_cache_waiting_reassignment(
+						t,
+						watch_list,
+						missing_spent_ops,
+						vec![],
+						gen_before,
+					).await;
+				}
 			}
 			return Ok(());
 		}
@@ -2947,59 +3002,77 @@ impl Watcher {
 	}
 
 	/// Best-effort certification that an `exit_open` reassignment whose
-	/// [`Self::bring_on_chain`] pass published nothing has every ancestor output
-	/// along its lineage confirmed spent on chain at the store's synced tip,
+	/// missing-input bring-on-chain pass published nothing has every ancestor
+	/// output along its missing inputs' lineages confirmed spent (or
+	/// confirmed exited in an accumulator bitmap) at the store's synced tip,
 	/// allowing [`WaitingReassignments`] to skip redundant lineage re-walks until
 	/// any watched script's sighting count changes across `script_sighting` or
-	/// `tree_sighting`, `disconnect_gen` advances, or `WAITING_REASSIGNMENT_TTL`
-	/// elapses.
+	/// `tree_sighting`, `disconnect_gen` advances, or the staggered TTL elapses.
 	async fn maybe_cache_exhausted_reassignment(
 		&self,
 		transfer_id: [u8; 32],
-		made: &ValidCoin,
-		missing_scripts: Vec<Vec<u8>>,
+		missing: &[&arca_covenant::ValidInput],
+		mut watch_counts: HashMap<Vec<u8>, u64>,
+		mut candidate_ops: Vec<OutPoint>,
+		mut seen_ops: HashSet<OutPoint>,
 		gen_before: u64,
 	) {
+		let mut confirmed_only_txids = Vec::new();
+		let mut visited_coins = HashSet::new();
+		for i in missing {
+			let exhausted = match self.collect_exhausted_lineage(
+				&i.coin,
+				1,
+				&mut visited_coins,
+				&mut watch_counts,
+				&mut candidate_ops,
+				&mut seen_ops,
+				&mut confirmed_only_txids,
+			).await {
+				Ok(ok) => ok,
+				Err(e) => {
+					log::debug!("watcher: skipping exhausted-reassignment cache for {}: {}", hex(&transfer_id), e);
+					return;
+				},
+			};
+			if !exhausted {
+				return;
+			}
+		}
+		let watch_list: Vec<(Vec<u8>, u64)> = watch_counts.into_iter().collect();
+		self.certify_and_cache_waiting_reassignment(
+			transfer_id,
+			watch_list,
+			candidate_ops,
+			confirmed_only_txids,
+			gen_before,
+		).await;
+	}
+
+	async fn certify_and_cache_waiting_reassignment(
+		&self,
+		transfer_id: [u8; 32],
+		watch_list: Vec<(Vec<u8>, u64)>,
+		candidate_ops: Vec<OutPoint>,
+		confirmed_only_txids: Vec<Txid>,
+		gen_before: u64,
+	) {
+		if (candidate_ops.is_empty() && confirmed_only_txids.is_empty())
+			|| candidate_ops.len() > MAX_EXHAUSTED_OPS
+			|| confirmed_only_txids.len() > MAX_EXHAUSTED_OPS
+			|| watch_list.is_empty()
+			|| watch_list.len() > MAX_EXHAUSTED_WATCH_SCRIPTS
+		{
+			return;
+		}
 		let tip_hash = match self.finality.synced_tip_and_disconnect_gen().await {
 			Ok((Some(tip), tip_gen)) if tip_gen == gen_before => tip,
 			_ => return,
 		};
-		let mut watch_counts: HashMap<Vec<u8>, u64> = HashMap::new();
-		for s in missing_scripts {
-			watch_counts.insert(s, 0);
-		}
-		if watch_counts.len() > MAX_EXHAUSTED_WATCH_SCRIPTS {
-			return;
-		}
-		let mut candidate_ops = Vec::new();
-		let mut seen_ops = HashSet::new();
-		let mut visited_coins = HashSet::new();
-		let exhausted = match self.collect_exhausted_lineage(
-			made,
-			0,
-			&mut visited_coins,
-			&mut watch_counts,
-			&mut candidate_ops,
-			&mut seen_ops,
-		).await {
-			Ok(ok) => ok,
-			Err(e) => {
-				log::debug!("watcher: skipping exhausted-reassignment cache for {}: {}", hex(&transfer_id), e);
-				return;
-			},
-		};
-		if !exhausted
-			|| candidate_ops.is_empty()
-			|| candidate_ops.len() > MAX_EXHAUSTED_OPS
-			|| watch_counts.is_empty()
-			|| watch_counts.len() > MAX_EXHAUSTED_WATCH_SCRIPTS
-		{
-			return;
-		}
-		// Require every candidate ancestor outpoint to be confirmed in a block
-		// and confirmed spent on chain at the exact synced Postgres `tip_hash`,
-		// pinning `c.tip() == tip_hash` before and after every RPC chunk so an
-		// unsynced node tip or pre-sync reorg can never certify an entry.
+		// Require every candidate outpoint to be confirmed in a block and
+		// confirmed spent on chain (and every confirmed-only txid to be
+		// confirmed in a block) at the exact synced Postgres `tip_hash`,
+		// pinning `c.tip() == tip_hash` before and after every RPC chunk.
 		let mut unique_txids: Vec<Txid> = Vec::new();
 		let mut seen_txids: HashSet<[u8; 32]> = HashSet::new();
 		for op in &candidate_ops {
@@ -3007,8 +3080,13 @@ impl Watcher {
 				unique_txids.push(op.txid);
 			}
 		}
+		for &txid in &confirmed_only_txids {
+			if seen_txids.insert(txid.to_byte_array()) {
+				unique_txids.push(txid);
+			}
+		}
 		let ops_for_rpc = candidate_ops;
-		let all_confirmed_spent = match self.finality.call(move |c| -> Result<bool, ChainError> {
+		let all_confirmed = match self.finality.call(move |c| -> Result<bool, ChainError> {
 			if c.tip()? != tip_hash {
 				return Ok(false);
 			}
@@ -3033,13 +3111,9 @@ impl Watcher {
 				return;
 			},
 		};
-		if !all_confirmed_spent {
+		if !all_confirmed {
 			return;
 		}
-		// Verify every watched script's combined sighting count across
-		// `script_sighting` and `tree_sighting` still equals its baseline and
-		// that the synced tip and disconnect generation did not move.
-		let watch_list: Vec<(Vec<u8>, u64)> = watch_counts.into_iter().collect();
 		let watch_keys: Vec<Vec<u8>> = watch_list.iter().map(|(s, _)| s.clone()).collect();
 		let live_counts = match self.store.sighting_counts(&watch_keys).await {
 			Ok(c) => c,
@@ -3057,11 +3131,12 @@ impl Watcher {
 	}
 
 	/// Walks `coin`'s bring-on-chain lineage, collecting every sighted ancestor
-	/// outpoint (plus batch roots and board outpoints) into `candidate_ops` and
+	/// outpoint (plus batch roots and board outpoints) into `candidate_ops`,
+	/// confirmed accumulator exit transactions into `confirmed_only_txids`, and
 	/// every script along the lineage with its observed sighting count into
 	/// `watch_counts`. Returns `Ok(false)` conservatively on any unsupported
-	/// origin, depth/coin/op/script bound breach, missing round row, nested
-	/// sighted script, or count discrepancy.
+	/// origin, depth/coin/op/script bound breach, missing round row, or count
+	/// discrepancy.
 	async fn collect_exhausted_lineage(
 		&self,
 		coin: &ValidCoin,
@@ -3070,10 +3145,12 @@ impl Watcher {
 		watch_counts: &mut HashMap<Vec<u8>, u64>,
 		candidate_ops: &mut Vec<OutPoint>,
 		seen_ops: &mut HashSet<OutPoint>,
+		confirmed_only_txids: &mut Vec<Txid>,
 	) -> Result<bool, WatcherError> {
 		if depth > MAX_EXHAUSTED_LINEAGE_DEPTH
 			|| visited_coins.len() >= MAX_EXHAUSTED_COINS
 			|| candidate_ops.len() >= MAX_EXHAUSTED_OPS
+			|| confirmed_only_txids.len() >= MAX_EXHAUSTED_OPS
 			|| watch_counts.len() > MAX_EXHAUSTED_WATCH_SCRIPTS
 		{
 			return Ok(false);
@@ -3094,10 +3171,11 @@ impl Watcher {
 			}
 		};
 		let push_op = |op: OutPoint, ops: &mut Vec<OutPoint>, seen: &mut HashSet<OutPoint>| -> bool {
-			if seen.insert(op) {
+			if !seen.contains(&op) {
 				if ops.len() >= MAX_EXHAUSTED_OPS {
 					return false;
 				}
+				seen.insert(op);
 				ops.push(op);
 			}
 			true
@@ -3130,55 +3208,98 @@ impl Watcher {
 					return Ok(false);
 				}
 				let entry_spk = branch.entry_output().script_pubkey;
-				let mut entry_ops = Vec::new();
+				let mut entry_count = 0u64;
 				for s in &seen {
 					if s.script_pubkey == entry_spk.as_bytes() {
-						entry_ops.push(OutPoint::new(txid_of(&s.txid), s.vout));
-					}
-				}
-				if !record_watch(entry_spk.as_bytes(), entry_ops.len() as u64, watch_counts) {
-					return Ok(false);
-				}
-				for op in entry_ops {
-					if !push_op(op, candidate_ops, seen_ops) {
-						return Ok(false);
-					}
-				}
-				for node in &branch.nodes {
-					let node_spk = node.output().script_pubkey;
-					let mut node_ops = Vec::new();
-					for s in &seen {
-						if s.script_pubkey == node_spk.as_bytes() {
-							node_ops.push(OutPoint::new(txid_of(&s.txid), s.vout));
-						}
-					}
-					if !record_watch(node_spk.as_bytes(), node_ops.len() as u64, watch_counts) {
-						return Ok(false);
-					}
-					for op in node_ops {
-						if !push_op(op, candidate_ops, seen_ops) {
+						entry_count += 1;
+						if !push_op(OutPoint::new(txid_of(&s.txid), s.vout), candidate_ops, seen_ops) {
 							return Ok(false);
 						}
 					}
 				}
+				if !record_watch(entry_spk.as_bytes(), entry_count, watch_counts) {
+					return Ok(false);
+				}
+				for node in &branch.nodes {
+					let node_spk = node.output().script_pubkey;
+					let mut node_count = 0u64;
+					for s in &seen {
+						if s.script_pubkey == node_spk.as_bytes() {
+							node_count += 1;
+							if !push_op(OutPoint::new(txid_of(&s.txid), s.vout), candidate_ops, seen_ops) {
+								return Ok(false);
+							}
+						}
+					}
+					if !record_watch(node_spk.as_bytes(), node_count, watch_counts) {
+						return Ok(false);
+					}
+				}
+				Ok(true)
+			},
+			ValidOrigin::Accumulator { valid, .. } => {
+				let leaf_spk = valid.leaf.script_pubkey();
+				let leaf_sightings = self.store.sightings_of(leaf_spk.as_bytes()).await?;
+				if !record_watch(leaf_spk.as_bytes(), leaf_sightings.len() as u64, watch_counts) {
+					return Ok(false);
+				}
+				for (txid, vout) in leaf_sightings {
+					if !push_op(OutPoint::new(txid_of(&txid), vout), candidate_ops, seen_ops) {
+						return Ok(false);
+					}
+				}
+				let Some(round) = self.store.round_by_txid(&valid.round_txid.to_byte_array()).await? else {
+					return Ok(false);
+				};
+				let seen = self.store.tree_sightings(round.round_id, valid.batch_vout).await?;
+				let entry_spk = valid.entry_output().script_pubkey;
+				let mut entry_count = 0u64;
+				for s in &seen {
+					if s.script_pubkey == entry_spk.as_bytes() {
+						entry_count += 1;
+						if !push_op(OutPoint::new(txid_of(&s.txid), s.vout), candidate_ops, seen_ops) {
+							return Ok(false);
+						}
+					}
+				}
+				if !record_watch(entry_spk.as_bytes(), entry_count, watch_counts) {
+					return Ok(false);
+				}
+				let acc = self.accumulator(&round, valid.batch_vout).await?;
+				let Some((at, state, _)) = self.accumulator_now(&round, valid.batch_vout, &acc).await? else {
+					return Ok(false);
+				};
+				if !state.bitmap.is_left(valid.exit.slot) {
+					return Ok(false);
+				}
+				if confirmed_only_txids.len() >= MAX_EXHAUSTED_OPS {
+					return Ok(false);
+				}
+				confirmed_only_txids.push(at.txid);
 				Ok(true)
 			},
 			ValidOrigin::Transfer { inputs, .. } => {
 				if depth > 0 {
 					let leaf_spk = coin.leaf.script_pubkey();
-					if !self.store.sightings_of(leaf_spk.as_bytes()).await?.is_empty() {
+					let leaf_sightings = self.store.sightings_of(leaf_spk.as_bytes()).await?;
+					if !record_watch(leaf_spk.as_bytes(), leaf_sightings.len() as u64, watch_counts) {
 						return Ok(false);
 					}
-					if !record_watch(leaf_spk.as_bytes(), 0, watch_counts) {
-						return Ok(false);
+					for (txid, vout) in leaf_sightings {
+						if !push_op(OutPoint::new(txid_of(&txid), vout), candidate_ops, seen_ops) {
+							return Ok(false);
+						}
 					}
 					for i in inputs {
 						let cp_spk = i.checkpoint_output().script_pubkey;
-						if !self.store.sightings_of(cp_spk.as_bytes()).await?.is_empty() {
+						let cp_sightings = self.store.sightings_of(cp_spk.as_bytes()).await?;
+						if !record_watch(cp_spk.as_bytes(), cp_sightings.len() as u64, watch_counts) {
 							return Ok(false);
 						}
-						if !record_watch(cp_spk.as_bytes(), 0, watch_counts) {
-							return Ok(false);
+						for (txid, vout) in cp_sightings {
+							if !push_op(OutPoint::new(txid_of(&txid), vout), candidate_ops, seen_ops) {
+								return Ok(false);
+							}
 						}
 					}
 				}
@@ -3190,13 +3311,14 @@ impl Watcher {
 						watch_counts,
 						candidate_ops,
 						seen_ops,
+						confirmed_only_txids,
 					)).await? {
 						return Ok(false);
 					}
 				}
 				Ok(true)
 			},
-			ValidOrigin::Accumulator { .. } | ValidOrigin::Fill { .. } => Ok(false),
+			ValidOrigin::Fill { .. } => Ok(false),
 		}
 	}
 
@@ -3534,6 +3656,30 @@ impl Watcher {
 		Ok(dates.into_iter().min())
 	}
 
+	/// Brings a single transfer input onto the chain: for a board input,
+	/// publishes its checkpoint from the board output if unspent; otherwise
+	/// advances its coin lineage via [`Self::bring_on_chain`].
+	async fn bring_transfer_input(&self, i: &arca_covenant::ValidInput, now: MedianTime) -> Result<(), WatcherError> {
+		if let Some((board, at)) = i.coin.board() {
+			if self.unspent(at).await?.is_none() || self.spending(&at).await? {
+				return Ok(());
+			}
+			let margin = i.coin.value - i.checkpoint_value;
+			let (u, fee_coin, fee) = self.margin_or_coin(i.coin.asset, margin, |fee| {
+				let u = i.board_checkpoint_tx(fee).map_err(|e| e.to_string())?;
+				let t = u.tx.clone();
+				Ok((u, t))
+			}).await?;
+			let _ = board;
+			let wallet = fee_coin.map(|c| (u.tx.input.len() - 1, c)).into_iter().collect();
+			self.publish(Ready { tx: u.tx, wallet, fee }, "checkpoint", i.coin.id.0.to_vec(),
+				format!("the checkpoint of board {}, from the board output", i.coin.id)).await?;
+		} else {
+			Box::pin(self.bring_on_chain(&i.coin, now)).await?;
+		}
+		Ok(())
+	}
+
 	/// Takes the next step that brings `coin` onto the chain: a node of a
 	/// batch leaf's path by its owner's authorisation, or its entry with its
 	/// preimage; the checkpoint of a board its lineage spent; the same for
@@ -3609,23 +3755,7 @@ impl Watcher {
 			},
 			ValidOrigin::Transfer { inputs, .. } => {
 				for i in inputs {
-					if let Some((board, at)) = i.coin.board() {
-						if self.unspent(at).await?.is_none() || self.spending(&at).await? {
-							continue;
-						}
-						let margin = i.coin.value - i.checkpoint_value;
-						let (u, fee_coin, fee) = self.margin_or_coin(i.coin.asset, margin, |fee| {
-							let u = i.board_checkpoint_tx(fee).map_err(|e| e.to_string())?;
-							let t = u.tx.clone();
-							Ok((u, t))
-						}).await?;
-						let _ = board;
-						let wallet = fee_coin.map(|c| (u.tx.input.len() - 1, c)).into_iter().collect();
-						self.publish(Ready { tx: u.tx, wallet, fee }, "checkpoint", i.coin.id.0.to_vec(),
-							format!("the checkpoint of board {}, from the board output", i.coin.id)).await?;
-					} else {
-						Box::pin(self.bring_on_chain(&i.coin, now)).await?;
-					}
+					Box::pin(self.bring_transfer_input(i, now)).await?;
 				}
 				Ok(())
 			},
@@ -6886,6 +7016,34 @@ mod tests {
 		let after_reorg = cache.filter_subset(2, t0 + std::time::Duration::from_secs(10), vec![cp_dead, cp_live], |&k| k);
 		assert_eq!(after_reorg, vec![cp_dead, cp_live]);
 		assert!(cache.spent.is_empty());
+	}
+
+	#[test]
+	fn dead_sightings_and_waiting_reassignments_stagger_batch_expirations() {
+		let t0 = std::time::Instant::now();
+		let mut dead = super::DeadSightings::default();
+		let keys: Vec<([u8; 32], u32)> = (0u8..8).map(|i| ([i; 32], i as u32)).collect();
+		let _ = dead.filter(0, t0, keys.clone(), |&k| k);
+		dead.insert_for_gen(0, t0, keys.clone());
+		// At exact TTL, the earliest entry has expired while later staggered entries remain cached.
+		let mid = dead.filter(0, t0 + super::DEAD_SIGHTING_TTL, keys.clone(), |&k| k);
+		assert!(!mid.is_empty() && mid.len() < keys.len(), "expected partial staggered expiry, got {}/{}", mid.len(), keys.len());
+		// By 2 * TTL, all entries have expired.
+		let all = dead.filter(0, t0 + super::DEAD_SIGHTING_TTL * 2, keys.clone(), |&k| k);
+		assert_eq!(all.len(), keys.len());
+
+		let mut wait = super::WaitingReassignments::default();
+		let t_a = [0x01u8; 32];
+		let t_b = [0x02u8; 32];
+		let s = vec![(vec![0xaa], 0u64)];
+		wait.insert(0, t0, t_a, s.clone());
+		wait.insert(0, t0, t_b, s.clone());
+		// First insert expires at exact TTL; second insert is staggered past TTL and expires before 2 * TTL.
+		let after_one = t0 + super::WAITING_REASSIGNMENT_TTL;
+		assert_eq!(wait.get(0, after_one, &t_a), None);
+		assert_eq!(wait.get(0, after_one, &t_b), Some(s));
+		let after_two = t0 + super::WAITING_REASSIGNMENT_TTL * 2;
+		assert_eq!(wait.get(0, after_two, &t_b), None);
 	}
 
 	#[test]
