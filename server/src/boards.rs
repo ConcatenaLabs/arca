@@ -338,21 +338,97 @@ impl Boards {
 				}
 				if !live.is_empty() {
 					let live_txids: Vec<Txid> = live.iter().map(|b| Txid::from_byte_array(b.txid)).collect();
-					match self.finality.statuses(&live_txids).await {
+					match self.finality.statuses_with_steady_floor(&live_txids).await {
 						Ok(statuses) => {
+							// Stream same-direction candidates into bounded chunks, re-verifying
+							// nursery loss and finality right before crediting or uncrediting,
+							// and committing each contiguous non-lost run before applying any
+							// newly-lost board so ordering and error isolation are preserved.
+							const BOARD_FINALITY_BATCH: usize = 256;
+							let mut chunk: Vec<BoardRow> = Vec::new();
+							macro_rules! flush_board_chunk {
+								() => {
+									if !chunk.is_empty() {
+										let batch = std::mem::take(&mut chunk);
+										let want_credit = batch[0].state == BoardState::Pending;
+										let batch_raw: Vec<[u8; 32]> = batch.iter().map(|b| b.txid).collect();
+										let fresh_lost = self.store.nursery_txids_in_state(&batch_raw, NurseryState::Lost).await?;
+										let mut pos = 0;
+										while pos < batch.len() {
+											if fresh_lost.contains(&batch[pos].txid) {
+												self.apply_row(&batch[pos], true, Finality::NotInChain).await?;
+												pos += 1;
+												continue;
+											}
+											let start = pos;
+											while pos < batch.len() && !fresh_lost.contains(&batch[pos].txid) {
+												pos += 1;
+											}
+											let run = &batch[start..pos];
+											let run_txids: Vec<Txid> = run.iter().map(|b| Txid::from_byte_array(b.txid)).collect();
+											match self.finality.statuses_with_steady_floor(&run_txids).await {
+												Ok(fresh_statuses) => {
+													let mut ready: Vec<(&BoardRow, Finality)> = Vec::new();
+													let mut omitted: Option<Txid> = None;
+													for b in run {
+														let txid = Txid::from_byte_array(b.txid);
+														let Some(fin) = fresh_statuses.get(&txid).copied() else {
+															omitted = Some(txid);
+															break;
+														};
+														if (want_credit && fin.is_final()) || (!want_credit && !fin.is_final()) {
+															ready.push((b, fin));
+														}
+													}
+													if !ready.is_empty() {
+														let ids: Vec<[u8; 32]> = ready.iter().map(|(b, _)| b.leaf_id).collect();
+														let (updated, what) = if want_credit {
+															(self.store.credit_boards_batch(&ids).await?, "credited")
+														} else {
+															(self.store.uncredit_boards_batch(&ids).await?, "uncredited")
+														};
+														for (b, fin) in ready {
+															if updated.contains(&b.leaf_id) {
+																log::info!("board {} {}: its transaction is {:?}", LeafId(b.leaf_id), what, fin);
+															}
+														}
+													}
+													if let Some(txid) = omitted {
+														return Err(BoardError::Internal(format!("finality batch omitted board {}", txid)));
+													}
+												},
+												Err(_) => {
+													for b in run {
+														self.check_row(b).await?;
+													}
+												},
+											}
+										}
+									}
+								};
+							}
 							for b in live {
 								let txid = Txid::from_byte_array(b.txid);
-								let fin = statuses.get(&txid).copied()
-									.ok_or_else(|| BoardError::Internal(format!("finality batch omitted board {}", txid)))?;
-								// Any state-changing candidate re-runs `check_row`
-								// so both nursery loss and finality are verified
-								// freshly right before crediting or uncrediting.
+								let fin = match statuses.get(&txid).copied() {
+									Some(fin) => fin,
+									None => {
+										flush_board_chunk!();
+										return Err(BoardError::Internal(format!("finality batch omitted board {}", txid)));
+									},
+								};
 								if matches!((b.state, fin.is_final()), (BoardState::Pending, true) | (BoardState::Credited, false)) {
-									self.check_row(&b).await?;
-									continue;
+									if let Some(first) = chunk.first() {
+										if (first.state == BoardState::Pending) != (b.state == BoardState::Pending) {
+											flush_board_chunk!();
+										}
+									}
+									chunk.push(b);
+									if chunk.len() >= BOARD_FINALITY_BATCH {
+										flush_board_chunk!();
+									}
 								}
-								self.apply_row(&b, false, fin).await?;
 							}
+							flush_board_chunk!();
 						},
 						Err(_) => {
 							// Fall back to per-row checks on batch failure so a single

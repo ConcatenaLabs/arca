@@ -239,6 +239,9 @@ impl Store {
 	pub async fn set_claim_record(&self, leaf_id: &[u8; 32], round_id: i64, record: &[u8]) -> Result<bool, StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		// Lock round FOR NO KEY UPDATE before updating leaf so concurrent
+		// finalize/unfinalize and release paths serialize cleanly with credit().
+		t.query_opt("SELECT 1 FROM round WHERE round_id = $1 FOR NO KEY UPDATE", &[&round_id]).await?;
 		let n = t.execute("UPDATE leaf SET record = $2, updated_at = now() WHERE leaf_id = $1 AND kind = 'batch' AND record = ''::bytea",
 			&[&&leaf_id[..], &record]).await?;
 		super::participations::credit(&t, round_id).await?;

@@ -651,6 +651,9 @@ impl Store {
 	{
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		// Lock round FOR SHARE before locking participation/leaf so concurrent
+		// finalize/unfinalize transitions serialize cleanly with credit().
+		t.query_opt("SELECT 1 FROM round WHERE round_id = $1 FOR SHARE", &[&round_id]).await?;
 		let state = lock_in_round(&t, id, attempt, round_id).await?;
 		for f in forfeits {
 			t.execute(
@@ -859,6 +862,187 @@ impl Store {
 			 WHERE state = 'live' AND leaf_id IN (SELECT leaf_id FROM batch_leaf WHERE round_id = $1)",
 			&[&round_id],
 		).await?)
+	}
+
+	/// Atomically moves every round in `round_ids` still in state `broadcast`
+	/// to `final` (with `final_mtp = mtp`) and credits the pending leaves of
+	/// every released participation in those rounds. Locks `round` rows in
+	/// ascending `round_id` order (`FOR NO KEY UPDATE`) before locking `leaf`
+	/// rows in ascending `leaf_id` order (`FOR NO KEY UPDATE OF l`); concurrent
+	/// release paths take `FOR SHARE` on `round` first, eliminating both
+	/// write-skew and partial-commit stranding. Returns `(round_id, credited)`
+	/// for each round that transitioned, sorted by `round_id`.
+	pub async fn finalize_rounds_batch(&self, round_ids: &[i64], mtp: u32) -> Result<Vec<(i64, u64)>, StoreError> {
+		if round_ids.is_empty() {
+			return Ok(vec![]);
+		}
+		let mut sorted: Vec<i64> = round_ids.to_vec();
+		sorted.sort_unstable();
+		sorted.dedup();
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let locked_rounds: Vec<i64> = t.query(
+			"SELECT round_id FROM round WHERE round_id = ANY($1::bigint[]) AND state = 'broadcast'
+			 ORDER BY round_id FOR NO KEY UPDATE",
+			&[&sorted],
+		).await?.iter().map(|r| r.get(0)).collect();
+		if locked_rounds.is_empty() {
+			t.commit().await?;
+			return Ok(vec![]);
+		}
+		let mut transitioned: Vec<i64> = t.query(
+			"UPDATE round SET state = 'final', final_mtp = $2, updated_at = now()
+			 WHERE round_id = ANY($1::bigint[]) AND state = 'broadcast'
+			 RETURNING round_id",
+			&[&locked_rounds, &(mtp as i64)],
+		).await?.iter().map(|r| r.get(0)).collect();
+		if transitioned.is_empty() {
+			t.commit().await?;
+			return Ok(vec![]);
+		}
+		transitioned.sort_unstable();
+		let locked_leaves = t.query(
+			"SELECT l.leaf_id FROM leaf l
+			 JOIN batch_leaf bl ON bl.leaf_id = l.leaf_id
+			 JOIN participation p ON p.participation_id = bl.participation_id
+			     AND p.attempt = bl.attempt AND p.round_id = bl.round_id
+			 WHERE l.state = 'pending'
+			   AND l.record <> ''::bytea
+			   AND bl.round_id = ANY($1::bigint[])
+			   AND p.state = 'released'
+			 ORDER BY l.leaf_id FOR NO KEY UPDATE OF l",
+			&[&transitioned],
+		).await?;
+		let mut credited_by_round: std::collections::HashMap<i64, u64> = std::collections::HashMap::new();
+		if !locked_leaves.is_empty() {
+			let mut leaf_ids = Vec::with_capacity(locked_leaves.len());
+			for r in locked_leaves {
+				leaf_ids.push(array32(r.get(0), "leaf.leaf_id")?);
+			}
+			let leaf_slices: Vec<&[u8]> = leaf_ids.iter().map(|id| &id[..]).collect();
+			let credited_rows = t.query(
+				"WITH credited AS (
+					UPDATE leaf l SET state = 'live', updated_at = now()
+					FROM batch_leaf bl
+					JOIN participation p ON p.participation_id = bl.participation_id
+						AND p.attempt = bl.attempt AND p.round_id = bl.round_id
+					WHERE l.leaf_id = ANY($1::bytea[])
+						AND bl.leaf_id = l.leaf_id
+						AND bl.round_id = ANY($2::bigint[])
+						AND l.state = 'pending'
+						AND l.record <> ''::bytea
+						AND p.state = 'released'
+					RETURNING bl.round_id
+				)
+				SELECT round_id, count(*)::BIGINT FROM credited GROUP BY round_id",
+				&[&leaf_slices, &transitioned],
+			).await?;
+			for r in credited_rows {
+				credited_by_round.insert(r.get(0), r.get::<_, i64>(1).max(0) as u64);
+			}
+		}
+		t.commit().await?;
+		Ok(transitioned.into_iter().map(|rid| (rid, credited_by_round.get(&rid).copied().unwrap_or(0))).collect())
+	}
+
+	/// Batched equivalent of [`Self::round_has_unsigned_forfeits`]: whether
+	/// any round in `round_ids` has an unsigned forfeit for an issued or
+	/// released participation of a broadcast or final round.
+	pub async fn rounds_have_unsigned_forfeits_batch(&self, round_ids: &[i64]) -> Result<bool, StoreError> {
+		if round_ids.is_empty() {
+			return Ok(false);
+		}
+		let mut sorted: Vec<i64> = round_ids.to_vec();
+		sorted.sort_unstable();
+		sorted.dedup();
+		let conn = self.conn().await?;
+		let r = conn.query_one(
+			"SELECT EXISTS (
+				SELECT 1
+				FROM forfeit f
+				JOIN round r ON r.round_id = f.round_id
+				JOIN participation p ON p.participation_id = f.participation_id
+				WHERE f.round_id = ANY($1::bigint[])
+					AND f.operator_sig IS NULL
+					AND r.state IN ('broadcast', 'final')
+					AND p.round_id = f.round_id
+					AND p.attempt = f.attempt
+					AND p.state IN ('issued', 'released')
+			)",
+			&[&sorted],
+		).await?;
+		Ok(r.get(0))
+	}
+
+	/// Atomically moves every round in `round_ids` still in state `final` back
+	/// to `broadcast` (clearing `final_mtp`) and uncredits every live leaf of
+	/// those rounds back to `pending`. Locks `round` rows in ascending
+	/// `round_id` order (`FOR NO KEY UPDATE`) before locking `leaf` rows in
+	/// ascending `leaf_id` order (`FOR NO KEY UPDATE OF l`). Returns
+	/// `(round_id, uncredited)` for each round that transitioned, sorted by
+	/// `round_id`.
+	pub async fn unfinalize_rounds_batch(&self, round_ids: &[i64]) -> Result<Vec<(i64, u64)>, StoreError> {
+		if round_ids.is_empty() {
+			return Ok(vec![]);
+		}
+		let mut sorted: Vec<i64> = round_ids.to_vec();
+		sorted.sort_unstable();
+		sorted.dedup();
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let locked_rounds: Vec<i64> = t.query(
+			"SELECT round_id FROM round WHERE round_id = ANY($1::bigint[]) AND state = 'final'
+			 ORDER BY round_id FOR NO KEY UPDATE",
+			&[&sorted],
+		).await?.iter().map(|r| r.get(0)).collect();
+		if locked_rounds.is_empty() {
+			t.commit().await?;
+			return Ok(vec![]);
+		}
+		let mut transitioned: Vec<i64> = t.query(
+			"UPDATE round SET state = 'broadcast', final_mtp = NULL, updated_at = now()
+			 WHERE round_id = ANY($1::bigint[]) AND state = 'final'
+			 RETURNING round_id",
+			&[&locked_rounds],
+		).await?.iter().map(|r| r.get(0)).collect();
+		if transitioned.is_empty() {
+			t.commit().await?;
+			return Ok(vec![]);
+		}
+		transitioned.sort_unstable();
+		let locked_leaves = t.query(
+			"SELECT l.leaf_id FROM leaf l
+			 JOIN batch_leaf bl ON bl.leaf_id = l.leaf_id
+			 WHERE l.state = 'live' AND bl.round_id = ANY($1::bigint[])
+			 ORDER BY l.leaf_id FOR NO KEY UPDATE OF l",
+			&[&transitioned],
+		).await?;
+		let mut uncredited_by_round: std::collections::HashMap<i64, u64> = std::collections::HashMap::new();
+		if !locked_leaves.is_empty() {
+			let mut leaf_ids = Vec::with_capacity(locked_leaves.len());
+			for r in locked_leaves {
+				leaf_ids.push(array32(r.get(0), "leaf.leaf_id")?);
+			}
+			let leaf_slices: Vec<&[u8]> = leaf_ids.iter().map(|id| &id[..]).collect();
+			let uncredited_rows = t.query(
+				"WITH uncredited AS (
+					UPDATE leaf l SET state = 'pending', updated_at = now()
+					FROM batch_leaf bl
+					WHERE l.leaf_id = ANY($1::bytea[])
+						AND bl.leaf_id = l.leaf_id
+						AND bl.round_id = ANY($2::bigint[])
+						AND l.state = 'live'
+					RETURNING bl.round_id
+				)
+				SELECT round_id, count(*)::BIGINT FROM uncredited GROUP BY round_id",
+				&[&leaf_slices, &transitioned],
+			).await?;
+			for r in uncredited_rows {
+				uncredited_by_round.insert(r.get(0), r.get::<_, i64>(1).max(0) as u64);
+			}
+		}
+		t.commit().await?;
+		Ok(transitioned.into_iter().map(|rid| (rid, uncredited_by_round.get(&rid).copied().unwrap_or(0))).collect())
 	}
 
 	/// Drops the round `round_id`, built and never broadcast, whole or not
@@ -1336,6 +1520,9 @@ impl Store {
 	pub async fn release_participation(&self, id: &[u8; 32], attempt: u32, round_id: i64) -> Result<bool, StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
+		// Lock round FOR SHARE before locking participation/leaf so concurrent
+		// finalize/unfinalize transitions serialize cleanly with credit().
+		t.query_opt("SELECT 1 FROM round WHERE round_id = $1 FOR SHARE", &[&round_id]).await?;
 		match lock_in_round(&t, id, attempt, round_id).await {
 			Ok(ParticipationState::Issued) => {},
 			Ok(_) | Err(StoreError::NotInRound(_)) => return Ok(false),

@@ -185,6 +185,34 @@ impl Store {
 		r.map(|r| Ok((array32(r.get(0), "round txid")?, r.get(1)))).transpose()
 	}
 
+	/// Batched equivalent of [`Self::forfeit_round`] for many watcher
+	/// transactions at once, keyed by forfeit txid.
+	pub async fn forfeit_rounds_batch(&self, txids: &[[u8; 32]])
+		-> Result<std::collections::HashMap<[u8; 32], ([u8; 32], bool)>, StoreError>
+	{
+		if txids.is_empty() {
+			return Ok(std::collections::HashMap::new());
+		}
+		let mut unique: Vec<&[u8]> = Vec::with_capacity(txids.len());
+		let mut seen: std::collections::HashSet<&[u8; 32]> = std::collections::HashSet::with_capacity(txids.len());
+		for t in txids {
+			if seen.insert(t) {
+				unique.push(&t[..]);
+			}
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT w.txid, r.txid, r.state = 'lost' FROM watcher_tx w JOIN round r ON r.round_id = w.round_id
+			 WHERE w.txid = ANY($1::bytea[]) AND w.kind = 'forfeit'",
+			&[&unique],
+		).await?;
+		let mut out = std::collections::HashMap::with_capacity(rows.len());
+		for r in rows {
+			out.insert(array32(r.get(0), "forfeit txid")?, (array32(r.get(1), "round txid")?, r.get(2)));
+		}
+		Ok(out)
+	}
+
 	/// The forfeits in the watcher's log naming the round `round_id`, lost
 	/// or not: `(txid, the coin's leaf id)`.
 	pub async fn forfeits_naming(&self, round_id: i64) -> Result<Vec<([u8; 32], [u8; 32])>, StoreError> {
