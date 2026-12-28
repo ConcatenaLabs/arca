@@ -518,7 +518,7 @@ struct CollectionPrefetch<'a> {
 	queried_leaves: &'a HashSet<[u8; 32]>,
 	leaves: &'a HashMap<[u8; 32], crate::store::LeafRow>,
 	queried_spent: &'a HashSet<[u8; 32]>,
-	forfeit_states: &'a HashMap<[u8; 32], RoundState>,
+	forfeit_states: &'a HashMap<[u8; 32], (RoundState, bool)>,
 	queried_scripts: &'a HashSet<Vec<u8>>,
 	script_sightings: &'a HashMap<Vec<u8>, bool>,
 }
@@ -543,7 +543,7 @@ struct ExpiryPrefetch {
 	unroll_queried_transfers: HashSet<[u8; 32]>,
 	unroll_transfer_outputs: HashMap<[u8; 32], Vec<[u8; 32]>>,
 	unroll_queried_live: HashSet<[u8; 32]>,
-	unroll_live_forfeits: HashMap<[u8; 32], RoundState>,
+	unroll_live_forfeits: HashMap<[u8; 32], (RoundState, bool)>,
 	unroll_queried_scripts: HashSet<Vec<u8>>,
 	unroll_script_sightings: HashMap<Vec<u8>, bool>,
 	released_queried_trees: HashSet<(i64, u32)>,
@@ -2244,6 +2244,117 @@ impl Watcher {
 		Ok(None)
 	}
 
+	/// Whether the watcher has already published a claim tx for any forfeit of
+	/// participation `p` in `round_id`, meaning its preimage is already out.
+	async fn participation_claimed(&self, p: &crate::store::ParticipationRow, round_id: i64) -> Result<bool, WatcherError> {
+		let Some(round) = self.store.round(round_id).await? else { return Ok(false) };
+		let m = connector_asset(txid_of(&round.txid), round.connector_vout);
+		let claims = self.store.watcher_txs("claim", &m.into_inner().to_byte_array()).await?;
+		if claims.is_empty() {
+			return Ok(false);
+		}
+		let mut forfeits: HashSet<Txid> = HashSet::new();
+		for i in &p.inputs {
+			for w in self.store.watcher_txs("forfeit", &i.leaf_id).await? {
+				forfeits.insert(txid_of(&w.txid));
+			}
+		}
+		for c in claims {
+			let tx: Transaction = deserialize(&c.tx).map_err(build("a claim transaction"))?;
+			if tx.input.iter().any(|i| forfeits.contains(&i.previous_output.txid)) {
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
+	/// Whether the watcher may publish or claim forfeit `f` now.
+	///
+	/// If the participation is already `Released` or a claim transaction for
+	/// it has already been published (preimage already out), recovery is
+	/// unconditional. For an unreleased `Issued` participation, every input
+	/// coin must pass the supervision freeze / lifting-hold gate, and in a
+	/// multi-input participation no sibling coin may have been spent on-chain
+	/// by anything other than a non-lost watcher forfeit of that sibling
+	/// (missing sibling metadata fails closed). Terminal states (`Void`,
+	/// `Expired`) are rejected when no claim has been published.
+	async fn forfeit_allowed(&self, f: &ForfeitRow) -> Result<bool, WatcherError> {
+		let Some(p) = self.store.participation(&f.participation_id).await? else {
+			return Ok(false);
+		};
+		if p.round_id != Some(f.round_id) || p.attempt != f.attempt {
+			return Ok(false);
+		}
+		if p.state == ParticipationState::Released || self.participation_claimed(&p, f.round_id).await? {
+			return Ok(true);
+		}
+		if p.state != ParticipationState::Issued {
+			return Ok(false);
+		}
+		if !p.inputs.iter().any(|i| i.leaf_id == f.forfeit.leaf_id) {
+			return Ok(false);
+		}
+		let given: Vec<LeafId> = p.inputs.iter().map(|i| LeafId(i.leaf_id)).collect();
+		match crate::supervision::gate(&self.store, &self.finality, &self.params, &given).await {
+			Ok(()) => {},
+			Err(crate::supervision::SupervisionError::Store(e)) => return Err(e.into()),
+			Err(e) => {
+				log::info!("watcher: deferring forfeit of unreleased participation {} (round {}): {}",
+					hex(&f.participation_id), f.round_id, e);
+				return Ok(false);
+			},
+		}
+		// For a multi-input unreleased participation, refuse to reveal the
+		// preimage if any sibling input was already spent on-chain by anything
+		// other than a non-lost watcher forfeit of that sibling.
+		if p.inputs.len() > 1 {
+			for sib in &p.inputs {
+				if sib.leaf_id == f.forfeit.leaf_id || sib.returned {
+					continue;
+				}
+				let Some(row) = self.store.leaf(&sib.leaf_id).await? else {
+					log::warn!("watcher: deferring forfeit of unreleased multi-input participation {} (round {}): \
+						sibling coin {} missing from store", hex(&f.participation_id), f.round_id, hex(&sib.leaf_id));
+					return Ok(false);
+				};
+				let live_forfeits: HashSet<[u8; 32]> = self.store.watcher_txs("forfeit", &sib.leaf_id).await?
+					.into_iter()
+					.filter(|w| w.state != crate::store::NurseryState::Lost)
+					.map(|w| w.txid)
+					.collect();
+				for (txid, vout, seen_in) in self.store.sightings_with_source(&row.script_pubkey).await? {
+					if seen_in == "mempool" {
+						let t = txid_of(&txid);
+						if self.finality.call(move |c| c.transaction(&t)).await.map_err(|e| WatcherError::Chain(e.to_string()))?.is_none() {
+							continue;
+						}
+					}
+					let op = OutPoint::new(txid_of(&txid), vout);
+					if self.unspent(op).await?.is_none() {
+						// Confirm the spend is a non-lost watcher forfeit of this
+						// sibling AND its held forfeit output (vout 0) is still
+						// unspent (not refunded back to the owner after
+						// `refund_delay_units`). Already-claimed participations
+						// returned `Ok(true)` above via `participation_claimed`.
+						let forfeit_txid = self.store.outpoint_spender(&txid, vout).await?
+							.filter(|spender| live_forfeits.contains(spender));
+						let forfeit_still_held = match forfeit_txid {
+							Some(ftx) => self.unspent(OutPoint::new(txid_of(&ftx), 0)).await?.is_some(),
+							None => false,
+						};
+						if !forfeit_still_held {
+							log::warn!("watcher: deferring forfeit of unreleased multi-input participation {} (round {}): \
+								sibling coin {} was spent on-chain at {} and is not held in an unspent watcher forfeit",
+								hex(&f.participation_id), f.round_id, hex(&sib.leaf_id), op);
+							return Ok(false);
+						}
+					}
+				}
+			}
+		}
+		Ok(true)
+	}
+
 	/// The forfeit `f` of `coin`, rebuilt from what the server chose.
 	fn forfeit(&self, coin: &ValidCoin, f: &ForfeitRow) -> Result<(Forfeit, Pair), WatcherError> {
 		let refund = RelativeTime::from_units(f.forfeit.refund_delay_units).map_err(build("the refund delay"))?;
@@ -2270,6 +2381,9 @@ impl Watcher {
 		}
 		let coin = self.coin(leaf_id).await?;
 		if let Some(f) = self.live_forfeit(leaf_id).await? {
+			if !self.forfeit_allowed(&f).await? {
+				return Ok(());
+			}
 			let (forfeit, pair) = self.forfeit(&coin, &f)?;
 			// A channel coin answered at whatever state output it reached: its
 			// forfeit's pair spends any of them by the same collaborative leaf.
@@ -3268,6 +3382,9 @@ impl Watcher {
 			Some(f) => f,
 			None => return Ok(None),
 		};
+		if !self.forfeit_allowed(&f).await? {
+			return Ok(None);
+		}
 		let coin = self.coin(leaf_id).await?;
 		let (forfeit, _) = self.forfeit(&coin, &f)?;
 		let held = forfeit.output();
@@ -3760,7 +3877,7 @@ impl Watcher {
 		let mut unroll_queried_transfers: HashSet<[u8; 32]> = HashSet::new();
 		let mut unroll_transfer_outputs: HashMap<[u8; 32], Vec<[u8; 32]>> = HashMap::new();
 		let mut unroll_queried_live: HashSet<[u8; 32]> = HashSet::new();
-		let mut unroll_live_forfeits: HashMap<[u8; 32], RoundState> = HashMap::new();
+		let mut unroll_live_forfeits: HashMap<[u8; 32], (RoundState, bool)> = HashMap::new();
 		let mut unroll_queried_scripts: HashSet<Vec<u8>> = HashSet::new();
 		let mut unroll_script_sightings: HashMap<Vec<u8>, bool> = HashMap::new();
 		let released_keys: Vec<(i64, u32)> = released_batches.iter().map(|(r, b, _)| (r.round_id, b.vout)).collect();
@@ -4475,8 +4592,8 @@ impl Watcher {
 			}
 			let has_forfeit = if let Some(p) = active_prefetch.filter(|p| p.unroll_queried_live.contains(&leaf)) {
 				match p.unroll_live_forfeits.get(&leaf) {
-					// Only a Final forfeit round cannot become Lost without a disconnect.
-					Some(RoundState::Final) => true,
+					// Only a Final + released forfeit cannot become Lost or Void without a disconnect.
+					Some((RoundState::Final, true)) => true,
 					Some(_) => self.live_forfeit(&leaf).await?.is_some(),
 					None => {
 						used_prefetch = true;
@@ -5613,9 +5730,10 @@ impl Watcher {
 						self.live_forfeit_round_state(&leaf).await?
 					};
 					match (early, forfeit_state) {
-						(true, Some(RoundState::Final)) => true,
+						(true, Some((RoundState::Final, true))) => true,
 						(true, Some(_)) => continue,
-						(false, Some(_)) => true,
+						(false, Some((_, true))) => true,
+						(false, Some((_, false))) => continue,
 						(_, None) => {
 							let outs = self.store.transfer_outputs_of(&leaf).await?;
 							if early && !(self.all_given_up(&outs).await?
@@ -5659,9 +5777,10 @@ impl Watcher {
 					LeafState::Live if early => continue,
 					LeafState::Live => false,
 					LeafState::Spent => match (early, self.live_forfeit_round_state(&leaf).await?) {
-						(true, Some(RoundState::Final)) => true,
+						(true, Some((RoundState::Final, true))) => true,
 						(true, Some(_)) => continue,
-						(false, Some(_)) => true,
+						(false, Some((_, true))) => true,
+						(false, Some((_, false))) => continue,
 						(_, None) => {
 							let outs = self.store.transfer_outputs_of(&leaf).await?;
 							if early && !(self.all_given_up(&outs).await?
@@ -5728,19 +5847,20 @@ impl Watcher {
 			return Ok(false);
 		}
 		let states = self.store.live_forfeit_round_states(ids).await?;
-		Ok(ids.iter().all(|id| states.get(id) == Some(&RoundState::Final)))
+		Ok(ids.iter().all(|id| states.get(id) == Some(&(RoundState::Final, true))))
 	}
 
-	/// The state of the round of `leaf`'s latest live forfeit, if any.
-	async fn live_forfeit_round_state(&self, leaf: &[u8; 32]) -> Result<Option<RoundState>, WatcherError> {
+	/// The `(round_state, released)` of `leaf`'s latest live forfeit, if any.
+	async fn live_forfeit_round_state(&self, leaf: &[u8; 32]) -> Result<Option<(RoundState, bool)>, WatcherError> {
 		Ok(self.store.live_forfeit_round_states(&[*leaf]).await?.get(leaf).copied())
 	}
 
 	/// Whether the coin `leaf` was given up in a round that is final, its
-	/// forfeit stored: an early collection brings nothing down for a forfeit
-	/// whose round could still be lost.
+	/// forfeit stored and its participation released: an early collection
+	/// brings nothing down for a forfeit whose round could still be lost or
+	/// whose participation has not yet released its preimage.
 	async fn given_up_final(&self, leaf: &[u8; 32]) -> Result<bool, WatcherError> {
-		Ok(self.live_forfeit_round_state(leaf).await? == Some(RoundState::Final))
+		Ok(self.live_forfeit_round_state(leaf).await? == Some((RoundState::Final, true)))
 	}
 
 	/// Whether the outcome of the `htlc-1` coin `leaf` under `terms` is the

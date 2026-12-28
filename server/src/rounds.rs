@@ -4807,8 +4807,96 @@ impl Rounds {
 	/// ([`Store::strike_coins`]): it then waits, and runs only alone. A
 	/// round that goes out clears the strikes of every coin given up in it.
 	async fn forfeits_ready(&self, r: &RoundRow) -> Result<bool, RoundError> {
-		let mut missing = vec![];
 		let ids = self.store.round_participations(r.round_id).await?;
+		// Check supervision freezes and finality-gated lifting holds before
+		// waiting on missing forfeits or broadcasting: a participant frozen
+		// after the held round was built cannot submit forfeits and must be
+		// voided promptly without stalling or striking co-participants.
+		let mut frozen_voids: Vec<([u8; 32], String)> = vec![];
+		let mut chain_wait = false;
+		for id in &ids {
+			let Some(p) = self.store.participation(id).await? else {
+				log::error!("round {} ({}) waits before broadcast: participation {} missing",
+					r.round_id, Txid::from_byte_array(r.txid), crate::signer::hex(id));
+				chain_wait = true;
+				continue;
+			};
+			let given: Vec<LeafId> = p.inputs.iter().map(|i| LeafId(i.leaf_id)).collect();
+			match crate::supervision::gate(&self.store, &self.finality, &self.params, &given).await {
+				Ok(()) => {},
+				Err(e @ (crate::supervision::SupervisionError::Frozen { .. }
+					| crate::supervision::SupervisionError::FrozenProgram { .. }
+					| crate::supervision::SupervisionError::NotLanding { .. })) =>
+				{
+					frozen_voids.push((*id, e.to_string()));
+					continue;
+				},
+				Err(crate::supervision::SupervisionError::Store(e)) => return Err(e.into()),
+				Err(e) => {
+					log::warn!("round {} ({}) waits before broadcast: freeze check for participation {} failed: {}",
+						r.round_id, Txid::from_byte_array(r.txid), crate::signer::hex(id), e);
+					chain_wait = true;
+					continue;
+				},
+			}
+			if p.inputs.is_empty() {
+				if let Some(owed) = self.store.owed_repaid_by(id).await? {
+					match crate::supervision::gate(&self.store, &self.finality, &self.params, &[LeafId(owed.leaf_id)]).await {
+						Ok(()) => {},
+						Err(e @ (crate::supervision::SupervisionError::Frozen { .. }
+							| crate::supervision::SupervisionError::FrozenProgram { .. }
+							| crate::supervision::SupervisionError::NotLanding { .. })) =>
+						{
+							frozen_voids.push((*id, e.to_string()));
+							continue;
+						},
+						Err(crate::supervision::SupervisionError::Store(e)) => return Err(e.into()),
+						Err(e) => {
+							log::warn!("round {} ({}) waits before broadcast: freeze check for owed participation {} failed: {}",
+								r.round_id, Txid::from_byte_array(r.txid), crate::signer::hex(id), e);
+							chain_wait = true;
+							continue;
+						},
+					}
+				}
+				for o in &p.outputs {
+					let asset = AssetId::from_byte_array(o.asset);
+					if let WantedKind::Leaf { landing: Some(l), .. } = &o.kind {
+						match crate::supervision::check_program(&self.store, &self.finality, &self.params, asset, &l.program).await {
+							Ok(()) => {},
+							Err(e @ (crate::supervision::SupervisionError::Frozen { .. }
+								| crate::supervision::SupervisionError::FrozenProgram { .. }
+								| crate::supervision::SupervisionError::NotLanding { .. })) =>
+							{
+								frozen_voids.push((*id, e.to_string()));
+								break;
+							},
+							Err(crate::supervision::SupervisionError::Store(e)) => return Err(e.into()),
+							Err(e) => {
+								log::warn!("round {} ({}) waits before broadcast: landing freeze check for participation {} failed: {}",
+									r.round_id, Txid::from_byte_array(r.txid), crate::signer::hex(id), e);
+								chain_wait = true;
+								break;
+							},
+						}
+					}
+				}
+			}
+		}
+		if !frozen_voids.is_empty() {
+			if self.node_holds(r).await? {
+				self.store.set_round_state(r.round_id, RoundState::Built, RoundState::Broadcast).await?;
+				log::warn!("round {} ({}) is already held by the node: recorded as broadcast despite frozen participation(s)",
+					r.round_id, Txid::from_byte_array(r.txid));
+				return Ok(false);
+			}
+			self.drop_held_round(r, &frozen_voids).await?;
+			return Ok(false);
+		}
+		if chain_wait {
+			return Ok(false);
+		}
+		let mut missing = vec![];
 		for id in &ids {
 			let (n, whole, unsigned) = self.store.forfeit_count(id, r.round_id).await?;
 			if whole + unsigned < n {
@@ -5143,6 +5231,31 @@ impl Rounds {
 			let why = if self.claimed(&p, round_id).await? {
 				"the watcher claimed one of its forfeits, which put its preimage out".to_string()
 			} else if whole == n {
+				// Before voluntarily releasing the preimage of a held round,
+				// re-check supervision freezes and finality-gated lifting
+				// holds on every input coin so a freeze or pause between
+				// forfeit signing and round finality cannot be bypassed.
+				let given: Vec<LeafId> = p.inputs.iter().map(|i| LeafId(i.leaf_id)).collect();
+				match crate::supervision::gate(&self.store, &self.finality, &self.params, &given).await {
+					Ok(()) => {},
+					Err(e @ (crate::supervision::SupervisionError::Frozen { .. }
+						| crate::supervision::SupervisionError::FrozenProgram { .. }
+						| crate::supervision::SupervisionError::NotLanding { .. })) =>
+					{
+						let msg = e.to_string();
+						if said_anew(&id, "frozen", &msg) {
+							log::info!("participation {}: every forfeit of it is whole, but its release waits on a supervision freeze: {}",
+								crate::signer::hex(&id), msg);
+						}
+						continue;
+					},
+					Err(crate::supervision::SupervisionError::Store(e)) => return Err(e.into()),
+					Err(e) => {
+						log::warn!("participation {}: release waits: the freeze of its coins could not be read: {}",
+							crate::signer::hex(&id), e);
+						continue;
+					},
+				}
 				match self.coin_on_chain(&p).await? {
 					None => "every forfeit of it is whole and every coin it gave up off the chain, so the operator can put its \
 						preimage out at will".to_string(),
@@ -5256,16 +5369,49 @@ impl Rounds {
 			}
 			// Some forfeits whole and the rest recorded without the operator's
 			// half: the signer may still sign the rest (`fill_unsigned`), and
-			// the whole ones can reveal the preimage, so it waits.
-			if let Some(round_id) = self.store.participation(&id).await?.and_then(|p| p.round_id) {
-				let (_, whole, unsigned) = self.store.forfeit_count(&id, round_id).await?;
-				if whole > 0 && unsigned > 0 {
-					log::warn!("participation {} is past its forfeit deadline with {} forfeit(s) whole and {} waiting for the operator's \
-						half: it waits for the signer, and gives back no coin", crate::signer::hex(&id), whole, unsigned);
-					continue;
+			// the whole ones can reveal the preimage, so it waits. Likewise,
+			// when every forfeit is whole but `release_held` is deferring
+			// release for an active supervision freeze/hold, wait for the
+			// freeze to lift rather than expiring with live signed forfeits.
+			let mut expected_whole: Option<i64> = None;
+			if let Some(p) = self.store.participation(&id).await? {
+				if let Some(round_id) = p.round_id {
+					let (n, whole, unsigned) = self.store.forfeit_count(&id, round_id).await?;
+					expected_whole = Some(whole as i64);
+					if whole > 0 && unsigned > 0 {
+						log::warn!("participation {} is past its forfeit deadline with {} forfeit(s) whole and {} waiting for the operator's \
+							half: it waits for the signer, and gives back no coin", crate::signer::hex(&id), whole, unsigned);
+						continue;
+					}
+					if whole > 0 && whole == n && !p.inputs.is_empty() {
+						let given: Vec<LeafId> = p.inputs.iter().map(|i| LeafId(i.leaf_id)).collect();
+						match crate::supervision::gate(&self.store, &self.finality, &self.params, &given).await {
+							Ok(()) => {
+								// If the freeze just lifted between `release_held` and `expire`
+								// and every coin is still off-chain, leave the participation
+								// for `release_held` instead of expiring it.
+								if self.coin_on_chain(&p).await?.is_none() {
+									continue;
+								}
+							},
+							Err(crate::supervision::SupervisionError::Store(e)) => return Err(e.into()),
+							Err(e) => {
+								let msg = e.to_string();
+								if said_anew(&id, "expire_frozen", &msg) {
+									log::info!("participation {} is past its forfeit deadline with all {} forfeit(s) whole, waiting on a \
+										supervision freeze: {}", crate::signer::hex(&id), whole, msg);
+								}
+								continue;
+							},
+						}
+					}
 				}
 			}
-			if self.store.expire_participation(&id, cutoff).await? {
+			let did_expire = match expected_whole {
+				Some(w) => self.store.expire_participation_if_whole(&id, cutoff, w).await?,
+				None => self.store.expire_participation(&id, cutoff).await?,
+			};
+			if did_expire {
 				if let Some(p) = self.store.participation(&id).await? {
 					if !p.inputs.is_empty() {
 						let window = self.params.fill_forfeit_window_seconds;
