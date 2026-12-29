@@ -169,8 +169,22 @@ impl Store {
 		rows.iter().map(order_row).collect()
 	}
 
+	/// `(order_id, current_leaf)` for every resting order whose current leaf is
+	/// live, ordered by `order_id`, without fetching serialized coin records.
+	pub async fn live_resting_order_leaves(&self) -> Result<Vec<([u8; 32], [u8; 32])>, StoreError> {
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT r.order_id, r.current_leaf
+			 FROM leaf l JOIN resting_order r ON r.current_leaf = l.leaf_id
+			 WHERE l.state = 'live'::leaf_state
+			 ORDER BY r.order_id",
+			&[],
+		).await?;
+		rows.iter().map(|r| Ok((array32(r.get(0), "order id")?, array32(r.get(1), "current leaf")?))).collect()
+	}
+
 	/// Every live resting order paired with its current live leaf's serialized
-	/// coin record so the watcher can filter by exit deadline in one query.
+	/// coin record so callers can inspect the coin record in one query.
 	pub async fn live_resting_orders_with_records(&self) -> Result<Vec<(RestingOrderRow, Vec<u8>)>, StoreError> {
 		let conn = self.conn().await?;
 		let r_cols: Vec<String> = ORDER_COLUMNS.split(", ").map(|c| format!("r.{}", c)).collect();

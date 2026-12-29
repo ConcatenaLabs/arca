@@ -430,6 +430,10 @@ pub struct Watcher {
 	/// Immutable mapping `(channel leaf_id, sighted script_pubkey) -> state.number`
 	/// for already-parsed channel states (bounded in memory).
 	channel_state_numbers: std::sync::Mutex<BoundedCache<([u8; 32], Vec<u8>), u64>>,
+	/// Immutable mapping `current_leaf -> first_expiry(record)` for live resting
+	/// order coins whose non-empty `CoinRecord` was already parsed (bounded in
+	/// memory).
+	order_expiries: std::sync::Mutex<BoundedCache<[u8; 32], Option<u32>>>,
 	/// The wallet's script everything the watcher takes for the operator
 	/// is paid to, handed out once: a step the node refuses, and takes again
 	/// on a later pass, hands out no new script each time.
@@ -522,6 +526,18 @@ const ACCUMULATOR_CACHE_CAP: usize = 256;
 
 /// Upper bound on cached `(channel leaf_id, script_pubkey) -> state.number` mappings.
 const CHANNEL_STATE_CACHE_CAP: usize = 1024;
+
+/// Upper bound on cached `current_leaf -> first_expiry(record)` mappings for
+/// live resting orders.
+const ORDER_EXPIRY_CACHE_CAP: usize = 4_096;
+
+/// Whether a resting order whose current coin's earliest batch expiry is
+/// `expiry` has reached its landing deadline (`EXIT_DEADLINE` before `expiry`)
+/// at median time `now`. Coins with no batch expiry (`None`) never reach a
+/// landing deadline.
+fn order_due_to_land(now: u32, expiry: Option<u32>) -> bool {
+	expiry.is_some_and(|e| now >= e.saturating_sub(WalletPolicy::EXIT_DEADLINE))
+}
 
 /// Bounded FIFO cache for immutable watcher derivations keyed by `K`.
 struct BoundedCache<K, V> {
@@ -1206,6 +1222,7 @@ impl Watcher {
 			trees: Mutex::new(BoundedCache::new(TREE_CACHE_CAP)),
 			accumulators: Mutex::new(BoundedCache::new(ACCUMULATOR_CACHE_CAP)),
 			channel_state_numbers: std::sync::Mutex::new(BoundedCache::new(CHANNEL_STATE_CACHE_CAP)),
+			order_expiries: std::sync::Mutex::new(BoundedCache::new(ORDER_EXPIRY_CACHE_CAP)),
 			pay_to: Mutex::new(None),
 			status: std::sync::Mutex::new(FeeStatus {
 				last_pass_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()),
@@ -4061,33 +4078,79 @@ impl Watcher {
 	/// Lands every resting order whose maker is not back by its coin's exit
 	/// deadline: see the [module documentation](self).
 	async fn land_orders(&self, now: MedianTime) -> Result<(), WatcherError> {
-		for (order, record_bytes) in self.store.live_resting_orders_with_records().await? {
-			if let Ok(record) = CoinRecord::from_bytes(&record_bytes) {
-				let Some(expiry) = crate::cosign::first_expiry(&record) else { continue };
-				if now.to_consensus_u32() < expiry.saturating_sub(WalletPolicy::EXIT_DEADLINE) {
+		let orders = self.store.live_resting_order_leaves().await?;
+		if orders.is_empty() {
+			return Ok(());
+		}
+		let mut resolved: HashMap<[u8; 32], Option<u32>> = HashMap::new();
+		let mut missing: Vec<[u8; 32]> = Vec::new();
+		let mut seen_missing: HashSet<[u8; 32]> = HashSet::new();
+		{
+			let cache = self.order_expiries.lock().unwrap_or_else(|e| e.into_inner());
+			for &(_, leaf_id) in &orders {
+				if let Some(&expiry) = cache.get(&leaf_id) {
+					resolved.insert(leaf_id, expiry);
+				} else if seen_missing.insert(leaf_id) {
+					missing.push(leaf_id);
+				}
+			}
+		}
+		if !missing.is_empty() {
+			let mut newly_cached: Vec<([u8; 32], Option<u32>)> = Vec::new();
+			for chunk in missing.chunks(256) {
+				let leaves = match self.store.leaves_by_ids(chunk).await {
+					Ok(leaves) => leaves,
+					Err(e) => {
+						// Leave this chunk unresolved so each order falls
+						// through to `land_order` where `Self::item` isolates
+						// any single corrupt row or transient failure.
+						log::warn!("watcher: order expiry prefetch failed ({}); falling back to per-order checks", e);
+						continue;
+					},
+				};
+				for (leaf_id, row) in leaves {
+					if row.state == LeafState::Live && !row.record.is_empty() {
+						if let Ok(record) = CoinRecord::from_bytes(&row.record) {
+							let expiry = crate::cosign::first_expiry(&record);
+							resolved.insert(leaf_id, expiry);
+							newly_cached.push((leaf_id, expiry));
+						}
+					}
+				}
+			}
+			if !newly_cached.is_empty() {
+				let mut cache = self.order_expiries.lock().unwrap_or_else(|e| e.into_inner());
+				for (leaf_id, expiry) in newly_cached {
+					cache.insert(leaf_id, expiry);
+				}
+			}
+		}
+		let now_u32 = now.to_consensus_u32();
+		for (order_id, current_leaf) in orders {
+			if let Some(&expiry) = resolved.get(&current_leaf) {
+				if !order_due_to_land(now_u32, expiry) {
 					continue;
 				}
 			}
-			let r = self.land_order(&order, now).await;
-			Self::item(&format!("the landing of resting order {}", hex(&order.order_id)), r)?;
+			let r = self.land_order(&order_id, &current_leaf, now).await;
+			Self::item(&format!("the landing of resting order {}", hex(&order_id)), r)?;
 		}
 		Ok(())
 	}
 
-	/// One step of [`Watcher::land_orders`] for `order`: the coin it rests at
-	/// brought a step nearer the chain, or, on the chain and its exit delay
-	/// waited, landed.
-	async fn land_order(&self, order: &crate::store::RestingOrderRow, now: MedianTime) -> Result<(), WatcherError> {
-		let Some(row) = self.store.leaf(&order.current_leaf).await? else { return Ok(()) };
+	/// One step of [`Watcher::land_orders`] for the resting order `order_id`
+	/// resting at `current_leaf`: the coin it rests at brought a step nearer
+	/// the chain, or, on the chain and its exit delay waited, landed.
+	async fn land_order(&self, order_id: &[u8; 32], current_leaf: &[u8; 32], now: MedianTime) -> Result<(), WatcherError> {
+		let Some(row) = self.store.leaf(current_leaf).await? else { return Ok(()) };
 		if row.state != LeafState::Live {
 			return Ok(());
 		}
 		let record = CoinRecord::from_bytes(&row.record).map_err(build("the coin record"))?;
-		let Some(expiry) = crate::cosign::first_expiry(&record) else { return Ok(()) };
-		if now.to_consensus_u32() < expiry.saturating_sub(WalletPolicy::EXIT_DEADLINE) {
+		if !order_due_to_land(now.to_consensus_u32(), crate::cosign::first_expiry(&record)) {
 			return Ok(());
 		}
-		let coin = self.coin(&order.current_leaf).await?;
+		let coin = self.coin(current_leaf).await?;
 		let policy = coin.leaf.order_policy().ok_or_else(|| WatcherError::Build(format!("coin {} is not an order's", coin.id)))?;
 		// A spend of the coin co-signed (a fill, a cancel, a forfeit) is its
 		// own way on, answered as a stale exit should the coin come on.
@@ -4101,7 +4164,7 @@ impl Watcher {
 				return Ok(());
 			}
 			log::info!("resting order {}: its coin {} is live at its exit deadline, its maker away: brought on the chain to land",
-				hex(&order.order_id), coin.id);
+				hex(order_id), coin.id);
 			return self.bring_on_chain(&coin, now).await;
 		};
 		if self.spending(&at).await? || !self.confirmed(at).await? || !self.waited(at.txid, policy.exit_delay).await? {
@@ -4113,8 +4176,8 @@ impl Watcher {
 			Ok((u, t))
 		}).await?;
 		let wallet = fee_coin.map(|c| (u.tx.input.len() - 1, c)).into_iter().collect();
-		self.publish(Ready { tx: u.tx, wallet, fee }, "landing", order.order_id.to_vec(),
-			format!("resting order {}, its maker away at its exit deadline: its coin {} at {} landed whole as SeqDEX's order", hex(&order.order_id),
+		self.publish(Ready { tx: u.tx, wallet, fee }, "landing", order_id.to_vec(),
+			format!("resting order {}, its maker away at its exit deadline: its coin {} at {} landed whole as SeqDEX's order", hex(order_id),
 				coin.id, at)).await?;
 		Ok(())
 	}
@@ -8306,5 +8369,18 @@ mod tests {
 		// Accumulator batches are never skipped by this fast path.
 		assert!(!super::tree_collection_skippable(BatchKind::Accumulator, true, k, &spent, &reclaimed));
 		assert!(!super::tree_collection_skippable(BatchKind::Accumulator, false, k, &spent, &reclaimed));
+	}
+
+	#[test]
+	fn order_due_to_land_respects_exit_deadline_and_none() {
+		let deadline = super::WalletPolicy::EXIT_DEADLINE;
+		let expiry = deadline + 10_000;
+		assert!(!super::order_due_to_land(expiry, None));
+		assert!(!super::order_due_to_land(0, None));
+		assert!(!super::order_due_to_land(expiry - deadline - 1, Some(expiry)));
+		assert!(super::order_due_to_land(expiry - deadline, Some(expiry)));
+		assert!(super::order_due_to_land(expiry + 1, Some(expiry)));
+		// Saturating subtraction when expiry < EXIT_DEADLINE makes order immediately due.
+		assert!(super::order_due_to_land(0, Some(deadline.saturating_sub(1))));
 	}
 }
