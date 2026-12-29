@@ -3173,26 +3173,34 @@ impl Wallet {
 		// have not expired yet, avoiding O(N) unbatched RPC round-trips.
 		// Stop prefetching on node transport errors so an outage does not
 		// double per-forfeit retry traffic before `recheck_decided` runs.
-		let mut spends: Vec<Txid> = vec![];
-		for f in &decided {
-			let Ok(spend) = Txid::from_str(&f.note) else { continue };
-			match self.new_leaves_expired(&f.participation) {
-				Ok(false) => spends.push(spend),
-				Ok(true) => {},
-				Err(Error::Node(_)) => break,
-				Err(_) => {},
+		let mut transport_err = false;
+		for decided_chunk in decided.chunks(super::chain::FINALITY_PREFETCH_CHUNK) {
+			if !transport_err {
+				let mut spends: Vec<Txid> = vec![];
+				for f in decided_chunk {
+					let Ok(spend) = Txid::from_str(&f.note) else { continue };
+					match self.new_leaves_expired(&f.participation) {
+						Ok(false) => spends.push(spend),
+						Ok(true) => {},
+						Err(Error::Node(_)) => {
+							transport_err = true;
+							break;
+						},
+						Err(_) => {},
+					}
+				}
+				spends.sort();
+				spends.dedup();
+				if !spends.is_empty() {
+					self.chain.read_ahead_finality(&spends);
+				}
 			}
-		}
-		spends.sort();
-		spends.dedup();
-		if !spends.is_empty() {
-			self.chain.read_ahead_finality(&spends);
-		}
-		for f in &decided {
-			match self.recheck_decided(f) {
-				Ok(Some(v)) => out.push(v),
-				Ok(None) => {},
-				Err(e) => out.push(json!({"leaf_id": f.leaf_id, "round": f.round, "error": e.to_string()})),
+			for f in decided_chunk {
+				match self.recheck_decided(f) {
+					Ok(Some(v)) => out.push(v),
+					Ok(None) => {},
+					Err(e) => out.push(json!({"leaf_id": f.leaf_id, "round": f.round, "error": e.to_string()})),
+				}
 			}
 		}
 		let mut followed = vec![];
@@ -3205,16 +3213,13 @@ impl Wallet {
 		let mut scripts = vec![];
 		let mut followed_rounds = vec![];
 		for f in &followed {
-			if let Ok(rtx) = Txid::from_str(&f.round) {
-				followed_rounds.push(rtx);
-			}
+			let mut rounds: Vec<Txid> = Txid::from_str(&f.round).into_iter().collect();
 			if let Ok(Some(p)) = self.store.participation(&f.participation) {
 				if p.4 == "released" {
-					if let Some(rtx) = p.6.as_deref().and_then(|r| Txid::from_str(r).ok()) {
-						followed_rounds.push(rtx);
-					}
+					rounds.extend(p.6.as_deref().and_then(|r| Txid::from_str(r).ok()));
 				}
 			}
+			followed_rounds.push(rounds);
 			if let Some(row) = self.store.coin(&f.leaf_id)? {
 				if let Ok(forfeit) = self.forfeit_of(&row, f) {
 					scripts.push(forfeit.output().txout().script_pubkey);
@@ -3226,13 +3231,14 @@ impl Wallet {
 		if scripts.len() > 1 {
 			let _ = self.chain.coins_at(&scripts);
 		}
-		followed_rounds.sort();
-		followed_rounds.dedup();
-		if followed_rounds.len() > 1 {
-			self.chain.read_ahead_finality(&followed_rounds);
-		}
-		for f in followed {
-			match self.watch_forfeit(&f) {
+		// Each forfeit's rounds, its own and the one its participation was
+		// released in, read ahead a window at a time.
+		let mut ahead = super::chain::FinalityWindows::new(followed_rounds);
+		for (i, f) in followed.iter().enumerate() {
+			if let Some(rounds) = ahead.at(i).filter(|r| r.len() > 1) {
+				self.chain.read_ahead_finality(&rounds);
+			}
+			match self.watch_forfeit(f) {
 				Ok(Some(v)) => out.push(v),
 				Ok(None) => {},
 				Err(e) => out.push(json!({"leaf_id": f.leaf_id, "round": f.round, "error": e.to_string()})),

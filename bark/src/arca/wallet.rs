@@ -86,6 +86,12 @@ const TIP_FINALITY_MODE: &str = "tip_finality_mode";
 /// last complete re-check (`"<blockhash>:<anchordepth>"`, or empty when none
 /// was recorded).
 const TIP_FINAL_REF: &str = "tip_final_ref";
+/// Verified active-chain tip `"<height>:<blockhash>"` against which all rows in
+/// `round_block` were confirmed active.
+const ROUND_BLOCK_TIP: &str = "round_block_tip";
+/// Verified active-chain tip `"<height>:<blockhash>"` anchoring pre-upgrade
+/// `final_round` rows copied into `anchored_round`.
+const ANCHORED_ROUND_TIP: &str = "anchored_round_tip";
 
 fn parse_final_ref(s: &str) -> Option<(elements::BlockHash, u64)> {
 	let (hash, depth) = s.split_once(':')?;
@@ -99,6 +105,23 @@ fn format_final_ref(r: Option<(elements::BlockHash, u64)>) -> String {
 		Some((hash, depth)) => format!("{}:{}", hash, depth),
 		None => String::new(),
 	}
+}
+
+fn parse_height_hash(s: &str) -> Option<(u64, elements::BlockHash)> {
+	let (h, hash) = s.split_once(':')?;
+	Some((h.parse::<u64>().ok()?, elements::BlockHash::from_str(hash).ok()?))
+}
+
+fn format_height_hash(h: u64, hash: &elements::BlockHash) -> String {
+	format!("{}:{}", h, hash)
+}
+
+/// Tip and finality baseline of the last complete [`Wallet::recheck`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecheckedAt {
+	pub(crate) tip_hash: String,
+	pub(crate) anchors: String,
+	pub(crate) unoperational: Option<super::chain::TipUnoperational>,
 }
 
 /// How many unused on-chain scripts past the last one in use the wallet looks at.
@@ -324,9 +347,11 @@ pub struct Wallet {
 	/// The watchtowers that do not know the many-item calls: asked one item
 	/// a request by this process ([`Wallet::tower_calls`]).
 	pub(crate) towers_one_at_a_time: std::cell::RefCell<BTreeSet<String>>,
-	/// The tip the last complete re-check ran at ([`Wallet::recheck`]): a
-	/// command that starts on the same tip needs none ([`Wallet::tip_rechecked`]).
-	pub(crate) rechecked_at: std::cell::RefCell<Option<String>>,
+	/// The tip and finality baseline the last complete re-check ran at
+	/// ([`Wallet::recheck`]): a command that starts on the same tip and
+	/// finality baseline needs only [`Wallet::recheck_lineages`]
+	/// ([`Wallet::tip_rechecked`]).
+	pub(crate) rechecked_at: std::cell::RefCell<Option<RecheckedAt>>,
 	/// Every coin given up in a participation the operator refused, voided
 	/// or let expire, with the last such participation (`pid state`), as read
 	/// at the store's count of such writes ([`Wallet::refused_refreshes`]).
@@ -3831,6 +3856,7 @@ impl Wallet {
 
 	fn recheck_scope(&mut self, all: bool) -> Result<Value, Error> {
 		let tip = self.chain.tip()?;
+		let drops = self.chain.view_drops();
 		let last_h: Option<u64> = self.store.meta("tip_height")?.and_then(|v| v.parse().ok());
 		let last_hash = self.store.meta("tip_hash")?;
 		let reorg = match (last_h, &last_hash) {
@@ -3839,6 +3865,11 @@ impl Wallet {
 		};
 		let anchors = self.chain.anchor_word()?;
 		let steady = self.chain.finality_steady(&tip.hash)?;
+		let start_unop = if all && matches!(steady, super::chain::FinalitySteady::Unsteady) {
+			self.chain.tip_unoperational(&tip.hash)?
+		} else {
+			None
+		};
 		let (steady_ok, kept_ref) = self.finality_steady_since(steady)?;
 		let kept_ref = if !reorg { kept_ref } else { None };
 		// Capture the next pass's finality baseline before checking any coins
@@ -3896,14 +3927,20 @@ impl Wallet {
 		// wallet keeps (a board has a few; a round's are left to be read as
 		// they are needed).
 		let mut outpoints = vec![];
+		let mut missing_bases: BTreeSet<Txid> = BTreeSet::new();
 		for t in &bases {
-			if let Some(tx) = self.store.tx(&t.to_string())?.and_then(|raw| elements::encode::deserialize::<Transaction>(&raw).ok()) {
-				if tx.output.len() <= 4 {
-					outpoints.extend((0..tx.output.len() as u32).map(|i| OutPoint::new(*t, i)));
-				}
+			match self.store.tx(&t.to_string())?.and_then(|raw| elements::encode::deserialize::<Transaction>(&raw).ok()) {
+				Some(tx) => {
+					if tx.output.len() <= 4 {
+						outpoints.extend((0..tx.output.len() as u32).map(|i| OutPoint::new(*t, i)));
+					}
+				},
+				None => { missing_bases.insert(*t); },
 			}
 		}
-		self.chain.read_ahead_of(&bases, &outpoints);
+		if !outpoints.is_empty() {
+			let _ = self.chain.unspent_many(&outpoints);
+		}
 		let now = MedianTime::from_consensus(tip.median_time).map_err(|e| Error::Node(e.to_string()))?;
 		let mut before: BTreeMap<String, String> = self.store.active_coin_states()?;
 		// A step of an offline-refresh plan the wallet took up whose round can
@@ -3931,12 +3968,17 @@ impl Wallet {
 				checked.extend(self.store.coin(id)?);
 			}
 		}
-		for c in checked {
-			if !matches!(c.state.as_str(), "pending" | "live") && !revived.contains(&c.leaf_id) {
-				continue;
-			}
-			if skip.contains(&c.leaf_id) && !revived.contains(&c.leaf_id) {
-				continue;
+		checked.retain(|c| revived.contains(&c.leaf_id)
+			|| (matches!(c.state.as_str(), "pending" | "live") && !skip.contains(&c.leaf_id)));
+		let mut ahead = super::chain::FinalityWindows::new(checked.iter()
+			.map(|c| c.bases.iter().filter_map(|t| Txid::from_str(t).ok()).collect()).collect());
+		for (i, c) in checked.into_iter().enumerate() {
+			if let Some(window) = ahead.at(i) {
+				let missing: Vec<Txid> = window.iter().filter(|t| missing_bases.contains(*t)).copied().collect();
+				if !missing.is_empty() {
+					self.chain.read_ahead_of(&missing, &[]);
+				}
+				self.chain.read_ahead_finality(&window);
 			}
 			let record = Self::record_of(&c)?;
 			// A claim-1 leaf still held from the deadline on is its payer's
@@ -4068,21 +4110,65 @@ impl Wallet {
 		} else {
 			0
 		};
-		let released: Vec<Txid> = parts.iter().filter_map(|(_, r)| Txid::from_str(r).ok())
-			.collect::<BTreeSet<_>>().into_iter().collect();
-		self.chain.read_ahead_of(&released, &[]);
-		let mut confirmed_final: BTreeSet<String> = BTreeSet::new();
-		for (pid, r) in parts {
-			if self.store.participation_state(&pid)?.as_deref() != Some("released") {
+		let last_tip = last_h.zip(last_hash.as_deref().and_then(|s| elements::BlockHash::from_str(s).ok()));
+		self.reconcile_round_blocks(&tip, last_tip, reorg, &anchors, drops)?;
+		// While the node reports that no explicit-finality block can be final
+		// (an escape stall, say), a round still in the active chain (its block
+		// at or below the common ancestor of this tip and the one it was
+		// verified at) has nothing to be read for: it is not gone, and which
+		// rounds are final is recorded afresh by the complete re-check the end
+		// of that state calls for.
+		let in_chain_unop: BTreeSet<String> = if !grown && start_unop.is_some() {
+			self.store.located_rounds()?
+		} else {
+			BTreeSet::new()
+		};
+		let mut unique_rounds: Vec<(String, Txid)> = Vec::new();
+		let mut seen_rounds: BTreeSet<String> = BTreeSet::new();
+		for (pid, r) in &parts {
+			if seen_rounds.contains(r) {
 				continue;
 			}
-			let Some(raw) = self.store.tx(&r)? else { continue };
-			let round: Transaction = elements::encode::deserialize(&raw).map_err(|e| Error::Store(e.to_string()))?;
-			if self.chain.gone(&round)? {
-				let back = self.round_lost(&round.txid(), &mut before)?;
-				changes.push(json!({"round": r, "can_never_return": true, "participations": back}));
-			} else if self.chain.finality(&round.txid())?.is_final() {
-				confirmed_final.insert(r);
+			if self.store.participation_state(pid)?.as_deref() != Some("released") {
+				continue;
+			}
+			seen_rounds.insert(r.clone());
+			if in_chain_unop.contains(r) {
+				continue;
+			}
+			let Ok(r_txid) = Txid::from_str(r) else { continue };
+			if !self.store.has_tx(r)? {
+				continue;
+			}
+			unique_rounds.push((r.clone(), r_txid));
+		}
+		let mut confirmed_final: BTreeSet<String> = BTreeSet::new();
+		let mut in_chain_rounds: Vec<(String, Txid)> = Vec::new();
+		let mut off_chain_rounds: Vec<String> = Vec::new();
+		for chunk in unique_rounds.chunks(super::chain::FINALITY_PREFETCH_CHUNK) {
+			let chunk_txids: Vec<Txid> = chunk.iter().map(|(_, t)| *t).collect();
+			self.chain.read_ahead_finality(&chunk_txids);
+			for (r, r_txid) in chunk {
+				let fin = self.chain.finality(r_txid)?;
+				if fin.in_chain() {
+					in_chain_rounds.push((r.clone(), *r_txid));
+					if fin.is_final() {
+						confirmed_final.insert(r.clone());
+					}
+				} else {
+					off_chain_rounds.push(r.clone());
+					// An earlier round lost may have moved this one's participations on.
+					if matches!(fin, Finality::NotInChain { in_mempool: false })
+						&& !self.store.participations_in_round(r, &["released"])?.is_empty()
+					{
+						let Some(raw) = self.store.tx(r)? else { continue };
+						let round: Transaction = elements::encode::deserialize(&raw).map_err(|e| Error::Store(e.to_string()))?;
+						if self.chain.gone(&round)? {
+							let back = self.round_lost(&round.txid(), &mut before)?;
+							changes.push(json!({"round": r, "can_never_return": true, "participations": back}));
+						}
+					}
+				}
 			}
 		}
 		lap("participations", &mut at);
@@ -4098,28 +4184,171 @@ impl Wallet {
 			changes.push(ch);
 		}
 		lap("lineages", &mut at);
+		// What this pass read is recorded only when all of it is of the view it
+		// started in: a view may outlive its tip by a moment, and what was read
+		// meanwhile be of another branch, whether or not the node came back.
+		// Otherwise (or when the node does not say) the store keeps the last
+		// complete re-check's finality baseline whole, its final rounds with
+		// the tip they were final at, and the next command runs a complete one.
+		let same_end_view = self.chain.still_stands(&tip, &anchors, drops).unwrap_or(false);
+		let new_round_blocks: Vec<(String, String, u64, bool)> = if same_end_view {
+			in_chain_rounds.into_iter().filter_map(|(r, t)| self.chain.verified_active_block(&tip, &t)
+				.map(|(bh, height, linked)| (r, bh.to_string(), height, linked))).collect()
+		} else {
+			vec![]
+		};
+		// A round whose block is not proven now is read again next time.
+		let located: BTreeSet<&String> = new_round_blocks.iter().map(|(r, ..)| r).collect();
+		confirmed_final.retain(|r| located.contains(r));
+		let tip_linked = tip.height == 0 || self.chain.raw_header_is_linked(&tip.hash).unwrap_or(false);
 		// Kept atomically for the next complete re-check: final rounds updated
 		// incrementally when steady (or replaced on full re-check), together
 		// with the tip, anchor word, finality mode, and start-of-pass
 		// reference explicit-final block.
 		let next_ref_str = format_final_ref(next_ref);
-		self.store.atomically(|s| {
-			if grown {
-				s.add_final_rounds(&confirmed_final)?;
-			} else {
-				s.replace_final_rounds(&confirmed_final)?;
-			}
-			s.set_meta("tip_height", &tip.height.to_string())?;
-			s.set_meta("tip_hash", &tip.hash.to_string())?;
-			s.set_meta("tip_anchors", &anchors)?;
-			s.set_meta(TIP_FINALITY_MODE, next_mode)?;
-			s.set_meta(TIP_FINAL_REF, &next_ref_str)
-		})?;
-		*self.rechecked_at.borrow_mut() = Some(tip.hash.to_string());
+		if same_end_view {
+			self.store.atomically(|s| {
+				if grown {
+					s.add_final_rounds(&confirmed_final)?;
+				} else {
+					s.replace_final_rounds(&confirmed_final)?;
+				}
+				s.remove_round_locations(&off_chain_rounds)?;
+				s.put_round_blocks(&new_round_blocks)?;
+				if s.has_round_blocks()? {
+					let floor = s.round_block_unlinked_floor()?;
+					if tip_linked || floor == tip.height {
+						s.set_meta(ROUND_BLOCK_TIP, &format_height_hash(tip.height, &tip.hash))?;
+					} else {
+						s.delete_meta(ROUND_BLOCK_TIP)?;
+					}
+				} else {
+					s.delete_meta(ROUND_BLOCK_TIP)?;
+				}
+				s.set_meta("tip_height", &tip.height.to_string())?;
+				s.set_meta("tip_hash", &tip.hash.to_string())?;
+				s.set_meta("tip_anchors", &anchors)?;
+				s.set_meta(TIP_FINALITY_MODE, next_mode)?;
+				s.set_meta(TIP_FINAL_REF, &next_ref_str)
+			})?;
+		}
+		*self.rechecked_at.borrow_mut() = same_end_view.then(|| RecheckedAt {
+			tip_hash: tip.hash.to_string(),
+			anchors,
+			unoperational: start_unop,
+		});
 		Ok(json!({"tip": {"height": tip.height, "hash": tip.hash.to_string()}, "reorganised": reorg, "changes": changes, "ms": ms,
 			"read_again": if grown { json!(coins.iter().filter(|c| matches!(c.state.as_str(), "pending" | "live")).count() - skip.len()) }
 				else { json!("all") },
 			"rounds_final_skipped": skipped_final}))
+	}
+
+	/// Reconciles persistent verified round block locations (`round_block` and
+	/// pre-upgrade `anchored_round`) against the active chain at `tip`,
+	/// pruning any entries above a reorganisation's fork height so reorged
+	/// participations are always re-checked live against the node.
+	///
+	/// Where [`ROUND_BLOCK_TIP`] and `tip` have a common ancestor, `round_block`
+	/// is only ever pruned, whether or not the view still stands: no row is
+	/// added or changed, those kept lie at or below the ancestor, and
+	/// [`ROUND_BLOCK_TIP`] goes back to it (or stays). The ancestor is a block
+	/// of the recorded chain, so the rows kept are still of the chain ending at
+	/// the tip recorded with them; a view that moved can only cost rows, which
+	/// are read again. Likewise `anchored_round` may be cleared at any time.
+	/// Anything else (anchoring final rounds, or moving [`ROUND_BLOCK_TIP`] to
+	/// `tip` on the node's word for each height) is written only while the view
+	/// the pass started in stands ([`super::chain::ChainSource::still_stands`]);
+	/// in the latter case `round_block` is cleared when it does not.
+	fn reconcile_round_blocks(
+		&mut self,
+		tip: &super::chain::Tip,
+		last_tip: Option<(u64, elements::BlockHash)>,
+		reorg: bool,
+		anchors: &str,
+		drops: u64,
+	) -> Result<(), Error> {
+		if !reorg
+			&& let Some((lh, lhash)) = last_tip
+			&& lh <= tip.height
+			&& self.store.has_untracked_final_rounds()?
+			&& (lh == 0 || self.chain.raw_header_is_linked(&lhash).unwrap_or(false))
+		{
+			let last = Some((lh, lhash));
+			let can_anchor = if !self.store.has_anchored_rounds()? {
+				self.chain.common_active_ancestor(tip, (lh, lhash), 0)? == last
+			} else if let Some(prev_ar) = self.store.meta(ANCHORED_ROUND_TIP)?.as_deref().and_then(parse_height_hash) {
+				prev_ar.0 <= lh
+					&& self.chain.common_active_ancestor(tip, prev_ar, 0)? == Some(prev_ar)
+					&& self.chain.common_active_ancestor(tip, (lh, lhash), 0)? == last
+			} else {
+				false
+			};
+			if can_anchor && self.chain.still_stands(tip, anchors, drops)? {
+				self.store.atomically(|s| {
+					s.anchor_untracked_final_rounds()?;
+					s.set_meta(ANCHORED_ROUND_TIP, &format_height_hash(lh, &lhash))
+				})?;
+			}
+		}
+		if self.store.has_anchored_rounds()? {
+			let valid_anchor = match self.store.meta(ANCHORED_ROUND_TIP)?.as_deref().and_then(parse_height_hash) {
+				Some(prev_ar) => self.chain.common_active_ancestor(tip, prev_ar, 0)? == Some(prev_ar),
+				None => false,
+			};
+			if !valid_anchor {
+				self.store.clear_anchored_rounds()?;
+			}
+		}
+		if self.store.has_round_blocks()? {
+			let floor = self.store.round_block_unlinked_floor()?;
+			let rb_tip = self.store.meta(ROUND_BLOCK_TIP)?.as_deref().and_then(parse_height_hash);
+			if let Some(prev_rb) = rb_tip
+				&& let Some((anc_h, anc_hash)) = self.chain.common_active_ancestor(tip, prev_rb, floor)?
+			{
+				self.store.atomically(|s| {
+					s.retain_round_blocks_within(floor, anc_h)?;
+					if s.has_round_blocks()? {
+						s.set_meta(ROUND_BLOCK_TIP, &format_height_hash(anc_h, &anc_hash))
+					} else {
+						s.delete_meta(ROUND_BLOCK_TIP)
+					}
+				})?;
+			} else {
+				let distinct = self.store.round_block_distinct_blocks()?;
+				let heights: Vec<u64> = distinct.iter().map(|(h, _)| *h).collect::<BTreeSet<_>>().into_iter().collect();
+				for chunk in heights.chunks(super::chain::BATCH_MOST) {
+					self.chain.read_ahead_block_hashes(chunk);
+				}
+				let mut stale = Vec::new();
+				for (h, bh) in distinct {
+					let active_ok = elements::BlockHash::from_str(&bh).ok()
+						.is_some_and(|want| self.chain.block_hash(h).ok().flatten() == Some(want));
+					if !active_ok {
+						stale.push((h, bh));
+					}
+				}
+				if !self.chain.still_stands(tip, anchors, drops)? {
+					return self.store.clear_round_blocks();
+				}
+				let tip_linked = tip.height == 0 || self.chain.raw_header_is_linked(&tip.hash).unwrap_or(false);
+				self.store.atomically(|s| {
+					for (h, bh) in &stale {
+						s.delete_round_block_at(*h, bh)?;
+					}
+					if s.has_round_blocks()? {
+						let rem_floor = s.round_block_unlinked_floor()?;
+						if tip_linked || rem_floor == tip.height {
+							s.set_meta(ROUND_BLOCK_TIP, &format_height_hash(tip.height, &tip.hash))
+						} else {
+							s.delete_meta(ROUND_BLOCK_TIP)
+						}
+					} else {
+						s.delete_meta(ROUND_BLOCK_TIP)
+					}
+				})?;
+			}
+		}
+		Ok(())
 	}
 
 	/// The part of the re-check that a spend in the mempool can call for,
@@ -4162,27 +4391,38 @@ impl Wallet {
 	}
 
 	/// Whether the chain's tip is the one the last complete re-check ran at
-	/// and finality has stayed steady since (unchanged anchor word and
-	/// finality mode, and on an explicit-finality chain a healthy tip with
-	/// the reference final block still final at non-decreasing `anchordepth`),
-	/// so a command starting now needs only the lineage watch
-	/// ([`Self::recheck_lineages`]), not every coin's bases read again. A
-	/// rollback, any new block, a finality-mode transition, an unresolved
-	/// conflict, or a drop in reference `anchordepth` invalidates it, returning
-	/// `None`. Every command otherwise pays a read of every coin's bases, which
-	/// for a wallet of a hundred coins is half a minute.
+	/// and finality has stayed at the same baseline since (unchanged anchor
+	/// word and finality mode, with either a steady legacy/explicit state or
+	/// an unchanged node-global non-operational explicit state such as
+	/// `escapestall: true` free of unresolved conflicts), so a command starting
+	/// now needs only the lineage watch ([`Self::recheck_lineages`]), not every
+	/// coin's bases read again. A rollback, any new block, a finality-mode or
+	/// escape-stall transition, an unresolved conflict, or a drop in reference
+	/// `anchordepth` invalidates it, returning `None`. Every command otherwise
+	/// pays a read of every coin's bases, which for a wallet of a hundred coins
+	/// is half a minute.
 	pub(crate) fn tip_rechecked(&self) -> Result<Option<String>, Error> {
 		let Some(last) = self.rechecked_at.borrow().clone() else { return Ok(None) };
 		let tip = self.chain.tip()?;
-		if tip.hash.to_string() != last {
+		if tip.hash.to_string() != last.tip_hash {
+			return Ok(None);
+		}
+		if self.store.meta("tip_hash")?.as_deref() != Some(last.tip_hash.as_str()) {
 			return Ok(None);
 		}
 		let anchors = self.chain.anchor_word()?;
-		if self.store.meta("tip_anchors")?.as_deref() != Some(anchors.as_str()) {
+		if anchors != last.anchors || self.store.meta("tip_anchors")?.as_deref() != Some(anchors.as_str()) {
 			return Ok(None);
 		}
+		if let Some(prev_unop) = &last.unoperational {
+			if self.store.meta(TIP_FINALITY_MODE)?.as_deref() != Some("") {
+				return Ok(None);
+			}
+			let cur_unop = self.chain.tip_unoperational(&tip.hash)?;
+			return Ok((cur_unop.as_ref() == Some(prev_unop)).then_some(last.tip_hash));
+		}
 		let steady = self.chain.finality_steady(&tip.hash)?;
-		Ok(self.finality_steady_since(steady)?.0.then_some(last))
+		Ok(self.finality_steady_since(steady)?.0.then_some(last.tip_hash))
 	}
 
 	/// The outputs on the chain coin `c` descends from (its batch outputs
@@ -5849,19 +6089,22 @@ impl Wallet {
 		// Where each lost board's transaction is, read ahead in a few requests:
 		// a wallet that boards often holds hundreds of lost boards, and this
 		// runs at every re-check of the coins.
-		let txids: Vec<Txid> = lost.iter().filter_map(|c| c.bases.first().and_then(|t| Txid::from_str(t).ok())).collect();
-		if txids.len() > 1 {
-			self.chain.read_ahead_of(&txids, &[]);
-		}
-		for c in lost {
-			let Some(Ok(txid)) = c.bases.first().map(|t| Txid::from_str(t)) else { continue };
-			let (in_chain, in_mempool) = self.chain.whereabouts(&txid)?;
-			if !in_chain && !in_mempool {
-				continue;
+		for chunk in lost.chunks(super::chain::FINALITY_PREFETCH_CHUNK) {
+			let txids: Vec<Txid> = chunk.iter().filter_map(|c| c.bases.first().and_then(|t| Txid::from_str(t).ok()))
+				.collect::<BTreeSet<_>>().into_iter().collect();
+			if txids.len() > 1 {
+				self.chain.read_ahead_finality(&txids);
 			}
-			match self.server.post("board_status", &json!({"leaf_id": c.leaf_id})) {
-				Ok(st) if st["state"].as_str() == Some("credited") && st["txid"].as_str() == Some(&txid.to_string()) => out.push(c),
-				_ => {},
+			for c in chunk {
+				let Some(Ok(txid)) = c.bases.first().map(|t| Txid::from_str(t)) else { continue };
+				let (in_chain, in_mempool) = self.chain.whereabouts(&txid)?;
+				if !in_chain && !in_mempool {
+					continue;
+				}
+				match self.server.post("board_status", &json!({"leaf_id": c.leaf_id})) {
+					Ok(st) if st["state"].as_str() == Some("credited") && st["txid"].as_str() == Some(&txid.to_string()) => out.push(c.clone()),
+					_ => {},
+				}
 			}
 		}
 		Ok(out)
@@ -8424,5 +8667,879 @@ mod tests {
 		assert_eq!(moved.len(), 1, "must detect the single coin whose board root was spent in mempool: {:?}", moved);
 		assert_eq!(queried_vouts.lock().unwrap().len(), 3,
 			"detecting mempool spend of a cached confirmed root must make zero new gettxout calls");
+	}
+
+	/// Under `escapestall: true`, `/balance`, `coins`, `plans`, `recheck`, and
+	/// `sync` avoid repeating full scans of historical participations and avoid
+	/// 1-arg raw-tx / unbatched RPC thrashing, while still transitioning active
+	/// explicit coins to `pending`, preserving `gone()` finality guards during
+	/// the stall, and immediately detecting an escape-branch reorganisation
+	/// (including one forking at `finalized_height`) and recovering on clear.
+	#[test]
+	fn escape_stall_recheck_fast_path_and_escape_branch_reorg_safety() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::sync::atomic::{AtomicBool, Ordering};
+		use std::sync::{Arc, Mutex};
+		use elements::hashes::{sha256, Hash as _};
+		use elements::BlockHash;
+		use arca_covenant::{ClockSchedule, ExplicitOutput, LeafSpec, ReserveRule, Tree, TreeParams};
+
+		let _serial = super::super::chain::gap_serial();
+		let dir = bare_wallet("escape-stall-fastpath");
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let addr = listener.local_addr().unwrap();
+		let url = format!("http://{}/", addr);
+		{
+			let store = Store::open(&dir.join(DB_FILE)).unwrap();
+			store.set_meta("node_url", &url).unwrap();
+		}
+		let mut w = Wallet::open(&dir).unwrap();
+
+		let op = key(9).x_only_public_key().0;
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let delay = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+		let expiry = 1_800_000_000u32 + 30 * 86_400;
+
+		let build_leaf_coin = |tag: u16| -> (CoinRow, Transaction) {
+			let mut owner_nonce = [0u8; 32];
+			owner_nonce[0..2].copy_from_slice(&tag.to_le_bytes());
+			owner_nonce[2] = 0x51;
+			let owner = w.keys.leaf(&owner_nonce).unwrap().x_only_public_key().0;
+			let preimage = sha256::Hash::hash(&owner_nonce).to_byte_array();
+			let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+			let mut op_nonce = [0u8; 32];
+			op_nonce[0..2].copy_from_slice(&tag.to_le_bytes());
+			op_nonce[2] = 0x92;
+			let spec = LeafSpec {
+				template: Template::Vtxo1, owner, value: 100_000, owner_nonce, operator_nonce: op_nonce,
+				exit_delay: delay, unlock_hash, htlc: None, order: None, landing: None, channel: None, claim: None,
+			};
+			let mut prev_id = [0u8; 32];
+			prev_id[0..2].copy_from_slice(&tag.to_le_bytes());
+			prev_id[3] = 0xaa;
+			let mut entropy = [0u8; 32];
+			entropy[0..2].copy_from_slice(&tag.to_le_bytes());
+			entropy[3] = 0xbb;
+			let issuance_in = elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array(prev_id), 0),
+				asset_issuance: elements::AssetIssuance {
+					asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+					asset_entropy: entropy,
+					amount: elements::confidential::Value::Explicit(1),
+					inflation_keys: elements::confidential::Value::Null,
+					..Default::default()
+				},
+				..Default::default()
+			};
+			let token = issuance_in.issuance_ids().0;
+			let schedule = ClockSchedule::new(token, op, delay, vec![MedianTime::from_consensus(expiry).unwrap()]).unwrap();
+			let tree = Tree::build(TreeParams {
+				asset, chain: w.genesis, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+				radix: 4, reserve: ReserveRule::Fixed { node: 1_000, entry: 1_000 }, min_leaf: 1_000,
+			}, &[spec]).unwrap();
+			let tx = Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO, input: vec![issuance_in],
+				output: vec![tree.batch_output().txout(), ExplicitOutput::new(token, 1, schedule.clock0_script_pubkey()).txout()],
+			};
+			let record = tree.record(0);
+			let branch = record.branch().unwrap();
+			let time = MedianTime::from_consensus(1_800_000_000 - 3_600).unwrap();
+			let auths = branch.nodes.iter()
+				.map(|n| (sign(&w.keys.leaf(&owner_nonce).unwrap(), &n.unroll_authorisation(time).digest), time))
+				.collect();
+			let row = CoinRow {
+				leaf_id: branch.leaf_id().to_string(), owner_nonce, kind: "batch".into(), asset: asset.to_string(),
+				value: 100_000, record: CoinRecord::Leaf { record, preimage, auths }.to_bytes().unwrap(),
+				salt: branch.leaf.salt, state: "live".into(), note: String::new(), expiry,
+				bases: vec![tx.txid().to_string()], spent_by: None,
+			};
+			(row, tx)
+		};
+
+		let make_block = |height: u32, anchor_h: u32, prev: BlockHash, salt: u8, mut extra_txs: Vec<Transaction>| -> elements::Block {
+			let coinbase = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::null(),
+					script_sig: Script::from(vec![0x04, (height & 0xff) as u8, ((height >> 8) & 0xff) as u8, salt, 0x01]),
+					sequence: elements::Sequence::MAX,
+					..Default::default()
+				}],
+				output: vec![TxOut::default()],
+			};
+			let mut txdata = vec![coinbase];
+			txdata.append(&mut extra_txs);
+			let mut blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 1_800_000_000 + height * 60,
+					height,
+					bitcoin_anchor: Some((anchor_h, BlockHash::from_byte_array([(anchor_h & 0xff) as u8; 32]))),
+					pos_witness: None,
+					ext: elements::BlockExtData::Proof {
+						challenge: elements::Script::new(),
+						solution: elements::Script::new(),
+					},
+				},
+				txdata,
+			};
+			super::super::chain::commit_block_witnesses(&mut blk);
+			blk
+		};
+
+		let (coin_old, coin_old_tx) = build_leaf_coin(1);
+		let (coin_reorg, coin_reorg_tx) = build_leaf_coin(2);
+		let (mut coin_spent, coin_spent_tx) = build_leaf_coin(3);
+		coin_spent.state = "spent".into();
+		coin_spent.spent_by = Some("participation p-320".into());
+
+		// Shared funding output at height 318 spent by round 320 on the initial
+		// branch, and double-spent by `conflict_tx` on the escape branch `319'`.
+		let funding_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_byte_array([0x77; 32]), 0),
+				..Default::default()
+			}],
+			output: vec![TxOut { value: elements::confidential::Value::Explicit(5_000), ..Default::default() }],
+		};
+		let shared_input = OutPoint::new(funding_tx.txid(), 0);
+		let round_320 = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: shared_input, ..Default::default() }],
+			output: vec![TxOut { value: elements::confidential::Value::Explicit(4_000), ..Default::default() }],
+		};
+		let round_320_id = round_320.txid().to_string();
+		let conflict_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: shared_input, ..Default::default() }],
+			output: vec![TxOut { value: elements::confidential::Value::Explicit(3_000), ..Default::default() }],
+		};
+
+		// Build 320 blocks (exceeding PREFETCHED_CACHE_MOST = 256 and 5x BATCH_MOST = 64):
+		// heights 1..=319 hold 319 historical finalized rounds (with 450 participations),
+		// and height 320 holds unfinalized `round_320`.
+		let b0 = make_block(0, 100, BlockHash::all_zeros(), 0, vec![]);
+		let mut prev = b0.block_hash();
+		let mut blocks: BTreeMap<u64, BlockHash> = BTreeMap::from([(0, prev)]);
+		let mut blocks_hex: BTreeMap<String, String> = BTreeMap::from([(prev.to_string(), hex(&elements::encode::serialize(&b0)))]);
+		let mut headers_hex: BTreeMap<String, String> = BTreeMap::from([(prev.to_string(), hex(&elements::encode::serialize(&b0.header)))]);
+		let mut headers_meta: BTreeMap<String, (u64, Option<BlockHash>)> = BTreeMap::from([(prev.to_string(), (0, None))]);
+		let mut tx_blocks: BTreeMap<String, String> = BTreeMap::new();
+		let mut tx_hex: BTreeMap<String, String> = BTreeMap::new();
+		let mut unspent: BTreeSet<(String, u32)> = BTreeSet::new();
+		let mut final_seed: BTreeSet<String> = BTreeSet::new();
+		let mut round_by_height: BTreeMap<u64, String> = BTreeMap::new();
+
+		for c in [&coin_old, &coin_reorg, &coin_spent] {
+			w.store.put_nonce(&c.owner_nonce, &w.keys.leaf(&c.owner_nonce).unwrap().x_only_public_key().0.serialize(), "receive").unwrap();
+			w.store.use_nonce(&c.owner_nonce, &c.leaf_id).unwrap();
+		}
+		for (c, tx) in [(&coin_old, &coin_old_tx), (&coin_reorg, &coin_reorg_tx), (&coin_spent, &coin_spent_tx)] {
+			let raw = elements::encode::serialize(tx);
+			let tid = tx.txid().to_string();
+			w.store.put_tx(&tid, &raw, "base").unwrap();
+			tx_hex.insert(tid.clone(), hex(&raw));
+			unspent.insert((tid, 0));
+			w.store.put_coin(c).unwrap();
+		}
+		tx_hex.insert(funding_tx.txid().to_string(), hex(&elements::encode::serialize(&funding_tx)));
+		unspent.insert((funding_tx.txid().to_string(), 0));
+
+		for h in 1..=320u32 {
+			let r_tx = if h == 320 {
+				round_320.clone()
+			} else {
+				Transaction {
+					version: 2,
+					lock_time: elements::LockTime::ZERO,
+					input: vec![elements::TxIn {
+						previous_output: OutPoint::new(Txid::from_byte_array([((h >> 8) & 0xff) as u8; 32]), h),
+						..Default::default()
+					}],
+					output: vec![TxOut { value: elements::confidential::Value::Explicit(u64::from(h) * 100), ..Default::default() }],
+				}
+			};
+			let r_raw = elements::encode::serialize(&r_tx);
+			let r_id = r_tx.txid().to_string();
+			w.store.put_tx(&r_id, &r_raw, "round").unwrap();
+			tx_hex.insert(r_id.clone(), hex(&r_raw));
+			round_by_height.insert(u64::from(h), r_id.clone());
+
+			if h == 320 {
+				w.store.put_participation("p-320", "{}", &json!([coin_spent.leaf_id]).to_string(), "[]").unwrap();
+				w.store.set_participation("p-320", "released", None, Some(&r_id)).unwrap();
+				w.store.set_participation_news_expiry("p-320", expiry).unwrap();
+			} else {
+				let pid = format!("p-{}", h);
+				w.store.put_participation(&pid, "{}", "[]", "[]").unwrap();
+				w.store.set_participation(&pid, "released", None, Some(&r_id)).unwrap();
+				w.store.set_participation_news_expiry(&pid, expiry).unwrap();
+				if h <= 131 {
+					let pid2 = format!("p-{}-shared", h);
+					w.store.put_participation(&pid2, "{}", "[]", "[]").unwrap();
+					w.store.set_participation(&pid2, "released", None, Some(&r_id)).unwrap();
+					w.store.set_participation_news_expiry(&pid2, expiry).unwrap();
+				}
+				final_seed.insert(r_id.clone());
+			}
+
+			let mut block_txs = vec![r_tx];
+			if h == 150 {
+				block_txs.push(coin_old_tx.clone());
+				block_txs.push(coin_spent_tx.clone());
+			}
+			if h == 318 {
+				block_txs.push(funding_tx.clone());
+			}
+			if h == 319 {
+				block_txs.push(coin_reorg_tx.clone());
+			}
+			let anchor_h = 100 + h.min(319);
+			let blk = make_block(h, anchor_h, prev, 0x10, block_txs.clone());
+			let bh = blk.block_hash();
+			blocks.insert(u64::from(h), bh);
+			blocks_hex.insert(bh.to_string(), hex(&elements::encode::serialize(&blk)));
+			headers_hex.insert(bh.to_string(), hex(&elements::encode::serialize(&blk.header)));
+			headers_meta.insert(bh.to_string(), (u64::from(h), Some(prev)));
+			for t in &block_txs {
+				tx_blocks.insert(t.txid().to_string(), bh.to_string());
+			}
+			prev = bh;
+		}
+		let hash318 = blocks[&318];
+		let hash319 = blocks[&319];
+		let hash320 = blocks[&320];
+
+		// Extra block 321 mined during escapestall on the initial branch.
+		let b321 = make_block(321, 419, hash320, 0x11, vec![]);
+		let hash321 = b321.block_hash();
+		blocks_hex.insert(hash321.to_string(), hex(&elements::encode::serialize(&b321)));
+		headers_hex.insert(hash321.to_string(), hex(&elements::encode::serialize(&b321.header)));
+		headers_meta.insert(hash321.to_string(), (321, Some(hash320)));
+
+		// Escape branch forking at height 318 -> 319'..=322' (reorganizing finalized_height = 319 and 320..=321!).
+		let b319_fork = make_block(319, 420, hash318, 0xee, vec![conflict_tx.clone()]);
+		let hash319_fork = b319_fork.block_hash();
+		let b320_fork = make_block(320, 420, hash319_fork, 0xef, vec![]);
+		let hash320_fork = b320_fork.block_hash();
+		let b321_fork = make_block(321, 421, hash320_fork, 0xf0, vec![]);
+		let hash321_fork = b321_fork.block_hash();
+		let b322_fork = make_block(322, 422, hash321_fork, 0xf1, vec![]);
+		let hash322_fork = b322_fork.block_hash();
+		let b323_fork = make_block(323, 423, hash322_fork, 0xf2, vec![]);
+		let hash323_fork = b323_fork.block_hash();
+		for (blk, prev_bh) in [
+			(&b319_fork, hash318),
+			(&b320_fork, hash319_fork),
+			(&b321_fork, hash320_fork),
+			(&b322_fork, hash321_fork),
+			(&b323_fork, hash322_fork),
+		] {
+			let bh = blk.block_hash();
+			blocks_hex.insert(bh.to_string(), hex(&elements::encode::serialize(blk)));
+			headers_hex.insert(bh.to_string(), hex(&elements::encode::serialize(&blk.header)));
+			headers_meta.insert(bh.to_string(), (u64::from(blk.header.height), Some(prev_bh)));
+		}
+		tx_hex.insert(conflict_tx.txid().to_string(), hex(&elements::encode::serialize(&conflict_tx)));
+
+		struct NodeState {
+			tip_height: u64,
+			tip_hash: BlockHash,
+			escape_stall: bool,
+			finalized_height: u64,
+			blocks: BTreeMap<u64, BlockHash>,
+			blocks_hex: BTreeMap<String, String>,
+			headers_hex: BTreeMap<String, String>,
+			headers_meta: BTreeMap<String, (u64, Option<BlockHash>)>,
+			tx_blocks: BTreeMap<String, String>,
+			tx_hex: BTreeMap<String, String>,
+			unspent: BTreeSet<(String, u32)>,
+			rawtx_calls: u64,
+			rawtx_asked: Vec<String>,
+			rawtx_1arg_calls: u64,
+			hdr_verbose_calls: u64,
+		}
+
+		let state = Arc::new(Mutex::new(NodeState {
+			tip_height: 320,
+			tip_hash: hash320,
+			escape_stall: true,
+			finalized_height: 319,
+			blocks,
+			blocks_hex,
+			headers_hex,
+			headers_meta,
+			tx_blocks,
+			tx_hex,
+			unspent,
+			rawtx_calls: 0,
+			rawtx_asked: vec![],
+			rawtx_1arg_calls: 0,
+			hdr_verbose_calls: 0,
+		}));
+
+		let stop = Arc::new(AtomicBool::new(false));
+		let st_srv = state.clone();
+		let stop_srv = stop.clone();
+		let server = std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				if stop_srv.load(Ordering::Relaxed) {
+					break;
+				}
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() { continue; }
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let answer = |call: &Value| -> Value {
+					let (id, method) = (call["id"].clone(), call["method"].as_str().unwrap_or(""));
+					let mut s = st_srv.lock().unwrap();
+					let result = match method {
+						"getblockchaininfo" => json!({
+							"chain": "test", "blocks": s.tip_height, "headers": s.tip_height,
+							"bestblockhash": s.tip_hash.to_string(),
+							"mediantime": 1_800_000_000u64 + s.tip_height * 60,
+							"initialblockdownload": false,
+						}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getrawmempool" => json!([]),
+						"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not in mempool"}}),
+						"getblockhash" => {
+							let h = call["params"][0].as_u64().unwrap_or(u64::MAX);
+							match s.blocks.get(&h) {
+								Some(bh) => json!(bh.to_string()),
+								None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
+							}
+						},
+						"getblock" => {
+							let hash = call["params"][0].as_str().unwrap_or("");
+							match s.blocks_hex.get(hash) {
+								Some(h) => json!(h),
+								None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+							}
+						},
+						"getblockheader" => {
+							let hash = call["params"][0].as_str().unwrap_or("").to_string();
+							let verbose = call["params"][1] == json!(true);
+							if verbose {
+								s.hdr_verbose_calls += 1;
+								let Some(&(h, prev_bh)) = s.headers_meta.get(&hash) else {
+									return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+								};
+								let active = s.blocks.get(&h).is_some_and(|bh| bh.to_string() == hash);
+								let confs: i64 = if active { (s.tip_height.saturating_sub(h) + 1) as i64 } else { -1 };
+								// Explicit finality activates at height 101: the blocks
+								// below it carry a committee certificate, as on a chain
+								// that was upgraded.
+								if h <= 100 {
+									return json!({"id": id, "error": null, "result": {"hash": hash, "height": h, "confirmations": confs,
+										"poscertified": true, "mediantime": 1_800_000_000u64 + h * 60,
+										"previousblockhash": prev_bh.map(|p| p.to_string())}});
+								}
+								let posfinal = active && h <= s.finalized_height;
+								let anchordepth: i64 = if posfinal { 6 } else { 0 };
+								let mut out = json!({
+									"hash": hash,
+									"height": h,
+									"confirmations": confs,
+									"posfinal": posfinal,
+									"anchordepth": anchordepth,
+									"proofheight": if posfinal { s.finalized_height as i64 } else { -1 },
+									"anchorstatus": if s.escape_stall && h == s.tip_height { "undecided" } else { "standing" },
+									"unresolvedconflict": false,
+									"finalityconflict": false,
+									"escapestall": s.escape_stall,
+									"peers_synced": true,
+									"chain_operational": !s.escape_stall,
+									"mediantime": 1_800_000_000u64 + h * 60,
+								});
+								if let Some(p) = prev_bh {
+									out["previousblockhash"] = json!(p.to_string());
+								}
+								out
+							} else {
+								match s.headers_hex.get(&hash) {
+									Some(h) => json!(h),
+									None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+								}
+							}
+						},
+						"getrawtransaction" => {
+							s.rawtx_calls += 1;
+							let txid = call["params"][0].as_str().unwrap_or("");
+							s.rawtx_asked.push(txid.to_string());
+							let verbose = call["params"].as_array().is_some_and(|p| p.len() > 1 && p[1] == json!(true));
+							if verbose {
+								match s.tx_blocks.get(txid) {
+									Some(bh) => {
+										let active_confs = s.headers_meta.get(bh)
+											.filter(|&&(h, _)| s.blocks.get(&h).is_some_and(|cur| cur.to_string() == *bh))
+											.map(|&(h, _)| (s.tip_height.saturating_sub(h) + 1) as i64)
+											.unwrap_or(-1);
+										if active_confs >= 1 {
+											json!({"txid": txid, "blockhash": bh, "confirmations": active_confs})
+										} else {
+											return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+										}
+									},
+									None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+								}
+							} else {
+								s.rawtx_1arg_calls += 1;
+								match s.tx_hex.get(txid) {
+									Some(h) => json!(h),
+									None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+								}
+							}
+						},
+						"gettxout" => {
+							let txid = call["params"][0].as_str().unwrap_or("").to_string();
+							let vout = call["params"][1].as_u64().unwrap_or(u64::MAX) as u32;
+							if s.unspent.contains(&(txid, vout)) {
+								json!({"bestblock": s.tip_hash.to_string(), "confirmations": 1, "value": 0.001})
+							} else {
+								Value::Null
+							}
+						},
+						"scantxoutset" => json!({"success": true, "unspents": [], "bestblock": s.tip_hash.to_string()}),
+						"getfeeexchangerates" => json!({}),
+						"getsupervisedassets" => json!([]),
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", method)}}),
+					};
+					json!({"id": id, "result": result, "error": null})
+				};
+				let out = match &req {
+					Value::Array(calls) => Value::Array(calls.iter().map(|c| answer(c)).collect()),
+					call => answer(call),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					out.len(), out);
+			}
+		});
+
+		w.chain = super::super::chain::ChainSource::new(&url, None, None, None).held_still();
+
+		// Seed pre-upgrade steady explicit baseline at tip 320 (finalized_height 319) with
+		// 319 historical rounds in `final_round` (450 participations) and empty `round_block`.
+		let anchor_word = w.chain.anchor_word().unwrap();
+		w.store.add_final_rounds(&final_seed).unwrap();
+		w.store.set_meta("tip_height", "320").unwrap();
+		w.store.set_meta("tip_hash", &hash320.to_string()).unwrap();
+		w.store.set_meta("tip_anchors", &anchor_word).unwrap();
+		w.store.set_meta(TIP_FINALITY_MODE, "explicit").unwrap();
+		w.store.set_meta(TIP_FINAL_REF, &format!("{}:6", hash319)).unwrap();
+		{
+			let mut s = state.lock().unwrap();
+			s.rawtx_calls = 0;
+			s.rawtx_1arg_calls = 0;
+			s.hdr_verbose_calls = 0;
+		}
+
+		// 1. First `/balance` after `escapestall: true` begins: runs one complete recheck
+		// (`read_again == "all"`), transitions active explicit coins to `pending`, and
+		// skips all 319 anchored historical rounds without scanning 319 raw txs / headers.
+		let bal1 = crate::arca::command::run(&mut w, "balance", &json!({})).unwrap();
+		assert_eq!(bal1["start"]["recheck"]["read_again"], json!("all"));
+		assert_eq!(w.store.coin(&coin_old.leaf_id).unwrap().unwrap().state, "pending");
+		assert_eq!(w.store.coin(&coin_reorg.leaf_id).unwrap().unwrap().state, "pending");
+		{
+			let s = state.lock().unwrap();
+			println!("first /balance of the stall: {} getrawtransaction, {} verbose getblockheader", s.rawtx_calls, s.hdr_verbose_calls);
+			assert_eq!(s.rawtx_1arg_calls, 0, "must never fetch 1-arg raw tx hex for stored bases/rounds");
+			assert!(s.rawtx_calls <= 4,
+				"initial escapestall transition must only query active coins + unfinalized tip round (got {} vs 640+ before)", s.rawtx_calls);
+			assert!(s.hdr_verbose_calls <= 6,
+				"initial escapestall transition must not fetch 319 historical block headers (got {})", s.hdr_verbose_calls);
+		}
+
+		// 2. Repeated `/balance`, `coins`, and `plans` while `escapestall: true` holds steady
+		// at tip 320 take `tip_rechecked()` -> `recheck_lineages` with 0 `getrawtransaction` calls.
+		{
+			let mut s = state.lock().unwrap();
+			s.rawtx_calls = 0;
+			s.hdr_verbose_calls = 0;
+		}
+		for (cmd, args) in [("balance", json!({})), ("coins", json!({"brief": true})), ("plans", json!({}))] {
+			w.chain.still_gap();
+			let res = crate::arca::command::run(&mut w, cmd, &args).unwrap();
+			assert!(res["start"]["recheck"]["lineages_only"].is_string(),
+				"{} under steady escapestall must use lineages_only fast path: {:?}", cmd, res["start"]["recheck"]);
+		}
+		{
+			let s = state.lock().unwrap();
+			println!("next balance + coins + plans: {} getrawtransaction, {} verbose getblockheader", s.rawtx_calls, s.hdr_verbose_calls);
+			assert_eq!(s.rawtx_calls, 0, "steady escapestall /balance, coins, plans must make 0 getrawtransaction calls");
+			assert_eq!(s.hdr_verbose_calls, 3, "each steady command probes only the single tip header");
+		}
+
+		// 3. Even if `final_round` and `round_block` were previously wiped on disk (cold 320-round
+		// scan > PREFETCHED_CACHE_MOST = 256), chunked prefetch populates `round_block` with 0 1-arg
+		// raw-tx calls and 0 unbatched fallbacks, and subsequent `recheck()`, fresh cold `Wallet::open`,
+		// and new escape-stall block 321 make 0 `getrawtransaction` calls for all 320 rounds.
+		w.store.clear_anchored_rounds().unwrap();
+		w.store.clear_round_blocks().unwrap();
+		w.chain.drop_view();
+		{
+			let mut s = state.lock().unwrap();
+			s.rawtx_calls = 0;
+			s.rawtx_1arg_calls = 0;
+			s.hdr_verbose_calls = 0;
+		}
+		w.chain.new_command();
+		let alone_before = w.chain.asked_by_method();
+		let cold_wipe = w.recheck().unwrap();
+		assert_eq!(cold_wipe["read_again"], json!("all"));
+		assert_eq!(state.lock().unwrap().rawtx_1arg_calls, 0, "cold 320-round scan must make 0 1-arg rawtx calls");
+		let alone: BTreeMap<String, u64> = w.chain.asked_by_method().into_iter()
+			.map(|(k, n)| { let was = alone_before.get(&k).copied().unwrap_or(0); (k, n - was) })
+			.filter(|(_, n)| *n > 0).collect();
+		{
+			let s = state.lock().unwrap();
+			println!("cold scan of 320 rounds: {} getrawtransaction, {} verbose getblockheader, asked alone {:?}",
+				s.rawtx_calls, s.hdr_verbose_calls, alone);
+		}
+		for m in ["getrawtransaction", "getblock", "getblockheader", "getblockhash"] {
+			assert!(alone.get(m).copied().unwrap_or(0) <= 2,
+				"chunked 320-round cold scan must not overflow caches into unbatched {} calls: {:?}", m, alone);
+		}
+		assert_eq!(w.store.located_rounds().unwrap().len(), 320);
+
+		// Direct `recheck()` (as `sync` slice 1 runs) under `escapestall: true`: 0 rawtx calls, 1 tip header!
+		{
+			let mut s = state.lock().unwrap();
+			s.rawtx_calls = 0;
+			s.hdr_verbose_calls = 0;
+		}
+		w.chain.new_command();
+		let sync_recheck = w.recheck().unwrap();
+		assert_eq!(sync_recheck["read_again"], json!("all"));
+		{
+			let s = state.lock().unwrap();
+			assert_eq!(s.rawtx_calls, 0, "warm recheck/sync under escapestall must make 0 getrawtransaction calls");
+			assert_eq!(s.hdr_verbose_calls, 1, "warm recheck/sync under escapestall probes only tip header");
+		}
+
+		// Fresh cold `Wallet::open` (simulating CLI / restart) under `escapestall: true`:
+		// skips all 320 persisted `round_block` rounds (only active coins are queried once).
+		{
+			let mut w_cold = Wallet::open(&dir).unwrap();
+			w_cold.chain = super::super::chain::ChainSource::new(&url, None, None, None).held_still();
+			{
+				let mut s = state.lock().unwrap();
+				s.rawtx_calls = 0;
+				s.hdr_verbose_calls = 0;
+			}
+			let cold_bal1 = crate::arca::command::run(&mut w_cold, "balance", &json!({})).unwrap();
+			assert_eq!(cold_bal1["start"]["recheck"]["read_again"], json!("all"));
+			assert_eq!(state.lock().unwrap().rawtx_calls, 2,
+				"cold Wallet::open under escapestall must query only the 2 active coins, skipping all 320 rounds");
+			state.lock().unwrap().rawtx_calls = 0;
+			let cold_bal2 = crate::arca::command::run(&mut w_cold, "balance", &json!({})).unwrap();
+			assert!(cold_bal2["start"]["recheck"]["lineages_only"].is_string());
+			assert_eq!(state.lock().unwrap().rawtx_calls, 0);
+		}
+
+		// Advancing to new unfinalized block 321 while `escapestall: true` persists: 0 rawtx calls!
+		{
+			let mut s = state.lock().unwrap();
+			s.tip_height = 321;
+			s.tip_hash = hash321;
+			s.blocks.insert(321, hash321);
+			s.rawtx_calls = 0;
+			s.hdr_verbose_calls = 0;
+		}
+		w.chain.still_gap();
+		let bal_321 = crate::arca::command::run(&mut w, "balance", &json!({})).unwrap();
+		assert_eq!(bal_321["start"]["recheck"]["read_again"], json!("all"));
+		{
+			let s = state.lock().unwrap();
+			assert_eq!(s.rawtx_calls, 0, "new block during escapestall must carry verified active txs with 0 rawtx calls");
+			assert!(s.hdr_verbose_calls <= 2, "new block during escapestall probes only tip header: {}", s.hdr_verbose_calls);
+		}
+
+		// 4. Escape-branch reorganisation DURING `escapestall: true`: heights 319..=321
+		// (including `finalized_height = 319`!) reorganize to `319'..=322'`, dropping
+		// `coin_reorg`, round 319, and `round_320`, while `conflict_tx` in `319'` spends
+		// `shared_input` (still unfinalized while `escapestall: true`).
+		{
+			let mut s = state.lock().unwrap();
+			s.tip_height = 322;
+			s.tip_hash = hash322_fork;
+			s.finalized_height = 318;
+			s.blocks.insert(319, hash319_fork);
+			s.blocks.insert(320, hash320_fork);
+			s.blocks.insert(321, hash321_fork);
+			s.blocks.insert(322, hash322_fork);
+			s.tx_blocks.remove(&coin_reorg_tx.txid().to_string());
+			s.tx_blocks.remove(&round_by_height[&319]);
+			s.tx_blocks.remove(&round_320_id);
+			s.tx_blocks.insert(conflict_tx.txid().to_string(), hash319_fork.to_string());
+			s.unspent.remove(&(coin_reorg_tx.txid().to_string(), 0));
+			s.unspent.remove(&(funding_tx.txid().to_string(), 0));
+			s.rawtx_calls = 0;
+			s.rawtx_asked.clear();
+		}
+		w.chain.still_gap();
+		w.chain.new_command();
+		assert!(w.tip_rechecked().unwrap().is_none(), "escape-branch reorg must invalidate tip_rechecked immediately");
+		let bal_reorg = crate::arca::command::run(&mut w, "balance", &json!({})).unwrap();
+		assert_eq!(bal_reorg["start"]["recheck"]["reorganised"], json!(true));
+		assert_eq!(bal_reorg["start"]["recheck"]["read_again"], json!("all"));
+		let reorg_coin_row = w.store.coin(&coin_reorg.leaf_id).unwrap().unwrap();
+		assert_eq!(reorg_coin_row.state, "pending");
+		assert!(reorg_coin_row.note.contains("not_in_chain"),
+			"reorged coin base at 319 must be detected out of chain immediately: {}", reorg_coin_row.note);
+		assert_eq!(w.store.participation_state("p-320").unwrap().as_deref(), Some("released"),
+			"while escapestall is true, unfinalized conflict_tx must NOT prematurely mark round_320 permanently gone");
+		{
+			let s = state.lock().unwrap();
+			println!("escape-branch reorg: {} getrawtransaction: {:?}", s.rawtx_calls, s.rawtx_asked);
+			for off in [&coin_reorg_tx.txid().to_string(), &round_by_height[&319], &round_320_id] {
+				assert!(s.rawtx_asked.contains(off), "{} left the chain: it must be read again", off);
+			}
+			for (h, r) in round_by_height.range(..=318) {
+				assert!(!s.rawtx_asked.contains(r), "round {} below the fork must not be read again", h);
+			}
+			// Those three, what they spend, and the transaction that spends it instead.
+			assert!(s.rawtx_calls <= 12, "{} getrawtransaction", s.rawtx_calls);
+		}
+		assert_eq!(w.store.located_rounds().unwrap().len(), 318,
+			"reorged rounds at 319 and 320 must be pruned from round_block");
+
+		// 5. Escape stall clears (`escapestall: false`, `chain_operational: true`, `finalized_height: 322`):
+		// invalidates `tip_rechecked`, detects `round_320` permanently `gone` (`round_lost` returns `p-320`
+		// to `pending` and `coin_spent` to `given`), restores `coin_old` to `live`, repopulates
+		// `final_round` (318 surviving rounds), and resumes steady incremental rechecks on block 323.
+		{
+			let mut s = state.lock().unwrap();
+			s.escape_stall = false;
+			s.finalized_height = 322;
+			s.rawtx_calls = 0;
+		}
+		w.chain.still_gap();
+		w.chain.new_command();
+		assert!(w.tip_rechecked().unwrap().is_none(), "escapestall clearing must invalidate tip_rechecked");
+		let bal_rec = crate::arca::command::run(&mut w, "balance", &json!({})).unwrap();
+		assert_eq!(bal_rec["start"]["recheck"]["read_again"], json!("all"));
+		assert_eq!(w.store.coin(&coin_old.leaf_id).unwrap().unwrap().state, "live",
+			"ancestor coin must return to live once escapestall clears");
+		assert_eq!(w.store.participation_state("p-320").unwrap().as_deref(), Some("pending"),
+			"round_320 double-spent by now-final conflict_tx must trigger round_lost");
+		assert_eq!(w.store.coin(&coin_spent.leaf_id).unwrap().unwrap().state, "given",
+			"round_lost must return coin_spent to given");
+		assert_eq!(w.store.meta(TIP_FINALITY_MODE).unwrap().as_deref(), Some("explicit"));
+		assert_eq!(w.store.count_final_unexpired_released_rounds(1_800_000_000 + 322 * 60).unwrap(), 318);
+		assert!(state.lock().unwrap().rawtx_calls <= 6,
+			"recovery pass must reuse active_txs for the 318 surviving rounds without re-fetching rawtxs (got {})",
+			state.lock().unwrap().rawtx_calls);
+
+		// Steady growing block 323 after recovery skips `coin_old` and all 318 final rounds with 0 final-round rawtx calls.
+		{
+			let mut s = state.lock().unwrap();
+			s.tip_height = 323;
+			s.tip_hash = hash323_fork;
+			s.finalized_height = 323;
+			s.blocks.insert(323, hash323_fork);
+			s.rawtx_calls = 0;
+			s.rawtx_asked.clear();
+		}
+		w.chain.still_gap();
+		let bal_323 = crate::arca::command::run(&mut w, "balance", &json!({})).unwrap();
+		assert_eq!(bal_323["start"]["recheck"]["read_again"], json!(1), "only pending coin_reorg is read again");
+		assert_eq!(bal_323["start"]["recheck"]["rounds_final_skipped"], json!(318));
+		{
+			let s = state.lock().unwrap();
+			// What is still out of the chain (the coin's base, round 319) with
+			// what each spends, and the base of the coin round 320 gave back.
+			let round_319: Transaction = elements::encode::deserialize(&w.store.tx(&round_by_height[&319]).unwrap().unwrap()).unwrap();
+			let mut due: BTreeSet<String> = BTreeSet::from([coin_spent_tx.txid().to_string()]);
+			for t in [&coin_reorg_tx, &round_319] {
+				due.insert(t.txid().to_string());
+				due.insert(t.input[0].previous_output.txid.to_string());
+			}
+			println!("new block after the stall: {} getrawtransaction", s.rawtx_calls);
+			assert!(s.rawtx_asked.iter().all(|t| due.contains(t)), "{:?} read, {:?} due", s.rawtx_asked, due);
+			assert!(s.rawtx_calls <= 7, "{} getrawtransaction", s.rawtx_calls);
+		}
+
+		stop.store(true, Ordering::Relaxed);
+		let _ = std::net::TcpStream::connect(addr);
+		let _ = server.join();
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A re-check whose reads straddle two branches of the chain records none
+	/// of them: not when the node came back to the tip the pass started at
+	/// (the same tip at both ends of it), nor when it stayed on the other
+	/// branch. The final rounds, the tip they were final at and the finality
+	/// baseline stay the last complete re-check's, and no final round is
+	/// anchored to a tip the pass did not end on.
+	#[test]
+	fn mixed_view_recheck_records_no_final_round_nor_baseline() {
+		use super::super::chain::ForkNode;
+
+		let _serial = super::super::chain::gap_serial();
+		let dir = bare_wallet("mixed-view-recheck");
+		// Heights 0 and 1 shared, then 2a..=4a and 2b..=5b, every block certified.
+		let node = ForkNode::start(4, 5, false);
+		Store::open(&dir.join(DB_FILE)).unwrap().set_meta("node_url", &node.url).unwrap();
+		let mut w = Wallet::open(&dir).unwrap();
+		w.chain = super::super::chain::ChainSource::new(&node.url, None, None, None).held_still();
+		let (round_a, round_b) = (node.a[2].txid.to_string(), node.b[3].txid.to_string());
+		let release = |w: &Wallet, pid: &str, b: &super::super::chain::ForkBlock| {
+			let id = b.txid.to_string();
+			w.store.put_tx(&id, &elements::encode::serialize(&b.tx), "round").unwrap();
+			w.store.put_participation(pid, "{}", "[]", "[]").unwrap();
+			w.store.set_participation(pid, "released", None, Some(&id)).unwrap();
+			w.store.set_participation_news_expiry(pid, 1_900_000_000).unwrap();
+		};
+		let baseline = |w: &Wallet| -> Vec<Option<String>> {
+			["tip_height", "tip_hash", "tip_anchors", TIP_FINALITY_MODE, TIP_FINAL_REF, ROUND_BLOCK_TIP, ANCHORED_ROUND_TIP]
+				.iter().map(|k| w.store.meta(k).unwrap()).collect()
+		};
+		let recheck = |w: &mut Wallet| {
+			w.chain.new_command();
+			w.recheck().unwrap()
+		};
+
+		// A complete pass on branch a.
+		release(&w, "p-a", &node.a[2]);
+		recheck(&mut w);
+		assert!(w.store.is_final_round(&round_a).unwrap(), "final on branch a");
+		assert_eq!(w.store.located_rounds().unwrap(), BTreeSet::from([round_a.clone()]));
+		assert!(w.tip_rechecked().unwrap().is_some());
+		let kept = baseline(&w);
+		assert_eq!(kept[1].as_deref(), Some(node.a[4].hash.to_string().as_str()));
+
+		// a -> b -> a: the node is on b just while the pass reads round b.
+		release(&w, "p-b", &node.b[3]);
+		node.then_at("getrawtransaction", &node.b);
+		node.then_at("getblockchaininfo", &node.a);
+		recheck(&mut w);
+		assert!(node.settled(), "the node was on b and came back");
+		assert!(!w.store.is_final_round(&round_b).unwrap(), "read final on b only");
+		assert!(w.store.is_final_round(&round_a).unwrap());
+		assert_eq!(w.store.located_rounds().unwrap(), BTreeSet::from([round_a.clone()]), "round b is not located on a");
+		assert_eq!(baseline(&w), kept, "the last complete pass's baseline stands whole");
+		assert!(w.rechecked_at.borrow().is_none(), "the next command runs a complete pass");
+
+		// The next pass, all on a, reads round b as it is there.
+		recheck(&mut w);
+		assert!(!w.store.is_final_round(&round_b).unwrap());
+		assert!(w.tip_rechecked().unwrap().is_some());
+
+		// a -> b, from the start of a pass: final rounds not located yet are
+		// not anchored, and nothing of b is recorded under a's tip.
+		w.store.clear_round_blocks().unwrap();
+		let kept = baseline(&w);
+		assert!(w.store.has_untracked_final_rounds().unwrap());
+		node.then_after("getblockchaininfo", &node.b);
+		recheck(&mut w);
+		assert!(node.settled());
+		assert!(!w.store.has_anchored_rounds().unwrap(), "no final round is anchored by a mixed pass");
+		assert!(w.store.is_final_round(&round_a).unwrap() && !w.store.is_final_round(&round_b).unwrap());
+		assert_eq!(baseline(&w), kept);
+		assert!(w.rechecked_at.borrow().is_none());
+
+		// All on b: the reorganisation is seen from a's baseline.
+		let res = recheck(&mut w);
+		assert_eq!(res["reorganised"], json!(true));
+		assert!(!w.store.is_final_round(&round_a).unwrap() && w.store.is_final_round(&round_b).unwrap());
+		assert_eq!(w.store.located_rounds().unwrap(), BTreeSet::from([round_b]));
+		assert_eq!(baseline(&w)[1].as_deref(), Some(node.b[5].hash.to_string().as_str()));
+
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A complete pass at 4a, then one at 5a whose round is read while the node
+	/// is on b for a moment: the tip is 5a at both ends of it, and not the
+	/// stored baseline's. With `grown`, the chain has only grown between the
+	/// two; without, the anchor word changed, and the pass reads every round
+	/// again. The wallet's store is as the first pass left it.
+	fn mixed_pass_on_a_new_tip_records_nothing(name: &str, grown: bool) {
+		use super::super::chain::{ForkBlock, ForkNode};
+
+		let _serial = super::super::chain::gap_serial();
+		let dir = bare_wallet(name);
+		let node = ForkNode::start(5, 5, false);
+		node.follow(&node.a[..=4]);
+		Store::open(&dir.join(DB_FILE)).unwrap().set_meta("node_url", &node.url).unwrap();
+		let mut w = Wallet::open(&dir).unwrap();
+		w.chain = super::super::chain::ChainSource::new(&node.url, None, None, None).held_still();
+		let release = |w: &Wallet, pid: &str, b: &ForkBlock| {
+			let id = b.txid.to_string();
+			w.store.put_tx(&id, &elements::encode::serialize(&b.tx), "round").unwrap();
+			w.store.put_participation(pid, "{}", "[]", "[]").unwrap();
+			w.store.set_participation(pid, "released", None, Some(&id)).unwrap();
+			w.store.set_participation_news_expiry(pid, 1_900_000_000).unwrap();
+			id
+		};
+
+		let round_a = release(&w, "p-a", &node.a[2]);
+		w.chain.new_command();
+		w.recheck().unwrap();
+		assert!(w.store.is_final_round(&round_a).unwrap());
+		assert_eq!(w.store.meta("tip_hash").unwrap(), Some(node.a[4].hash.to_string()));
+		if !grown {
+			w.store.set_meta("tip_anchors", "another anchor word").unwrap();
+		}
+		let baseline = |w: &Wallet| -> Vec<Option<String>> {
+			["tip_height", "tip_hash", "tip_anchors", TIP_FINALITY_MODE, TIP_FINAL_REF, ROUND_BLOCK_TIP, ANCHORED_ROUND_TIP]
+				.iter().map(|k| w.store.meta(k).unwrap()).collect()
+		};
+		let kept = baseline(&w);
+
+		let round_b = release(&w, "p-b", &node.b[3]);
+		node.follow(&node.a);
+		node.then_at("getrawtransaction", &node.b);
+		node.then_at("getblockchaininfo", &node.a);
+		w.chain.new_command();
+		let res = w.recheck().unwrap();
+		assert!(node.settled(), "the node was on b and came back");
+		assert_eq!(res["tip"]["hash"], json!(node.a[5].hash.to_string()), "the pass ran at 5a");
+		assert_eq!(res["reorganised"], json!(false));
+		assert_eq!(res["read_again"] != json!("all"), grown);
+		assert!(w.store.is_final_round(&round_a).unwrap(), "the final rounds are not replaced");
+		assert!(!w.store.is_final_round(&round_b).unwrap());
+		assert_eq!(w.store.meta("tip_hash").unwrap(), Some(node.a[4].hash.to_string()), "the baseline stays at 4a");
+		assert_eq!(baseline(&w), kept);
+		assert_eq!(w.store.located_rounds().unwrap(), BTreeSet::from([round_a.clone()]));
+		assert!(w.rechecked_at.borrow().is_none(), "the next command runs a complete pass");
+
+		// The next pass, all on a, moves the baseline.
+		w.chain.new_command();
+		w.recheck().unwrap();
+		assert_eq!(w.store.meta("tip_hash").unwrap(), Some(node.a[5].hash.to_string()));
+		assert!(w.store.is_final_round(&round_a).unwrap() && !w.store.is_final_round(&round_b).unwrap());
+
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn mixed_view_recheck_on_a_grown_chain_keeps_the_baseline_tip() {
+		mixed_pass_on_a_new_tip_records_nothing("mixed-view-grown", true);
+	}
+
+	#[test]
+	fn mixed_view_recheck_not_grown_does_not_replace_final_rounds() {
+		mixed_pass_on_a_new_tip_records_nothing("mixed-view-not-grown", false);
 	}
 }
