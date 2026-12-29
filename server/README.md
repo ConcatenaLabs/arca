@@ -4186,9 +4186,17 @@ final is marked final (and stays watched, since a rollback can take it out
 again), one not in the chain is broadcast again, and one whose input a final
 transaction of another txid has spent, whatever first watched that input, is
 marked lost, freeing the wallet coins it held: it can no longer confirm, and
-what depends on it learns so. So is a transaction of the watcher's the node
-refuses for a missing input whose own transaction is in no block of the
-followed chain, not in the mempool, and not one the nursery holds as pending:
+what depends on it learns so. So is a board the node refuses for a missing
+input once the nursery proves an input of the board or of an unconfirmed
+ancestor (within a bounded ancestor walk) is already spent in the active
+chain's UTXO set under a final block: the nursery marks the transaction lost
+and stops broadcasting it, and the boards service marks the board and its leaf
+lost. While no permanent conflict is proven (for example, an orphaned parent
+whose inputs remain unspent, or an unavailable ancestor beyond the walk limit),
+the board stays pending with exponential rebroadcast backoff so it recovers if
+its parent returns. So is a transaction of the watcher's the node refuses for
+a missing input whose own transaction is in no active block, not in the
+mempool, and not one the nursery holds as pending:
 a claim whose atom's issuance an anchor-driven reorganisation took out and
 another spend of the connector replaced, say. Nothing final ever spends an
 outpoint that does not exist, so the first rule never catches it; once it is
