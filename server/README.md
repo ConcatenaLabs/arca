@@ -1164,7 +1164,8 @@ script to pay). The server accepts it only when:
   leaf, that no other participation standing wants and that is not the
   operator's `S` (`operator_key`), and its key proof verifies
   (`bad_attestation`); every offboard pays a served
-  asset within its bounds to a script that is not an Arca script;
+  asset within its bounds to a standard output script (P2PKH, P2SH, P2WPKH,
+  P2WSH, or P2TR) that is not an Arca script;
 - the coins given up hold exactly what the outputs take plus the fee, and
   the fee covers the schedule;
 - the signer's record holds nothing under any coin's salt (the server asks

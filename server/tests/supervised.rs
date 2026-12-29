@@ -376,7 +376,7 @@ async fn a_frozen_holder_cannot_move_or_escape() {
 	let (w, _) = want_landing(&keypair("alice refresh"), z, alice2.valid(&r).value, alice.landing(allowance));
 	let (body, _) = participation_body(&[&alice2.held], &[w], &[], None, xonly(&r.s), r.chain);
 	refused("refresh by the frozen holder", r.http.post("submit_participation", &body), "frozen");
-	let off = server::participations::OutputRequest::Offboard { asset: z, value: alice2.valid(&r).value, script: op_true() };
+	let off = server::participations::OutputRequest::Offboard { asset: z, value: alice2.valid(&r).value, script: common::node::offboard_dest() };
 	let (body, _) = participation_body(&[&alice2.held], &[off], &[], None, xonly(&r.s), r.chain);
 	refused("offboard by the frozen holder", r.http.post("submit_participation", &body), "frozen");
 	let terms = arca_covenant::FillOrder {

@@ -95,10 +95,32 @@ async fn a_refused_unlock_neither_stalls_the_lane_nor_is_retried_every_poll() {
 
 	// OP_1 OP_1: 2 bytes, inside the server's bounds, non-standard for
 	// the node's relay policy, so its unlock is never taken.
+	// `submit_participation` refuses non-standard destinations, so verify that
+	// refusal first and then swap the stored output script on a standard
+	// submission before the round builds to exercise the unlock lane's backoff.
 	let nonstd = Script::from(vec![0x51, 0x51]);
-	let out = OutputRequest::Offboard { asset: x, value: PAID, script: nonstd };
+	let refused_out = OutputRequest::Offboard { asset: x, value: PAID, script: nonstd.clone() };
+	let (body, _) = participation_body(&[&bad], &[refused_out], &[(x, FEE)], None, xonly(&r.s), r.chain);
+	let resp = r.http.post("submit_participation", &body);
+	let (code, msg) = resp.refusal();
+	assert_eq!((resp.status, code.as_str()), (422, "out_of_bounds"), "non-standard offboard must be refused: {:?}", resp.json);
+	assert!(msg.contains("standard output script"), "unexpected refusal message: {:?}", resp.json);
+
+	let bad_to = Script::new_v0_wpkh(&elements::WPubkeyHash::hash(&keypair("refused lane bad, on-chain").public_key().serialize()));
+	let out = OutputRequest::Offboard { asset: x, value: PAID, script: bad_to };
 	let (body, bad_id) = participation_body(&[&bad], &[out], &[(x, FEE)], None, xonly(&r.s), r.chain);
 	assert_eq!(r.http.post("submit_participation", &body).ok()["state"], "pending");
+	{
+		let (db, conn) = tokio_postgres::connect(&r.db.url, tokio_postgres::NoTls).await.unwrap();
+		tokio::spawn(async move {
+			let _ = conn.await;
+		});
+		let n = db.execute(
+			"UPDATE participation_output SET script = $2 WHERE participation_id = $1 AND kind = 'offboard'",
+			&[&&bad_id[..], &nonstd.as_bytes()],
+		).await.unwrap();
+		assert_eq!(n, 1);
+	}
 	let to = Script::new_v0_wpkh(&elements::WPubkeyHash::hash(&keypair("refused lane good, on-chain").public_key().serialize()));
 	let out = OutputRequest::Offboard { asset: x, value: PAID, script: to.clone() };
 	let (body, good_id) = participation_body(&[&good], &[out], &[(x, FEE)], None, xonly(&r.s), r.chain);

@@ -159,7 +159,7 @@ async fn several_participants_in_two_assets() {
 	let (o, o2) = (keypair("O"), keypair("O, new"));
 	let (ho, tx_o) = credited_board(&mut r, &o, x).await;
 	let (wo, no) = want(&o2, x, 500_000);
-	let dest = node::op_true();
+	let dest = node::offboard_dest();
 	let off = OutputRequest::Offboard { asset: x, value: 400_000, script: dest.clone() };
 	let (body, id) = participation_body(&[&ho], &[wo, off], &[(x, 100_000)], None, s, chain);
 	let st_o = r.http.post("submit_participation", &body).ok();

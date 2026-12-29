@@ -54,6 +54,12 @@ pub fn op_true() -> Script {
 	Script::from(vec![0x51])
 }
 
+/// A standard P2WPKH script for offboard destinations in tests.
+pub fn offboard_dest() -> Script {
+	use elements::hashes::Hash;
+	Script::new_v0_wpkh(&elements::WPubkeyHash::hash(b"arca test offboard destination"))
+}
+
 /// The genesis block's free coins: their outpoint and output.
 pub fn free_coins(rt: &Regtest) -> (OutPoint, TxOut) {
 	let genesis = rt.client().genesis_hash().unwrap();

@@ -124,7 +124,7 @@ async fn each_asset_charges_its_own_schedule() {
 	// output's margin: a first offboard, over-paid, shows the margin.
 	let (coin1, _) = credited_board(&mut r, &keypair("asset fees: offboard 1"), x).await;
 	let (coin2, _) = credited_board(&mut r, &keypair("asset fees: offboard 2"), x).await;
-	let off = OutputRequest::Offboard { asset: x, value: 500_000, script: node::op_true() };
+	let off = OutputRequest::Offboard { asset: x, value: 500_000, script: node::offboard_dest() };
 	let (body, _) = participation_body(&[&coin1], &[off.clone()], &[(x, VALUE - 500_000)], None, s, chain);
 	let st = r.http.post("submit_participation", &body).ok();
 	let margin: u64 = st["outputs"][0]["margin"].as_str().unwrap().parse().unwrap();
