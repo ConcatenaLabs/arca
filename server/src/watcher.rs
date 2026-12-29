@@ -689,10 +689,14 @@ struct ReclaimPrefetch<'a> {
 struct CollectionPrefetch<'a> {
 	gen_before: u64,
 	tree_sightings: &'a HashMap<(i64, u32), Vec<crate::store::TreeOutput>>,
+	queried_parts: &'a HashSet<[u8; 32]>,
+	dist_ids: &'a HashSet<[u8; 32]>,
 	queried_leaves: &'a HashSet<[u8; 32]>,
 	leaves: &'a HashMap<[u8; 32], crate::store::LeafRow>,
 	queried_spent: &'a HashSet<[u8; 32]>,
 	forfeit_states: &'a HashMap<[u8; 32], (RoundState, bool)>,
+	queried_transfers: &'a HashSet<[u8; 32]>,
+	transfer_outputs: &'a HashMap<[u8; 32], Vec<[u8; 32]>>,
 	queried_scripts: &'a HashSet<Vec<u8>>,
 	script_sightings: &'a HashMap<Vec<u8>, bool>,
 	delegation_coins: Option<&'a crate::store::CoinReads>,
@@ -3469,70 +3473,146 @@ impl Watcher {
 		let mut held_for_fees = 0usize;
 		let mut atoms: HashSet<i64> = HashSet::new();
 		let mut pools = self.fee_pools().await?;
-		for id in board_ids {
-			let b = match self.store.board(&id).await? {
-				Some(b) if b.state == BoardState::Credited => b,
-				_ => continue,
-			};
-			let leaf = match self.store.leaf(&b.leaf_id).await? {
-				Some(l) if l.state == LeafState::Spent => l,
-				_ => continue,
-			};
-			let f = match self.live_forfeit(&leaf.leaf_id).await? {
-				Some(f) => f,
-				None => continue,
-			};
-			let p = match self.store.participation(&f.participation_id).await? {
-				Some(p) => p,
-				None => continue,
-			};
-			let round_final = self.store.round(f.round_id).await?.is_some_and(|r| r.state == RoundState::Final);
-			if p.state != ParticipationState::Released || !round_final {
+		for chunk in board_ids.chunks(SIGHTING_BATCH) {
+			let gen_before = self.finality.disconnect_gen();
+			let boards_map = self.store.boards_by_ids(chunk).await?;
+			let credited: Vec<crate::store::BoardRow> = chunk.iter()
+				.filter_map(|id| boards_map.get(id))
+				.filter(|b| b.state == BoardState::Credited)
+				.cloned()
+				.collect();
+			if credited.is_empty() {
 				continue;
 			}
-			let op = OutPoint::new(txid_of(&b.txid), b.vout);
-			if self.spending(&op).await? || self.unspent(op).await?.is_none() {
+			let credited_ids: Vec<[u8; 32]> = credited.iter().map(|b| b.leaf_id).collect();
+			let leaves_map = self.store.leaves_by_ids(&credited_ids).await?;
+			let spent_boards: Vec<crate::store::BoardRow> = credited.into_iter()
+				.filter(|b| leaves_map.get(&b.leaf_id).is_some_and(|l| l.state == LeafState::Spent))
+				.collect();
+			if spent_boards.is_empty() {
 				continue;
 			}
-			// Paced: within the block share, and claimable in time.
-			if waiting >= self.config.block_share_vbytes || !self.claimed_in_time(waiting, f.forfeit.refund_delay_units) {
-				held_back += 1;
+			let spent_ids: Vec<[u8; 32]> = spent_boards.iter().map(|b| b.leaf_id).collect();
+			let forfeit_states = self.store.live_forfeit_round_states(&spent_ids).await?;
+			let ready_boards: Vec<crate::store::BoardRow> = spent_boards.into_iter()
+				.filter(|b| forfeit_states.get(&b.leaf_id) == Some(&(RoundState::Final, true)))
+				.collect();
+			if ready_boards.is_empty() {
 				continue;
 			}
-			// Funded: a forfeit whose claim a wallet coin must pay goes out
-			// only while the pool covers it and its claim beside what is
-			// outstanding, twice over, since a coin pays a fee of at most
-			// half its value.
-			let asset = AssetId::from_byte_array(leaf.asset);
-			if let Some((fa, cost)) = self.coin_cost(asset).await? {
-				let (pool, owed) = pools.entry(fa).or_insert((0, 0));
-				if owed.saturating_add(cost).saturating_mul(2) > *pool {
-					held_for_fees += 1;
+			let raw_ops: Vec<([u8; 32], u32)> = ready_boards.iter().map(|b| (b.txid, b.vout)).collect();
+			let spending_ops = self.store.watcher_spends_batch(&raw_ops).await?;
+			let check_boards: Vec<&crate::store::BoardRow> = ready_boards.iter()
+				.filter(|b| !spending_ops.contains(&(b.txid, b.vout)))
+				.collect();
+			let mut unspent_by_leaf: HashMap<[u8; 32], Option<u64>> = HashMap::with_capacity(check_boards.len());
+			if !check_boards.is_empty() {
+				let rpc_ops: Vec<OutPoint> = check_boards.iter()
+					.map(|b| OutPoint::new(txid_of(&b.txid), b.vout))
+					.collect();
+				let batch_res = self.finality.call(move |c| c.unspent_batch(&rpc_ops, true)).await;
+				let unspent_statuses: Vec<Option<u64>> = match batch_res {
+					Ok(v) if v.len() == check_boards.len() => v,
+					Ok(v) => {
+						log::warn!(
+							"watcher: recover_boards unspent_batch returned {} entries for {} outpoints; falling back to per-item checks",
+							v.len(), check_boards.len(),
+						);
+						let mut per_item = Vec::with_capacity(check_boards.len());
+						for b in &check_boards {
+							per_item.push(self.unspent(OutPoint::new(txid_of(&b.txid), b.vout)).await?);
+						}
+						per_item
+					},
+					Err(e) => {
+						log::warn!("watcher: recover_boards unspent_batch failed ({}); falling back to per-item checks", e);
+						let mut per_item = Vec::with_capacity(check_boards.len());
+						for b in &check_boards {
+							per_item.push(self.unspent(OutPoint::new(txid_of(&b.txid), b.vout)).await?);
+						}
+						per_item
+					},
+				};
+				for (b, status) in check_boards.into_iter().zip(unspent_statuses) {
+					unspent_by_leaf.insert(b.leaf_id, status);
+				}
+			}
+			for b_pref in ready_boards {
+				let snap_valid = self.finality.disconnect_gen() == gen_before;
+				if snap_valid
+					&& (spending_ops.contains(&(b_pref.txid, b_pref.vout))
+						|| unspent_by_leaf.get(&b_pref.leaf_id).copied().flatten().is_none())
+				{
 					continue;
 				}
-				*owed += cost;
-			}
-			let r = async {
-				let coin = self.coin(&b.leaf_id).await?;
-				let (board, _) = coin.board().ok_or_else(|| WatcherError::Build("a board's coin is not a board".into()))?;
-				let (forfeit, pair) = self.forfeit(&coin, &f)?;
-				let (u, fee_coin, fee) = self.margin_or_coin(coin.asset, forfeit.margin, |fee| {
-					let u = forfeit.board_tx(&board, op, &pair, fee).map_err(|e| e.to_string())?;
-					let t = u.tx.clone();
-					Ok((u, t))
-				}).await?;
-				let vsize = u.tx.vsize() as u64;
-				let wallet = fee_coin.map(|c| (u.tx.input.len() - 1, c)).into_iter().collect();
-				let done = self.publish_forfeit(Ready { tx: u.tx, wallet, fee }, f.round_id, b.leaf_id.to_vec(),
-					format!("the forfeit of board {}, given up in round {}", hex(&b.leaf_id), f.round_id)).await?;
-				Ok::<_, WatcherError>(done.map(|_| vsize))
-			}.await;
-			if let Some(Some(vsize)) = Self::item(&format!("the board {}", hex(&b.leaf_id)), r)? {
-				waiting += vsize + CLAIM_INPUT_VSIZE;
-				// The round's atom of `M`, so the claim need not wait for it.
-				if atoms.insert(f.round_id) {
-					let r = self.connector_atom(f.round_id).await;
-					Self::item(&format!("the connector atom of round {}", f.round_id), r)?;
+				// Re-verify live store and chain state before pacing, fee-pool
+				// accounting, and publishing so mid-chunk spends, state changes,
+				// or disconnects never act on stale prefetch data.
+				let b = match self.store.board(&b_pref.leaf_id).await? {
+					Some(b) if b.state == BoardState::Credited => b,
+					_ => continue,
+				};
+				let leaf = match self.store.leaf(&b.leaf_id).await? {
+					Some(l) if l.state == LeafState::Spent => l,
+					_ => continue,
+				};
+				let f = match self.live_forfeit(&leaf.leaf_id).await? {
+					Some(f) => f,
+					None => continue,
+				};
+				let p = match self.store.participation(&f.participation_id).await? {
+					Some(p) => p,
+					None => continue,
+				};
+				let round_final = self.store.round(f.round_id).await?.is_some_and(|r| r.state == RoundState::Final);
+				if p.state != ParticipationState::Released || !round_final {
+					continue;
+				}
+				let op = OutPoint::new(txid_of(&b.txid), b.vout);
+				if self.spending(&op).await? || self.unspent(op).await?.is_none() {
+					continue;
+				}
+				// Paced: within the block share, and claimable in time.
+				if waiting >= self.config.block_share_vbytes || !self.claimed_in_time(waiting, f.forfeit.refund_delay_units) {
+					held_back += 1;
+					continue;
+				}
+				// Funded: a forfeit whose claim a wallet coin must pay goes out
+				// only while the pool covers it and its claim beside what is
+				// outstanding, twice over, since a coin pays a fee of at most
+				// half its value. Evaluate live per surviving board so mid-pass
+				// fee-rate or pause changes cannot bypass the pool check.
+				let asset = AssetId::from_byte_array(leaf.asset);
+				if let Some((fa, cost)) = self.coin_cost(asset).await? {
+					let (pool, owed) = pools.entry(fa).or_insert((0, 0));
+					if owed.saturating_add(cost).saturating_mul(2) > *pool {
+						held_for_fees += 1;
+						continue;
+					}
+					*owed += cost;
+				}
+				let r = async {
+					let coin = self.coin(&b.leaf_id).await?;
+					let (board, _) = coin.board().ok_or_else(|| WatcherError::Build("a board's coin is not a board".into()))?;
+					let (forfeit, pair) = self.forfeit(&coin, &f)?;
+					let (u, fee_coin, fee) = self.margin_or_coin(coin.asset, forfeit.margin, |fee| {
+						let u = forfeit.board_tx(&board, op, &pair, fee).map_err(|e| e.to_string())?;
+						let t = u.tx.clone();
+						Ok((u, t))
+					}).await?;
+					let vsize = u.tx.vsize() as u64;
+					let wallet = fee_coin.map(|c| (u.tx.input.len() - 1, c)).into_iter().collect();
+					let done = self.publish_forfeit(Ready { tx: u.tx, wallet, fee }, f.round_id, b.leaf_id.to_vec(),
+						format!("the forfeit of board {}, given up in round {}", hex(&b.leaf_id), f.round_id)).await?;
+					Ok::<_, WatcherError>(done.map(|_| vsize))
+				}.await;
+				if let Some(Some(vsize)) = Self::item(&format!("the board {}", hex(&b.leaf_id)), r)? {
+					waiting += vsize + CLAIM_INPUT_VSIZE;
+					// The round's atom of `M`, so the claim need not wait for it.
+					if atoms.insert(f.round_id) {
+						let r = self.connector_atom(f.round_id).await;
+						Self::item(&format!("the connector atom of round {}", f.round_id), r)?;
+					}
 				}
 			}
 		}
@@ -3574,34 +3654,102 @@ impl Watcher {
 		Err(WatcherError::Wallet(WalletError::NoFeeCoin(format!("no asset of {:?} is accepted for fees", self.fee_assets(asset)))))
 	}
 
+	/// Resolves the fallback fee asset for `asset` against a pass-scoped
+	/// `fee_rates` snapshot, caching per-asset results and wallet pause checks
+	/// for [`Self::fee_pools`].
+	async fn fallback_fee_asset(
+		&self,
+		asset: AssetId,
+		fee_rates: &BTreeMap<AssetId, u64>,
+		paused_cache: &mut HashMap<AssetId, bool>,
+		fallback_cache: &mut HashMap<AssetId, Option<AssetId>>,
+	) -> Result<Option<AssetId>, WatcherError> {
+		if let Some(cached) = fallback_cache.get(&asset) {
+			return Ok(*cached);
+		}
+		if fee_rates.get(&asset).is_some_and(|&r| r > 0) {
+			fallback_cache.insert(asset, None);
+			return Ok(None);
+		}
+		for fa in self.fee_assets(asset) {
+			if !fee_rates.get(&fa).is_some_and(|&r| r > 0) {
+				continue;
+			}
+			let paused = match paused_cache.get(&fa) {
+				Some(&p) => p,
+				None => {
+					let p = self.wallet.asset_paused(fa).await?;
+					paused_cache.insert(fa, p);
+					p
+				},
+			};
+			if paused {
+				continue;
+			}
+			fallback_cache.insert(asset, Some(fa));
+			return Ok(Some(fa));
+		}
+		Err(WatcherError::Wallet(WalletError::NoFeeCoin(format!("no asset of {:?} is accepted for fees", self.fee_assets(asset)))))
+	}
+
 	/// Each fee asset's pool, and what the forfeits published and not yet
 	/// claimed will take of it for their claims.
 	async fn fee_pools(&self) -> Result<BTreeMap<AssetId, (u64, u64)>, WatcherError> {
 		let mut pools: BTreeMap<AssetId, (u64, u64)> = BTreeMap::new();
-		for (txid, subject) in self.store.unclaimed_forfeits().await? {
-			let op = OutPoint::new(txid_of(&txid), 0);
-			if self.spending(&op).await? {
-				continue;
+		let unclaimed = self.store.unclaimed_forfeits().await?;
+		let mut active_assets: Vec<AssetId> = Vec::new();
+		let mut seen_assets: HashSet<AssetId> = HashSet::new();
+		let mut check_assets: Vec<AssetId> = Vec::new();
+		for chunk in unclaimed.chunks(SIGHTING_BATCH) {
+			let ops: Vec<([u8; 32], u32)> = chunk.iter().map(|(txid, _)| (*txid, 0)).collect();
+			let spending_ops = self.store.watcher_spends_batch(&ops).await?;
+			let mut leaf_ids: Vec<[u8; 32]> = Vec::new();
+			for (txid, subject) in chunk {
+				if spending_ops.contains(&(*txid, 0)) {
+					continue;
+				}
+				if let Ok(l) = <[u8; 32]>::try_from(subject.as_slice()) {
+					leaf_ids.push(l);
+				}
 			}
-			let leaf: [u8; 32] = match subject.try_into() {
-				Ok(l) => l,
-				Err(_) => continue,
-			};
-			let row = match self.store.leaf(&leaf).await? {
-				Some(r) => r,
-				None => continue,
-			};
-			if let Some((fa, _)) = self.coin_cost(AssetId::from_byte_array(row.asset)).await? {
-				let claim = self.wallet.fee_in(fa, CLAIM_INPUT_VSIZE + 150).await?;
+			let leaves = self.store.leaves_by_ids(&leaf_ids).await?;
+			for leaf in leaf_ids {
+				if let Some(row) = leaves.get(&leaf) {
+					let asset = AssetId::from_byte_array(row.asset);
+					active_assets.push(asset);
+					if seen_assets.insert(asset) {
+						check_assets.push(asset);
+					}
+				}
+			}
+		}
+		for fa in self.params.fee_assets() {
+			if seen_assets.insert(fa) {
+				check_assets.push(fa);
+			}
+		}
+		let fee_rates = fees::rates_snapshot_for(&self.finality, &check_assets).await
+			.map_err(|e| WatcherError::Chain(e.to_string()))?;
+		let mut paused_cache: HashMap<AssetId, bool> = HashMap::new();
+		let mut fallback_cache: HashMap<AssetId, Option<AssetId>> = HashMap::new();
+		let mut claim_fee_cache: HashMap<AssetId, u64> = HashMap::new();
+		for asset in active_assets {
+			if let Some(fa) = self.fallback_fee_asset(asset, &fee_rates, &mut paused_cache, &mut fallback_cache).await? {
+				let claim = match claim_fee_cache.get(&fa) {
+					Some(&c) => c,
+					None => {
+						let c = self.wallet.fee_in(fa, CLAIM_INPUT_VSIZE + 150).await?;
+						claim_fee_cache.insert(fa, c);
+						c
+					},
+				};
 				pools.entry(fa).or_insert((0, 0)).1 += claim;
 			}
 		}
-		let mut accepted_assets = Vec::new();
-		for fa in self.params.fee_assets() {
-			if self.accepted(fa).await?.is_some() {
-				accepted_assets.push(fa);
-			}
-		}
+		let accepted_assets: Vec<AssetId> = self.params.fee_assets()
+			.into_iter()
+			.filter(|fa| fee_rates.get(fa).is_some_and(|&r| r > 0))
+			.collect();
 		for (fa, pool) in self.wallet.fee_pools(&accepted_assets).await? {
 			pools.entry(fa).or_insert((0, 0)).0 = pool;
 		}
@@ -3988,18 +4136,66 @@ impl Watcher {
 	/// `max_claim_inputs`, against one atom of the round's connector asset.
 	async fn claim_forfeits(&self) -> Result<(), WatcherError> {
 		let mut by_round: BTreeMap<i64, Vec<Claimable>> = BTreeMap::new();
-		for (txid, subject) in self.store.unclaimed_forfeits().await? {
-			let leaf_id: [u8; 32] = match subject.try_into() {
-				Ok(l) => l,
-				Err(_) => continue,
-			};
-			let op = OutPoint::new(txid_of(&txid), 0);
-			if self.spending(&op).await? || !self.confirmed(op).await? {
+		let unclaimed = self.store.unclaimed_forfeits().await?;
+		for chunk in unclaimed.chunks(SIGHTING_BATCH) {
+			let gen_before = self.finality.disconnect_gen();
+			let parsed: Vec<([u8; 32], [u8; 32])> = chunk.iter()
+				.filter_map(|(txid, subject)| <[u8; 32]>::try_from(subject.as_slice()).ok().map(|l| (*txid, l)))
+				.collect();
+			if parsed.is_empty() {
 				continue;
 			}
-			let r = self.claimable(&leaf_id, op).await;
-			if let Some(Some(c)) = Self::item(&format!("the claim of coin {}'s forfeit", hex(&leaf_id)), r)? {
-				by_round.entry(c.round_id).or_default().push(c);
+			let raw_ops: Vec<([u8; 32], u32)> = parsed.iter().map(|(txid, _)| (*txid, 0)).collect();
+			let spending_ops = self.store.watcher_spends_batch(&raw_ops).await?;
+			let check: Vec<([u8; 32], [u8; 32])> = parsed.iter()
+				.copied()
+				.filter(|(txid, _)| !spending_ops.contains(&(*txid, 0)))
+				.collect();
+			let mut unspent_by_txid: HashMap<[u8; 32], Option<u64>> = HashMap::with_capacity(check.len());
+			if !check.is_empty() {
+				let rpc_ops: Vec<OutPoint> = check.iter().map(|(txid, _)| OutPoint::new(txid_of(txid), 0)).collect();
+				let batch_res = self.finality.call(move |c| c.unspent_batch(&rpc_ops, true)).await;
+				let statuses: Vec<Option<u64>> = match batch_res {
+					Ok(v) if v.len() == check.len() => v,
+					Ok(v) => {
+						log::warn!(
+							"watcher: claim_forfeits unspent_batch returned {} entries for {} outpoints; falling back to per-item checks",
+							v.len(), check.len(),
+						);
+						let mut per_item = Vec::with_capacity(check.len());
+						for (txid, _) in &check {
+							per_item.push(self.unspent(OutPoint::new(txid_of(txid), 0)).await?);
+						}
+						per_item
+					},
+					Err(e) => {
+						log::warn!("watcher: claim_forfeits unspent_batch failed ({}); falling back to per-item checks", e);
+						let mut per_item = Vec::with_capacity(check.len());
+						for (txid, _) in &check {
+							per_item.push(self.unspent(OutPoint::new(txid_of(txid), 0)).await?);
+						}
+						per_item
+					},
+				};
+				for ((txid, _), status) in check.into_iter().zip(statuses) {
+					unspent_by_txid.insert(txid, status);
+				}
+			}
+			for (txid, leaf_id) in parsed {
+				let op = OutPoint::new(txid_of(&txid), 0);
+				if self.finality.disconnect_gen() == gen_before {
+					if spending_ops.contains(&(txid, 0))
+						|| !unspent_by_txid.get(&txid).copied().flatten().is_some_and(|c| c > 0)
+					{
+						continue;
+					}
+				} else if self.spending(&op).await? || !self.confirmed(op).await? {
+					continue;
+				}
+				let r = self.claimable(&leaf_id, op).await;
+				if let Some(Some(c)) = Self::item(&format!("the claim of coin {}'s forfeit", hex(&leaf_id)), r)? {
+					by_round.entry(c.round_id).or_default().push(c);
+				}
 			}
 		}
 		for (round_id, list) in by_round {
@@ -6291,15 +6487,21 @@ impl Watcher {
 				},
 			};
 			let sightings_by_batch = self.store.tree_sightings_batch(&tree_keys).await?;
+			let mut queried_parts: HashSet<[u8; 32]> = HashSet::new();
+			let mut all_part_ids: Vec<[u8; 32]> = Vec::new();
 			let mut queried_leaves: HashSet<[u8; 32]> = HashSet::new();
 			let mut all_leaf_ids: Vec<[u8; 32]> = Vec::new();
 			for bls in leaves_by_batch.values() {
 				for bl in bls {
+					if queried_parts.insert(bl.participation_id) {
+						all_part_ids.push(bl.participation_id);
+					}
 					if queried_leaves.insert(bl.leaf_id) {
 						all_leaf_ids.push(bl.leaf_id);
 					}
 				}
 			}
+			let dist_ids = self.store.distribution_ids_batch(&all_part_ids).await?;
 			let leaves_map = self.store.leaves_by_ids(&all_leaf_ids).await?;
 			let mut queried_spent: HashSet<[u8; 32]> = HashSet::new();
 			let mut spent_ids: Vec<[u8; 32]> = Vec::new();
@@ -6314,14 +6516,26 @@ impl Watcher {
 				}
 			}
 			let forfeit_states = self.store.live_forfeit_round_states(&spent_ids).await?;
+			let mut queried_transfers: HashSet<[u8; 32]> = HashSet::new();
+			let mut transfer_ids: Vec<[u8; 32]> = Vec::new();
+			for &id in &spent_ids {
+				if !forfeit_states.contains_key(&id) && queried_transfers.insert(id) {
+					transfer_ids.push(id);
+				}
+			}
+			let transfer_outputs = self.store.transfer_outputs_batch(&transfer_ids).await?;
 			let script_sightings = self.store.script_sighting_presence_batch(&scripts).await?;
 			let prefetch = CollectionPrefetch {
 				gen_before,
 				tree_sightings: &sightings_by_batch,
+				queried_parts: &queried_parts,
+				dist_ids: &dist_ids,
 				queried_leaves: &queried_leaves,
 				leaves: &leaves_map,
 				queried_spent: &queried_spent,
 				forfeit_states: &forfeit_states,
+				queried_transfers: &queried_transfers,
+				transfer_outputs: &transfer_outputs,
 				queried_scripts: &queried_scripts,
 				script_sightings: &script_sightings,
 				delegation_coins: delegation_coins.as_ref(),
@@ -6466,7 +6680,16 @@ impl Watcher {
 			.filter(|(i, _)| !reclaimed(*i))
 			.map(|(_, bl)| bl.participation_id)
 			.collect();
-		let dist_ids = self.store.distribution_ids_batch(&part_ids).await?;
+		let owned_dist_ids;
+		let dist_ids = if prefetched_leaves.is_some()
+			&& self.finality.disconnect_gen() == prefetch.gen_before
+			&& part_ids.iter().all(|id| prefetch.queried_parts.contains(id))
+		{
+			prefetch.dist_ids
+		} else {
+			owned_dist_ids = self.store.distribution_ids_batch(&part_ids).await?;
+			&owned_dist_ids
+		};
 		let mut stack = vec![];
 		let mut claims = HashSet::new();
 		for (i, bl) in leaves.iter().enumerate() {
@@ -6531,7 +6754,13 @@ impl Watcher {
 						(false, Some((_, true))) => true,
 						(false, Some((_, false))) => continue,
 						(_, None) => {
-							let outs = self.store.transfer_outputs_of(&leaf).await?;
+							// `transfer_outputs_batch` omits queried leaves with no
+							// transfer outputs, so absence for a queried leaf equals `[]`.
+							let outs = if snap_valid && prefetch.queried_transfers.contains(&leaf) {
+								prefetch.transfer_outputs.get(&leaf).cloned().unwrap_or_default()
+							} else {
+								self.store.transfer_outputs_of(&leaf).await?
+							};
 							if early && !(self.all_given_up(&outs).await?
 								&& self.store.transfer_inputs_beside(&leaf).await?.iter().all(|i| here.contains(i)))
 							{
