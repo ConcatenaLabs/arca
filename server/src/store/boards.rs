@@ -121,6 +121,32 @@ impl Store {
 		r.as_ref().map(board_row).transpose()
 	}
 
+	/// Batched equivalent of [`Store::board`]: returns every board whose
+	/// `leaf_id` appears in `leaf_ids`.
+	pub async fn boards_by_ids(&self, leaf_ids: &[[u8; 32]]) -> Result<std::collections::HashMap<[u8; 32], BoardRow>, StoreError> {
+		if leaf_ids.is_empty() {
+			return Ok(std::collections::HashMap::new());
+		}
+		let mut unique: Vec<&[u8]> = Vec::with_capacity(leaf_ids.len());
+		let mut seen: std::collections::HashSet<&[u8; 32]> = std::collections::HashSet::with_capacity(leaf_ids.len());
+		for id in leaf_ids {
+			if seen.insert(id) {
+				unique.push(&id[..]);
+			}
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			&format!("SELECT {} FROM board WHERE leaf_id = ANY($1::bytea[])", BOARD_COLUMNS),
+			&[&unique],
+		).await?;
+		let mut out = std::collections::HashMap::with_capacity(rows.len());
+		for r in &rows {
+			let b = board_row(r)?;
+			out.insert(b.leaf_id, b);
+		}
+		Ok(out)
+	}
+
 	pub async fn boards_by_txid(&self, txid: &[u8; 32]) -> Result<Vec<BoardRow>, StoreError> {
 		let conn = self.conn().await?;
 		let rows = conn.query(&format!("SELECT {} FROM board WHERE txid = $1", BOARD_COLUMNS), &[&&txid[..]]).await?;

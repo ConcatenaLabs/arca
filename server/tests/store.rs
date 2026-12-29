@@ -2037,6 +2037,14 @@ async fn finality_transition_batch_store_methods_match_single_transitions() {
 	assert_eq!(s.board(&bid1).await.unwrap().unwrap().state, server::store::BoardState::Credited);
 	assert_eq!(s.leaf(&bid1).await.unwrap().unwrap().state, LeafState::Live);
 	assert_eq!(s.board(&bid_lost).await.unwrap().unwrap().state, server::store::BoardState::Lost);
+	assert!(s.boards_by_ids(&[]).await.unwrap().is_empty());
+	let by_ids = s.boards_by_ids(&[bid1, bid2, bid_lost, bid1, [0xeeu8; 32]]).await.unwrap();
+	assert_eq!(by_ids.len(), 3);
+	for id in [bid1, bid2, bid_lost] {
+		let scalar = s.board(&id).await.unwrap().unwrap();
+		let batched = by_ids.get(&id).expect("board present in boards_by_ids");
+		assert_eq!(batched, &scalar);
+	}
 	let (credits_b1, credited_at_is_some): (i32, bool) = conn.query_one(
 		"SELECT credits, credited_at IS NOT NULL FROM board WHERE leaf_id = $1",
 		&[&&bid1[..]],
