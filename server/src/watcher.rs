@@ -839,6 +839,30 @@ fn tree_outputs_all_confirmed_spent(
 			.all(|s| confirmed_spent.contains(&(s.txid, s.vout)))
 }
 
+/// Returns whether a batch in [`Watcher::collections`] can skip loading leaves,
+/// building Taproot trees, and walking delegations under unchanged `reclaim_gen`.
+///
+/// Only `Tree` batches already proven in `spent_zero_entry_trees` (root and
+/// every sighted `Node` confirmed-spent, zero `Entry` sightings) qualify:
+/// - For early (`owed_only`) collection, no transfer spanning another batch is
+///   followed, so `spent_zero_entry_trees` alone is sufficient.
+/// - For full (`!owed_only`) collection, every `batch_leaf` must additionally
+///   be in `fully_reclaimed` (`reclaimed_leaf` joined to a `final` `nursery_tx`),
+///   ensuring every lowest node was finally reclaimed on-chain (so every leaf
+///   would be placed in `left` and skipped by `collect_batch` anyway, and any
+///   unroll racing ahead of `tree_sighting` sync cannot satisfy `fully_reclaimed`).
+fn tree_collection_skippable(
+	kind: arca_covenant::BatchKind,
+	owed_only: bool,
+	key: (i64, u32),
+	spent_zero_entry_trees: &HashSet<(i64, u32)>,
+	fully_reclaimed: &HashSet<(i64, u32)>,
+) -> bool {
+	kind == arca_covenant::BatchKind::Tree
+		&& spent_zero_entry_trees.contains(&key)
+		&& (owed_only || fully_reclaimed.contains(&key))
+}
+
 #[derive(Default)]
 struct CheckpointSweeps {
 	gen: u64,
@@ -6447,11 +6471,32 @@ impl Watcher {
 			// disconnect between chunk filtering and `tree_sightings_batch`
 			// invalidates the chunk prefetch for all items.
 			let gen_before = self.finality.disconnect_gen();
-			let can_skip_chunk = gen_before == reclaim_gen;
+			let full_skip_candidates: Vec<(i64, u32)> = if gen_before == reclaim_gen {
+				chunk.iter()
+					.filter(|(r, b, owed_only)| {
+						!*owed_only
+							&& b.kind == arca_covenant::BatchKind::Tree
+							&& spent_zero_entry_trees.contains(&(r.round_id, b.vout))
+					})
+					.map(|(r, b, _)| (r.round_id, b.vout))
+					.collect()
+			} else {
+				Vec::new()
+			};
+			let fully_reclaimed: HashSet<(i64, u32)> = if full_skip_candidates.is_empty() {
+				HashSet::new()
+			} else {
+				match self.store.fully_reclaimed_batches_batch(&full_skip_candidates).await {
+					Ok(set) => set,
+					Err(e) => {
+						log::warn!("watcher: collection fully_reclaimed_batches_batch failed ({}); falling back to full collection checks", e);
+						HashSet::new()
+					},
+				}
+			};
+			let can_skip_chunk = gen_before == reclaim_gen && self.finality.disconnect_gen() == reclaim_gen;
 			let is_skippable = |r: &RoundRow, b: &crate::store::BatchRow, owed_only: bool| -> bool {
-				owed_only
-					&& b.kind == arca_covenant::BatchKind::Tree
-					&& spent_zero_entry_trees.contains(&(r.round_id, b.vout))
+				tree_collection_skippable(b.kind, owed_only, (r.round_id, b.vout), spent_zero_entry_trees, &fully_reclaimed)
 			};
 			let live_chunk: Vec<&(&RoundRow, &crate::store::BatchRow, bool)> = chunk.iter()
 				.filter(|(r, b, owed_only)| !(can_skip_chunk && is_skippable(r, b, *owed_only)))
@@ -8237,5 +8282,29 @@ mod tests {
 			assert_eq!(prefetch_calls.load(Ordering::SeqCst), 0);
 			assert_eq!(live_calls.load(Ordering::SeqCst), 1);
 		}
+	}
+
+	#[test]
+	fn tree_collection_skippable_requires_final_reclaim_for_full_collection() {
+		use std::collections::HashSet;
+		use arca_covenant::BatchKind;
+
+		let k = (42i64, 0u32);
+		let spent = HashSet::from([k]);
+		let reclaimed = HashSet::from([k]);
+		let empty: HashSet<(i64, u32)> = HashSet::new();
+
+		// Early (`owed_only = true`) skips spent zero-entry trees without needing `fully_reclaimed`.
+		assert!(super::tree_collection_skippable(BatchKind::Tree, true, k, &spent, &empty));
+		assert!(!super::tree_collection_skippable(BatchKind::Tree, true, k, &empty, &reclaimed));
+
+		// Full (`owed_only = false`) requires BOTH `spent_zero_entry_trees` AND `fully_reclaimed`.
+		assert!(super::tree_collection_skippable(BatchKind::Tree, false, k, &spent, &reclaimed));
+		assert!(!super::tree_collection_skippable(BatchKind::Tree, false, k, &spent, &empty));
+		assert!(!super::tree_collection_skippable(BatchKind::Tree, false, k, &empty, &reclaimed));
+
+		// Accumulator batches are never skipped by this fast path.
+		assert!(!super::tree_collection_skippable(BatchKind::Accumulator, true, k, &spent, &reclaimed));
+		assert!(!super::tree_collection_skippable(BatchKind::Accumulator, false, k, &spent, &reclaimed));
 	}
 }
