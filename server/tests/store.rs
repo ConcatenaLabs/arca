@@ -28,12 +28,12 @@ fn coin(n: u8, nonce: [u8; 32]) -> NewCoin {
 }
 
 /// The newest schema.
-const SCHEMA: i32 = 62;
+const SCHEMA: i32 = 63;
 
 /// What V17 and every migration after it add, taken away again, the latest
 /// first: with it, a test makes a database of an older schema from a new
 /// one, as a server before V17 left it.
-const UNDO_V17: &str = "DROP INDEX IF EXISTS leaf_live, block_by_certified_height, board_not_credited, wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
+const UNDO_V17: &str = "DROP INDEX IF EXISTS lightning_receive_unresolved, lightning_receive_active_state, leaf_live, block_by_certified_height, board_not_credited, wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
 	ALTER TABLE round DROP COLUMN held; ALTER TABLE lightning_send DROP COLUMN retry_seconds; ALTER TABLE lightning_receive DROP COLUMN early_preimage; DROP TABLE leaf_cursor_epoch; DROP TRIGGER leaf_served_on_leaf ON leaf; DROP TRIGGER leaf_served_on_binding ON leaf_mailbox;
 	DROP TRIGGER leaf_served_on_output ON transfer_output; DROP FUNCTION leaf_served_of_leaf(); DROP FUNCTION leaf_served_of_binding();
 	DROP FUNCTION leaf_served_of_output(); DROP TABLE leaf_served; DROP TABLE leaf_served_claim; DROP FUNCTION leaf_served_claim_done();
@@ -1508,14 +1508,20 @@ async fn v62_leaf_live_index_and_live_resting_orders() {
 	let live_ids: Vec<_> = live.iter().map(|r| (r.order_id, r.current_leaf)).collect();
 	assert_eq!(live_ids, expected.iter().map(|(o, c, _)| (*o, *c)).collect::<Vec<_>>());
 
+	let live_leaves = s.live_resting_order_leaves().await.unwrap();
+	assert_eq!(live_leaves, expected.iter().map(|(o, c, _)| (*o, *c)).collect::<Vec<_>>());
+
 	let with_rec = s.live_resting_orders_with_records().await.unwrap();
 	let got_rec: Vec<_> = with_rec.iter().map(|(r, rec)| (r.order_id, r.current_leaf, rec.clone())).collect();
 	assert_eq!(got_rec, expected);
 
-	// Verify PostgreSQL uses the V62 partial index for both exact production live resting-order queries.
+	// Verify PostgreSQL uses the V62 partial index for all three production live resting-order queries.
 	conn.batch_execute("ANALYZE leaf; ANALYZE resting_order; SET enable_seqscan = off;").await.unwrap();
 	for sql in [
 		"EXPLAIN SELECT r.order_id, r.maker_key, r.mailbox_key, r.record, r.credit_nonces, r.current_leaf, r.record_formats, r.fills_before
+		 FROM leaf l JOIN resting_order r ON r.current_leaf = l.leaf_id
+		 WHERE l.state = 'live'::leaf_state ORDER BY r.order_id",
+		"EXPLAIN SELECT r.order_id, r.current_leaf
 		 FROM leaf l JOIN resting_order r ON r.current_leaf = l.leaf_id
 		 WHERE l.state = 'live'::leaf_state ORDER BY r.order_id",
 		"EXPLAIN WITH live_orders AS MATERIALIZED (
@@ -1529,6 +1535,165 @@ async fn v62_leaf_live_index_and_live_resting_orders() {
 		let plan: String = conn.query(sql, &[]).await.unwrap()
 			.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>().join("\n");
 		assert!(plan.contains("leaf_live"), "expected leaf_live in plan:\n{plan}");
+	}
+}
+
+#[tokio::test]
+async fn v63_lightning_receive_indexes_and_receives_queries() {
+	use server::store::{NewReceive, ReceiveState};
+
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	// Verify both V63 partial indexes match their exact catalog structures.
+	for (name, col, pred) in [
+		(
+			"lightning_receive_active_state",
+			"state",
+			"(state = ANY (ARRAY['open'::text, 'accepted'::text]))",
+		),
+		(
+			"lightning_receive_unresolved",
+			"created_at",
+			"(((state = 'claimed'::text) AND (NOT settled)) OR ((state = 'cancelled'::text) AND (NOT failed_back)))",
+		),
+	] {
+		let valid: bool = conn.query_one(
+			"SELECT EXISTS (
+				SELECT 1
+				FROM pg_index i
+				JOIN pg_class c ON c.oid = i.indexrelid
+				JOIN pg_am am ON am.oid = c.relam
+				JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+				JOIN pg_opclass oc ON oc.oid = i.indclass[0]
+				WHERE i.indexrelid = to_regclass($1)
+				  AND i.indrelid = to_regclass('lightning_receive')
+				  AND i.indisvalid
+				  AND i.indisready
+				  AND NOT i.indisunique
+				  AND am.amname = 'btree'
+				  AND i.indnkeyatts = 1
+				  AND i.indnatts = 1
+				  AND i.indexprs IS NULL
+				  AND i.indoption[0] = 0
+				  AND i.indcollation[0] = a.attcollation
+				  AND oc.opcdefault
+				  AND oc.opcmethod = c.relam
+				  AND oc.opcintype = a.atttypid
+				  AND pg_get_indexdef(i.indexrelid, 1, false) = $2
+				  AND pg_get_expr(i.indpred, i.indrelid, false) = $3
+			)",
+			&[&name, &col, &pred],
+		).await.unwrap().get(0);
+		assert!(valid, "{name} must exist, be valid/ready, and match exact btree partial index spec");
+	}
+
+	// Verify V63 migration SQL is idempotent on valid pre-created indexes and rejects mismatched ones.
+	const V63_SQL: &str = include_str!("../schema/V63__lightning_receive_indexes.sql");
+	conn.batch_execute("BEGIN;").await.unwrap();
+	conn.batch_execute(V63_SQL).await.expect("V63 must succeed when both valid indexes already exist");
+	conn.batch_execute("ROLLBACK;").await.unwrap();
+
+	for (label, drop_name, bad_ddl) in [
+		("active-non-partial", "lightning_receive_active_state",
+			"CREATE INDEX lightning_receive_active_state ON lightning_receive (state);"),
+		("active-desc", "lightning_receive_active_state",
+			"CREATE INDEX lightning_receive_active_state ON lightning_receive (state DESC) WHERE state IN ('open', 'accepted');"),
+		("active-collation", "lightning_receive_active_state",
+			"CREATE INDEX lightning_receive_active_state ON lightning_receive (state COLLATE \"C\") WHERE state IN ('open', 'accepted');"),
+		("active-opclass", "lightning_receive_active_state",
+			"CREATE INDEX lightning_receive_active_state ON lightning_receive (state text_pattern_ops) WHERE state IN ('open', 'accepted');"),
+		("unresolved-non-partial", "lightning_receive_unresolved",
+			"CREATE INDEX lightning_receive_unresolved ON lightning_receive (created_at);"),
+		("unresolved-unique", "lightning_receive_unresolved",
+			"CREATE UNIQUE INDEX lightning_receive_unresolved ON lightning_receive (created_at) WHERE (state = 'claimed' AND NOT settled) OR (state = 'cancelled' AND NOT failed_back);"),
+		("unresolved-wrong-predicate", "lightning_receive_unresolved",
+			"CREATE INDEX lightning_receive_unresolved ON lightning_receive (created_at) WHERE state = 'claimed' AND NOT settled;"),
+		("unresolved-wrong-column", "lightning_receive_unresolved",
+			"CREATE INDEX lightning_receive_unresolved ON lightning_receive (payment_hash) WHERE (state = 'claimed' AND NOT settled) OR (state = 'cancelled' AND NOT failed_back);"),
+		("unresolved-desc", "lightning_receive_unresolved",
+			"CREATE INDEX lightning_receive_unresolved ON lightning_receive (created_at DESC) WHERE (state = 'claimed' AND NOT settled) OR (state = 'cancelled' AND NOT failed_back);"),
+	] {
+		conn.batch_execute(&format!("BEGIN; DROP INDEX {drop_name}; {bad_ddl}")).await.unwrap();
+		let err = conn.batch_execute(V63_SQL).await.expect_err(&format!("V63 must reject {label}"));
+		let msg = err.as_db_error().map(|d| d.message()).unwrap_or("");
+		assert!(msg.contains(&format!("V63 index {drop_name} missing, invalid, or mismatched")),
+			"unexpected error for {label}: {err} ({msg})");
+		conn.batch_execute("ROLLBACK;").await.unwrap();
+	}
+
+	let mk_recv = |tag: u8| NewReceive {
+		payment_hash: [tag; 32],
+		asset: [0xaa; 32],
+		amount: 10_000,
+		fee: 100,
+		invoice: format!("lnbc1test{tag}"),
+		expires_at: 1_900_000_000,
+		owner_key: [tag; 32],
+		owner_nonce: [tag; 32],
+		exit_delay_units: 12,
+		landing: None,
+		landing_allowance: None,
+		record_formats: vec![],
+	};
+
+	let h_open = [0x11u8; 32];
+	let h_accepted = [0x12u8; 32];
+	let h_claimed_unsettled = [0x13u8; 32];
+	let h_claimed_settled = [0x14u8; 32];
+	let h_cancelled_unfailed = [0x15u8; 32];
+	let h_cancelled_failed = [0x16u8; 32];
+
+	for tag in [0x11u8, 0x12, 0x13, 0x14, 0x15, 0x16] {
+		s.insert_receive(&mk_recv(tag)).await.unwrap();
+	}
+	for pid_tag in [0x22u8, 0x23, 0x24] {
+		conn.execute(
+			"INSERT INTO participation (participation_id, unlock_hash, preimage, state, refund_delay_units)
+			 VALUES ($1, $2, $3, 'pending', 10)",
+			&[&&[pid_tag; 32][..], &&[pid_tag + 0x40; 32][..], &&[pid_tag + 0x50; 32][..]],
+		).await.unwrap();
+	}
+	assert!(s.accept_receive(&h_accepted, &[0x22; 32], 1_800_000_000, 100).await.unwrap());
+	assert!(s.accept_receive(&h_claimed_unsettled, &[0x23; 32], 1_800_000_000, 100).await.unwrap());
+	assert!(s.claim_receive(&h_claimed_unsettled, &[0x33; 32]).await.unwrap());
+	assert!(s.accept_receive(&h_claimed_settled, &[0x24; 32], 1_800_000_000, 100).await.unwrap());
+	assert!(s.claim_receive(&h_claimed_settled, &[0x34; 32]).await.unwrap());
+	s.set_receive_settled(&h_claimed_settled).await.unwrap();
+	assert!(s.cancel_receive(&h_cancelled_unfailed, "timeout").await.unwrap());
+	assert!(s.cancel_receive(&h_cancelled_failed, "timeout").await.unwrap());
+	s.set_receive_failed_back(&h_cancelled_failed).await.unwrap();
+
+	let hashes = |rows: Vec<server::store::ReceiveRow>| -> Vec<[u8; 32]> {
+		rows.into_iter().map(|r| r.new.payment_hash).collect()
+	};
+	assert_eq!(hashes(s.receives_in(ReceiveState::Open).await.unwrap()), vec![h_open]);
+	assert_eq!(hashes(s.receives_in(ReceiveState::Accepted).await.unwrap()), vec![h_accepted]);
+	let mut claimed = hashes(s.receives_in(ReceiveState::Claimed).await.unwrap());
+	claimed.sort();
+	assert_eq!(claimed, vec![h_claimed_unsettled, h_claimed_settled]);
+	let mut cancelled = hashes(s.receives_in(ReceiveState::Cancelled).await.unwrap());
+	cancelled.sort();
+	assert_eq!(cancelled, vec![h_cancelled_unfailed, h_cancelled_failed]);
+	let mut unresolved = hashes(s.receives_unresolved().await.unwrap());
+	unresolved.sort();
+	assert_eq!(unresolved, vec![h_claimed_unsettled, h_cancelled_unfailed]);
+
+	// Verify PostgreSQL uses both partial indexes for production queries.
+	conn.batch_execute("ANALYZE lightning_receive; SET enable_seqscan = off;").await.unwrap();
+	for (sql, expected_idx) in [
+		("EXPLAIN SELECT payment_hash FROM lightning_receive WHERE (state = 'claimed' AND NOT settled) OR (state = 'cancelled' AND NOT failed_back) ORDER BY created_at",
+			"lightning_receive_unresolved"),
+		("EXPLAIN SELECT payment_hash FROM lightning_receive WHERE state = 'open' ORDER BY created_at",
+			"lightning_receive_active_state"),
+		("EXPLAIN SELECT payment_hash FROM lightning_receive WHERE state = 'accepted' ORDER BY created_at",
+			"lightning_receive_active_state"),
+	] {
+		let plan: String = conn.query(sql, &[]).await.unwrap()
+			.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>().join("\n");
+		assert!(plan.contains(expected_idx), "expected {expected_idx} in plan:\n{plan}");
 	}
 }
 

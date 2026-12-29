@@ -343,8 +343,18 @@ impl Store {
 	/// Every payment into the tree in `state`, oldest first.
 	pub async fn receives_in(&self, state: ReceiveState) -> Result<Vec<ReceiveRow>, StoreError> {
 		let conn = self.conn().await?;
-		let rows = conn.query(&format!("SELECT {} FROM lightning_receive WHERE state = $1 ORDER BY created_at", RECEIVE_COLUMNS),
-			&[&state.name()]).await?;
+		// Use static state literals so PostgreSQL can prove partial-index
+		// eligibility for `lightning_receive_active_state` (`'open'`, `'accepted'`).
+		let literal = match state {
+			ReceiveState::Open => "'open'",
+			ReceiveState::Accepted => "'accepted'",
+			ReceiveState::Claimed => "'claimed'",
+			ReceiveState::Cancelled => "'cancelled'",
+		};
+		let rows = conn.query(
+			&format!("SELECT {} FROM lightning_receive WHERE state = {} ORDER BY created_at", RECEIVE_COLUMNS, literal),
+			&[],
+		).await?;
 		rows.iter().map(receive_of).collect()
 	}
 
