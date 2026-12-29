@@ -276,7 +276,7 @@ impl Wallet {
 				}
 				let first = super::pay::first_expiry(&record).unwrap_or(u32::MAX);
 				let policy = self.followed_policy(first, now.expect("non-empty coins sets now"));
-				let resolved = self.accepted_bases(&record)
+				let resolved = self.accepted_bases(&record, &c.bases)
 					.ok()
 					.and_then(|txs| self.resolve(&record, &txs, &policy).ok())
 					.or_else(|| self.held(&c).ok().map(|(_, a)| a.valid));

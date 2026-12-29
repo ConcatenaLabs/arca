@@ -337,6 +337,7 @@ pub struct NonceRow {
 
 pub struct Store {
 	conn: Connection,
+	base_gen: std::cell::Cell<u64>,
 }
 
 fn db(e: rusqlite::Error) -> Error {
@@ -363,13 +364,13 @@ impl Store {
 		let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI
 			| rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(db)?;
 		conn.execute_batch("PRAGMA busy_timeout = 30000;").map_err(db)?;
-		Ok(Store { conn })
+		Ok(Store { conn, base_gen: std::cell::Cell::new(0) })
 	}
 
 	/// [`Self::open_read_only`] for a connection a program opened itself (a
 	/// browser worker's, on its own storage).
 	pub fn read_only_connection(conn: Connection) -> Store {
-		Store { conn }
+		Store { conn, base_gen: std::cell::Cell::new(0) }
 	}
 
 	/// The store's size and the rows of its largest tables.
@@ -396,7 +397,7 @@ impl Store {
 		conn.execute_batch("PRAGMA busy_timeout = 30000; PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -32768;")
 			.map_err(db)?;
 		conn.execute_batch(SCHEMA).map_err(db)?;
-		let mut store = Store { conn };
+		let mut store = Store { conn, base_gen: std::cell::Cell::new(0) };
 		store.add_column("participation", "news", "TEXT")?;
 		store.add_column("participation", "news_expiry", "INTEGER")?;
 		store.add_column("signer_seen", "signature", "TEXT")?;
@@ -1402,7 +1403,11 @@ impl Store {
 				s.index_batch_bases(&c.leaf_id, &c.bases)?;
 			}
 			Ok(())
-		})
+		})?;
+		if self.bases_need_index_refresh(&c.bases) {
+			self.bump_base_gen();
+		}
+		Ok(())
 	}
 
 	fn coin_row(r: &rusqlite::Row) -> rusqlite::Result<CoinRow> {
@@ -1664,7 +1669,9 @@ impl Store {
 				s.index_batch_bases(leaf_id, bases)?;
 			}
 			Ok(())
-		})
+		})?;
+		self.bump_base_gen();
+		Ok(())
 	}
 
 	pub fn set_coin_record(&self, leaf_id: &str, record: &[u8]) -> Result<(), Error> {
@@ -1674,13 +1681,74 @@ impl Store {
 
 	// --- transactions ---
 
+	fn bump_base_gen(&self) {
+		self.base_gen.set(self.base_gen.get().wrapping_add(1));
+	}
+
+	/// True when any txid in `bases` is not already stored with `role = 'base'`
+	/// (so a coin write referencing a `role = 'round'` or pre-inserted tx must
+	/// trigger a `base_index` reload, whereas coins whose bases were already
+	/// indexed via `put_tx(..., "base")` avoid quadratic rebuilds).
+	fn bases_need_index_refresh(&self, bases: &[String]) -> bool {
+		bases.iter().any(|txid| {
+			!matches!(
+				self.conn.query_row("SELECT role FROM tx WHERE txid = ?1", params![txid], |r| r.get::<_, String>(0)),
+				Ok(ref role) if role == "base"
+			)
+		})
+	}
+
 	pub fn put_tx(&self, txid: &str, raw: &[u8], role: &str) -> Result<(), Error> {
-		self.conn.execute("INSERT OR IGNORE INTO tx (txid, raw, role) VALUES (?1, ?2, ?3)", params![txid, raw, role]).map_err(db)?;
+		let changed = if role == "base" {
+			// Refresh rowid and role so a re-confirmed replacement base
+			// (including A -> B -> A reorgs or a tx earlier stored under
+			// another role) becomes the newest base row on reload, while
+			// preserving any previously stored raw bytes (witness/proofs).
+			self.conn.execute(
+				"INSERT OR REPLACE INTO tx (txid, raw, role) VALUES (?1, COALESCE((SELECT raw FROM tx WHERE txid = ?1), ?2), ?3)",
+				params![txid, raw, role],
+			).map_err(db)?
+		} else {
+			self.conn.execute("INSERT OR IGNORE INTO tx (txid, raw, role) VALUES (?1, ?2, ?3)", params![txid, raw, role]).map_err(db)?
+		};
+		if changed > 0 {
+			self.bump_base_gen();
+		}
 		Ok(())
 	}
 
 	pub fn tx(&self, txid: &str) -> Result<Option<Vec<u8>>, Error> {
 		self.conn.query_row("SELECT raw FROM tx WHERE txid = ?1", params![txid], |r| r.get(0)).optional().map_err(db)
+	}
+
+	/// O(1) watermark detecting same-connection mutations (`base_gen`) and
+	/// cross-connection commits (`PRAGMA data_version`) without table scans.
+	pub fn base_watermark(&self) -> Result<(u64, i64), Error> {
+		let data_version: i64 = self.conn.query_row("PRAGMA data_version", [], |r| r.get(0)).map_err(db)?;
+		Ok((self.base_gen.get(), data_version))
+	}
+
+	/// Every stored `role = 'base'` transaction, newest first so a replacement
+	/// base recorded after a reorg takes precedence over an older one.
+	pub fn base_txs(&self) -> Result<Vec<(String, Vec<u8>)>, Error> {
+		let mut st = self.conn.prepare("SELECT txid, raw FROM tx WHERE role = 'base' ORDER BY rowid DESC").map_err(db)?;
+		let rows = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))).map_err(db)?
+			.collect::<Result<Vec<_>, _>>().map_err(db)?;
+		Ok(rows)
+	}
+
+	/// Every base txid listed on rows in `coin`, read without deserializing
+	/// coin record blobs.
+	pub fn coin_base_txids(&self) -> Result<Vec<String>, Error> {
+		let mut st = self.conn.prepare("SELECT bases FROM coin ORDER BY rowid DESC").map_err(db)?;
+		let mut out = vec![];
+		let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(db)?;
+		for row in rows {
+			let s = row.map_err(db)?;
+			let list: Vec<String> = serde_json::from_str(&s).map_err(|e| Error::Store(format!("corrupt coin bases JSON: {}", e)))?;
+			out.extend(list);
+		}
+		Ok(out)
 	}
 
 	// --- participations ---
@@ -2530,13 +2598,11 @@ impl Store {
 	/// Runs `f` in one database transaction.
 	pub fn atomically<T>(&mut self, f: impl FnOnce(&Store) -> Result<T, Error>) -> Result<T, Error> {
 		self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
-		match f(self) {
-			Ok(v) => {
-				self.conn.execute_batch("COMMIT").map_err(db)?;
-				Ok(v)
-			},
+		match f(self).and_then(|v| self.conn.execute_batch("COMMIT").map_err(db).map(|_| v)) {
+			Ok(v) => Ok(v),
 			Err(e) => {
 				let _ = self.conn.execute_batch("ROLLBACK");
+				self.bump_base_gen();
 				Err(e)
 			},
 		}
@@ -2555,6 +2621,7 @@ impl Store {
 			Ok(v) => Ok(v),
 			Err(e) => {
 				let _ = self.conn.execute_batch(rollback);
+				self.bump_base_gen();
 				Err(e)
 			},
 		}
@@ -3663,6 +3730,7 @@ impl Store {
 			};
 			Ok((del, preserved))
 		})?;
+		self.bump_base_gen();
 
 		let (vacuumed, vacuum_error) = if opts.vacuum {
 			match self.conn.execute_batch("VACUUM;") {

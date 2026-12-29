@@ -1307,7 +1307,7 @@ impl Wallet {
 			if self.store.has_fill_spends_by(&c.leaf_id)? {
 				continue;
 			}
-			let bases = self.accepted_bases(&record)
+			let bases = self.accepted_bases(&record, &c.bases)
 				.map_err(|e| Error::Missing(format!("cannot load bases for held fill coin {} for fill-spend check: {}", c.leaf_id, e)))?;
 			let valid = self.resolve(&record, &bases, &self.followed_policy(c.expiry, now))
 				.map_err(|e| Error::Missing(format!("cannot verify held fill coin {} for fill-spend check: {}", c.leaf_id, e)))?;
@@ -2670,7 +2670,7 @@ impl Wallet {
 	/// A coin the store holds, checked as held, if it still checks.
 	fn held_valid(&self, c: &super::store::CoinRow, now: MedianTime) -> Option<ValidCoin> {
 		let record = Self::record_of(c).ok()?;
-		let bases = self.accepted_bases(&record).ok()?;
+		let bases = self.accepted_bases(&record, &c.bases).ok()?;
 		self.resolve(&record, &bases, &self.followed_policy(c.expiry, now)).ok()
 	}
 

@@ -1318,8 +1318,7 @@ impl Wallet {
 		let record = Self::record_of(&row)?;
 		let now = self.now()?;
 		let policy = self.followed_policy(row.expiry, now);
-		let txs = self.accepted_bases(&record)?;
-		let coin = self.resolve(&record, &txs, &policy).map_err(|e| Error::Refused(e.to_string()))?;
+		let coin = self.resolve_for_exit(&record, &row.bases, &policy)?;
 		let key = self.coin_key(&row.owner_nonce)?;
 		let prior: Value = match self.store.exit(leaf_id)? {
 			Some((_, j, _)) => serde_json::from_str(&j).map_err(|e| Error::Store(e.to_string()))?,
@@ -1478,8 +1477,7 @@ impl Wallet {
 		// its expiry once that has passed; where its path is now is the
 		// chain's.
 		let policy = self.followed_policy(row.expiry, now);
-		let txs = self.accepted_bases(&record)?;
-		let coin = self.resolve(&record, &txs, &policy).map_err(|e| Error::Refused(e.to_string()))?;
+		let coin = self.resolve_for_exit(&record, &row.bases, &policy)?;
 		let key = self.coin_key(&row.owner_nonce)?;
 		let prior: Value = match self.store.exit(leaf_id)? {
 			Some((_, j, _)) => serde_json::from_str(&j).map_err(|e| Error::Store(e.to_string()))?,
@@ -2147,18 +2145,17 @@ impl Wallet {
 		let via = prior["via"].as_str().unwrap_or("").to_string();
 		// The coin whose record shows the trade: one the wallet keeps, or,
 		// for a coin it refused when it read it, the record the return kept.
-		let (record, expiry) = match self.store.coin(&via)? {
-			Some(vrow) => (Self::record_of(&vrow)?, vrow.expiry),
+		let (record, expiry, via_bases) = match self.store.coin(&via)? {
+			Some(vrow) => (Self::record_of(&vrow)?, vrow.expiry, vrow.bases),
 			None => {
 				let r = prior["via_record"].as_str().ok_or_else(|| Error::Store(format!("no coin {}", via)))?;
 				let r = CoinRecord::from_bytes(&super::chain::unhex(r)?).map_err(|e| Error::Store(e.to_string()))?;
-				(r, prior["via_expiry"].as_u64().unwrap_or(u32::MAX as u64) as u32)
+				(r, prior["via_expiry"].as_u64().unwrap_or(u32::MAX as u64) as u32, vec![])
 			},
 		};
 		let now = self.now()?;
 		let policy = self.followed_policy(expiry, now);
-		let txs = self.accepted_bases(&record)?;
-		let vcoin = self.resolve(&record, &txs, &policy).map_err(|e| Error::Refused(e.to_string()))?;
+		let vcoin = self.resolve_for_exit(&record, &via_bases, &policy)?;
 		let mut spends = vec![];
 		Self::spends_of(&vcoin, &mut spends);
 		let (i, marker) = spends.iter().find_map(|(ins, _, m)| ins.iter().find(|i| i.coin.id.to_string() == leaf_id).map(|i| (i.clone(), m.clone())))

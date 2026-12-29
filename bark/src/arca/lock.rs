@@ -1610,7 +1610,7 @@ impl Wallet {
 		let (_, a) = self.held_followed(row)?;
 		let coin = a.valid;
 		let bytes = record.to_bytes().map_err(|e| Error::Refused(e.to_string()))?;
-		let bases = self.accepted_bases(&record)?;
+		let bases: Vec<_> = a.bases.into_iter().map(|(t, _)| t).collect();
 		let preimage = rec["preimage"].as_str().map(String::from);
 		let id = hex(&lock_deposit_id(&bytes, role));
 		// Signed once: an ending fits the leaf at any outpoint.

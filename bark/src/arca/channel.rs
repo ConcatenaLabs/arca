@@ -980,7 +980,7 @@ impl Wallet {
 			Some(at) => at,
 			None => {
 				let policy_w = self.followed_policy(row.expiry, now);
-				let txs = self.accepted_bases(&record)?;
+				let txs = self.accepted_bases(&record, &row.bases)?;
 				let coin = self.resolve(&record, &txs, &policy_w).map_err(|e| Error::Refused(e.to_string()))?;
 				// Its leaf published by someone else, and spent since (a
 				// state settled while the wallet was away): followed from
