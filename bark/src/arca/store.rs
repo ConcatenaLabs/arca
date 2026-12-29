@@ -195,6 +195,7 @@ CREATE INDEX IF NOT EXISTS forfeit_participation ON forfeit(participation);
 CREATE INDEX IF NOT EXISTS forfeit_round ON forfeit(round);
 CREATE INDEX IF NOT EXISTS forfeit_state ON forfeit(state);
 CREATE TABLE IF NOT EXISTS used_salt (salt BLOB PRIMARY KEY, leaf_id TEXT NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS used_salt_leaf_id ON used_salt(leaf_id);
 CREATE TABLE IF NOT EXISTS final_round (round TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS tower_sealed (id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tower_hint (hint TEXT NOT NULL, id TEXT NOT NULL, k INTEGER NOT NULL, PRIMARY KEY (hint, id));
@@ -1480,8 +1481,23 @@ impl Store {
 		{
 			return Ok(Some(id));
 		}
+		self.salt_pruned(salt)
+	}
+
+	/// The leaf id of a pruned coin whose `salt` is recorded in `used_salt`.
+	pub fn salt_pruned(&self, salt: &[u8; 32]) -> Result<Option<String>, Error> {
 		self.conn.query_row("SELECT leaf_id FROM used_salt WHERE salt = ?1", params![&salt[..]], |r| r.get::<_, String>(0))
 			.optional().map_err(db)
+	}
+
+	/// Whether `leaf_id` belongs to a coin this wallet previously held and
+	/// pruned into `used_salt`.
+	pub fn pruned_leaf(&self, leaf_id: &str) -> Result<bool, Error> {
+		if leaf_id.is_empty() {
+			return Ok(false);
+		}
+		Ok(self.conn.query_row("SELECT 1 FROM used_salt WHERE leaf_id = ?1 LIMIT 1", params![leaf_id], |_| Ok(()))
+			.optional().map_err(db)?.is_some())
 	}
 
 	/// The state of coin `leaf_id`, without reading its record BLOB.

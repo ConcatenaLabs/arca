@@ -834,6 +834,20 @@ pub(crate) fn owner_of(record: &CoinRecord) -> (XOnlyPublicKey, [u8; 32]) {
 	}
 }
 
+/// The leaf salt named directly in `record`, when it is not derived from a fill.
+pub(crate) fn salt_of(record: &CoinRecord) -> Option<[u8; 32]> {
+	match record {
+		CoinRecord::Leaf { record, .. } => Some(record.salt()),
+		CoinRecord::Accumulator { record, .. } => Some(record.salt()),
+		CoinRecord::Transfer(t) => Some(t.leaf.salt()),
+		CoinRecord::Board(b) => Some(b.salt()),
+		CoinRecord::Fill(f) => match f.leaf {
+			arca_covenant::transfer::FillLeaf::New(l) => Some(l.salt()),
+			arca_covenant::transfer::FillLeaf::Credit { .. } | arca_covenant::transfer::FillLeaf::Rest { .. } => None,
+		},
+	}
+}
+
 /// The direction of a coin's `htlc-1` leaf, when it is one.
 pub(crate) fn htlc_of(record: &CoinRecord) -> Option<arca_covenant::HtlcDirection> {
 	htlc_terms_of(record).map(|t| t.direction)
@@ -3624,6 +3638,18 @@ impl Wallet {
 			Some((k, n)) => record.validate(&txs, policy, k, n),
 			None => self.resolve(record, &txs, policy),
 		}.map_err(|e| Error::Refused(e.to_string()))?;
+		self.finish_assess(valid, txs, prefetch_unspent)
+	}
+
+	/// Prefetches chain state and reads finality for `txs` after `record` has
+	/// already validated into `valid`, avoiding redundant `base_txs` lookups
+	/// when callers retry validation under multiple policies.
+	pub(crate) fn finish_assess(
+		&self,
+		valid: ValidCoin,
+		txs: Vec<Transaction>,
+		prefetch_unspent: bool,
+	) -> Result<Assessed, Error> {
 		let txids: Vec<Txid> = txs.iter().map(|t| t.txid()).collect();
 		if prefetch_unspent {
 			// Where each base is, its block's header, and whether each output the
@@ -3635,7 +3661,7 @@ impl Wallet {
 		} else {
 			self.chain.read_ahead_finality(&txids);
 		}
-		let mut bases = vec![];
+		let mut bases = Vec::with_capacity(txs.len());
 		for t in txs {
 			let f = self.chain.finality(&t.txid())?;
 			bases.push((t, f));

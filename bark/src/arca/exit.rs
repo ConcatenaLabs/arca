@@ -3122,7 +3122,10 @@ impl Wallet {
 		// Payments received over Lightning: a held one's participation taken
 		// up as the wallet's own, a leaf the wallet holds claimed.
 		step!("receives", |w: &mut Self| if w.talks(talk) { arr(w.progress_receives()) } else { json!([]) });
-		step!("mailbox", |w: &mut Self| if gone || w.talks(talk) { w.mailbox().unwrap_or_else(err) } else { waiting() });
+		step!("mailbox", |w: &mut Self| if gone || w.talks(talk) {
+			let reread_ms = deadline.map(|d| within(Some(d), super::pay::SYNC_REREAD_MS));
+			w.mailbox_within(reread_ms).unwrap_or_else(err)
+		} else { waiting() });
 		// Locks between two holders: a held one claimed once its preimage is
 		// known, one the wallet made marked paid once claimed, or refunded
 		// from its timeout.
