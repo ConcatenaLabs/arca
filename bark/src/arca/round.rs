@@ -1658,6 +1658,23 @@ impl Wallet {
 		Ok(out)
 	}
 
+	/// Total value of coins in pending refreshes of `asset` (which
+	/// [`Self::free_refreshes`] may take back) whose leaves allow a
+	/// checkpoint exit.
+	pub(crate) fn exit_capable_pending_refresh_value(&self, asset: AssetId) -> Result<u64, Error> {
+		let mut sum = 0u64;
+		for (_, given) in self.pending_refreshes_of(asset)? {
+			for l in given {
+				if let Some(c) = self.store.coin(&l)?.filter(|c| c.asset == asset.to_string()) {
+					if Self::record_of(&c).ok().and_then(|r| r.terms().ok()).is_none_or(|t| t.exit_allowed()) {
+						sum = sum.saturating_add(c.value);
+					}
+				}
+			}
+		}
+		Ok(sum)
+	}
+
 	/// Takes back every refresh of the wallet's in `asset` that the operator
 	/// still holds pending (not a take, a distribution or an offboard), so a
 	/// payment or a trade the live coins of `asset` cannot cover can use the
