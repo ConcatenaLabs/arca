@@ -3190,3 +3190,162 @@ async fn reclaim_and_collection_batch_queries_match_scalar_semantics() {
 	assert_eq!(cached_after_delete, scalar_consents);
 	assert_eq!(server::delegations::node_consents(&s, &nc_slots, nc_node).await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn fully_reclaimed_batches_batch_and_bounded_batch_pagination() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	let asset = [0x61u8; 32];
+	let no_sweep = arca_covenant::clock::no_sweep_token().into_inner().to_byte_array();
+	let r1: i64 = conn.query_one(
+		"INSERT INTO round (txid, tx, fee_asset, fee, state, created_mtp)
+		 VALUES ($1, $2, $3, 100, 'final', 1000) RETURNING round_id",
+		&[&&[0x11u8; 32][..], &&vec![0x02u8, 0x00][..], &&asset[..]],
+	).await.unwrap().get(0);
+	let r_lost: i64 = conn.query_one(
+		"INSERT INTO round (txid, tx, fee_asset, fee, state, created_mtp)
+		 VALUES ($1, $2, $3, 100, 'lost', 1001) RETURNING round_id",
+		&[&&[0x12u8; 32][..], &&vec![0x02u8, 0x00][..], &&asset[..]],
+	).await.unwrap().get(0);
+	let r2: i64 = conn.query_one(
+		"INSERT INTO round (txid, tx, fee_asset, fee, state, created_mtp)
+		 VALUES ($1, $2, $3, 100, 'final', 1002) RETURNING round_id",
+		&[&&[0x13u8; 32][..], &&vec![0x02u8, 0x00][..], &&asset[..]],
+	).await.unwrap().get(0);
+
+	let pid = [0x21u8; 32];
+	conn.execute(
+		"INSERT INTO participation (participation_id, unlock_hash, preimage, attempt, round_id, state, refund_delay_units)
+		 VALUES ($1, $2, $3, 1, $4, 'released', 338)",
+		&[&&pid[..], &&[0x22u8; 32][..], &&[0x23u8; 32][..], &r1],
+	).await.unwrap();
+
+	// Batches:
+	// (r1, 0): 2 leaves, both reclaimed by a final nursery_tx -> INCLUDED
+	// (r1, 1): 2 leaves, 1 final + 1 pending reclaim -> EXCLUDED
+	// (r1, 2): 1 leaf, reclaimed only by a lost nursery_tx -> EXCLUDED
+	// (r1, 3): 1 leaf, never reclaimed -> EXCLUDED
+	// (r1, 4): 0 leaves (empty) -> EXCLUDED
+	// (r_lost, 0): lost round batch -> excluded from batches_after / batches_with_a_sweep_after
+	// (r2, 0): 1 leaf, final-reclaimed, sweep token -> INCLUDED
+	// (r2, 1): 1 leaf, final-reclaimed, sweep token -> INCLUDED
+	let batch_rows: &[(i64, i32, [u8; 32])] = &[
+		(r1, 0, [0xa0u8; 32]),
+		(r1, 1, [0xa1u8; 32]),
+		(r1, 2, no_sweep),
+		(r1, 3, no_sweep),
+		(r1, 4, no_sweep),
+		(r_lost, 0, [0xa5u8; 32]),
+		(r2, 0, [0xa6u8; 32]),
+		(r2, 1, [0xa7u8; 32]),
+	];
+	for &(rid, vout, tok) in batch_rows {
+		conn.execute(
+			"INSERT INTO batch (round_id, vout, asset, value, token, token_vout, issuer_txid, issuer_vout, schedule, burn, radix, reserve_kind, reserve_a, reserve_b, min_leaf, kind)
+			 VALUES ($1, $2, $3, 1000, $4, $5, $6, 0, $7, false, 2, 'fixed', 0, 0, 1, 'tree')",
+			&[&rid, &vout, &&asset[..], &&tok[..], &(vout + 10), &&[0x19u8; 32][..], &&vec![0u8][..]],
+		).await.unwrap();
+	}
+
+	let leaf_specs: &[(u8, i64, i32, i32)] = &[
+		(10, r1, 0, 0), // 0
+		(11, r1, 0, 1), // 1
+		(12, r1, 1, 0), // 2
+		(13, r1, 1, 1), // 3
+		(14, r1, 2, 0), // 4
+		(15, r1, 3, 0), // 5
+		(16, r2, 0, 0), // 6
+		(17, r2, 1, 0), // 7
+	];
+	let mut coins = Vec::new();
+	let mut nonces = Vec::new();
+	for &(tag, _, _, _) in leaf_specs {
+		let op_nonce = s.issue_nonce().await.unwrap();
+		let mut c = coin(tag, op_nonce);
+		c.kind = LeafKind::Batch;
+		c.asset = asset;
+		c.value = 500;
+		c.state = LeafState::Live;
+		c.scripts = vec![NewScript { script_pubkey: c.script_pubkey.clone(), kind: ScriptKind::Leaf }];
+		nonces.push(op_nonce);
+		coins.push(c);
+	}
+	let ids: Vec<[u8; 32]> = coins.iter().map(|c| c.leaf_id).collect();
+	s.insert_coins(&coins).await.unwrap();
+	for (i, &(_, rid, vout, idx)) in leaf_specs.iter().enumerate() {
+		conn.execute(
+			"INSERT INTO batch_leaf (leaf_id, round_id, vout, idx, participation_id, output_idx, attempt, template, owner_key, owner_nonce, operator_nonce, exit_delay_units, value, unlock_hash, record)
+			 VALUES ($1, $2, $3, $4, $5, $6, 1, 'pay', $7, $8, $9, 10, 500, $10, $11)",
+			&[
+				&&ids[i][..], &rid, &vout, &idx, &&pid[..], &(i as i16),
+				&&coins[i].owner_key[..], &&[0x56u8; 32][..], &&nonces[i][..],
+				&&[0x57u8; 32][..], &&vec![1u8][..],
+			],
+		).await.unwrap();
+	}
+
+	let tx_final = [0xd1u8; 32];
+	let tx_pending = [0xd2u8; 32];
+	let tx_lost = [0xd3u8; 32];
+	for txid in [tx_final, tx_pending, tx_lost] {
+		s.nursery_insert(&txid, &[0x02, 0x00], "watcher", None, &[]).await.unwrap();
+	}
+	s.nursery_set_state(&tx_final, server::store::NurseryState::Final).await.unwrap();
+	s.nursery_set_state(&tx_lost, server::store::NurseryState::Lost).await.unwrap();
+
+	s.insert_reclaimed_leaves(&tx_final, &[ids[0], ids[1], ids[2], ids[6], ids[7]]).await.unwrap();
+	s.insert_reclaimed_leaves(&tx_pending, &[ids[3]]).await.unwrap();
+	s.insert_reclaimed_leaves(&tx_lost, &[ids[4]]).await.unwrap();
+	// Retry success: a leaf that failed once (lost) and later succeeded (final) must qualify.
+	s.insert_reclaimed_leaves(&tx_lost, &[ids[0]]).await.unwrap();
+	// Orphan reclaimed_leaf with no matching nursery_tx (publish rejected) must not qualify.
+	let tx_orphan = [0xd4u8; 32];
+	s.insert_reclaimed_leaves(&tx_orphan, &[ids[5]]).await.unwrap();
+
+	assert!(s.fully_reclaimed_batches_batch(&[]).await.unwrap().is_empty());
+	assert!(s.fully_reclaimed_batches_batch(&[(r1, u32::MAX)]).await.unwrap().is_empty());
+	let all_keys = vec![
+		(r1, 0), (r1, 0), // duplicate key
+		(r1, 1), (r1, 2), (r1, 3), (r1, 4), (r2, 0), (r2, 1), (r1, u32::MAX), (99999, 0),
+	];
+	let got = s.fully_reclaimed_batches_batch(&all_keys).await.unwrap();
+	assert_eq!(got, std::collections::HashSet::from([(r1, 0), (r2, 0), (r2, 1)]));
+
+	// Reorg/demotion: moving tx_final back to Pending immediately removes its batches.
+	s.nursery_set_state(&tx_final, server::store::NurseryState::Pending).await.unwrap();
+	assert!(s.fully_reclaimed_batches_batch(&all_keys).await.unwrap().is_empty());
+	s.nursery_set_state(&tx_final, server::store::NurseryState::Final).await.unwrap();
+	assert_eq!(
+		s.fully_reclaimed_batches_batch(&all_keys).await.unwrap(),
+		std::collections::HashSet::from([(r1, 0), (r2, 0), (r2, 1)]),
+	);
+
+	// Verify bounded `batches_after` handles the (0, -1) sentinel, same-round higher-vout continuation, and skips lost rounds.
+	assert_eq!(
+		s.batches_after((0, -1), 10).await.unwrap(),
+		vec![(r1, 0), (r1, 1), (r1, 2), (r1, 3), (r1, 4), (r2, 0), (r2, 1)],
+	);
+	assert_eq!(
+		s.batches_after((r1, 0), 10).await.unwrap(),
+		vec![(r1, 1), (r1, 2), (r1, 3), (r1, 4), (r2, 0), (r2, 1)],
+	);
+	assert_eq!(s.batches_after((r1, 4), 10).await.unwrap(), vec![(r2, 0), (r2, 1)]);
+
+	// Verify bounded `batches_with_a_sweep_after` respects `(at, bound]` across sentinel, equal bounds, same-round vouts, and round boundaries.
+	assert_eq!(
+		s.batches_with_a_sweep_after(&no_sweep, (0, -1), (r2, 1), 10).await.unwrap(),
+		vec![(r1, 0), (r1, 1), (r2, 0), (r2, 1)],
+	);
+	assert!(s.batches_with_a_sweep_after(&no_sweep, (r1, 1), (r1, 1), 10).await.unwrap().is_empty());
+	assert_eq!(
+		s.batches_with_a_sweep_after(&no_sweep, (r1, 0), (r2, 0), 10).await.unwrap(),
+		vec![(r1, 1), (r2, 0)],
+	);
+	assert_eq!(
+		s.batches_with_a_sweep_after(&no_sweep, (r2, 0), (r2, 1), 10).await.unwrap(),
+		vec![(r2, 1)],
+	);
+}

@@ -704,7 +704,8 @@ impl Store {
 		let conn = self.conn().await?;
 		let rows = conn.query(
 			"SELECT b.round_id, b.vout FROM batch b JOIN round r ON r.round_id = b.round_id
-			 WHERE (b.round_id, b.vout) > ($1, $2) AND r.state <> 'lost' ORDER BY b.round_id, b.vout LIMIT $3",
+			 WHERE (b.round_id, b.vout) > ($1, $2) AND r.round_id >= $1 AND r.state <> 'lost'
+			 ORDER BY b.round_id, b.vout LIMIT $3",
 			&[&at.0, &at.1, &limit]).await?;
 		Ok(rows.iter().map(|r| (r.get::<_, i64>(0), r.get::<_, i32>(1) as u32)).collect())
 	}
@@ -794,12 +795,63 @@ impl Store {
 			 WHERE b.token <> $1 AND r.state IN ('broadcast', 'final')
 			   AND (b.round_id, b.vout) > ($2, $3)
 			   AND (b.round_id, b.vout) <= ($4, $5)
+			   AND r.round_id >= $2 AND r.round_id <= $4
 			   AND NOT EXISTS (SELECT 1 FROM watcher_tx w JOIN nursery_tx n USING (txid)
 			                   WHERE w.kind = 'sweep' AND w.subject = b.token AND n.state = 'final')
 			 ORDER BY 1, 2 LIMIT $6",
 			&[&&no_sweep[..], &at.0, &at.1, &bound.0, &bound.1, &limit],
 		).await?;
 		Ok(rows.iter().map(|r| (r.get::<_, i64>(0), r.get::<_, i32>(1) as u32)).collect())
+	}
+
+	/// Subset of candidate `(round_id, vout)` batches that have at least one
+	/// `batch_leaf` row and whose every `batch_leaf` is already recorded in
+	/// `reclaimed_leaf` under a `final` `nursery_tx`. Empty batches or batches
+	/// with any unreclaimed, pending-reclaim, or lost-reclaim leaf are omitted.
+	pub async fn fully_reclaimed_batches_batch(&self, keys: &[(i64, u32)])
+		-> Result<std::collections::HashSet<(i64, u32)>, StoreError>
+	{
+		if keys.is_empty() {
+			return Ok(std::collections::HashSet::new());
+		}
+		let mut round_ids = Vec::with_capacity(keys.len());
+		let mut vouts = Vec::with_capacity(keys.len());
+		for &(round_id, vout) in keys {
+			let Ok(v) = i32::try_from(vout) else { continue };
+			round_ids.push(round_id);
+			vouts.push(v);
+		}
+		if round_ids.is_empty() {
+			return Ok(std::collections::HashSet::new());
+		}
+		let conn = self.conn().await?;
+		let rows = conn.query(
+			"SELECT DISTINCT k.round_id, k.vout
+			 FROM unnest($1::bigint[], $2::int4[]) AS k(round_id, vout)
+			 WHERE EXISTS (
+			     SELECT 1 FROM batch_leaf bl
+			     WHERE bl.round_id = k.round_id AND bl.vout = k.vout
+			   )
+			   AND NOT EXISTS (
+			     SELECT 1 FROM batch_leaf bl
+			     WHERE bl.round_id = k.round_id AND bl.vout = k.vout
+			       AND NOT EXISTS (
+			         SELECT 1
+			         FROM reclaimed_leaf rl
+			         JOIN nursery_tx n ON n.txid = rl.txid
+			         WHERE rl.leaf_id = bl.leaf_id
+			           AND n.state = 'final'
+			       )
+			   )",
+			&[&round_ids, &vouts],
+		).await?;
+		let mut out = std::collections::HashSet::with_capacity(rows.len());
+		for r in rows {
+			let vout = u32::try_from(r.get::<_, i32>(1))
+				.map_err(|_| StoreError::Corrupt(format!("negative batch vout {}", r.get::<_, i32>(1))))?;
+			out.insert((r.get::<_, i64>(0), vout));
+		}
+		Ok(out)
 	}
 
 	/// The offboard outputs of the participations `ids` that may be unlocked
