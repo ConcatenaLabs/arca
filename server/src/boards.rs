@@ -18,8 +18,15 @@
 //! The board is credited, and its leaf becomes live, only once the finality
 //! service calls its transaction final: certified, and its anchor buried
 //! `[finality] anchor_depth` Bitcoin blocks (none by default). The operator
-//! carries the risk of a board that is rolled back after its coin was spent,
-//! which a deeper anchor depth narrows. A rollback that takes a credited board out
+//! carries the risk of a rolled-back board once it has given value against the
+//! coin (in a round, an offboard, or a Lightning payment); until then, the
+//! receiver of an out-of-round transfer whose coin rests on someone's board
+//! carries the risk of a Bitcoin reorganisation letting the board's payer
+//! double-spend the board's funding input. A deeper `[finality] anchor_depth`
+//! narrows both; independently, a receiving wallet enforces at least one
+//! Bitcoin block on mainnet and may set a deeper `anchor-depth-floor` (up to
+//! 144 blocks) so it does not treat such a coin as final until buried to that
+//! depth. A rollback that takes a credited board out
 //! uncredits it at once; the nursery broadcasts it again, unchanged, and it is
 //! credited again when final again. A board whose transaction can no longer
 //! confirm is lost, and so is one never credited whose transaction is in no

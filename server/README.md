@@ -297,16 +297,23 @@ something in the server relies on:
 | final | certified, and its anchor buried `anchor_depth` Bitcoin blocks |
 
 `anchor_depth` is the `[finality]` setting, 0 by default: a block is final
-once it is certified while the node reports its tip's anchor as `ok`. An
-operator may set a deeper depth for its own protection: it then credits a
-board only once that many Bitcoin blocks bury the board's anchor, so a Bitcoin
-reorganisation cannot take a board away after its coin was spent off the
-chain; the people who use it wait about ten minutes more per Bitcoin block
-before a coin they boarded or received in a round can be spent. `info`
-publishes it (`finality`), and the wallet judges finality by the depth its
-operator publishes, on every chain. At any depth a Bitcoin reorganisation of the anchored block
-takes the block, and every round built on it, out of the chain: the service
-disconnects it as below, and the rounds return or are run again.
+for the operator once it is certified while the node reports its tip's anchor
+as `ok`. An operator may set a deeper depth for its own protection: it then
+credits a board only once that many Bitcoin blocks bury the board's anchor,
+narrowing the window in which a Bitcoin reorganisation can take a board away
+after the operator has given value against it (in a round, an offboard, or a
+Lightning payment); the people who use it wait about ten minutes more per
+Bitcoin block before a coin they boarded or received in a round can be spent.
+Until the operator has given value against it, a Bitcoin reorganisation that
+lets the payer double-spend the board's funding input falls on the receiver of
+an out-of-round transfer whose coin rests on that board. `info` publishes
+`anchor_depth` (`finality`), and the wallet counts finality at the deeper of
+the operator's published depth and its own floor: at least one Bitcoin block on
+mainnet, 0 on test chains, and configurable up to 144 Bitcoin blocks via
+`anchor-depth-floor` by any receiver that wants stronger protection before
+treating a coin as final. At any depth a Bitcoin reorganisation of the anchored
+block takes the block, and every round built on it, out of the chain: the
+service disconnects it as below, and the rounds return or are run again.
 
 For a header with `posfinal`, certification requires that block's own
 final proof, a standing anchor, no unresolved conflict, an operational
