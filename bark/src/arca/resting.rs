@@ -532,11 +532,36 @@ impl Wallet {
 		let mut done: BTreeSet<String> = self.store.meta(FILLS_DELEGATED)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
 		let mut out = vec![];
 		// A fill coin's row names its kind (the kind of its record): only
-		// those are read.
+		// those are read. Skip fills whose order coin is already in `done`
+		// from the record's own terms before calling `held(&row)`, and
+		// batch-prefetch finality for any remaining candidate fill coins.
+		let mut pending = vec![];
 		for row in self.store.coins_of_kind("fill")? {
 			let Ok(CoinRecord::Fill(f)) = CoinRecord::from_bytes(&row.record) else { continue };
 			if !matches!(f.leaf, FillLeaf::Credit { .. } | FillLeaf::Rest { .. }) {
 				continue;
+			}
+			if let Ok(terms) = f.fill.order.terms() {
+				if done.contains(&terms.id.to_string()) {
+					continue;
+				}
+			}
+			pending.push((row, f));
+		}
+		if !pending.is_empty() {
+			let mut bases: Vec<elements::Txid> = pending.iter()
+				.flat_map(|(r, _)| r.bases.iter())
+				.filter_map(|t| elements::Txid::from_str(t).ok())
+				.collect();
+			bases.sort();
+			bases.dedup();
+			self.chain.read_ahead_finality(&bases);
+		}
+		for (row, f) in pending {
+			if let Ok(terms) = f.fill.order.terms() {
+				if done.contains(&terms.id.to_string()) {
+					continue;
+				}
 			}
 			let Ok((_, a)) = self.held(&row) else { continue };
 			let made = a.valid;
@@ -2040,5 +2065,55 @@ mod test {
 		let msg = err.to_string();
 		assert!(!msg.contains("not enabled"), "htlc-4 decode gate removed: {}", msg);
 		assert!(msg.contains("ord-htlc4") || msg.contains("cannot reach") || msg.contains("node"), "reached post-decode chain/record resolution: {}", msg);
+	}
+
+	/// `delegate_fills` skips already-delegated order coins directly from
+	/// `f.fill.order.terms()` without invoking `held(&row)` or making any node
+	/// RPCs, while still resolving and recording undelegated fills normally.
+	#[test]
+	fn delegate_fills_skips_already_delegated_without_chain_rpc() {
+		let _serial = super::super::chain::gap_serial();
+		let mut d = order_at_depth("delegate-skip", 4);
+		// Pre-mark the fill's order coin as already delegated and keep the live
+		// HTTP 200 mock node so any RPC increments `calls().0`.
+		let done = BTreeSet::from([d.order.clone()]);
+		d.w.store.set_meta(FILLS_DELEGATED, &serde_json::to_string(&done).unwrap()).unwrap();
+		let before_reqs = d.w.chain.calls().0;
+		let out = d.w.delegate_fills().unwrap();
+		assert!(out.is_empty(), "already-delegated fill produces no output: {:?}", out);
+		assert_eq!(d.w.chain.calls().0, before_reqs, "already-delegated fill must make zero node RPCs");
+		assert!(d.posted.lock().unwrap().is_empty());
+
+		// Also verify against a live TCP listener counting connections that zero
+		// transport attempts are made when all fills are already in FILLS_DELEGATED.
+		let tcp_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let tcp_hits_srv = tcp_hits.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let probe_url = format!("http://{}", listener.local_addr().unwrap());
+		listener.set_nonblocking(true).unwrap();
+		d.w.chain = super::super::chain::ChainSource::new(&probe_url, None, None, None);
+		let out_probe = d.w.delegate_fills().unwrap();
+		assert!(out_probe.is_empty());
+		if listener.accept().is_ok() {
+			tcp_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+		}
+		assert_eq!(tcp_hits.load(std::sync::atomic::Ordering::SeqCst), 0, "must open zero TCP connections for already-delegated fills");
+
+		// A fresh fixture with an empty FILLS_DELEGATED evaluates the fill via
+		// `held(&row)` (making live node RPCs) and records `d2.order` in FILLS_DELEGATED.
+		let _ = std::fs::remove_dir_all(&d.dir);
+		let mut d2 = order_at_depth("delegate-eval", 4);
+		let before_eval = d2.w.chain.calls().0;
+		let out2 = d2.w.delegate_fills().unwrap();
+		assert!(out2.is_empty(), "order with no release nodes is marked done without server post: {:?}", out2);
+		assert!(d2.w.chain.calls().0 > before_eval, "undelegated fill must still resolve via live chain");
+		let stored_done: BTreeSet<String> = d2.w.store.meta(FILLS_DELEGATED).unwrap()
+			.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+		assert!(stored_done.contains(&d2.order), "undelegated fill must still be evaluated and recorded in FILLS_DELEGATED");
+		// Repeating immediately now hits the fast path with zero additional RPCs.
+		let after_eval = d2.w.chain.calls().0;
+		assert!(d2.w.delegate_fills().unwrap().is_empty());
+		assert_eq!(d2.w.chain.calls().0, after_eval, "second pass must make zero additional node RPCs");
+		let _ = std::fs::remove_dir_all(&d2.dir);
 	}
 }

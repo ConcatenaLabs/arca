@@ -3165,13 +3165,34 @@ impl Wallet {
 	/// it again ([`Self::recheck_decided`]).
 	pub(crate) fn watch_forfeits(&mut self) -> Result<Vec<Value>, Error> {
 		let mut out = vec![];
+		let mut decided = vec![];
 		for state in DECIDED {
-			for f in self.store.forfeits_in(state)? {
-				match self.recheck_decided(&f) {
-					Ok(Some(v)) => out.push(v),
-					Ok(None) => {},
-					Err(e) => out.push(json!({"leaf_id": f.leaf_id, "round": f.round, "error": e.to_string()})),
-				}
+			decided.extend(self.store.forfeits_in(state)?);
+		}
+		// Read ahead finality for every decided forfeit spend whose new leaves
+		// have not expired yet, avoiding O(N) unbatched RPC round-trips.
+		// Stop prefetching on node transport errors so an outage does not
+		// double per-forfeit retry traffic before `recheck_decided` runs.
+		let mut spends: Vec<Txid> = vec![];
+		for f in &decided {
+			let Ok(spend) = Txid::from_str(&f.note) else { continue };
+			match self.new_leaves_expired(&f.participation) {
+				Ok(false) => spends.push(spend),
+				Ok(true) => {},
+				Err(Error::Node(_)) => break,
+				Err(_) => {},
+			}
+		}
+		spends.sort();
+		spends.dedup();
+		if !spends.is_empty() {
+			self.chain.read_ahead_finality(&spends);
+		}
+		for f in &decided {
+			match self.recheck_decided(f) {
+				Ok(Some(v)) => out.push(v),
+				Ok(None) => {},
+				Err(e) => out.push(json!({"leaf_id": f.leaf_id, "round": f.round, "error": e.to_string()})),
 			}
 		}
 		let mut followed = vec![];
@@ -4432,5 +4453,230 @@ mod tests {
 		*w.trees_read.borrow_mut() = Some([(("aa".repeat(32), "0".to_string()), TreeRead::default())].into_iter().collect());
 		let _ = w.sync_parts(false, false);
 		assert!(w.trees_read.borrow().is_none());
+	}
+
+	/// `watch_forfeits` prefetches finality in batched JSON-RPC requests for
+	/// all decided forfeits whose new leaves have not expired yet, avoiding
+	/// O(N) unbatched `getrawtransaction`/`getblockheader` round-trips while
+	/// still flipping non-final spends back to undecided (`claiming`/`refunding`)
+	/// and restoring an `exited` refunded coin back to `forfeited`.
+	#[test]
+	fn watch_forfeits_batches_decided_finality_prefetches() {
+		let _serial = super::super::chain::gap_serial();
+		use std::collections::HashMap;
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::sync::{Arc, Mutex};
+		use elements::hashes::Hash;
+
+		let make_block = |height: u32, prev: elements::BlockHash, nonce: u32| -> (elements::Block, elements::Txid) {
+			let tx = elements::Transaction {
+				version: 2,
+				lock_time: elements::LockTime::from_consensus(nonce),
+				input: vec![elements::TxIn {
+					previous_output: elements::OutPoint::null(),
+					is_pegin: false,
+					script_sig: elements::Script::from(vec![0x04, (height & 0xff) as u8, ((height >> 8) & 0xff) as u8, (nonce & 0xff) as u8, 0x00]),
+					sequence: elements::Sequence::MAX,
+					asset_issuance: Default::default(),
+					witness: Default::default(),
+				}],
+				output: vec![],
+			};
+			let txid = tx.txid();
+			let blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::from_byte_array(txid.to_byte_array()),
+					time: 1_800_000_000 + height * 60,
+					height,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+					pos_witness: None,
+				},
+				txdata: vec![tx],
+			};
+			(blk, txid)
+		};
+
+		let genesis = elements::BlockHash::all_zeros();
+		let (b1, tx1) = make_block(100, genesis, 1);
+		let (b2, tx2) = make_block(101, b1.block_hash(), 2);
+		let (b3, tx3) = make_block(102, b2.block_hash(), 3);
+		let (b4, tx4) = make_block(103, b3.block_hash(), 4);
+		let (b5, tx5) = make_block(104, b4.block_hash(), 5);
+		let (btip, _) = make_block(105, b5.block_hash(), 6);
+		let (h1, h2, h3, h4, h5, htip) = (b1.block_hash(), b2.block_hash(), b3.block_hash(), b4.block_hash(), b5.block_hash(), btip.block_hash());
+		let tx_expired = elements::Txid::from_byte_array([0xee; 32]);
+
+		let by_tx: HashMap<String, (String, i64)> = HashMap::from([
+			(tx1.to_string(), (h1.to_string(), 6)),
+			(tx2.to_string(), (h2.to_string(), 5)),
+			(tx3.to_string(), (h3.to_string(), 4)),
+			(tx4.to_string(), (h4.to_string(), 3)),
+			(tx5.to_string(), (h5.to_string(), 2)),
+		]);
+		let by_blk: HashMap<String, (u64, bool, String, String)> = HashMap::from([
+			(h1.to_string(), (100, true, hex(&elements::encode::serialize(&b1)), hex(&elements::encode::serialize(&b1.header)))),
+			(h2.to_string(), (101, true, hex(&elements::encode::serialize(&b2)), hex(&elements::encode::serialize(&b2.header)))),
+			(h3.to_string(), (102, true, hex(&elements::encode::serialize(&b3)), hex(&elements::encode::serialize(&b3.header)))),
+			// tx4 (claimed) and tx5 (refunded) sit in non-final blocks: recheck_decided must revert both.
+			(h4.to_string(), (103, false, hex(&elements::encode::serialize(&b4)), hex(&elements::encode::serialize(&b4.header)))),
+			(h5.to_string(), (104, false, hex(&elements::encode::serialize(&b5)), hex(&elements::encode::serialize(&b5.header)))),
+			(htip.to_string(), (105, true, String::new(), hex(&elements::encode::serialize(&btip.header)))),
+		]);
+		let by_height: HashMap<u64, String> = HashMap::from([
+			(100, h1.to_string()), (101, h2.to_string()), (102, h3.to_string()),
+			(103, h4.to_string()), (104, h5.to_string()), (105, htip.to_string()),
+		]);
+		let htip_s = htip.to_string();
+		let expired_asked = Arc::new(Mutex::new(false));
+		let expired_asked_srv = expired_asked.clone();
+		let tx_expired_s = tx_expired.to_string();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let node_url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for mut stream in listener.incoming().flatten() {
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				let _ = reader.read_exact(&mut body);
+				let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let handle = |call: &Value| -> Value {
+					let id = call["id"].clone();
+					let method = call["method"].as_str().unwrap_or("");
+					let params = call["params"].as_array().cloned().unwrap_or_default();
+					let res = match method {
+						"getblockchaininfo" => json!({
+							"chain": "test", "blocks": 105u64, "headers": 105u64,
+							"bestblockhash": htip_s, "mediantime": 1_800_006_300u64, "initialblockdownload": false,
+						}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getrawmempool" => json!([]),
+						"getrawtransaction" => {
+							let t = params[0].as_str().unwrap_or("");
+							if t == tx_expired_s {
+								*expired_asked_srv.lock().unwrap() = true;
+							}
+							if let Some((bh, confs)) = by_tx.get(t) {
+								json!({"txid": t, "blockhash": bh, "confirmations": confs})
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getblockheader" => {
+							let h = params[0].as_str().unwrap_or("");
+							let verbose = params.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+							if let Some((height, posfinal, _, hdr_hex)) = by_blk.get(h) {
+								if verbose {
+									json!({
+										"hash": h, "height": height, "confirmations": (106u64 - height) as i64,
+										"mediantime": 1_800_000_000u64 + height * 60,
+										"posfinal": posfinal, "anchorstatus": "standing",
+										"unresolvedconflict": false, "chain_operational": true, "anchordepth": 1u64,
+									})
+								} else {
+									json!(hdr_hex)
+								}
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getblock" => {
+							let h = params[0].as_str().unwrap_or("");
+							if let Some((_, _, blk_hex, _)) = by_blk.get(h) {
+								json!(blk_hex)
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getblockhash" => {
+							let h = params[0].as_u64().unwrap_or(0);
+							if let Some(bh) = by_height.get(&h) {
+								json!(bh)
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}});
+							}
+						},
+						_ => Value::Null,
+					};
+					json!({"id": id, "result": res, "error": null})
+				};
+				let resp = if let Some(arr) = parsed.as_array() {
+					Value::Array(arr.iter().map(handle).collect())
+				} else {
+					handle(&parsed)
+				};
+				let s = resp.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", s.len(), s);
+			}
+		});
+
+		let mut w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
+		w.chain = super::super::chain::ChainSource::new(&node_url, None, None, None).held_still();
+		let round_id = "aa".repeat(32);
+		for (idx, (state, spend)) in [
+			("refunded", tx1), ("refunded", tx2), ("claimed", tx3), ("claimed", tx4), ("refunded", tx5), ("claimed", tx_expired),
+		].into_iter().enumerate() {
+			let leaf = format!("{:064x}", idx + 1);
+			let pid = format!("p{}", idx);
+			w.store.put_participation(&pid, "{}", "[]", "[]").unwrap();
+			w.store.put_forfeit(&super::super::store::ForfeitRow {
+				leaf_id: leaf.clone(), participation: pid.clone(), round: round_id.clone(),
+				connector_vout: 0, unlock_hash: "11".repeat(32), refund_units: 10, margin: 0,
+				from_height: 100, state: "signed".into(), note: String::new(),
+			}).unwrap();
+			w.store.set_forfeit_state(&leaf, &round_id, state, &spend.to_string()).unwrap();
+			if idx == 4 {
+				// Record an exited coin for leaf 5 so refund rollback must restore it to `forfeited`.
+				w.store.put_nonce(&[5; 32], &[5; 32], "board").unwrap();
+				w.store.put_coin(&super::super::store::CoinRow {
+					leaf_id: leaf.clone(), owner_nonce: [5; 32], kind: "board".into(),
+					asset: "00".repeat(32), value: 10_000, record: vec![], salt: [0; 32],
+					state: "exited".into(), note: String::new(), expiry: 2_000_000_000,
+					bases: vec![], spent_by: None,
+				}).unwrap();
+			}
+			if idx == 5 {
+				// Mark the 6th participation's new leaves as already expired (last expiry < tip mediantime).
+				w.expiry_cache.borrow_mut().insert((pid, String::new()), 1_700_000_000);
+			}
+		}
+
+		let events = w.watch_forfeits().unwrap();
+		let reverted: Vec<&Value> = events.iter().filter(|e| e.get("was").is_some()).collect();
+		assert_eq!(reverted.len(), 2, "only tx4 (claimed->claiming) and tx5 (refunded->refunding) should revert: {:?}", events);
+		assert!(reverted.iter().any(|e| e["leaf_id"] == format!("{:064x}", 4) && e["state"] == "claiming" && e["was"] == "claimed"));
+		assert!(reverted.iter().any(|e| e["leaf_id"] == format!("{:064x}", 5) && e["state"] == "refunding" && e["was"] == "refunded"));
+		// Final decided forfeits (leaves 1, 2, 3) and expired forfeit (leaf 6) must produce zero events and retain their states.
+		for idx in [1usize, 2, 3, 6] {
+			let leaf = format!("{:064x}", idx);
+			assert!(!events.iter().any(|e| e["leaf_id"] == leaf), "unexpected event for leaf {}: {:?}", idx, events);
+		}
+		assert_eq!(w.store.forfeits_of(&format!("{:064x}", 1)).unwrap()[0].state, "refunded");
+		assert_eq!(w.store.forfeits_of(&format!("{:064x}", 2)).unwrap()[0].state, "refunded");
+		assert_eq!(w.store.forfeits_of(&format!("{:064x}", 3)).unwrap()[0].state, "claimed");
+		assert_eq!(w.store.forfeits_of(&format!("{:064x}", 4)).unwrap()[0].state, "claiming");
+		assert_eq!(w.store.forfeits_of(&format!("{:064x}", 5)).unwrap()[0].state, "refunding");
+		assert_eq!(w.store.forfeits_of(&format!("{:064x}", 6)).unwrap()[0].state, "claimed");
+		assert_eq!(w.store.coin(&format!("{:064x}", 5)).unwrap().unwrap().state, "forfeited",
+			"non-final refunded forfeit must restore exited coin to forfeited");
+		assert!(!*expired_asked.lock().unwrap(), "expired decided forfeit must not trigger RPC");
+		let alone = w.chain.asked_by_method();
+		assert_eq!(alone.get("getrawtransaction").copied().unwrap_or(0), 0, "finality lookup must be batched: {:?}", alone);
+		assert_eq!(alone.get("getblockheader").copied().unwrap_or(0), 0, "header lookup must be batched: {:?}", alone);
+		assert_eq!(alone.get("gettxout").copied().unwrap_or(0), 0, "recheck_decided must not call gettxout: {:?}", alone);
 	}
 }
