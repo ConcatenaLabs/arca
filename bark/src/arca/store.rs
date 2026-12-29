@@ -2598,11 +2598,8 @@ impl Store {
 	/// Runs `f` in one database transaction.
 	pub fn atomically<T>(&mut self, f: impl FnOnce(&Store) -> Result<T, Error>) -> Result<T, Error> {
 		self.conn.execute_batch("BEGIN IMMEDIATE").map_err(db)?;
-		match f(self) {
-			Ok(v) => {
-				self.conn.execute_batch("COMMIT").map_err(db)?;
-				Ok(v)
-			},
+		match f(self).and_then(|v| self.conn.execute_batch("COMMIT").map_err(db).map(|_| v)) {
+			Ok(v) => Ok(v),
 			Err(e) => {
 				let _ = self.conn.execute_batch("ROLLBACK");
 				self.bump_base_gen();
@@ -2624,6 +2621,7 @@ impl Store {
 			Ok(v) => Ok(v),
 			Err(e) => {
 				let _ = self.conn.execute_batch(rollback);
+				self.bump_base_gen();
 				Err(e)
 			},
 		}

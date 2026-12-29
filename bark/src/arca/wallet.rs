@@ -3213,13 +3213,26 @@ impl Wallet {
 		Ok(txs)
 	}
 
-	/// The transactions `record` rests on as the wallet accepted it: from the
-	/// store when it has them, else as the chain holds them.
-	pub(crate) fn accepted_bases(&self, record: &CoinRecord) -> Result<Vec<Transaction>, Error> {
+	/// The transactions `record` rests on as the wallet accepted it: preferring
+	/// the coin's own stored `coin_bases` (resolved across all base outputs
+	/// before any global fallback so a multi-output fallback transaction never
+	/// shadows a coin's own stored base), falling back to the global base index
+	/// or the chain only for outputs with no matching stored coin base.
+	pub(crate) fn accepted_bases(&self, record: &CoinRecord, coin_bases: &[String]) -> Result<Vec<Transaction>, Error> {
 		let mut outs = vec![];
 		base_outputs(record, &mut outs)?;
 		let mut txs: Vec<Transaction> = vec![];
+		let mut missing = vec![];
 		for o in outs {
+			if txs.iter().any(|t| t.output.contains(&o)) {
+				continue;
+			}
+			match self.known_base_in(&o, coin_bases)? {
+				Some(t) => txs.push(t),
+				None => missing.push(o),
+			}
+		}
+		for o in missing {
 			if txs.iter().any(|t| t.output.contains(&o)) {
 				continue;
 			}
@@ -3237,6 +3250,45 @@ impl Wallet {
 			}
 		}
 		Ok(txs)
+	}
+
+	/// Resolves `record` for unilateral exit: preserves every accepted base that
+	/// remains in the chain or mempool, and when any accepted base has left the
+	/// chain, supplements still-live accepted bases with live `base_txs` only
+	/// when the merged set passes `resolve` (so a valid reorg replacement
+	/// unblocks accumulator exits without shadowing still-live accepted bases,
+	/// while a failing replacement falls back to the accepted bases to exit).
+	pub(crate) fn resolve_for_exit(
+		&self,
+		record: &CoinRecord,
+		coin_bases: &[String],
+		policy: &WalletPolicy,
+	) -> Result<ValidCoin, Error> {
+		let accepted = self.accepted_bases(record, coin_bases)?;
+		let mut live_accepted = Vec::with_capacity(accepted.len());
+		let mut any_orphaned = false;
+		for t in &accepted {
+			let (in_chain, in_mempool) = self.chain.whereabouts(&t.txid())?;
+			if in_chain || in_mempool {
+				live_accepted.push(t.clone());
+			} else {
+				any_orphaned = true;
+			}
+		}
+		if any_orphaned {
+			if let Ok(live) = self.base_txs(record) {
+				let mut merged = live_accepted;
+				for t in live {
+					if !merged.iter().any(|k| k.txid() == t.txid()) {
+						merged.push(t);
+					}
+				}
+				if let Ok(coin) = self.resolve(record, &merged, policy) {
+					return Ok(coin);
+				}
+			}
+		}
+		self.resolve(record, &accepted, policy).map_err(|e| Error::Refused(e.to_string()))
 	}
 
 	/// The board transaction paying `o`, the output of a board `record` rests
@@ -3471,39 +3523,34 @@ impl Wallet {
 		Ok(true)
 	}
 
-	/// The base transaction stored in the wallet that pays `o`, if any: keeps
-	/// the full `output -> txid` map current against the store's O(1)
-	/// `(base_gen, data_version)` watermark while bounding decoded
-	/// `Transaction` objects in memory to `BASE_INDEX_MAX` (reloading evicted
-	/// transactions by txid from SQLite on demand).
-	fn known_base(&self, o: &TxOut) -> Result<Option<Transaction>, Error> {
-		let key = elements::encode::serialize(o);
+	fn ensure_base_index(&self, idx: &mut BaseIndex) -> Result<(), Error> {
 		let mark = self.store.base_watermark()?;
-		let mut idx = self.base_index.borrow_mut();
-		if idx.scanned != Some(mark) {
-			idx.txs.clear();
-			idx.by_output.clear();
-			idx.base_role_txids.clear();
-			idx.scanned = None;
-			let mut seen = std::collections::HashSet::new();
-			for (txid, raw) in self.store.base_txs()? {
-				if seen.insert(txid.clone()) {
-					Self::load_base_entry(&mut idx, txid, &raw, true)?;
-				}
-			}
-			for txid in self.store.coin_base_txids()? {
-				if !seen.insert(txid.clone()) {
-					continue;
-				}
-				if let Some(raw) = self.store.tx(&txid)? {
-					Self::load_base_entry(&mut idx, txid, &raw, false)?;
-				}
-			}
-			idx.scanned = Some(mark);
+		if idx.scanned == Some(mark) {
+			return Ok(());
 		}
-		let Some(txid) = idx.by_output.get(&key).cloned() else {
-			return Ok(None);
-		};
+		idx.txs.clear();
+		idx.by_output.clear();
+		idx.base_role_txids.clear();
+		idx.scanned = None;
+		let mut seen = std::collections::HashSet::new();
+		for (txid, raw) in self.store.base_txs()? {
+			if seen.insert(txid.clone()) {
+				Self::load_base_entry(idx, txid, &raw, true)?;
+			}
+		}
+		for txid in self.store.coin_base_txids()? {
+			if !seen.insert(txid.clone()) {
+				continue;
+			}
+			if let Some(raw) = self.store.tx(&txid)? {
+				Self::load_base_entry(idx, txid, &raw, false)?;
+			}
+		}
+		idx.scanned = Some(mark);
+		Ok(())
+	}
+
+	fn load_indexed_tx(&self, idx: &mut BaseIndex, txid: String) -> Result<Option<Transaction>, Error> {
 		if let Some(t) = idx.txs.get(&txid) {
 			return Ok(Some(t.clone()));
 		}
@@ -3516,6 +3563,40 @@ impl Wallet {
 		}
 		idx.txs.insert(txid, t.clone());
 		Ok(Some(t))
+	}
+
+	/// The latest base transaction stored in the wallet that pays `o`, if any:
+	/// prefers newest `role = 'base'` entries so `base_txs` finds chain-observed
+	/// replacement bases without repeated `batch_status`/`scantxoutset` calls,
+	/// while bounding decoded `Transaction` objects in memory to `BASE_INDEX_MAX`.
+	fn known_base(&self, o: &TxOut) -> Result<Option<Transaction>, Error> {
+		let key = elements::encode::serialize(o);
+		let mut idx = self.base_index.borrow_mut();
+		self.ensure_base_index(&mut idx)?;
+		let Some(txid) = idx.by_output.get(&key).cloned() else {
+			return Ok(None);
+		};
+		self.load_indexed_tx(&mut idx, txid)
+	}
+
+	/// The transaction among a coin's own accepted `coin_bases` that pays `o`,
+	/// resolved directly through the bounded tx cache / store so neither
+	/// unaccepted `role = 'base'` writes nor another coin's accepted replacement
+	/// can shadow the base this coin was accepted on.
+	fn known_base_in(&self, o: &TxOut, coin_bases: &[String]) -> Result<Option<Transaction>, Error> {
+		if coin_bases.is_empty() {
+			return Ok(None);
+		}
+		let mut idx = self.base_index.borrow_mut();
+		self.ensure_base_index(&mut idx)?;
+		for txid in coin_bases {
+			if let Some(t) = self.load_indexed_tx(&mut idx, txid.clone())? {
+				if t.output.contains(o) {
+					return Ok(Some(t));
+				}
+			}
+		}
+		Ok(None)
 	}
 
 	/// Checks `record` against the chain under `policy`, owned by the wallet
@@ -4110,8 +4191,8 @@ impl Wallet {
 		}
 		let mut roots = vec![];
 		for o in outs {
-			// The base transactions, each decoded once ([`Self::known_base`]).
-			let Some(tx) = self.known_base(&o)?.filter(|t| c.bases.contains(&t.txid().to_string())) else { return Ok(None) };
+			// The base transactions, each decoded once ([`Self::known_base_in`]).
+			let Some(tx) = self.known_base_in(&o, &c.bases)? else { return Ok(None) };
 			let txid = tx.txid();
 			roots.extend(tx.output.iter().enumerate().filter(|(_, x)| **x == o).map(|(i, _)| OutPoint::new(txid, i as u32)));
 		}
@@ -4178,7 +4259,7 @@ impl Wallet {
 				continue;
 			}
 			let record = Self::record_of(&c)?;
-			let Ok(txs) = self.accepted_bases(&record) else { continue };
+			let Ok(txs) = self.accepted_bases(&record, &c.bases) else { continue };
 			let Ok(coin) = self.resolve(&record, &txs, &policy) else { continue };
 			held.push((c, coin));
 		}
@@ -5282,7 +5363,17 @@ impl Wallet {
 		let mut outs = vec![];
 		base_outputs(&record, &mut outs).ok()?;
 		let mut txs: Vec<Transaction> = vec![];
+		let mut missing = vec![];
 		for o in outs {
+			if txs.iter().any(|t| t.output.contains(&o)) {
+				continue;
+			}
+			match self.known_base_in(&o, &c.bases).ok()? {
+				Some(t) => txs.push(t),
+				None => missing.push(o),
+			}
+		}
+		for o in missing {
 			if txs.iter().any(|t| t.output.contains(&o)) {
 				continue;
 			}
@@ -8022,7 +8113,111 @@ mod tests {
 		let loaded_wit = w4.known_base(&missing_out).unwrap().unwrap();
 		assert_eq!(elements::encode::serialize(&loaded_wit), orig_wit_raw,
 			"known_base must return preserved raw witness bytes rather than stripped copy");
+
+		// 8. Per-coin accepted base isolation:
+		//    (a) An unaccepted replacement base discovered via `base_txs` never
+		//        shadows a coin's own `coin.bases` in `accepted_bases` / `roots_of_row` /
+		//        `exit_path_scripts` (in-session and across restart).
+		//    (b) Two coins sharing an output where coin L accepts replacement tx2
+		//        via `set_coin_bases` while coin T stays on tx1 remain completely
+		//        isolated: L resolves against tx2 while T keeps resolving against tx1.
+		//    (c) A -> B -> A re-discovery of tx1 (`INSERT OR REPLACE` bumping tx1's
+		//        rowid while coin T still references tx1) never shadows coin L's
+		//        accepted tx2, either in-session or across restart.
+		let nonce_l = [0x99u8; 32];
+		let leaf_l = match &record {
+			arca_covenant::CoinRecord::Board(b) => b.leaf_id().to_string(),
+			_ => unreachable!(),
+		};
+		let nonce_t = [0x9au8; 32];
+		let owner_t_kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[0x23; 32]).unwrap();
+		let owner_t = owner_t_kp.x_only_public_key().0;
+		let leaf_t = format!("{:064x}", 0x9au8);
+		w4.store.put_nonce(&nonce_l, &owner.serialize(), "board").unwrap();
+		w4.store.use_nonce(&nonce_l, &leaf_l).unwrap();
+		let row_l = crate::arca::store::CoinRow {
+			leaf_id: leaf_l.clone(), owner_nonce: nonce_l, kind: "board".into(),
+			asset: asset.to_string(), value: 100_000,
+			record: record.to_bytes().unwrap(), salt: [0x11u8; 32],
+			state: "live".into(), note: String::new(), expiry: 1_800_000_000,
+			bases: vec![tx1_id.clone()], spent_by: None,
+		};
+		w4.store.put_coin(&row_l).unwrap();
+		w4.store.put_nonce(&nonce_t, &owner_t.serialize(), "board").unwrap();
+		w4.store.use_nonce(&nonce_t, &leaf_t).unwrap();
+		let row_t = crate::arca::store::CoinRow {
+			leaf_id: leaf_t.clone(), owner_nonce: nonce_t, kind: "board".into(),
+			asset: asset.to_string(), value: 100_000,
+			record: record.to_bytes().unwrap(), salt: [0x22u8; 32],
+			state: "live".into(), note: String::new(), expiry: 1_800_000_000,
+			bases: vec![tx1_id.clone()], spent_by: None,
+		};
+		w4.store.put_coin(&row_t).unwrap();
+
+		// (a) Unaccepted replacement tx2 discovered via base_txs: both coins keep tx1.
+		*active.lock().unwrap() = (tx2_id.clone(), tx2_hex.clone(), bh2.to_string(), blk2_hex.clone(), hdr2_hex.clone());
+		w4.chain.drop_view();
+		assert_eq!(w4.base_txs(&record).unwrap()[0].txid(), tx2.txid());
+		assert_eq!(w4.known_base(&board_out).unwrap().unwrap().txid(), tx2.txid(),
+			"known_base tracks active on-chain replacement tx2");
+		assert_eq!(w4.accepted_bases(&record, &row_l.bases).unwrap()[0].txid(), tx1.txid(),
+			"accepted_bases must preserve accepted tx1 while replacement tx2 is unaccepted");
+		assert_eq!(w4.roots_of_row(&row_l).unwrap().unwrap()[0].txid, tx1.txid(),
+			"roots_of_row must resolve directly against row.bases");
+		let now_mt = arca_covenant::MedianTime::from_consensus(1_799_000_000).unwrap();
+		assert!(w4.exit_path_scripts(&row_l, now_mt).is_some(),
+			"exit_path_scripts must resolve against coin's own accepted bases");
+
+		// (b) Coin L accepts tx2 via set_coin_bases while coin T stays on tx1.
+		w4.store.set_coin_bases(&leaf_l, &[tx2_id.clone()]).unwrap();
+		let row_l2 = w4.store.coin(&leaf_l).unwrap().unwrap();
+		let row_t2 = w4.store.coin(&leaf_t).unwrap().unwrap();
+		assert_eq!(w4.accepted_bases(&record, &row_l2.bases).unwrap()[0].txid(), tx2.txid(),
+			"coin L accepted tx2 must resolve to tx2");
+		assert_eq!(w4.accepted_bases(&record, &row_t2.bases).unwrap()[0].txid(), tx1.txid(),
+			"coin T still on tx1 must NOT be shadowed by coin L accepting tx2");
+		assert_eq!(w4.roots_of_row(&row_l2).unwrap().unwrap()[0].txid, tx2.txid());
+		assert_eq!(w4.roots_of_row(&row_t2).unwrap().unwrap()[0].txid, tx1.txid());
+
+		// (c) A -> B -> A: tx1 re-discovered on chain (`INSERT OR REPLACE` bumps tx1 rowid)
+		// while coin T still references tx1; coin L's accepted tx2 must stay intact in-session
+		// AND across Wallet::open (reloading CoinRows from SQLite).
+		*active.lock().unwrap() = (tx1_id.clone(), tx1_hex.clone(), bh1.to_string(), blk1_hex.clone(), hdr1_hex.clone());
+		w4.chain.drop_view();
+		assert_eq!(w4.base_txs(&record).unwrap()[0].txid(), tx1.txid());
+		assert_eq!(w4.accepted_bases(&record, &row_l2.bases).unwrap()[0].txid(), tx2.txid(),
+			"A -> B -> A discovery of tx1 must not shadow coin L's accepted tx2 in-session");
+		assert_eq!(w4.accepted_bases(&record, &row_t2.bases).unwrap()[0].txid(), tx1.txid());
 		drop(w4);
+
+		let w5 = Wallet::open(&dir).unwrap();
+		let row_l_reopened = w5.store.coin(&leaf_l).unwrap().unwrap();
+		let row_t_reopened = w5.store.coin(&leaf_t).unwrap().unwrap();
+		assert_eq!(w5.known_base(&board_out).unwrap().unwrap().txid(), tx1.txid());
+		assert_eq!(w5.accepted_bases(&record, &row_l_reopened.bases).unwrap()[0].txid(), tx2.txid(),
+			"fresh Wallet::open must preserve coin L's accepted tx2 even when tx1 has newer rowid");
+		assert_eq!(w5.accepted_bases(&record, &row_t_reopened.bases).unwrap()[0].txid(), tx1.txid(),
+			"fresh Wallet::open must preserve coin T's accepted tx1");
+		assert_eq!(w5.roots_of_row(&row_l_reopened).unwrap().unwrap()[0].txid, tx2.txid());
+		assert_eq!(w5.roots_of_row(&row_t_reopened).unwrap().unwrap()[0].txid, tx1.txid());
+		assert!(w5.exit_path_scripts(&row_l_reopened, now_mt).is_some());
+		assert!(w5.exit_path_scripts(&row_t_reopened, now_mt).is_some());
+		let exit_policy = w5.followed_policy(row_l_reopened.expiry, now_mt);
+		// tx1 is active while row_l_reopened holds orphaned tx2: resolve_for_exit adopts live valid tx1,
+		// while row_t_reopened keeps live accepted tx1 directly.
+		assert!(w5.resolve_for_exit(&record, &row_l_reopened.bases, &exit_policy).is_ok());
+		assert!(w5.resolve_for_exit(&record, &row_t_reopened.bases, &exit_policy).is_ok());
+
+		// (d) Rolled-back `all_or_nothing` bumps `base_gen`, invalidating `base_index`.
+		let mark_before_rb = w5.store.base_watermark().unwrap();
+		let rb: Result<(), Error> = w5.store.all_or_nothing(|s| {
+			s.put_tx(&tx2_id, &elements::encode::serialize(&tx2), "base")?;
+			Err(Error::Refused("force rollback".into()))
+		});
+		assert!(rb.is_err());
+		assert_ne!(w5.store.base_watermark().unwrap().0, mark_before_rb.0,
+			"rolled-back all_or_nothing must bump base_gen");
+		drop(w5);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

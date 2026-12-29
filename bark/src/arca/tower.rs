@@ -1035,7 +1035,7 @@ impl Wallet {
 		if sch.is_empty() && !has_lineage(&record) {
 			return Ok(None);
 		}
-		let bases = self.accepted_bases(&record)?;
+		let bases = self.accepted_bases(&record, &row.bases)?;
 		let now = self.now()?;
 		let coin = self.resolve(&record, &bases, &self.followed_policy(row.expiry, now)).map_err(|e| Error::Refused(e.to_string()))?;
 		let opens = triggers(&record, &coin);
@@ -1277,7 +1277,7 @@ impl Wallet {
 					continue;
 				}
 				let key = format!("{}{}", OFFBOARD_KEY, leaf);
-				let bases = self.accepted_bases(&record)?;
+				let bases = self.accepted_bases(&record, &row.bases)?;
 				let dep_id = offboard_deposit_id(&row.record);
 				let dep_id_hex = hex(&dep_id);
 				let genesis_str = self.genesis.genesis_hash().to_string();
@@ -1565,7 +1565,7 @@ impl Wallet {
 	/// cannot be followed there now.
 	fn channel_leaf_in_block(&self, row: &super::store::CoinRow) -> Option<Txid> {
 		let record = Self::record_of(row).ok()?;
-		let bases = self.accepted_bases(&record).ok()?;
+		let bases = self.accepted_bases(&record, &row.bases).ok()?;
 		let now = self.now().ok()?;
 		let coin = self.resolve(&record, &bases, &self.followed_policy(row.expiry, now)).ok()?;
 		let at = self.published_leaf(&coin).ok()??;
