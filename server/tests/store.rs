@@ -3268,7 +3268,7 @@ async fn fully_reclaimed_batches_batch_and_bounded_batch_pagination() {
 		c.kind = LeafKind::Batch;
 		c.asset = asset;
 		c.value = 500;
-		c.state = LeafState::Spent;
+		c.state = LeafState::Live;
 		c.scripts = vec![NewScript { script_pubkey: c.script_pubkey.clone(), kind: ScriptKind::Leaf }];
 		nonces.push(op_nonce);
 		coins.push(c);
