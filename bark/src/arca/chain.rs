@@ -1145,7 +1145,11 @@ impl Memo {
 }
 
 /// The reads a look at the view makes.
-const LOOK: [&str; 3] = ["getblockchaininfo", "getanchorstatus", "getrawmempool"];
+/// The three calls that define a view, in order: `getrawmempool` before
+/// `getblockchaininfo` so a block mining a mempool spend between the two calls
+/// advances `tip` (clearing `Memo::view`) rather than pairing an old tip with a
+/// post-mine mempool.
+const LOOK: [&str; 3] = ["getrawmempool", "getanchorstatus", "getblockchaininfo"];
 
 /// The most calls one batch carries: the testnet's RPC proxy refuses a
 /// batch of more.
@@ -1451,7 +1455,7 @@ impl ChainSource {
 
 	/// Tests only: a gap ([`gap`]) for a source held still.
 	#[cfg(test)]
-	fn still_gap(&self) {
+	pub(crate) fn still_gap(&self) {
 		self.memo.lock().expect("the chain memo").still.as_mut().expect("a source held still").gaps += 1;
 	}
 
@@ -1633,9 +1637,9 @@ impl ChainSource {
 					m.asked += 1;
 					m.batch = Some(true);
 					let rest = a.split_off(3);
-					let pool = kept_of(a.pop().expect("three"))?;
-					let anchors = kept_of(a.pop().expect("three"))?;
 					let info = kept_of(a.pop().expect("three"))?;
+					let anchors = kept_of(a.pop().expect("three"))?;
+					let pool = kept_of(a.pop().expect("three"))?;
 					extra = Some(rest);
 					Some((info, anchors, pool))
 				},
@@ -1671,8 +1675,10 @@ impl ChainSource {
 			Some(t) => t,
 			None => {
 				m.asked += 3;
-				(kept_of(self.client.call::<Value>("getblockchaininfo", &[]))?, kept_of(self.client.call::<Value>("getanchorstatus", &[]))?,
-					kept_of(self.client.call::<Value>("getrawmempool", &[]))?)
+				let pool = kept_of(self.client.call::<Value>("getrawmempool", &[]))?;
+				let anchors = kept_of(self.client.call::<Value>("getanchorstatus", &[]))?;
+				let info = kept_of(self.client.call::<Value>("getblockchaininfo", &[]))?;
+				(info, anchors, pool)
 			},
 		};
 		let tip = match &info {
@@ -2379,9 +2385,7 @@ impl ChainSource {
 		Ok(None)
 	}
 
-	/// A transaction from the chain or the mempool, if the node has it,
-	/// refused unless its decoded txid equals `txid`.
-	pub fn transaction(&self, txid: &Txid) -> Result<Option<Transaction>, Error> {
+	fn transaction_rpc(&self, txid: &Txid) -> Result<Option<Transaction>, RpcError> {
 		let params = [json!(txid.to_string())];
 		match self.read_verified("getrawtransaction", &params, |v| {
 			let hex = v.as_str().ok_or_else(|| RpcError::Json(format!("expected hex string for transaction {}", txid)))?;
@@ -2393,8 +2397,14 @@ impl ChainSource {
 		}) {
 			Ok(tx) => Ok(Some(tx)),
 			Err(e) if not_found(&e) => Ok(None),
-			Err(e) => Err(node(e)),
+			Err(e) => Err(e),
 		}
+	}
+
+	/// A transaction from the chain or the mempool, if the node has it,
+	/// refused unless its decoded txid equals `txid`.
+	pub fn transaction(&self, txid: &Txid) -> Result<Option<Transaction>, Error> {
+		self.transaction_rpc(txid).map_err(node)
 	}
 
 	/// The median time of the active chain's block at `height`.
@@ -3095,13 +3105,100 @@ impl ChainSource {
 		Ok(out)
 	}
 
-	/// Whether each of `outpoints` is unspent ([`Self::unspent`]), read a
-	/// batch at a time where the node takes one, each batch's answers used
-	/// at once: read ahead all together, a few thousand of them take longer
-	/// than a view stands, and the next look on a busy chain drops the
-	/// answers that depend on the mempool before they are used.
-	pub fn unspent_many(&self, outpoints: &[OutPoint]) -> Result<Vec<bool>, Error> {
-		let mut out = Vec::with_capacity(outpoints.len());
+	/// The largest mempool for which [`Self::unspent_many`] combines
+	/// tip-cached confirmed UTXO reads (`gettxout(..., false)`) with the
+	/// mempool's transactions instead of querying `gettxout(..., true)`.
+	const MEMPOOL_UNSPENT_MOST: usize = BATCH_MOST;
+
+	/// A complete, hash-verified snapshot of the mempool's spent and created
+	/// outpoints for the current view, when the mempool has at most
+	/// [`Self::MEMPOOL_UNSPENT_MOST`] transactions and does not amplify RPC
+	/// traffic relative to `outpoint_count`. Returns `Ok(None)` to fall back
+	/// cleanly to live `gettxout(..., true)`, and propagates transport errors.
+	fn mempool_snapshot(&self, outpoint_count: usize) -> Result<Option<(ViewKey, std::collections::HashSet<OutPoint>, std::collections::HashSet<OutPoint>)>, Error> {
+		match self.call::<Value>("getrawmempool", &[]) {
+			Ok(_) => {},
+			Err(e @ RpcError::Transport(_)) => return Err(node(e)),
+			Err(_) => return Ok(None),
+		}
+		let key_before = {
+			let m = self.memo.lock().expect("the chain memo");
+			let Some(key_ref) = m.key.as_ref() else { return Ok(None) };
+			if BlockHash::from_str(&key_ref.tip).is_err() {
+				return Ok(None);
+			}
+			let pool_key = Self::read_key("getrawmempool", &[]);
+			let Some(Ok(Value::Array(arr))) = m.pool.get(&pool_key) else { return Ok(None) };
+			if arr.len() != key_ref.mempool.len() || key_ref.mempool.len() > Self::MEMPOOL_UNSPENT_MOST {
+				return Ok(None);
+			}
+			if !key_ref.mempool.is_empty() {
+				let uncached = key_ref.mempool.iter()
+					.filter(|id| !m.named.contains_key(&Self::read_key("getrawtransaction", &[json!(id)])))
+					.count();
+				// Avoid RPC/bandwidth amplification when fetching uncached
+				// mempool transactions would cost at least as many reads as
+				// querying the outpoints directly.
+				if uncached >= outpoint_count {
+					return Ok(None);
+				}
+			}
+			key_ref.clone()
+		};
+		if key_before.mempool.is_empty() {
+			return Ok(Some((key_before, std::collections::HashSet::new(), std::collections::HashSet::new())));
+		}
+		let Some(parsed) = key_before.mempool.iter().map(|s| Txid::from_str(s).ok()).collect::<Option<Vec<_>>>() else {
+			return Ok(None);
+		};
+		self.read_ahead(key_before.mempool.iter().map(|t| ("getrawtransaction".to_string(), vec![json!(t)])).collect());
+		let mut spent = std::collections::HashSet::new();
+		let mut created = std::collections::HashSet::new();
+		for txid in parsed {
+			let tx = match self.transaction_rpc(&txid) {
+				Ok(Some(tx)) => tx,
+				Ok(None) => return Ok(None),
+				Err(e @ RpcError::Transport(_)) => return Err(node(e)),
+				Err(_) => return Ok(None),
+			};
+			for i in &tx.input {
+				if !i.is_pegin {
+					spent.insert(i.previous_output);
+				}
+			}
+			for vout in 0..tx.output.len() {
+				created.insert(OutPoint::new(txid, vout as u32));
+			}
+		}
+		if self.memo.lock().expect("the chain memo").key.as_ref() != Some(&key_before) {
+			return Ok(None);
+		}
+		Ok(Some((key_before, spent, created)))
+	}
+
+	/// Queries `gettxout(outpoint, false)` and verifies that any reported
+	/// `"bestblock"` matches `expected_tip`. Returns `Ok(None)` (evicting the
+	/// mismatched view entry and clearing `looked`) if the node's tip moved
+	/// ahead of `expected_tip`.
+	fn unspent_in_chain_at(&self, outpoint: &OutPoint, expected_tip: &str) -> Result<Option<bool>, Error> {
+		let params = [json!(outpoint.txid.to_string()), json!(outpoint.vout), json!(false)];
+		let v: Value = self.call("gettxout", &params).map_err(node)?;
+		if v.is_null() {
+			return Ok(Some(false));
+		}
+		if let Some(bb) = v["bestblock"].as_str() {
+			if bb != expected_tip {
+				self.evict_view_call("gettxout", &params);
+				self.memo.lock().expect("the chain memo").looked = None;
+				return Ok(None);
+			}
+		}
+		Ok(Some(true))
+	}
+
+	/// Fallback path for [`Self::unspent_many`]: queries `gettxout(..., true)`
+	/// a chunk at a time.
+	fn unspent_many_live(&self, outpoints: &[OutPoint], mut out: Vec<bool>, refresh_first: bool) -> Result<Vec<bool>, Error> {
 		for (k, chunk) in outpoints.chunks(BATCH_MOST - LOOK.len()).enumerate() {
 			if chunk.len() > 1 {
 				// After the first, a chunk that would find the view more than
@@ -3110,9 +3207,9 @@ impl ChainSource {
 				// The first (all of a wallet's few) reads in the view the
 				// command stands in, as any read does, and keeps what a burst
 				// of commands shares.
-				if k > 0 {
+				if k > 0 || refresh_first {
 					let mut m = self.memo.lock().expect("the chain memo");
-					if m.looked.is_none_or(|t| m.since(t) > VIEW_FOR / 2) {
+					if m.batch != Some(false) && m.looked.is_none_or(|t| m.since(t) > VIEW_FOR / 2) {
 						m.looked = None;
 					}
 				}
@@ -3121,6 +3218,86 @@ impl ChainSource {
 			for o in chunk {
 				out.push(self.unspent(o)?);
 			}
+		}
+		Ok(out)
+	}
+
+	/// Whether each of `outpoints` is unspent ([`Self::unspent`]), read a
+	/// batch at a time where the node takes one, each batch's answers used
+	/// at once: read ahead all together, a few thousand of them take longer
+	/// than a view stands, and the next look on a busy chain drops the
+	/// answers that depend on the mempool before they are used.
+	///
+	/// When the mempool is small and loads cleanly, confirmed UTXO reads
+	/// (`gettxout(..., false)`, kept in `Memo::view` for the whole block tip)
+	/// are combined with the mempool's spent/created outpoints so repeat checks
+	/// on the same tip avoid re-querying every output after unrelated mempool
+	/// churn.
+	pub fn unspent_many(&self, outpoints: &[OutPoint]) -> Result<Vec<bool>, Error> {
+		let mut out = Vec::with_capacity(outpoints.len());
+		let mut snap = if outpoints.len() > 1 { self.mempool_snapshot(outpoints.len())? } else { None };
+		let mut pos = 0usize;
+		for (k, chunk) in outpoints.chunks(BATCH_MOST - LOOK.len()).enumerate() {
+			let Some((ref snap_key, _, _)) = snap else {
+				return self.unspent_many_live(&outpoints[pos..], out, k > 0);
+			};
+			if chunk.len() > 1 {
+				if k > 0 {
+					let mut m = self.memo.lock().expect("the chain memo");
+					if m.batch != Some(false) && m.looked.is_none_or(|t| m.since(t) > VIEW_FOR / 2) {
+						m.looked = None;
+					}
+				}
+				self.read_ahead(chunk.iter().map(|o| ("gettxout".to_string(), vec![json!(o.txid.to_string()), json!(o.vout), json!(false)])).collect());
+			}
+			if self.memo.lock().expect("the chain memo").key.as_ref() != Some(snap_key) {
+				snap = self.mempool_snapshot(outpoints.len() - pos)?;
+				if snap.is_none() {
+					return self.unspent_many_live(&outpoints[pos..], out, k > 0);
+				}
+			}
+			let mut live_needed: Vec<(usize, OutPoint)> = vec![];
+			for (idx, o) in chunk.iter().enumerate() {
+				let expected_tip = snap.as_ref().expect("checked").0.tip.as_str();
+				let confirmed = self.unspent_in_chain_at(o, expected_tip)?;
+				let stale = confirmed.is_none() || {
+					let m = self.memo.lock().expect("the chain memo");
+					snap.as_ref().is_none_or(|(sk, _, _)| m.key.as_ref() != Some(sk))
+				};
+				if stale {
+					// Flush any deferred mempool-created slots in this chunk
+					// before handing the rest off to the batched live path.
+					if live_needed.len() > 1 {
+						self.read_ahead(live_needed.iter().map(|(_, lo)| ("gettxout".to_string(), vec![json!(lo.txid.to_string()), json!(lo.vout), json!(true)])).collect());
+					}
+					for (slot, lo) in live_needed.drain(..) {
+						out[slot] = self.unspent(&lo)?;
+					}
+					out.push(self.unspent(o)?);
+					let next = pos + idx + 1;
+					if next >= outpoints.len() {
+						return Ok(out);
+					}
+					return self.unspent_many_live(&outpoints[next..], out, true);
+				}
+				let (_, spent, created) = snap.as_ref().expect("checked");
+				if confirmed == Some(true) {
+					out.push(!spent.contains(o));
+				} else if created.contains(o) && !spent.contains(o) {
+					let slot = out.len();
+					out.push(false);
+					live_needed.push((slot, *o));
+				} else {
+					out.push(false);
+				}
+			}
+			if live_needed.len() > 1 {
+				self.read_ahead(live_needed.iter().map(|(_, lo)| ("gettxout".to_string(), vec![json!(lo.txid.to_string()), json!(lo.vout), json!(true)])).collect());
+			}
+			for (slot, lo) in live_needed {
+				out[slot] = self.unspent(&lo)?;
+			}
+			pos += chunk.len();
 		}
 		Ok(out)
 	}
@@ -9923,5 +10100,286 @@ mod test {
 			"later chunk must not be queried after early spent output");
 		assert_eq!(c.asked_by_method().get("gettxout").copied().unwrap_or(0), 0,
 			"chunk 0 gettxout calls must be batched");
+	}
+
+	#[test]
+	fn unspent_many_reuses_confirmed_utxo_cache_across_mempool_churn() {
+		use elements::hashes::Hash as _;
+		let _serial = gap_serial();
+
+		// 6 confirmed outpoints (index 0..5); index 5 is already spent on-chain.
+		let confirmed_ops: Vec<OutPoint> = (0..6u8)
+			.map(|i| OutPoint::new(Txid::from_byte_array([i + 1; 32]), 0))
+			.collect();
+		let dummy_tx = |nonce: u32, inputs: Vec<OutPoint>, n_outputs: usize| -> Transaction {
+			Transaction {
+				version: 2,
+				lock_time: elements::LockTime::from_consensus(nonce),
+				input: inputs.into_iter().map(|op| elements::TxIn {
+					previous_output: op,
+					is_pegin: false,
+					script_sig: Script::new(),
+					sequence: elements::Sequence::MAX,
+					asset_issuance: elements::AssetIssuance::default(),
+					witness: elements::TxInWitness::default(),
+				}).collect(),
+				output: (0..n_outputs).map(|_| elements::TxOut::default()).collect(),
+			}
+		};
+
+		let mp_unrelated_1 = dummy_tx(1, vec![OutPoint::new(Txid::from_byte_array([0xaa; 32]), 0)], 1);
+		let mp_unrelated_2 = dummy_tx(2, vec![OutPoint::new(Txid::from_byte_array([0xbb; 32]), 0)], 1);
+		let mp_create = dummy_tx(3, vec![OutPoint::new(Txid::from_byte_array([0xcc; 32]), 0)], 2);
+		let mp_spend_op2 = dummy_tx(4, vec![confirmed_ops[2]], 1);
+		let mp_created_op0 = OutPoint::new(mp_create.txid(), 0);
+		let mp_created_op1 = OutPoint::new(mp_create.txid(), 1);
+		// Mempool tx spending mp_created_op1 (created AND spent in mempool -> false without live gettxout).
+		let mp_spend_created = dummy_tx(5, vec![mp_created_op1], 1);
+		// Mempool pegin tx whose parent-chain input collides with confirmed_ops[0] — must NOT mark op0 spent.
+		let mp_pegin = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_consensus(6),
+			input: vec![elements::TxIn {
+				previous_output: confirmed_ops[0],
+				is_pegin: true,
+				script_sig: Script::new(),
+				sequence: elements::Sequence::MAX,
+				asset_issuance: elements::AssetIssuance::default(),
+				witness: elements::TxInWitness::default(),
+			}],
+			output: vec![elements::TxOut::default()],
+		};
+
+		let mut all_ops = confirmed_ops.clone();
+		all_ops.push(mp_created_op0);
+		all_ops.push(mp_created_op1);
+
+		let tx_map: HashMap<String, String> = [
+			&mp_unrelated_1, &mp_unrelated_2, &mp_create, &mp_spend_op2, &mp_spend_created, &mp_pegin,
+		].into_iter().map(|t| (t.txid().to_string(), hex(&elements::encode::serialize(t)))).collect();
+
+		let tip_hash = Arc::new(Mutex::new("11".repeat(32)));
+		let tip_hash_srv = tip_hash.clone();
+		let mempool_ids = Arc::new(Mutex::new(vec![
+			mp_unrelated_1.txid().to_string(),
+			mp_create.txid().to_string(),
+			mp_spend_created.txid().to_string(),
+			mp_pegin.txid().to_string(),
+		]));
+		let mempool_ids_srv = mempool_ids.clone();
+		let spent_confirmed = Arc::new(Mutex::new(vec![confirmed_ops[5].txid.to_string()]));
+		let spent_confirmed_srv = spent_confirmed.clone();
+		let gettxout_false_calls = Arc::new(Mutex::new(0usize));
+		let gettxout_false_calls_srv = gettxout_false_calls.clone();
+		let gettxout_true_calls = Arc::new(Mutex::new(0usize));
+		let gettxout_true_calls_srv = gettxout_true_calls.clone();
+		let mp_create_txid = mp_create.txid().to_string();
+		let mp_spend_op2_txid = confirmed_ops[2].txid.to_string();
+		let mp_spend_txid = mp_spend_op2.txid().to_string();
+		let mp_spend_txid_srv = mp_spend_txid.clone();
+
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let params = call["params"].as_array().cloned().unwrap_or_default();
+			let tip = tip_hash_srv.lock().unwrap().clone();
+			let mp = mempool_ids_srv.lock().unwrap().clone();
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "test", "blocks": 200u64, "headers": 200u64,
+					"bestblockhash": tip, "mediantime": 1_800_000_000u64,
+					"initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!(mp),
+				"getrawtransaction" => {
+					let t = params[0].as_str().unwrap_or("");
+					if let Some(raw) = tx_map.get(t) {
+						json!(raw)
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"gettxout" => {
+					let t = params[0].as_str().unwrap_or("");
+					let vout = params[1].as_u64().unwrap_or(0);
+					let include_mp = params.get(2).and_then(|v| v.as_bool()).unwrap_or(true);
+					if include_mp {
+						*gettxout_true_calls_srv.lock().unwrap() += 1;
+					} else {
+						*gettxout_false_calls_srv.lock().unwrap() += 1;
+					}
+					if t == mp_create_txid {
+						if include_mp && vout == 0 && mp.contains(&mp_create_txid) {
+							json!({"bestblock": tip, "confirmations": 0, "value": 1.0})
+						} else {
+							json!(null)
+						}
+					} else if spent_confirmed_srv.lock().unwrap().iter().any(|s| s == t) {
+						json!(null)
+					} else if include_mp && t == mp_spend_op2_txid && mp.contains(&mp_spend_txid_srv) {
+						json!(null)
+					} else {
+						json!({"bestblock": tip, "confirmations": 10, "value": 1.0})
+					}
+				},
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+
+		// Pass 1: op0..4 unspent (pegin input must not mark op0 spent), op5 spent on-chain,
+		// mp_created_op0 unspent in mempool, mp_created_op1 created+spent in mempool (false without live call).
+		let r1 = c.unspent_many(&all_ops).unwrap();
+		assert_eq!(r1, vec![true, true, true, true, true, false, true, false]);
+		let false_after_p1 = *gettxout_false_calls.lock().unwrap();
+		assert_eq!(false_after_p1, all_ops.len(), "pass 1 queries confirmed UTXO state once per outpoint");
+		assert_eq!(*gettxout_true_calls.lock().unwrap(), 1, "only unspent mempool-created output checks gettxout(..., true)");
+
+		// Pass 2: mempool changes at the SAME tip (new unrelated tx + spend of op2).
+		*mempool_ids.lock().unwrap() = vec![
+			mp_unrelated_2.txid().to_string(),
+			mp_create.txid().to_string(),
+			mp_spend_created.txid().to_string(),
+			mp_spend_op2.txid().to_string(),
+		];
+		c.still_gap();
+		let r2 = c.unspent_many(&all_ops).unwrap();
+		assert_eq!(r2, vec![true, true, false, true, true, false, true, false],
+			"must detect mempool spend of op2 while preserving all other outputs");
+		assert_eq!(*gettxout_false_calls.lock().unwrap(), false_after_p1,
+			"mempool-only change at same tip must reuse Memo::view with zero new gettxout(..., false) calls");
+
+		// Pass 3: tip advances (op3 now spent on-chain, mp_create left mempool).
+		*tip_hash.lock().unwrap() = "22".repeat(32);
+		spent_confirmed.lock().unwrap().push(confirmed_ops[3].txid.to_string());
+		*mempool_ids.lock().unwrap() = vec![
+			mp_unrelated_2.txid().to_string(),
+			mp_spend_op2.txid().to_string(),
+		];
+		c.still_gap();
+		let r3 = c.unspent_many(&all_ops).unwrap();
+		assert_eq!(r3, vec![true, true, false, false, true, false, false, false],
+			"tip change must refresh confirmed cache and detect op3 spent + mp_create gone");
+		assert!(*gettxout_false_calls.lock().unwrap() > false_after_p1,
+			"tip change must re-read confirmed UTXOs");
+
+		// Pass 4: mempool exceeds MEMPOOL_UNSPENT_MOST — falls back cleanly to gettxout(..., true).
+		let true_before_p4 = *gettxout_true_calls.lock().unwrap();
+		*mempool_ids.lock().unwrap() = (0..(ChainSource::MEMPOOL_UNSPENT_MOST + 1))
+			.map(|i| format!("{:064x}", i + 1000))
+			.collect();
+		c.still_gap();
+		let r4 = c.unspent_many(&all_ops).unwrap();
+		assert_eq!(r4, vec![true, true, true, false, true, false, false, false]);
+		assert_eq!(*gettxout_true_calls.lock().unwrap() - true_before_p4, all_ops.len(),
+			"oversized mempool must fall back to gettxout(..., true)");
+	}
+
+	#[test]
+	fn unspent_many_handles_multichunk_bestblock_mismatch_and_nonbatch_guard() {
+		use elements::hashes::Hash as _;
+		let _serial = gap_serial();
+
+		// Case 1: 70 outpoints (2 chunks: 61 + 9); outpoint #5 reports a newer bestblock T2
+		// and is actually spent in T2's mempool, while outpoint #65 is spent on-chain.
+		let ops: Vec<OutPoint> = (0..70u8)
+			.map(|i| OutPoint::new(Txid::from_byte_array([i + 1; 32]), 0))
+			.collect();
+		let tip1 = "11".repeat(32);
+		let tip2 = "22".repeat(32);
+		let op5_str = ops[5].txid.to_string();
+		let op65_str = ops[65].txid.to_string();
+		let node_tip = Arc::new(Mutex::new(tip1.clone()));
+		let node_tip_srv = node_tip.clone();
+		let tip2_srv = tip2.clone();
+
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let params = call["params"].as_array().cloned().unwrap_or_default();
+			let res = match method {
+				"getblockchaininfo" => {
+					let t = node_tip_srv.lock().unwrap().clone();
+					json!({
+						"chain": "test", "blocks": if t == tip2_srv { 201u64 } else { 200u64 },
+						"headers": 201u64, "bestblockhash": t, "mediantime": 1_800_000_000u64,
+						"initialblockdownload": false,
+					})
+				},
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				"gettxout" => {
+					let t = params[0].as_str().unwrap_or("");
+					let include_mp = params.get(2).and_then(|v| v.as_bool()).unwrap_or(true);
+					if t == op5_str {
+						// Advance node tip to T2 right when op5 is queried: confirmed at T2, spent in T2 mempool.
+						*node_tip_srv.lock().unwrap() = tip2_srv.clone();
+						if include_mp {
+							json!(null)
+						} else {
+							json!({"bestblock": tip2_srv, "confirmations": 1, "value": 1.0})
+						}
+					} else if t == op65_str {
+						json!(null)
+					} else {
+						let cur = node_tip_srv.lock().unwrap().clone();
+						json!({"bestblock": cur, "confirmations": 5, "value": 1.0})
+					}
+				},
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		let res = c.unspent_many(&ops).unwrap();
+		assert_eq!(res.len(), 70);
+		for (i, u) in res.iter().enumerate() {
+			let expected = i != 5 && i != 65;
+			assert_eq!(*u, expected, "mismatch at index {}", i);
+		}
+		// Remaining 64 outpoints after op5 were handed off cleanly to batched unspent_many_live.
+		assert!(c.asked_by_method().get("gettxout").copied().unwrap_or(0) <= 1,
+			"tail after bestblock mismatch must be batched: {:?}", c.asked_by_method());
+
+		// Case 2: non-batching node with 5 uncached mempool txs and 3 outpoints must skip snapshot (0 getrawtransaction).
+		let raw_tx_calls = Arc::new(Mutex::new(0usize));
+		let raw_tx_calls_srv = raw_tx_calls.clone();
+		let (url2, _) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "test", "blocks": 200u64, "headers": 200u64,
+					"bestblockhash": "11".repeat(32), "mediantime": 1_800_000_000u64,
+					"initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!((0..5u8).map(|i| format!("{:064x}", i + 50)).collect::<Vec<_>>()),
+				"getrawtransaction" => {
+					*raw_tx_calls_srv.lock().unwrap() += 1;
+					return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+				},
+				"gettxout" => json!({"bestblock": "11".repeat(32), "confirmations": 5, "value": 1.0}),
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+		let c2 = ChainSource::new(&url2, Some("u"), Some("p"), None).held_still();
+		c2.memo.lock().unwrap().batch = Some(false);
+		let r_nb = c2.unspent_many(&ops[..3]).unwrap();
+		assert_eq!(r_nb, vec![true, true, true]);
+		assert_eq!(*raw_tx_calls.lock().unwrap(), 0,
+			"non-batching node with more uncached mempool txs than outpoints must skip snapshot");
+
+		// Case 3: batching node with 5 uncached mempool txs and 3 outpoints must also skip snapshot.
+		let c3 = ChainSource::new(&url2, Some("u"), Some("p"), None).held_still();
+		let r_b = c3.unspent_many(&ops[..3]).unwrap();
+		assert_eq!(r_b, vec![true, true, true]);
+		assert_eq!(*raw_tx_calls.lock().unwrap(), 0,
+			"batching node with more uncached mempool txs than outpoints must skip snapshot");
 	}
 }
