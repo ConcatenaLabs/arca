@@ -28,12 +28,12 @@ fn coin(n: u8, nonce: [u8; 32]) -> NewCoin {
 }
 
 /// The newest schema.
-const SCHEMA: i32 = 61;
+const SCHEMA: i32 = 62;
 
 /// What V17 and every migration after it add, taken away again, the latest
 /// first: with it, a test makes a database of an older schema from a new
 /// one, as a server before V17 left it.
-const UNDO_V17: &str = "DROP INDEX IF EXISTS block_by_certified_height, board_not_credited, wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
+const UNDO_V17: &str = "DROP INDEX IF EXISTS leaf_live, block_by_certified_height, board_not_credited, wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
 	ALTER TABLE round DROP COLUMN held; ALTER TABLE lightning_send DROP COLUMN retry_seconds; ALTER TABLE lightning_receive DROP COLUMN early_preimage; DROP TABLE leaf_cursor_epoch; DROP TRIGGER leaf_served_on_leaf ON leaf; DROP TRIGGER leaf_served_on_binding ON leaf_mailbox;
 	DROP TRIGGER leaf_served_on_output ON transfer_output; DROP FUNCTION leaf_served_of_leaf(); DROP FUNCTION leaf_served_of_binding();
 	DROP FUNCTION leaf_served_of_output(); DROP TABLE leaf_served; DROP TABLE leaf_served_claim; DROP FUNCTION leaf_served_claim_done();
@@ -1400,6 +1400,136 @@ async fn v61_block_certified_index_and_sighted_htlcs() {
 	assert!(s.receives_unclaimed_sighted().await.unwrap().is_empty(), "final watcher refund must filter out receive");
 	s.nursery_set_state(&refund_tx, server::store::NurseryState::Pending).await.unwrap();
 	assert_eq!(s.receives_unclaimed_sighted().await.unwrap(), vec![recv_leaf_id]);
+}
+
+#[tokio::test]
+async fn v62_leaf_live_index_and_live_resting_orders() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	// Verify V62 partial index on leaf (leaf_id) WHERE state = 'live' matches exact catalog structure.
+	let valid: bool = conn.query_one(
+		"SELECT EXISTS (
+			SELECT 1
+			FROM pg_index i
+			JOIN pg_class c ON c.oid = i.indexrelid
+			JOIN pg_am am ON am.oid = c.relam
+			WHERE i.indexrelid = to_regclass('leaf_live')
+			  AND i.indrelid = to_regclass('leaf')
+			  AND i.indisvalid
+			  AND i.indisready
+			  AND NOT i.indisunique
+			  AND am.amname = 'btree'
+			  AND i.indnkeyatts = 1
+			  AND i.indnatts = 1
+			  AND i.indexprs IS NULL
+			  AND pg_get_indexdef(i.indexrelid, 1, false) = 'leaf_id'
+			  AND pg_get_expr(i.indpred, i.indrelid, false) = '(state = ''live''::leaf_state)'
+		)",
+		&[],
+	).await.unwrap().get(0);
+	assert!(valid, "leaf_live must exist, be valid/ready, and match exact btree partial index spec");
+
+	// Verify V62 migration SQL is idempotent on a valid pre-created index and rejects a mismatched one.
+	const V62_SQL: &str = include_str!("../schema/V62__leaf_live_index.sql");
+	conn.batch_execute("BEGIN;").await.unwrap();
+	conn.batch_execute(V62_SQL).await.expect("V62 must succeed when valid leaf_live already exists");
+	conn.batch_execute("ROLLBACK;").await.unwrap();
+
+	conn.batch_execute("BEGIN; DROP INDEX leaf_live; CREATE INDEX leaf_live ON leaf (leaf_id);").await.unwrap();
+	assert!(conn.batch_execute(V62_SQL).await.is_err(), "V62 must reject a non-partial leaf_live");
+	conn.batch_execute("ROLLBACK;").await.unwrap();
+
+	conn.batch_execute("BEGIN; DROP INDEX leaf_live; CREATE UNIQUE INDEX leaf_live ON leaf (leaf_id) WHERE state = 'live';").await.unwrap();
+	assert!(conn.batch_execute(V62_SQL).await.is_err(), "V62 must reject a UNIQUE leaf_live");
+	conn.batch_execute("ROLLBACK;").await.unwrap();
+
+	// Seed live, partially-filled (current_leaf != order_id), spent, pending resting orders
+	// plus an unrelated live non-order leaf.
+	let mut c_live = coin(101, s.issue_nonce().await.unwrap());
+	c_live.state = LeafState::Live;
+	c_live.record = vec![0xaa, 0x01];
+
+	let mut c_orig = coin(102, s.issue_nonce().await.unwrap());
+	c_orig.state = LeafState::Live;
+	c_orig.record = vec![0xbb, 0x00];
+
+	let mut c_cur = coin(103, s.issue_nonce().await.unwrap());
+	c_cur.state = LeafState::Live;
+	c_cur.record = vec![0xbb, 0x02];
+
+	let mut c_spent = coin(104, s.issue_nonce().await.unwrap());
+	c_spent.state = LeafState::Live;
+	c_spent.record = vec![0xcc, 0x03];
+
+	let mut c_pending = coin(105, s.issue_nonce().await.unwrap());
+	c_pending.state = LeafState::Pending;
+	c_pending.record = vec![0xdd, 0x04];
+
+	let mut c_non_order = coin(106, s.issue_nonce().await.unwrap());
+	c_non_order.state = LeafState::Live;
+	c_non_order.record = vec![0xee, 0x05];
+
+	s.insert_coins(&[
+		c_live.clone(), c_orig.clone(), c_cur.clone(),
+		c_spent.clone(), c_pending.clone(), c_non_order.clone(),
+	]).await.unwrap();
+	for (lid, sb) in [(c_orig.leaf_id, [0x71u8; 32]), (c_spent.leaf_id, [0x72u8; 32])] {
+		conn.execute(
+			"UPDATE leaf SET state = 'spent', spent_by = $2 WHERE leaf_id = $1",
+			&[&&lid[..], &&sb[..]],
+		).await.unwrap();
+	}
+
+	let credit_nonces = [0x44u8; 128];
+	let order_rec = vec![0x01u8, 0x02, 0x03];
+	for (oid, cur) in [
+		(c_live.leaf_id, c_live.leaf_id),
+		(c_orig.leaf_id, c_cur.leaf_id),
+		(c_spent.leaf_id, c_spent.leaf_id),
+		(c_pending.leaf_id, c_pending.leaf_id),
+	] {
+		conn.execute(
+			"INSERT INTO resting_order (order_id, maker_key, mailbox_key, record, credit_nonces, current_leaf)
+			 VALUES ($1, $2, $3, $4, $5, $6)",
+			&[&&oid[..], &&[0x81u8; 32][..], &&[0x82u8; 32][..], &&order_rec[..], &&credit_nonces[..], &&cur[..]],
+		).await.unwrap();
+	}
+
+	let mut expected = vec![
+		(c_live.leaf_id, c_live.leaf_id, c_live.record.clone()),
+		(c_orig.leaf_id, c_cur.leaf_id, c_cur.record.clone()),
+	];
+	expected.sort_by_key(|(oid, _, _)| *oid);
+
+	let live = s.live_resting_orders().await.unwrap();
+	let live_ids: Vec<_> = live.iter().map(|r| (r.order_id, r.current_leaf)).collect();
+	assert_eq!(live_ids, expected.iter().map(|(o, c, _)| (*o, *c)).collect::<Vec<_>>());
+
+	let with_rec = s.live_resting_orders_with_records().await.unwrap();
+	let got_rec: Vec<_> = with_rec.iter().map(|(r, rec)| (r.order_id, r.current_leaf, rec.clone())).collect();
+	assert_eq!(got_rec, expected);
+
+	// Verify PostgreSQL uses the V62 partial index for both exact production live resting-order queries.
+	conn.batch_execute("ANALYZE leaf; ANALYZE resting_order; SET enable_seqscan = off;").await.unwrap();
+	for sql in [
+		"EXPLAIN SELECT r.order_id, r.maker_key, r.mailbox_key, r.record, r.credit_nonces, r.current_leaf, r.record_formats, r.fills_before
+		 FROM leaf l JOIN resting_order r ON r.current_leaf = l.leaf_id
+		 WHERE l.state = 'live'::leaf_state ORDER BY r.order_id",
+		"EXPLAIN WITH live_orders AS MATERIALIZED (
+			SELECT r.order_id, r.maker_key, r.mailbox_key, r.record, r.credit_nonces, r.current_leaf, r.record_formats, r.fills_before
+			FROM leaf l JOIN resting_order r ON r.current_leaf = l.leaf_id
+			WHERE l.state = 'live'::leaf_state
+		)
+		SELECT lo.order_id, lo.maker_key, lo.mailbox_key, lo.record, lo.credit_nonces, lo.current_leaf, lo.record_formats, lo.fills_before, l.record
+		FROM live_orders lo JOIN leaf l ON l.leaf_id = lo.current_leaf ORDER BY lo.order_id",
+	] {
+		let plan: String = conn.query(sql, &[]).await.unwrap()
+			.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>().join("\n");
+		assert!(plan.contains("leaf_live"), "expected leaf_live in plan:\n{plan}");
+	}
 }
 
 #[tokio::test]
