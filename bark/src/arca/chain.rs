@@ -2117,8 +2117,8 @@ impl ChainSource {
 						second.push(("getblock".to_string(), vec![json!(h), json!(0)]));
 					}
 					// Its height, from its confirmations in this view (tip height needs no getblockhash).
-					if let Some(c) = v["confirmations"].as_u64().filter(|c| *c >= 2 && *c <= info.blocks + 1) {
-						second.push(("getblockhash".to_string(), vec![json!(info.blocks + 1 - c)]));
+					if let Some(h) = v["confirmations"].as_u64().filter(|c| *c >= 2).and_then(|c| info.blocks.checked_sub(c - 1)) {
+						second.push(("getblockhash".to_string(), vec![json!(h)]));
 					}
 				},
 				Err(_) => second.push(("getmempoolentry".to_string(), vec![json!(t.to_string())])),
@@ -3125,6 +3125,29 @@ impl ChainSource {
 		Ok(out)
 	}
 
+	/// Whether every output in `outpoints` is unspent in the active chain and
+	/// mempool, reading ahead in chunks and stopping at the first spent output
+	/// without prefetching later chunks or exposing later-input RPC errors.
+	pub fn all_unspent(&self, outpoints: &[OutPoint]) -> Result<bool, Error> {
+		for (k, chunk) in outpoints.chunks(BATCH_MOST - LOOK.len()).enumerate() {
+			if chunk.len() > 1 {
+				if k > 0 {
+					let mut m = self.memo.lock().expect("the chain memo");
+					if m.batch != Some(false) && m.looked.is_none_or(|t| m.since(t) > VIEW_FOR / 2) {
+						m.looked = None;
+					}
+				}
+				self.read_ahead(chunk.iter().map(|o| ("gettxout".to_string(), vec![json!(o.txid.to_string()), json!(o.vout), json!(true)])).collect());
+			}
+			for o in chunk {
+				if !self.unspent(o)? {
+					return Ok(false);
+				}
+			}
+		}
+		Ok(true)
+	}
+
 	/// Where each of `outputs` is now: an output equal to it (asset, value and
 	/// script) that is unspent in the active chain's set of unspent outputs or
 	/// made by a transaction in the mempool, and spent by nothing in the
@@ -3972,31 +3995,102 @@ impl ChainSource {
 		Ok(g)
 	}
 
+	/// How many transaction inputs [`Self::gone_found`] reads ahead at a time:
+	/// each input needs at most one `getrawtransaction` and one `gettxout`, so
+	/// a chunk fits inside a single JSON-RPC batch alongside [`LOOK`].
+	const GONE_INPUT_CHUNK: usize = (BATCH_MOST - LOOK.len()) / 2;
+
+	/// Reads ahead the parent transaction status, confirmed UTXO state
+	/// (`include_mempool = false`), and confirming block headers/hashes for a
+	/// chunk of inputs checked by [`Self::gone_found`].
+	fn read_ahead_gone_inputs(&self, chunk: &[elements::TxIn], refresh_view: bool) {
+		if refresh_view {
+			let mut m = self.memo.lock().expect("the chain memo");
+			if m.batch != Some(false) && m.looked.is_none_or(|t| m.since(t) > VIEW_FOR / 2) {
+				m.looked = None;
+			}
+		}
+		let mut seen_txids = std::collections::HashSet::with_capacity(chunk.len());
+		let mut txids = Vec::with_capacity(chunk.len());
+		let mut first = Vec::with_capacity(chunk.len() * 2);
+		for i in chunk {
+			let op = i.previous_output;
+			if seen_txids.insert(op.txid) {
+				txids.push(op.txid);
+				first.push(("getrawtransaction".to_string(), vec![json!(op.txid.to_string()), json!(true)]));
+			}
+			first.push(("gettxout".to_string(), vec![json!(op.txid.to_string()), json!(op.vout), json!(false)]));
+		}
+		self.read_ahead(first);
+		let second = {
+			let m = self.memo.lock().expect("the chain memo");
+			if m.batch != Some(true) || m.looked.is_none() {
+				return;
+			}
+			let info_blocks = m.view.get(&Self::read_key("getblockchaininfo", &[]))
+				.and_then(|r| r.as_ref().ok())
+				.and_then(|v| v["blocks"].as_u64());
+			let mut second = vec![];
+			for t in &txids {
+				let k = Self::read_key("getrawtransaction", &[json!(t.to_string()), json!(true)]);
+				let Some(Ok(v)) = m.view.get(&k).or_else(|| m.pool.get(&k)) else { continue };
+				if let Some(h) = v["blockhash"].as_str() {
+					second.push(("getblockheader".to_string(), vec![json!(h), json!(true)]));
+					let verified = BlockHash::from_str(h).ok()
+						.is_some_and(|bh| m.verified_tx_blocks.contains_key(&bh));
+					if !verified {
+						second.push(("getblock".to_string(), vec![json!(h), json!(0)]));
+					}
+					if let Some(blocks) = info_blocks {
+						if let Some(h) = v["confirmations"].as_u64().filter(|c| *c >= 2).and_then(|c| blocks.checked_sub(c - 1)) {
+							second.push(("getblockhash".to_string(), vec![json!(h)]));
+						}
+					}
+				} else if v["blockhash"].is_null() {
+					second.push(("getrawtransaction".to_string(), vec![json!(t.to_string())]));
+				}
+			}
+			second
+		};
+		if !second.is_empty() {
+			self.read_ahead(second);
+		}
+	}
+
 	fn gone_found(&self, tx: &Transaction, walk: &mut GoneWalk) -> Result<bool, Error> {
 		if self.whereabouts(&tx.txid())? != (false, false) {
 			return Ok(false);
 		}
-		for i in &tx.input {
-			let op = i.previous_output;
-			let Some((_, height)) = self.tx_block(&op.txid)? else {
-				// Made by a transaction off the chain: this one returns only
-				// if that one does.
-				if let Some(parent) = self.transaction(&op.txid)? {
-					if self.gone_in(&parent, walk)? {
+		let drops = self.memo.lock().expect("the chain memo").view_drops;
+		for (k, chunk) in tx.input.chunks(Self::GONE_INPUT_CHUNK).enumerate() {
+			if tx.input.len() > 1 {
+				self.read_ahead_gone_inputs(chunk, k > 0);
+			}
+			for i in chunk {
+				let op = i.previous_output;
+				let Some((_, height)) = self.tx_block(&op.txid)? else {
+					// Made by a transaction off the chain: this one returns only
+					// if that one does.
+					if let Some(parent) = self.transaction(&op.txid)? {
+						if self.gone_in(&parent, walk)? {
+							return Ok(true);
+						}
+					}
+					continue;
+				};
+				let v: Value = self.call("gettxout", &[json!(op.txid.to_string()), json!(op.vout), json!(false)]).map_err(node)?;
+				if !v.is_null() {
+					continue;
+				}
+				if let Some((other, Some(_))) = self.spender(&op, height)? {
+					if other.txid() != tx.txid() && self.finality(&other.txid())?.is_final() {
 						return Ok(true);
 					}
 				}
-				continue;
-			};
-			let v: Value = self.call("gettxout", &[json!(op.txid.to_string()), json!(op.vout), json!(false)]).map_err(node)?;
-			if !v.is_null() {
-				continue;
 			}
-			if let Some((other, Some(_))) = self.spender(&op, height)? {
-				if other.txid() != tx.txid() && self.finality(&other.txid())?.is_final() {
-					return Ok(true);
-				}
-			}
+		}
+		if self.memo.lock().expect("the chain memo").view_drops != drops {
+			walk.cut = true;
 		}
 		Ok(false)
 	}
@@ -9441,5 +9535,393 @@ mod test {
 		assert!(!alone.contains_key("getblockheader"), "no unbatched getblockheader expected, got {:?}", alone);
 		assert!(!alone.contains_key("getblock"), "no unbatched getblock expected, got {:?}", alone);
 		assert!(http_after_prefetch <= 3, "expected at most 3 batched HTTP requests, got {}", http_after_prefetch);
+	}
+
+	#[test]
+	fn gone_batches_multi_input_lookups_and_handles_early_exit_and_tip_change() {
+		use elements::hashes::Hash as _;
+		let make_block = |height: u32, prev: BlockHash, txs: Vec<Transaction>| -> (elements::Block, BlockHash, String, String) {
+			let mut blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 1_800_000_000 + height * 60,
+					height,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+					pos_witness: None,
+				},
+				txdata: txs,
+			};
+			blk.header.merkle_root = merkle_root(&blk).expect("tx present");
+			let hash = blk.block_hash();
+			let blk_hex = hex(&elements::encode::serialize(&blk));
+			let hdr_hex = hex(&elements::encode::serialize(&blk.header));
+			(blk, hash, blk_hex, hdr_hex)
+		};
+		let coinbase_tx = |height: u32, nonce: u32| -> Transaction {
+			Transaction {
+				version: 2,
+				lock_time: elements::LockTime::from_consensus(nonce),
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::null(),
+					is_pegin: false,
+					script_sig: Script::from(vec![0x04, (height & 0xff) as u8, ((height >> 8) & 0xff) as u8, (nonce & 0xff) as u8, 0x00]),
+					sequence: elements::Sequence::MAX,
+					asset_issuance: elements::AssetIssuance::default(),
+					witness: elements::TxInWitness::default(),
+				}],
+				output: vec![],
+			}
+		};
+
+		// Build 35 distinct parent blocks so a 35-input transaction spans 2 chunks (30 + 5).
+		let mut prev = BlockHash::all_zeros();
+		let mut parent_txids = Vec::new();
+		let mut by_tx: HashMap<String, (String, u64)> = HashMap::new();
+		let mut by_blk: HashMap<String, (u64, String, String)> = HashMap::new();
+		let mut by_height: HashMap<u64, String> = HashMap::new();
+		for idx in 0..35u32 {
+			let h = 100 + idx;
+			let tx = coinbase_tx(h, idx + 1);
+			let txid = tx.txid();
+			let (_, bh, bhex, hdr_hex) = make_block(h, prev, vec![tx]);
+			prev = bh;
+			parent_txids.push(txid);
+			by_tx.insert(txid.to_string(), (bh.to_string(), 141 - h as u64));
+			by_blk.insert(bh.to_string(), (h as u64, bhex, hdr_hex));
+			by_height.insert(h as u64, bh.to_string());
+		}
+
+		// Block 135 before block 136 so prev_blockhash links strictly in height order.
+		let (_, h135, b135_hex, hdr135_hex) = make_block(135, prev, vec![coinbase_tx(135, 1035)]);
+		prev = h135;
+		by_blk.insert(h135.to_string(), (135, b135_hex, hdr135_hex));
+		by_height.insert(135, h135.to_string());
+
+		// Rival tx spending parent_txids[1]:0 in block 136 (used in Case B).
+		let rival_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(parent_txids[1], 0),
+				is_pegin: false,
+				script_sig: Script::new(),
+				sequence: elements::Sequence::MAX,
+				asset_issuance: elements::AssetIssuance::default(),
+				witness: elements::TxInWitness::default(),
+			}],
+			output: vec![],
+		};
+		let rival_txid = rival_tx.txid();
+		let (_, h136, b136_hex, hdr136_hex) = make_block(136, prev, vec![coinbase_tx(136, 900), rival_tx.clone()]);
+		prev = h136;
+		by_tx.insert(rival_txid.to_string(), (h136.to_string(), 5));
+		by_blk.insert(h136.to_string(), (136, b136_hex, hdr136_hex));
+		by_height.insert(136, h136.to_string());
+
+		for h in [137u32, 138, 139] {
+			let (_, bh, bhex, hdr_hex) = make_block(h, prev, vec![coinbase_tx(h, 900 + h)]);
+			prev = bh;
+			by_blk.insert(bh.to_string(), (h as u64, bhex, hdr_hex));
+			by_height.insert(h as u64, bh.to_string());
+		}
+		let (_, htip1, btip1_hex, tip1_hdr_hex) = make_block(140, prev, vec![coinbase_tx(140, 140)]);
+		by_blk.insert(htip1.to_string(), (140, btip1_hex, tip1_hdr_hex));
+		by_height.insert(140, htip1.to_string());
+		let (_, htip2, btip2_hex, tip2_hdr_hex) = make_block(141, htip1, vec![coinbase_tx(141, 141)]);
+		by_blk.insert(htip2.to_string(), (141, btip2_hex, tip2_hdr_hex));
+		by_height.insert(141, htip2.to_string());
+
+		let round_tx = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_consensus(777),
+			input: parent_txids.iter().map(|t| elements::TxIn {
+				previous_output: OutPoint::new(*t, 0),
+				is_pegin: false,
+				script_sig: Script::new(),
+				sequence: elements::Sequence::MAX,
+				asset_issuance: elements::AssetIssuance::default(),
+				witness: elements::TxInWitness::default(),
+			}).collect(),
+			output: vec![],
+		};
+
+		let spent_idx1 = Arc::new(Mutex::new(false));
+		let spent_idx1_srv = spent_idx1.clone();
+		let requested_txids = Arc::new(Mutex::new(Vec::<String>::new()));
+		let requested_txids_srv = requested_txids.clone();
+		let parent1_str = parent_txids[1].to_string();
+		let htip1_str = htip1.to_string();
+
+		let by_tx_1 = by_tx.clone();
+		let by_blk_1 = by_blk.clone();
+		let by_height_1 = by_height.clone();
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let params = call["params"].as_array().cloned().unwrap_or_default();
+			let (tip_h, tip_hash) = (140u64, htip1_str.clone());
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "test",
+					"blocks": tip_h,
+					"headers": tip_h,
+					"bestblockhash": tip_hash,
+					"mediantime": 1_800_000_000u64 + tip_h * 60,
+					"initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Transaction not in mempool"}}),
+				"gettxout" => {
+					let t = params[0].as_str().unwrap_or("");
+					if *spent_idx1_srv.lock().unwrap() && t == parent1_str {
+						json!(null)
+					} else {
+						json!({"bestblock": tip_hash, "confirmations": 10, "value": 1.0})
+					}
+				},
+				"getrawtransaction" => {
+					let t = params[0].as_str().unwrap_or("").to_string();
+					requested_txids_srv.lock().unwrap().push(t.clone());
+					if let Some((bh, confs)) = by_tx_1.get(&t) {
+						json!({"txid": t, "blockhash": bh, "confirmations": confs})
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"getblockheader" => {
+					let h = params[0].as_str().unwrap_or("");
+					let verbose = params.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+					if let Some((height, _, hdr_hex)) = by_blk_1.get(h) {
+						if verbose {
+							json!({
+								"hash": h,
+								"height": height,
+								"confirmations": (tip_h + 1 - height) as i64,
+								"mediantime": 1_800_000_000u64 + height * 60,
+								"posfinal": true,
+								"anchorstatus": "standing",
+								"unresolvedconflict": false,
+								"chain_operational": true,
+								"anchordepth": 1u64,
+							})
+						} else {
+							json!(hdr_hex)
+						}
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"getblock" => {
+					let h = params[0].as_str().unwrap_or("");
+					if let Some((_, bhex, _)) = by_blk_1.get(h) {
+						json!(bhex)
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"getblockhash" => {
+					let height = params[0].as_u64().unwrap_or(0);
+					if let Some(h) = by_height_1.get(&height) {
+						json!(h)
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}});
+					}
+				},
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+
+		// Case A: all 35 inputs unspent across 2 chunks — batched, zero unbatched input RPCs.
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		assert!(!c.gone(&round_tx).unwrap(), "all inputs unspent: tx can still return");
+		let http_case_a = counts.lock().unwrap().0;
+		let alone_a = c.asked_by_method();
+		assert!(http_case_a <= 10, "expected <= 10 batched HTTP requests for 35 inputs, got {}", http_case_a);
+		assert_eq!(alone_a.get("gettxout").copied().unwrap_or(0), 0, "gettxout must be batched: {:?}", alone_a);
+		assert_eq!(alone_a.get("getblockheader").copied().unwrap_or(0), 0, "getblockheader must be batched: {:?}", alone_a);
+		assert_eq!(alone_a.get("getblockhash").copied().unwrap_or(0), 0, "getblockhash must be batched: {:?}", alone_a);
+		assert_eq!(alone_a.get("getblock").copied().unwrap_or(0), 0, "getblock must be batched: {:?}", alone_a);
+		// Only whereabouts(&round_tx.txid()) runs before the batched input loop.
+		assert!(alone_a.get("getrawtransaction").copied().unwrap_or(0) <= 1, "input getrawtransaction must be batched: {:?}", alone_a);
+
+		// Case B: input #1 is spent by a final rival tx — gone() returns true early without prefetching chunk 2.
+		*spent_idx1.lock().unwrap() = true;
+		requested_txids.lock().unwrap().clear();
+		let c2 = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		assert!(c2.gone(&round_tx).unwrap(), "input #1 spent by final rival: tx is gone");
+		let reqs_b = requested_txids.lock().unwrap().clone();
+		assert!(!reqs_b.contains(&parent_txids[30].to_string()), "chunk 2 input must not be prefetched after chunk 1 early exit");
+
+		// Case C: tip advances during the walk — false result must NOT be cached in memo.gone.
+		let tip_flipped = Arc::new(Mutex::new(false));
+		let tip_flipped_srv = tip_flipped.clone();
+		let parent0_str = parent_txids[0].to_string();
+		let (url2, _) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let params = call["params"].as_array().cloned().unwrap_or_default();
+			let (tip_h, tip_hash) = if *tip_flipped_srv.lock().unwrap() {
+				(141u64, htip2.to_string())
+			} else {
+				(140u64, htip1.to_string())
+			};
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "test",
+					"blocks": tip_h,
+					"headers": tip_h,
+					"bestblockhash": tip_hash,
+					"mediantime": 1_800_000_000u64 + tip_h * 60,
+					"initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not in mempool"}}),
+				"gettxout" => json!({"bestblock": tip_hash, "confirmations": 10, "value": 1.0}),
+				"getrawtransaction" => {
+					let t = params[0].as_str().unwrap_or("");
+					if t == parent0_str {
+						*tip_flipped_srv.lock().unwrap() = true;
+						gap();
+					}
+					if let Some((bh, confs)) = by_tx.get(t) {
+						json!({"txid": t, "blockhash": bh, "confirmations": confs})
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"getblockheader" => {
+					let h = params[0].as_str().unwrap_or("");
+					let verbose = params.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+					if let Some((height, _, hdr_hex)) = by_blk.get(h) {
+						if verbose {
+							json!({
+								"hash": h,
+								"height": height,
+								"confirmations": (tip_h + 1 - height) as i64,
+								"mediantime": 1_800_000_000u64 + height * 60,
+								"posfinal": true,
+								"anchorstatus": "standing",
+								"unresolvedconflict": false,
+								"chain_operational": true,
+								"anchordepth": 1u64,
+							})
+						} else {
+							json!(hdr_hex)
+						}
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"getblock" => {
+					let h = params[0].as_str().unwrap_or("");
+					if let Some((_, bhex, _)) = by_blk.get(h) {
+						json!(bhex)
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"getblockhash" => {
+					let height = params[0].as_u64().unwrap_or(0);
+					if let Some(h) = by_height.get(&height) {
+						json!(h)
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}});
+					}
+				},
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+		let _serial = gap_serial();
+		let c4 = ChainSource::new(&url2, Some("u"), Some("p"), None);
+		assert!(!c4.gone(&round_tx).unwrap());
+		assert!(c4.memo.lock().unwrap().gone.get(&round_tx.txid()).is_none(),
+			"mixed-tip false result must not be cached in memo.gone");
+
+		// Case D: hostile u64::MAX block height must not overflow or poison memo in read_ahead_finality / read_ahead_gone_inputs.
+		let (url_max, _) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let params = call["params"].as_array().cloned().unwrap_or_default();
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "test", "blocks": u64::MAX, "headers": u64::MAX,
+					"bestblockhash": htip1.to_string(), "mediantime": 1_800_000_000u64,
+					"initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				"gettxout" => json!(null),
+				"getrawtransaction" => {
+					let t = params[0].as_str().unwrap_or("");
+					json!({"txid": t, "blockhash": htip1.to_string(), "confirmations": 2u64})
+				},
+				"getblockheader" => json!({
+					"hash": htip1.to_string(), "height": 140u64, "confirmations": 2i64,
+					"mediantime": 1_800_000_000u64,
+				}),
+				"getblock" => json!(""),
+				"getblockhash" => json!(htip1.to_string()),
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+		let c_max = ChainSource::new(&url_max, Some("u"), Some("p"), None).held_still();
+		c_max.read_ahead_finality(&[parent_txids[0], parent_txids[1]]);
+		c_max.read_ahead_gone_inputs(&round_tx.input[..2], false);
+		assert!(c_max.memo.lock().is_ok(), "u64::MAX blocks must not poison the chain memo");
+	}
+
+	#[test]
+	fn all_unspent_batches_and_short_circuits_before_later_error() {
+		use elements::hashes::Hash as _;
+		let outpoints: Vec<OutPoint> = (0..70u8)
+			.map(|i| OutPoint::new(Txid::from_byte_array([i + 1; 32]), 0))
+			.collect();
+		let spent_txid = outpoints[1].txid.to_string();
+		let error_txid = outpoints[65].txid.to_string();
+		let seen_txids = Arc::new(Mutex::new(Vec::<String>::new()));
+		let seen_txids_srv = seen_txids.clone();
+
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let params = call["params"].as_array().cloned().unwrap_or_default();
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "test", "blocks": 100u64, "headers": 100u64,
+					"bestblockhash": "11".repeat(32), "mediantime": 1_800_000_000u64,
+					"initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				"gettxout" => {
+					let t = params[0].as_str().unwrap_or("").to_string();
+					seen_txids_srv.lock().unwrap().push(t.clone());
+					if t == error_txid {
+						return json!({"id": id, "result": null, "error": {"code": -1, "message": "injected failure"}});
+					}
+					if t == spent_txid {
+						json!(null)
+					} else {
+						json!({"bestblock": "11".repeat(32), "confirmations": 1, "value": 1.0})
+					}
+				},
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		assert!(!c.all_unspent(&outpoints).unwrap(), "must short-circuit to false on spent output in chunk 0");
+		assert!(!seen_txids.lock().unwrap().contains(&outpoints[65].txid.to_string()),
+			"later chunk must not be queried after early spent output");
+		assert_eq!(c.asked_by_method().get("gettxout").copied().unwrap_or(0), 0,
+			"chunk 0 gettxout calls must be batched");
 	}
 }

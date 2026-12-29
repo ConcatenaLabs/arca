@@ -3203,7 +3203,18 @@ impl Wallet {
 		// of unspent outputs for them all: each forfeit's own reading below
 		// is answered from it in this view ([`super::chain::ChainSource::coins_at`]).
 		let mut scripts = vec![];
+		let mut followed_rounds = vec![];
 		for f in &followed {
+			if let Ok(rtx) = Txid::from_str(&f.round) {
+				followed_rounds.push(rtx);
+			}
+			if let Ok(Some(p)) = self.store.participation(&f.participation) {
+				if p.4 == "released" {
+					if let Some(rtx) = p.6.as_deref().and_then(|r| Txid::from_str(r).ok()) {
+						followed_rounds.push(rtx);
+					}
+				}
+			}
 			if let Some(row) = self.store.coin(&f.leaf_id)? {
 				if let Ok(forfeit) = self.forfeit_of(&row, f) {
 					scripts.push(forfeit.output().txout().script_pubkey);
@@ -3214,6 +3225,11 @@ impl Wallet {
 		// its own output below, as it does without the hint.
 		if scripts.len() > 1 {
 			let _ = self.chain.coins_at(&scripts);
+		}
+		followed_rounds.sort();
+		followed_rounds.dedup();
+		if followed_rounds.len() > 1 {
+			self.chain.read_ahead_finality(&followed_rounds);
 		}
 		for f in followed {
 			match self.watch_forfeit(&f) {
@@ -3769,10 +3785,9 @@ impl Wallet {
 		if self.chain.whereabouts(&tx.txid())? != (false, false) {
 			return Ok(None);
 		}
-		for i in &tx.input {
-			if !self.chain.unspent(&i.previous_output)? {
-				return Ok(None);
-			}
+		let inputs: Vec<OutPoint> = tx.input.iter().map(|i| i.previous_output).collect();
+		if !self.chain.all_unspent(&inputs)? {
+			return Ok(None);
 		}
 		Ok(Some(match self.chain.broadcast(&tx) {
 			Ok(txid) => json!({"txid": txid.to_string(), "note": "the round was in no block and no mempool, its inputs unspent: the wallet \
@@ -4678,5 +4693,316 @@ mod tests {
 		assert_eq!(alone.get("getrawtransaction").copied().unwrap_or(0), 0, "finality lookup must be batched: {:?}", alone);
 		assert_eq!(alone.get("getblockheader").copied().unwrap_or(0), 0, "header lookup must be batched: {:?}", alone);
 		assert_eq!(alone.get("gettxout").copied().unwrap_or(0), 0, "recheck_decided must not call gettxout: {:?}", alone);
+	}
+
+	/// `watch_forfeits` prefetches followed forfeits' rounds in batched
+	/// requests and batches multi-input `gone()` checks, avoiding O(N)
+	/// unbatched `getrawtransaction`/`gettxout`/`getblockheader` calls while
+	/// marking forfeits of lost rounds `void` and leaving standing rounds
+	/// `signed`.
+	#[test]
+	fn watch_forfeits_batches_followed_round_prefetches() {
+		let _serial = super::super::chain::gap_serial();
+		use std::collections::HashMap;
+		use std::io::{BufRead, BufReader, Read, Write};
+		use elements::hashes::Hash;
+		use arca_covenant::{BoardRecord, CoinRecord, RelativeTime, Template};
+
+		let make_block = |height: u32, prev: elements::BlockHash, txs: Vec<elements::Transaction>| -> (elements::Block, elements::BlockHash) {
+			let mut blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 1_800_000_000 + height * 60,
+					height,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+					pos_witness: None,
+				},
+				txdata: txs,
+			};
+			// Single-tx or multi-tx merkle root via elements::Block::compute_merkle_root equivalent:
+			let mut hashes: Vec<[u8; 32]> = blk.txdata.iter().map(|t| t.txid().to_byte_array()).collect();
+			while hashes.len() > 1 {
+				if hashes.len() % 2 == 1 {
+					let last = *hashes.last().unwrap();
+					hashes.push(last);
+				}
+				hashes = hashes.chunks(2).map(|pair| {
+					let mut buf = [0u8; 64];
+					buf[..32].copy_from_slice(&pair[0]);
+					buf[32..].copy_from_slice(&pair[1]);
+					elements::hashes::sha256d::Hash::hash(&buf).to_byte_array()
+				}).collect();
+			}
+			blk.header.merkle_root = elements::TxMerkleNode::from_byte_array(hashes[0]);
+			let h = blk.block_hash();
+			(blk, h)
+		};
+		let coinbase_tx = |height: u32, nonce: u32| -> elements::Transaction {
+			elements::Transaction {
+				version: 2,
+				lock_time: elements::LockTime::from_consensus(nonce),
+				input: vec![elements::TxIn {
+					previous_output: elements::OutPoint::null(),
+					is_pegin: false,
+					script_sig: elements::Script::from(vec![0x04, (height & 0xff) as u8, ((height >> 8) & 0xff) as u8, (nonce & 0xff) as u8, 0x00]),
+					sequence: elements::Sequence::MAX,
+					asset_issuance: Default::default(),
+					witness: Default::default(),
+				}],
+				output: vec![],
+			}
+		};
+
+		let mut prev = elements::BlockHash::all_zeros();
+		let mut by_tx: HashMap<String, (String, u64)> = HashMap::new();
+		let mut by_blk: HashMap<String, (u64, String, String)> = HashMap::new();
+		let mut by_height: HashMap<u64, String> = HashMap::new();
+
+		// 4 parent blocks (heights 100..103) feeding an off-chain round (round_lost).
+		let mut parent_txids = Vec::new();
+		for idx in 0..4u32 {
+			let h = 100 + idx;
+			let tx = coinbase_tx(h, idx + 1);
+			let txid = tx.txid();
+			let (blk, bh) = make_block(h, prev, vec![tx]);
+			prev = bh;
+			parent_txids.push(txid);
+			by_tx.insert(txid.to_string(), (bh.to_string(), 108 - h as u64));
+			by_blk.insert(bh.to_string(), (h as u64, hex(&elements::encode::serialize(&blk)), hex(&elements::encode::serialize(&blk.header))));
+			by_height.insert(h as u64, bh.to_string());
+		}
+		// Two standing confirmed rounds (heights 104, 105).
+		let round_ok_1 = coinbase_tx(104, 104);
+		let (b104, h104) = make_block(104, prev, vec![round_ok_1.clone()]);
+		prev = h104;
+		by_tx.insert(round_ok_1.txid().to_string(), (h104.to_string(), 4));
+		by_blk.insert(h104.to_string(), (104, hex(&elements::encode::serialize(&b104)), hex(&elements::encode::serialize(&b104.header))));
+		by_height.insert(104, h104.to_string());
+
+		let round_ok_2 = coinbase_tx(105, 105);
+		let (b105, h105) = make_block(105, prev, vec![round_ok_2.clone()]);
+		prev = h105;
+		by_tx.insert(round_ok_2.txid().to_string(), (h105.to_string(), 3));
+		by_blk.insert(h105.to_string(), (105, hex(&elements::encode::serialize(&b105)), hex(&elements::encode::serialize(&b105.header))));
+		by_height.insert(105, h105.to_string());
+
+		// Rival tx in block 106 spends parent_txids[2]:0, making round_lost permanently gone.
+		let rival = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn {
+				previous_output: elements::OutPoint::new(parent_txids[2], 0),
+				is_pegin: false,
+				script_sig: elements::Script::new(),
+				sequence: elements::Sequence::MAX,
+				asset_issuance: Default::default(),
+				witness: Default::default(),
+			}],
+			output: vec![],
+		};
+		let rival_txid = rival.txid();
+		let (b106, h106) = make_block(106, prev, vec![coinbase_tx(106, 106), rival]);
+		prev = h106;
+		by_tx.insert(rival_txid.to_string(), (h106.to_string(), 2));
+		by_blk.insert(h106.to_string(), (106, hex(&elements::encode::serialize(&b106)), hex(&elements::encode::serialize(&b106.header))));
+		by_height.insert(106, h106.to_string());
+
+		let (btip, htip) = make_block(107, prev, vec![coinbase_tx(107, 107)]);
+		by_blk.insert(htip.to_string(), (107, hex(&elements::encode::serialize(&btip)), hex(&elements::encode::serialize(&btip.header))));
+		by_height.insert(107, htip.to_string());
+
+		let round_lost = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_consensus(42),
+			input: parent_txids.iter().map(|t| elements::TxIn {
+				previous_output: elements::OutPoint::new(*t, 0),
+				is_pegin: false,
+				script_sig: elements::Script::new(),
+				sequence: elements::Sequence::MAX,
+				asset_issuance: Default::default(),
+				witness: Default::default(),
+			}).collect(),
+			output: vec![],
+		};
+		// Off-chain round whose 3 inputs are all unspent: can still return (stays signed).
+		let round_unspent = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_consensus(43),
+			input: [parent_txids[0], parent_txids[1], parent_txids[3]].iter().map(|t| elements::TxIn {
+				previous_output: elements::OutPoint::new(*t, 0),
+				is_pegin: false,
+				script_sig: elements::Script::new(),
+				sequence: elements::Sequence::MAX,
+				asset_issuance: Default::default(),
+				witness: Default::default(),
+			}).collect(),
+			output: vec![],
+		};
+
+		let spent_parent_str = parent_txids[2].to_string();
+		let htip_s = htip.to_string();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let node_url = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+		std::thread::spawn(move || {
+			let handle = |call: &Value| -> Value {
+				let id = call["id"].clone();
+				let method = call["method"].as_str().unwrap_or("");
+				let params = call["params"].as_array().cloned().unwrap_or_default();
+				let res = match method {
+					"getblockchaininfo" => json!({
+						"chain": "test", "blocks": 107u64, "headers": 107u64,
+						"bestblockhash": htip_s, "mediantime": 1_800_006_420u64,
+						"initialblockdownload": false,
+					}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => json!([]),
+					"scantxoutset" => json!({"success": true, "unspents": []}),
+					"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not in mempool"}}),
+					"gettxout" => {
+						let t = params[0].as_str().unwrap_or("");
+						if t == spent_parent_str {
+							json!(null)
+						} else {
+							json!({"bestblock": htip_s, "confirmations": 5, "value": 1.0})
+						}
+					},
+					"getrawtransaction" => {
+						let t = params[0].as_str().unwrap_or("");
+						if let Some((bh, confs)) = by_tx.get(t) {
+							json!({"txid": t, "blockhash": bh, "confirmations": confs})
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+						}
+					},
+					"getblockheader" => {
+						let h = params[0].as_str().unwrap_or("");
+						let verbose = params.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+						if let Some((height, _, hdr_hex)) = by_blk.get(h) {
+							if verbose {
+								json!({
+									"hash": h, "height": height, "confirmations": (108u64 - height) as i64,
+									"mediantime": 1_800_000_000u64 + height * 60, "posfinal": true,
+									"anchorstatus": "standing", "unresolvedconflict": false,
+									"chain_operational": true, "anchordepth": 1u64,
+								})
+							} else {
+								json!(hdr_hex)
+							}
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+						}
+					},
+					"getblock" => {
+						let h = params[0].as_str().unwrap_or("");
+						if let Some((_, bhex, _)) = by_blk.get(h) {
+							json!(bhex)
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+						}
+					},
+					"getblockhash" => {
+						let height = params[0].as_u64().unwrap_or(0);
+						if let Some(h) = by_height.get(&height) {
+							json!(h)
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}});
+						}
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": res, "error": null})
+			};
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut r = BufReader::new(stream.try_clone().unwrap());
+				let mut line = String::new();
+				let mut len = 0usize;
+				loop {
+					line.clear();
+					if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						len = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; len];
+				let _ = r.read_exact(&mut body);
+				let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let resp = if let Some(arr) = parsed.as_array() {
+					Value::Array(arr.iter().map(handle).collect())
+				} else {
+					handle(&parsed)
+				};
+				let s = resp.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", s.len(), s);
+			}
+		});
+
+		let mut w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
+		w.chain = super::super::chain::ChainSource::new(&node_url, None, None, None).held_still();
+		let asset = elements::AssetId::from_slice(&[0x11; 32]).unwrap();
+		let delay = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+
+		for (idx, round_tx) in [&round_ok_1, &round_ok_2, &round_unspent, &round_lost].into_iter().enumerate() {
+			let nonce = [(idx as u8) + 10; 32];
+			let owner_x = w.keys.leaf(&nonce).unwrap().x_only_public_key().0;
+			let board = BoardRecord {
+				template: Template::Board1,
+				owner: owner_x,
+				owner_nonce: nonce,
+				operator_nonce: [(idx as u8) + 20; 32],
+				exit_delay: delay,
+				asset,
+				value: 50_000,
+				chain: w.genesis,
+				operator: w.operator,
+				landing: None,
+			};
+			let leaf_id = board.leaf_id().to_string();
+			let salt = board.salt();
+			let board_tx = elements::Transaction {
+				version: 2,
+				lock_time: elements::LockTime::from_consensus(idx as u32 + 1),
+				input: vec![],
+				output: vec![board.output().txout()],
+			};
+			let board_txid = board_tx.txid().to_string();
+			let pid = format!("pf{}", idx);
+			let rid = round_tx.txid().to_string();
+			w.store.put_tx(&board_txid, &elements::encode::serialize(&board_tx), "base").unwrap();
+			w.store.put_tx(&rid, &elements::encode::serialize(round_tx), "round").unwrap();
+			w.store.put_nonce(&nonce, &owner_x.serialize(), "board").unwrap();
+			w.store.put_coin(&super::super::store::CoinRow {
+				leaf_id: leaf_id.clone(), owner_nonce: nonce, kind: "board".into(),
+				asset: asset.to_string(), value: 50_000,
+				record: CoinRecord::Board(board).to_bytes().unwrap(), salt,
+				state: "forfeited".into(), note: String::new(), expiry: 1_900_000_000,
+				bases: vec![board_txid], spent_by: None,
+			}).unwrap();
+			w.store.put_participation(&pid, "{}", "[]", "[]").unwrap();
+			w.store.put_forfeit(&super::super::store::ForfeitRow {
+				leaf_id: leaf_id.clone(), participation: pid, round: rid.clone(),
+				connector_vout: 0, unlock_hash: "22".repeat(32), refund_units: 10, margin: 0,
+				from_height: 100, state: "signed".into(), note: String::new(),
+			}).unwrap();
+			// Anchor forfeit search at tip 107 so find_forfeit_payment sees no spend and falls through to round_gone().
+			w.store.set_forfeit_searched(&leaf_id, &rid, 107, &htip.to_string()).unwrap();
+		}
+
+		let events = w.watch_forfeits().unwrap();
+		assert_eq!(events.len(), 1, "only round_lost's forfeit should become void: {:?}", events);
+		assert_eq!(events[0]["round"], round_lost.txid().to_string());
+		assert_eq!(events[0]["state"], "void");
+
+		let alone = w.chain.asked_by_method();
+		// All 4 followed rounds and all 7 multi-input gone() lookups are batched;
+		// only the single newly discovered rival tx from spender() + finality(&rival)
+		// (plus the 1 tip-anchor check) may issue individual reads.
+		assert!(alone.get("getrawtransaction").copied().unwrap_or(0) <= 1, "followed round and gone() tx reads must be batched: {:?}", alone);
+		assert!(alone.get("gettxout").copied().unwrap_or(0) <= 1, "gone() input gettxout calls must be batched: {:?}", alone);
+		assert!(alone.get("getblockheader").copied().unwrap_or(0) <= 1, "header lookups must be batched: {:?}", alone);
+		assert!(alone.get("getblockhash").copied().unwrap_or(0) <= 2, "blockhash lookups must be batched: {:?}", alone);
 	}
 }
