@@ -1435,7 +1435,7 @@ impl ChainSource {
 	/// Tests only: the source held still ([`Still`]), its clock standing at
 	/// the moment it is held.
 	#[cfg(test)]
-	fn held_still(self) -> Self {
+	pub(crate) fn held_still(self) -> Self {
 		self.memo.lock().expect("the chain memo").still = Some(Still { gaps: 0, now: Some(web_time::Instant::now()) });
 		self
 	}

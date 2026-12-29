@@ -4625,7 +4625,7 @@ mod tests {
 		});
 
 		let mut w = super::super::wallet::wallet_for_tests("http://127.0.0.1:1");
-		w.chain = super::super::chain::ChainSource::new(&node_url, None, None, None);
+		w.chain = super::super::chain::ChainSource::new(&node_url, None, None, None).held_still();
 		let round_id = "aa".repeat(32);
 		for (idx, (state, spend)) in [
 			("refunded", tx1), ("refunded", tx2), ("claimed", tx3), ("claimed", tx4), ("refunded", tx5), ("claimed", tx_expired),
