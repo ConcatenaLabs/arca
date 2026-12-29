@@ -350,12 +350,19 @@ pub(crate) fn record_hops(r: &CoinRecord) -> usize {
 	}
 }
 
+/// The most decoded base transactions [`Wallet::base_index`] keeps in memory:
+/// past it, the decoded tx cache is cleared while the lightweight output-to-txid
+/// map remains complete and reloads individual transactions from SQLite on demand.
+const BASE_INDEX_MAX: usize = 4096;
+
 /// The base transactions a wallet stored, by txid, and the transaction that
-/// pays each output (its serialisation), first stored first.
+/// pays each output (its serialisation), newest persisted base first.
 #[derive(Default)]
 pub(crate) struct BaseIndex {
 	txs: std::collections::HashMap<String, Transaction>,
 	by_output: std::collections::HashMap<Vec<u8>, String>,
+	base_role_txids: std::collections::HashSet<String>,
+	scanned: Option<(u64, i64)>,
 }
 
 /// The answers of [`CoinRecord::resolve`], a pure function of a record, the
@@ -3195,7 +3202,7 @@ impl Wallet {
 			};
 			match (payer, stored) {
 				(Some(t), _) => {
-					self.store.put_tx(&t.txid().to_string(), &elements::encode::serialize(&t), "base")?;
+					self.put_and_index_base(&t)?;
 					txs.push(t);
 				},
 				(None, Some(t)) => txs.push(t),
@@ -3383,53 +3390,132 @@ impl Wallet {
 		}
 	}
 
+	/// Persists `tx` with `role = 'base'` (`INSERT OR REPLACE`, making it the
+	/// newest durable base for its outputs) and updates `self.base_index` in
+	/// lockstep. Advances `scanned` only when the index was already current
+	/// right before this write, `PRAGMA data_version` did not change, and
+	/// `base_gen` incremented by exactly 1; otherwise invalidates `scanned` so
+	/// the next `known_base` rebuilds cleanly from SQLite.
+	fn put_and_index_base(&self, tx: &Transaction) -> Result<(), Error> {
+		let txid = tx.txid().to_string();
+		let pre = self.store.base_watermark().ok();
+		let existed = self.store.tx(&txid)?.is_some();
+		self.store.put_tx(&txid, &elements::encode::serialize(tx), "base")?;
+		let post = self.store.base_watermark().ok();
+		self.record_indexed_base(tx, pre, post, existed);
+		Ok(())
+	}
+
+	fn record_indexed_base(&self, tx: &Transaction, pre: Option<(u64, i64)>, post: Option<(u64, i64)>, existed: bool) {
+		let txid = tx.txid().to_string();
+		let mut idx = self.base_index.borrow_mut();
+		if !idx.txs.contains_key(&txid) && idx.txs.len() >= BASE_INDEX_MAX {
+			idx.txs.clear();
+		}
+		for out in &tx.output {
+			idx.by_output.insert(elements::encode::serialize(out), txid.clone());
+		}
+		idx.base_role_txids.insert(txid.clone());
+		if existed {
+			// Preserve the already-stored raw bytes (witness/proofs) in SQLite:
+			// evict any cached tx so `known_base` decodes the stored copy on demand.
+			idx.txs.remove(&txid);
+		} else {
+			idx.txs.insert(txid, tx.clone());
+		}
+		match (idx.scanned, pre, post) {
+			(Some((sg, sdv)), Some((pg, pdv)), Some((ng, ndv)))
+				if sg == pg && sdv == pdv && ndv == pdv && ng == pg.wrapping_add(1) =>
+			{
+				idx.scanned = Some((ng, ndv));
+			},
+			_ => {
+				idx.scanned = None;
+			},
+		}
+	}
+
+	fn load_base_entry(idx: &mut BaseIndex, txid: String, raw: &[u8], is_base_role: bool) -> Result<(), Error> {
+		let t: Transaction = elements::encode::deserialize(raw).map_err(|e| Error::Store(e.to_string()))?;
+		for out in &t.output {
+			idx.by_output.entry(elements::encode::serialize(out)).or_insert_with(|| txid.clone());
+		}
+		if is_base_role {
+			idx.base_role_txids.insert(txid.clone());
+		}
+		if idx.txs.len() < BASE_INDEX_MAX {
+			idx.txs.insert(txid, t);
+		}
+		Ok(())
+	}
+
 	/// Takes `tx` as a base transaction the wallet knows: stored, and indexed
 	/// by the outputs it pays, so `known_base` finds it without asking the
 	/// chain. Only a transaction of the active chain is taken; a coin uses it
 	/// only where it pays an output the coin's record names.
 	pub(crate) fn hint_base(&self, tx: &Transaction) -> Result<bool, Error> {
-		let txid = tx.txid().to_string();
-		if self.base_index.borrow().txs.contains_key(&txid) {
-			return Ok(true);
-		}
 		if !self.chain.whereabouts(&tx.txid())?.0 {
 			return Ok(false);
 		}
-		self.store.put_tx(&txid, &elements::encode::serialize(tx), "base")?;
-		let mut idx = self.base_index.borrow_mut();
-		for out in &tx.output {
-			idx.by_output.entry(elements::encode::serialize(out)).or_insert_with(|| txid.clone());
+		let txid = tx.txid().to_string();
+		if let Ok(mark) = self.store.base_watermark() {
+			let idx = self.base_index.borrow();
+			let already_winner = idx.scanned == Some(mark)
+				&& idx.base_role_txids.contains(&txid)
+				&& tx.output.iter().all(|out| idx.by_output.get(&elements::encode::serialize(out)).map(String::as_str) == Some(txid.as_str()));
+			if already_winner {
+				return Ok(true);
+			}
 		}
-		idx.txs.insert(txid, tx.clone());
+		self.put_and_index_base(tx)?;
 		Ok(true)
 	}
 
+	/// The base transaction stored in the wallet that pays `o`, if any: keeps
+	/// the full `output -> txid` map current against the store's O(1)
+	/// `(base_gen, data_version)` watermark while bounding decoded
+	/// `Transaction` objects in memory to `BASE_INDEX_MAX` (reloading evicted
+	/// transactions by txid from SQLite on demand).
 	fn known_base(&self, o: &TxOut) -> Result<Option<Transaction>, Error> {
-		// The wallet's base transactions, each read from the store once and
-		// indexed by the outputs it pays: a wallet that rests many orders
-		// asks this for every base of every coin it checks, and read afresh
-		// each time it decoded every round it holds, again and again.
 		let key = elements::encode::serialize(o);
-		let found = |idx: &BaseIndex| idx.by_output.get(&key).and_then(|t| idx.txs.get(t)).cloned();
-		if let Some(t) = found(&self.base_index.borrow()) {
-			return Ok(Some(t));
-		}
+		let mark = self.store.base_watermark()?;
 		let mut idx = self.base_index.borrow_mut();
-		for c in self.store.coins()? {
-			for txid in &c.bases {
-				if idx.txs.contains_key(txid) {
-					continue;
-				}
-				if let Some(raw) = self.store.tx(txid)? {
-					let t: Transaction = elements::encode::deserialize(&raw).map_err(|e| Error::Store(e.to_string()))?;
-					for out in &t.output {
-						idx.by_output.entry(elements::encode::serialize(out)).or_insert_with(|| txid.clone());
-					}
-					idx.txs.insert(txid.clone(), t);
+		if idx.scanned != Some(mark) {
+			idx.txs.clear();
+			idx.by_output.clear();
+			idx.base_role_txids.clear();
+			idx.scanned = None;
+			let mut seen = std::collections::HashSet::new();
+			for (txid, raw) in self.store.base_txs()? {
+				if seen.insert(txid.clone()) {
+					Self::load_base_entry(&mut idx, txid, &raw, true)?;
 				}
 			}
+			for txid in self.store.coin_base_txids()? {
+				if !seen.insert(txid.clone()) {
+					continue;
+				}
+				if let Some(raw) = self.store.tx(&txid)? {
+					Self::load_base_entry(&mut idx, txid, &raw, false)?;
+				}
+			}
+			idx.scanned = Some(mark);
 		}
-		Ok(found(&idx))
+		let Some(txid) = idx.by_output.get(&key).cloned() else {
+			return Ok(None);
+		};
+		if let Some(t) = idx.txs.get(&txid) {
+			return Ok(Some(t.clone()));
+		}
+		let Some(raw) = self.store.tx(&txid)? else {
+			return Ok(None);
+		};
+		let t: Transaction = elements::encode::deserialize(&raw).map_err(|e| Error::Store(e.to_string()))?;
+		if idx.txs.len() >= BASE_INDEX_MAX {
+			idx.txs.clear();
+		}
+		idx.txs.insert(txid, t.clone());
+		Ok(Some(t))
 	}
 
 	/// Checks `record` against the chain under `policy`, owned by the wallet
@@ -3528,7 +3614,7 @@ impl Wallet {
 		let (_, nonce) = owner_of(record);
 		let bytes = record.to_bytes().map_err(|e| Error::Refused(e.to_string()))?;
 		for (t, _) in &a.bases {
-			self.store.put_tx(&t.txid().to_string(), &elements::encode::serialize(t), "base")?;
+			self.put_and_index_base(t)?;
 		}
 		Ok(CoinRow {
 			leaf_id: a.valid.id.to_string(), owner_nonce: nonce, kind: kind_of(record).into(),
@@ -5523,12 +5609,16 @@ impl Wallet {
 			"tx": hex(&elements::encode::serialize(&tx)),
 			"mailbox": mailbox, "mailbox_proof": proof,
 		});
+		let pre = self.store.base_watermark().ok();
+		let existed = self.store.tx(&tx.txid().to_string())?.is_some();
 		self.store.atomically(|s| {
 			s.put_tx(&tx.txid().to_string(), &elements::encode::serialize(&tx), "base")?;
 			s.put_coin(&row)?;
 			s.use_nonce(&owner_nonce, &leaf_id)?;
 			s.put_board_request(&leaf_id, &body.to_string())
 		})?;
+		let post = self.store.base_watermark().ok();
+		self.record_indexed_base(&tx, pre, post, existed);
 		let state = self.post_board(&leaf_id, &body, &tx)?;
 		let mut out = json!({
 			"leaf_id": leaf_id, "txid": tx.txid().to_string(), "vsize": tx.vsize(), "asset": asset.to_string(),
@@ -7602,6 +7692,337 @@ mod tests {
 		let _ = std::net::TcpStream::connect(addr);
 		let _ = server.join();
 		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `base_txs` indexes discovered base transactions in `base_index` (even
+	/// before any coin row is written), overwrites stale `by_output` entries
+	/// when a reorg replaces a base transaction, and `known_base` loads
+	/// `role = 'base'` transactions newest-first across restarts while caching
+	/// misses against the store watermark.
+	#[test]
+	fn base_index_caches_discovered_bases_and_overwrites_on_reorg() {
+		let _serial = super::super::chain::gap_serial();
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::sync::{Arc, Mutex};
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use elements::hashes::Hash as _;
+
+		let dir = std::env::temp_dir().join(format!("arca-base-index-test-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		std::fs::write(dir.join(MNEMONIC_FILE), mnemonic).unwrap();
+
+		let secp = elements::secp256k1_zkp::Secp256k1::new();
+		let op_kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[0x11; 32]).unwrap();
+		let op = op_kp.x_only_public_key().0;
+		let owner_kp = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[0x22; 32]).unwrap();
+		let owner = owner_kp.x_only_public_key().0;
+		let genesis = elements::BlockHash::from_byte_array([0x33; 32]);
+		let asset = elements::AssetId::from_slice(&[0x44; 32]).unwrap();
+		let board = arca_covenant::BoardRecord {
+			template: arca_covenant::Template::Board1,
+			owner,
+			owner_nonce: [0x55; 32],
+			operator_nonce: [0x66; 32],
+			exit_delay: arca_covenant::RelativeTime::from_units(10).unwrap(),
+			asset,
+			value: 50_000,
+			chain: arca_covenant::Chain::new(genesis),
+			operator: op,
+			landing: None,
+		};
+		let board_out = board.output().txout();
+		let record = arca_covenant::CoinRecord::Board(board);
+
+		let make_tx = |lock: u32| -> elements::Transaction {
+			elements::Transaction {
+				version: 2,
+				lock_time: elements::LockTime::from_consensus(lock),
+				input: vec![elements::TxIn {
+					previous_output: elements::OutPoint::null(),
+					is_pegin: false,
+					script_sig: elements::Script::from(vec![0x04, 100, 0, lock as u8, 0]),
+					sequence: elements::Sequence::MAX,
+					asset_issuance: Default::default(),
+					witness: Default::default(),
+				}],
+				output: vec![board_out.clone()],
+			}
+		};
+		let tx1 = make_tx(1);
+		let tx2 = make_tx(2);
+		let (tx1_id, tx2_id) = (tx1.txid().to_string(), tx2.txid().to_string());
+		let (tx1_hex, tx2_hex) = (hex(&elements::encode::serialize(&tx1)), hex(&elements::encode::serialize(&tx2)));
+
+		let make_block = |tx: &elements::Transaction| -> (elements::Block, elements::BlockHash) {
+			let txid = tx.txid();
+			let blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: elements::BlockHash::all_zeros(),
+					merkle_root: elements::TxMerkleNode::from_byte_array(txid.to_byte_array()),
+					time: 1_800_000_000,
+					height: 100,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, elements::BlockHash::all_zeros())),
+					pos_witness: None,
+				},
+				txdata: vec![tx.clone()],
+			};
+			let hash = blk.block_hash();
+			(blk, hash)
+		};
+		let (blk1, bh1) = make_block(&tx1);
+		let (blk2, bh2) = make_block(&tx2);
+		let (blk1_hex, hdr1_hex) = (hex(&elements::encode::serialize(&blk1)), hex(&elements::encode::serialize(&blk1.header)));
+		let (blk2_hex, hdr2_hex) = (hex(&elements::encode::serialize(&blk2)), hex(&elements::encode::serialize(&blk2.header)));
+
+		// Active tx switches from tx1 -> tx2 -> tx1 to simulate a reorg and revert.
+		let active = Arc::new(Mutex::new((tx1_id.clone(), tx1_hex.clone(), bh1.to_string(), blk1_hex.clone(), hdr1_hex.clone())));
+		let active_node = active.clone();
+		let active_op = active.clone();
+		let board_status_calls = Arc::new(AtomicUsize::new(0));
+		let board_status_srv = board_status_calls.clone();
+
+		let node_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let node_url = format!("http://{}", node_listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for mut stream in node_listener.incoming().flatten() {
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut len = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						len = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; len];
+				let _ = reader.read_exact(&mut body);
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let answer = |call: &Value| -> Value {
+					let id = call["id"].clone();
+					let method = call["method"].as_str().unwrap_or("");
+					let params = call["params"].as_array().cloned().unwrap_or_default();
+					let (cur_id, cur_hex, cur_bh, cur_blk_hex, cur_hdr_hex) = active_node.lock().unwrap().clone();
+					let res = match method {
+						"getblockchaininfo" => json!({
+							"chain": "test", "blocks": 100u64, "headers": 100u64,
+							"bestblockhash": cur_bh, "mediantime": 1_800_000_000u64, "initialblockdownload": false,
+						}),
+						"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+						"getrawmempool" => json!([]),
+						"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Transaction not in mempool"}}),
+						"getblockhash" => {
+							if params.first().and_then(|v| v.as_u64()) == Some(100) {
+								json!(cur_bh)
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}});
+							}
+						},
+						"getblockheader" => {
+							let h = params[0].as_str().unwrap_or("");
+							let verbose = params.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+							if h == cur_bh {
+								if verbose {
+									json!({
+										"hash": cur_bh, "height": 100u64, "confirmations": 1i64,
+										"mediantime": 1_800_000_000u64, "posfinal": true,
+										"anchorstatus": "standing", "unresolvedconflict": false,
+										"chain_operational": true, "anchordepth": 1u64,
+									})
+								} else {
+									json!(cur_hdr_hex)
+								}
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getblock" => {
+							let h = params[0].as_str().unwrap_or("");
+							if h == cur_bh {
+								json!(cur_blk_hex)
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						"getrawtransaction" => {
+							let t = params[0].as_str().unwrap_or("");
+							let verbose = params.get(1).and_then(|v| v.as_bool()).unwrap_or(false);
+							if t == cur_id {
+								if verbose {
+									json!({"txid": cur_id, "blockhash": cur_bh, "confirmations": 1})
+								} else {
+									json!(cur_hex)
+								}
+							} else {
+								return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+							}
+						},
+						_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": method}}),
+					};
+					json!({"id": id, "result": res, "error": null})
+				};
+				let resp = match &req {
+					Value::Array(arr) => Value::Array(arr.iter().map(answer).collect()),
+					one => answer(one),
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", resp.len(), resp);
+			}
+		});
+
+		let op_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let op_url = format!("http://{}", op_listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for mut stream in op_listener.incoming().flatten() {
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut len = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						len = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; len];
+				let _ = reader.read_exact(&mut body);
+				let answer = if first.contains("/v1/board_status") {
+					board_status_srv.fetch_add(1, Ordering::SeqCst);
+					let (cur_id, _, _, _, _) = active_op.lock().unwrap().clone();
+					json!({"txid": cur_id, "vout": 0, "state": "live"})
+				} else {
+					json!({})
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", answer.len(), answer);
+			}
+		});
+
+		let store = Store::open(&dir.join(DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", op_url.as_str()), ("node_url", node_url.as_str()), ("account", "0"),
+			("exit_delay_units", "10"), ("min_exit_delay_units", "10"), ("max_exit_delay_units", "100"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		drop(store);
+
+		let w = Wallet::open(&dir).unwrap();
+		// 1. First lookup discovers tx1 via board_status, persists and indexes it (no coin row inserted).
+		let got1 = w.base_txs(&record).unwrap();
+		assert_eq!(got1.len(), 1);
+		assert_eq!(got1[0].txid(), tx1.txid());
+		assert_eq!(board_status_calls.load(Ordering::SeqCst), 1);
+		assert!(w.store.tx(&tx1_id).unwrap().is_some(), "tx1 must be persisted to SQLite");
+
+		// 2. Repeated lookup for the same output hits base_index with zero board_status calls.
+		let got2 = w.base_txs(&record).unwrap();
+		assert_eq!(got2[0].txid(), tx1.txid());
+		assert_eq!(board_status_calls.load(Ordering::SeqCst), 1, "base_index must prevent repeat operator lookups");
+
+		// 3. Reorg replaces tx1 with tx2: base_txs discovers tx2, persists it, and overwrites by_output.
+		*active.lock().unwrap() = (tx2_id.clone(), tx2_hex.clone(), bh2.to_string(), blk2_hex.clone(), hdr2_hex.clone());
+		w.chain.drop_view();
+		let got3 = w.base_txs(&record).unwrap();
+		assert_eq!(got3[0].txid(), tx2.txid());
+		assert_eq!(board_status_calls.load(Ordering::SeqCst), 2);
+		assert!(w.store.tx(&tx2_id).unwrap().is_some(), "tx2 must be persisted to SQLite");
+		// Subsequent lookup hits tx2 directly in base_index with zero extra board_status calls.
+		let got4 = w.base_txs(&record).unwrap();
+		assert_eq!(got4[0].txid(), tx2.txid());
+		assert_eq!(board_status_calls.load(Ordering::SeqCst), 2, "reorg replacement must overwrite stale by_output");
+
+		// 4. Fresh Wallet::open with both tx1 and tx2 in SQLite recovers newest replacement (tx2).
+		drop(w);
+		let w2 = Wallet::open(&dir).unwrap();
+		assert!(w2.store.tx(&tx1_id).unwrap().is_some() && w2.store.tx(&tx2_id).unwrap().is_some());
+		let recovered = w2.known_base(&board_out).unwrap().expect("must recover role=base tx across restart");
+		assert_eq!(recovered.txid(), tx2.txid(), "newest replacement base (tx2) must win on reload");
+
+		// 5. A -> B -> A reorg back to tx1: INSERT OR REPLACE refreshes tx1's rowid so tx1 wins across restart.
+		*active.lock().unwrap() = (tx1_id.clone(), tx1_hex.clone(), bh1.to_string(), blk1_hex.clone(), hdr1_hex.clone());
+		w2.chain.drop_view();
+		let got5 = w2.base_txs(&record).unwrap();
+		assert_eq!(got5[0].txid(), tx1.txid());
+		assert_eq!(board_status_calls.load(Ordering::SeqCst), 3);
+		drop(w2);
+		let w3 = Wallet::open(&dir).unwrap();
+		let recovered_aba = w3.known_base(&board_out).unwrap().expect("must recover re-confirmed tx1 across restart");
+		assert_eq!(recovered_aba.txid(), tx1.txid(), "A -> B -> A reorg must durably prefer re-confirmed tx1");
+
+		// 6. Sibling connection write + intervening local `put_and_index_base` must NOT
+		// swallow the sibling's `data_version` change (H1/M1 regression test).
+		drop(w3);
+		let w4 = Wallet::open(&dir).unwrap();
+		let missing_out = elements::TxOut {
+			asset: elements::confidential::Asset::Explicit(asset),
+			value: elements::confidential::Value::Explicit(99_999),
+			nonce: elements::confidential::Nonce::Null,
+			script_pubkey: elements::Script::new(),
+			witness: Default::default(),
+		};
+		assert!(w4.base_index.borrow().scanned.is_none());
+		assert!(w4.known_base(&missing_out).unwrap().is_none());
+		let mark_after_miss = w4.base_index.borrow().scanned.expect("miss must populate watermark");
+		assert!(w4.known_base(&missing_out).unwrap().is_none());
+		assert_eq!(w4.base_index.borrow().scanned, Some(mark_after_miss));
+
+		let tx3 = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_consensus(3),
+			input: vec![],
+			output: vec![missing_out.clone()],
+		};
+		let tx3_id = tx3.txid().to_string();
+		let tx3_raw = elements::encode::serialize(&tx3);
+		// Sibling connection writes tx3 as "round" then promotes to "base".
+		let sibling = Store::open(&dir.join(DB_FILE)).unwrap();
+		sibling.put_tx(&tx3_id, &tx3_raw, "round").unwrap();
+		sibling.put_tx(&tx3_id, &tx3_raw, "base").unwrap();
+		drop(sibling);
+		// Intervening local write on w4 must clear `scanned` rather than masking sibling's data_version bump.
+		let tx4 = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_consensus(4),
+			input: vec![],
+			output: vec![],
+		};
+		w4.put_and_index_base(&tx4).unwrap();
+		assert!(w4.base_index.borrow().scanned.is_none(), "intervening sibling commit must prevent scanned advance");
+		let found_tx3 = w4.known_base(&missing_out).unwrap().expect("sibling-promoted tx3 must be discovered");
+		assert_eq!(found_tx3.txid(), tx3.txid());
+
+		// 7. Re-storing an existing txid as "base" with altered witness bytes preserves
+		// the originally stored raw bytes in SQLite and in `known_base` (M1 witness preservation).
+		let mut tx3_with_wit = tx3.clone();
+		tx3_with_wit.input.push(elements::TxIn {
+			previous_output: elements::OutPoint::null(),
+			is_pegin: false,
+			script_sig: elements::Script::from(vec![0x01, 0x07]),
+			sequence: elements::Sequence::MAX,
+			asset_issuance: Default::default(),
+			witness: elements::TxInWitness { script_witness: vec![vec![0xde, 0xad, 0xbe, 0xef]], ..Default::default() },
+		});
+		let wit_id = tx3_with_wit.txid().to_string();
+		let orig_wit_raw = elements::encode::serialize(&tx3_with_wit);
+		w4.put_and_index_base(&tx3_with_wit).unwrap();
+		let mut tx3_stripped = tx3_with_wit.clone();
+		tx3_stripped.input[0].witness = Default::default();
+		assert_eq!(tx3_stripped.txid(), tx3_with_wit.txid());
+		assert_ne!(elements::encode::serialize(&tx3_stripped), orig_wit_raw);
+		w4.put_and_index_base(&tx3_stripped).unwrap();
+		assert_eq!(w4.store.tx(&wit_id).unwrap().unwrap(), orig_wit_raw,
+			"INSERT OR REPLACE for role=base must preserve originally stored raw witness bytes");
+		let loaded_wit = w4.known_base(&missing_out).unwrap().unwrap();
+		assert_eq!(elements::encode::serialize(&loaded_wit), orig_wit_raw,
+			"known_base must return preserved raw witness bytes rather than stripped copy");
+		drop(w4);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
