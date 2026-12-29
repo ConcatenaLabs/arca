@@ -261,18 +261,30 @@ impl Wallet {
 		if XOnlyPublicKey::from_slice(p).is_err() {
 			return Err(Error::Refused(format!("the maker program {} is no key: a credit paid there could never be spent", hex(p))));
 		}
-		for c in self.store.coins()? {
+		let coins = self.store.coins()?;
+		let now = if coins.is_empty() { None } else { Some(self.now()?) };
+		for c in coins {
 			// Every script a pair of the coin's rebindable signatures spends:
 			// its leaf, its board output for a coin resting on a board, and
-			// the checkpoint it moves into when transferred.
+			// the checkpoint it moves into when transferred. Resolve locally
+			// against stored accepted bases (without querying chain finality)
+			// so historical coins do not trigger O(N) unbatched header RPCs.
 			let mut scripts = vec![];
-			if let Ok(arca_covenant::CoinRecord::Board(b)) = Self::record_of(&c) {
-				scripts.push(("board", b.output().script_pubkey));
-			}
-			if let Ok((_, a)) = self.held(&c) {
-				scripts.push(("leaf", a.valid.output().script_pubkey));
-				scripts.push(("checkpoint", a.valid.checkpoint().script_pubkey()));
-				scripts.push(("checkpoint", a.valid.checkpoint_of(true, a.valid.value).script_pubkey()));
+			if let Ok(record) = Self::record_of(&c) {
+				if let arca_covenant::CoinRecord::Board(ref b) = record {
+					scripts.push(("board", b.output().script_pubkey));
+				}
+				let first = super::pay::first_expiry(&record).unwrap_or(u32::MAX);
+				let policy = self.followed_policy(first, now.expect("non-empty coins sets now"));
+				let resolved = self.accepted_bases(&record)
+					.ok()
+					.and_then(|txs| self.resolve(&record, &txs, &policy).ok())
+					.or_else(|| self.held(&c).ok().map(|(_, a)| a.valid));
+				if let Some(valid) = resolved {
+					scripts.push(("leaf", valid.output().script_pubkey));
+					scripts.push(("checkpoint", valid.checkpoint().script_pubkey()));
+					scripts.push(("checkpoint", valid.checkpoint_of(true, valid.value).script_pubkey()));
+				}
 			}
 			if let Some((what, _)) = scripts.iter().find(|(_, s)| v1_program(s) == Some(*p)) {
 				return Err(Error::Refused(format!("the maker program {} is the {} script of the wallet's coin {}, an Arca script: a pair of \

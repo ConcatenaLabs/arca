@@ -845,6 +845,7 @@ impl Wallet {
 		// as the trade's ([`Self::free_refreshes`]): the trade takes them back
 		// first, and then holds them live.
 		let rows = self.store.coins_in("live")?.into_iter().filter(|c| c.asset == asset.to_string()).chain(self.counted_given(asset)?);
+		let mut candidates = vec![];
 		for row in rows {
 			if row.expiry != u32::MAX && now + WalletPolicy::EXIT_DEADLINE as u64 >= row.expiry as u64 {
 				continue;
@@ -869,6 +870,19 @@ impl Wallet {
 			if self.channel_worth(&row)?.is_some() {
 				continue;
 			}
+			candidates.push(row);
+		}
+		// Read ahead every candidate coin's base finality in batched RPCs before
+		// calling `held(&row)` per coin, avoiding O(N) unbatched `getrawtransaction`
+		// and `getblockheader` round-trips when selecting across many live coins.
+		let mut bases: Vec<elements::Txid> = candidates.iter()
+			.flat_map(|r| r.bases.iter())
+			.filter_map(|t| elements::Txid::from_str(t).ok())
+			.collect();
+		bases.sort();
+		bases.dedup();
+		self.chain.read_ahead_finality(&bases);
+		for row in candidates {
 			let (_, a) = self.held(&row)?;
 			if !a.all_final() {
 				continue;

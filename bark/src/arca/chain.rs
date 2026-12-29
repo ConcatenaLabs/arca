@@ -2082,6 +2082,27 @@ impl ChainSource {
 		first.extend(txids.iter().map(|t| ("getrawtransaction".to_string(), vec![json!(t.to_string())])));
 		first.extend(outpoints.iter().map(|o| ("gettxout".to_string(), vec![json!(o.txid.to_string()), json!(o.vout), json!(true)])));
 		self.read_ahead(first);
+		self.read_ahead_tx_blocks(&info, txids);
+	}
+
+	/// Reads ahead what [`Self::finality`] and [`Self::whereabouts`] read of
+	/// each of `txids` (its block location, verbose header, unverified block
+	/// bytes, and height's hash) and of the tip, in two batches
+	/// ([`Self::read_ahead`]), without fetching raw transaction hex or
+	/// outpoints when the caller already holds the base transactions locally.
+	pub fn read_ahead_finality(&self, txids: &[Txid]) {
+		if txids.is_empty() {
+			return;
+		}
+		let Ok(info) = self.info() else { return };
+		let tip = json!(info.best_block_hash.to_string());
+		let mut first = vec![("getblockheader".to_string(), vec![tip.clone(), json!(true)]), ("getblockheader".to_string(), vec![tip, json!(false)])];
+		first.extend(txids.iter().map(|t| ("getrawtransaction".to_string(), vec![json!(t.to_string()), json!(true)])));
+		self.read_ahead(first);
+		self.read_ahead_tx_blocks(&info, txids);
+	}
+
+	fn read_ahead_tx_blocks(&self, info: &BlockchainInfo, txids: &[Txid]) {
 		if self.memo.lock().expect("the chain memo").batch != Some(true) {
 			return;
 		}
@@ -9249,5 +9270,176 @@ mod test {
 			TipStallNotice::Recovered { height: Some(265_500), ref hash, .. } if hash == &"22".repeat(32)
 		), "unexpected recovery notice: {:?}", rec);
 		assert_eq!(c.take_tip_stall_notice(warn_after, repeat_every), None);
+	}
+
+	#[test]
+	fn read_ahead_finality_batches_tx_and_header_reads_without_raw_tx_hex() {
+		use elements::hashes::Hash as _;
+		let make_block = |height: u32, prev: BlockHash, nonce: u32| -> (elements::Block, BlockHash, Txid, String, String) {
+			let tx = elements::Transaction {
+				version: 2,
+				lock_time: elements::LockTime::from_consensus(nonce),
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::null(),
+					is_pegin: false,
+					script_sig: Script::from(vec![0x04, (height & 0xff) as u8, ((height >> 8) & 0xff) as u8, (nonce & 0xff) as u8, 0x00]),
+					sequence: elements::Sequence::MAX,
+					asset_issuance: elements::AssetIssuance::default(),
+					witness: elements::TxInWitness::default(),
+				}],
+				output: vec![],
+			};
+			let txid = tx.txid();
+			let mut blk = elements::Block {
+				header: elements::BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 1_800_000_000 + height * 60,
+					height,
+					ext: Default::default(),
+					bitcoin_anchor: Some((0, BlockHash::all_zeros())),
+					pos_witness: None,
+				},
+				txdata: vec![tx],
+			};
+			blk.header.merkle_root = merkle_root(&blk).expect("coinbase present");
+			let hash = blk.block_hash();
+			let blk_hex = hex(&elements::encode::serialize(&blk));
+			let hdr_hex = hex(&elements::encode::serialize(&blk.header));
+			(blk, hash, txid, blk_hex, hdr_hex)
+		};
+
+		let (_, h1, tx1, b1_hex, hdr1_hex) = make_block(100, BlockHash::all_zeros(), 1);
+		let (_, h2, tx2, b2_hex, hdr2_hex) = make_block(101, h1, 2);
+		let (_, h3, tx3, b3_hex, hdr3_hex) = make_block(102, h2, 3);
+		let (_, htip, _, _, tip_hdr_hex) = make_block(105, h3, 99);
+
+		let by_tx: HashMap<String, (String, u64)> = HashMap::from([
+			(tx1.to_string(), (h1.to_string(), 6)),
+			(tx2.to_string(), (h2.to_string(), 5)),
+			(tx3.to_string(), (h3.to_string(), 4)),
+		]);
+		let by_blk: HashMap<String, (u64, String, String)> = HashMap::from([
+			(h1.to_string(), (100, b1_hex, hdr1_hex)),
+			(h2.to_string(), (101, b2_hex, hdr2_hex)),
+			(h3.to_string(), (102, b3_hex, hdr3_hex)),
+			(htip.to_string(), (105, String::new(), tip_hdr_hex)),
+		]);
+		let by_height: HashMap<u64, String> = HashMap::from([
+			(100, h1.to_string()),
+			(101, h2.to_string()),
+			(102, h3.to_string()),
+			(105, htip.to_string()),
+		]);
+
+		let raw_tx_1arg = Arc::new(Mutex::new(0usize));
+		let raw_tx_1arg_srv = raw_tx_1arg.clone();
+		let txout_calls = Arc::new(Mutex::new(0usize));
+		let txout_calls_srv = txout_calls.clone();
+		let htip_s = htip.to_string();
+
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let params = call["params"].as_array().cloned().unwrap_or_default();
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "test",
+					"blocks": 105u64,
+					"headers": 105u64,
+					"bestblockhash": htip_s,
+					"mediantime": 1_800_006_300u64,
+					"initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				"gettxout" => {
+					*txout_calls_srv.lock().unwrap() += 1;
+					json!(null)
+				},
+				"getrawtransaction" => {
+					if params.len() == 1 {
+						*raw_tx_1arg_srv.lock().unwrap() += 1;
+					}
+					let t = params[0].as_str().unwrap_or("");
+					if let Some((bh, confs)) = by_tx.get(t) {
+						json!({"txid": t, "blockhash": bh, "confirmations": confs})
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"getblockheader" => {
+					let h = params[0].as_str().unwrap_or("");
+					let verbose = params.get(1).and_then(|v| v.as_bool()).unwrap_or(true);
+					if let Some((height, _, hdr_hex)) = by_blk.get(h) {
+						if verbose {
+							json!({
+								"hash": h,
+								"height": height,
+								"confirmations": (106u64 - height) as i64,
+								"mediantime": 1_800_000_000u64 + height * 60,
+								"posfinal": true,
+								"anchorstatus": "standing",
+								"unresolvedconflict": false,
+								"chain_operational": true,
+								"anchordepth": 1u64,
+							})
+						} else {
+							json!(hdr_hex)
+						}
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"getblock" => {
+					let h = params[0].as_str().unwrap_or("");
+					if let Some((_, bhex, _)) = by_blk.get(h) {
+						json!(bhex)
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					}
+				},
+				"getblockhash" => {
+					let height = params[0].as_u64().unwrap_or(0);
+					if let Some(h) = by_height.get(&height) {
+						json!(h)
+					} else {
+						return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}});
+					}
+				},
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+
+		// Empty input performs no RPCs.
+		c.read_ahead_finality(&[]);
+		assert_eq!(counts.lock().unwrap().0, 0, "empty read_ahead_finality must make no RPCs");
+
+		// Warm all three txids' finality in batched requests.
+		c.read_ahead_finality(&[tx1, tx2, tx3]);
+		let http_after_prefetch = counts.lock().unwrap().0;
+		for tx in [tx1, tx2, tx3] {
+			assert!(c.finality(&tx).unwrap().is_final(), "tx {} must be final", tx);
+		}
+		// Calling read_ahead_finality again on individual txids (as held() does
+		// per coin) must hit the memo with zero additional HTTP requests.
+		for tx in [tx1, tx2, tx3] {
+			c.read_ahead_finality(&[tx]);
+			assert!(c.finality(&tx).unwrap().is_final(), "tx {} must remain final", tx);
+		}
+		let http_after_finality = counts.lock().unwrap().0;
+		let alone = c.asked_by_method();
+
+		assert_eq!(*raw_tx_1arg.lock().unwrap(), 0, "read_ahead_finality must not request 1-arg raw tx hex");
+		assert_eq!(*txout_calls.lock().unwrap(), 0, "read_ahead_finality must not request gettxout");
+		assert_eq!(http_after_finality, http_after_prefetch, "subsequent finality() and per-coin read_ahead_finality() calls must hit memo without extra HTTP requests");
+		assert!(!alone.contains_key("getrawtransaction"), "no unbatched getrawtransaction expected, got {:?}", alone);
+		assert!(!alone.contains_key("getblockheader"), "no unbatched getblockheader expected, got {:?}", alone);
+		assert!(!alone.contains_key("getblock"), "no unbatched getblock expected, got {:?}", alone);
+		assert!(http_after_prefetch <= 3, "expected at most 3 batched HTTP requests, got {}", http_after_prefetch);
 	}
 }
