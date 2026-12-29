@@ -1551,6 +1551,7 @@ impl Wallet {
 		// Coins the caller named ([`Self::paying_from`]): each one the wallet
 		// can pay this from now, or nothing is signed; and no refresh is
 		// taken back for coins it did not name.
+		let exit_only = spend == Spend::Trade && self.requires_checkpoint_exit();
 		let named = self.pay_from.borrow().clone();
 		if let Some(named) = named {
 			// Whatever their life: a named coin a lock would outlive is
@@ -1567,6 +1568,11 @@ impl Wallet {
 					other side reads), and {} {} not; nothing was signed", asset,
 					missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", "), if missing.len() == 1 { "is" } else { "are" })));
 			}
+			if exit_only {
+				if let Some(i) = have.iter().find(|i| !i.coin.exit_allowed()) {
+					self.exit_required(&format!("coin {} it would give cannot have it (its kind of leaf takes no checkpoint exit)", i.coin.id))?;
+				}
+			}
 			if let Some(until) = lock {
 				let short: Vec<String> = have.iter().filter(|c| !outlives(c.row.expiry, Some(until)))
 					.map(|c| format!("{} (its expiry is median time {})", c.row.leaf_id, c.row.expiry)).collect();
@@ -1578,27 +1584,46 @@ impl Wallet {
 						if short.len() == 1 { "it" } else { "them" })));
 				}
 			}
-			return self.choose_live(info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, reads, spend);
+			return self.choose_live(info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, reads, spend, exit_only);
 		}
 		// A spend that waits only for a round ([`Error::SettleFirst`]) takes
 		// back no refresh: the coins it names may be in one now, on their
 		// way to paying it.
-		let r = match self.choose_live(info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, reads, spend) {
+		let r = match self.choose_live(info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, reads, spend, exit_only) {
 			Err(e @ (Error::Refused(_) | Error::Short { .. })) => {
-				if self.free_refreshes(asset)? {
-					self.choose_live(info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, reads, spend)
+				let can_free = if !exit_only {
+					true
+				} else {
+					let refresh_val = self.exit_capable_pending_refresh_value(asset)?;
+					let live_val: u64 = self.spendable(asset, spend)?.into_iter()
+						.filter(|c| reads.record(&c.row.record) && c.coin.exit_allowed())
+						.map(|c| c.coin.value)
+						.sum();
+					refresh_val > 0 && live_val.saturating_add(refresh_val) > paid
+				};
+				if can_free && self.free_refreshes(asset)? {
+					self.choose_live(info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, reads, spend, exit_only)
 				} else {
 					Err(e)
 				}
 			},
 			r => r,
 		};
+		if exit_only && matches!(r, Err(Error::Refused(_) | Error::Short { .. } | Error::InChannel { .. })) {
+			if let Ok((unconstrained, _, _)) = self.choose_live(
+				info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, reads, spend, false,
+			) {
+				if let Some(i) = unconstrained.iter().find(|i| !i.coin.exit_allowed()) {
+					self.exit_required(&format!("coin {} it would give cannot have it (its kind of leaf takes no checkpoint exit)", i.coin.id))?;
+				}
+			}
+		}
 		// Coins enough, but only of a format the other side does not read:
 		// say so, and say when coins it reads are held back only while they
 		// arrive (the wallet's instant limit), which is the cause then.
 		match r {
 			Err(Error::Refused(_) | Error::Short { .. }) if reads != Reads::ALL
-				&& self.choose_live(info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, Reads::ALL, spend).is_ok() =>
+				&& self.choose_live(info, asset, paid, others, pays_margin, min_leaf, other_inputs, fit, Reads::ALL, spend, exit_only).is_ok() =>
 			{
 				let unread = match (reads.exit, reads.landing_2, reads.htlc_3 && reads.htlc_4) {
 					(false, false, _) => "a checkpoint with its owner's exit or a landing-2 leaf",
@@ -1649,11 +1674,11 @@ impl Wallet {
 	/// `landing-2` leaf, which its new coin's record would carry.
 	#[allow(clippy::too_many_arguments)]
 	fn choose_live(&self, info: &Value, asset: AssetId, paid: u64, others: &[ExplicitOutput], pays_margin: bool, min_leaf: u64,
-		other_inputs: usize, fit: bool, reads: Reads, spend: Spend) -> Result<(Vec<In>, u64, u64), Error>
+		other_inputs: usize, fit: bool, reads: Reads, spend: Spend, exit_only: bool) -> Result<(Vec<In>, u64, u64), Error>
 	{
 		let margins = self.margins(info, asset)?;
 		let mut candidates = self.spendable(asset, spend)?;
-		candidates.retain(|c| reads.record(&c.row.record));
+		candidates.retain(|c| reads.record(&c.row.record) && (!exit_only || c.coin.exit_allowed()));
 		// A coin at the operator's depth limit pays nothing out of round:
 		// what it would make is one reassignment past the limit, and the
 		// operator refuses it (#689). A round refreshes it.
@@ -2223,6 +2248,14 @@ impl Wallet {
 			inputs: inputs.iter().map(|i| (i.coin.clone(), i.checkpoint_value)).collect(),
 			outputs: outs.iter().map(|o| o.explicit(self)).collect(),
 		};
+		if !theirs.is_empty() {
+			if !checkpoint_exit {
+				self.exit_required("the trade was not signed with it")?;
+			}
+			if let Some(k) = (0..plan.inputs.len()).find(|k| !plan.exit(*k)) {
+				self.exit_required(&format!("coin {} of the swap cannot have it (its kind of leaf takes no checkpoint exit)", plan.inputs[k].0.id))?;
+			}
+		}
 		let leaves: Vec<NewLeaf> = outs.iter().map(|o| o.leaf).collect();
 		let mut ins = vec![];
 		let mut mine = vec![];
@@ -3922,17 +3955,21 @@ impl Wallet {
 			return Err(Error::Refused("each side of a swap is at least the operator's smallest leaf in its asset".into()));
 		}
 		let mailbox = self.keys.mailbox()?.x_only_public_key().0;
-		// The taker is not known yet: a leaf it parses is landing-2 only once
-		// every client reads it.
-		let want_leaf = self.own_leaf_traded("swap", &info, want_asset, want, false)?;
-		let wanted = Out { payer_mailbox: None, asset: want_asset, value: want, leaf: want_leaf, mailbox, until: None };
-		// The taker's leaf of `give`, and its change, are not known yet: size
-		// with probes of the same shape.
-		let probe = |a: AssetId| ExplicitOutput::new(a, 1, leaf_probe());
-		let others = vec![wanted.explicit(self), probe(give_asset), probe(want_asset)];
 		if !Self::checkpoint_exit_offered(&info) {
 			self.exit_required("the operator does not offer it (info.checkpoint_exit)")?;
 		}
+		// The taker is not known yet: a leaf it parses is landing-2 only once
+		// every client reads it. Size with a probe first so no nonces are
+		// persisted if the offer is refused before it is stored.
+		let want_probe = self.leaf_traded_probe(&info, want_asset, want, false)?;
+		// The taker's leaf of `give`, and its change, are not known yet: size
+		// with probes of the same shape.
+		let probe = |a: AssetId| ExplicitOutput::new(a, 1, leaf_probe());
+		let others = vec![
+			ExplicitOutput::new(want_asset, want, want_probe.policy(self.operator, self.genesis).script_pubkey()),
+			probe(give_asset),
+			probe(want_asset),
+		];
 		// The taker is not known yet, so the coins are chosen as ever (coins
 		// already at risk first, D93: [`fit_order`]). An older taker's library reads
 		// no coin record of the newer format and refuses such an offer when
@@ -3947,6 +3984,11 @@ impl Wallet {
 		let made = self.shape_for_trade(&info, give_asset, priced, give, &others, true, min_give, 1, Reads::ALL, 0)?;
 		let shaped = made.shaped();
 		let TradeCoins { mine: inputs, margin, change, .. } = made;
+		if let Some(i) = inputs.iter().find(|i| !i.coin.exit_allowed()) {
+			self.exit_required(&format!("coin {} it would give cannot have it (its kind of leaf takes no checkpoint exit)", i.coin.id))?;
+		}
+		let want_leaf = self.own_leaf_traded("swap", &info, want_asset, want, false)?;
+		let wanted = Out { payer_mailbox: None, asset: want_asset, value: want, leaf: want_leaf, mailbox, until: None };
 		let mut outs = vec![wanted];
 		if change > 0 {
 			outs.push(Out { payer_mailbox: None, asset: give_asset, value: change, leaf: self.own_leaf_traded("change", &info, give_asset, change, false)?, mailbox,
@@ -4091,7 +4133,10 @@ impl Wallet {
 		reads: Reads, e: Error) -> Result<Error, Error>
 	{
 		let margins = self.margins(info, asset)?;
-		let Some(first) = self.spendable(asset, Spend::Trade)?.into_iter().max_by_key(|c| c.coin.value) else { return Ok(e) };
+		let exit_only = self.requires_checkpoint_exit();
+		let Some(first) = self.spendable(asset, Spend::Trade)?.into_iter()
+			.filter(|c| !exit_only || c.coin.exit_allowed())
+			.max_by_key(|c| c.coin.value) else { return Ok(e) };
 		let m = self.checkpoint_margin(&first.coin, &margins)?;
 		let all: Vec<&ValidCoin> = std::iter::repeat(&first.coin).take(1 + other_inputs).collect();
 		let r = if pays_margin { self.reassignment_margin(&all, others, &margins)? } else { 0 };
@@ -4182,8 +4227,9 @@ impl Wallet {
 		// whole ([`Self::refresh_needed`]'s `shape`).
 		if let Some(limit) = depth_limit(info) {
 			let margins = self.margins(info, asset)?;
+			let exit_only = self.requires_checkpoint_exit();
 			let mut coins = self.spendable(asset, Spend::Trade)?;
-			coins.retain(|c| reads.record(&c.row.record));
+			coins.retain(|c| reads.record(&c.row.record) && (!exit_only || c.coin.exit_allowed()));
 			let now = self.now()?.to_consensus_u32();
 			let order = shape_order(&coins.iter().map(|c| (c.coin.value, c.row.expiry, c.coin.hops)).collect::<Vec<_>>(), need, limit, now);
 			for i in order {
@@ -4505,6 +4551,9 @@ impl Wallet {
 		Self::swap_offer_depth(&info, &o)?;
 		let reads = Reads::of(&o.offer);
 		let trade = self.trade_coins(&info, o.want_asset, o.want, &others, false, min_want, 0, reads)?;
+		if let Some(i) = o.theirs.iter().chain(trade.mine.iter()).find(|i| !i.coin.exit_allowed()) {
+			self.exit_required(&format!("coin {} of the swap cannot have it (its kind of leaf takes no checkpoint exit)", i.coin.id))?;
+		}
 		self.quoted(self.swap_priced(&info, &o, &others, &trade, near_deadline).map(|(terms, _)| terms))
 	}
 
@@ -4568,6 +4617,9 @@ impl Wallet {
 		}
 		if !Self::checkpoint_exit_offered(info) {
 			return self.exit_required("the operator does not offer it (info.checkpoint_exit)");
+		}
+		if let Some(i) = o.theirs.iter().find(|i| !i.coin.exit_allowed()) {
+			return self.exit_required(&format!("coin {} of the swap cannot have it (its kind of leaf takes no checkpoint exit)", i.coin.id));
 		}
 		Ok(())
 	}
@@ -4752,10 +4804,8 @@ impl Wallet {
 			}
 		}
 		let checkpoint_exit = o.offer["checkpoint_exit"] == json!(true) && Self::checkpoint_exit_offered(&info);
-		if checkpoint_exit {
-			if let Some(i) = o.theirs.iter().chain(priced.mine.iter()).find(|i| !i.coin.exit_allowed()) {
-				self.exit_required(&format!("coin {} of the swap cannot have it (its kind of leaf takes no checkpoint exit)", i.coin.id))?;
-			}
+		if let Some(i) = o.theirs.iter().chain(priced.mine.iter()).find(|i| !i.coin.exit_allowed()) {
+			self.exit_required(&format!("coin {} of the swap cannot have it (its kind of leaf takes no checkpoint exit)", i.coin.id))?;
 		}
 		// The one step that moves anything before the acceptance is signed:
 		// the coin priced, made. Refused past it only as [`Error::Shaped`].
@@ -4770,6 +4820,9 @@ impl Wallet {
 				now {}: ask for the terms again, which trade from it with nothing more to pay itself", shaped, want_asset, now(&made_terms)) });
 		}
 		let TradeCoins { mine, change, .. } = made;
+		if let Some(i) = o.theirs.iter().chain(mine.iter()).find(|i| !i.coin.exit_allowed()) {
+			self.exit_required(&format!("coin {} of the swap cannot have it (its kind of leaf takes no checkpoint exit)", i.coin.id))?;
+		}
 		let gets = give - top_up;
 		outs.push(Out { payer_mailbox: None, asset: give_asset, value: gets, leaf: self.own_leaf_traded("swap", &info, give_asset, gets, maker_reads.landing_2)?,
 			mailbox, until: None });
@@ -4949,7 +5002,14 @@ impl Wallet {
 				ask for".into())),
 		};
 		if !checkpoint_exit {
-			self.exit_required("the taker signed the swap without it (an older build, or one whose operator does not offer it)")?;
+			self.exit_required(if offer["checkpoint_exit"] == json!(true) {
+				"the taker signed the swap without it (an older build, or one whose operator does not offer it)"
+			} else {
+				"the offer did not ask for it (its operator did not offer it when the offer was made)"
+			})?;
+		}
+		if self.requires_checkpoint_exit() && !Self::checkpoint_exit_offered(&self.server_info()?) {
+			self.exit_required("the operator does not offer it (info.checkpoint_exit)")?;
 		}
 		// Every coin of the swap, the wallet's own first, must have it.
 		if let Some(i) = inputs.iter().find(|i| !i.coin.exit_allowed()) {
@@ -15584,6 +15644,494 @@ pub(crate) mod tests {
 
 		drop(w);
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// With `require_checkpoint_exit` on, every swap trade path (`swap_offer`,
+	/// `swap_read`, `swap_accept`, `swap_complete`) refuses any non-exit-capable
+	/// coin (such as `claim-1`) before signing, withdrawing a non-exit refresh,
+	/// or persisting nonces/offers, skips non-exit-capable coins when an
+	/// exit-capable coin covers the trade (including across `instant_limit`
+	/// shaping), and still allows `claim-1` swaps when `require_checkpoint_exit`
+	/// is off.
+	#[test]
+	fn swap_offer_read_accept_and_complete_enforce_checkpoint_exit_on_every_coin() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::{Arc, Mutex};
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use arca_covenant::{ClockSchedule, Lapse, MedianTime, Template};
+
+		let _serial = super::super::chain::gap_serial();
+		let secp = elements::secp256k1_zkp::Secp256k1::new();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(&secp, &[0x29; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let maker_mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let taker_mnemonic = "legal winner thank year wave sausage worth useful legal winner thank yellow";
+		let sender_mnemonic = "letter advice cage absurd amount doctor acoustic avoid letter advice cage above";
+		let maker_keys = super::super::keys::Keys::new(maker_mnemonic, 0, 1).unwrap();
+		let taker_keys = super::super::keys::Keys::new(taker_mnemonic, 0, 1).unwrap();
+		let sender_keys = super::super::keys::Keys::new(sender_mnemonic, 0, 1).unwrap();
+		let asset_x = AssetId::from_slice(&[0x31; 32]).unwrap();
+		let asset_y = AssetId::from_slice(&[0x32; 32]).unwrap();
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let chain = arca_covenant::Chain::new(genesis);
+		let now = 1_800_000_000u32;
+		let delay = RelativeTime::from_units(254).unwrap();
+		let policy = WalletPolicy::new(chain, op, MedianTime::from_consensus(now).unwrap());
+
+		let build_batch_coin = |keys: &super::super::keys::Keys, asset: AssetId, value: u64, expiry: u32, seed: u8, claim: bool|
+			-> (CoinRecord, ValidCoin, elements::Transaction, [u8; 32])
+		{
+			let owner_nonce = [seed; 32];
+			let kp = keys.leaf(&owner_nonce).unwrap();
+			let owner = kp.x_only_public_key().0;
+			let preimage = [seed.wrapping_add(1); 32];
+			let unlock_hash = sha256::Hash::hash(&preimage).to_byte_array();
+			let lapse = claim.then(|| Lapse {
+				deadline: MedianTime::from_consensus(expiry - 86_400).unwrap(),
+				allowance: 1_000,
+				return_script: elements::Script::new_v0_wpkh(&elements::WPubkeyHash::all_zeros()),
+				vest: None,
+			});
+			let spec = LeafSpec {
+				template: if claim { Template::Claim1 } else { Template::Vtxo1 },
+				owner, value, owner_nonce, operator_nonce: [seed.wrapping_add(2); 32],
+				exit_delay: delay, unlock_hash, htlc: None, order: None, landing: None, channel: None, claim: lapse,
+			};
+			let issuance = elements::TxIn {
+				previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([seed; 32]), 0),
+				asset_issuance: elements::AssetIssuance {
+					asset_blinding_nonce: elements::secp256k1_zkp::ZERO_TWEAK,
+					asset_entropy: [seed.wrapping_add(33); 32],
+					amount: elements::confidential::Value::Explicit(1),
+					inflation_keys: elements::confidential::Value::Null,
+					..Default::default()
+				},
+				..Default::default()
+			};
+			let token = issuance.issuance_ids().0;
+			let schedule = ClockSchedule::new(token, op, delay, vec![MedianTime::from_consensus(expiry).unwrap()]).unwrap();
+			let tree = Tree::build(TreeParams {
+				asset, chain, schedule: schedule.clone(), burn: false, delegated_reclaim: false,
+				radix: 4, reserve: ReserveRule::Fixed { node: 1_000, entry: 1_000 }, min_leaf: 1_000,
+			}, &[spec]).unwrap();
+			let tx = elements::Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO, input: vec![issuance],
+				output: vec![tree.batch_output().txout(), ExplicitOutput::new(token, 1, schedule.clock0_script_pubkey()).txout()],
+			};
+			let record = tree.record(0);
+			let branch = record.branch().unwrap();
+			let auth_at = MedianTime::from_consensus(now - 3_600).unwrap();
+			let auths = branch.nodes.iter()
+				.map(|n| (sign(&kp, &n.unroll_authorisation(auth_at).digest), auth_at))
+				.collect();
+			let rec = CoinRecord::Leaf { record, preimage, auths };
+			let valid = rec.validate(std::slice::from_ref(&tx), &policy, &owner, &owner_nonce).unwrap();
+			assert_eq!(valid.exit_allowed(), !claim);
+			(rec, valid, tx, owner_nonce)
+		};
+
+		let exp_early = now + 29 * 86_400;
+		let exp_late = now + 35 * 86_400;
+		let (m_claim1_rec, m_claim1_val, m_claim1_tx, m_claim1_nonce) = build_batch_coin(&maker_keys, asset_x, 300_000, exp_late, 0x11, true);
+		let (m_claim_ref_rec, m_claim_ref_val, m_claim_ref_tx, m_claim_ref_nonce) = build_batch_coin(&maker_keys, asset_x, 300_000, exp_late, 0x15, true);
+		let (m_vtxo1_rec, m_vtxo1_val, m_vtxo1_tx, m_vtxo1_nonce) = build_batch_coin(&maker_keys, asset_x, 500_000, exp_late, 0x19, false);
+		let (m_claim_small_rec, m_claim_small_val, m_claim_small_tx, m_claim_small_nonce) = build_batch_coin(&maker_keys, asset_x, 250_000, exp_early, 0x1d, true);
+
+		let (t_vtxo1_rec, t_vtxo1_val, t_vtxo1_tx, t_vtxo1_nonce) = build_batch_coin(&taker_keys, asset_y, 500_000, exp_late, 0x41, false);
+		let (t_vtxo_ref_rec, t_vtxo_ref_val, t_vtxo_ref_tx, t_vtxo_ref_nonce) = build_batch_coin(&taker_keys, asset_y, 300_000, exp_late, 0x45, false);
+		let (t_claim1_rec, t_claim1_val, t_claim1_tx, t_claim1_nonce) = build_batch_coin(&taker_keys, asset_y, 250_000, exp_early, 0x49, true);
+		let (t_vtxo2_rec, t_vtxo2_val, t_vtxo2_tx, t_vtxo2_nonce) = build_batch_coin(&taker_keys, asset_y, 500_000, exp_late, 0x4d, false);
+		let (t_vtxo3_rec, t_vtxo3_val, t_vtxo3_tx, t_vtxo3_nonce) = build_batch_coin(&taker_keys, asset_y, 500_000, exp_late, 0x51, false);
+
+		// A received coin of X paid from `sender_keys` to `maker_keys` (so it is `at_risk` out of round forCase 5).
+		let (s_vtxo_rec, s_vtxo_val, s_vtxo_tx, s_vtxo_nonce) = build_batch_coin(&sender_keys, asset_x, 1_010_000, exp_late, 0x61, false);
+		let m_recv_nonce = [0x65; 32];
+		let m_recv_leaf = NewLeaf {
+			lock_landing: None, lock: None, v2: false,
+			owner: maker_keys.leaf_xonly(&m_recv_nonce).unwrap(), owner_nonce: m_recv_nonce,
+			creator_nonce: [0x66; 32], exit_delay: delay, htlc: None, landing: None,
+		};
+		let m_recv_out = ExplicitOutput::new(asset_x, 1_000_000, m_recv_leaf.policy(op, chain).script_pubkey());
+		let recv_plan = TransferPlan {
+			locks: vec![None], checkpoint_exit: false,
+			inputs: vec![(s_vtxo_val.clone(), 1_005_000)], outputs: vec![m_recv_out.clone()],
+		};
+		let s_kp = sender_keys.leaf(&s_vtxo_nonce).unwrap();
+		let m_recv_rec = CoinRecord::Transfer(Box::new(arca_covenant::Transfer {
+			inputs: vec![arca_covenant::TransferInput {
+				coin: s_vtxo_rec.clone(), checkpoint_value: 1_005_000,
+				checkpoint: Pair {
+					operator: sign(&op_key, &recv_plan.checkpoint_message(0).unwrap().digest),
+					owner: sign(&s_kp, &recv_plan.checkpoint_message(0).unwrap().digest),
+				},
+				reassignment: Pair {
+					operator: sign(&op_key, &recv_plan.reassignment_message(0).unwrap().digest),
+					owner: sign(&s_kp, &recv_plan.reassignment_message(0).unwrap().digest),
+				},
+				exit: false, lock: None,
+			}],
+			outputs: vec![m_recv_out], index: 0, leaf: m_recv_leaf,
+		}));
+		let m_recv_val = m_recv_rec.resolve(std::slice::from_ref(&s_vtxo_tx), &policy).unwrap();
+
+		let all_base_txs = vec![
+			m_claim1_tx.clone(), m_claim_ref_tx.clone(), m_vtxo1_tx.clone(), m_claim_small_tx.clone(),
+			t_vtxo1_tx.clone(), t_vtxo_ref_tx.clone(), t_claim1_tx.clone(), t_vtxo2_tx.clone(), t_vtxo3_tx.clone(),
+			s_vtxo_tx.clone(),
+		];
+		let known_records: Arc<Mutex<BTreeMap<String, CoinRecord>>> = Arc::new(Mutex::new(BTreeMap::from([
+			(m_claim1_val.id.to_string(), m_claim1_rec.clone()),
+			(m_claim_ref_val.id.to_string(), m_claim_ref_rec.clone()),
+			(m_vtxo1_val.id.to_string(), m_vtxo1_rec.clone()),
+			(m_claim_small_val.id.to_string(), m_claim_small_rec.clone()),
+			(t_vtxo1_val.id.to_string(), t_vtxo1_rec.clone()),
+			(t_vtxo_ref_val.id.to_string(), t_vtxo_ref_rec.clone()),
+			(t_claim1_val.id.to_string(), t_claim1_rec.clone()),
+			(t_vtxo2_val.id.to_string(), t_vtxo2_rec.clone()),
+			(t_vtxo3_val.id.to_string(), t_vtxo3_rec.clone()),
+			(m_recv_val.id.to_string(), m_recv_rec.clone()),
+		])));
+
+		// Also create a `claim-1` coin whose value matches the exact shaped `need` for a 100_000 swap
+		// when floors are null (`MARGIN_HEADROOM = 100` for checkpoint and `100` for reassignment -> `100_200`).
+		let (m_claim_exact_rec, m_claim_exact_val, m_claim_exact_tx, m_claim_exact_nonce) =
+			build_batch_coin(&maker_keys, asset_x, 100_200, exp_early, 0x69, true);
+		let mut node_txs = all_base_txs.clone();
+		node_txs.push(m_claim_exact_tx.clone());
+		known_records.lock().unwrap().insert(m_claim_exact_val.id.to_string(), m_claim_exact_rec.clone());
+
+		let (node, _) = mock_pay_node(node_txs.clone(), None);
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"checkpoint_exit": true,
+			"assets": [
+				{"asset": asset_x.to_string(), "min_leaf": "1000"},
+				{"asset": asset_y.to_string(), "min_leaf": "1000"},
+			],
+			"fees": {
+				"floors": [
+					{"asset": asset_x.to_string(), "floor_per_kvb": Value::Null},
+					{"asset": asset_y.to_string(), "floor_per_kvb": Value::Null},
+				],
+				"margin_multiple": 4,
+				"max_margin_multiple": 25,
+			},
+			"participations": {"withdraw": true},
+			"depth_limit": 5,
+			"signer_record": Value::Null,
+		});
+
+		let cosign_calls = Arc::new(AtomicUsize::new(0));
+		let withdraw_calls = Arc::new(AtomicUsize::new(0));
+		let (cosign_bg, withdraw_bg, info_bg, records_bg, txs_bg, op_bg) = (
+			cosign_calls.clone(), withdraw_calls.clone(), info.clone(), known_records.clone(), node_txs.clone(), op_key,
+		);
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			let chain = arca_covenant::Chain::new(genesis);
+			let op = op_bg.x_only_public_key().0;
+			let policy = WalletPolicy::new(chain, op, MedianTime::from_consensus(now).unwrap());
+			for mut stream in listener.incoming().flatten() {
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if length > 0 {
+					let _ = reader.read_exact(&mut body);
+				}
+				let answer = if first.contains("/v1/info") {
+					info_bg.clone()
+				} else if first.contains("/v1/witness") {
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
+					let digest = super::super::client::record_end_digest(&chain, 0, &[0; 32], &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_bg, &digest, &[1; 32]);
+					json!({"end": {"entry": 0, "hash": hex(&[0; 32]), "signature": hex(sig.as_ref())},
+						"head": Value::Null, "hashes": [], "stopped": Value::Null})
+				} else if first.contains("/v1/withdraw_participation") {
+					withdraw_bg.fetch_add(1, Ordering::SeqCst);
+					json!({"state": "void", "inputs": []})
+				} else if first.contains("/v1/participation_status") {
+					json!({"state": "pending", "attempt": 0})
+				} else if first.contains("/v1/cosign_transfer") {
+					cosign_bg.fetch_add(1, Ordering::SeqCst);
+					let req: Value = serde_json::from_slice(&body).unwrap();
+					let checkpoint_exit = req["checkpoint_exit"] == json!(true);
+					let mut resolved_inputs = vec![];
+					let mut owner_sigs = vec![];
+					let mut in_recs = vec![];
+					for inp in req["inputs"].as_array().unwrap() {
+						let leaf_id = inp["leaf_id"].as_str().unwrap();
+						let cp_val: u64 = inp["checkpoint_value"].as_str().unwrap().parse().unwrap();
+						let owner_cp = Signature::from_slice(&unhex(inp["checkpoint_sig"].as_str().unwrap()).unwrap()).unwrap();
+						let owner_re = Signature::from_slice(&unhex(inp["reassignment_sig"].as_str().unwrap()).unwrap()).unwrap();
+						let rec = records_bg.lock().unwrap().get(leaf_id).expect("known input record").clone();
+						let valid = rec.resolve(&txs_bg, &policy).unwrap();
+						resolved_inputs.push((valid, cp_val));
+						owner_sigs.push((owner_cp, owner_re));
+						in_recs.push((rec, cp_val));
+					}
+					let mut leaves = vec![];
+					let mut explicit_outs = vec![];
+					for out in req["outputs"].as_array().unwrap() {
+						let o = Out::from_json(out).unwrap();
+						explicit_outs.push(ExplicitOutput::new(o.asset, o.value, o.leaf.policy(op, chain).script_pubkey()));
+						leaves.push(o.leaf);
+					}
+					let plan = TransferPlan {
+						locks: vec![None; resolved_inputs.len()],
+						checkpoint_exit,
+						inputs: resolved_inputs,
+						outputs: explicit_outs.clone(),
+					};
+					let mut t_inputs = vec![];
+					for (k, ((rec, cp_val), (owner_cp, owner_re))) in in_recs.into_iter().zip(owner_sigs).enumerate() {
+						let op_cp = sign(&op_bg, &plan.checkpoint_message(k).unwrap().digest);
+						let op_re = sign(&op_bg, &plan.reassignment_message(k).unwrap().digest);
+						t_inputs.push(arca_covenant::TransferInput {
+							coin: rec, checkpoint_value: cp_val,
+							checkpoint: Pair { operator: op_cp, owner: owner_cp },
+							reassignment: Pair { operator: op_re, owner: owner_re },
+							exit: plan.exit(k), lock: None,
+						});
+					}
+					let mut outs_json = vec![];
+					for (idx, leaf) in leaves.into_iter().enumerate() {
+						let rec = CoinRecord::Transfer(Box::new(arca_covenant::Transfer {
+							inputs: t_inputs.clone(), outputs: explicit_outs.clone(), index: idx as u8, leaf,
+						}));
+						let valid = rec.resolve(&txs_bg, &policy).unwrap();
+						records_bg.lock().unwrap().insert(valid.id.to_string(), rec.clone());
+						outs_json.push(json!({"leaf_id": valid.id.to_string(), "record": hex(&rec.to_bytes().unwrap())}));
+					}
+					json!({"transfer_id": format!("t-{}", cosign_bg.load(Ordering::SeqCst)), "outputs": outs_json, "signer_record": Value::Null})
+				} else {
+					json!({})
+				}.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					answer.len(), answer);
+			}
+		});
+
+		let open_wallet = |tag: &str, mnemonic: &str| -> (Wallet, std::path::PathBuf) {
+			let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-762-{}", std::process::id(), tag));
+			let _ = std::fs::remove_dir_all(&dir);
+			std::fs::create_dir_all(&dir).unwrap();
+			std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+			let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+			for (k, v) in [
+				("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+				("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+				("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+			] {
+				store.set_meta(k, v).unwrap();
+			}
+			drop(store);
+			let w = Wallet::open(&dir).unwrap();
+			*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+			(w, dir)
+		};
+		let put_coin = |w: &Wallet, keys: &super::super::keys::Keys, rec: &CoinRecord, valid: &ValidCoin,
+			bases: &[&elements::Transaction], nonce: [u8; 32], kind: &str, state: &str, note: &str|
+		{
+			let id = valid.id.to_string();
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			w.store.put_nonce(&nonce, &owner.serialize(), kind).unwrap();
+			w.store.use_nonce(&nonce, &id).unwrap();
+			for tx in bases {
+				w.store.put_tx(&tx.txid().to_string(), &elements::encode::serialize(*tx), "base").unwrap();
+			}
+			w.store.put_coin(&CoinRow {
+				leaf_id: id, owner_nonce: nonce, kind: kind.into(), asset: valid.asset.to_string(),
+				value: valid.value, record: rec.to_bytes().unwrap(), salt: valid.leaf.salt,
+				state: state.into(), note: note.into(), expiry: valid.expiry.to_consensus_u32(),
+				bases: bases.iter().map(|tx| tx.txid().to_string()).collect(), spent_by: None,
+			}).unwrap();
+		};
+
+		let (mut maker, maker_dir) = open_wallet("maker", maker_mnemonic);
+		let (mut taker, taker_dir) = open_wallet("taker", taker_mnemonic);
+		put_coin(&maker, &maker_keys, &m_claim1_rec, &m_claim1_val, &[&m_claim1_tx], m_claim1_nonce, "batch", "live", "");
+		put_coin(&maker, &maker_keys, &m_claim_ref_rec, &m_claim_ref_val, &[&m_claim_ref_tx], m_claim_ref_nonce, "batch", "live", "");
+		let maker_ref_pid = hex(&[0x71; 32]);
+		give_up_in_refresh(&maker, &maker_ref_pid, &[m_claim_ref_val.id.to_string()], asset_x);
+
+		put_coin(&taker, &taker_keys, &t_vtxo1_rec, &t_vtxo1_val, &[&t_vtxo1_tx], t_vtxo1_nonce, "batch", "live", "");
+		put_coin(&taker, &taker_keys, &t_vtxo_ref_rec, &t_vtxo_ref_val, &[&t_vtxo_ref_tx], t_vtxo_ref_nonce, "batch", "live", "");
+		let taker_ref_pid = hex(&[0x72; 32]);
+		give_up_in_refresh(&taker, &taker_ref_pid, &[t_vtxo_ref_val.id.to_string()], asset_y);
+
+		let state_rows = |w: &Wallet| -> Vec<String> {
+			store_rows(w).into_iter().filter(|r| !r.starts_with("tx: ")).collect()
+		};
+
+		// 1. Maker holds only `claim-1` coins and requires checkpoint exit:
+		//    `swap_offer` (both auto-selected and `paying_from`) refuses before
+		//    persisting any nonce/offer or withdrawing the `claim-1` refresh.
+		maker.require_checkpoint_exit(Some(true)).unwrap();
+		let _ = maker.server_info().unwrap();
+		let before_maker = store_rows(&maker);
+		let err_auto = maker.swap_offer(asset_x, 100_000, asset_y, 100_000).unwrap_err();
+		assert!(matches!(err_auto, Error::Refused(_)), "{:?}", err_auto);
+		assert!(err_auto.to_string().contains("require-checkpoint-exit"), "{}", err_auto);
+		assert!(err_auto.to_string().contains(&m_claim1_val.id.to_string()), "{}", err_auto);
+		assert!(err_auto.to_string().contains("takes no checkpoint exit"), "{}", err_auto);
+		assert_eq!(store_rows(&maker), before_maker, "refused offer must persist zero rows or nonces");
+		assert_eq!(withdraw_calls.load(Ordering::SeqCst), 0, "must not withdraw a pending refresh of claim-1 coins");
+
+		let claim_id = m_claim1_val.id.to_string();
+		let err_named = maker.paying_from(std::slice::from_ref(&claim_id), |w| w.swap_offer(asset_x, 100_000, asset_y, 100_000)).unwrap_err();
+		assert!(err_named.to_string().contains("require-checkpoint-exit") && err_named.to_string().contains(&claim_id), "{}", err_named);
+		assert_eq!(store_rows(&maker), before_maker);
+
+		// 2. With `require_checkpoint_exit = false`, maker offers the `claim-1` coin.
+		//    A taker with `require_checkpoint_exit = true` refuses in both `swap_read`
+		//    and `swap_accept` without touching its pending refresh or store.
+		maker.require_checkpoint_exit(Some(false)).unwrap();
+		let claim_offer = maker.swap_offer(asset_x, 100_000, asset_y, 100_000).unwrap();
+		let claim_offer_text = claim_offer["offer"].as_str().unwrap().to_string();
+		assert_eq!(claim_offer["details"]["checkpoint_exit"], json!(true));
+
+		taker.require_checkpoint_exit(Some(true)).unwrap();
+		let _ = taker.server_info().unwrap();
+		let before_taker = state_rows(&taker);
+		let err_read = taker.swap_read(&claim_offer_text, false).unwrap_err();
+		assert!(err_read.to_string().contains("require-checkpoint-exit") && err_read.to_string().contains(&claim_id), "{}", err_read);
+		let err_acc = taker.swap_accept(&claim_offer_text, false).unwrap_err();
+		assert!(err_acc.to_string().contains("require-checkpoint-exit") && err_acc.to_string().contains(&claim_id), "{}", err_acc);
+		assert_eq!(state_rows(&taker), before_taker, "refused taker read/accept must persist nothing");
+		assert_eq!(withdraw_calls.load(Ordering::SeqCst), 0, "must not withdraw taker refresh on non-exit maker offer");
+
+		// Taker with `require_checkpoint_exit = false` accepts; maker turns
+		// `require_checkpoint_exit = true` before `swap_complete` and is refused
+		// before signing anything; turning it off allows completion.
+		taker.require_checkpoint_exit(Some(false)).unwrap();
+		let shown_1 = taker.swap_read(&claim_offer_text, false).unwrap();
+		let acc_1 = taker.swap_accept_shown(&claim_offer_text, false, Some(&shown_1)).unwrap();
+		let acc_1_text = acc_1["accept"].as_str().unwrap().to_string();
+
+		maker.require_checkpoint_exit(Some(true)).unwrap();
+		let before_complete = state_rows(&maker);
+		let err_complete = maker.swap_complete(&acc_1_text, false).unwrap_err();
+		assert!(err_complete.to_string().contains("require-checkpoint-exit") && err_complete.to_string().contains(&claim_id), "{}", err_complete);
+		assert_eq!(cosign_calls.load(Ordering::SeqCst), 0, "refused complete must not post cosign_transfer");
+		assert_eq!(state_rows(&maker), before_complete, "refused complete must leave swap open and coins untouched");
+
+		maker.require_checkpoint_exit(Some(false)).unwrap();
+		let done_1 = maker.swap_complete(&acc_1_text, false).unwrap();
+		assert_eq!(cosign_calls.load(Ordering::SeqCst), 1);
+		let made_1_id = done_1["transfer"]["kept"][0]["leaf_id"].as_str().unwrap();
+		let CoinRecord::Transfer(tr_1) = CoinRecord::from_bytes(&maker.store.coin(made_1_id).unwrap().unwrap().record).unwrap() else {
+			panic!("expected transfer record");
+		};
+		assert!(!tr_1.inputs[0].exit && tr_1.inputs[1].exit, "claim-1 input has no exit while vtxo-1 input has exit");
+
+		// 3. Maker holds exit-capable `vtxo-1` + smaller `claim-1` with
+		//    `require_checkpoint_exit = true`: `swap_offer` skips `claim-1` and
+		//    offers `vtxo-1`. When a taker accepts with `claim-1`, `swap_complete`
+		//    refuses before signing; when the taker also has `require_checkpoint_exit = true`
+		//    and holds smaller `claim-1` + larger `vtxo-1`, both sides skip `claim-1`
+		//    and complete with `exit == true` on every checkpoint.
+		let (mut maker2, maker2_dir) = open_wallet("maker2", maker_mnemonic);
+		put_coin(&maker2, &maker_keys, &m_claim_small_rec, &m_claim_small_val, &[&m_claim_small_tx], m_claim_small_nonce, "batch", "live", "");
+		put_coin(&maker2, &maker_keys, &m_vtxo1_rec, &m_vtxo1_val, &[&m_vtxo1_tx], m_vtxo1_nonce, "batch", "live", "");
+		maker2.require_checkpoint_exit(Some(true)).unwrap();
+		let vtxo_offer = maker2.swap_offer(asset_x, 100_000, asset_y, 100_000).unwrap();
+		let vtxo_offer_text = vtxo_offer["offer"].as_str().unwrap().to_string();
+		assert_eq!(vtxo_offer["details"]["inputs"][0]["leaf_id"], json!(m_vtxo1_val.id.to_string()),
+			"maker must skip smaller claim-1 coin and select exit-capable vtxo-1 coin");
+		assert_eq!(maker2.store.coin(&m_claim_small_val.id.to_string()).unwrap().unwrap().state, "live");
+
+		// Fresh taker holding ONLY `t_claim1`: refused in both `swap_read` and `swap_accept`.
+		let (mut taker_claim_only, taker_claim_dir) = open_wallet("taker-claim-only", taker_mnemonic);
+		put_coin(&taker_claim_only, &taker_keys, &t_claim1_rec, &t_claim1_val, &[&t_claim1_tx], t_claim1_nonce, "batch", "live", "");
+		taker_claim_only.require_checkpoint_exit(Some(true)).unwrap();
+		let _ = taker_claim_only.server_info().unwrap();
+		let before_taker_only_claim = state_rows(&taker_claim_only);
+		let t_claim_id = t_claim1_val.id.to_string();
+		let err_t_read = taker_claim_only.swap_read(&vtxo_offer_text, false).unwrap_err();
+		assert!(err_t_read.to_string().contains("require-checkpoint-exit") && err_t_read.to_string().contains(&t_claim_id), "{}", err_t_read);
+		let err_t_acc = taker_claim_only.swap_accept(&vtxo_offer_text, false).unwrap_err();
+		assert!(err_t_acc.to_string().contains("require-checkpoint-exit") && err_t_acc.to_string().contains(&t_claim_id), "{}", err_t_acc);
+		assert_eq!(state_rows(&taker_claim_only), before_taker_only_claim);
+
+		// Taker turns `require_checkpoint_exit = false` and accepts with `t_claim1`;
+		// maker (`require_checkpoint_exit = true`) refuses `swap_complete` before signing.
+		taker_claim_only.require_checkpoint_exit(Some(false)).unwrap();
+		let acc_claim_taker = taker_claim_only.swap_accept(&vtxo_offer_text, false).unwrap();
+		let before_maker2_complete = state_rows(&maker2);
+		let err_maker_refuses_taker = maker2.swap_complete(acc_claim_taker["accept"].as_str().unwrap(), false).unwrap_err();
+		assert!(err_maker_refuses_taker.to_string().contains("require-checkpoint-exit")
+			&& err_maker_refuses_taker.to_string().contains(&t_claim_id), "{}", err_maker_refuses_taker);
+		assert_eq!(cosign_calls.load(Ordering::SeqCst), 1, "maker must not cosign acceptance containing taker claim-1 coin");
+		assert_eq!(state_rows(&maker2), before_maker2_complete);
+		assert_eq!(maker2.store.swap(vtxo_offer["swap"].as_str().unwrap()).unwrap().unwrap().3, "open");
+
+		// Now give taker an exit-capable `vtxo-1` coin alongside a live `claim-1` coin,
+		// and turn `require_checkpoint_exit = true`: taker skips `claim-1`, selects
+		// `vtxo-1`, and maker completes with `exit == true` on every checkpoint.
+		let (mut taker2, taker2_dir) = open_wallet("taker2", taker_mnemonic);
+		put_coin(&taker2, &taker_keys, &t_claim1_rec, &t_claim1_val, &[&t_claim1_tx], t_claim1_nonce, "batch", "live", "");
+		put_coin(&taker2, &taker_keys, &t_vtxo2_rec, &t_vtxo2_val, &[&t_vtxo2_tx], t_vtxo2_nonce, "batch", "live", "");
+		taker2.require_checkpoint_exit(Some(true)).unwrap();
+		let shown_2 = taker2.swap_read(&vtxo_offer_text, false).unwrap();
+		assert_eq!(shown_2["coins_spent"], json!(1));
+		let acc_2 = taker2.swap_accept_shown(&vtxo_offer_text, false, Some(&shown_2)).unwrap();
+		assert_eq!(taker2.store.coin(&t_claim1_val.id.to_string()).unwrap().unwrap().state, "live",
+			"taker must leave smaller claim-1 coin untouched and spend exit-capable vtxo-1 coin");
+		let done_2 = maker2.swap_complete(acc_2["accept"].as_str().unwrap(), false).unwrap();
+		assert_eq!(cosign_calls.load(Ordering::SeqCst), 2);
+		let made_2_id = done_2["transfer"]["kept"][0]["leaf_id"].as_str().unwrap();
+		let bytes_2 = maker2.store.coin(made_2_id).unwrap().unwrap().record;
+		assert_eq!(bytes_2[0], arca_covenant::transfer::COIN_RECORD_VERSION_EXIT);
+		let CoinRecord::Transfer(tr_2) = CoinRecord::from_bytes(&bytes_2).unwrap() else { panic!("expected transfer") };
+		assert!(tr_2.inputs.iter().all(|i| i.exit), "every checkpoint of the completed swap must have its owner's exit");
+		assert_eq!(maker2.store.coin(&m_claim_small_val.id.to_string()).unwrap().unwrap().state, "live");
+
+		// 4. With `instant_limit` set (`shapes == true`) and `require_checkpoint_exit = true`,
+		//    a maker holding an `at_risk` received `vtxo-1` coin AND an exact-`need` `claim-1`
+		//    coin with earlier expiry shapes the `vtxo-1` coin and offers the shaped `vtxo-1`
+		//    coin (never picking the equal-valued `claim-1` coin in `shape_for_trade`).
+		let (mut shaped_maker, shaped_dir) = open_wallet("shaped-maker", maker_mnemonic);
+		shaped_maker.store.set_meta(super::super::places::INSTANT_LIMIT, "1000000000").unwrap();
+		shaped_maker.store.set_meta(super::super::places::INSTANT_CAP_SEEN, "1000000000").unwrap();
+		shaped_maker.store.set_meta(super::super::places::INSTANT_COUNTED, &json!([m_recv_val.id.to_string()]).to_string()).unwrap();
+		put_coin(&shaped_maker, &maker_keys, &m_recv_rec, &m_recv_val, &[&s_vtxo_tx], m_recv_nonce, "transfer", "live", "");
+		put_coin(&shaped_maker, &maker_keys, &m_claim_exact_rec, &m_claim_exact_val, &[&m_claim_exact_tx], m_claim_exact_nonce, "batch", "live", "");
+		shaped_maker.require_checkpoint_exit(Some(true)).unwrap();
+
+		let shaped_offer = shaped_maker.swap_offer(asset_x, 100_000, asset_y, 100_000).unwrap();
+		assert_ne!(shaped_offer["details"]["inputs"][0]["leaf_id"], json!(m_claim_exact_val.id.to_string()),
+			"shape_for_trade must not substitute the equal-valued claim-1 coin for the shaped vtxo-1 coin");
+		assert_eq!(shaped_maker.store.coin(&m_claim_exact_val.id.to_string()).unwrap().unwrap().state, "live");
+
+		put_coin(&taker2, &taker_keys, &t_vtxo3_rec, &t_vtxo3_val, &[&t_vtxo3_tx], t_vtxo3_nonce, "batch", "live", "");
+		let shown_3 = taker2.swap_read(shaped_offer["offer"].as_str().unwrap(), false).unwrap();
+		let acc_3 = taker2.swap_accept_shown(shaped_offer["offer"].as_str().unwrap(), false, Some(&shown_3)).unwrap();
+		let done_3 = shaped_maker.swap_complete(acc_3["accept"].as_str().unwrap(), false).unwrap();
+		let made_3_id = done_3["transfer"]["kept"][0]["leaf_id"].as_str().unwrap();
+		let CoinRecord::Transfer(tr_3) = CoinRecord::from_bytes(&shaped_maker.store.coin(made_3_id).unwrap().unwrap().record).unwrap() else {
+			panic!("expected transfer");
+		};
+		assert!(tr_3.inputs.iter().all(|i| i.exit));
+
+		for d in [maker_dir, maker2_dir, taker_dir, taker_claim_dir, taker2_dir, shaped_dir] {
+			let _ = std::fs::remove_dir_all(&d);
+		}
 	}
 }
 
