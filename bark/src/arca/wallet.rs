@@ -4099,23 +4099,11 @@ impl Wallet {
 	/// The part of the re-check that a spend in the mempool can call for,
 	/// run when the tip has not moved since the last complete one: every coin
 	/// the wallet holds against the chain and the mempool for anything of its
-	/// lineage ([`Self::watch_lineages`]), each board it rests on looked up
-	/// unspent in one read ahead. A coin someone has started to bring on-chain
-	/// is taken on-chain at once, as the complete re-check takes it.
+	/// lineage ([`Self::watch_lineages`]), which batches root UTXO checks via
+	/// [`super::chain::ChainSource::unspent_many`]. A coin someone has started
+	/// to bring on-chain is taken on-chain at once, as the complete re-check
+	/// takes it.
 	pub(crate) fn recheck_lineages(&mut self) -> Result<Value, Error> {
-		let mut outpoints = vec![];
-		for c in self.store.coins_in_states(Self::HOMEWARD)? {
-			for t in c.bases.iter().filter_map(|t| Txid::from_str(t).ok()) {
-				if let Some(tx) = self.store.tx(&t.to_string())?.and_then(|raw| elements::encode::deserialize::<Transaction>(&raw).ok()) {
-					if tx.output.len() <= 4 {
-						outpoints.extend((0..tx.output.len() as u32).map(|i| OutPoint::new(t, i)));
-					}
-				}
-			}
-		}
-		outpoints.sort();
-		outpoints.dedup();
-		self.chain.read_ahead_of(&[], &outpoints);
 		let changes = self.watch_lineages()?;
 		Ok(json!({"lineages_only": "the chain's tip is the one the last complete re-check ran at", "changes": changes}))
 	}
@@ -8219,5 +8207,196 @@ mod tests {
 			"rolled-back all_or_nothing must bump base_gen");
 		drop(w5);
 		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `recheck_lineages` relies on `watch_lineages` -> `coins_with_moved_roots`
+	/// -> `unspent_many` instead of pre-reading every output of every board tx,
+	/// so non-root outputs (change/fee) are never queried and confirmed roots
+	/// stay cached across mempool churn on the same tip.
+	#[test]
+	fn recheck_lineages_only_queries_coin_roots_and_reuses_confirmed_cache() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::sync::{Arc, Mutex};
+		use arca_covenant::{BoardRecord, Template};
+
+		let _serial = super::super::chain::gap_serial();
+		let mut w = wallet_for_tests("http://127.0.0.1:1");
+		let asset = AssetId::from_slice(&[0x33; 32]).unwrap();
+		let delay = RelativeTime::from_seconds_ceil(36 * 3600).unwrap();
+
+		let mut board_txids = Vec::new();
+		for idx in 0..3u8 {
+			let nonce = [idx + 40; 32];
+			let owner = w.keys.leaf(&nonce).unwrap().x_only_public_key().0;
+			let board = BoardRecord {
+				template: Template::Board1,
+				owner,
+				owner_nonce: nonce,
+				operator_nonce: [idx + 50; 32],
+				exit_delay: delay,
+				asset,
+				value: 50_000,
+				chain: w.genesis,
+				operator: w.operator,
+				landing: None,
+			};
+			// Put the board root at vout 0 and add change (vout 1) + fee (vout 2) outputs.
+			let board_tx = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::from_consensus(idx as u32 + 1),
+				input: vec![],
+				output: vec![
+					board.output().txout(),
+					elements::TxOut::default(),
+					elements::TxOut::default(),
+				],
+			};
+			let txid = board_tx.txid();
+			let txid_s = txid.to_string();
+			board_txids.push(txid);
+			let leaf_id = board.leaf_id().to_string();
+			let salt = board.salt();
+			w.store.put_tx(&txid_s, &elements::encode::serialize(&board_tx), "base").unwrap();
+			w.store.put_nonce(&nonce, &owner.serialize(), "board").unwrap();
+			w.store.put_coin(&CoinRow {
+				leaf_id,
+				owner_nonce: nonce,
+				kind: "board".into(),
+				asset: asset.to_string(),
+				value: 50_000,
+				record: CoinRecord::Board(board).to_bytes().unwrap(),
+				salt,
+				state: "live".into(),
+				note: String::new(),
+				expiry: 1_900_000_000,
+				bases: vec![txid_s],
+				spent_by: None,
+			}).unwrap();
+		}
+
+		let mp_unrelated = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_consensus(99),
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(Txid::from_slice(&[0xee; 32]).unwrap(), 0),
+				is_pegin: false,
+				script_sig: Script::new(),
+				sequence: elements::Sequence::MAX,
+				asset_issuance: Default::default(),
+				witness: Default::default(),
+			}],
+			output: vec![elements::TxOut::default()],
+		};
+		let mp_unrelated_id = mp_unrelated.txid().to_string();
+		let mp_unrelated_hex = hex(&elements::encode::serialize(&mp_unrelated));
+		let mp_spend_board0 = Transaction {
+			version: 2,
+			lock_time: elements::LockTime::from_consensus(100),
+			input: vec![elements::TxIn {
+				previous_output: OutPoint::new(board_txids[0], 0),
+				is_pegin: false,
+				script_sig: Script::new(),
+				sequence: elements::Sequence::MAX,
+				asset_issuance: Default::default(),
+				witness: Default::default(),
+			}],
+			output: vec![elements::TxOut::default()],
+		};
+		let mp_spend_board0_id = mp_spend_board0.txid().to_string();
+		let mp_spend_board0_hex = hex(&elements::encode::serialize(&mp_spend_board0));
+
+		let queried_vouts: Arc<Mutex<Vec<(String, u64, bool)>>> = Default::default();
+		let queried_vouts_srv = queried_vouts.clone();
+		let mempool_ids: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(vec![]));
+		let mempool_ids_srv = mempool_ids.clone();
+
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://127.0.0.1:{}/", listener.local_addr().unwrap().port());
+		std::thread::spawn(move || {
+			let handle = |call: &Value| -> Value {
+				let id = call["id"].clone();
+				let method = call["method"].as_str().unwrap_or("");
+				let params = call["params"].as_array().cloned().unwrap_or_default();
+				let res = match method {
+					"getblockchaininfo" => json!({
+						"chain": "test", "blocks": 200u64, "headers": 200u64,
+						"bestblockhash": "11".repeat(32), "mediantime": 1_800_000_000u64,
+						"initialblockdownload": false,
+					}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => json!(mempool_ids_srv.lock().unwrap().clone()),
+					"getrawtransaction" => {
+						if params[0].as_str() == Some(mp_unrelated_id.as_str()) {
+							json!(mp_unrelated_hex)
+						} else if params[0].as_str() == Some(mp_spend_board0_id.as_str()) {
+							json!(mp_spend_board0_hex)
+						} else {
+							return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+						}
+					},
+					"gettxout" => {
+						let t = params[0].as_str().unwrap_or("").to_string();
+						let v = params[1].as_u64().unwrap_or(99);
+						let mp = params.get(2).and_then(|b| b.as_bool()).unwrap_or(true);
+						queried_vouts_srv.lock().unwrap().push((t, v, mp));
+						json!({"bestblock": "11".repeat(32), "confirmations": 10, "value": 1.0})
+					},
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": res, "error": null})
+			};
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut r = BufReader::new(stream.try_clone().unwrap());
+				let mut line = String::new();
+				let mut len = 0usize;
+				loop {
+					line.clear();
+					if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						len = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; len];
+				let _ = r.read_exact(&mut body);
+				let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let resp = if let Some(arr) = parsed.as_array() {
+					Value::Array(arr.iter().map(handle).collect())
+				} else {
+					handle(&parsed)
+				};
+				let s = resp.to_string();
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", s.len(), s);
+			}
+		});
+
+		w.chain = super::super::chain::ChainSource::new(&url, None, None, None).held_still();
+		// First recheck_lineages queries only vout 0 of the 3 exact board roots, never vout 1 or 2.
+		let out1 = w.recheck_lineages().unwrap();
+		assert_eq!(out1["changes"].as_array().unwrap().len(), 0);
+		let calls1 = queried_vouts.lock().unwrap().clone();
+		let expected_txids: BTreeSet<String> = board_txids.iter().map(ToString::to_string).collect();
+		let actual_txids: BTreeSet<String> = calls1.iter().map(|(t, _, _)| t.clone()).collect();
+		assert_eq!(calls1.len(), 3, "must query only the 3 coin root outputs: {:?}", calls1);
+		assert_eq!(actual_txids, expected_txids, "must query the exact 3 board root txids");
+		assert!(calls1.iter().all(|(_, v, mp)| *v == 0 && !*mp),
+			"must only query vout 0 with include_mempool=false: {:?}", calls1);
+
+		// Unrelated mempool change at the same tip: recheck_lineages makes zero new gettxout calls.
+		*mempool_ids.lock().unwrap() = vec![mp_unrelated.txid().to_string()];
+		w.chain.still_gap();
+		let out2 = w.recheck_lineages().unwrap();
+		assert_eq!(out2["changes"].as_array().unwrap().len(), 0);
+		assert_eq!(queried_vouts.lock().unwrap().len(), 3,
+			"same-tip mempool churn must reuse confirmed root UTXO cache with zero new gettxout calls");
+
+		// Mempool spend of board_txids[0]:0 at the same tip: detected as moved without re-querying gettxout(..., false).
+		*mempool_ids.lock().unwrap() = vec![mp_spend_board0.txid().to_string()];
+		w.chain.still_gap();
+		let coins = w.store.coins_in_states(Wallet::WATCHED).unwrap();
+		let moved = w.coins_with_moved_roots(&coins).unwrap();
+		assert_eq!(moved.len(), 1, "must detect the single coin whose board root was spent in mempool: {:?}", moved);
+		assert_eq!(queried_vouts.lock().unwrap().len(), 3,
+			"detecting mempool spend of a cached confirmed root must make zero new gettxout calls");
 	}
 }
