@@ -32,7 +32,7 @@
 //!   published bounds (an asset served, a value within its bounds, an exit
 //!   delay within the bounds), under a key that owns no leaf, is wanted by no
 //!   other participation and is not the operator's `S`; every offboard pays a served asset within its
-//!   bounds to a script that is not an Arca script the server knows;
+//!   bounds to a standard output script (P2PKH, P2SH, P2WPKH, P2WSH, or P2TR) that is not an Arca script the server knows;
 //! - the coins given up hold exactly what the outputs take plus the fee,
 //!   and the fee covers the published schedule
 //!   ([`crate::params::FeeSchedule`]);
@@ -644,6 +644,20 @@ pub fn forfeit_margin(coin: &ValidCoin, refund_delay: RelativeTime, floor_per_kv
 	margin.clamp(1, coin.value.saturating_sub(1).max(1))
 }
 
+/// Conservative allowlist of standard on-chain destination scripts accepted
+/// for an offboard output: P2PKH, P2SH, P2WPKH, P2WSH, or P2TR (matching
+/// distribution outputs). Non-standard scripts, `OP_RETURN`, bare pubkey or
+/// multisig scripts, and unknown future witness versions are refused at
+/// submission so the operator's unlock transaction is not rejected by nodes
+/// enforcing default standard relay policy.
+pub fn is_standard_offboard_script(script: &Script) -> bool {
+	script.is_p2pkh()
+		|| script.is_p2sh()
+		|| script.is_v0_p2wpkh()
+		|| script.is_v0_p2wsh()
+		|| script.is_v1_p2tr()
+}
+
 /// The margin the round's offboard output holds for its unlock into
 /// `destination`: the multiple of the floor, in the destination's asset, for
 /// the unlock with the margin as its fee; nothing when the node does not
@@ -885,6 +899,11 @@ impl Participations {
 					if script.is_empty() || script.len() > MAX_DESTINATION {
 						return Err(ParticipationError::OutOfBounds(format!(
 							"an offboard script of {} bytes; it takes 1 to {}", script.len(), MAX_DESTINATION)));
+					}
+					if !is_standard_offboard_script(script) {
+						return Err(ParticipationError::OutOfBounds(
+							"an offboard destination must be a standard output script (P2PKH, P2SH, P2WPKH, P2WSH, or P2TR)".into(),
+						));
 					}
 					if self.store.arca_script(script.as_bytes()).await?.is_some() {
 						return Err(ParticipationError::ScriptReused);
@@ -1513,6 +1532,64 @@ impl Participations {
 		let credit = terms.price(filled).ok_or_else(|| ParticipationError::Internal(format!("order {}: no price for {}", outpoint_text(&f.outpoint()),
 			filled)))?;
 		Ok(RoundFill { filled, remainder: f.locked.saturating_sub(filled), credit, takes })
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use elements::hashes::Hash;
+	use elements::Script;
+
+	use super::is_standard_offboard_script;
+
+	#[test]
+	fn standard_offboard_scripts_match_known_address_types() {
+		let p2pkh = Script::new_p2pkh(&elements::PubkeyHash::hash(b"p2pkh"));
+		let p2sh = Script::new_p2sh(&elements::ScriptHash::hash(b"p2sh"));
+		let p2wpkh = Script::new_v0_wpkh(&elements::WPubkeyHash::hash(b"p2wpkh"));
+		let p2wsh = Script::new_v0_wsh(&elements::WScriptHash::hash(b"p2wsh"));
+		let mut p2tr_bytes = vec![0x51, 0x20];
+		p2tr_bytes.extend_from_slice(&[0x11u8; 32]);
+		let p2tr = Script::from(p2tr_bytes);
+
+		for s in [&p2pkh, &p2sh, &p2wpkh, &p2wsh, &p2tr] {
+			assert!(is_standard_offboard_script(s), "expected standard script: {:?}", s);
+		}
+
+		// Non-standard scripts, OP_RETURN, malformed witness lengths, and unknown future witness versions.
+		let op_true = Script::from(vec![0x51]);
+		let op1_op1 = Script::from(vec![0x51, 0x51]);
+		let op_return = Script::new_op_return(b"burn");
+		let mut bare_pk = vec![0x21, 0x02];
+		bare_pk.extend_from_slice(&[0x22u8; 32]);
+		bare_pk.push(0xac);
+		let mut bare_multisig = vec![0x51, 0x21, 0x02];
+		bare_multisig.extend_from_slice(&[0x22u8; 32]);
+		bare_multisig.extend_from_slice(&[0x51, 0xae]);
+		let mut bad_v0_len = vec![0x00, 0x15];
+		bad_v0_len.extend_from_slice(&[0x33u8; 21]);
+		let mut bad_v1_len = vec![0x51, 0x14];
+		bad_v1_len.extend_from_slice(&[0x44u8; 20]);
+
+		let mut rejected = vec![
+			Script::new(),
+			op_true,
+			op1_op1,
+			op_return,
+			Script::from(bare_pk),
+			Script::from(bare_multisig),
+			Script::from(bad_v0_len),
+			Script::from(bad_v1_len),
+		];
+		for op_ver in 0x52u8..=0x60u8 {
+			let mut prog = vec![op_ver, 0x20];
+			prog.extend_from_slice(&[0x55u8; 32]);
+			rejected.push(Script::from(prog));
+		}
+
+		for s in rejected {
+			assert!(!is_standard_offboard_script(&s), "expected non-standard script to be refused: {:?}", s);
+		}
 	}
 }
 

@@ -43,7 +43,7 @@ async fn a_round_in_two_assets_published_and_validated() {
 	let (a2, b2, c2) = (keypair("A, new"), keypair("B, new"), keypair("C, new"));
 	let (wa, a2_nonce) = want_leaf(&a2, x, VALUE);
 	let (wb, _) = want_leaf(&b2, x, 600_000);
-	let off = OutputRequest::Offboard { asset: x, value: 300_000, script: node::op_true() };
+	let off = OutputRequest::Offboard { asset: x, value: 300_000, script: node::offboard_dest() };
 	let (wc, c2_nonce) = want_leaf(&c2, y, VALUE);
 	let (pa, ida) = participation_body(&[&a_coin], &[wa], &[], None, s, chain);
 	let (pb, idb) = participation_body(&[&b_coin], &[wb, off], &[(x, 100_000)], None, s, chain);

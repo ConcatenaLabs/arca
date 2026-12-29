@@ -188,9 +188,25 @@ async fn participation_accepted_and_refused() {
 	let body = common::client::transfer_body(&[(&b_coin, b_valid, VALUE - 2_000)], &[(x, VALUE - 4_000, promised)], s, chain);
 	refused(r.http.post("cosign_transfer", &body), 409, "key_reused");
 
+	// Non-standard offboard destinations (OP_1 OP_1, bare OP_1, OP_RETURN,
+	// and unknown future witness versions) are refused at submission.
+	for bad_script in [
+		elements::Script::from(vec![0x51, 0x51]),
+		node::op_true(),
+		elements::Script::new_op_return(b"burn"),
+		elements::Script::from([&[0x52u8, 0x20][..], &[0x55u8; 32][..]].concat()),
+	] {
+		let off = OutputRequest::Offboard { asset: x, value: 500_000, script: bad_script };
+		let (w, _) = want_leaf(&b2, x, 400_000);
+		let a = r.http.post("submit_participation", &participation_body(&[&b_coin], &[w, off], &[(x, VALUE - 900_000)], None, s, chain).0);
+		let (_, msg) = a.refusal();
+		assert!(msg.contains("standard output script"), "unexpected refusal: {:?}", a.json);
+		refused(a, 422, "out_of_bounds");
+	}
+
 	// B, honestly, half to a new leaf and half offboard to an address of its
 	// own: the offboard pays its percentage and its output's margin.
-	let addr = node::op_true();
+	let addr = node::offboard_dest();
 	let (w, _) = want_leaf(&b2, x, 400_000);
 	let off = OutputRequest::Offboard { asset: x, value: 500_000, script: addr };
 	let (body, _) = participation_body(&[&b_coin], &[w, off], &[(x, VALUE - 900_000)], None, s, chain);

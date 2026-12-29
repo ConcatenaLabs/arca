@@ -80,7 +80,7 @@ async fn each_asset_runs_in_rounds_of_its_own() {
 	let (wa, a2_nonce) = want_leaf(&a2, x, VALUE);
 	let (wb, b2_nonce) = want_leaf(&b2, y, VALUE);
 	let (wc, _) = want_leaf(&c2, x, 600_000);
-	let off = OutputRequest::Offboard { asset: x, value: 300_000, script: node::op_true() };
+	let off = OutputRequest::Offboard { asset: x, value: 300_000, script: node::offboard_dest() };
 	let (pa, ida) = participation_body(&[&a_coin], &[wa], &[], None, s, chain);
 	let (pb, idb) = participation_body(&[&b_coin], &[wb], &[], None, s, chain);
 	let (pc, idc) = participation_body(&[&c_coin], &[wc, off], &[(x, 100_000)], None, s, chain);
@@ -204,7 +204,7 @@ async fn an_asset_not_served_is_refused_at_every_entry() {
 	let (wz, _) = want_leaf(&keypair("not served: Z leaf"), z, VALUE);
 	let (p, _) = participation_body(&[&coin], &[wz], &[], None, s, chain);
 	refused("a participation wanting a leaf of Z", r.http.post("submit_participation", &p));
-	let off = OutputRequest::Offboard { asset: z, value: VALUE, script: node::op_true() };
+	let off = OutputRequest::Offboard { asset: z, value: VALUE, script: node::offboard_dest() };
 	let (p, _) = participation_body(&[&coin], &[off], &[], None, s, chain);
 	refused("a participation offboarding Z", r.http.post("submit_participation", &p));
 	let (wx, _) = want_leaf(&keypair("not served: X leaf, fee in Z"), x, VALUE);
