@@ -3438,18 +3438,36 @@ impl Wallet {
 	pub(crate) fn assess(&self, record: &CoinRecord, policy: &WalletPolicy, owner: Option<(&XOnlyPublicKey, &[u8; 32])>)
 		-> Result<Assessed, Error>
 	{
+		self.assess_with(record, policy, owner, true)
+	}
+
+	/// [`Self::assess`], optionally prefetching unspent status and raw base
+	/// transaction bytes (`prefetch_unspent = true`, for receipt checks) or
+	/// only finality metadata (`prefetch_unspent = false`, for held-coin
+	/// checks that already hold base transactions locally).
+	pub(crate) fn assess_with(
+		&self,
+		record: &CoinRecord,
+		policy: &WalletPolicy,
+		owner: Option<(&XOnlyPublicKey, &[u8; 32])>,
+		prefetch_unspent: bool,
+	) -> Result<Assessed, Error> {
 		let txs = self.base_txs(record)?;
 		let valid = match owner {
 			Some((k, n)) => record.validate(&txs, policy, k, n),
 			None => self.resolve(record, &txs, policy),
 		}.map_err(|e| Error::Refused(e.to_string()))?;
-		// Where each base is, its block's header, and whether each output the
-		// coin descends from stands, read together: what the finality below
-		// and the receipt's checks of the roots and boards ask.
 		let txids: Vec<Txid> = txs.iter().map(|t| t.txid()).collect();
-		let mut outpoints = valid.roots();
-		outpoints.extend(valid.boards());
-		self.chain.read_ahead_of(&txids, &outpoints);
+		if prefetch_unspent {
+			// Where each base is, its block's header, and whether each output the
+			// coin descends from stands, read together: what the finality below
+			// and the receipt's checks of the roots and boards ask.
+			let mut outpoints = valid.roots();
+			outpoints.extend(valid.boards());
+			self.chain.read_ahead_of(&txids, &outpoints);
+		} else {
+			self.chain.read_ahead_finality(&txids);
+		}
 		let mut bases = vec![];
 		for t in txs {
 			let f = self.chain.finality(&t.txid())?;
@@ -3560,7 +3578,7 @@ impl Wallet {
 	/// A held coin, resolved as its owner holds it now.
 	pub(crate) fn held(&self, c: &CoinRow) -> Result<(CoinRecord, Assessed), Error> {
 		let record = Self::record_of(c)?;
-		let a = self.assess(&record, &self.receipt_policy(self.now()?), None)?;
+		let a = self.assess_with(&record, &self.receipt_policy(self.now()?), None, false)?;
 		Ok((record, a))
 	}
 
@@ -3570,7 +3588,7 @@ impl Wallet {
 	pub(crate) fn held_followed(&self, c: &CoinRow) -> Result<(CoinRecord, Assessed), Error> {
 		let record = Self::record_of(c)?;
 		let first = super::pay::first_expiry(&record).unwrap_or(u32::MAX);
-		let a = self.assess(&record, &self.followed_policy(first, self.now()?), None)?;
+		let a = self.assess_with(&record, &self.followed_policy(first, self.now()?), None, false)?;
 		Ok((record, a))
 	}
 
