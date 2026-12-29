@@ -7,7 +7,7 @@ use std::str::FromStr;
 use elements::hashes::{sha256, Hash};
 use elements::secp256k1_zkp::schnorr::Signature;
 use elements::secp256k1_zkp::XOnlyPublicKey;
-use elements::{AssetId, OutPoint, Script, TxOut};
+use elements::{AssetId, OutPoint, Script, Transaction, TxOut};
 use serde_json::{json, Value};
 
 use arca_covenant::spend::{margin_for, FeeSource};
@@ -16,7 +16,7 @@ use arca_covenant::{CoinRecord, ExplicitOutput, NewLeaf, Pair, RelativeTime, Tra
 use super::chain::{hex, unhex, unhex32};
 use super::places::Spend;
 use super::store::CoinRow;
-use super::wallet::{amount, htlc_of, kind_of, owner_of, sign, Assessed, CoinDates, Wallet};
+use super::wallet::{amount, htlc_of, kind_of, owner_of, salt_of, sign, CoinDates, Wallet};
 use super::{random32, Error};
 
 /// How many times the floor a pre-signed transaction's margin holds: the
@@ -2686,7 +2686,7 @@ impl Wallet {
 		let (owner, nonce, payer) = self.holder_of(&record)?;
 		let (record_owner, record_nonce) = owner_of(&record);
 		let owner_key = owner.serialize();
-		let (adopt_nonce, nonce_pending) = match self.store.nonce(&nonce)? {
+		let (adopt_nonce, nonce_pending, nonce_leaf_id) = match self.store.nonce(&nonce)? {
 			Some(row) => {
 				if row.owner_key != owner_key || self.keys.leaf_xonly(&nonce)? != owner {
 					return Err(Error::Refused("the record's owner key is not the key this wallet derives from its nonce".into()));
@@ -2694,7 +2694,7 @@ impl Wallet {
 				if !payer && !self.adopting.get() {
 					self.check_incoming_lock(&nonce, &row.purpose, &record)?;
 				}
-				(false, row.state == "pending")
+				(false, row.state == "pending", row.leaf_id)
 			},
 			// A restore takes a coin paid to a key of the mnemonic that the
 			// lost store had drawn; one key, one coin, as ever.
@@ -2703,12 +2703,44 @@ impl Wallet {
 					let held = existing.leaf_id.as_deref().map(|l| format!(" (the wallet holds {})", l)).unwrap_or_default();
 					return Err(Error::Refused(format!("a second coin for the single-use key {}{}", owner, held)));
 				}
-				(true, true)
+				(true, true, None)
 			},
 			None => return Err(Error::Refused(format!("a coin for owner nonce {}, which this wallet never drew", hex(&nonce)))),
 		};
+		// Fast local refusals before any operator (`batch_status`) or node RPCs:
+		// when no history or stored coin exists for this key, a coin whose
+		// single-use non-rest nonce is already spent/used and no longer held in
+		// `coin`, or whose salt was already pruned into `used_salt`, can neither
+		// return `AlreadyHeld` nor pass `check_single_use_owner_key`/`salt_used`.
+		// Checked in the same precedence order as the downstream checks.
+		let is_rest = matches!(&record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
+		if history.is_empty() {
+			let nonce_in_use = !nonce_pending || nonce_leaf_id.is_some();
+			if !is_rest && !payer && !adopt_nonce && nonce_in_use {
+				let prev_held = match nonce_leaf_id.as_deref() {
+					Some(lid) => self.store.coin(lid)?.is_some(),
+					None => false,
+				};
+				if !prev_held && self.store.other_coins_for_owner_key(&owner_key, "")?.is_empty() {
+					let held = nonce_leaf_id.as_deref().map(|l| format!(" (the wallet holds {})", l)).unwrap_or_default();
+					return Err(Error::Refused(format!("a second coin for the single-use key {}{}", owner, held)));
+				}
+			}
+			if let Some(salt) = salt_of(&record)
+				&& let Some(prev_id) = self.store.salt_pruned(&salt)?
+				&& self.store.coin(&prev_id)?.is_none()
+				&& self.store.other_coins_for_owner_key(&owner_key, "")?.is_empty()
+			{
+				return Err(Error::Refused(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it",
+					prev_id)));
+			}
+		}
 		let now = self.now()?;
 		let policy = self.receipt_policy(now);
+		// Resolve base transactions once across all receipt-policy fallbacks and
+		// `unkept_with`: `base_txs` is policy-independent, so retrying it up to
+		// four times on expired or refused coins only repeats `batch_status`/chain RPCs.
+		let txs = self.base_txs(&record)?;
 		// A coin resting on a batch past its exit deadline (a payment the
 		// server recorded before it and completed when it was asked again, or
 		// one read late) is still the wallet's, co-signed and checked:
@@ -2720,21 +2752,24 @@ impl Wallet {
 		// still holds its path: the operator sweeps a batch only once its
 		// token has waited the notice. It is refused once the sweep that cut
 		// its path is final.
-		let (a, late, expired): (Assessed, bool, bool) = match self.assess(&record, &policy, Some((&record_owner, &record_nonce))) {
-			Ok(a) => (a, false, false),
-			Err(e) => match self.assess(&record, &WalletPolicy { horizon: 0, ..policy }, Some((&record_owner, &record_nonce))) {
-				Ok(a) => (a, true, false),
-				Err(_) => {
-					let as_of = first_expiry(&record).filter(|t| *t < now.to_consensus_u32())
-						.and_then(|t| arca_covenant::MedianTime::from_consensus(t).ok());
-					let Some(as_of) = as_of else { return Err(self.unkept(e, &record, claimed)) };
-					match self.assess(&record, &WalletPolicy { horizon: 0, ..self.receipt_policy(as_of) }, Some((&record_owner, &record_nonce))) {
-						Ok(a) => (a, true, true),
-						Err(_) => return Err(self.unkept(e, &record, claimed)),
-					}
+		let (valid, late, expired): (ValidCoin, bool, bool) =
+			match record.validate(&txs, &policy, &record_owner, &record_nonce) {
+				Ok(v) => (v, false, false),
+				Err(e) => match record.validate(&txs, &WalletPolicy { horizon: 0, ..policy }, &record_owner, &record_nonce) {
+					Ok(v) => (v, true, false),
+					Err(_) => {
+						let err = Error::Refused(e.to_string());
+						let as_of = first_expiry(&record).filter(|t| *t < now.to_consensus_u32())
+							.and_then(|t| arca_covenant::MedianTime::from_consensus(t).ok());
+						let Some(as_of) = as_of else { return Err(self.unkept_with(err, &record, claimed, &txs)) };
+						match record.validate(&txs, &WalletPolicy { horizon: 0, ..self.receipt_policy(as_of) }, &record_owner, &record_nonce) {
+							Ok(v) => (v, true, true),
+							Err(_) => return Err(self.unkept_with(err, &record, claimed, &txs)),
+						}
+					},
 				},
-			},
-		};
+			};
+		let a = self.finish_assess(valid, txs, true)?;
 		// A sweep the exit would find is looked for here too: once it is
 		// final the coin is gone, and refused, counted nowhere; while it is
 		// not, a rollback could still undo it, so the coin is kept and taken
@@ -2769,7 +2804,7 @@ impl Wallet {
 		// under its order's own key and nonce regardless of local nonce
 		// purpose; single-use and predecessor-spend checks enforce at most one
 		// spendable coin per owner key.
-		let rest = matches!(&record, CoinRecord::Fill(f) if matches!(f.leaf, arca_covenant::transfer::FillLeaf::Rest { .. }));
+		let rest = is_rest;
 		self.check_single_use_owner_key(&owner, &nonce, &id, &record, &a.valid).map_err(Error::Refused)?;
 		if let Some(prev_id) = self.store.salt_used(&a.valid.leaf.salt)? {
 			return Err(Error::Refused(format!("the coin's salt is that of coin {} the wallet has held: its old pairs would spend it", prev_id)));
@@ -3305,12 +3340,22 @@ impl Wallet {
 		Ok(self.mailbox_checked()?.0)
 	}
 
+	/// Like [`Self::mailbox`], bounding the historical re-read behind the
+	/// cursor to `reread_ms` milliseconds when given (used by sliced `sync`).
+	pub(crate) fn mailbox_within(&mut self, reread_ms: Option<u64>) -> Result<Value, Error> {
+		Ok(self.mailbox_checked_within(reread_ms)?.0)
+	}
+
 	/// Like [`Self::mailbox`], also returning whether the mailbox read was
 	/// complete: no coin waiting on keeper acknowledgements or transient
 	/// validation retry (including any previously kept for retry), no
 	/// `MAILBOX_PAGES` truncation or backward-cursor abort, and no unfinished
 	/// re-read behind the cursor.
 	fn mailbox_checked(&mut self) -> Result<(Value, bool), Error> {
+		self.mailbox_checked_within(None)
+	}
+
+	fn mailbox_checked_within(&mut self, reread_ms: Option<u64>) -> Result<(Value, bool), Error> {
 		let witness = self.witness()?;
 		// After a stop, the mailbox and the coins kept for a retry are still
 		// read, each coin checked as ever and taken on the chain at once: the
@@ -3375,7 +3420,8 @@ impl Wallet {
 				withdrawn: &mut withdrawn, elsewhere: &mut elsewhere };
 			self.read_mailboxes(&keys, now, home.is_some(), &mut taken, &mut notes)?
 		};
-		let reread_complete = self.reread_mailbox(home.is_some(), &mut accepted, &mut waiting, &mut notes)?;
+		let reread_deadline = reread_ms.map(|ms| web_time::Instant::now() + std::time::Duration::from_millis(ms));
+		let reread_complete = self.reread_mailbox(home.is_some(), reread_deadline, &mut accepted, &mut waiting, &mut notes)?;
 		let from_other_stores = self.take_elsewhere(elsewhere, &mut accepted, &mut refused, &mut notes)?;
 		let complete = read_complete && reread_complete && waiting.is_empty() && self.store.kept_for_retry()?.is_empty();
 		let mut out = json!({"accepted": accepted, "refused": refused, "waiting": waiting});
@@ -3700,8 +3746,8 @@ impl Wallet {
 	/// each other coin as the read does, keeps one it cannot take yet for a
 	/// retry, and records no refusal again. A wallet whose cursors are all at
 	/// the start has nothing behind them, and is done at once.
-	fn reread_mailbox(&mut self, home: bool, accepted: &mut Vec<Value>, waiting: &mut Vec<Value>, notes: &mut Vec<String>)
-		-> Result<bool, Error>
+	fn reread_mailbox(&mut self, home: bool, deadline: Option<web_time::Instant>, accepted: &mut Vec<Value>, waiting: &mut Vec<Value>,
+		notes: &mut Vec<String>) -> Result<bool, Error>
 	{
 		let formats = arca_covenant::RECORD_FORMATS.join(" ");
 		let mut state: Value = self.store.meta(MAILBOX_REREAD)?.and_then(|v| serde_json::from_str(&v).ok()).unwrap_or(Value::Null);
@@ -3728,13 +3774,24 @@ impl Wallet {
 		}
 		let mut pages = 0;
 		let mut found = state["found"].as_u64().unwrap_or(0);
+		let mut budget_hit = false;
 		for key in keys {
+			if budget_hit || pages >= REREAD_PAGES {
+				break;
+			}
 			let k = hex(&key.x_only_public_key().0.serialize());
 			let Some(at) = state["keys"].get(&k).cloned() else { continue };
 			let mut after = at["after"].as_i64().unwrap_or(0);
 			let until = at["until"].as_i64().unwrap_or(0);
 			let mut done = false;
-			while !done && pages < REREAD_PAGES {
+			while !done && !budget_hit && pages < REREAD_PAGES {
+				if pages > 0 && deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+					budget_hit = true;
+					break;
+				}
+				// D67: an exit step whose date comes while re-reading page
+				// after page is taken at once.
+				self.exits_meanwhile();
 				pages += 1;
 				let v = self.server.mailbox_read(&key, &self.genesis, after, 100)?;
 				let msgs = v["messages"].as_array().cloned().unwrap_or_default();
@@ -3759,17 +3816,35 @@ impl Wallet {
 					if cursor <= after {
 						continue;
 					}
-					progress = true;
-					after = cursor;
 					let leaf = m["leaf_id"].as_str().unwrap_or("").to_string();
-					if m["kind"].as_str().is_some_and(|k| k != "coin") || self.store.coin(&leaf)?.is_some() {
+					// Local-only skips drain the already-fetched page without
+					// breaking on `deadline`, avoiding re-fetching the remaining
+					// messages on the next pass when RTT exceeds remaining budget.
+					if m["kind"].as_str().is_some_and(|k| k != "coin")
+						|| self.store.coin(&leaf)?.is_some()
+						|| self.store.pruned_leaf(&leaf)?
+					{
+						progress = true;
+						after = cursor;
 						continue;
 					}
+					// Before doing networked coin assessment, stop if this page
+					// already made forward progress and the slice budget elapsed.
+					if progress && deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+						budget_hit = true;
+						break;
+					}
+					progress = true;
+					after = cursor;
 					let bytes = unhex(m["record"].as_str().unwrap_or("")).unwrap_or_default();
 					let head = (!m["signer_record"].is_null()).then(|| m["signer_record"].to_string());
 					if let (Err(why), false) = (self.held_outside(&m["signer_record"]), home) {
 						self.store.keep_for_retry(&leaf, &bytes, &why, head.as_deref())?;
 						waiting.push(json!({"leaf_id": leaf, "reason": why}));
+						if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+							budget_hit = true;
+							break;
+						}
 						continue;
 					}
 					match self.accept_coin_as(&bytes, &leaf, "mailbox", home) {
@@ -3789,6 +3864,10 @@ impl Wallet {
 						},
 						// Refused when it was first read, and refused again.
 						Err(_) => {},
+					}
+					if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+						budget_hit = true;
+						break;
 					}
 				}
 				done = done || after >= until;
@@ -4281,14 +4360,13 @@ impl Wallet {
 	/// however long after the trade the wallet reads it. The coin is then
 	/// refused for good, saying so: it is no longer waited for, listed as
 	/// pending or counted. Otherwise `e` stands.
-	fn unkept(&mut self, e: Error, record: &CoinRecord, leaf: &str) -> Error {
+	fn unkept_with(&mut self, e: Error, record: &CoinRecord, leaf: &str, txs: &[Transaction]) -> Error {
 		if !matches!(record, CoinRecord::Transfer(_) | CoinRecord::Fill(_)) {
 			return e;
 		}
 		let Ok(now) = self.now() else { return e };
-		let Ok(txs) = self.base_txs(record) else { return e };
 		let policy = self.followed_policy(first_expiry(record).unwrap_or(u32::MAX), now);
-		let Ok(coin) = self.resolve(record, &txs, &policy) else { return e };
+		let Ok(coin) = self.resolve(record, txs, &policy) else { return e };
 		self.dead_trade(e, &coin, record, leaf)
 	}
 
@@ -5690,6 +5768,9 @@ const MAILBOX_REREAD: &str = "mailbox_reread";
 /// The most pages of the mailboxes [`Wallet::reread_mailbox`] reads in one
 /// sync.
 const REREAD_PAGES: usize = 10;
+/// How many milliseconds of historical mailbox re-read a sliced `sync` runs
+/// at most, matching `SYNC_CATCH_UP_MS` and `SYNC_HISTORY_MS`.
+pub(crate) const SYNC_REREAD_MS: u64 = 1_000;
 
 /// What a mailbox read did with the messages it took, as
 /// [`Wallet::mailbox`] reports it.
@@ -9773,6 +9854,407 @@ pub(crate) mod tests {
 		assert_eq!(r_s1_cancel["freed"], json!([held_id1]));
 		assert_eq!(w.store.swap("s1").unwrap().unwrap().3, "cancelled");
 		assert_eq!(w.store.coin(&held_id1).unwrap().unwrap().state, "live");
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Through real `sync_sliced(..., Some(0))`, `reread_mailbox` skips coins
+	/// already compacted into `used_salt` without querying the operator, drains
+	/// consecutive local skips on the already-fetched page even after the slice
+	/// deadline elapses (no per-message HTTP amplification), and stops before
+	/// networked assessment of the next unpruned coin while persisting `after`
+	/// cleanly for the next pass without flagging a replay.
+	#[test]
+	fn reread_mailbox_skips_pruned_leaves_and_honors_slice_budget() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], Some((asset, 100_000_000)));
+		let chain = arca_covenant::Chain::new(genesis);
+		let make_board = |nonce: [u8; 32], op_nonce: [u8; 32], value: u64| {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let board = arca_covenant::BoardRecord {
+				template: arca_covenant::Template::Board1,
+				owner, owner_nonce: nonce, operator_nonce: op_nonce,
+				exit_delay: RelativeTime::from_units(254).unwrap(),
+				asset, value, chain, operator: op, landing: None,
+			};
+			let tx = elements::Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xcd; 32]), 0), ..Default::default() }],
+				output: vec![board.output().txout()],
+			};
+			(board, tx)
+		};
+
+		let (pruned1, pruned1_tx) = make_board([0xe1; 32], [0xf1; 32], 50_000);
+		let pruned1_id = pruned1.leaf_id().to_string();
+		let pruned1_hex = hex(&CoinRecord::Board(pruned1).to_bytes().unwrap());
+
+		let (pruned2, pruned2_tx) = make_board([0xe3; 32], [0xf3; 32], 55_000);
+		let pruned2_id = pruned2.leaf_id().to_string();
+		let pruned2_hex = hex(&CoinRecord::Board(pruned2).to_bytes().unwrap());
+
+		let (fresh_board, fresh_tx) = make_board([0xe2; 32], [0xf2; 32], 60_000);
+		let fresh_id = fresh_board.leaf_id().to_string();
+		let fresh_hex = hex(&CoinRecord::Board(fresh_board).to_bytes().unwrap());
+
+		let (node, _) = mock_pay_node(vec![fresh_tx.clone()], Some((asset, 100_000_000)));
+		let status_hits = Arc::new(AtomicUsize::new(0));
+		let status_hits_bg = status_hits.clone();
+		let reread_fetches = Arc::new(AtomicUsize::new(0));
+		let reread_fetches_bg = reread_fetches.clone();
+		let info = json!({
+			"genesis_hash": genesis.to_string(),
+			"operator": op.to_string(),
+			"fees": {
+				"floors": [{"asset": asset.to_string(), "floor_per_kvb": "1000"}],
+				"margin_multiple": 4,
+				"max_margin_multiple": 25,
+			},
+		});
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		let pruned1_id_bg = pruned1_id.clone();
+		let pruned1_hex_bg = pruned1_hex.clone();
+		let pruned2_id_bg = pruned2_id.clone();
+		let pruned2_hex_bg = pruned2_hex.clone();
+		let fresh_id_bg = fresh_id.clone();
+		let fresh_hex_bg = fresh_hex.clone();
+		let fresh_txid_str = fresh_tx.txid().to_string();
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut r = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = r.read_line(&mut first);
+				let mut len = 0usize;
+				loop {
+					let mut line = String::new();
+					if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						len = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req = vec![0; len];
+				let _ = r.read_exact(&mut req);
+				let body = if first.contains("/v1/info") {
+					info.to_string()
+				} else if first.contains("/v1/witness") {
+					json!({"witnessed": 0}).to_string()
+				} else if first.contains("/v1/challenge") {
+					json!({"challenge": "11".repeat(32), "ttl_seconds": 60}).to_string()
+				} else if first.contains("/v1/board_status") || first.contains("/v1/batch_status") {
+					status_hits_bg.fetch_add(1, Ordering::SeqCst);
+					let req_v: Value = serde_json::from_slice(&req).unwrap_or(Value::Null);
+					if req_v["leaf_id"].as_str() == Some(fresh_id_bg.as_str()) {
+						json!({"state": "credited", "txid": fresh_txid_str, "vout": 0}).to_string()
+					} else {
+						json!({"state": "unknown"}).to_string()
+					}
+				} else if first.contains("/v1/mailbox_read") {
+					let req_v: Value = serde_json::from_slice(&req).unwrap_or(Value::Null);
+					let after: i64 = req_v["after"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
+					if after < 3 {
+						reread_fetches_bg.fetch_add(1, Ordering::SeqCst);
+						// Exceed the 1ms clamped deadline of `budget_ms = Some(0)`.
+						std::thread::sleep(std::time::Duration::from_millis(5));
+					}
+					let all = vec![
+						json!({"cursor": "1", "kind": "coin", "leaf_id": pruned1_id_bg, "record": pruned1_hex_bg, "signer_record": Value::Null}),
+						json!({"cursor": "2", "kind": "coin", "leaf_id": pruned2_id_bg, "record": pruned2_hex_bg, "signer_record": Value::Null}),
+						json!({"cursor": "3", "kind": "coin", "leaf_id": fresh_id_bg, "record": fresh_hex_bg, "signer_record": Value::Null}),
+					];
+					let msgs: Vec<Value> = all.into_iter().filter(|m| {
+						m["cursor"].as_str().and_then(|s| s.parse::<i64>().ok()).unwrap_or(0) > after
+					}).collect();
+					json!({"messages": msgs, "notices": [], "next_after": after.to_string()}).to_string()
+				} else {
+					json!({}).to_string()
+				};
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-reread-pruned", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let mut store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		// Insert and prune two exited boards into `used_salt`.
+		for (b, tx, id) in [(&pruned1, &pruned1_tx, &pruned1_id), (&pruned2, &pruned2_tx, &pruned2_id)] {
+			store.put_nonce(&b.owner_nonce, &b.owner.serialize(), "board").unwrap();
+			store.use_nonce(&b.owner_nonce, id).unwrap();
+			store.put_coin(&CoinRow {
+				leaf_id: id.clone(), owner_nonce: b.owner_nonce, kind: "board".into(), asset: asset.to_string(),
+				value: b.value, record: CoinRecord::Board(*b).to_bytes().unwrap(), salt: b.salt(),
+				state: "exited".into(), note: "done".into(), expiry: 100, bases: vec![tx.txid().to_string()], spent_by: None,
+			}).unwrap();
+		}
+		let _ = store.compact(&super::super::store::CompactOptions {
+			retain_seconds: 0,
+			now_wall: i64::MAX / 2,
+			now_chain: Some(u32::MAX),
+			vacuum: false,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+		assert!(store.pruned_leaf(&pruned1_id).unwrap());
+		assert!(store.pruned_leaf(&pruned2_id).unwrap());
+
+		// Register `fresh_board`'s pending nonce so the second pass accepts it.
+		store.put_nonce(&fresh_board.owner_nonce, &fresh_board.owner.serialize(), "board").unwrap();
+
+		let mailbox = keys.mailbox().unwrap().x_only_public_key().0;
+		let mb_key_bytes = mailbox.serialize();
+		let mb_key_hex = hex(&mb_key_bytes);
+		let formats = arca_covenant::RECORD_FORMATS.join(" ");
+		store.set_cursor(&mb_key_bytes, 3).unwrap();
+		store.set_meta(MAILBOX_REREAD, &json!({
+			"formats": formats,
+			"keys": { mb_key_hex.clone(): {"after": 0, "until": 3} },
+			"found": 0,
+		}).to_string()).unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"witnessed": 0})));
+
+		// 1. Real `sync_sliced(false, false, Some(0))`: run slices until the
+		// pass finishes. In the mailbox step, both pruned coins (cursors 1 & 2)
+		// drain on the single fetched page with 0 board_status/batch_status hits,
+		// then the elapsed slice deadline stops before cursor 3 (`fresh_board`)
+		// and persists `after = 2` cleanly without flagging a replay.
+		let mut final_pass = Value::Null;
+		for _ in 0..40 {
+			let r = w.sync_sliced(false, false, Some(0)).unwrap();
+			if r["more"] != json!(true) {
+				final_pass = r;
+				break;
+			}
+		}
+		assert!(final_pass.is_object(), "sliced pass must finish");
+		assert!(!final_pass["mailbox"]["note"].as_str().unwrap_or("").contains("again: the re-read ends"), "{}", final_pass);
+		assert_eq!(reread_fetches.load(Ordering::SeqCst), 1, "only one historical page fetch during budgeted pass");
+		assert_eq!(status_hits.load(Ordering::SeqCst), 0, "pruned leaves and budgeted tail must not hit board_status/batch_status");
+		assert!(w.store.coin(&fresh_id).unwrap().is_none(), "cursor 3 must wait for next pass");
+		let reread1: Value = serde_json::from_str(&w.store.meta(MAILBOX_REREAD).unwrap().unwrap()).unwrap();
+		assert_eq!(reread1["keys"][&mb_key_hex], json!({"after": 2, "until": 3}), "{}", reread1);
+
+		// 2. Unsliced pass: resumes from after=2, accepts fresh_board at cursor 3,
+		// and completes the historical re-read cleanly.
+		let pass2 = w.sync_sliced(false, false, None).unwrap();
+		assert!(w.store.coin(&fresh_id).unwrap().is_some(), "{}", pass2);
+		let reread2: Value = serde_json::from_str(&w.store.meta(MAILBOX_REREAD).unwrap().unwrap()).unwrap();
+		assert!(reread2["keys"].as_object().unwrap().is_empty(), "{}", reread2);
+		let (_, complete2) = w.mailbox_checked().unwrap();
+		assert!(complete2);
+
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `accept_coin_as` refuses used non-rest nonces and pruned salts before
+	/// any operator/node RPCs (while preserving `AlreadyHeld` for held coins
+	/// and non-empty `restore_history_ids`), and resolves `base_txs` at most
+	/// once on both missing bases and validation/policy failures.
+	#[test]
+	fn accept_coin_as_fast_rejects_pruned_or_used_and_resolves_base_once() {
+		use std::io::{BufRead, BufReader, Read, Write};
+		use std::net::TcpListener;
+		use std::sync::atomic::{AtomicUsize, Ordering};
+		use std::sync::Arc;
+
+		let _serial = super::super::chain::gap_serial();
+		let op_key = elements::secp256k1_zkp::Keypair::from_seckey_slice(
+			&elements::secp256k1_zkp::Secp256k1::new(), &[7; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+
+		let (_, genesis) = mock_pay_node(vec![], Some((asset, 100_000_000)));
+		let chain = arca_covenant::Chain::new(genesis);
+		let make_board = |nonce: [u8; 32], op_nonce: [u8; 32], value: u64, delay_units: u16| {
+			let owner = keys.leaf_xonly(&nonce).unwrap();
+			let board = arca_covenant::BoardRecord {
+				template: arca_covenant::Template::Board1,
+				owner, owner_nonce: nonce, operator_nonce: op_nonce,
+				exit_delay: RelativeTime::from_units(delay_units).unwrap(),
+				asset, value, chain, operator: op, landing: None,
+			};
+			let tx = elements::Transaction {
+				version: 2, lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xde; 32]), 0), ..Default::default() }],
+				output: vec![board.output().txout()],
+			};
+			(board, tx)
+		};
+
+		let (pruned_board, pruned_tx) = make_board([0xf3; 32], [0xa3; 32], 50_000, 254);
+		let pruned_id = pruned_board.leaf_id().to_string();
+		let pruned_bytes = CoinRecord::Board(pruned_board).to_bytes().unwrap();
+
+		// Same salt as `pruned_board` (Board1 salt depends on owner_nonce/operator_nonce;
+		// test salt_pruned directly by resetting its nonce row to pending below).
+		let (used_board, _) = make_board([0xf4; 32], [0xa4; 32], 55_000, 254);
+		let used_bytes = CoinRecord::Board(used_board).to_bytes().unwrap();
+
+		let (held_board, held_tx) = make_board([0xf6; 32], [0xa6; 32], 58_000, 254);
+		let held_id = held_board.leaf_id().to_string();
+		let held_bytes = CoinRecord::Board(held_board).to_bytes().unwrap();
+
+		let (missing_board, _) = make_board([0xf5; 32], [0xa5; 32], 65_000, 254);
+		let missing_id = missing_board.leaf_id().to_string();
+		let missing_bytes = CoinRecord::Board(missing_board).to_bytes().unwrap();
+
+		// Board mined on node, but exit_delay (10) violates min_exit_delay_units (254)
+		// across all receipt policies.
+		let (bad_policy_board, bad_policy_tx) = make_board([0xf7; 32], [0xa7; 32], 70_000, 10);
+		let bad_policy_id = bad_policy_board.leaf_id().to_string();
+		let bad_policy_bytes = CoinRecord::Board(bad_policy_board).to_bytes().unwrap();
+
+		let (node, _) = mock_pay_node(vec![held_tx.clone(), bad_policy_tx.clone()], Some((asset, 100_000_000)));
+		let status_hits = Arc::new(AtomicUsize::new(0));
+		let status_hits_bg = status_hits.clone();
+		let bad_policy_id_bg = bad_policy_id.clone();
+		let bad_policy_txid = bad_policy_tx.txid().to_string();
+		let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+		let server = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming().flatten() {
+				let mut stream = stream;
+				let mut r = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = r.read_line(&mut first);
+				let mut len = 0usize;
+				loop {
+					let mut line = String::new();
+					if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						len = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut req = vec![0; len];
+				let _ = r.read_exact(&mut req);
+				let body = if first.contains("/v1/board_status") || first.contains("/v1/batch_status") {
+					status_hits_bg.fetch_add(1, Ordering::SeqCst);
+					let req_v: Value = serde_json::from_slice(&req).unwrap_or(Value::Null);
+					if req_v["leaf_id"].as_str() == Some(bad_policy_id_bg.as_str()) {
+						json!({"state": "credited", "txid": bad_policy_txid, "vout": 0}).to_string()
+					} else {
+						json!({"state": "unknown"}).to_string()
+					}
+				} else {
+					json!({}).to_string()
+				};
+				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					body.len(), body);
+			}
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-pay-unit-{}-accept-fast", std::process::id()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+		let mut store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+		for (k, v) in [
+			("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+			("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+			("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+		] {
+			store.set_meta(k, v).unwrap();
+		}
+		// 1. Pruned coin: salt is in `used_salt`, row removed from `coin`, nonce used.
+		store.put_nonce(&pruned_board.owner_nonce, &pruned_board.owner.serialize(), "board").unwrap();
+		store.use_nonce(&pruned_board.owner_nonce, &pruned_id).unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: pruned_id.clone(), owner_nonce: pruned_board.owner_nonce, kind: "board".into(), asset: asset.to_string(),
+			value: pruned_board.value, record: pruned_bytes.clone(), salt: pruned_board.salt(),
+			state: "exited".into(), note: "done".into(), expiry: 100, bases: vec![pruned_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+		let _ = store.compact(&super::super::store::CompactOptions {
+			retain_seconds: 0,
+			now_wall: i64::MAX / 2,
+			now_chain: Some(u32::MAX),
+			vacuum: false,
+			chain_seen_keep_blocks: 2048,
+		}).unwrap();
+
+		// 2. Used single-use nonce whose coin is absent from `coin` and `used_salt`.
+		store.put_nonce(&used_board.owner_nonce, &used_board.owner.serialize(), "receive").unwrap();
+		store.use_nonce(&used_board.owner_nonce, "prior-pruned-leaf").unwrap();
+
+		// 3. Held coin under a used nonce (must bypass fast-reject and return AlreadyHeld).
+		store.put_nonce(&held_board.owner_nonce, &held_board.owner.serialize(), "board").unwrap();
+		store.use_nonce(&held_board.owner_nonce, &held_id).unwrap();
+		store.put_coin(&CoinRow {
+			leaf_id: held_id.clone(), owner_nonce: held_board.owner_nonce, kind: "board".into(), asset: asset.to_string(),
+			value: held_board.value, record: held_bytes.clone(), salt: held_board.salt(),
+			state: "live".into(), note: "ok".into(), expiry: u32::MAX, bases: vec![held_tx.txid().to_string()], spent_by: None,
+		}).unwrap();
+
+		// 4 & 5. Pending nonces for missing base and bad-policy board.
+		store.put_nonce(&missing_board.owner_nonce, &missing_board.owner.serialize(), "board").unwrap();
+		store.put_nonce(&bad_policy_board.owner_nonce, &bad_policy_board.owner.serialize(), "board").unwrap();
+		drop(store);
+
+		let mut w = Wallet::open(&dir).unwrap();
+
+		// Precedence: used single-use nonce refuses before salt_pruned, zero RPCs.
+		let err_pruned_used = w.accept_coin_as(&pruned_bytes, &pruned_id, "mailbox", false).unwrap_err();
+		assert!(err_pruned_used.to_string().contains("a second coin for the single-use key"), "{}", err_pruned_used);
+		assert_eq!(status_hits.load(Ordering::SeqCst), 0);
+
+		// Used nonce without used_salt: zero RPCs.
+		let err_used = w.accept_coin_as(&used_bytes, "", "mailbox", false).unwrap_err();
+		assert!(err_used.to_string().contains("a second coin for the single-use key"), "{}", err_used);
+		assert_eq!(status_hits.load(Ordering::SeqCst), 0);
+
+		// Pruned salt under pending nonce (e.g., nonce reset / salt collision): zero RPCs.
+		w.store.wait_on_nonce(&pruned_board.owner_nonce).unwrap();
+		let err_salt = w.accept_coin_as(&pruned_bytes, &pruned_id, "mailbox", false).unwrap_err();
+		assert!(err_salt.to_string().contains("salt"), "{}", err_salt);
+		assert_eq!(status_hits.load(Ordering::SeqCst), 0);
+
+		// Held coin under used nonce with empty `claimed`: bypasses fast-reject,
+		// reaches check_held_again and returns AlreadyHeld.
+		let held_res = w.accept_coin_as(&held_bytes, "", "mailbox", false).unwrap();
+		assert_eq!(held_res["already_held"], json!("live"), "{}", held_res);
+
+		// Non-empty restore_history_ids bypasses fast-reject and returns history AlreadyHeld.
+		w.store.set_meta(super::super::restore::RESTORE_HISTORY_IDS, &json!([pruned_id]).to_string()).unwrap();
+		let hist_res = w.accept_coin_as(&pruned_bytes, &pruned_id, "mailbox", false).unwrap();
+		assert_eq!(hist_res["already_held"], json!("history"), "{}", hist_res);
+		w.store.delete_meta(super::super::restore::RESTORE_HISTORY_IDS).unwrap();
+
+		// Missing base tx resolves base_txs once (1 board_status hit).
+		status_hits.store(0, Ordering::SeqCst);
+		let err_missing = w.accept_coin_as(&missing_bytes, &missing_id, "mailbox", false).unwrap_err();
+		assert!(matches!(err_missing, Error::Missing(_)), "{}", err_missing);
+		assert_eq!(status_hits.load(Ordering::SeqCst), 1, "missing base must resolve base_txs once");
+
+		// Policy validation failure across all receipt fallbacks resolves base_txs once (1 hit).
+		status_hits.store(0, Ordering::SeqCst);
+		let err_policy = w.accept_coin_as(&bad_policy_bytes, &bad_policy_id, "mailbox", false).unwrap_err();
+		assert!(matches!(err_policy, Error::Refused(_)), "{}", err_policy);
+		assert_eq!(status_hits.load(Ordering::SeqCst), 1, "policy failure must resolve base_txs once");
 
 		let _ = std::fs::remove_dir_all(&dir);
 	}
