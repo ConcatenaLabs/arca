@@ -918,9 +918,11 @@ if [ "$(cat "$CACHE/build/seqln.built" 2>/dev/null)" != "$SEQLN_COMMIT" ]; then
   clone_at https://github.com/ConcatenaLabs/seqln.git "$CACHE/build/seqln" "$SEQLN_COMMIT"
   git -C "$CACHE/build/seqln" submodule update -q --init --recursive
 fi
-# A fresh clone's checkout times can make the schema bundle look older than
-# the schemas it is made from; it is committed current, so it is not remade.
-build seqln "$CACHE/build/seqln" "$SEQLN_COMMIT" sh -c "touch contrib/msggen/msggen/schema.json && PYTHON=python3 ./configure --disable-rust --disable-valgrind && make -j$BUILD_JOBS"
+# A fresh clone's checkout times can make committed generated files look older
+# than their inputs, causing make to rerun msggen or grpc_tools.protoc (which
+# operators need not install). Touch schema.json, then the committed msggen
+# outputs, then the committed gRPC Python outputs in dependency order.
+build seqln "$CACHE/build/seqln" "$SEQLN_COMMIT" sh -c "touch contrib/msggen/msggen/schema.json && touch cln-grpc/proto/node.proto cln-grpc/src/convert.rs cln-grpc/src/server.rs cln-rpc/src/model.rs cln-rpc/src/notifications.rs cln-rpc/src/hooks.rs contrib/pyln-testing/pyln/testing/grpc2py.py && touch contrib/pyln-grpc-proto/pyln/grpc/node_pb2.py contrib/pyln-grpc-proto/pyln/grpc/node_pb2_grpc.py contrib/pyln-grpc-proto/pyln/grpc/primitives_pb2.py && PYTHON=python3 ./configure --disable-rust --disable-valgrind && make -j$BUILD_JOBS"
 D=$OPT/seqln-${SEQLN_COMMIT:0:12}
 if [ ! -x "$D/lightningd/lightningd" ]; then
   S=$CACHE/build/seqln
