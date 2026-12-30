@@ -236,6 +236,8 @@ mod tests {
 			collect_after_seconds: 28 * 86_400,
 			checkpoint_exit: true,
 			landing_2_only: false,
+			staker_fee_bps: 0,
+			staker_fee_drip_script: crate::staker_fee::canonical_staker_fee_drip_script(),
 		};
 		let exit_delay = RelativeTime::from_units(10).unwrap();
 		let refund_delay = RelativeTime::from_units(10 + arca_covenant::REFUND_DELAY_MARGIN_UNITS).unwrap();

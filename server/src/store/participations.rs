@@ -978,6 +978,8 @@ impl Store {
 				credited_by_round.insert(r.get(0), r.get::<_, i64>(1).max(0) as u64);
 			}
 		}
+		// Reconcile prior rounds even if staker_fee_bps is now zero.
+		super::staker_fees::flush_staker_fees_for_rounds_in(&t, &transitioned).await?;
 		t.commit().await?;
 		Ok(transitioned.into_iter().map(|rid| (rid, credited_by_round.get(&rid).copied().unwrap_or(0))).collect())
 	}
@@ -1078,6 +1080,7 @@ impl Store {
 				uncredited_by_round.insert(r.get(0), r.get::<_, i64>(1).max(0) as u64);
 			}
 		}
+		super::staker_fees::unflush_staker_fees_for_rounds_in(&t, &transitioned).await?;
 		t.commit().await?;
 		Ok(transitioned.into_iter().map(|rid| (rid, uncredited_by_round.get(&rid).copied().unwrap_or(0))).collect())
 	}
@@ -1193,6 +1196,7 @@ impl Store {
 		if n != 1 {
 			return Ok(None);
 		}
+		super::staker_fees::flush_staker_fees_for_rounds_in(&t, &[round_id]).await?;
 		let back = t.query(
 			"SELECT participation_id, attempt, unlock_hash, preimage, released FROM participation_attempt WHERE round_id = $1
 			 ORDER BY participation_id",
@@ -1647,6 +1651,7 @@ async fn retire_in(t: &tokio_postgres::Transaction<'_>, round_id: i64, keep: &st
 	if n != 1 {
 		return Ok(None);
 	}
+	super::staker_fees::release_staker_fees_for_round_in(t, round_id).await?;
 	t.execute(
 		"UPDATE leaf SET state = 'lost', updated_at = now()
 		 WHERE state IN ('pending', 'live') AND leaf_id IN (SELECT leaf_id FROM batch_leaf WHERE round_id = $1)",

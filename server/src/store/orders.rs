@@ -426,6 +426,19 @@ impl Store {
 	/// order now rests at `rests_at` (the fill's remainder) when the fill was
 	/// partial.
 	pub async fn sign_order_fill(&self, transfer_id: &[u8; 32], signature: &[u8; 64], rests_at: Option<[u8; 32]>) -> Result<(), StoreError> {
+		self.sign_order_fill_with_staker_fee(transfer_id, signature, rests_at, None).await
+	}
+
+	/// Like [`Self::sign_order_fill`], atomically accruing an opt-in
+	/// `(payment_asset, fee_atoms)` staker fee row keyed by `transfer_id` in the
+	/// same database transaction when `staker_fee` is `Some`.
+	pub async fn sign_order_fill_with_staker_fee(
+		&self,
+		transfer_id: &[u8; 32],
+		signature: &[u8; 64],
+		rests_at: Option<[u8; 32]>,
+		staker_fee: Option<([u8; 32], u64)>,
+	) -> Result<(), StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
 		let r = t.query_one("UPDATE order_fill SET signature = $2 WHERE transfer_id = $1 RETURNING order_id",
@@ -434,6 +447,9 @@ impl Store {
 		if let Some(leaf) = rests_at {
 			t.execute("UPDATE resting_order SET current_leaf = $2, updated_at = now() WHERE order_id = $1",
 				&[&order_id, &&leaf[..]]).await?;
+		}
+		if let Some((asset, amount)) = staker_fee {
+			super::staker_fees::accrue_staker_fee_in(&t, transfer_id, &asset, amount).await?;
 		}
 		t.commit().await?;
 		Ok(())

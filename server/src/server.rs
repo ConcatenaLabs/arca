@@ -142,6 +142,27 @@ pub struct Config {
 	/// `landing-2`.
 	#[serde(default)]
 	pub landing_2_only: bool,
+	/// Basis points of completed resting-order (`order-3` / `order-2`) fill
+	/// payment value accrued and flushed in rounds to `staker_fee_drip_script`;
+	/// `0` (default) disables new accruals and claims. Recorded rounds still reconcile.
+	#[serde(default)]
+	pub staker_fee_bps: u16,
+	/// Hex-encoded `scriptPubKey` receiving flushed `StakerFeeDrip` outputs in
+	/// rounds; defaults to the canonical 34-byte Taproot `StakerFeeDrip` script.
+	#[serde(default = "default_staker_fee_drip_script")]
+	pub staker_fee_drip_script: String,
+}
+
+fn default_staker_fee_drip_script() -> String {
+	crate::staker_fee::DEFAULT_STAKER_FEE_DRIP_SCRIPT_HEX.into()
+}
+
+impl Config {
+	/// Validates `(staker_fee_bps, staker_fee_drip_script)`.
+	pub fn staker_fee(&self) -> Result<(u16, elements::Script), StartError> {
+		crate::staker_fee::validate_staker_fee_config(self.staker_fee_bps, &self.staker_fee_drip_script)
+			.map_err(StartError)
+	}
 }
 
 /// How batches are built.
@@ -1658,6 +1679,8 @@ fn restart_only(a: &Config, b: &Config) -> Vec<String> {
 	differ("metrics_listen", a.metrics_listen == b.metrics_listen);
 	differ("lightning", a.lightning == b.lightning);
 	differ("fills", a.fills == b.fills);
+	differ("staker_fee_bps", a.staker_fee_bps == b.staker_fee_bps);
+	differ("staker_fee_drip_script", a.staker_fee_drip_script == b.staker_fee_drip_script);
 	out
 }
 
@@ -1879,6 +1902,7 @@ impl Server {
 	/// boards, the co-signer, the rounds, the watcher, their tasks, and the
 	/// HTTP listener.
 	pub async fn start(config: &Config) -> Result<Server, StartError> {
+		let (staker_fee_bps, staker_fee_drip_script) = config.staker_fee()?;
 		let store = Store::connect_with(&config.database, config.database_pool.settings()).await.map_err(err("the database"))?;
 		retired_enclave_coins(&store).await?;
 		let source: Arc<dyn ChainSource> = Arc::new(NodeSource::new(node_client(config)?));
@@ -1968,6 +1992,8 @@ impl Server {
 		let chain_name = finality.call(|c| c.chain_name()).await.map_err(err("the node"))?;
 		params.no_sweep = config.batches.no_sweep || chain_name.as_deref() == Some(crate::params::MAIN_CHAIN);
 		params.checkpoint_exit = config.checkpoint_exit;
+		params.staker_fee_bps = staker_fee_bps;
+		params.staker_fee_drip_script = staker_fee_drip_script;
 		// On the main chain no landing-1 leaf is ever made: its coins could
 		// share one landing output and leave past a freeze.
 		params.landing_2_only = config.landing_2_only || chain_name.as_deref() == Some(crate::params::MAIN_CHAIN);
@@ -2118,6 +2144,12 @@ impl Server {
 				}
 			},
 			Err(e) => log::warn!("orphaned wallet coin cleanup at start: {}", e),
+		}
+		// Recover pre-insert claims even when staker_fee_bps is now zero.
+		match store.release_unrecorded_staker_fee_claims().await {
+			Ok(0) => {},
+			Ok(n) => log::warn!("released {} unrecorded staker fee accrual claim(s) at start", n),
+			Err(e) => log::warn!("unrecorded staker fee claim cleanup at start: {}", e),
 		}
 		// A forfeit recorded and never given the operator's half is completed
 		// now, and every minute after (the signer may come back later).
@@ -2450,6 +2482,47 @@ mod tests {
 		assert_eq!((c.limits.witness_per_second, c.limits.witness_burst, c.limits.witness_source_per_second, c.limits.witness_source_burst),
 			(d.witness_per_second, d.witness_burst, d.witness_source_per_second, d.witness_source_burst), "the example names the defaults");
 		assert_eq!(c.database_pool, super::DatabasePool::default(), "the example names the pool's defaults");
+		assert_eq!(c.staker_fee_bps, 0, "staker fee drip disabled by default");
+		assert_eq!(c.staker_fee_drip_script, crate::staker_fee::DEFAULT_STAKER_FEE_DRIP_SCRIPT_HEX);
+		let (bps, spk) = c.staker_fee().expect("default staker fee settings validate");
+		assert_eq!(bps, 0);
+		assert_eq!(crate::signer::hex(spk.as_bytes()), crate::staker_fee::DEFAULT_STAKER_FEE_DRIP_SCRIPT_HEX);
+	}
+
+	/// `staker_fee_bps` and `staker_fee_drip_script` default cleanly when
+	/// omitted from TOML and refuse invalid basis points or non-Taproot scripts.
+	#[test]
+	fn staker_fee_config_defaults_and_validates() {
+		let asset = "25b251070e29ca19043cf33ccd7324e2ddab03ecc4ae0b5e77c4fc0e5cf6c95a";
+		let example = include_str!("../arcad.example.toml").replace("<asset id>", asset);
+		let without_fields = example
+			.replace("staker_fee_bps = 0\n", "")
+			.replace(
+				&format!("staker_fee_drip_script = \"{}\"\n", crate::staker_fee::DEFAULT_STAKER_FEE_DRIP_SCRIPT_HEX),
+				"",
+			);
+		let c: Config = toml::from_str(&without_fields).expect("omitted staker fee fields parse with defaults");
+		assert_eq!(c.staker_fee_bps, 0);
+		assert_eq!(c.staker_fee_drip_script, crate::staker_fee::DEFAULT_STAKER_FEE_DRIP_SCRIPT_HEX);
+		assert!(c.staker_fee().is_ok());
+
+		let mut opt_in = c.clone();
+		opt_in.staker_fee_bps = 5;
+		let (bps, spk) = opt_in.staker_fee().expect("5 bps validates");
+		assert_eq!(bps, 5);
+		assert!(spk.is_v1_p2tr());
+
+		let mut bad_bps = c.clone();
+		bad_bps.staker_fee_bps = 10_000;
+		assert!(bad_bps.staker_fee().is_err(), "bps >= 10_000 refused");
+		bad_bps.staker_fee_bps = crate::staker_fee::MAX_STAKER_FEE_BPS + 1;
+		assert!(bad_bps.staker_fee().is_err(), "bps > MAX_STAKER_FEE_BPS refused");
+
+		let mut bad_spk = c.clone();
+		bad_spk.staker_fee_drip_script = String::new();
+		assert!(bad_spk.staker_fee().is_err(), "empty script refused");
+		bad_spk.staker_fee_drip_script = "deadbeef".into();
+		assert!(bad_spk.staker_fee().is_err(), "non-P2TR script refused");
 	}
 
 	/// Mailbox reads keep connections of their own unless the operator sets
