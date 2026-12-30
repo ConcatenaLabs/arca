@@ -392,20 +392,36 @@ fn coin_states(w: &Arca) -> Vec<String> {
 /// round, which could still confirm while the server's spend is not final.
 /// So E holds the coin `forfeited` and cannot pay with it; once that spend
 /// is final the round is gone, the coin is live again, and E pays F with it.
+/// At anchor depth 0 that spend is final once its block is certified, before
+/// E's take is voided: the coin is live again at once, never held.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_coin_given_back_after_its_forfeit_waits_for_the_round_to_be_gone() {
-	// Blocks that bury nothing make nothing new final: a deeper anchor depth
-	// than the default, set here.
+	given_back_after_its_forfeit("GB", Some(0)).await;
+}
+
+/// The same at a deeper anchor depth than the default, where blocks that bury
+/// nothing make nothing new final: the coin is held first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_coin_given_back_after_its_forfeit_is_held_at_a_deeper_anchor_depth() {
+	given_back_after_its_forfeit("GBH", Some(common::running::DEEPER_ANCHOR_DEPTH)).await;
+}
+
+/// The two cases above, pinned to `anchor_depth` (or the test operator's own
+/// when `None`), their wallets and orders named after `tag`.
+async fn given_back_after_its_forfeit(tag: &str, anchor_depth: Option<u32>) {
 	let mut r = Running::start_with(|c, x, _| {
 		c.assets[0] = AssetSection::new(x, 1_000);
 		c.assets[0].offboard_base = Some("1000".into());
-		c.finality.anchor_depth = common::running::DEEPER_ANCHOR_DEPTH;
+		if let Some(depth) = anchor_depth {
+			c.finality.anchor_depth = depth;
+		}
 	}).await;
+	let depth = r.anchor_depth();
 	let x = r.x;
-	let tc = holder(&mut r, "GBC", 601_000).await;
-	let td = holder(&mut r, "GBD", 601_000).await;
-	let te = holder(&mut r, "GBE", 601_000).await;
-	let tf = holder(&mut r, "GBF", 50_000).await;
+	let tc = holder(&mut r, &format!("{}-C", tag), 601_000).await;
+	let td = holder(&mut r, &format!("{}-D", tag), 601_000).await;
+	let te = holder(&mut r, &format!("{}-E", tag), 601_000).await;
+	let tf = holder(&mut r, &format!("{}-F", tag), 50_000).await;
 	let oc = terms_ahead(&r, "maker c", 50_000);
 	let od = terms_ahead(&r, "maker d", 50_000);
 	// E's order: its REFUND opens 390 blocks from now, 30 blocks past the
@@ -418,7 +434,7 @@ async fn a_coin_given_back_after_its_forfeit_waits_for_the_round_to_be_gone() {
 	r.bury().await;
 	r.synced().await;
 	for (w, o, at, n) in [(&tc, &oc, &atc, "c"), (&td, &od, &atd, "d"), (&te, &oe, &ate, "e")] {
-		let k = w.ok(&["take", &served(&format!("gb-{}", n), o, at)]);
+		let k = w.ok(&["take", &served(&format!("{}-{}", tag, n), o, at)]);
 		assert_eq!(k["state"], "pending", "{}", k);
 	}
 	let (built, failed) = r.server.rounds.run_rounds().await.unwrap();
@@ -438,7 +454,8 @@ async fn a_coin_given_back_after_its_forfeit_waits_for_the_round_to_be_gone() {
 	println!("round 1 after the window: {:?}", row.state);
 	assert_eq!(row.state, RoundState::Lost);
 	// E's order's REFUND comes within the margin before E runs again; the
-	// blocks bury nothing on the parent chain, so nothing new is final.
+	// blocks bury nothing on the parent chain, so nothing new is final unless
+	// the anchor depth is 0.
 	let tip = r.rt.client().blockchain_info().unwrap().blocks as u32;
 	for _ in 0..(oe.expiry_locktime - 360).saturating_sub(tip) + 2 {
 		r.produce().await;
@@ -452,22 +469,28 @@ async fn a_coin_given_back_after_its_forfeit_waits_for_the_round_to_be_gone() {
 	let p = se["participations"].as_array().unwrap().iter().find(|p| p["state"] == "void").cloned().expect("E's take void");
 	println!("E's sync after its re-run: {} | coins {:?}", p, coin_states(&te));
 	assert!(p["void_reason"].as_str().unwrap().contains("its maker can refund it"), "{}", p);
-	assert_eq!(p["live_again"], json!([]), "not live while the dropped round can still confirm: {}", p);
-	assert_eq!(p["held_until_gone"][0]["leaf_id"], json!(e_coin), "{}", p);
-	let held = te.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["leaf_id"] == json!(e_coin)).cloned().unwrap();
-	assert_eq!(held["state"], "forfeited", "{}", held);
-	// E cannot pay F with it while the round can still confirm.
 	let req = tf.ok(&["receive"]);
-	let refused = te.run(&["send", req["request"].as_str().unwrap(), "--amount", "500000", "--asset", &x.to_string()]);
-	println!("E pays F 500000 of X while the coin is held: ok {} | {}", refused.0, refused.1);
-	assert!(!refused.0, "a held coin pays nothing");
-	// The server's spend of round 1's coin becomes final: the round is gone.
-	r.bury().await;
-	r.synced().await;
-	let se = te.ok(&["sync"]);
-	println!("E's sync once round 1 is gone: forfeits {} | coins {:?}", se["forfeits"], coin_states(&te));
+	if depth > 0 {
+		assert_eq!(p["live_again"], json!([]), "not live while the dropped round can still confirm: {}", p);
+		assert_eq!(p["held_until_gone"][0]["leaf_id"], json!(e_coin), "{}", p);
+		let held = te.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["leaf_id"] == json!(e_coin)).cloned().unwrap();
+		assert_eq!(held["state"], "forfeited", "{}", held);
+		// E cannot pay F with it while the round can still confirm.
+		let refused = te.run(&["send", req["request"].as_str().unwrap(), "--amount", "500000", "--asset", &x.to_string()]);
+		println!("E pays F 500000 of X while the coin is held: ok {} | {}", refused.0, refused.1);
+		assert!(!refused.0, "a held coin pays nothing");
+		// The server's spend of round 1's coin becomes final: the round is gone.
+		r.bury().await;
+		r.synced().await;
+		let se = te.ok(&["sync"]);
+		println!("E's sync once round 1 is gone: forfeits {} | coins {:?}", se["forfeits"], coin_states(&te));
+	} else {
+		// The server's spend, certified, is final at once: the round is gone.
+		assert_eq!(p["live_again"], json!([e_coin]), "live again, the round gone already: {}", p);
+		assert_eq!(p["held_until_gone"], json!([]), "{}", p);
+	}
 	let live = te.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["leaf_id"] == json!(e_coin)).cloned().unwrap();
-	assert_eq!(live["state"], "live", "live again once the round is gone: {} | {}", live, se["forfeits"]);
+	assert_eq!(live["state"], "live", "live again once the round is gone: {}", live);
 	let sent = te.ok(&["send", req["request"].as_str().unwrap(), "--amount", "500000", "--asset", &x.to_string()]);
 	println!("E pays F 500000 of X: {}", sent);
 	let stored = r.server.store.round_by_txid(&elements::hashes::Hash::to_byte_array(r1.txid())).await.unwrap().unwrap().tx;
