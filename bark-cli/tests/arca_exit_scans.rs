@@ -34,6 +34,16 @@ fn sync(w: &mut Wallet) -> (Value, u64, u64) {
 	})
 }
 
+/// The balance of the open wallet `w`, which reads its on-chain windows, and
+/// the scans of the node's set it made.
+fn balance(w: &mut Wallet) -> (Value, u64) {
+	tokio::task::block_in_place(|| {
+		let (s0, _) = w.node_scans();
+		let v = command::run(w, "balance", &json!({})).expect("balance")["result"].clone();
+		(v, w.node_scans().0 - s0)
+	})
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn exits_under_way_scan_the_set_once_a_view_and_not_across_blocks_that_touch_none() {
 	let mut r = Running::start().await;
@@ -71,6 +81,7 @@ async fn exits_under_way_scan_the_set_once_a_view_and_not_across_blocks_that_tou
 
 	// Blocks that pay none of the paths and spend nothing found on them: no
 	// scan at all, every answer carried.
+	let mut standing = 0;
 	for k in 0..3 {
 		r.produce().await;
 		r.synced().await;
@@ -81,20 +92,30 @@ async fn exits_under_way_scan_the_set_once_a_view_and_not_across_blocks_that_tou
 		assert!(exits >= EXITS, "each exit step ran: {}", v["result"]["exits"]);
 		assert_eq!(scans, 0, "a block that touches none of the scripts scans nothing: {}", scans);
 		assert!(carried > 0, "the answers carried");
+		standing = carried;
 		// The slice's re-check and its early exit steps are named steps.
 		let steps = v["result"]["cost_by_step"].as_object().expect("cost_by_step");
 		assert!(steps.contains_key("recheck") && steps.contains_key("early exits"), "{:?}", steps.keys());
 	}
 
-	// A block that pays one of the scripts: one scan, of that script and
-	// whatever else the wallet watches that the block touched, not one an exit.
+	// A block that pays one of the scripts: that script's answer alone is
+	// not carried. The sync asks nothing of it, so it scans nothing; the
+	// next read of it is one scan, and a read after that in the same view
+	// is none.
 	let s = Script::from(unhex(w.address().unwrap()["script_pubkey"].as_str().unwrap()));
 	r.pay_to(s, x, 50_000);
 	r.produce().await;
 	r.synced().await;
 	let (_, scans, carried) = sync(&mut w);
-	println!("a block paying the wallet: {} scans, {} answers carried", scans, carried);
-	assert!(scans <= 1, "one scan at most, for what the block touched: {}", scans);
+	println!("a block paying the wallet: {} scans, {} answers carried of {}", scans, carried, standing);
+	assert_eq!(carried, standing - 1, "every answer carried but the paid script's");
+	assert_eq!(scans, 0, "the sync reads none of the windows' scripts: {}", scans);
+	let (mine_balance, scans) = balance(&mut w);
+	println!("the balance after it: {} scans", scans);
+	assert_eq!(scans, 1, "the next read of the paid script scans for it, once: {}", scans);
+	let (again, scans) = balance(&mut w);
+	assert_eq!(scans, 0, "the scan's answer stands for the rest of the view: {}", scans);
+	assert_eq!(again["sequentia_onchain"], mine_balance["sequentia_onchain"]);
 
 	// The same answers as a wallet opened afresh, which scans everything.
 	let states = |c: &Value| -> Vec<(String, String)> {
@@ -107,7 +128,7 @@ async fn exits_under_way_scan_the_set_once_a_view_and_not_across_blocks_that_tou
 	let fresh = a.ok(&["coins"]);
 	assert_eq!(states(&mine), states(&fresh), "the carried answers are the chain's");
 	assert_eq!(exiting(&fresh), EXITS);
-	let mine = tokio::task::block_in_place(|| command::run(&mut w, "balance", &json!({}))).unwrap()["result"].clone();
+	let mine = mine_balance;
 	let fresh = a.ok(&["balance"]);
 	println!("balance, open: {}\nbalance, afresh: {}", mine, fresh);
 	// The command line adds the Bitcoin side and rows for people; the
