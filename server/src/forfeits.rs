@@ -97,7 +97,7 @@
 //! final again is restored, and its releases with it.
 
 use std::collections::{BTreeMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use elements::hashes::Hash;
 use elements::secp256k1_zkp::schnorr::Signature;
@@ -269,13 +269,15 @@ pub struct Forfeits {
 	cosigner: Arc<Cosigner>,
 	/// Each participation released, for the watcher's unlock lane.
 	releases: Arc<crate::watcher::Releases>,
+	/// The forfeits last seen waiting for a coin's parent round to be final.
+	waits: FinalityWaits,
 }
 
 impl Forfeits {
 	pub fn new(store: Store, finality: Arc<FinalityService>, params: Arc<Params>, signer: SignerClient, cosigner: Arc<Cosigner>,
 		releases: Arc<crate::watcher::Releases>) -> Arc<Forfeits>
 	{
-		Arc::new(Forfeits { store, finality, params, signer, cosigner, releases })
+		Arc::new(Forfeits { store, finality, params, signer, cosigner, releases, waits: FinalityWaits::default() })
 	}
 
 	async fn now(&self) -> Result<MedianTime, ForfeitError> {
@@ -646,10 +648,59 @@ where
 	Ok(())
 }
 
+/// The forfeits that cannot be rebuilt yet because a round their coin rests
+/// on is not final, by coin and round, so that such a wait is logged when it
+/// begins and when it ends and not at every retry. It decides only what is
+/// logged: whether a forfeit is signed rests on the coin check alone. Each
+/// pass drops the entries of forfeits that are no longer unsigned
+/// ([`FinalityWaits::retain`]), so it never outgrows those.
+#[derive(Default)]
+struct FinalityWaits(Mutex<HashSet<([u8; 32], i64)>>);
+
+impl FinalityWaits {
+	/// The rebuilt forfeit, or `None`, logged as [`Self::line`] says, when it
+	/// could not be rebuilt and so must not be signed.
+	fn rebuilt<T>(&self, leaf: LeafId, round_id: i64, built: Result<T, ForfeitError>) -> Option<T> {
+		if let Some((level, line)) = self.line(leaf, round_id, built.as_ref().err()) {
+			log::log!(level, "{}", line);
+		}
+		built.ok()
+	}
+
+	/// What to log, if anything, for a forfeit rebuilt (`None`) or not
+	/// (`Some`, with why).
+	fn line(&self, leaf: LeafId, round_id: i64, error: Option<&ForfeitError>) -> Option<(log::Level, String)> {
+		let key = (leaf.0, round_id);
+		let mut waits = self.0.lock().unwrap();
+		match error {
+			Some(e @ ForfeitError::Coin(CoinError::RoundNotFinal(_))) => waits.insert(key).then(|| (log::Level::Info,
+				format!("the forfeit of coin {} for round {} waits for the operator's half: {}", leaf, round_id, e))),
+			Some(e) => {
+				waits.remove(&key);
+				Some((log::Level::Error,
+					format!("the forfeit of coin {} for round {} lacks the operator's half and cannot be rebuilt: {}", leaf, round_id, e)))
+			},
+			None => waits.remove(&key).then(|| (log::Level::Info,
+				format!("the forfeit of coin {} for round {} no longer waits: the rounds its coin rests on are final", leaf, round_id))),
+		}
+	}
+
+	/// Forgets every wait whose forfeit is not among `unsigned`.
+	fn retain(&self, unsigned: &[crate::store::ForfeitRow]) {
+		let mut waits = self.0.lock().unwrap();
+		if waits.is_empty() {
+			return;
+		}
+		let live: HashSet<_> = unsigned.iter().map(|r| (r.forfeit.leaf_id, r.round_id)).collect();
+		waits.retain(|k| live.contains(k));
+	}
+}
+
 /// Operations driven by [`fill_unsigned_with`], split out so the readiness
 /// gate, per-round caching, error isolation, and signing loop can be exercised
 /// in unit tests without external daemons.
 trait UnsignedForfeitBackend {
+	fn waits(&self) -> &FinalityWaits;
 	async fn unsigned_forfeits(&self) -> Result<Vec<crate::store::ForfeitRow>, ForfeitError>;
 	async fn round_held(&self, round_id: i64) -> Result<bool, ForfeitError>;
 	async fn round_wakes_fill(&self, round_id: i64) -> Result<bool, ForfeitError>;
@@ -660,6 +711,10 @@ trait UnsignedForfeitBackend {
 }
 
 impl UnsignedForfeitBackend for Forfeits {
+	fn waits(&self) -> &FinalityWaits {
+		&self.waits
+	}
+
 	async fn unsigned_forfeits(&self) -> Result<Vec<crate::store::ForfeitRow>, ForfeitError> {
 		Ok(self.store.unsigned_forfeits().await?)
 	}
@@ -732,12 +787,8 @@ impl UnsignedForfeitBackend for Forfeits {
 			let owner_sig = Signature::from_slice(&f.owner_sig).map_err(|e| ForfeitError::Internal(e.to_string()))?;
 			Ok::<_, ForfeitError>((c, forfeit, owner_sig))
 		}.await;
-		let (c, forfeit, owner_sig) = match built {
-			Ok(b) => b,
-			Err(e) => {
-				log::error!("the forfeit of coin {} for round {} lacks the operator's half and cannot be rebuilt: {}", leaf, row.round_id, e);
-				return Ok(false);
-			},
+		let Some((c, forfeit, owner_sig)) = self.waits.rebuilt(leaf, row.round_id, built) else {
+			return Ok(false);
 		};
 		match self.signer.rebind_forfeit(&c.leaf.owner, &owner_sig, &c.leaf.salt, crate::signer::After::of(&c.leaf), c.asset, c.value,
 			&forfeit.policy, &forfeit.output(), crate::cosign::alone(&c)).await {
@@ -858,7 +909,9 @@ async fn fill_unsigned_with<B: UnsignedForfeitBackend>(backend: &B) -> Result<us
 	let mut filled = 0;
 	let mut readiness: BTreeMap<i64, RoundCache> = BTreeMap::new();
 	let mut pool: Option<HashSet<Txid>> = None;
-	for row in backend.unsigned_forfeits().await? {
+	let rows = backend.unsigned_forfeits().await?;
+	backend.waits().retain(&rows);
+	for row in rows {
 		let leaf = LeafId(row.forfeit.leaf_id);
 		// A held round's forfeits are handed over before the round goes out:
 		// an operator-only held round (`round_wakes_fill`) co-signs once the
@@ -890,8 +943,6 @@ async fn fill_unsigned_with<B: UnsignedForfeitBackend>(backend: &B) -> Result<us
 
 #[cfg(test)]
 mod tests {
-	use std::sync::Mutex;
-
 	use elements::BlockHash;
 
 	use super::*;
@@ -907,6 +958,10 @@ mod tests {
 
 	fn final_at(depth: u64) -> Finality {
 		Finality::Final { height: 10, block: BlockHash::all_zeros(), depth }
+	}
+
+	fn parent_not_final(leaf: LeafId) -> ForfeitError {
+		CoinError::RoundNotFinal(leaf).into()
 	}
 
 	#[derive(Default)]
@@ -934,6 +989,8 @@ mod tests {
 		fail_round_held_for: Mutex<HashSet<i64>>,
 		fail_finality_for: Mutex<HashSet<Txid>>,
 		reorg_on_first_sign: Mutex<Option<(i64, Finality, bool)>>,
+		parent_not_final: Mutex<HashSet<[u8; 32]>>,
+		waits: FinalityWaits,
 	}
 
 	impl MockBackend {
@@ -946,6 +1003,8 @@ mod tests {
 				fail_round_held_for: Mutex::new(HashSet::new()),
 				fail_finality_for: Mutex::new(HashSet::new()),
 				reorg_on_first_sign: Mutex::new(None),
+				parent_not_final: Mutex::new(HashSet::new()),
+				waits: FinalityWaits::default(),
 			}
 		}
 
@@ -997,6 +1056,10 @@ mod tests {
 	}
 
 	impl UnsignedForfeitBackend for MockBackend {
+		fn waits(&self) -> &FinalityWaits {
+			&self.waits
+		}
+
 		async fn unsigned_forfeits(&self) -> Result<Vec<ForfeitRow>, ForfeitError> {
 			Ok(self.rows.lock().unwrap().clone())
 		}
@@ -1033,6 +1096,11 @@ mod tests {
 		}
 
 		async fn sign_forfeit(&self, row: &ForfeitRow) -> Result<bool, ForfeitError> {
+			let leaf = LeafId(row.forfeit.leaf_id);
+			let built = if self.parent_not_final.lock().unwrap().contains(&leaf.0) { Err(parent_not_final(leaf)) } else { Ok(()) };
+			if self.waits.rebuilt(leaf, row.round_id, built).is_none() {
+				return Ok(false);
+			}
 			self.signed.lock().unwrap().push((row.round_id, row.forfeit.leaf_id));
 			self.rows.lock().unwrap().retain(|r| !(r.round_id == row.round_id && r.forfeit.leaf_id == row.forfeit.leaf_id));
 			let trigger = self.reorg_on_first_sign.lock().unwrap().as_ref().is_some_and(|(id, _, _)| *id == row.round_id);
@@ -1307,5 +1375,77 @@ mod tests {
 		}).await.unwrap_err();
 		assert!(matches!(err, ForfeitError::RoundNotFinal(t) if t == txid));
 		assert!(!called);
+	}
+
+	#[test]
+	fn a_wait_for_the_parent_round_is_logged_once_and_again_when_it_ends() {
+		let waits = FinalityWaits::default();
+		let (a, b) = (LeafId([1; 32]), LeafId([2; 32]));
+		let level = |leaf, round_id, e: Option<ForfeitError>| waits.line(leaf, round_id, e.as_ref()).map(|(level, _)| level);
+
+		// A forfeit that never waited is rebuilt without a line.
+		assert_eq!(level(a, 1, None), None);
+
+		// The first refusal is logged at info, the retries not at all.
+		let (first, line) = waits.line(a, 1, Some(&parent_not_final(a))).unwrap();
+		assert_eq!(first, log::Level::Info);
+		assert!(line.contains("not final"), "{}", line);
+		for _ in 0..100 {
+			assert_eq!(level(a, 1, Some(parent_not_final(a))), None);
+		}
+
+		// Another coin, or the same coin's forfeit for another round, is its own wait.
+		assert_eq!(level(b, 1, Some(parent_not_final(b))), Some(log::Level::Info));
+		assert_eq!(level(a, 2, Some(parent_not_final(a))), Some(log::Level::Info));
+
+		// The end of the wait is logged once, and a later wait is logged afresh.
+		assert_eq!(level(a, 1, None), Some(log::Level::Info));
+		assert_eq!(level(a, 1, None), None);
+		assert_eq!(level(a, 1, Some(parent_not_final(a))), Some(log::Level::Info));
+
+		// Any other failure is still an error, every time, and ends the wait.
+		for _ in 0..2 {
+			assert_eq!(level(a, 1, Some(CoinError::Spent(a).into())), Some(log::Level::Error));
+		}
+		assert_eq!(level(a, 1, Some(parent_not_final(a))), Some(log::Level::Info));
+	}
+
+	#[test]
+	fn a_forfeit_whose_parent_round_is_not_final_is_never_rebuilt() {
+		let waits = FinalityWaits::default();
+		let leaf = LeafId([1; 32]);
+		for _ in 0..3 {
+			assert_eq!(waits.rebuilt::<()>(leaf, 1, Err(parent_not_final(leaf))), None);
+		}
+		assert_eq!(waits.rebuilt(leaf, 1, Ok(7)), Some(7));
+	}
+
+	#[tokio::test]
+	async fn forfeit_waits_unsigned_while_its_parent_round_is_not_final_and_signs_once_it_is() {
+		let b = MockBackend::new();
+		b.add_round(60, 0x60, false, false, final_at(2), false);
+		b.add_forfeit(60, 1);
+		b.add_forfeit(60, 2);
+		b.add_forfeit(60, 3);
+		b.parent_not_final.lock().unwrap().extend([[1; 32], [3; 32]]);
+
+		// The healthy forfeit is signed; the waiting ones stay and are retried.
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 1);
+		for _ in 0..5 {
+			assert_eq!(fill_unsigned_with(&b).await.unwrap(), 0);
+			assert_eq!(b.signed(), vec![(60, [2; 32])], "nothing is signed while the parent round is not final");
+			assert_eq!(b.remaining(), 2);
+			assert_eq!(b.waits.0.lock().unwrap().len(), 2);
+		}
+
+		// A forfeit that leaves the unsigned set takes its wait with it.
+		b.rows.lock().unwrap().retain(|r| r.forfeit.leaf_id != [3; 32]);
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 0);
+		assert_eq!(*b.waits.0.lock().unwrap(), HashSet::from([([1; 32], 60)]));
+
+		b.parent_not_final.lock().unwrap().clear();
+		assert_eq!(fill_unsigned_with(&b).await.unwrap(), 1);
+		assert_eq!(b.signed(), vec![(60, [2; 32]), (60, [1; 32])]);
+		assert!(b.waits.0.lock().unwrap().is_empty());
 	}
 }
