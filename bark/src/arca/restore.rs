@@ -2680,7 +2680,8 @@ impl Wallet {
 	/// (another store's; its own are its mailbox's), taken; and every coin it holds
 	/// that another store gave up, on the owner's own signatures, given up
 	/// here too (`given_elsewhere`), so every store of the mnemonic shows the
-	/// same coins. `sync` runs it at most once every ten minutes; the coins
+	/// same coins. `sync` normally runs it every ten minutes, retrying at
+	/// the next sync while the operator has leaves yet to settle. The coins
 	/// held stay as they are while it runs.
 	///
 	/// It reads what changed since the last catch-up, not the wallet's whole
@@ -2780,6 +2781,7 @@ impl Wallet {
 				None => LEAF_PAGE,
 			};
 			let t_page = web_time::Instant::now();
+			let mut pending = 0;
 			let page_prev_since = pass.since.clone();
 			let page_prev_after = pass.after;
 			let page_prev_tried_len = pass.tried_ids.len();
@@ -2838,6 +2840,7 @@ impl Wallet {
 					},
 				};
 				let leaves = v["leaves"].as_array().cloned().unwrap_or_default();
+				pending = v["pending"].as_u64().unwrap_or(0);
 				let asked = v["asked"].as_array().cloned().unwrap_or_default();
 				for h in v["held"].as_array().into_iter().flatten() {
 					served.push(json!({"leaf_id": h["leaf_id"], "state": h["state"]}));
@@ -3070,7 +3073,16 @@ impl Wallet {
 				read.pass = None;
 				read.pass_retry_after = None;
 				self.keep_catch_up_read(&read)?;
-				self.store.set_meta(CAUGHT_UP, &self.now()?.to_consensus_u32().to_string())?;
+				if pending > 0 {
+					// The pass is complete, but even a recent catch-up must
+					// not delay the next read past the last settled leaf.
+					self.store.delete_meta(CAUGHT_UP)?;
+					if read_note.is_none() {
+						read_note = Some(format!("the operator's settled point lags ({} pending), retrying at the next sync", pending));
+					}
+				} else {
+					self.store.set_meta(CAUGHT_UP, &self.now()?.to_consensus_u32().to_string())?;
+				}
 				break;
 			}
 			if budget_ms.is_some_and(|b| started.elapsed().as_millis() as u64 >= b) {
@@ -9371,6 +9383,70 @@ pub(crate) mod tests {
 				"spendable state {} must still block replacement: {}", spendable, err);
 			assert!(w.store.coin(&id_6).unwrap().is_none());
 		}
+	}
+
+	#[test]
+	fn catch_up_retries_pending_leaves_at_the_next_sync() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (id, _, entry, tx) = make_board_coin(genesis, op, asset, [0xda; 32], [0xdb; 32], 144_000);
+		let node = mock_dynamic_node(std::sync::Arc::new(std::sync::Mutex::new(vec![tx])), asset);
+		let mut st = MockOpState::new(
+			json!({
+				"genesis_hash": genesis.to_string(),
+				"operator": op.to_string(),
+				"keepers": {"keys": [], "required": 0},
+				"leaf_data": {"page": 50, "held": 50, "leaf_ids": 50, "epoch": "ep1"},
+			}),
+			vec![],
+			200,
+			json!({"leaves": [entry], "next": "ep1:2.1", "pending": 0}),
+		);
+		st.leaf_data_queue.push_back((200, json!({"leaves": []})));
+		st.leaf_data_queue.push_back((200, json!({"leaves": [], "pending": 0})));
+		st.leaf_data_queue.push_back((200, json!({"leaves": [], "next": "ep1:1.0", "pending": 3})));
+		st.leaf_data_queue.push_back((200, json!({"leaves": [], "pending": 2})));
+		let server = mock_dynamic_operator(std::sync::Arc::new(std::sync::Mutex::new(st)));
+		let mut w = test_wallet(&server, &node, genesis, op);
+		*w.witnessed.borrow_mut() = Some((web_time::Instant::now(), json!({"ok": true})));
+		let initial = CatchUpRead { whole_at: Some(unix_now() - 60), since: Some("ep1:1.0".into()), ..Default::default() };
+		w.keep_catch_up_read(&initial).unwrap();
+
+		for page in ["missing pending", "explicit zero"] {
+			w.store.delete_meta(CAUGHT_UP).unwrap();
+			let out = w.catch_up().unwrap();
+			assert!(out["note"].is_null(), "{page}");
+			assert!(!w.catch_up_due().unwrap(), "{page}");
+		}
+
+		// Even when an earlier condition already populated read_note (e.g. a
+		// non-advancing cursor), pending > 0 must still withhold CAUGHT_UP.
+		w.store.set_meta(CAUGHT_UP, "1800000000").unwrap();
+		let (out, served) = w.catch_up_within(None).unwrap();
+		assert!(served.is_empty());
+		assert!(out["note"].as_str().unwrap().contains("not past the one asked"));
+		assert!(w.store.meta(CAUGHT_UP).unwrap().is_none());
+		assert!(w.catch_up_due().unwrap());
+
+		let (out, served) = w.catch_up_within(None).unwrap();
+		assert!(served.is_empty());
+		assert_eq!(out["pages"], 1);
+		assert!(out["more"].is_null());
+		assert!(out["note"].as_str().unwrap().contains("2 pending"));
+		let read = w.catch_up_read().unwrap();
+		assert_eq!(read.since, initial.since);
+		assert_eq!(read.whole_at, initial.whole_at);
+		assert!(read.pass.is_none());
+		assert!(w.store.meta(CAUGHT_UP).unwrap().is_none());
+		assert!(w.catch_up_due().unwrap());
+
+		let out = w.catch_up().unwrap();
+		assert!(out["note"].is_null());
+		assert_eq!(w.store.coin(&id).unwrap().unwrap().state, "live");
+		assert_eq!(w.catch_up_read().unwrap().since.as_deref(), Some("ep1:2.1"));
+		assert!(!w.catch_up_due().unwrap());
 	}
 
 	/// An interrupted multi-page catch-up (where `leaf_data_since` errors on a

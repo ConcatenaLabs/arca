@@ -2701,7 +2701,7 @@ async fn leaf_data(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInfo<S
 	// bound to this one and not yet claimed: a leaf held, wanted or not yet
 	// released is taken up by a restore from them.
 	let receives = if after == 0 { served_receives(&app, &k).await? } else { vec![] };
-	Ok(Json(api::LeafData { leaves, next, receives, held: vec![], asked: vec![] }))
+	Ok(Json(api::LeafData { leaves, next, pending: None, receives, held: vec![], asked: vec![] }))
 }
 
 /// The most held coins one `leaf_data` read past a settled cursor asks
@@ -2782,10 +2782,13 @@ async fn leaf_data_since(app: &App, req: &api::LeafDataRequest, since: &str) -> 
 	let limit = limit.clamp(1, LEAF_PAGE) as i64;
 	let mut leaves = vec![];
 	let mut next = None;
+	let mut pending = None;
 	match from {
 		Since::Past(x, q) => {
+			let (rows, count) = app.store.served_since(&key, (x, q), limit).await?;
+			pending = Some(count);
 			let mut bytes = 0usize;
-			for (r, (x, q)) in app.store.served_since(&key, (x, q), limit).await? {
+			for (r, (x, q)) in rows {
 				bytes += r.leaf.record.len();
 				if !leaves.is_empty() && bytes > LEAF_PAGE_BYTES {
 					break;
@@ -2856,7 +2859,7 @@ async fn leaf_data_since(app: &App, req: &api::LeafDataRequest, since: &str) -> 
 	}
 	let held = states.into_iter().map(|(id, state, given)| api::HeldLeaf { leaf_id: hex(&id), state: leaf_state(state).into(), given })
 		.collect();
-	Ok(Json(api::LeafData { leaves, next, receives: served_receives(app, &k).await?, held, asked }))
+	Ok(Json(api::LeafData { leaves, next, pending, receives: served_receives(app, &k).await?, held, asked }))
 }
 
 /// The payments into the tree asked under a key bound to `k` and not yet
@@ -3142,6 +3145,17 @@ pub fn router(app: Arc<App>) -> Router {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn leaf_data_serializes_pending_even_when_zero() {
+		let empty = serde_json::json!({"leaves": []});
+		let mut page: api::LeafData = serde_json::from_value(empty.clone()).unwrap();
+		assert_eq!(serde_json::to_value(&page).unwrap(), empty);
+		for count in [0, 3] {
+			page.pending = Some(count);
+			assert_eq!(serde_json::to_value(&page).unwrap(), serde_json::json!({"leaves": [], "pending": count}));
+		}
+	}
 
 	/// A mailbox's messages go out as the store read them, the database
 	/// asked nothing more (`wire_messages` takes no store): a coin with the

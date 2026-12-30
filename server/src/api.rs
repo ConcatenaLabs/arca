@@ -1919,6 +1919,10 @@ pub struct LeafData {
 	/// absent when this page holds nothing.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub next: Option<String>,
+	/// Committed leaves past the settled cursor that have yet to settle.
+	/// Absent on reads from the first leaf and reads with `after`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub pending: Option<u64>,
 	/// On the first page, and on every read past a settled cursor: every
 	/// payment into the tree asked under a key bound to the authenticated
 	/// key and not yet claimed or failed back (`open` or `accepted`), with

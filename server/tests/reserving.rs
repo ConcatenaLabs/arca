@@ -310,12 +310,9 @@ async fn a_wallets_leaves_are_served_to_its_mailbox_key_with_how_each_was_given_
 	// once every transaction older than the one it came to be served at (the
 	// one that made it, bound its owner key, posted it) has ended, anywhere
 	// in the cluster. While one still runs (another test's, here) the read
-	// serves what is settled, and when nothing is, no leaves and no `next`:
-	// the same answer as at the end. So the answer alone does not tell "not
-	// settled yet" from "nothing past the cursor": the end is no leaves AND
-	// nothing kept past the cursor (`leaf_served`), which the test reads
-	// from the database ([`kept_past`]). A read that expects leaves asks
-	// again until they are settled (at most about fifteen seconds).
+	// serves what is settled and counts the rest in `pending`. A read
+	// that expects leaves asks again until they are settled (at most
+	// about fifteen seconds).
 	let settled_wait = |since: &str, limit: u32| -> Value {
 		for _ in 0..150 {
 			let page = settled(since, limit, &[], &[]).ok();
@@ -344,6 +341,7 @@ async fn a_wallets_leaves_are_served_to_its_mailbox_key_with_how_each_was_given_
 		assert_eq!(ids, want, "the leaves kept past {}, in order", since);
 		let end = settled(&c, limit, &[], &[]).ok();
 		assert!(end["leaves"].as_array().unwrap().is_empty() && end["next"].is_null(), "nothing past the last leaf kept: {}", end);
+		assert_eq!(end["pending"], json!(0));
 		read
 	};
 	// The database, read beside the server.
@@ -410,8 +408,8 @@ async fn a_wallets_leaves_are_served_to_its_mailbox_key_with_how_each_was_given_
 	// runs (here A's last, served again as a binding made then would serve
 	// it) is served by the read from the first leaf, which reads the base
 	// tables; past the read's end it is not served while that transaction
-	// runs (when nothing is, the answer is the end's, though a leaf is kept
-	// past it); once the transaction ends it is served past the end, again.
+	// runs, but counts towards `pending`. Once the transaction ends it is
+	// served past the end again.
 	let (hold, conn) = tokio_postgres::connect(&r.db.url, tokio_postgres::NoTls).await.unwrap();
 	tokio::spawn(conn);
 	hold.batch_execute("BEGIN").await.unwrap();
@@ -434,8 +432,10 @@ async fn a_wallets_leaves_are_served_to_its_mailbox_key_with_how_each_was_given_
 	let page = settled(&end, 100, &[], &[]).ok();
 	let leaves = page["leaves"].as_array().unwrap();
 	assert!(leaves.iter().all(|l| l["leaf_id"] != json!(last)), "not served past the end while the transaction runs: {}", page);
-	assert!(!leaves.is_empty() || page["next"].is_null(), "nothing settled: no leaves and no next, as at the end: {}", page);
-	assert!(kept_past(&sql, &a_mailbox, &end).await.contains(&last), "though it is kept past the end");
+	assert!(!leaves.is_empty() || page["next"].is_null(), "nothing settled: no leaves and no next: {}", page);
+	let kept = kept_past(&sql, &a_mailbox, &end).await;
+	assert!(kept.contains(&last), "the leaf is kept past the end");
+	assert_eq!(page["pending"], json!(kept.len() - leaves.len()));
 	hold.batch_execute("COMMIT").await.unwrap();
 	let again = kept_past(&sql, &a_mailbox, &end).await;
 	assert!(again.contains(&last) && again.iter().all(|l| all_ids.contains(l)), "{:?}", again);

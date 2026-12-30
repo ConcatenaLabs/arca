@@ -178,10 +178,17 @@ impl Store {
 	/// it to `key`), then its `seq`: a range of one index, whatever the key's
 	/// history. Only leaves whose transaction is older than every one still
 	/// running, so none can still appear behind a cursor read past. Each with
-	/// its own settled cursor.
-	pub async fn served_since(&self, key: &[u8; 32], since: (u64, i64), limit: i64) -> Result<Vec<(ServedLeaf, (u64, i64))>, StoreError> {
-		let conn = self.conn().await?;
-		let rows = conn.query(
+	/// its own settled cursor. Also counts all committed leaves past the
+	/// cursor that have yet to settle.
+	pub async fn served_since(&self, key: &[u8; 32], since: (u64, i64), limit: i64)
+		-> Result<(Vec<(ServedLeaf, (u64, i64))>, u64), StoreError>
+	{
+		let mut conn = self.conn().await?;
+		// Keep the same snapshot so a leaf settling between the two reads
+		// cannot fall out of both the page and the count.
+		let tx = conn.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+			.read_only(true).start().await?;
+		let rows = tx.query(
 			// The cursor is compared and ordered as a transaction id, never
 			// as its text: "1000000" sorts before "999999".
 			&format!("SELECT {}, s.served_xid::text AS made_text FROM leaf_served s JOIN leaf l ON l.leaf_id = s.leaf_id
@@ -190,12 +197,19 @@ impl Store {
 			 ORDER BY s.served_xid, s.seq LIMIT $4", SERVED_COLUMNS),
 			&[&&key[..], &since.0.to_string(), &since.1, &limit],
 		).await?;
+		let pending: i64 = tx.query_one(
+			"SELECT count(*) FROM leaf_served s
+			 WHERE s.mailbox_key = $1 AND (s.served_xid, s.seq) > ($2::text::xid8, $3)
+			   AND s.served_xid >= pg_snapshot_xmin(pg_current_snapshot())",
+			&[&&key[..], &since.0.to_string(), &since.1],
+		).await?.get(0);
+		tx.commit().await?;
 		let mut made = Vec::with_capacity(rows.len());
 		for r in &rows {
 			let x: String = r.get(11);
 			made.push((x.parse::<u64>().map_err(|_| StoreError::Corrupt(format!("transaction id {}", x)))?, r.get::<_, i64>(10)));
 		}
-		Ok(served_rows(&**conn, &rows).await?.into_iter().zip(made).collect())
+		Ok((served_rows(&**conn, &rows).await?.into_iter().zip(made).collect(), pending as u64))
 	}
 
 	/// Where a read of every leaf served to a key from the first
