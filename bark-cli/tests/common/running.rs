@@ -10,7 +10,7 @@ use elements::secp256k1_zkp::{Keypair, Secp256k1, SecretKey};
 use elements::{AssetId, Transaction, Txid};
 
 use sequentia_ext::regtest::Regtest;
-use sequentia_ext::{explicit_txout, AssetAmount, BlockHeaderExt};
+use sequentia_ext::{explicit_txout, AssetAmount};
 use server::server::{AssetSection, Config, FinalitySection, LimitsSection, NodeConfig, Server, WatcherSection};
 use server::store::RoundState;
 
@@ -275,18 +275,24 @@ impl Running {
 		tokio::task::block_in_place(|| node::bury(&self.rt));
 	}
 
-	/// Waits until the server has followed the chain to the node's tip.
+	/// Waits until the server has followed the chain to the node's tip. On a loaded machine a
+	/// server catching up after a restart takes longer than a minute, so the wait gives up only
+	/// after a minute in which the server's tip did not move, or after ten minutes in all.
 	pub async fn synced(&self) {
-		let mut progress = node::ChainProgress::new();
+		let tip = self.rt.client().best_block_hash().unwrap();
+		let mut progress = node::ProgressWait::new(Duration::from_secs(60), Duration::from_secs(600));
 		loop {
-			let tip = self.rt.client().best_block_hash().unwrap();
 			let at = self.server.store.tip_block().await.unwrap();
 			if at.as_ref().map(|b| b.hash) == Some(tip.to_byte_array()) {
 				return;
 			}
-			let header = self.rt.client().block_header(&tip).unwrap();
-			progress.check(header.height, header.bitcoin_anchor().height as u64, at.map(|b| b.height),
-				format_args!("the server did not reach the tip {tip}"));
+			progress.check(
+				at.as_ref().map(|b| b.height),
+				format_args!(
+					"the server did not reach tip {tip} (server_hash={:?})",
+					at.as_ref().map(|b| elements::BlockHash::from_byte_array(b.hash)),
+				),
+			);
 			tokio::time::sleep(Duration::from_millis(100)).await;
 		}
 	}

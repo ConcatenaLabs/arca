@@ -153,33 +153,33 @@ pub fn list_fee_asset(rt: &Regtest, asset: AssetId, rate: u64) {
 	let _: Value = rt.client().call("setfeeexchangerates", &[Value::Object(rates)]).unwrap();
 }
 
-/// Track each height's high-water mark so reorgs cannot keep a stalled wait alive.
-pub(super) struct ChainProgress {
+/// Track a single monotonic high-water mark so unrelated heights or reorgs
+/// cannot keep a stalled wait alive.
+pub(super) struct ProgressWait {
 	start: Instant,
 	moved: Instant,
-	tip: u32,
-	anchor: u64,
-	server: Option<u64>,
+	best: Option<u64>,
+	stall: Duration,
+	max: Duration,
 }
 
-impl ChainProgress {
-	pub(super) fn new() -> Self {
+impl ProgressWait {
+	pub(super) fn new(stall: Duration, max: Duration) -> Self {
 		let start = Instant::now();
-		Self { start, moved: start, tip: 0, anchor: 0, server: None }
+		Self { start, moved: start, best: None, stall, max }
 	}
 
-	pub(super) fn check(&mut self, tip: u32, anchor: u64, server: Option<u64>, what: std::fmt::Arguments<'_>) {
+	pub(super) fn check(&mut self, metric: Option<u64>, what: std::fmt::Arguments<'_>) {
 		let now = Instant::now();
-		if tip > self.tip || anchor > self.anchor || server > self.server {
-			self.tip = self.tip.max(tip);
-			self.anchor = self.anchor.max(anchor);
-			self.server = self.server.max(server);
+		if metric > self.best {
+			self.best = metric;
 			self.moved = now;
 		}
 		let elapsed = now - self.start;
 		let stalled = now - self.moved;
-		assert!(stalled < Duration::from_secs(60) && elapsed < Duration::from_secs(300),
-			"{what}: tip={tip}, anchor={anchor}, server={server:?}, elapsed={elapsed:?}, stalled={stalled:?}");
+		assert!(stalled < self.stall && elapsed < self.max,
+			"{what}: best={:?}, current={metric:?}, elapsed={elapsed:?}, stalled={stalled:?}",
+			self.best);
 	}
 }
 
@@ -187,7 +187,7 @@ impl ChainProgress {
 pub fn bury(rt: &Regtest) {
 	rt.mine_parent(2).unwrap();
 	let target = rt.parent.client().block_count().unwrap();
-	let mut progress = ChainProgress::new();
+	let mut progress = ProgressWait::new(Duration::from_secs(60), Duration::from_secs(300));
 	loop {
 		rt.produce_block().unwrap();
 		let tip = rt.client().best_block_hash().unwrap();
@@ -196,8 +196,10 @@ pub fn bury(rt: &Regtest) {
 		if anchor >= target {
 			return;
 		}
-		progress.check(header.height, anchor, None,
-			format_args!("the tip did not anchor to parent height {target}"));
+		progress.check(
+			Some(anchor),
+			format_args!("the tip did not anchor to parent height {target} (tip={})", header.height),
+		);
 		std::thread::sleep(Duration::from_millis(500));
 	}
 }
