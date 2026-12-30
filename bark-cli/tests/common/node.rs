@@ -3,12 +3,13 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use elements::{AssetId, LockTime, OutPoint, Script, Transaction, TxIn, TxOut};
 use serde_json::{json, Value};
 
 use sequentia_ext::regtest::Regtest;
-use sequentia_ext::{explicit_txout, fee_txout, AssetAmount, TxOutExt};
+use sequentia_ext::{explicit_txout, fee_txout, AssetAmount, BlockHeaderExt, TxOutExt};
 
 /// A fresh chain under its own directory.
 pub fn start() -> Regtest {
@@ -152,10 +153,53 @@ pub fn list_fee_asset(rt: &Regtest, asset: AssetId, rate: u64) {
 	let _: Value = rt.client().call("setfeeexchangerates", &[Value::Object(rates)]).unwrap();
 }
 
+/// Track each height's high-water mark so reorgs cannot keep a stalled wait alive.
+pub(super) struct ChainProgress {
+	start: Instant,
+	moved: Instant,
+	tip: u32,
+	anchor: u64,
+	server: Option<u64>,
+}
+
+impl ChainProgress {
+	pub(super) fn new() -> Self {
+		let start = Instant::now();
+		Self { start, moved: start, tip: 0, anchor: 0, server: None }
+	}
+
+	pub(super) fn check(&mut self, tip: u32, anchor: u64, server: Option<u64>, what: std::fmt::Arguments<'_>) {
+		let now = Instant::now();
+		if tip > self.tip || anchor > self.anchor || server > self.server {
+			self.tip = self.tip.max(tip);
+			self.anchor = self.anchor.max(anchor);
+			self.server = self.server.max(server);
+			self.moved = now;
+		}
+		let elapsed = now - self.start;
+		let stalled = now - self.moved;
+		assert!(stalled < Duration::from_secs(60) && elapsed < Duration::from_secs(300),
+			"{what}: tip={tip}, anchor={anchor}, server={server:?}, elapsed={elapsed:?}, stalled={stalled:?}");
+	}
+}
+
 /// Buries everything in the chain two Bitcoin blocks deep.
 pub fn bury(rt: &Regtest) {
 	rt.mine_parent(2).unwrap();
-	rt.anchor_to_parent_tip().unwrap();
+	let target = rt.parent.client().block_count().unwrap();
+	let mut progress = ChainProgress::new();
+	loop {
+		rt.produce_block().unwrap();
+		let tip = rt.client().best_block_hash().unwrap();
+		let header = rt.client().block_header(&tip).unwrap();
+		let anchor = header.bitcoin_anchor().height as u64;
+		if anchor >= target {
+			return;
+		}
+		progress.check(header.height, anchor, None,
+			format_args!("the tip did not anchor to parent height {target}"));
+		std::thread::sleep(Duration::from_millis(500));
+	}
 }
 
 pub fn median_time(rt: &Regtest) -> u32 {
