@@ -379,7 +379,9 @@ async fn a_frozen_holder_lands_its_coin_in_its_own_key() {
 	// The coin B paid A rests on the transfer A's exit put on the chain, so
 	// the wallet takes it on-chain as well, as any coin whose lineage is on
 	// the chain; A's new board, landing at the same key, moves in the tree.
-	assert_eq!(a.ok(&["record", &from_b])["state"], "exiting");
+	// The wallet may already have finished that exit by the time we read the record.
+	let record = a.ok(&["record", &from_b]);
+	assert!(matches!(record["state"].as_str(), Some("exiting" | "exited")), "{}", record);
 	r.produce().await;
 	r.bury().await;
 	r.synced().await;
