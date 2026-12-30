@@ -37,7 +37,24 @@ peer() { $CLN/lightning-cli --lightning-dir=$H/peer --network=regtest "$@"; }
 admin() { $CAPTAIND rpc --addr "http://127.0.0.1:$ADMIN_PORT" "$@"; }
 rec() { echo "$1 $2" >> $H/pids; }
 wait_for() { local t=$1; shift; local i; for i in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; echo "timed out: $*" >&2; return 1; }
-mine() { btc generatetoaddress "$1" "$(cat $H/miner.addr)" >/dev/null; }
+generate() { btc generatetoaddress "$1" "$(cat $H/miner.addr)" >/dev/null; }
+mine() { generate "$1" && wait_captaind_tip; }
+
+# captaind's own record of the blocks it has processed: no RPC of it reports its height.
+captaind_blocks() { $PGBIN/psql -XqtA -h 127.0.0.1 -p $PG_PORT -U postgres -d bark_captaind -c "SELECT $1 FROM captaind_block ${2:-}"; }
+captaind_has() { [ "$(captaind_blocks 1 "WHERE hash = '$1'")" = 1 ]; }
+# Waits until captaind has processed bitcoind's tip: until then it refuses a board whose
+# lifetime the wallet counts from that tip. By hash, as a reorg leaves old blocks at the same
+# heights. With captaind not started yet, or stopped, there is nothing to wait for.
+wait_captaind_tip() {
+  local pid tip
+  pid=$(awk '$1=="captaind"{p=$2} END{print p}' $H/pids)
+  { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } || return 0
+  tip=$(btc getbestblockhash) || return 1
+  wait_for 120 captaind_has "$tip" && return 0
+  echo "captaind has not reached bitcoind's tip $tip (height $(btc getblockcount)): it is at height $(captaind_blocks 'max(height)' || echo unknown); see $H/log/captaind.log" >&2
+  return 1
+}
 
 up() {
   mkdir -p $H/btc $H/gw $H/peer $H/captaind $H/log
@@ -160,7 +177,7 @@ limits() {
 }
 
 miner_start() {   # a block every $1 seconds, while it runs
-  ( while true; do mine 1 || true; sleep "$1"; done ) > /dev/null 2>&1 &
+  ( while true; do generate 1 || true; sleep "$1"; done ) > /dev/null 2>&1 &
   echo $! > $H/miner.pid
   echo "miner $(cat $H/miner.pid)"
 }
