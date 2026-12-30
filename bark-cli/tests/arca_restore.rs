@@ -1054,12 +1054,15 @@ async fn catch_up_due(r: &Running) {
 /// a nonce the other store drew, such as its change, taken at once) and by
 /// its catch-up together.
 fn followed(s: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
-	let ids = |v: &Value| -> Vec<String> { v.as_array().into_iter().flatten().filter_map(|g| g["leaf_id"].as_str().map(String::from)).collect() };
-	let (mut gone, mut taken) = (BTreeSet::new(), BTreeSet::new());
-	for part in [&s["mailbox"]["from_other_stores"], &s["caught_up"]] {
-		gone.extend(ids(&part["given_elsewhere"]));
-		taken.extend(ids(&part["restored"]));
-	}
+	let ids = |v: &Value| -> BTreeSet<String> { v.as_array().into_iter().flatten().filter_map(|g| g["leaf_id"].as_str().map(String::from)).collect() };
+	let mailbox = &s["mailbox"]["from_other_stores"];
+	let catch_up = &s["caught_up"];
+	let mut gone = ids(&mailbox["given_elsewhere"]);
+	gone.extend(ids(&catch_up["given_elsewhere"]));
+	let mut taken = ids(&mailbox["restored"]);
+	let restored = ids(&catch_up["restored"]);
+	assert!(taken.is_disjoint(&restored), "mailbox and catch-up both took {:?}", taken.intersection(&restored).collect::<Vec<_>>());
+	taken.extend(restored);
 	(gone, taken)
 }
 
@@ -1137,7 +1140,8 @@ async fn two_stores_of_one_mnemonic_spending_in_turn_show_the_same_coins() {
 	// re-check at the start of the sync finds the board spent and catches up at once, or the sync's
 	// own mailbox read or catch-up does.
 	let early = s["recheck"]["changes"].as_array().is_some_and(|c| c.iter().any(|x| x["caught_up"] == true));
-	assert!(early || !followed(&s).0.is_empty(),
+	let (gone, _) = followed(&s);
+	assert!(early || !gone.is_empty(),
 		"A gives up the coin A2 offboarded: {} {}", s["recheck"], s["caught_up"]);
 	a2.ok(&["sync"]);
 	assert_eq!(live(&a), live(&a2), "the same coins after A2's offboard");
