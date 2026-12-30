@@ -1205,7 +1205,13 @@ impl Orders {
 		}
 		let sig_list: Vec<([u8; 64], [u8; 64])> = sigs.iter().map(|(a, b)| (cosign::sig_bytes(a), cosign::sig_bytes(b))).collect();
 		self.store.complete_transfer(&transfer, &sig_list, &records, head).await?;
-		self.store.sign_order_fill(&transfer, &cosign::sig_bytes(&fill_sig), plan.rest.as_ref().map(|_| new_ids[1].0)).await?;
+		let staker_fee = crate::staker_fee::accrual_for_order_fill(
+			&self.params.assets,
+			t.asset_b,
+			price,
+			self.params.staker_fee_bps,
+		);
+		self.store.sign_order_fill_with_staker_fee(&transfer, &cosign::sig_bytes(&fill_sig), plan.rest.as_ref().map(|_| new_ids[1].0), staker_fee).await?;
 		log::info!("co-signed fill {} of order {}: {} of {} for {} of {}{}", hex(&transfer), req.order, req.filled, t.asset_a, price,
 			t.asset_b, if plan.rest.is_some() { format!(", {} resting at {}", plan.remainder, new_ids[1]) } else { String::new() });
 		let row = self.store.order_fill_by_transfer(&transfer).await?.ok_or_else(|| internal("a fill just signed is gone"))?;

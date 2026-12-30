@@ -198,6 +198,8 @@ impl Running {
 			// proof runs at the settings it meets there too.
 			checkpoint_exit: test_checkpoint_exit(),
 			landing_2_only: false,
+			staker_fee_bps: 0,
+			staker_fee_drip_script: server::staker_fee::DEFAULT_STAKER_FEE_DRIP_SCRIPT_HEX.into(),
 		};
 		tune(&mut config, x, y);
 		let server = Server::start(&config).await.unwrap();

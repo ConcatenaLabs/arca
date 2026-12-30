@@ -30,7 +30,14 @@
 //! `schema/V50__swap_lock.sql`, `schema/V51__resting_order_refresh.sql`,
 //! `schema/V52__early_lightning_preimage.sql`, `schema/V53__pass_reads.sql`,
 //! `schema/V54__lightning_send_retry.sql`, `schema/V55__round_held.sql`,
-//! `schema/V56__plan_quote_terms.sql`),
+//! `schema/V56__plan_quote_terms.sql`, `schema/V57__supervised_htlc.sql`,
+//! `schema/V58__active_state_and_mempool_indexes.sql`,
+//! `schema/V59__wallet_coin_asset_value_index.sql`,
+//! `schema/V60__board_not_credited_index.sql`,
+//! `schema/V61__block_certified_height_index.sql`,
+//! `schema/V62__leaf_live_index.sql`,
+//! `schema/V63__lightning_receive_indexes.sql`,
+//! `schema/V64__staker_fee_accrual.sql`),
 //! built from
 //! nothing by [`Store::connect`] and
 //! applied in order, each once, under a lock. Every
@@ -77,6 +84,7 @@ mod plans;
 mod pool;
 mod reserving;
 mod rounds;
+mod staker_fees;
 mod supervision;
 mod transfers;
 mod wallet;
@@ -113,6 +121,7 @@ pub use rounds::{
 	RoundRow, RoundState, StoredReserve,
 };
 pub(crate) use rounds::{batch_leaves_under_on, batches_on, rounds_on};
+pub use staker_fees::{StakerFeeAccrualRow, StakerFeeAccrualState};
 pub use supervision::HoldRow;
 pub use transfers::{NewReassignment, NewTransferInput, NewTransferOutput, RecordHeadRow, StoredInput, TransferRow};
 pub use wallet::{BalanceCoin, WalletCoin, WalletRefusal, WalletSteadySnapshot};
@@ -185,6 +194,7 @@ const MIGRATIONS: &[(i32, &str)] = &[
 	(61, include_str!("../../schema/V61__block_certified_height_index.sql")),
 	(62, include_str!("../../schema/V62__leaf_live_index.sql")),
 	(63, include_str!("../../schema/V63__lightning_receive_indexes.sql")),
+	(64, include_str!("../../schema/V64__staker_fee_accrual.sql")),
 ];
 
 /// A rebindable message the server asks the signer to sign, recorded before

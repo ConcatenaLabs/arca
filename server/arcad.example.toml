@@ -56,6 +56,13 @@ round_interval_seconds = 60
 # a restart.
 checkpoint_exit = false
 
+# Opt-in staker fee drip accrual (in basis points of completed resting-order
+# fill payment value, 0 to 1000; 0 disables accrual and round outputs) and the
+# Taproot scriptPubKey receiving flushed outputs in rounds. Changed only by a
+# restart. Recorded rounds still reconcile after the rate returns to zero.
+staker_fee_bps = 0
+staker_fee_drip_script = "5120583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c"
+
 # The exit delay bounds, in 512-second units: [min, max]. The default is the
 # specification's 36 to 48 hours, [254, 338]. Changed only by a restart; they
 # bound the leaves made from then on, and what was taken before is finished

@@ -141,6 +141,8 @@ impl Running {
 			// The operator makes both landing leaves; a test of the switch
 			// turns landing-1 off.
 			landing_2_only: false,
+			staker_fee_bps: 0,
+			staker_fee_drip_script: server::staker_fee::DEFAULT_STAKER_FEE_DRIP_SCRIPT_HEX.into(),
 		};
 		// `ARCA_TEST_NO_SWEEP=1` runs a suite with batches without a sweep,
 		// every round held for its forfeits ([`super::rounds::round_final`]

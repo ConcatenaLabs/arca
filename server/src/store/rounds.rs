@@ -369,6 +369,16 @@ impl Store {
 	/// in it. A participation no longer pending at its attempt refuses the
 	/// whole round. Returns the round's id.
 	pub async fn insert_round(&self, r: &NewRound) -> Result<i64, StoreError> {
+		self.insert_round_with_staker_fees(r, None).await
+	}
+
+	/// Like [`Self::insert_round`], atomically binding any staker fee accruals
+	/// claimed under `staker_fee_claim` to `r.txid` in the same transaction.
+	pub async fn insert_round_with_staker_fees(
+		&self,
+		r: &NewRound,
+		staker_fee_claim: Option<(&[u8; 32], &[([u8; 32], u64)])>,
+	) -> Result<i64, StoreError> {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
 		super::coins::claim_keys(&t, r.batches.iter().flat_map(|b| b.leaves.iter().map(|l| l.coin.owner_key.to_vec())).collect()).await?;
@@ -457,6 +467,14 @@ impl Store {
 				&[&round_id, &&m.asset[..], &&m.coin.0[..], &(m.coin.1 as i32), &i64_of(m.minted)?, &(m.elapsed as i32), &(m.age as i32),
 					&i64_of(m.amount)?, &i64_of(m.next_minted)?, &(m.next_elapsed as i32)],
 			).await?;
+		}
+		if let Some((claim_id, outputs)) = staker_fee_claim {
+			let bound = super::staker_fees::bind_staker_fees_to_round_in(&t, claim_id, &r.txid).await?;
+			let mut expected = outputs.to_vec();
+			expected.sort_unstable_by_key(|(asset, _)| *asset);
+			if bound.is_empty() || bound != expected {
+				return Err(StoreError::Corrupt("staker fee claim does not match round outputs".into()));
+			}
 		}
 		t.commit().await?;
 		Ok(round_id)
@@ -980,23 +998,45 @@ impl Store {
 	/// Moves the round `round_id` from `from` to `to`; returns whether it was
 	/// in `from`. A round leaving final forgets when it was found final.
 	pub async fn set_round_state(&self, round_id: i64, from: RoundState, to: RoundState) -> Result<bool, StoreError> {
-		let conn = self.conn().await?;
-		let n = conn.execute(
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let n = t.execute(
 			"UPDATE round SET state = $3, final_mtp = CASE WHEN $3 = 'final' THEN final_mtp END, updated_at = now()
 			 WHERE round_id = $1 AND state = $2",
 			&[&round_id, &from.as_str(), &to.as_str()],
 		).await?;
+		if n == 1 {
+			// Historical claims follow their round even when new accrual is disabled.
+			match (from, to) {
+				(_, RoundState::Final) => {
+					super::staker_fees::flush_staker_fees_for_rounds_in(&t, &[round_id]).await?;
+				},
+				(_, RoundState::Lost) => {
+					super::staker_fees::release_staker_fees_for_round_in(&t, round_id).await?;
+				},
+				(RoundState::Final, _) => {
+					super::staker_fees::unflush_staker_fees_for_rounds_in(&t, &[round_id]).await?;
+				},
+				_ => {},
+			}
+		}
+		t.commit().await?;
 		Ok(n == 1)
 	}
 
 	/// Moves the round `round_id` from broadcast to final, found so at the
 	/// tip's median time `mtp`; returns whether it was broadcast.
 	pub async fn mark_round_final(&self, round_id: i64, mtp: u32) -> Result<bool, StoreError> {
-		let conn = self.conn().await?;
-		let n = conn.execute(
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		let n = t.execute(
 			"UPDATE round SET state = 'final', final_mtp = $2, updated_at = now() WHERE round_id = $1 AND state = 'broadcast'",
 			&[&round_id, &(mtp as i64)],
 		).await?;
+		if n == 1 {
+			super::staker_fees::flush_staker_fees_for_rounds_in(&t, &[round_id]).await?;
+		}
+		t.commit().await?;
 		Ok(n == 1)
 	}
 

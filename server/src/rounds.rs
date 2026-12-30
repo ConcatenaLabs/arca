@@ -4219,39 +4219,121 @@ impl Rounds {
 		// batch with one is followed by its token's atom.
 		let no_sweep = self.config.no_sweep;
 		let stride: u32 = if no_sweep { 1 } else { 2 };
-		let (built, trees) = self.wallet.build_round(if no_sweep { 0 } else { groups.len() }, fee_asset, connector, &forced, &foreign, minted, |tokens| {
-			let mut outputs: Vec<ExplicitOutput> = successor.iter().cloned().collect();
-			outputs.extend(fill_outputs.iter().cloned());
-			let mut trees = vec![];
-			for (bi, (asset, leaves)) in groups.iter().enumerate() {
-				let token = tokens.get(bi).copied();
-				let schedule = self.schedule_for(token, &expiries)?;
-				let specs: Vec<LeafSpec> = leaves.iter().map(|l| l.spec.clone()).collect();
-				// An issuer-operated asset's batch is burn-only.
-				let params = TreeParams {
-					asset: *asset, chain, schedule, burn: Some(*asset) == minted, delegated_reclaim, radix, reserve: reserves[asset],
-					min_leaf: Self::tree_min_leaf(&p, asset, &specs),
-				};
-				let tree = Batch::build(kinds[bi], params.clone(), &specs).map_err(|e| format!("the batch of asset {}: {}", asset, e))?;
-				outputs.push(tree.batch_output());
-				match (tree.clock0_script_pubkey(), token) {
-					(Some(clock0), Some(token)) => outputs.push(ExplicitOutput::new(token, 1, clock0)),
-					(None, None) => {},
-					_ => return Err(format!("the batch of asset {} and its token do not agree", asset)),
+		let mut staker_fee_claim_id: Option<[u8; 32]> = None;
+		let mut claimed_staker_fees: Vec<(AssetId, u64)> = Vec::new();
+		if p.staker_fee_bps > 0 {
+			let mut excluded_assets: Vec<[u8; 32]> = p.assets.all().into_iter()
+				.filter(|(_, ap)| ap.issuer.is_some())
+				.map(|(a, _)| a.into_inner().to_byte_array())
+				.collect();
+			if let Some(m) = minted {
+				let raw = m.into_inner().to_byte_array();
+				if !excluded_assets.contains(&raw) {
+					excluded_assets.push(raw);
 				}
-				trees.push((tree, params));
 			}
-			for o in &offboards {
-				outputs.push(o.policy.output(o.margin));
+			const PAGE_SIZE: usize = 64;
+			let mut page = self.store.pending_staker_fee_assets(&excluded_assets, PAGE_SIZE).await?;
+			if !page.is_empty() {
+				let mut round_need = if fills.is_empty() {
+					self.pays(&rows, now).await?
+				} else {
+					self.fill_pays(&rows, now).await?
+				};
+				let conn_entry = round_need.entry(connector.asset).or_default();
+				*conn_entry = conn_entry.saturating_add(connector.amount);
+				let mut budgets = Vec::new();
+				loop {
+					let ids: Vec<_> = page.iter().map(|(a, _)| AssetId::from_byte_array(*a)).collect();
+					let balances = self.wallet.balance_of(&ids).await?;
+					crate::staker_fee::add_fundable_assets(&mut budgets, &page, &balances, &round_need);
+					if budgets.len() == crate::staker_fee::MAX_STAKER_FEE_ASSETS_PER_ROUND || page.len() < PAGE_SIZE {
+						break;
+					}
+					excluded_assets.extend(page.into_iter().map(|(asset, _)| asset));
+					page = self.store.pending_staker_fee_assets(&excluded_assets, PAGE_SIZE).await?;
+				}
+				if !budgets.is_empty() {
+					let mut cid = [0u8; 32];
+					rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut cid);
+					let raw_claimed = self.store
+						.claim_staker_fees(&cid, &budgets, crate::staker_fee::MAX_STAKER_FEE_ROWS_PER_ASSET)
+						.await?;
+					if !raw_claimed.is_empty() {
+						claimed_staker_fees = raw_claimed.into_iter()
+							.map(|(a, v)| (AssetId::from_byte_array(a), v))
+							.collect();
+						staker_fee_claim_id = Some(cid);
+					}
+				}
 			}
-			Ok((outputs, trees))
-		}).await?;
+		}
+		let drip_spk = &p.staker_fee_drip_script;
+		let (built, trees) = loop {
+			let drip = crate::staker_fee::drip_outputs(&claimed_staker_fees, drip_spk);
+			let res = self.wallet.build_round(if no_sweep { 0 } else { groups.len() }, fee_asset, connector, &forced, &foreign, minted, |tokens| {
+				let mut outputs: Vec<ExplicitOutput> = successor.iter().cloned().collect();
+				outputs.extend(fill_outputs.iter().cloned());
+				let mut trees = vec![];
+				for (bi, (asset, leaves)) in groups.iter().enumerate() {
+					let token = tokens.get(bi).copied();
+					let schedule = self.schedule_for(token, &expiries)?;
+					let specs: Vec<LeafSpec> = leaves.iter().map(|l| l.spec.clone()).collect();
+					// An issuer-operated asset's batch is burn-only.
+					let params = TreeParams {
+						asset: *asset, chain, schedule, burn: Some(*asset) == minted, delegated_reclaim, radix, reserve: reserves[asset],
+						min_leaf: Self::tree_min_leaf(&p, asset, &specs),
+					};
+					let tree = Batch::build(kinds[bi], params.clone(), &specs).map_err(|e| format!("the batch of asset {}: {}", asset, e))?;
+					outputs.push(tree.batch_output());
+					match (tree.clock0_script_pubkey(), token) {
+						(Some(clock0), Some(token)) => outputs.push(ExplicitOutput::new(token, 1, clock0)),
+						(None, None) => {},
+						_ => return Err(format!("the batch of asset {} and its token do not agree", asset)),
+					}
+					trees.push((tree, params));
+				}
+				for o in &offboards {
+					outputs.push(o.policy.output(o.margin));
+				}
+				outputs.extend(drip);
+				Ok((outputs, trees))
+			}).await;
+			match res {
+				Ok(ok) => break ok,
+				Err(WalletError::Insufficient { asset: short, .. })
+					if claimed_staker_fees.iter().any(|(a, _)| *a == short) =>
+				{
+					let cid = staker_fee_claim_id.as_ref().expect("drip outputs have a claim");
+					self.store.defer_staker_fee_asset(cid, &short.into_inner().to_byte_array()).await?;
+					claimed_staker_fees.retain(|(a, _)| *a != short);
+					if claimed_staker_fees.is_empty() {
+						staker_fee_claim_id = None;
+					}
+					log::info!("round deferred staker fee flush for asset {} until wallet liquidity finalizes", short);
+				},
+				Err(e) => {
+					if let Some(cid) = &staker_fee_claim_id {
+						if let Err(re) = self.store.release_staker_fees_claim(cid).await {
+							log::error!("releasing staker fee claim after round build failure: {}", re);
+						}
+					}
+					return Err(e.into());
+				},
+			}
+		};
 		let mut tx = built.tx.clone();
 		let txid = tx.txid();
 		let c = built.connector_vout.expect("a round has a connector");
+		let claim_to_release = staker_fee_claim_id;
 		let release = |e: RoundError| async move {
 			if let Err(w) = self.wallet.release(&txid).await {
 				log::error!("round {}: its coins could not be freed: {}", txid, w);
+			}
+			if let Some(cid) = &claim_to_release {
+				if let Err(s) = self.store.release_staker_fees_claim(cid).await {
+					log::error!("round {}: its staker fee accruals could not be released: {}", txid, s);
+				}
 			}
 			Err::<Option<Built>, RoundError>(e)
 		};
@@ -4459,6 +4541,11 @@ impl Rounds {
 				vout, participation_id: row.id, output_idx: o.output, attempt: row.attempt, value: tx.output[vout as usize].value.explicit().unwrap_or(0),
 			});
 		}
+		let first_drip = (base + stride * trees.len() as u32) as usize + offboards.len();
+		let verified_drips = match crate::staker_fee::verified_drips(&tx.output, first_drip, &claimed_staker_fees, drip_spk) {
+			Ok(paid) => paid,
+			Err(e) => return release(RoundError::Check(e)).await,
+		};
 		if tx.lock_time != elements::LockTime::ZERO {
 			return release(RoundError::Check("the lock time is not 0".into())).await;
 		}
@@ -4510,10 +4597,14 @@ impl Rounds {
 			}),
 			held: waits,
 		};
-		let round_id = match self.store.insert_round(&new).await {
+		let claim = staker_fee_claim_id.as_ref().map(|id| (id, verified_drips.as_slice()));
+		let round_id = match self.store.insert_round_with_staker_fees(&new, claim).await {
 			Ok(id) => id,
 			Err(e) => return release(e.into()).await,
 		};
+		if !claimed_staker_fees.is_empty() {
+			log::info!("round {} ({}): flushing {} staker fee drip output(s)", round_id, txid, claimed_staker_fees.len());
+		}
 		if let Some(cache) = cache {
 			cache.invalidate(given_assets(chosen));
 		}

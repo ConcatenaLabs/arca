@@ -344,6 +344,12 @@ pub struct Params {
 	/// client of the operator reads `landing-2`
 	/// ([`arca_covenant::LANDING_2`]); always on on the main chain.
 	pub landing_2_only: bool,
+	/// Basis points of completed resting-order (`order-3` / `order-2`) fill
+	/// payment value accrued and flushed in rounds to
+	/// `staker_fee_drip_script`; `0` (default) disables new accruals and claims.
+	pub staker_fee_bps: u16,
+	/// `scriptPubKey` receiving flushed `StakerFeeDrip` outputs in rounds.
+	pub staker_fee_drip_script: elements::Script,
 }
 
 /// The name the node gives the main chain (`getblockchaininfo`'s `chain`),
@@ -403,6 +409,8 @@ impl Params {
 			collect_after_seconds: COLLECT_AFTER_SECONDS,
 			checkpoint_exit: false,
 			landing_2_only: false,
+			staker_fee_bps: 0,
+			staker_fee_drip_script: crate::staker_fee::canonical_staker_fee_drip_script(),
 		};
 		p.set_delays();
 		p

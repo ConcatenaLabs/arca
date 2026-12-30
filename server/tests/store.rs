@@ -28,12 +28,12 @@ fn coin(n: u8, nonce: [u8; 32]) -> NewCoin {
 }
 
 /// The newest schema.
-const SCHEMA: i32 = 63;
+const SCHEMA: i32 = 64;
 
 /// What V17 and every migration after it add, taken away again, the latest
 /// first: with it, a test makes a database of an older schema from a new
 /// one, as a server before V17 left it.
-const UNDO_V17: &str = "DROP INDEX IF EXISTS lightning_receive_unresolved, lightning_receive_active_state, leaf_live, block_by_certified_height, board_not_credited, wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
+const UNDO_V17: &str = "DROP TABLE IF EXISTS staker_fee_accrual; DROP INDEX IF EXISTS lightning_receive_unresolved, lightning_receive_active_state, leaf_live, block_by_certified_height, board_not_credited, wallet_coin_by_asset_value, participation_active_state, round_open_state, script_sighting_mempool, tree_sighting_mempool;
 	ALTER TABLE round DROP COLUMN held; ALTER TABLE lightning_send DROP COLUMN retry_seconds; ALTER TABLE lightning_receive DROP COLUMN early_preimage; DROP TABLE leaf_cursor_epoch; DROP TRIGGER leaf_served_on_leaf ON leaf; DROP TRIGGER leaf_served_on_binding ON leaf_mailbox;
 	DROP TRIGGER leaf_served_on_output ON transfer_output; DROP FUNCTION leaf_served_of_leaf(); DROP FUNCTION leaf_served_of_binding();
 	DROP FUNCTION leaf_served_of_output(); DROP TABLE leaf_served; DROP TABLE leaf_served_claim; DROP FUNCTION leaf_served_claim_done();
@@ -3513,4 +3513,248 @@ async fn fully_reclaimed_batches_batch_and_bounded_batch_pagination() {
 		s.batches_with_a_sweep_after(&no_sweep, (r2, 0), (r2, 1), 10).await.unwrap(),
 		vec![(r2, 1)],
 	);
+}
+
+async fn staker_fee_fills(db: &TestDb, count: u8) -> tokio_postgres::Client {
+	let s = &db.store;
+	let (conn, task) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(async move { let _ = task.await; });
+
+	let mut coins = Vec::new();
+	for i in 0..count {
+		coins.push(coin(0x61 + i, s.issue_nonce().await.unwrap()));
+	}
+	s.insert_coins(&coins).await.unwrap();
+	let order_id = coins[0].leaf_id;
+	s.insert_resting_order(&order_id, &[0x71; 32], &[0x72; 32], &[1, 2, 3], &[[0x73; 32]; 4], &[])
+		.await
+		.unwrap();
+	for (seq, coin) in coins.iter().enumerate() {
+		let tf = [0x81 + seq as u8; 32];
+		let leaf = coin.leaf_id;
+		let tid: &[u8] = &tf;
+		let oid: &[u8] = &order_id;
+		let ol: &[u8] = &leaf;
+		conn.execute("INSERT INTO transfer (transfer_id, request_hash, state) VALUES ($1, $1, 'signed')", &[&tid])
+			.await
+			.unwrap();
+		conn.execute(
+			"UPDATE leaf SET state = 'spent', spent_by = $2 WHERE leaf_id = $1",
+			&[&ol, &tid],
+		).await.unwrap();
+		conn.execute(
+			"INSERT INTO order_fill (transfer_id, order_id, order_leaf, seq, filled, credited, partial, m)
+			 VALUES ($1, $2, $3, $4, 100000, 1000000, false, 2)",
+			&[&tid, &oid, &ol, &(seq as i32)],
+		)
+		.await
+		.unwrap();
+	}
+
+	conn
+}
+
+#[tokio::test]
+async fn staker_fee_accrual_lifecycle() {
+	let db = TestDb::new().await;
+	let s = &db.store;
+	staker_fee_fills(&db, 3).await;
+	let tf1 = [0x81; 32];
+	let tf2 = [0x82; 32];
+	let usd = [0x91u8; 32];
+	let eur = [0x92u8; 32];
+
+	// Zero-atom accrual is a no-op; sign_order_fill_with_staker_fee accrues idempotently.
+	assert!(!s.accrue_staker_fee(&tf1, &usd, 0).await.unwrap());
+	s.sign_order_fill_with_staker_fee(&tf1, &[0xaa; 64], None, Some((usd, 500)))
+		.await
+		.unwrap();
+	assert!(!s.accrue_staker_fee(&tf1, &usd, 500).await.unwrap(), "duplicate accrual ignored");
+	s.sign_order_fill_with_staker_fee(&tf2, &[0xbb; 64], None, Some((eur, 250)))
+		.await
+		.unwrap();
+
+	assert_eq!(s.pending_staker_fee_assets(&[], 8).await.unwrap().len(), 2);
+
+	// Claim -> pre-insert round failure -> release_staker_fees_claim -> back to pending.
+	let claim1 = [0xc1u8; 32];
+	let claimed1 = s.claim_staker_fees(&claim1, &[(usd, 10_000), (eur, 10_000)], 64).await.unwrap();
+	assert_eq!(claimed1, vec![(usd, 500), (eur, 250)]);
+	assert!(s.pending_staker_fee_assets(&[], 8).await.unwrap().is_empty());
+	assert_eq!(s.release_staker_fees_claim(&claim1).await.unwrap(), 2);
+	assert_eq!(s.pending_staker_fee_assets(&[], 8).await.unwrap().len(), 2);
+
+	// The binder must aggregate multiple transfers into the same output.
+	assert!(s.accrue_staker_fee(&[0x83; 32], &usd, 25).await.unwrap());
+
+	// Claim -> insert_round_with_staker_fees -> drop_unbroadcast_round -> released back to pending.
+	let claim2 = [0xc2u8; 32];
+	assert_eq!(
+		s.claim_staker_fees(&claim2, &[(usd, 10_000), (eur, 10_000)], 64).await.unwrap(),
+		vec![(usd, 525), (eur, 250)],
+	);
+	let mut round = server::store::NewRound {
+		txid: [0xd1; 32],
+		tx: vec![1, 2],
+		fee_asset: usd,
+		fee: 10,
+		created_mtp: 1_700_000_000,
+		connector: (0, usd, 100, [0xe1; 32]),
+		batches: vec![],
+		offboards: vec![],
+		participations: vec![],
+		signer_head: None,
+		reruns: vec![],
+		fills: vec![],
+		mint: None,
+		held: true,
+	};
+	let outputs = [(usd, 525), (eur, 250)];
+	for wrong in [vec![], vec![(usd, 525)], vec![(usd, 526), (eur, 249)], vec![(usd, 525), ([7; 32], 250)]] {
+		assert!(matches!(
+			s.insert_round_with_staker_fees(&round, Some((&claim2, &wrong))).await,
+			Err(StoreError::Corrupt(_))
+		));
+		assert!(s.round_by_txid(&round.txid).await.unwrap().is_none());
+		for tf in [tf1, tf2, [0x83; 32]] {
+			let row = s.staker_fee_accrual(&tf).await.unwrap().unwrap();
+			assert_eq!((row.claim_id, row.round_txid), (Some(claim2), None));
+		}
+	}
+	let r_drop = s.insert_round_with_staker_fees(&round, Some((&claim2, &outputs))).await.unwrap();
+	assert_eq!(s.release_staker_fees_claim_asset(&claim2, &usd).await.unwrap(), 0);
+	assert_eq!(s.release_staker_fees_claim(&claim2).await.unwrap(), 0);
+	assert_eq!(s.release_unrecorded_staker_fee_claims().await.unwrap(), 0);
+	round.txid = [0xd2; 32];
+	round.connector.3 = [0xe2; 32];
+	assert!(matches!(
+		s.insert_round_with_staker_fees(&round, Some((&claim2, &outputs))).await,
+		Err(StoreError::Corrupt(_))
+	));
+	assert_eq!(s.staker_fee_accrual(&tf1).await.unwrap().unwrap().round_txid, Some([0xd1; 32]));
+	s.drop_unbroadcast_round(r_drop).await.unwrap();
+	assert_eq!(
+		s.staker_fee_accrual(&tf1).await.unwrap().unwrap().state,
+		server::store::StakerFeeAccrualState::Pending,
+	);
+
+	// Second round claims, broadcasts, and finalizes -> marked flushed!
+	let claim3 = [0xc3u8; 32];
+	assert_eq!(
+		s.claim_staker_fees(&claim3, &[(usd, 10_000), (eur, 10_000)], 64).await.unwrap(),
+		vec![(usd, 525), (eur, 250)],
+	);
+	round.held = false;
+	let r_ok = s.insert_round_with_staker_fees(&round, Some((&claim3, &outputs))).await.unwrap();
+	s.set_round_state(r_ok, server::store::RoundState::Built, server::store::RoundState::Broadcast)
+		.await
+		.unwrap();
+	s.finalize_rounds_batch(&[r_ok], 1_700_000_200).await.unwrap();
+	let row1 = s.staker_fee_accrual(&tf1).await.unwrap().unwrap();
+	let row2 = s.staker_fee_accrual(&tf2).await.unwrap().unwrap();
+	assert_eq!(row1.state, server::store::StakerFeeAccrualState::Flushed);
+	assert_eq!(row1.round_txid, Some([0xd2; 32]));
+	assert_eq!(row2.state, server::store::StakerFeeAccrualState::Flushed);
+	assert_eq!(row2.round_txid, Some([0xd2; 32]));
+
+	s.unfinalize_rounds_batch(&[r_ok]).await.unwrap();
+	let row = s.staker_fee_accrual(&tf1).await.unwrap().unwrap();
+	assert_eq!(row.state, server::store::StakerFeeAccrualState::Claimed);
+	assert_eq!(row.round_txid, Some(round.txid));
+	assert!(s.mark_round_final(r_ok, 1_700_000_300).await.unwrap());
+	assert_eq!(s.staker_fee_accrual(&tf1).await.unwrap().unwrap(), row1);
+	// Any non-Final, non-Lost exit from Final must unflush back to Claimed.
+	assert!(s.set_round_state(r_ok, server::store::RoundState::Final, server::store::RoundState::Built).await.unwrap());
+	let row_built = s.staker_fee_accrual(&tf1).await.unwrap().unwrap();
+	assert_eq!(row_built.state, server::store::StakerFeeAccrualState::Claimed);
+	assert_eq!(row_built.round_txid, Some(round.txid));
+	assert!(s.set_round_state(r_ok, server::store::RoundState::Built, server::store::RoundState::Final).await.unwrap());
+	assert_eq!(s.staker_fee_accrual(&tf1).await.unwrap().unwrap(), row1);
+	assert!(s.set_round_state(r_ok, server::store::RoundState::Final, server::store::RoundState::Lost).await.unwrap());
+	assert_eq!(s.claim_staker_fees(&[0xc4; 32], &outputs, 64).await.unwrap(), outputs);
+}
+
+#[tokio::test]
+async fn staker_fee_failed_asset_release_aborts_and_releases_entire_claim() {
+	let db = TestDb::new().await;
+	let conn = staker_fee_fills(&db, 2).await;
+	let s = &db.store;
+	let id = [1; 32];
+	let budgets = [([2; 32], 10), ([3; 32], 20)];
+	for (i, (asset, amount)) in budgets.iter().enumerate() {
+		s.accrue_staker_fee(&[0x81 + i as u8; 32], asset, *amount).await.unwrap();
+	}
+	assert_eq!(s.claim_staker_fees(&id, &budgets, 1).await.unwrap(), budgets);
+	// Sequence increments survive rollback, so the full release can succeed.
+	conn.batch_execute("
+		CREATE SEQUENCE releases;
+		CREATE FUNCTION fail_once() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			IF nextval('releases') = 1 THEN RAISE EXCEPTION 'asset release failed'; END IF;
+			RETURN NEW;
+		END $$;
+		CREATE TRIGGER reject_release BEFORE UPDATE ON staker_fee_accrual
+		FOR EACH ROW WHEN (NEW.state = 'pending') EXECUTE FUNCTION fail_once();
+	").await.unwrap();
+	assert!(s.defer_staker_fee_asset(&id, &budgets[0].0).await.is_err());
+	assert_eq!(s.claim_staker_fees(&[4; 32], &budgets, 1).await.unwrap(), budgets);
+
+	// If both releases fail, the build must still fail. Startup can recover
+	// the unbound rows after the database is writable again.
+	conn.batch_execute("
+		CREATE OR REPLACE FUNCTION fail_once() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN RAISE EXCEPTION 'all releases failed'; END $$;
+	").await.unwrap();
+	assert!(s.defer_staker_fee_asset(&[4; 32], &budgets[0].0).await.is_err());
+	conn.batch_execute("DROP TRIGGER reject_release ON staker_fee_accrual").await.unwrap();
+	assert_eq!(s.release_unrecorded_staker_fee_claims().await.unwrap(), 2);
+}
+
+#[tokio::test]
+async fn staker_fee_skips_locked_rows_across_concurrent_claims() {
+	let db = TestDb::new().await;
+	let mut conn = staker_fee_fills(&db, 3).await;
+	let s = &db.store;
+	let asset = [1; 32];
+	for i in 0..3 {
+		s.accrue_staker_fee(&[0x81 + i; 32], &asset, 10).await.unwrap();
+	}
+	let t = conn.transaction().await.unwrap();
+	t.query_one("SELECT transfer_id FROM staker_fee_accrual WHERE transfer_id = $1 FOR UPDATE",
+		&[&&[0x81u8; 32][..]]).await.unwrap();
+	let budgets = [(asset, 10)];
+	let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		tokio::join!(
+			s.claim_staker_fees(&[2; 32], &budgets, 1),
+			s.claim_staker_fees(&[3; 32], &budgets, 1)
+		)
+	}).await.unwrap();
+	assert_eq!(a.unwrap(), budgets);
+	assert_eq!(b.unwrap(), budgets);
+	t.rollback().await.unwrap();
+	assert_eq!(s.claim_staker_fees(&[4; 32], &budgets, 1).await.unwrap(), budgets);
+	assert_eq!(s.staker_fee_accrual(&[0x81; 32]).await.unwrap().unwrap().claim_id, Some([4; 32]));
+}
+
+#[tokio::test]
+async fn staker_fee_skips_unfunded_assets_and_oversized_first_row() {
+	let db = TestDb::new().await;
+	staker_fee_fills(&db, 10).await;
+	let s = &db.store;
+	for i in 0..10 {
+		let amount = if i == 8 { 101 } else { 10 };
+		s.accrue_staker_fee(&[0x81 + i; 32], &[i.min(8); 32], amount).await.unwrap();
+	}
+	let balances = std::collections::BTreeMap::from([(elements::AssetId::from_byte_array([8; 32]), 100)]);
+	let mut budgets = vec![];
+	let mut exclude = vec![];
+	for _ in 0..2 {
+		let page = s.pending_staker_fee_assets(&exclude, 8).await.unwrap();
+		server::staker_fee::add_fundable_assets(&mut budgets, &page, &balances, &Default::default());
+		exclude.extend(page.into_iter().map(|(asset, _)| asset));
+	}
+	assert_eq!(budgets, vec![([8; 32], 100)]);
+	assert_eq!(s.claim_staker_fees(&[1; 32], &budgets, 1).await.unwrap(), vec![([8; 32], 10)]);
+	assert_eq!(s.staker_fee_accrual(&[0x89; 32]).await.unwrap().unwrap().state,
+		server::store::StakerFeeAccrualState::Pending);
 }
