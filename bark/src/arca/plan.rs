@@ -882,16 +882,23 @@ impl Wallet {
 	pub(crate) fn plan_rounds_gone(&mut self) -> Result<Vec<Value>, Error> {
 		let mut out = vec![];
 		let rows = self.plan_rows()?;
-		// Where every step's round is, read ahead together.
-		let rounds: Vec<elements::Txid> = rows.iter().flat_map(|(_, _, body, _, _)| body["steps"].as_array().cloned().unwrap_or_default())
-			.filter_map(|s| s["round"].as_str().and_then(|r| elements::Txid::from_str(r).ok()))
-			.collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-		self.chain.read_ahead_of(&rounds, &[]);
+		// Where every step's round is, read ahead a window at a time, each
+		// step an item of its own (a plan may have any number of them).
+		let mut ahead = super::chain::FinalityWindows::new(rows.iter()
+			.flat_map(|(_, _, body, _, _)| body["steps"].as_array().map(Vec::as_slice).unwrap_or_default())
+			.map(|s| s["round"].as_str().and_then(|r| elements::Txid::from_str(r).ok()).into_iter().collect())
+			.collect());
+		let mut first_step = 0usize;
 		for (id, coin, body, _, _) in rows {
 			let steps = body["steps"].as_array().cloned().unwrap_or_default();
+			let at = first_step;
+			first_step += steps.len();
 			for (j, s) in steps.iter().enumerate() {
 				let (Some(round), Some(leaf)) = (s["round"].as_str(), s["leaf_id"].as_str()) else { break };
 				let Some(raw) = self.store.tx(round)? else { continue };
+				if let Some(rounds) = ahead.at(at + j) {
+					self.chain.read_ahead_finality(&rounds);
+				}
 				let tx: elements::Transaction = elements::encode::deserialize(&raw).map_err(|e| Error::Store(e.to_string()))?;
 				let gave_up = if j == 0 { coin.clone() } else { steps[j - 1]["leaf_id"].as_str().unwrap_or("").to_string() };
 				let by = format!("plan {} step {}", id, j + 1);

@@ -197,6 +197,14 @@ CREATE INDEX IF NOT EXISTS forfeit_state ON forfeit(state);
 CREATE TABLE IF NOT EXISTS used_salt (salt BLOB PRIMARY KEY, leaf_id TEXT NOT NULL) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS used_salt_leaf_id ON used_salt(leaf_id);
 CREATE TABLE IF NOT EXISTS final_round (round TEXT PRIMARY KEY) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS round_block (
+	round TEXT PRIMARY KEY,
+	block_hash TEXT NOT NULL,
+	height INTEGER NOT NULL,
+	chain_linked INTEGER NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS round_block_height ON round_block(height);
+CREATE TABLE IF NOT EXISTS anchored_round (round TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS tower_sealed (id TEXT PRIMARY KEY, body TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tower_hint (hint TEXT NOT NULL, id TEXT NOT NULL, k INTEGER NOT NULL, PRIMARY KEY (hint, id));
 CREATE TABLE IF NOT EXISTS tower_lock (id TEXT PRIMARY KEY, hash TEXT NOT NULL, body TEXT NOT NULL);
@@ -1737,6 +1745,11 @@ impl Store {
 		self.conn.query_row("SELECT raw FROM tx WHERE txid = ?1", params![txid], |r| r.get(0)).optional().map_err(db)
 	}
 
+	pub fn has_tx(&self, txid: &str) -> Result<bool, Error> {
+		self.conn.query_row("SELECT 1 FROM tx WHERE txid = ?1", params![txid], |_| Ok(()))
+			.optional().map(|r| r.is_some()).map_err(db)
+	}
+
 	/// O(1) watermark detecting same-connection mutations (`base_gen`) and
 	/// cross-connection commits (`PRAGMA data_version`) without table scans.
 	pub fn base_watermark(&self) -> Result<(u64, i64), Error> {
@@ -2208,6 +2221,131 @@ impl Store {
 	pub fn replace_final_rounds(&self, rounds: &BTreeSet<String>) -> Result<(), Error> {
 		self.conn.execute("DELETE FROM final_round", []).map_err(db)?;
 		self.add_final_rounds(rounds)
+	}
+
+	/// Whether `final_round` holds any round not yet recorded in `round_block`
+	/// or `anchored_round`.
+	pub fn has_untracked_final_rounds(&self) -> Result<bool, Error> {
+		self.conn.query_row(
+			"SELECT 1 FROM final_round fr
+			 WHERE NOT EXISTS (SELECT 1 FROM round_block rb WHERE rb.round = fr.round)
+			   AND NOT EXISTS (SELECT 1 FROM anchored_round ar WHERE ar.round = fr.round)
+			 LIMIT 1",
+			[], |_| Ok(()),
+		).optional().map(|r| r.is_some()).map_err(db)
+	}
+
+	/// Copies every `final_round` row not yet present in `round_block` into
+	/// `anchored_round`.
+	pub fn anchor_untracked_final_rounds(&self) -> Result<(), Error> {
+		self.conn.execute(
+			"INSERT OR IGNORE INTO anchored_round (round)
+			 SELECT fr.round FROM final_round fr
+			 WHERE NOT EXISTS (SELECT 1 FROM round_block rb WHERE rb.round = fr.round)",
+			[],
+		).map_err(db)?;
+		Ok(())
+	}
+
+	/// Whether `anchored_round` holds any rows.
+	pub fn has_anchored_rounds(&self) -> Result<bool, Error> {
+		self.conn.query_row("SELECT 1 FROM anchored_round LIMIT 1", [], |_| Ok(()))
+			.optional().map(|r| r.is_some()).map_err(db)
+	}
+
+	/// Clears `anchored_round` and its tip anchor metadata.
+	pub fn clear_anchored_rounds(&self) -> Result<(), Error> {
+		self.conn.execute("DELETE FROM anchored_round", []).map_err(db)?;
+		self.delete_meta("anchored_round_tip")
+	}
+
+	/// Whether `round_block` holds any rows.
+	pub fn has_round_blocks(&self) -> Result<bool, Error> {
+		self.conn.query_row("SELECT 1 FROM round_block LIMIT 1", [], |_| Ok(()))
+			.optional().map(|r| r.is_some()).map_err(db)
+	}
+
+	/// Highest height `> 0` in `round_block` with `chain_linked = 0`, if any.
+	pub fn round_block_unlinked_floor(&self) -> Result<u64, Error> {
+		let v: Option<i64> = self.conn.query_row(
+			"SELECT MAX(height) FROM round_block WHERE height > 0 AND chain_linked = 0",
+			[], |r| r.get(0),
+		).map_err(db)?;
+		Ok(v.unwrap_or(0).max(0) as u64)
+	}
+
+	/// Deletes `round_block` entries outside `[floor, max_height]`.
+	pub fn retain_round_blocks_within(&self, floor: u64, max_height: u64) -> Result<(), Error> {
+		self.conn.execute(
+			"DELETE FROM round_block WHERE height < ?1 OR height > ?2",
+			params![floor as i64, max_height as i64],
+		).map_err(db)?;
+		Ok(())
+	}
+
+	/// Distinct `(height, block_hash)` pairs recorded in `round_block`.
+	pub fn round_block_distinct_blocks(&self) -> Result<Vec<(u64, String)>, Error> {
+		let mut st = self.conn.prepare("SELECT DISTINCT height, block_hash FROM round_block ORDER BY height").map_err(db)?;
+		let rows = st.query_map([], |r| Ok((r.get::<_, i64>(0)?.max(0) as u64, r.get::<_, String>(1)?))).map_err(db)?;
+		rows.collect::<Result<Vec<_>, _>>().map_err(db)
+	}
+
+	/// Deletes all `round_block` rows matching `(height, block_hash)`.
+	pub fn delete_round_block_at(&self, height: u64, block_hash: &str) -> Result<(), Error> {
+		self.conn.execute(
+			"DELETE FROM round_block WHERE height = ?1 AND block_hash = ?2",
+			params![height as i64, block_hash],
+		).map_err(db)?;
+		Ok(())
+	}
+
+	/// Clears `round_block` and its tip anchor metadata.
+	pub fn clear_round_blocks(&self) -> Result<(), Error> {
+		self.conn.execute("DELETE FROM round_block", []).map_err(db)?;
+		self.delete_meta("round_block_tip")
+	}
+
+	/// Every round recorded in `round_block` or `anchored_round`.
+	pub fn located_rounds(&self) -> Result<BTreeSet<String>, Error> {
+		let mut st = self.conn.prepare("SELECT round FROM round_block UNION SELECT round FROM anchored_round").map_err(db)?;
+		let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(db)?;
+		rows.collect::<Result<BTreeSet<_>, _>>().map_err(db)
+	}
+
+	/// Upserts verified `(round, block_hash, height, chain_linked)`
+	/// rows into `round_block` and removes them from `anchored_round`.
+	pub fn put_round_blocks(&self, rows: &[(String, String, u64, bool)]) -> Result<(), Error> {
+		if rows.is_empty() {
+			return Ok(());
+		}
+		let mut up = self.conn.prepare(
+			"INSERT INTO round_block (round, block_hash, height, chain_linked)
+			 VALUES (?1, ?2, ?3, ?4)
+			 ON CONFLICT(round) DO UPDATE SET
+			   block_hash = excluded.block_hash,
+			   height = excluded.height,
+			   chain_linked = excluded.chain_linked"
+		).map_err(db)?;
+		let mut rm_anchor = self.conn.prepare("DELETE FROM anchored_round WHERE round = ?1").map_err(db)?;
+		for (round, bh, height, linked) in rows {
+			up.execute(params![round, bh, *height as i64, i64::from(*linked)]).map_err(db)?;
+			rm_anchor.execute(params![round]).map_err(db)?;
+		}
+		Ok(())
+	}
+
+	/// Removes `rounds` from `round_block` and `anchored_round` when observed off-chain.
+	pub fn remove_round_locations(&self, rounds: &[String]) -> Result<(), Error> {
+		if rounds.is_empty() {
+			return Ok(());
+		}
+		let mut rm_rb = self.conn.prepare("DELETE FROM round_block WHERE round = ?1").map_err(db)?;
+		let mut rm_ar = self.conn.prepare("DELETE FROM anchored_round WHERE round = ?1").map_err(db)?;
+		for r in rounds {
+			rm_rb.execute(params![r]).map_err(db)?;
+			rm_ar.execute(params![r]).map_err(db)?;
+		}
+		Ok(())
 	}
 
 	/// Participations in `round` whose state is in `states`, read via
@@ -3593,11 +3731,19 @@ impl Store {
 				}
 			}
 
-			// 5. Prune `final_round` rows no longer referenced by any released participation.
+			// 5. Prune `final_round`, `round_block`, and `anchored_round` rows no longer referenced by any released participation.
 			del.final_round += s.conn.execute(
 				"DELETE FROM final_round WHERE round NOT IN (SELECT DISTINCT round FROM participation WHERE state = 'released' AND round IS NOT NULL)",
 				[],
 			).map_err(db)? as u64;
+			s.conn.execute(
+				"DELETE FROM round_block WHERE round NOT IN (SELECT DISTINCT round FROM participation WHERE state = 'released' AND round IS NOT NULL)",
+				[],
+			).map_err(db)?;
+			s.conn.execute(
+				"DELETE FROM anchored_round WHERE round NOT IN (SELECT DISTINCT round FROM participation WHERE state = 'released' AND round IS NOT NULL)",
+				[],
+			).map_err(db)?;
 			del.meta += s.conn.execute("DELETE FROM meta WHERE key = 'final_rounds'", []).map_err(db)? as u64;
 
 			// 6. Prune old unreferenced `signer_seen` heads while preserving latest witness heads

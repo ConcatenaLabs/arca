@@ -322,6 +322,49 @@ pub const HEADERS_CACHE_MOST: usize = 100_000;
 pub const VERIFIED_TX_BLOCKS_MOST: usize = 4_096;
 pub const VERIFIED_TXIDS_MOST: usize = 250_000;
 pub const CERTIFIED_CACHE_MOST: usize = 100_000;
+pub const ACTIVE_TXS_MOST: usize = 65_536;
+
+/// Maximum transactions prefetched in one finality chunk so neither
+/// [`Memo::prefetched`] (`getblock`) nor [`Memo::view`] self-evicts before the
+/// caller consumes the prefetched entries.
+pub(crate) const FINALITY_PREFETCH_CHUNK: usize = BATCH_MOST;
+
+/// What a pass over many items reads ahead of the chain, one window at a time:
+/// the transactions of the item at hand and of as many after it as hold at most
+/// [`FINALITY_PREFETCH_CHUNK`] distinct ones together, so each window is
+/// consumed before the next is read.
+pub(crate) struct FinalityWindows {
+	items: Vec<Vec<Txid>>,
+	/// The first item past the last window.
+	next: usize,
+}
+
+impl FinalityWindows {
+	/// `items`: the transactions each item of the pass reads, in its order.
+	pub(crate) fn new(items: Vec<Vec<Txid>>) -> Self {
+		Self { items, next: 0 }
+	}
+
+	/// The transactions to read ahead before item `i` is taken up; `None`
+	/// while the last window covers it. An item that alone has more than a
+	/// window holds has the first of them read ahead.
+	pub(crate) fn at(&mut self, i: usize) -> Option<Vec<Txid>> {
+		if i < self.next || i >= self.items.len() {
+			return None;
+		}
+		let mut window: BTreeSet<Txid> = self.items[i].iter().copied().take(FINALITY_PREFETCH_CHUNK).collect();
+		self.next = i + 1;
+		for item in &self.items[i + 1..] {
+			let new: BTreeSet<Txid> = item.iter().filter(|t| !window.contains(*t)).copied().collect();
+			if window.len() + new.len() > FINALITY_PREFETCH_CHUNK {
+				break;
+			}
+			window.extend(new);
+			self.next += 1;
+		}
+		Some(window.into_iter().collect())
+	}
+}
 
 fn json_approx_bytes(v: &Value) -> usize {
 	let mut total = 0usize;
@@ -536,6 +579,18 @@ struct ViewKey {
 /// not know, a height above the tip), which the same view gives again.
 type Kept = Result<Value, (i64, String)>;
 
+/// A block holding transactions of [`Memo::active_txs`].
+#[derive(Debug)]
+struct ActiveBlock {
+	height: u64,
+	/// How many of `active_txs` it holds.
+	txs: usize,
+	/// The count of looks ([`Memo::looks`]) when it was read, until the block
+	/// is proven on the chain ending at `active_chain_tip`; `None` from then
+	/// on.
+	unproven_since: Option<u64>,
+}
+
 #[derive(Debug, Default)]
 struct Memo {
 	key: Option<ViewKey>,
@@ -612,6 +667,33 @@ struct Memo {
 	/// depth is seen as before; only the header's re-read is spared.
 	certified: std::collections::HashSet<BlockHash>,
 	certified_order: FifoRing<BlockHash>,
+	/// Blocks observed via verified verbose `getblockheader` to use explicit
+	/// PoS finality (`!posfinal.is_null()`). When the live tip reports a
+	/// node-global non-operational explicit-finality state (such as
+	/// `escapestall: true`), every explicit block reports
+	/// `chain_operational: false` and resolves as unfinalized without
+	/// per-block header re-reads.
+	explicit_blocks: std::collections::HashSet<BlockHash>,
+	explicit_blocks_order: FifoRing<BlockHash>,
+	/// Confirmed transactions verified on the active chain ending at
+	/// `active_chain_tip`, retained across mempool churn, view refreshes, and
+	/// verified hash-chained tip extensions (with exact fork-point eviction on
+	/// reorganisations).
+	active_chain_tip: Option<(u64, BlockHash)>,
+	active_txs: HashMap<Txid, (BlockHash, u64)>,
+	active_txs_order: FifoRing<Txid>,
+	/// The blocks of `active_txs`, exactly those holding at least one of them
+	/// (so the bound on `active_txs` bounds this too). The node answers from
+	/// the chain it follows at that moment, which may already be another than
+	/// the view's, so each block is unproven until its height is read again
+	/// together with a later look ([`ChainSource::prove_active_txs`]).
+	active_blocks: HashMap<BlockHash, ActiveBlock>,
+	/// How many looks were made ([`ChainSource::look_with`]).
+	looks: u64,
+	/// Highest height `> 0` in `active_txs` whose raw header had an all-zero
+	/// `prev_blockhash` (a header that commits to no parent): ancestry proofs
+	/// never reach below this floor.
+	active_unlinked_above: Option<u64>,
 	/// Each block header read for its times, by hash: its median time and
 	/// its parent's hash. Neither changes for a hash, whatever the active
 	/// chain is (whether the block is in it is read in each view, by its
@@ -864,6 +946,11 @@ impl Memo {
 		for k in dropped {
 			self.remove_view(&k);
 		}
+		// Whether a transaction is gone rests on such proofs: the end of an
+		// escape stall makes a conflicting spend final with no block added.
+		if !self.explicit_blocks.is_empty() {
+			self.clear_gone();
+		}
 	}
 
 	fn insert_view(&mut self, k: String, a: Kept) {
@@ -1030,6 +1117,87 @@ impl Memo {
 				self.certified.remove(&oldest);
 			}
 		}
+	}
+
+	fn insert_explicit_block(&mut self, hash: BlockHash) {
+		if self.explicit_blocks.insert(hash) {
+			self.explicit_blocks_order.push(hash);
+			while self.explicit_blocks.len() > CERTIFIED_CACHE_MOST {
+				let Some(oldest) = self.explicit_blocks_order.pop_oldest() else { break };
+				self.explicit_blocks.remove(&oldest);
+			}
+		}
+	}
+
+	fn remove_explicit_block(&mut self, hash: &BlockHash) {
+		if self.explicit_blocks.remove(hash) {
+			self.explicit_blocks_order.remove(hash);
+		}
+	}
+
+	fn clear_explicit_blocks(&mut self) {
+		self.explicit_blocks.clear();
+		self.explicit_blocks_order.clear();
+	}
+
+	/// Keeps where `txid` is, as read in the view of `tip` since the look
+	/// numbered `look`.
+	fn insert_active_tx(&mut self, tip: (u64, BlockHash), txid: Txid, hash: BlockHash, height: u64, linked: bool, look: u64) {
+		if self.active_chain_tip != Some(tip) {
+			self.clear_active_txs();
+			self.active_chain_tip = Some(tip);
+		}
+		self.remove_active_tx(&txid);
+		if height > 0 && !linked {
+			self.active_unlinked_above = Some(self.active_unlinked_above.map_or(height, |cur| cur.max(height)));
+		}
+		// A block proven on the chain ending at `tip` stays so, whichever of
+		// its transactions is read.
+		self.active_blocks.entry(hash)
+			.or_insert(ActiveBlock { height, txs: 0, unproven_since: (hash != tip.1).then_some(look) })
+			.txs += 1;
+		self.active_txs.insert(txid, (hash, height));
+		self.active_txs_order.push(txid);
+		while self.active_txs.len() > ACTIVE_TXS_MOST {
+			let Some(oldest) = self.active_txs_order.pop_oldest() else { break };
+			self.evict_active_tx(&oldest);
+		}
+	}
+
+	/// Forgets where `txid` is, and its block once it holds no other.
+	fn remove_active_tx(&mut self, txid: &Txid) {
+		let Some((hash, _)) = self.active_txs.remove(txid) else { return };
+		self.active_txs_order.remove(txid);
+		if let Some(b) = self.active_blocks.get_mut(&hash) {
+			b.txs -= 1;
+			if b.txs == 0 {
+				self.active_blocks.remove(&hash);
+			}
+		}
+	}
+
+	/// [`Self::remove_active_tx`] to make room. When its block is not proven,
+	/// what the view keeps of where it is goes with it: nothing would have it
+	/// read again.
+	fn evict_active_tx(&mut self, txid: &Txid) {
+		let unproven = self.active_txs.get(txid)
+			.and_then(|(hash, _)| self.active_blocks.get(hash).map(|b| (*hash, b)))
+			.filter(|(_, b)| b.unproven_since.is_some())
+			.map(|(hash, b)| (hash, b.height));
+		if let Some((hash, height)) = unproven {
+			self.remove_view(&ChainSource::read_key("getrawtransaction", &[json!(txid.to_string()), json!(true)]));
+			self.remove_view(&ChainSource::read_key("getblockheader", &[json!(hash.to_string()), json!(true)]));
+			self.remove_view(&ChainSource::read_key("getblockhash", &[json!(height)]));
+		}
+		self.remove_active_tx(txid);
+	}
+
+	fn clear_active_txs(&mut self) {
+		self.active_chain_tip = None;
+		self.active_blocks.clear();
+		self.active_txs.clear();
+		self.active_txs_order.clear();
+		self.active_unlinked_above = None;
 	}
 
 	fn insert_header(&mut self, hash: BlockHash, val: (u32, Option<BlockHash>)) {
@@ -1403,6 +1571,40 @@ pub(super) enum FinalitySteady {
 	Unsteady,
 }
 
+/// Snapshot of a node-global non-operational explicit-finality tip state
+/// (`escapestall == true`, `peers_synced == false`, or `anchorstatus == "standing"`
+/// with `chain_operational == false`) with no unresolved conflict, under which
+/// every post-activation explicit header reports `chain_operational == false`
+/// and resolves deterministically as unfinalized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TipUnoperational {
+	pub escape_stall: Option<bool>,
+	pub peers_synced: Option<bool>,
+	pub anchor_status: Option<String>,
+	pub unresolved_conflict: Option<bool>,
+	pub pos_final: Option<bool>,
+	pub proof_height: Option<i64>,
+	pub anchor_depth: Option<i64>,
+}
+
+fn zero_block_hash() -> BlockHash {
+	use elements::hashes::Hash as _;
+	BlockHash::all_zeros()
+}
+
+/// Whether the header `v` reports that state. An unresolved conflict, or a
+/// header that does not say there is none, is not one: each block's own header
+/// is read then.
+fn header_node_unoperational(v: &Value) -> bool {
+	!v["posfinal"].is_null()
+		&& v["unresolvedconflict"].as_bool() == Some(false)
+		&& matches!(HeaderFinality::from_header(v), HeaderFinality::Explicit { finalized: false, .. })
+		&& (v["escapestall"].as_bool() == Some(true)
+			|| v["peers_synced"].as_bool() == Some(false)
+			|| (v["anchorstatus"].as_str() == Some("standing")
+				&& v["chain_operational"].as_bool() == Some(false)))
+}
+
 impl ChainSource {
 	/// The node at `url`, authenticated with `user` and `password`, or with
 	/// its cookie file when `cookie` is given.
@@ -1543,6 +1745,8 @@ impl ChainSource {
 		m.clear_pool();
 		m.clear_gone();
 		m.clear_scanned();
+		m.clear_active_txs();
+		m.clear_explicit_blocks();
 		m.carried = None;
 		m.view_drops += 1;
 	}
@@ -1696,6 +1900,7 @@ impl ChainSource {
 		mempool.sort();
 		let key = ViewKey { tip, anchors: anchors_word, mempool };
 		m.note_tip(&info);
+		let clear_active = m.key.as_ref().is_some_and(|k| k.anchors != key.anchors);
 		match &m.key {
 			// The same tip and anchors, another mempool: only what the mempool
 			// fixes is read again. On a busy chain the mempool changes between
@@ -1707,6 +1912,9 @@ impl ChainSource {
 				m.clear_view();
 				m.clear_prefetched();
 				m.clear_scanned();
+				if clear_active {
+					m.clear_active_txs();
+				}
 				m.carried = carried;
 				m.view_drops += 1;
 				m.clear_pool();
@@ -1720,6 +1928,7 @@ impl ChainSource {
 		m.insert_pool(Self::read_key("getrawmempool", &[]), pool);
 		m.looked = Some(m.now());
 		m.looked_this_command = true;
+		m.looks += 1;
 		m.gaps = gaps;
 		Ok(extra)
 	}
@@ -2101,11 +2310,65 @@ impl ChainSource {
 			return;
 		}
 		let Ok(info) = self.info() else { return };
+		let tip_struct = Tip {
+			height: info.blocks,
+			hash: info.best_block_hash,
+			median_time: info.median_time.min(u32::MAX as u64) as u32,
+		};
+		let _ = self.reconcile_active_txs(&tip_struct);
+		if self.prove_active_txs(&tip_struct).is_err() {
+			return;
+		}
 		let tip = json!(info.best_block_hash.to_string());
-		let mut first = vec![("getblockheader".to_string(), vec![tip.clone(), json!(true)]), ("getblockheader".to_string(), vec![tip, json!(false)])];
-		first.extend(txids.iter().map(|t| ("getrawtransaction".to_string(), vec![json!(t.to_string()), json!(true)])));
+		let mut first = vec![
+			("getblockheader".to_string(), vec![tip.clone(), json!(true)]),
+			("getblockheader".to_string(), vec![tip, json!(false)]),
+		];
+		let (uncached_txids, cached_blocks) = {
+			let m = self.memo.lock().expect("the chain memo");
+			let active_valid = m.key.as_ref().is_some_and(|k| k.tip == tip_struct.hash.to_string())
+				&& m.active_chain_tip == Some((tip_struct.height, tip_struct.hash));
+			let mut uncached = Vec::new();
+			let mut blocks = Vec::new();
+			let mut seen_blocks = std::collections::HashSet::new();
+			for t in txids {
+				if active_valid && let Some(&(bh, _)) = m.active_txs.get(t) {
+					if seen_blocks.insert(bh) {
+						blocks.push(bh);
+					}
+				} else {
+					uncached.push(*t);
+				}
+			}
+			(uncached, blocks)
+		};
+		first.extend(uncached_txids.iter().map(|t| ("getrawtransaction".to_string(), vec![json!(t.to_string()), json!(true)])));
 		self.read_ahead(first);
-		self.read_ahead_tx_blocks(&info, txids);
+		let unop = self.tip_is_node_unoperational().unwrap_or(false);
+		if !cached_blocks.is_empty() {
+			let extra = {
+				let m = self.memo.lock().expect("the chain memo");
+				let mut reads = Vec::new();
+				for bh in cached_blocks {
+					let need_proof = !m.certified.contains(&bh) && !(unop && m.explicit_blocks.contains(&bh));
+					if !need_proof {
+						continue;
+					}
+					let bh_s = bh.to_string();
+					reads.push(("getblockheader".to_string(), vec![json!(bh_s.clone()), json!(true)]));
+					if !m.verified_tx_blocks.contains_key(&bh) {
+						reads.push(("getblockheader".to_string(), vec![json!(bh_s), json!(false)]));
+					}
+				}
+				reads
+			};
+			if !extra.is_empty() {
+				self.read_ahead(extra);
+			}
+		}
+		if !uncached_txids.is_empty() {
+			self.read_ahead_tx_blocks(&info, &uncached_txids);
+		}
 	}
 
 	fn read_ahead_tx_blocks(&self, info: &BlockchainInfo, txids: &[Txid]) {
@@ -2113,18 +2376,26 @@ impl ChainSource {
 			return;
 		}
 		let mut second = vec![];
+		let mut seen_blocks = std::collections::HashSet::new();
+		let mut seen_heights = std::collections::HashSet::new();
+		let mut prefetched_blocks = 0usize;
 		for t in txids {
 			match self.call::<Value>("getrawtransaction", &[json!(t.to_string()), json!(true)]) {
 				Ok(v) => if let Some(h) = v["blockhash"].as_str() {
-					second.push(("getblockheader".to_string(), vec![json!(h), json!(true)]));
-					let verified = BlockHash::from_str(h).ok()
-						.is_some_and(|bh| self.memo.lock().expect("the chain memo").verified_tx_blocks.contains_key(&bh));
-					if !verified {
-						second.push(("getblock".to_string(), vec![json!(h), json!(0)]));
+					if seen_blocks.insert(h.to_string()) {
+						second.push(("getblockheader".to_string(), vec![json!(h), json!(true)]));
+						let verified = BlockHash::from_str(h).ok()
+							.is_some_and(|bh| self.memo.lock().expect("the chain memo").verified_tx_blocks.contains_key(&bh));
+						if !verified && prefetched_blocks < PREFETCHED_CACHE_MOST {
+							second.push(("getblock".to_string(), vec![json!(h), json!(0)]));
+							prefetched_blocks += 1;
+						}
 					}
 					// Its height, from its confirmations in this view (tip height needs no getblockhash).
-					if let Some(h) = v["confirmations"].as_u64().filter(|c| *c >= 2).and_then(|c| info.blocks.checked_sub(c - 1)) {
-						second.push(("getblockhash".to_string(), vec![json!(h)]));
+					if let Some(height) = v["confirmations"].as_u64().filter(|c| *c >= 2).and_then(|c| info.blocks.checked_sub(c - 1)) {
+						if seen_heights.insert(height) {
+							second.push(("getblockhash".to_string(), vec![json!(height)]));
+						}
 					}
 				},
 				Err(_) => second.push(("getmempoolentry".to_string(), vec![json!(t.to_string())])),
@@ -2170,6 +2441,14 @@ impl ChainSource {
 				what: "block header",
 				error: format!("the node served verbose header {:?} for block {}", v["hash"], hash),
 			});
+		}
+		{
+			let mut m = self.memo.lock().expect("the chain memo");
+			if !v["posfinal"].is_null() {
+				m.insert_explicit_block(*hash);
+			} else {
+				m.remove_explicit_block(hash);
+			}
 		}
 		Ok(v)
 	}
@@ -2431,10 +2710,245 @@ impl ChainSource {
 		}
 	}
 
+	/// Reconciles [`Memo::active_txs`] when the chain's tip moves: keeps the
+	/// transactions at or below the highest common ancestor of the old tip and
+	/// the new one ([`Self::common_active_ancestor`]), forgets every other, and
+	/// forgets all when no common ancestor is proven. A block not proven on the
+	/// old tip's chain may have come from another branch: it is never taken as
+	/// evidence of where the branches part, and stays to be proven on the new
+	/// tip's ([`Self::prove_active_txs`]).
+	fn reconcile_active_txs(&self, tip: &Tip) -> Result<(), Error> {
+		let (prev, floor) = {
+			let m = self.memo.lock().expect("the chain memo");
+			if m.key.as_ref().is_none_or(|k| k.tip != tip.hash.to_string()) || m.active_txs.is_empty() {
+				return Ok(());
+			}
+			let Some(prev) = m.active_chain_tip.filter(|p| *p != (tip.height, tip.hash)) else { return Ok(()) };
+			(prev, m.active_unlinked_above.unwrap_or(0))
+		};
+		let ancestor = self.common_active_ancestor(tip, prev, floor)?.map(|(h, _)| h);
+		let mut m = self.memo.lock().expect("the chain memo");
+		let Some(ancestor) = ancestor.filter(|_| m.key.as_ref().is_some_and(|k| k.tip == tip.hash.to_string())) else {
+			m.clear_active_txs();
+			return Ok(());
+		};
+		let dropped: Vec<Txid> = m.active_txs.iter()
+			.filter(|(_, (_, h))| *h < floor || *h > ancestor)
+			.map(|(txid, _)| *txid).collect();
+		for txid in dropped {
+			m.remove_active_tx(&txid);
+		}
+		m.active_chain_tip = Some((tip.height, tip.hash));
+		Ok(())
+	}
+
+	/// Proves every block of [`Memo::active_txs`] read before the last look to
+	/// be on the chain ending at `tip`: its height is read again, past what the
+	/// view keeps, together with a look that still finds that tip. A node may
+	/// follow another branch for less than a view stands and come back, with
+	/// the same tip at both looks and a block of that branch read in between,
+	/// so the same tip says nothing of such a block. One found off the chain
+	/// drops the whole view, whose other answers may be of that branch too.
+	///
+	/// The node answers a batch's calls in turn and may move between two of
+	/// them: heights carried behind the look are followed by the tip read once
+	/// more, so that they stand between two reads of it, as those asked alone do.
+	///
+	/// Whether the tip stood and every such block was proven; an error when
+	/// the node did not say.
+	fn prove_active_txs(&self, tip: &Tip) -> Result<bool, Error> {
+		let due: Vec<(BlockHash, u64)> = {
+			let m = self.memo.lock().expect("the chain memo");
+			if m.key.as_ref().is_none_or(|k| k.tip != tip.hash.to_string()) {
+				return Ok(false);
+			}
+			if m.active_chain_tip != Some((tip.height, tip.hash)) {
+				return Ok(true);
+			}
+			m.active_blocks.iter().filter(|(_, b)| b.unproven_since.is_some_and(|l| l < m.looks))
+				.map(|(hash, b)| (*hash, b.height)).collect()
+		};
+		for chunk in due.chunks(BATCH_MOST - LOOK.len() - 1) {
+			let mut reads: Vec<(String, Vec<Value>)> = chunk.iter().map(|(_, h)| ("getblockhash".to_string(), vec![json!(*h)])).collect();
+			let tip_again = ("getblockchaininfo".to_string(), vec![]);
+			let mut m = self.memo.lock().expect("the chain memo");
+			let drops = m.view_drops;
+			let carry = m.batch == Some(true) && !m.unbatched.contains("getblockhash");
+			m.looked = None;
+			if carry {
+				reads.push(tip_again);
+			}
+			let answers = match self.look_with(&mut m, if carry { &reads } else { &[] }).map_err(node)? {
+				Some(mut answers) if carry => {
+					let after = kept_of(answers.pop().expect("the tip read last")).map_err(node)?;
+					if !after.is_ok_and(|v| v["bestblockhash"].as_str() == Some(tip.hash.to_string().as_str())) {
+						drop(m);
+						self.drop_view();
+						return Ok(false);
+					}
+					answers
+				},
+				// Asked alone: between two looks that find the same tip.
+				_ => {
+					reads.truncate(chunk.len());
+					let answers: Vec<_> = reads.iter().map(|(method, params)| self.ask(method, params)).collect();
+					m.asked += answers.len() as u64;
+					m.looked = None;
+					self.look_with(&mut m, &[]).map_err(node)?;
+					answers
+				},
+			};
+			if m.view_drops != drops {
+				return Ok(false);
+			}
+			for ((hash, _), answer) in chunk.iter().zip(answers) {
+				let on = match kept_of(answer).map_err(node)? {
+					Ok(v) => v.as_str().and_then(|s| BlockHash::from_str(s).ok()) == Some(*hash),
+					Err(_) => false,
+				};
+				if !on {
+					drop(m);
+					self.drop_view();
+					return Ok(false);
+				}
+				if let Some(b) = m.active_blocks.get_mut(hash) {
+					b.unproven_since = None;
+				}
+			}
+		}
+		Ok(true)
+	}
+
+	/// How many times the view was dropped: the same count at two moments, and
+	/// [`Self::still_stands`] at the second, say that what was read between
+	/// them is of one view.
+	pub(super) fn view_drops(&self) -> u64 {
+		self.memo.lock().expect("the chain memo").view_drops
+	}
+
+	/// Whether everything read since the view was dropped `drops` times is of
+	/// the chain ending at `tip`, as far as the node says now: a new look finds
+	/// that tip and the anchor word `anchors`, no look between found another,
+	/// and every block a transaction was found in is proven on that chain.
+	pub(super) fn still_stands(&self, tip: &Tip, anchors: &str, drops: u64) -> Result<bool, Error> {
+		self.memo.lock().expect("the chain memo").looked = None;
+		Ok(self.tip()?.hash == tip.hash
+			&& self.anchor_word()? == anchors
+			&& self.prove_active_txs(tip)?
+			&& self.view_drops() == drops)
+	}
+
+	/// Whether `hash`'s verified raw header commits to a non-zero parent hash
+	/// (or is height 0).
+	pub(super) fn raw_header_is_linked(&self, hash: &BlockHash) -> Result<bool, Error> {
+		let hdr = self.raw_header(hash)?;
+		Ok(u64::from(hdr.height) == 0 || hdr.prev_blockhash != zero_block_hash())
+	}
+
+	/// The active-chain block holding `txid` and its height, and whether the
+	/// block's header commits to a parent, when the block is proven on the
+	/// chain ending at `tip` ([`Self::prove_active_txs`]); `None` otherwise, or
+	/// when that view no longer stands.
+	pub(super) fn verified_active_block(&self, tip: &Tip, txid: &Txid) -> Option<(BlockHash, u64, bool)> {
+		let m = self.memo.lock().expect("the chain memo");
+		if m.active_chain_tip != Some((tip.height, tip.hash)) {
+			return None;
+		}
+		let &(bh, height) = m.active_txs.get(txid)?;
+		if m.active_blocks.get(&bh).is_none_or(|b| b.unproven_since.is_some()) {
+			return None;
+		}
+		let linked = height == 0 || m.verified_tx_blocks.get(&bh)
+			.is_some_and(|(hdr, _)| hdr.prev_blockhash != zero_block_hash());
+		Some((bh, height, linked))
+	}
+
+	/// The highest block both the chain ending at `tip` and the one ending at
+	/// `prev` hold, each walked back by the parent its raw header commits to,
+	/// [`CARRY_MOST`] blocks at most, and found by height in the active chain.
+	/// `None` when a header is missing or commits to no parent.
+	fn linked_ancestor(&self, tip: &Tip, prev: (u64, BlockHash)) -> Result<Option<(u64, BlockHash)>, Error> {
+		if tip.height.abs_diff(prev.0) > CARRY_MOST {
+			return Ok(None);
+		}
+		let (mut new, mut old) = ((tip.height, tip.hash), prev);
+		for _ in 0..=2 * CARRY_MOST {
+			if new == old {
+				return Ok((self.block_hash(new.0)? == Some(new.1)).then_some(new));
+			}
+			let side = if new.0 >= old.0 { &mut new } else { &mut old };
+			let Ok(hdr) = self.raw_header(&side.1) else { return Ok(None) };
+			if side.0 == 0 || u64::from(hdr.height) != side.0 || (side.0 > 1 && hdr.prev_blockhash == zero_block_hash()) {
+				return Ok(None);
+			}
+			*side = (side.0 - 1, hdr.prev_blockhash);
+		}
+		Ok(None)
+	}
+
+	/// Highest verified active-chain common ancestor between `tip` and a
+	/// previously verified active tip `prev`, provided no unlinked synthetic
+	/// block lies above that ancestor (`unlinked_floor`).
+	pub(super) fn common_active_ancestor(
+		&self,
+		tip: &Tip,
+		prev: (u64, BlockHash),
+		unlinked_floor: u64,
+	) -> Result<Option<(u64, BlockHash)>, Error> {
+		if prev == (tip.height, tip.hash) {
+			return Ok((unlinked_floor <= tip.height).then_some(prev));
+		}
+		if let Some(found) = self.linked_ancestor(tip, prev)? {
+			return Ok((unlinked_floor <= found.0).then_some(found));
+		}
+		if prev.0 <= tip.height
+			&& unlinked_floor == 0
+			&& self.block_hash(prev.0)? == Some(prev.1)
+			&& self.raw_header_is_linked(&prev.1).unwrap_or(false)
+		{
+			return Ok(Some(prev));
+		}
+		if let Some((fork_h, fork_hash)) = self.fork_height(&prev.1, Some(tip.height))? {
+			if unlinked_floor <= fork_h
+				&& (fork_h == 0 || self.raw_header_is_linked(&fork_hash).unwrap_or(false))
+			{
+				return Ok(Some((fork_h, fork_hash)));
+			}
+		}
+		Ok(None)
+	}
+
+	/// Batch-prefetches `getblockhash` for `heights` in [`BATCH_MOST`] chunks.
+	pub(super) fn read_ahead_block_hashes(&self, heights: &[u64]) {
+		if heights.len() < 2 {
+			return;
+		}
+		let calls: Vec<(String, Vec<Value>)> = heights.iter()
+			.map(|h| ("getblockhash".to_string(), vec![json!(*h)]))
+			.collect();
+		self.read_ahead(calls);
+	}
+
 	/// The active-chain block holding `txid`, and its height, verified against
 	/// the block's own bytes (hash, merkle root, witness commitment, txid
 	/// inclusion, and committed header height) and the active chain.
 	pub(crate) fn tx_block(&self, txid: &Txid) -> Result<Option<(BlockHash, u64)>, Error> {
+		if let Ok(tip) = self.tip() {
+			let _ = self.reconcile_active_txs(&tip);
+			// Not answered from the view either when the node does not say.
+			self.prove_active_txs(&tip)?;
+			let mut m = self.memo.lock().expect("the chain memo");
+			if m.key.as_ref().is_some_and(|k| k.tip == tip.hash.to_string())
+				&& m.active_chain_tip == Some((tip.height, tip.hash))
+				&& let Some(&(hash, height)) = m.active_txs.get(txid)
+			{
+				m.kept += 1;
+				return Ok(Some((hash, height)));
+			}
+		}
+		// The look the reads below start from: one made among them has the
+		// block proven again.
+		let look = self.memo.lock().expect("the chain memo").looks;
 		let params = [json!(txid.to_string()), json!(true)];
 		let v: Value = match self.call("getrawtransaction", &params) {
 			Ok(v) => v,
@@ -2514,13 +3028,60 @@ impl ChainSource {
 				height, hash, txid,
 			)));
 		}
+		{
+			let linked = height == 0 || raw_hdr.prev_blockhash != zero_block_hash();
+			let mut m = self.memo.lock().expect("the chain memo");
+			if m.key.as_ref().is_some_and(|k| k.tip == tip.hash.to_string()) {
+				m.insert_active_tx((tip.height, tip.hash), *txid, hash, height, linked, look);
+			}
+		}
 		Ok(Some((hash, height)))
+	}
+
+	/// Whether the active tip currently reports a node-global non-operational
+	/// explicit-finality state (`escapestall: true`, `peers_synced: false`, or
+	/// `anchorstatus: "standing"` with `chain_operational: false`) and no
+	/// unresolved conflict, under which no post-activation explicit block can
+	/// report `finalized: true`.
+	pub(super) fn tip_is_node_unoperational(&self) -> Result<bool, Error> {
+		let tip = self.tip()?;
+		let v = self.verbose_header(&tip.hash).map_err(node)?;
+		Ok(header_node_unoperational(&v))
+	}
+
+	/// Node-global non-operational explicit-finality snapshot at `tip_hash`
+	/// when the tip is active and free of unresolved conflicts; `None`
+	/// otherwise.
+	pub(super) fn tip_unoperational(&self, tip_hash: &BlockHash) -> Result<Option<TipUnoperational>, Error> {
+		let v = self.verbose_header(tip_hash).map_err(node)?;
+		if v["confirmations"].as_i64().is_some_and(|c| c < 1)
+			|| !header_node_unoperational(&v)
+		{
+			return Ok(None);
+		}
+		Ok(Some(TipUnoperational {
+			escape_stall: v["escapestall"].as_bool(),
+			peers_synced: v["peers_synced"].as_bool(),
+			anchor_status: v["anchorstatus"].as_str().map(str::to_string),
+			unresolved_conflict: v["unresolvedconflict"].as_bool(),
+			pos_final: v["posfinal"].as_bool(),
+			proof_height: v["proofheight"].as_i64(),
+			anchor_depth: v["anchordepth"].as_i64(),
+		}))
 	}
 
 	fn header_finality(&self, hash: &BlockHash) -> Result<HeaderFinality, Error> {
 		// A legacy certificate persists by block hash. Explicit proofs never enter this set.
-		if self.memo.lock().expect("the chain memo").certified.contains(hash) {
-			return Ok(HeaderFinality::Legacy(Some(true)));
+		let known_explicit_uncached = {
+			let m = self.memo.lock().expect("the chain memo");
+			if m.certified.contains(hash) {
+				return Ok(HeaderFinality::Legacy(Some(true)));
+			}
+			let view_key = Self::read_key("getblockheader", &[json!(hash.to_string()), json!(true)]);
+			m.explicit_blocks.contains(hash) && !m.view.contains_key(&view_key)
+		};
+		if known_explicit_uncached && self.tip_is_node_unoperational()? {
+			return Ok(HeaderFinality::Explicit { finalized: false, anchor_depth: None });
 		}
 		let v = self.verbose_header(hash).map_err(node)?;
 		let proof = HeaderFinality::from_header(&v);
@@ -4333,6 +4894,171 @@ pub fn unhex32(s: &str) -> Result<[u8; 32], Error> {
 #[cfg(test)]
 pub(crate) fn gap_serial() -> std::sync::MutexGuard<'static, ()> {
 	test::serial()
+}
+
+/// Tests only: a block of a [`ForkNode`], and the transaction it holds beside
+/// its coinbase.
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ForkBlock {
+	pub(crate) hash: BlockHash,
+	pub(crate) txid: Txid,
+	pub(crate) tx: Transaction,
+	block_hex: String,
+	header_hex: String,
+}
+
+/// Tests only: a node following one of two branches, `a` and `b`, that share
+/// heights 0 and 1, and told when to go from one to the other.
+#[cfg(test)]
+pub(crate) struct ForkNode {
+	pub(crate) url: String,
+	pub(crate) a: Vec<ForkBlock>,
+	pub(crate) b: Vec<ForkBlock>,
+	state: Arc<Mutex<ForkState>>,
+}
+
+#[cfg(test)]
+struct ForkState {
+	active: Vec<ForkBlock>,
+	/// The moves to come, in order: at the next call of a method, before it is
+	/// answered or after.
+	moves: VecDeque<(&'static str, bool, Vec<ForkBlock>)>,
+}
+
+#[cfg(test)]
+impl ForkNode {
+	/// On branch `a`, whose tip is at height `top_a`; `b`'s is at `top_b`.
+	/// With `stall`, every header reports an escape stall; without, a
+	/// committee certificate.
+	pub(crate) fn start(top_a: u32, top_b: u32, stall: bool) -> Self {
+		use elements::hashes::Hash as _;
+		let block = |height: u32, prev: BlockHash, tag: u8| -> ForkBlock {
+			let tx = |previous_output: OutPoint| Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn {
+					previous_output,
+					script_sig: Script::from(vec![0x03, height as u8, tag, 0x01]),
+					sequence: elements::Sequence::MAX,
+					..Default::default()
+				}],
+				output: vec![TxOut::default()],
+			};
+			let held = tx(OutPoint::new(Txid::from_byte_array([tag; 32]), height));
+			let mut blk = Block {
+				header: BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 1_800_000_000 + height * 60,
+					height,
+					bitcoin_anchor: Some((50 + 20 * height, BlockHash::from_byte_array([height as u8 + 1; 32]))),
+					pos_witness: None,
+					ext: elements::BlockExtData::Proof { challenge: Script::new(), solution: Script::new() },
+				},
+				txdata: vec![tx(OutPoint::null()), held.clone()],
+			};
+			commit_block_witnesses(&mut blk);
+			ForkBlock {
+				hash: blk.block_hash(),
+				txid: held.txid(),
+				tx: held,
+				block_hex: hex(&elements::encode::serialize(&blk)),
+				header_hex: hex(&elements::encode::serialize(&blk.header)),
+			}
+		};
+		let mut shared = vec![block(0, BlockHash::all_zeros(), 1)];
+		shared.push(block(1, shared[0].hash, 1));
+		let branch = |tag: u8, to: u32| {
+			let mut b = shared.clone();
+			for h in 2..=to {
+				b.push(block(h, b[h as usize - 1].hash, tag));
+			}
+			b
+		};
+		let (a, b) = (branch(0xaa, top_a), branch(0xbb, top_b));
+		let every: Vec<(u64, ForkBlock)> = a.iter().enumerate().chain(b.iter().enumerate()).map(|(h, x)| (h as u64, x.clone())).collect();
+		let state = Arc::new(Mutex::new(ForkState { active: a.clone(), moves: VecDeque::new() }));
+		let served = state.clone();
+		let (url, _) = test::spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let p = |i: usize| call["params"][i].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let chain = {
+				let mut s = served.lock().unwrap();
+				let due = |s: &ForkState, before: bool| s.moves.front().is_some_and(|(m, b, _)| *m == method && *b == before);
+				if due(&s, true) {
+					s.active = s.moves.pop_front().expect("due").2;
+				}
+				let chain = s.active.clone();
+				if due(&s, false) {
+					s.active = s.moves.pop_front().expect("due").2;
+				}
+				chain
+			};
+			let top = chain.len() as u64 - 1;
+			let refused = |code: i64| json!({"id": id, "result": null, "error": {"code": code, "message": "not found"}});
+			let of = |hash: &Value| every.iter().find(|(_, x)| hash.as_str() == Some(&x.hash.to_string())).cloned();
+			let result = match method {
+				"getblockchaininfo" => json!({"chain": "test", "blocks": top, "headers": top, "bestblockhash": chain[top as usize].hash.to_string(),
+					"mediantime": 1_800_000_000u64 + top * 60, "initialblockdownload": false}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				"getblockhash" => match p(0).as_u64().and_then(|h| chain.get(h as usize)) {
+					Some(x) => json!(x.hash.to_string()),
+					None => return refused(-8),
+				},
+				"getblock" => match of(&p(0)) { Some((_, x)) => json!(x.block_hex), None => return refused(-5) },
+				"getblockheader" => match of(&p(0)) {
+					Some((_, x)) if p(1) == json!(false) => json!(x.header_hex),
+					Some((h, x)) => {
+						let on = chain.get(h as usize).is_some_and(|c| c.hash == x.hash);
+						let mut v = json!({"hash": x.hash.to_string(), "height": h, "confirmations": if on { (top - h) as i64 + 1 } else { -1 }});
+						let proof = if stall {
+							json!({"posfinal": false, "anchordepth": 0, "proofheight": -1, "anchorstatus": "undecided", "unresolvedconflict": false,
+								"escapestall": true, "peers_synced": true, "chain_operational": false})
+						} else {
+							json!({"poscertified": true})
+						};
+						v.as_object_mut().expect("an object").extend(proof.as_object().expect("an object").clone());
+						v
+					},
+					None => return refused(-5),
+				},
+				"getrawtransaction" => match chain.iter().enumerate().find(|(_, x)| p(0).as_str() == Some(&x.txid.to_string())) {
+					Some((h, x)) => json!({"txid": p(0), "blockhash": x.hash.to_string(), "confirmations": top - h as u64 + 1}),
+					None => return refused(-5),
+				},
+				"getfeeexchangerates" => json!({}),
+				"getsupervisedassets" => json!([]),
+				_ => return refused(-5),
+			};
+			json!({"id": id, "result": result, "error": null})
+		});
+		Self { url, a, b, state }
+	}
+
+	/// The node follows `chain` from now on.
+	pub(crate) fn follow(&self, chain: &[ForkBlock]) {
+		self.state.lock().unwrap().active = chain.to_vec();
+	}
+
+	/// After the moves already to come, the node goes to `chain` at the next
+	/// call of `method`, which it answers from there.
+	pub(crate) fn then_at(&self, method: &'static str, chain: &[ForkBlock]) {
+		self.state.lock().unwrap().moves.push_back((method, true, chain.to_vec()));
+	}
+
+	/// As [`Self::then_at`], the call answered from the chain it leaves.
+	pub(crate) fn then_after(&self, method: &'static str, chain: &[ForkBlock]) {
+		self.state.lock().unwrap().moves.push_back((method, false, chain.to_vec()));
+	}
+
+	/// Whether every move was made.
+	pub(crate) fn settled(&self) -> bool {
+		self.state.lock().unwrap().moves.is_empty()
+	}
 }
 
 /// Test helper: ensures `block` begins with a coinbase transaction, adds a
@@ -7979,7 +8705,7 @@ mod test {
 	/// Start a minimal local mock HTTP JSON-RPC server driven by `handler`
 	/// (called per JSON-RPC call inside single or batch requests), returning
 	/// its URL and shared `(http_requests, method_counts)` counters.
-	fn spawn_mock_rpc<F>(handler: F) -> (String, Arc<Mutex<(usize, HashMap<String, usize>)>>)
+	pub(super) fn spawn_mock_rpc<F>(handler: F) -> (String, Arc<Mutex<(usize, HashMap<String, usize>)>>)
 	where
 		F: Fn(&Value) -> Value + Send + Sync + 'static,
 	{
@@ -10381,5 +11107,514 @@ mod test {
 		assert_eq!(r_b, vec![true, true, true]);
 		assert_eq!(*raw_tx_calls.lock().unwrap(), 0,
 			"batching node with more uncached mempool txs than outpoints must skip snapshot");
+	}
+
+	/// `Memo::active_txs` and node-global unoperational explicit tip detection
+	/// (`escapestall: true`, `peers_synced: false`, untrusted clock) eliminate
+	/// redundant `getrawtransaction`, `getblock`, and explicit `getblockheader`
+	/// RPCs across commands, mempool churn, and chain growth while preserving
+	/// certified legacy finality and evicting reorged heights immediately.
+	#[test]
+	fn active_txs_and_unoperational_tip_cache_across_growth_and_evict_on_reorg() {
+		use elements::hashes::Hash as _;
+
+		let make_block = |height: u32, anchor_h: u32, prev: BlockHash, tag: u8| {
+			let coinbase = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::null(),
+					script_sig: Script::from(vec![0x04, (height & 0xff) as u8, tag, 0x77, 0x01]),
+					sequence: elements::Sequence::MAX,
+					..Default::default()
+				}],
+				output: vec![TxOut::default()],
+			};
+			let tx = Transaction {
+				version: 2,
+				lock_time: elements::LockTime::ZERO,
+				input: vec![elements::TxIn {
+					previous_output: OutPoint::new(Txid::from_byte_array([tag; 32]), height),
+					sequence: elements::Sequence::MAX,
+					..Default::default()
+				}],
+				output: vec![TxOut { value: elements::confidential::Value::Explicit(1_000 + u64::from(height)), ..Default::default() }],
+			};
+			let txid = tx.txid();
+			let mut blk = Block {
+				header: BlockHeader {
+					version: 0x20000000,
+					prev_blockhash: prev,
+					merkle_root: elements::TxMerkleNode::all_zeros(),
+					time: 1_800_000_000 + height * 60,
+					height,
+					bitcoin_anchor: Some((anchor_h, BlockHash::from_byte_array([anchor_h as u8; 32]))),
+					pos_witness: None,
+					ext: elements::BlockExtData::Proof {
+						challenge: Script::new(),
+						solution: Script::new(),
+					},
+				},
+				txdata: vec![coinbase, tx.clone()],
+			};
+			commit_block_witnesses(&mut blk);
+			let hash = blk.block_hash();
+			(
+				tx,
+				hash,
+				txid,
+				hex(&elements::encode::serialize(&blk)),
+				hex(&elements::encode::serialize(&blk.header)),
+			)
+		};
+
+		let (_, h0, tx_leg, b0_hex, hdr0_hex) = make_block(0, 50, BlockHash::all_zeros(), 0x10);
+		let (_, h1, tx1, b1_hex, hdr1_hex) = make_block(1, 51, h0, 0x11);
+		let (tx2_raw, h2, tx2, b2_hex, hdr2_hex) = make_block(2, 52, h1, 0x12);
+		let (_, h3, tx3, b3_hex, hdr3_hex) = make_block(3, 53, h2, 0x13);
+		let (_, h4, _, b4_hex, hdr4_hex) = make_block(4, 54, h3, 0x14);
+
+		// Reorg branch forking at height 1 (`h2_fork` -> `h3_fork`, re-mining `tx2` at height 3 and dropping `tx3`).
+		let (_, h2_fork, _, b2_fork_hex, hdr2_fork_hex) = make_block(2, 55, h1, 0x22);
+
+		let mut b3_fork_blk = Block {
+			header: BlockHeader {
+				version: 0x20000000,
+				prev_blockhash: h2_fork,
+				merkle_root: elements::TxMerkleNode::all_zeros(),
+				time: 1_800_000_000 + 3 * 60,
+				height: 3,
+				bitcoin_anchor: Some((56, BlockHash::from_byte_array([56; 32]))),
+				pos_witness: None,
+				ext: elements::BlockExtData::Proof {
+					challenge: Script::new(),
+					solution: Script::new(),
+				},
+			},
+			txdata: vec![
+				Transaction {
+					version: 2,
+					lock_time: elements::LockTime::ZERO,
+					input: vec![elements::TxIn {
+						previous_output: OutPoint::null(),
+						script_sig: Script::from(vec![0x04, 0x03, 0x33, 0x88, 0x01]),
+						sequence: elements::Sequence::MAX,
+						..Default::default()
+					}],
+					output: vec![TxOut::default()],
+				},
+				tx2_raw,
+			],
+		};
+		commit_block_witnesses(&mut b3_fork_blk);
+		let h3_fork = b3_fork_blk.block_hash();
+		let b3_fork_hex = hex(&elements::encode::serialize(&b3_fork_blk));
+		let hdr3_fork_hex = hex(&elements::encode::serialize(&b3_fork_blk.header));
+
+		#[derive(Clone, Copy)]
+		enum UnopKind {
+			Operational,
+			EscapeStall,
+			PeersUnsynced,
+			UntrustedClock,
+		}
+
+		struct MockState {
+			tip_h: u64,
+			tip_hash: BlockHash,
+			mode: UnopKind,
+			mempool: Vec<String>,
+			by_height: HashMap<u64, BlockHash>,
+			by_tx: HashMap<String, BlockHash>,
+			rawtx_queried: Vec<String>,
+			hdr_verbose_queried: Vec<String>,
+			blk_queried: Vec<String>,
+		}
+
+		let mut by_blk: HashMap<String, (u64, Option<BlockHash>, String, String, bool)> = HashMap::new();
+		by_blk.insert(h0.to_string(), (0, None, b0_hex, hdr0_hex, false));
+		by_blk.insert(h1.to_string(), (1, Some(h0), b1_hex, hdr1_hex, true));
+		by_blk.insert(h2.to_string(), (2, Some(h1), b2_hex, hdr2_hex, true));
+		by_blk.insert(h3.to_string(), (3, Some(h2), b3_hex, hdr3_hex, true));
+		by_blk.insert(h4.to_string(), (4, Some(h3), b4_hex, hdr4_hex, true));
+		by_blk.insert(h2_fork.to_string(), (2, Some(h1), b2_fork_hex, hdr2_fork_hex, true));
+		by_blk.insert(h3_fork.to_string(), (3, Some(h2_fork), b3_fork_hex, hdr3_fork_hex, true));
+
+		let st = Arc::new(Mutex::new(MockState {
+			tip_h: 3,
+			tip_hash: h3,
+			mode: UnopKind::Operational,
+			mempool: vec![],
+			by_height: HashMap::from([(0, h0), (1, h1), (2, h2), (3, h3)]),
+			by_tx: HashMap::from([
+				(tx_leg.to_string(), h0),
+				(tx1.to_string(), h1),
+				(tx2.to_string(), h2),
+				(tx3.to_string(), h3),
+			]),
+			rawtx_queried: vec![],
+			hdr_verbose_queried: vec![],
+			blk_queried: vec![],
+		}));
+		let st_srv = st.clone();
+
+		let (url, _) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let method = call["method"].as_str().unwrap_or("");
+			let params = call["params"].as_array().cloned().unwrap_or_default();
+			let mut s = st_srv.lock().unwrap();
+			let res = match method {
+				"getblockchaininfo" => json!({
+					"chain": "test", "blocks": s.tip_h, "headers": s.tip_h,
+					"bestblockhash": s.tip_hash.to_string(),
+					"mediantime": 1_800_000_000u64 + s.tip_h * 60,
+					"initialblockdownload": false,
+				}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!(s.mempool),
+				"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not in mempool"}}),
+				"getblockhash" => {
+					let h = params[0].as_u64().unwrap_or(u64::MAX);
+					match s.by_height.get(&h) {
+						Some(bh) => json!(bh.to_string()),
+						None => return json!({"id": id, "result": null, "error": {"code": -8, "message": "out of range"}}),
+					}
+				},
+				"getblock" => {
+					let q = params[0].as_str().unwrap_or("").to_string();
+					s.blk_queried.push(q.clone());
+					match by_blk.get(&q) {
+						Some((_, _, bhex, _, _)) => json!(bhex),
+						None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+					}
+				},
+				"getblockheader" => {
+					let q = params[0].as_str().unwrap_or("").to_string();
+					let verbose = params.get(1) == Some(&json!(true));
+					let Some((h, prev_bh, _, hdr_hex, is_explicit)) = by_blk.get(&q) else {
+						return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}});
+					};
+					if !verbose {
+						json!(hdr_hex)
+					} else {
+						s.hdr_verbose_queried.push(q.clone());
+						let active = s.by_height.get(h).is_some_and(|bh| bh.to_string() == q);
+						let confs: i64 = if active { (s.tip_h.saturating_sub(*h) + 1) as i64 } else { -1 };
+						let mut out = if !*is_explicit {
+							json!({"hash": q, "height": *h, "confirmations": confs, "poscertified": true, "mediantime": 1_800_000_000u64})
+						} else {
+							let (anchor_st, stall, peers, op) = match s.mode {
+								UnopKind::Operational => ("standing", false, true, true),
+								UnopKind::EscapeStall => ("undecided", true, true, false),
+								UnopKind::PeersUnsynced => ("undecided", false, false, false),
+								UnopKind::UntrustedClock => ("standing", false, true, false),
+							};
+							json!({
+								"hash": q, "height": *h, "confirmations": confs,
+								"posfinal": true, "anchordepth": 3, "proofheight": s.tip_h,
+								"anchorstatus": anchor_st, "unresolvedconflict": false,
+								"escapestall": stall, "peers_synced": peers, "chain_operational": op,
+								"mediantime": 1_800_000_000u64 + *h * 60,
+							})
+						};
+						if let Some(p) = prev_bh {
+							out["previousblockhash"] = json!(p.to_string());
+						}
+						out
+					}
+				},
+				"getrawtransaction" => {
+					let t = params[0].as_str().unwrap_or("").to_string();
+					s.rawtx_queried.push(t.clone());
+					match s.by_tx.get(&t) {
+						Some(bh) => {
+							let &(h, _, _, _, _) = &by_blk[&bh.to_string()];
+							json!({"txid": t, "blockhash": bh.to_string(), "confirmations": s.tip_h.saturating_sub(h) + 1})
+						},
+						None => return json!({"id": id, "result": null, "error": {"code": -5, "message": "not found"}}),
+					}
+				},
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": res, "error": null})
+		});
+
+		let c = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+		let all_txs = [tx_leg, tx1, tx2, tx3];
+
+		// 1. Warm on operational chain: legacy block (h0) and explicit blocks (h1..=h3) are all Final.
+		c.read_ahead_finality(&all_txs);
+		for tx in all_txs {
+			assert!(c.finality(&tx).unwrap().is_final(), "{} must be final when operational", tx);
+		}
+
+		// 2. Under all three node-global unoperational modes + mempool churn:
+		//    - legacy block h0 stays Final (0 header re-reads via Memo::certified);
+		//    - explicit blocks h1..=h3 resolve as Unsettled with ONLY 1 tip getblockheader call
+		//      and 0 getrawtransaction / 0 getblock calls.
+		for (idx, mode) in [UnopKind::EscapeStall, UnopKind::PeersUnsynced, UnopKind::UntrustedClock].into_iter().enumerate() {
+			{
+				let mut s = st.lock().unwrap();
+				s.mode = mode;
+				s.mempool = vec![format!("{:064x}", idx + 1)];
+				s.rawtx_queried.clear();
+				s.hdr_verbose_queried.clear();
+				s.blk_queried.clear();
+			}
+			c.new_command();
+			c.read_ahead_finality(&all_txs);
+			assert!(c.finality(&tx_leg).unwrap().is_final(), "certified legacy block must stay Final under node-unoperational tip");
+			for (eh, etx) in [(1, tx1), (2, tx2), (3, tx3)] {
+				assert_eq!(c.finality(&etx).unwrap(), Finality::Unsettled { height: eh });
+			}
+			let s = st.lock().unwrap();
+			assert!(s.rawtx_queried.is_empty(), "active_txs must serve tx locations across mempool churn: {:?}", s.rawtx_queried);
+			assert!(s.blk_queried.is_empty(), "verified_tx_blocks must prevent block re-fetch: {:?}", s.blk_queried);
+			assert_eq!(s.hdr_verbose_queried, vec![h3.to_string()], "only tip verbose header should be read");
+		}
+
+		// 3. Chain grows to height 4 under EscapeStall: active_txs carries across growth with 0 rawtx / 0 block calls.
+		{
+			let mut s = st.lock().unwrap();
+			s.mode = UnopKind::EscapeStall;
+			s.tip_h = 4;
+			s.tip_hash = h4;
+			s.by_height.insert(4, h4);
+			s.rawtx_queried.clear();
+			s.hdr_verbose_queried.clear();
+			s.blk_queried.clear();
+		}
+		c.new_command();
+		c.read_ahead_finality(&all_txs);
+		assert!(c.finality(&tx_leg).unwrap().is_final());
+		for (eh, etx) in [(1, tx1), (2, tx2), (3, tx3)] {
+			assert_eq!(c.finality(&etx).unwrap(), Finality::Unsettled { height: eh });
+		}
+		{
+			let s = st.lock().unwrap();
+			assert!(s.rawtx_queried.is_empty(), "active_txs must carry across chain growth: {:?}", s.rawtx_queried);
+			assert!(s.blk_queried.is_empty());
+			assert_eq!(s.hdr_verbose_queried, vec![h4.to_string()]);
+		}
+
+		// 4. Reorg replaces heights 2..=4 with `h2_fork -> h3_fork` (`tx2` moved to height 3, `tx3` dropped):
+		//    evicts heights > 1 while preserving `tx_leg` (height 0) and `tx1` (height 1) with 0 rawtx calls for them.
+		{
+			let mut s = st.lock().unwrap();
+			s.tip_h = 3;
+			s.tip_hash = h3_fork;
+			s.by_height.remove(&4);
+			s.by_height.insert(2, h2_fork);
+			s.by_height.insert(3, h3_fork);
+			s.by_tx.insert(tx2.to_string(), h3_fork);
+			s.by_tx.remove(&tx3.to_string());
+			s.rawtx_queried.clear();
+			s.hdr_verbose_queried.clear();
+			s.blk_queried.clear();
+		}
+		c.new_command();
+		c.read_ahead_finality(&all_txs);
+		assert!(c.finality(&tx_leg).unwrap().is_final());
+		assert_eq!(c.finality(&tx1).unwrap(), Finality::Unsettled { height: 1 });
+		assert_eq!(c.finality(&tx2).unwrap(), Finality::Unsettled { height: 3 });
+		assert_eq!(c.finality(&tx3).unwrap(), Finality::NotInChain { in_mempool: false });
+		{
+			let s = st.lock().unwrap();
+			assert!(!s.rawtx_queried.contains(&tx_leg.to_string()), "height 0 below fork must not be re-queried");
+			assert!(!s.rawtx_queried.contains(&tx1.to_string()), "height 1 at fork ancestor must not be re-queried");
+			assert!(s.rawtx_queried.contains(&tx2.to_string()), "reorged tx2 above fork must be re-queried live");
+			assert!(s.rawtx_queried.contains(&tx3.to_string()), "reorged tx3 above fork must be re-queried live");
+		}
+	}
+
+	/// A view stands for up to [`VIEW_FOR`] while the node's own reads answer
+	/// from whatever chain it follows by then. A transaction read in a view of
+	/// the old tip, after the node reorganised, names a block of the new
+	/// branch: it must not pass for evidence that what was read below it on
+	/// the old branch is still in the chain.
+	#[test]
+	fn active_txs_read_across_a_reorg_within_one_view_keep_no_stale_ancestor() {
+		// Heights 0 and 1 shared, then two branches: 2a..=4a and 2b..=5b.
+		let node = ForkNode::start(4, 5, true);
+		let (tx_shared, tx_a2, tx_b3) = (node.a[1].txid, node.a[2].txid, node.b[3].txid);
+
+		let c = ChainSource::new(&node.url, Some("u"), Some("p"), None).held_still();
+		assert!(c.finality(&tx_shared).unwrap().in_chain());
+		assert!(c.finality(&tx_a2).unwrap().in_chain());
+		// The node reorganises; the view of 4a still stands.
+		node.follow(&node.b);
+		assert_eq!(c.finality(&tx_b3).unwrap(), Finality::Unsettled { height: 3 });
+		assert_eq!(c.tip().unwrap().hash, node.a[4].hash, "the old view still stands");
+		// The next command sees 5b.
+		c.new_command();
+		assert_eq!(c.finality(&tx_a2).unwrap(), Finality::NotInChain { in_mempool: false },
+			"a transaction only the old branch held must be seen out of the chain at once");
+		assert_eq!(c.finality(&tx_shared).unwrap(), Finality::Unsettled { height: 1 });
+		assert_eq!(c.finality(&tx_b3).unwrap(), Finality::Unsettled { height: 3 });
+	}
+
+	/// The node goes to another branch and comes back to the same tip (or to
+	/// a block on top of it) within one view: what was read of the other
+	/// branch meanwhile, kept under a tip that never seemed to move, is never
+	/// taken as proven, and is not answered once the view is looked at again.
+	#[test]
+	fn active_txs_read_on_a_branch_the_node_came_back_from_are_not_kept() {
+		for batch in [true, false] {
+			for grown in [false, true] {
+				let node = ForkNode::start(5, 5, true);
+				let a4 = &node.a[..=4];
+				node.follow(a4);
+				let (tx_shared, tx_a2, tx_b3) = (node.a[1].txid, node.a[2].txid, node.b[3].txid);
+				let c = ChainSource::new(&node.url, Some("u"), Some("p"), None).held_still();
+				if !batch {
+					let mut m = c.memo.lock().unwrap();
+					m.batch = Some(false);
+					m.refused_batch = Some(m.now());
+				}
+				let ctx = format!("batch {}, grown {}", batch, grown);
+
+				// The view of 4a, a transaction of it proven by a second look.
+				assert_eq!(c.tx_block(&tx_shared).unwrap(), Some((node.a[1].hash, 1)), "{}", ctx);
+				let tip = c.tip().unwrap();
+				assert_eq!(c.verified_active_block(&tip, &tx_shared), None, "read, not proven: {}", ctx);
+				let (anchors, drops) = (c.anchor_word().unwrap(), c.view_drops());
+				assert!(c.still_stands(&tip, &anchors, drops).unwrap(), "{}", ctx);
+				assert_eq!(c.verified_active_block(&tip, &tx_shared), Some((node.a[1].hash, 1, true)), "{}", ctx);
+
+				// 4a -> b: read within the view of 4a.
+				node.follow(&node.b);
+				assert_eq!(c.tx_block(&tx_b3).unwrap(), Some((node.b[3].hash, 3)), "{}", ctx);
+				assert_eq!(c.tip().unwrap(), tip, "the view of 4a still stands: {}", ctx);
+				assert_eq!(c.verified_active_block(&tip, &tx_b3), None, "{}", ctx);
+
+				// b -> 4a (or 5a, on top of it).
+				node.follow(if grown { &node.a } else { a4 });
+				c.new_command();
+				assert_eq!(c.tip().unwrap().hash, if grown { node.a[5].hash } else { tip.hash }, "{}", ctx);
+				assert_eq!(c.tx_block(&tx_b3).unwrap(), None, "a block of the branch left is not in the chain: {}", ctx);
+				let tip = c.tip().unwrap();
+				assert_eq!(c.verified_active_block(&tip, &tx_b3), None, "{}", ctx);
+				assert_eq!(c.finality(&tx_b3).unwrap(), Finality::NotInChain { in_mempool: false }, "{}", ctx);
+				assert!(!c.still_stands(&tip, &anchors, drops).unwrap(), "what was read since then is of two branches: {}", ctx);
+				assert_eq!(c.tx_block(&tx_a2).unwrap(), Some((node.a[2].hash, 2)), "{}", ctx);
+				assert_eq!(c.tx_block(&tx_shared).unwrap(), Some((node.a[1].hash, 1)), "{}", ctx);
+
+				// The same, found by the look that ends a pass.
+				c.drop_view();
+				assert_eq!(c.tip().unwrap(), tip, "{}", ctx);
+				let drops = c.view_drops();
+				node.follow(&node.b);
+				assert!(c.tx_block(&node.b[2].txid).unwrap().is_some(), "{}", ctx);
+				node.follow(if grown { &node.a } else { a4 });
+				assert!(!c.still_stands(&tip, &anchors, drops).unwrap(), "{}", ctx);
+				assert_eq!(c.verified_active_block(&tip, &node.b[2].txid), None, "{}", ctx);
+			}
+		}
+	}
+
+	/// The node goes to another branch between two calls of the batch that
+	/// proves a block: the look at its head finds the old tip, the height after
+	/// it the other branch's block, which is not proven on the old tip's chain.
+	#[test]
+	fn a_block_is_not_proven_by_a_batch_the_node_moved_within() {
+		let node = ForkNode::start(4, 5, true);
+		let tx_b3 = node.b[3].txid;
+		let c = ChainSource::new(&node.url, Some("u"), Some("p"), None).held_still();
+		let tip = c.tip().unwrap();
+		let (anchors, drops) = (c.anchor_word().unwrap(), c.view_drops());
+		assert_eq!(c.memo.lock().unwrap().batch, Some(true));
+		node.follow(&node.b);
+		assert_eq!(c.tx_block(&tx_b3).unwrap(), Some((node.b[3].hash, 3)));
+		// On a for the look, and for the one the heights are carried with; on
+		// b from the call after that one.
+		node.follow(&node.a);
+		node.then_after("getblockchaininfo", &node.a);
+		node.then_after("getblockchaininfo", &node.b);
+		assert!(!c.still_stands(&tip, &anchors, drops).unwrap());
+		assert!(node.settled(), "the node moved within the batch");
+		assert_eq!(c.verified_active_block(&tip, &tx_b3), None);
+	}
+
+	/// The blocks of `active_txs` are those holding one of them: making room
+	/// among the transactions makes room among the blocks, and drops what the
+	/// view keeps of a transaction whose block was not proven.
+	#[test]
+	fn active_blocks_are_bounded_with_active_txs() {
+		use elements::hashes::Hash as _;
+		let id = |i: u32| { let mut b = [0u8; 32]; b[..4].copy_from_slice(&i.to_le_bytes()); b };
+		let tx = |i: u32| Txid::from_byte_array(id(i));
+		let block = |i: u32| BlockHash::from_byte_array(id(i));
+		let tip = (9_999_999, block(u32::MAX));
+		let mut m = Memo::default();
+		let kept = |i: u32| ChainSource::read_key("getrawtransaction", &[json!(tx(i).to_string()), json!(true)]);
+		m.insert_view(kept(0), Ok(json!({"blockhash": "x"})));
+		m.insert_view(kept(1), Ok(json!({"blockhash": "x"})));
+		// Two transactions in each of the first two blocks, one in every other.
+		for i in 0..4 {
+			m.insert_active_tx(tip, tx(i), block(i / 2), 1, true, 0);
+		}
+		m.insert_active_tx(tip, tx(0), block(0), 1, true, 0);
+		assert_eq!((m.active_blocks.len(), m.active_blocks[&block(0)].txs), (2, 2), "read again, counted once");
+		let most = ACTIVE_TXS_MOST as u32;
+		for i in 4..most {
+			m.insert_active_tx(tip, tx(i), block(i), 1, true, 0);
+		}
+		assert_eq!((m.active_txs.len(), m.active_blocks.len()), (ACTIVE_TXS_MOST, ACTIVE_TXS_MOST - 2));
+		// The oldest is tx 1 (tx 0 was read again since).
+		m.insert_active_tx(tip, tx(most), block(most), 1, true, 0);
+		assert_eq!(m.active_blocks[&block(0)].txs, 1);
+		assert!(!m.view.contains_key(&kept(1)) && m.view.contains_key(&kept(0)));
+		for i in 1..=100 {
+			m.insert_active_tx(tip, tx(most + i), block(most + i), 1, true, 0);
+		}
+		assert!(!m.active_blocks.contains_key(&block(0)) && !m.active_blocks.contains_key(&block(1)));
+		assert_eq!(m.active_txs.len(), ACTIVE_TXS_MOST);
+		assert_eq!(m.active_blocks.values().map(|b| b.txs).sum::<usize>(), ACTIVE_TXS_MOST);
+		m.clear_active_txs();
+		assert!(m.active_blocks.is_empty());
+	}
+
+	/// Every window holds at most [`FINALITY_PREFETCH_CHUNK`] distinct
+	/// transactions, covers each item it reaches whole, and the next is asked
+	/// for only once it is consumed.
+	#[test]
+	fn finality_windows_hold_a_chunk_of_distinct_transactions() {
+		use elements::hashes::Hash as _;
+		let tx = |i: usize| { let mut b = [0u8; 32]; b[..8].copy_from_slice(&(i as u64).to_le_bytes()); Txid::from_byte_array(b) };
+		// Two each, one of them shared by three items; some with none.
+		let items: Vec<Vec<Txid>> = (0..300).map(|i| if i % 50 == 7 { vec![] } else { vec![tx(i), tx(1_000 + i / 3), tx(i)] }).collect();
+		let mut windows = FinalityWindows::new(items.clone());
+		let (mut held, mut asked) = (BTreeSet::new(), 0);
+		for (i, item) in items.iter().enumerate() {
+			if let Some(w) = windows.at(i) {
+				assert_eq!(w.iter().collect::<BTreeSet<_>>().len(), w.len(), "each once");
+				assert!(w.len() <= FINALITY_PREFETCH_CHUNK, "{} at {}", w.len(), i);
+				held = w.into_iter().collect();
+				asked += 1;
+			}
+			assert!(item.iter().all(|t| held.contains(t)), "item {} is read ahead", i);
+		}
+		assert!(asked <= 8, "{} windows for some 400 transactions", asked);
+		// Items passed over are read ahead for no one; one larger than a
+		// window fills one.
+		let mut windows = FinalityWindows::new(vec![vec![tx(1)], (0..200).map(tx).collect(), vec![tx(500)]]);
+		assert_eq!(windows.at(0), Some(vec![tx(1)]));
+		assert_eq!(windows.at(1).map(|w| w.len()), Some(FINALITY_PREFETCH_CHUNK));
+		assert_eq!(windows.at(2), Some(vec![tx(500)]));
+		assert_eq!((windows.at(2), windows.at(3)), (None, None));
+	}
+
+	/// No header stands for every block's verdict while it reports an
+	/// unresolved conflict, or does not say there is none.
+	#[test]
+	fn an_unresolved_conflict_is_no_node_wide_stall() {
+		let header = json!({"posfinal": false, "anchordepth": 0, "proofheight": -1, "anchorstatus": "undecided",
+			"unresolvedconflict": false, "escapestall": true, "peers_synced": true, "chain_operational": false});
+		assert!(header_node_unoperational(&header));
+		for conflict in [json!(true), Value::Null] {
+			let mut h = header.clone();
+			h["unresolvedconflict"] = conflict;
+			assert!(!header_node_unoperational(&h), "{}", h);
+		}
 	}
 }
