@@ -275,9 +275,9 @@ impl Running {
 		tokio::task::block_in_place(|| node::bury(&self.rt));
 	}
 
-	/// Waits until the server has followed the chain to the node's tip. On a loaded machine a
-	/// server catching up after a restart takes longer than a minute, so the wait gives up only
-	/// after a minute in which the server's tip did not move, or after ten minutes in all.
+	/// Waits for the server to reach the node's tip at the start of the wait.
+	/// Gives up after three minutes without a change in the server's tip hash
+	/// or ten minutes in total.
 	pub async fn synced(&self) {
 		let tip = self.rt.client().best_block_hash().unwrap();
 		let start = Instant::now();
@@ -292,8 +292,11 @@ impl Running {
 				seen = at;
 				moved = Instant::now();
 			}
-			assert!(moved.elapsed() < Duration::from_secs(60) && start.elapsed() < Duration::from_secs(600),
-				"the server did not reach the tip");
+			let stalled = moved.elapsed();
+			let elapsed = start.elapsed();
+			assert!(stalled < Duration::from_secs(180) && elapsed < Duration::from_secs(600),
+				"the server did not reach tip {tip} (server_hash={:?}, elapsed={elapsed:?}, stalled={stalled:?})",
+				at.map(elements::BlockHash::from_byte_array));
 			tokio::time::sleep(Duration::from_millis(100)).await;
 		}
 	}

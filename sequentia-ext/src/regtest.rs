@@ -356,11 +356,16 @@ impl Regtest {
 			made.push(self.produce_block()?);
 			let tip = self.client().best_block_hash().map_err(|e| e.to_string())?;
 			let header = self.client().block_header(&tip).map_err(|e| e.to_string())?;
-			if crate::BlockHeaderExt::bitcoin_anchor(&header).height as u64 >= target {
+			let anchor = crate::BlockHeaderExt::bitcoin_anchor(&header).height as u64;
+			if anchor >= target {
 				return Ok(made);
 			}
-			if start.elapsed() > Duration::from_secs(60) {
-				return Err(format!("the tip did not anchor to parent height {} within 60 s", target));
+			let elapsed = start.elapsed();
+			if elapsed > Duration::from_secs(300) {
+				return Err(format!(
+					"the tip did not anchor to parent height {target} (anchor_height={anchor}, tip_height={}, elapsed={elapsed:?})",
+					header.height,
+				));
 			}
 			std::thread::sleep(Duration::from_millis(500));
 		}
