@@ -8,8 +8,9 @@
 //!   (`getmempoolinfo` and `getfeeexchangerates`, the floors), as a node on a
 //!   saturated disk does;
 //! - another connection holds every table `info` reads (what is owed, the
-//!   wallet's coins, the signer's head, the participations' inputs) under an
-//!   exclusive lock, for [`LOCK_HOLD`] at a time, as a long write does.
+//!   wallet's coins, the signer's head, the participations' inputs and
+//!   the settled cursors' epoch) under an exclusive lock for [`LOCK_HOLD`]
+//!   at a time, as a long write does.
 //!
 //! `info` is read 100 times in a row, over longer than any part of it is
 //! kept, and answers each time within [`AT_ONCE`]. What it publishes stays
@@ -93,7 +94,8 @@ async fn hold_tables(url: String, stop: Arc<AtomicBool>) -> usize {
 	let mut holds = 0;
 	while !stop.load(Ordering::SeqCst) {
 		client.batch_execute("BEGIN; SET LOCAL lock_timeout = '200ms'").await.unwrap();
-		match client.batch_execute("LOCK TABLE owed, owed_sweep, wallet_coin, signer_head, participation_input IN ACCESS EXCLUSIVE MODE").await {
+		match client.batch_execute("LOCK TABLE owed, owed_sweep, wallet_coin, signer_head, participation_input,
+			leaf_cursor_epoch IN ACCESS EXCLUSIVE MODE").await {
 			Ok(()) => {
 				holds += 1;
 				tokio::time::sleep(LOCK_HOLD).await;

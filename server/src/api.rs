@@ -110,6 +110,9 @@ pub struct ChainProgress {
 	/// waited for a connection or were refused one since the server started.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub database_pool: Option<DatabasePoolInfo>,
+	/// Age of the write holding back settled cursors, as in `info.leaf_data`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cursor_lag_seconds: Option<u64>,
 }
 
 /// `chain`'s reads of the database: the age of each part in seconds
@@ -1909,6 +1912,10 @@ pub struct LeafDataInfo {
 	/// operator starts a new epoch with `arcad <config.toml> redraw-cursor-epoch`.
 	#[serde(default)]
 	pub epoch: String,
+	/// Age of the cluster's oldest open write transaction at the last
+	/// sample. Absent when none holds back settled cursors or it is unseen.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub cursor_lag_seconds: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

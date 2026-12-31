@@ -436,6 +436,17 @@ async fn a_wallets_leaves_are_served_to_its_mailbox_key_with_how_each_was_given_
 	let kept = kept_past(&sql, &a_mailbox, &end).await;
 	assert!(kept.contains(&last), "the leaf is kept past the end");
 	assert_eq!(page["pending"], json!(kept.len() - leaves.len()));
+	// Both status calls publish the age sampled while the write is open.
+	tokio::time::timeout(std::time::Duration::from_secs(15), async {
+		loop {
+			let age = r.http.get("info").ok()["leaf_data"]["cursor_lag_seconds"].as_u64();
+			if age.is_some_and(|s| s >= 1) {
+				assert!(r.http.get("chain").ok()["cursor_lag_seconds"].as_u64().unwrap() >= 1);
+				break;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+		}
+	}).await.expect("the server samples the open write");
 	hold.batch_execute("COMMIT").await.unwrap();
 	let again = kept_past(&sql, &a_mailbox, &end).await;
 	assert!(again.contains(&last) && again.iter().all(|l| all_ids.contains(l)), "{:?}", again);
@@ -493,7 +504,12 @@ async fn a_wallets_leaves_are_served_to_its_mailbox_key_with_how_each_was_given_
 			&[&&xonly(&a_mailbox).serialize()[..]]).await.unwrap();
 		let new_epoch = r.db.store.cursor_epoch_at_start().await.unwrap();
 		assert_ne!(hex(&new_epoch), epoch, "a new epoch");
-		assert_eq!(r.http.get("info").ok()["leaf_data"]["epoch"], json!(hex(&new_epoch)));
+		// The epoch in info is refreshed in the background.
+		tokio::time::timeout(std::time::Duration::from_secs(10), async {
+			while r.http.get("info").ok()["leaf_data"]["epoch"] != json!(hex(&new_epoch)) {
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+			}
+		}).await.expect("info sees the new epoch");
 		let left: i64 = sql.query_one("SELECT count(*) FROM leaf_served WHERE served_xid <> '0'::xid8", &[]).await.unwrap().get(0);
 		assert_eq!(left, 0, "every served transaction set to 0");
 		let again = settled(&since, 100, &[], &[]).ok();

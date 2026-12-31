@@ -212,6 +212,23 @@ overestimates the cost of the server's recursive lineage walks by hundreds of
 times and would compile them on every call, which takes several times as long
 as the query itself.
 
+Set `idle_in_transaction_session_timeout` for every login role on the
+PostgreSQL cluster. For the role `arca`, for example, run
+
+    ALTER ROLE arca SET idle_in_transaction_session_timeout = '2min';
+
+Reconnect for it to take effect. A write left open in any database holds
+back `pg_snapshot_xmin(pg_current_snapshot())` and every wallet catching up
+with `leaf_data` (`since`). The timeout closes a session idle in a
+transaction. It leaves a running statement alone.
+
+Every five seconds the server looks up that write in `pg_stat_activity`.
+`GET /v1/info` gives its age in `leaf_data.cursor_lag_seconds`, and
+`GET /v1/chain` in `cursor_lag_seconds`. Both omit it when there is no
+such write or the server cannot see it. Seeing other roles' start times
+takes `pg_read_all_stats` or equivalent privileges. At three minutes the
+server logs the age and database, at most once every five minutes.
+
 The server's tasks and requests share a pool of connections
 (`[database_pool]`: 32 connections by default). A task holds one connection at
 a time and waits for one at most `wait_seconds` (10 by default); a request

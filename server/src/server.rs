@@ -1495,6 +1495,32 @@ pub async fn bond_withdraw(config: &Config, key_file: &std::path::Path, to: &str
 	Ok(serde_json::json!({"txid": tx.txid().to_string(), "to": to, "asset": asset.to_string(), "value": value.to_string()}))
 }
 
+/// Warn once a write has held up settled cursors for three minutes, then
+/// at most once every five minutes, even if a sample misses the write.
+fn warn_cursor_lag(age_seconds: u64, since_warning: Option<Duration>) -> bool {
+	age_seconds >= 180 && since_warning.is_none_or(|d| d >= Duration::from_secs(300))
+}
+
+/// One sample for both status calls and the log. Neither startup nor a
+/// request waits for the activity view.
+fn watch_cursor_lag(store: Store, lag: Arc<crate::fresh::Fresh<u64>>) -> JoinHandle<()> {
+	tokio::spawn(async move {
+		let mut warned: Option<std::time::Instant> = None;
+		loop {
+			if let Some((age, database)) = store.cursor_lag().await {
+				lag.put(age);
+				if warn_cursor_lag(age, warned.map(|t| t.elapsed())) {
+					log::warn!("settled cursors held back by a write transaction open for {} s in database {:?}", age, database);
+					warned = Some(std::time::Instant::now());
+				}
+			} else {
+				lag.clear();
+			}
+			tokio::time::sleep(Duration::from_secs(5)).await;
+		}
+	})
+}
+
 /// Deletes, every `every`, the operator nonces no board took within
 /// `nonce_ttl`.
 fn housekeeping(store: Store, nonce_ttl: Duration, every: Duration) -> JoinHandle<()> {
@@ -2333,7 +2359,10 @@ impl Server {
 		});
 
 		// Redraw the settled cursors' epoch on a detected restore ([`Store::cursor_epoch_at_start`]).
-		store.cursor_epoch_at_start().await.map_err(err("the database"))?;
+		let epoch = store.cursor_epoch_at_start().await.map_err(err("the database"))?;
+		let info_parts = crate::http::InfoParts::default();
+		info_parts.cursor_epoch.put(crate::signer::hex(&epoch));
+		let lag = info_parts.cursor_lag_seconds.clone();
 		let app = Arc::new(App {
 			store: store.clone(), params: params.clone(), boards: boards.clone(), cosigner: cosigner.clone(),
 			participations: participations.clone(), plans: plans.clone(), orders: orders.clone(), rounds: rounds.clone(), forfeits: forfeits.clone(),
@@ -2350,7 +2379,7 @@ impl Server {
 			challenge_key: store.challenge_key().await.map_err(err("the database"))?,
 			trusted_proxies: config.limits.trusted_proxies.iter().map(|a| a.parse())
 				.collect::<Result<_, _>>().map_err(err("limits.trusted_proxies"))?,
-			info_parts: Default::default(),
+			info_parts,
 			watcher: config.watcher.enabled.then(|| watcher.clone()),
 			bond,
 			keepers: std::sync::Mutex::new(keepers),
@@ -2378,6 +2407,7 @@ impl Server {
 		let listener = tokio::net::TcpListener::bind(&config.listen).await.map_err(err("listen"))?;
 		let addr = listener.local_addr().map_err(err("listen"))?;
 		let routes = router(app).into_make_service_with_connect_info::<SocketAddr>();
+		tasks.push(watch_cursor_lag(store.clone(), lag));
 		tasks.push(tokio::spawn(async move {
 			if let Err(e) = axum::serve(listener, routes).await {
 				log::error!("the HTTP listener stopped: {}", e);
@@ -2473,6 +2503,16 @@ impl Drop for Server {
 #[cfg(test)]
 mod tests {
 	use super::Config;
+
+	#[test]
+	fn cursor_lag_warning_threshold_and_interval() {
+		use super::{warn_cursor_lag, Duration};
+		assert!(!warn_cursor_lag(179, None));
+		assert!(warn_cursor_lag(180, None));
+		assert!(!warn_cursor_lag(479, Some(Duration::from_secs(299))));
+		assert!(warn_cursor_lag(480, Some(Duration::from_secs(300))));
+		assert!(!warn_cursor_lag(1, Some(Duration::from_secs(301))));
+	}
 
 	/// The example configuration names every setting, and parses.
 	#[test]

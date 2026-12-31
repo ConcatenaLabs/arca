@@ -212,6 +212,21 @@ impl Store {
 		Ok((served_rows(&**conn, &rows).await?.into_iter().zip(made).collect(), pending as u64))
 	}
 
+	/// Age in seconds and database of the write transaction holding back
+	/// settled cursors, across the cluster. A transaction can start long
+	/// before it takes an id, so match the snapshot's oldest id directly.
+	/// A role may see no start time for it, or have no access to the view.
+	pub async fn cursor_lag(&self) -> Option<(u64, String)> {
+		let conn = self.conn().await.ok()?;
+		let row = conn.query_opt(
+			"SELECT floor(extract(epoch FROM statement_timestamp() - xact_start))::bigint, datname
+			 FROM pg_catalog.pg_stat_activity
+			 WHERE backend_xid IS NOT NULL AND xact_start IS NOT NULL
+			   AND backend_xid = pg_snapshot_xmin(pg_current_snapshot())::xid
+			 LIMIT 1", &[]).await.map_err(|e| log::debug!("settled cursor lag: {}", e)).ok()??;
+		Some((row.try_get::<_, i64>(0).ok()?.max(0) as u64, row.try_get(1).ok()?))
+	}
+
 	/// Where a read of every leaf served to a key from the first
 	/// ([`Store::served_leaves`], paged by `seq`) leaves a settled cursor
 	/// ([`Store::served_since`]) once it ends, taken before its first page:
