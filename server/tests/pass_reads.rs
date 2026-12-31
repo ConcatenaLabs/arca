@@ -291,12 +291,26 @@ async fn a_touch_committed_after_the_read_point_is_read_by_the_next_pass() {
 	// A transaction touches the batch and stays open across a whole pass,
 	// which reads while it runs.
 	let late = db(&r).await;
-	late.batch_execute(&format!("BEGIN; INSERT INTO watch_touch (round_id, vout) VALUES ({}, {});", batch.0, batch.1)).await.unwrap();
+	late.batch_execute("BEGIN;").await.unwrap();
+	let late_xid: String = late.query_one("INSERT INTO watch_touch (round_id, vout) VALUES ($1, $2) RETURNING xid::text",
+		&[&batch.0, &(batch.1 as i32)]).await.unwrap().get(0);
 	let during = pass(&r).await;
 	assert!(!during.contains(&batch), "an uncommitted touch is not seen: {:?}", during);
 	let kept: i64 = c.query_one("SELECT count(*) FROM watch_touch", &[]).await.unwrap().get(0);
 	println!("a pass while the touching transaction is open: the batch not read; touches the log keeps (others cannot see it): {}", kept);
 	late.batch_execute("COMMIT;").await.unwrap();
+	// Older transactions in tests sharing the cluster can pin pg_snapshot_xmin.
+	// Wait until the next pass can forget this touch as soon as it reads it.
+	let advanced = tokio::time::timeout(Duration::from_secs(30), async {
+		loop {
+			let row = c.query_one("SELECT pg_snapshot_xmin(pg_current_snapshot()) > $1::text::xid8", &[&late_xid]).await.unwrap();
+			if row.get::<_, bool>(0) {
+				break;
+			}
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+	}).await;
+	assert!(advanced.is_ok(), "pg_snapshot_xmin did not advance past late xid {} within 30 seconds", late_xid);
 	let after = pass(&r).await;
 	assert!(after.contains(&batch), "the touch committed after the read point is read by the next pass: {:?}", after);
 	let next = pass(&r).await;
