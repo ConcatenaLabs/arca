@@ -1495,7 +1495,7 @@ pub async fn bond_withdraw(config: &Config, key_file: &std::path::Path, to: &str
 	Ok(serde_json::json!({"txid": tx.txid().to_string(), "to": to, "asset": asset.to_string(), "value": value.to_string()}))
 }
 
-/// Warn once a write has held up settled cursors for three minutes, then
+/// Warn once a cluster write transaction has been open for three minutes, then
 /// at most once every five minutes, even if a sample misses the write.
 fn warn_cursor_lag(age_seconds: u64, since_warning: Option<Duration>) -> bool {
 	age_seconds >= 180 && since_warning.is_none_or(|d| d >= Duration::from_secs(300))
@@ -2359,9 +2359,8 @@ impl Server {
 		});
 
 		// Redraw the settled cursors' epoch on a detected restore ([`Store::cursor_epoch_at_start`]).
-		let epoch = store.cursor_epoch_at_start().await.map_err(err("the database"))?;
+		store.cursor_epoch_at_start().await.map_err(err("the database"))?;
 		let info_parts = crate::http::InfoParts::default();
-		info_parts.cursor_epoch.put(crate::signer::hex(&epoch));
 		let lag = info_parts.cursor_lag_seconds.clone();
 		let app = Arc::new(App {
 			store: store.clone(), params: params.clone(), boards: boards.clone(), cosigner: cosigner.clone(),

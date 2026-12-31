@@ -146,9 +146,9 @@ pub struct App {
 /// What `info` publishes that is read from the node, the signer or the
 /// database. Each part is read again, in the background, once older than its
 /// own age ([`FLOORS_FOR`], [`RECORD_HEAD_FOR`], [`BOND_FOR`],
-/// [`crate::rounds::FUNDABLE_FOR`], [`OWED_FOR`], [`CURSOR_EPOCH_FOR`]); `info`
-/// only waits on a part never read yet. The server samples cursor lag
-/// even when no one asks.
+/// [`crate::rounds::FUNDABLE_FOR`], [`OWED_FOR`]); `info` only waits on a part
+/// never read yet. The server samples cursor lag every 5 s even when no one
+/// asks.
 #[derive(Default)]
 pub struct InfoParts {
 	/// The node's floor in every asset served; `None` when the node did not
@@ -163,8 +163,6 @@ pub struct InfoParts {
 	pub fundable: Arc<Fresh<Option<BTreeMap<AssetId, u64>>>>,
 	/// What is owed for swept coins, per asset: total and coins.
 	pub owed: Arc<Fresh<Option<BTreeMap<[u8; 32], (u64, u64)>>>>,
-	/// The settled cursors' epoch, first read at startup.
-	pub cursor_epoch: Arc<Fresh<String>>,
 	/// The last sample for both public calls. Only the log names the database.
 	pub cursor_lag_seconds: Arc<Fresh<u64>>,
 	/// What is in flight of each asset.
@@ -321,9 +319,6 @@ where
 /// How long `info` publishes what is owed for swept coins before it reads it
 /// again.
 pub const OWED_FOR: Duration = Duration::from_secs(5);
-
-/// How soon `info` checks for a redraw of the settled cursors' epoch.
-const CURSOR_EPOCH_FOR: Duration = Duration::from_secs(5);
 
 /// Asks the signer which keepers its record names and compares them with
 /// `pinned`, the set the server pinned at its first start: a signer naming
@@ -1138,16 +1133,13 @@ async fn chain_progress(State(app): State<Arc<App>>) -> Result<Json<api::ChainPr
 /// answered from memory ([`InfoParts`]), whatever the node, the signer or the
 /// database are doing.
 async fn info(State(app): State<Arc<App>>) -> Json<api::Info> {
-	let parts = &app.info_parts;
 	// Unread (the database not answering): no epoch, which no cursor names,
 	// so a wallet reads from the first leaf.
-	let a = app.clone();
-	let cursor_epoch = served(&parts.cursor_epoch, CURSOR_EPOCH_FOR, move || async move {
-		a.store.cursor_epoch().await.map(|e| hex(&e)).unwrap_or_default()
-	}).await;
+	let cursor_epoch = app.store.cursor_epoch().await.map(|e| hex(&e)).unwrap_or_default();
 	let floors = floors(&app).await;
 	let signer_record = record_head(&app).await;
 	let bond = bond_info(&app).await;
+	let parts = &app.info_parts;
 	let a = app.clone();
 	let fundable = served(&parts.fundable, crate::rounds::FUNDABLE_FOR, move || async move {
 		a.rounds.fundable_now().await.map_err(|e| log::warn!("what a round can pay now: {}", e)).ok()

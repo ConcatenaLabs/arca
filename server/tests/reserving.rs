@@ -504,12 +504,7 @@ async fn a_wallets_leaves_are_served_to_its_mailbox_key_with_how_each_was_given_
 			&[&&xonly(&a_mailbox).serialize()[..]]).await.unwrap();
 		let new_epoch = r.db.store.cursor_epoch_at_start().await.unwrap();
 		assert_ne!(hex(&new_epoch), epoch, "a new epoch");
-		// The epoch in info is refreshed in the background.
-		tokio::time::timeout(std::time::Duration::from_secs(10), async {
-			while r.http.get("info").ok()["leaf_data"]["epoch"] != json!(hex(&new_epoch)) {
-				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-			}
-		}).await.expect("info sees the new epoch");
+		assert_eq!(r.http.get("info").ok()["leaf_data"]["epoch"], json!(hex(&new_epoch)));
 		let left: i64 = sql.query_one("SELECT count(*) FROM leaf_served WHERE served_xid <> '0'::xid8", &[]).await.unwrap().get(0);
 		assert_eq!(left, 0, "every served transaction set to 0");
 		let again = settled(&since, 100, &[], &[]).ok();
