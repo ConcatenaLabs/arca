@@ -179,6 +179,11 @@ pub enum Search<T> {
 /// for one.
 pub const REDO_REACH: usize = 64;
 
+/// The most times [`ChainSource::locate`] reads the chain for one answer: a
+/// read that a transaction reached the node in the middle of is made again
+/// on a new look, and each further one needs another to arrive meanwhile.
+const LOCATE_READS: usize = 5;
+
 /// How far above a block the wallet looks for a committee certificate.
 const CERT_LOOKAHEAD: u64 = 200;
 
@@ -3891,10 +3896,36 @@ impl ChainSource {
 	/// made by a transaction in the mempool, and spent by nothing in the
 	/// mempool; `None` where there is none. Outputs are found by script, so
 	/// one paying the script another amount is not taken for it.
+	///
+	/// The mempool's transactions are those of the last look, while whether
+	/// an output is spent is asked of the node as it stands. A step of the
+	/// path that reached the node between the two (the operator's watcher
+	/// publishing it, say) leaves the output it spends spent and the one it
+	/// pays unseen, as if nothing of the path were unspent (arca #881). An
+	/// output spent by nothing the look holds tells such a read: it is made
+	/// again on a new look, [`LOCATE_READS`] times at most.
 	pub fn locate(&self, outputs: &[TxOut]) -> Result<Vec<Option<OutPoint>>, Error> {
+		let mut reads = 1;
+		loop {
+			let (found, unseen) = self.locate_once(outputs)?;
+			if unseen.is_empty() || reads == LOCATE_READS {
+				return Ok(found);
+			}
+			for op in &unseen {
+				self.evict_view_call("gettxout", &[json!(op.txid.to_string()), json!(op.vout), json!(true)]);
+			}
+			self.memo.lock().expect("the chain memo").looked = None;
+			reads += 1;
+		}
+	}
+
+	/// One read of [`Self::locate`], and the outputs it found spent whose
+	/// spender is not among the mempool's transactions it read.
+	fn locate_once(&self, outputs: &[TxOut]) -> Result<(Vec<Option<OutPoint>>, Vec<OutPoint>), Error> {
 		let mut found: Vec<Option<OutPoint>> = vec![None; outputs.len()];
+		let mut spent: Vec<OutPoint> = vec![];
 		if outputs.is_empty() {
-			return Ok(found);
+			return Ok((found, spent));
 		}
 		let mut scripts: Vec<Script> = outputs.iter().map(|o| o.script_pubkey.clone()).collect();
 		scripts.sort();
@@ -3909,21 +3940,27 @@ impl ChainSource {
 			if let Some(i) = outputs.iter().enumerate().position(|(i, w)| *w == o && found[i].is_none()) {
 				if unspent {
 					found[i] = Some(op);
+				} else {
+					spent.push(op);
 				}
 			}
 		}
-		for tx in self.mempool_txs()? {
+		let mempool = self.mempool_txs()?;
+		for tx in &mempool {
 			let txid = tx.txid();
 			for (j, o) in tx.output.iter().enumerate() {
 				if let Some(i) = outputs.iter().enumerate().position(|(i, w)| w == o && found[i].is_none()) {
 					let op = OutPoint::new(txid, j as u32);
 					if self.unspent(&op)? {
 						found[i] = Some(op);
+					} else {
+						spent.push(op);
 					}
 				}
 			}
 		}
-		Ok(found)
+		spent.retain(|op| !mempool.iter().any(|tx| tx.input.iter().any(|i| !i.is_pegin && i.previous_output == *op)));
+		Ok((found, spent))
 	}
 
 	/// Which of `scripts`, the lineage of a coin that descends from `roots`
@@ -6172,6 +6209,73 @@ mod test {
 		let alone = alone.lock().unwrap().clone();
 		assert_eq!(alone.get("getrawtransaction"), None, "no transaction asked alone: {:?}", alone);
 		assert!(requests.load(Ordering::SeqCst) <= 5, "{} requests for 40 transactions", requests.load(Ordering::SeqCst));
+	}
+
+	/// A step of a path that reaches the node after the wallet looked at the
+	/// mempool, and before it asks whether the output that step spends is
+	/// unspent, is found where it stands: the read is made again on a new
+	/// look. Before, nothing of the path was found, and the exit of a coin
+	/// whose next step the operator's watcher had just published was refused
+	/// as if another spend had cut its path (arca #881). Met with the output
+	/// spent in a block, then in the mempool. A node that never shows the
+	/// spender is asked a bounded number of times.
+	#[test]
+	fn locating_a_path_whose_next_step_arrives_mid_read_finds_that_step() {
+		let _serial = serial();
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let checkpoint = spend_to(OutPoint::new(Txid::from_str(&"01".repeat(32)).unwrap(), 0), asset, 100_000, Script::from(vec![0x51, 1]));
+		let at = OutPoint::new(checkpoint.txid(), 0);
+		let reassignment = spend_to(at, asset, 90_000, Script::from(vec![0x51, 2]));
+		let leaf = OutPoint::new(reassignment.txid(), 0);
+		let path = [checkpoint.output[0].clone(), reassignment.output[0].clone()];
+		for (mined, shown) in [(true, true), (false, true), (true, false), (false, false)] {
+			let what = format!("the checkpoint {}, its spender {}", if mined { "in a block" } else { "in the mempool" },
+				if shown { "shown at the next look" } else { "never shown" });
+			// The reassignment arrives as the node is first asked of the
+			// checkpoint's output, the look at its mempool made.
+			let arrived = Arc::new(std::sync::atomic::AtomicBool::new(false));
+			let looks = Arc::new(AtomicU64::new(0));
+			let (here, looked) = (arrived.clone(), looks.clone());
+			let raw: HashMap<String, String> = [&checkpoint, &reassignment].into_iter()
+				.map(|t| (t.txid().to_string(), hex(&elements::encode::serialize(t)))).collect();
+			let (cp, re, script) = (checkpoint.txid().to_string(), reassignment.txid().to_string(), hex(path[0].script_pubkey.as_bytes()));
+			let (url, _) = spawn_mock_rpc(move |call| {
+				let (id, p) = (call["id"].clone(), &call["params"]);
+				let result = match call["method"].as_str().unwrap_or("") {
+					"getblockchaininfo" => json!({"bestblockhash": "11".repeat(32), "blocks": 1}),
+					"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+					"getrawmempool" => {
+						looked.fetch_add(1, Ordering::SeqCst);
+						let mut ids = if mined { vec![] } else { vec![cp.clone()] };
+						if shown && here.load(Ordering::SeqCst) {
+							ids.push(re.clone());
+						}
+						json!(ids)
+					},
+					"getrawtransaction" => json!(raw[p[0].as_str().unwrap()]),
+					"gettxout" if p[0] == cp.as_str() => {
+						here.store(true, Ordering::SeqCst);
+						Value::Null
+					},
+					"gettxout" => json!({"value": 1}),
+					"scantxoutset" => json!({"success": true, "bestblock": "11".repeat(32), "unspents": if mined {
+						vec![json!({"txid": cp, "vout": 0, "scriptPubKey": script, "height": 1})]
+					} else {
+						vec![]
+					}}),
+					_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+				};
+				json!({"id": id, "result": result, "error": null})
+			});
+			let chain = ChainSource::new(&url, Some("u"), Some("p"), None).held_still();
+			// The look a command makes first: the reassignment is not there.
+			chain.validates_anchors().unwrap();
+			assert!(!arrived.load(Ordering::SeqCst), "{}", what);
+			let found = chain.locate(&path).unwrap();
+			assert!(arrived.load(Ordering::SeqCst), "{}", what);
+			assert_eq!(found, vec![None, shown.then_some(leaf)], "{}", what);
+			assert_eq!(looks.load(Ordering::SeqCst), if shown { 2 } else { LOCATE_READS as u64 }, "{}: looks", what);
+		}
 	}
 
 	/// A node behind a proxy that takes batches but refuses `getsupervisedassets`
