@@ -3,6 +3,7 @@
 //!     arcad <config.toml>
 //!     arcad <config.toml> address
 //!     arcad <config.toml> expired-salts
+//!     arcad <config.toml> redraw-cursor-epoch
 //!     arcad bond-key <file>
 //!     arcad <config.toml> bond-address
 //!     arcad <config.toml> bond-post <node wallet> <asset> <atoms> [<fee asset>]
@@ -24,6 +25,10 @@
 //! needs, one hex salt a line (`server::server::expired_salts`): what
 //! `arca-signer --compact-into … --drop-salts` drops. It needs the database
 //! alone.
+//!
+//! Run `redraw-cursor-epoch` once after loading a dump and before starting
+//! the server. It needs the database alone and prints the new epoch as JSON.
+//! Each wallet then reads from the first leaf at its next catch-up.
 //!
 //! The `bond-` commands work the operator's equivocation bond
 //! (`server::bond`, the `[bond]` section; the server's README, "The
@@ -58,9 +63,9 @@
 
 use std::str::FromStr;
 
-use server::server::{bond_address, bond_notice, bond_post, bond_withdraw, expired_salts, receive_address, withdraw, Config, Server};
+use server::server::{bond_address, bond_notice, bond_post, bond_withdraw, expired_salts, receive_address, redraw_cursor_epoch, withdraw, Config, Server};
 
-const USAGE: &str = "usage: arcad <config.toml> [address | expired-salts | bond-address | bond-post <node wallet> <asset> <atoms> \
+const USAGE: &str = "usage: arcad <config.toml> [address | expired-salts | redraw-cursor-epoch | bond-address | bond-post <node wallet> <asset> <atoms> \
 	[<fee asset>] | bond-notice <key file> [<bond coin>] | bond-withdraw <key file> <address> [<bond coin> <notice output>] | withdraw <asset> <atoms> <address> [<fee asset>]], or arcad bond-key <file>";
 
 /// Prints `r` as JSON, or the error, and exits.
@@ -136,6 +141,7 @@ async fn main() {
 				std::process::exit(1);
 			},
 		},
+		Some("redraw-cursor-epoch") if args.len() == 3 => done(redraw_cursor_epoch(&config).await.map_err(|e| e.to_string())),
 		Some("bond-address") => done(bond_address(&config).await.map_err(|e| e.to_string())),
 		Some("bond-post") => {
 			let (Some(wallet), Some(asset), Some(atoms)) = (args.get(3), args.get(4), args.get(5)) else {

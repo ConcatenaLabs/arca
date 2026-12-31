@@ -1905,8 +1905,8 @@ pub struct LeafDataInfo {
 	pub held: u32,
 	pub leaf_ids: u32,
 	/// The epoch of the settled cursors (hex), which every cursor names: one
-	/// of another epoch reads from the first leaf. A database restored from
-	/// a dump starts a new one.
+	/// of another epoch reads from the first leaf. After loading a dump the
+	/// operator starts a new epoch with `arcad <config.toml> redraw-cursor-epoch`.
 	#[serde(default)]
 	pub epoch: String,
 }
