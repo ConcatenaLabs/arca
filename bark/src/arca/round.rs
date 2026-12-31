@@ -906,9 +906,11 @@ impl Wallet {
 		Ok((policy, vout))
 	}
 
-	/// What a refresh of `leaf_ids` (every live coin when empty) costs, coin by
-	/// coin, by the schedule the server's `info` publishes, checked against
-	/// the wallet's bound before anything is signed: a fee above
+	/// What a refresh of `leaf_ids` (when empty, every live coin but a resting
+	/// order's and those held out as spent by another device of the wallet,
+	/// [`Self::spent_elsewhere`]) costs, coin by coin, by the schedule the
+	/// server's `info` publishes, checked against the wallet's bound before
+	/// anything is signed: a fee above
 	/// `max_fee_ppm` of a coin (by default [`DEFAULT_MAX_FEE_PPM`]), or any fee
 	/// for a coin in the free window (the [`FREE_WINDOW`] before its exit
 	/// deadline) unless `max_fee_ppm` is given, is refused. The quote is what
@@ -930,8 +932,12 @@ impl Wallet {
 	fn refresh_quote_as(&self, leaf_ids: &[String], max_fee_ppm: Option<u64>, waived: bool) -> Result<RefreshQuote, Error> {
 		let rows: Vec<_> = if leaf_ids.is_empty() {
 			// Every live coin but a resting order's: refreshing one cancels
-			// the order, which only naming it does.
-			self.store.coins_in("live")?.into_iter().filter(|c| !super::resting::is_order_coin(c)).collect()
+			// the order, which only naming it does. Nor one held out as spent
+			// by another device of the wallet: the operator would refuse the
+			// whole participation it is in, its asset's other coins with it.
+			let elsewhere = self.spent_elsewhere()?;
+			self.store.coins_in("live")?.into_iter()
+				.filter(|c| !super::resting::is_order_coin(c) && !elsewhere.contains(&c.leaf_id)).collect()
 		} else {
 			leaf_ids.iter().map(|l| {
 				let c = self.store.coin(l)?.ok_or_else(|| Error::Refused(format!("no coin {}", l)))?;

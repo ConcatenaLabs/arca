@@ -807,7 +807,11 @@ impl Wallet {
 	/// much as the operator can fund now: what `fundable` says a round can
 	/// pay of it, within what its in-flight cap leaves, if it sets one. A
 	/// coin the wallet took back from a refresh that waited
-	/// ([`Self::withdraw_waited`]) is left for [`RETRY_AFTER`] seconds.
+	/// ([`Self::withdraw_waited`]) is left for [`RETRY_AFTER`] seconds. A coin
+	/// held out as spent by another device of the wallet
+	/// ([`Self::spent_elsewhere`]) is left, as [`Self::refresh_needed`] gives
+	/// it up by no rule: the operator would refuse the whole participation it
+	/// is in, and with it the refresh of the asset's other coins.
 	/// Answers what it gave up (`participations`), one per asset, and every
 	/// coin it left as it is, with why (`left`).
 	pub fn refresh_received(&mut self, max_fee_ppm: Option<u64>) -> Result<Value, Error> {
@@ -817,11 +821,13 @@ impl Wallet {
 	/// [`Self::refresh_received`], of the coins `only` names alone when it
 	/// names any: what [`Self::refresh_needed`] gives up now (its
 	/// `give_up`), or what one of its rules names (as its `arriving`
-	/// coins), the rest staying live to pay with.
+	/// coins), the rest staying live to pay with. A coin `only` names is
+	/// asked for even while it is held out as spent elsewhere.
 	pub fn refresh_received_of(&mut self, max_fee_ppm: Option<u64>, only: Option<&[String]>) -> Result<Value, Error> {
 		let info = self.server_info()?;
 		let withdraws = Self::operator_withdraws(&info);
 		let wall = wall_now();
+		let elsewhere = if only.is_none() { self.spent_elsewhere()? } else { Default::default() };
 		let mut room: std::collections::BTreeMap<String, Option<u64>> = Default::default();
 		let mut take = vec![];
 		let mut left = vec![];
@@ -834,6 +840,11 @@ impl Wallet {
 			}
 			let record = Self::record_of(&c)?;
 			if !self.received_from_another(&record)? {
+				continue;
+			}
+			if elsewhere.contains(&c.leaf_id) {
+				left.push(json!({"leaf_id": c.leaf_id, "why": "held out as spent by another device of the wallet, until a catch-up settles \
+					it or its hold ends"}));
 				continue;
 			}
 			if !withdraws {
@@ -1611,6 +1622,158 @@ mod tests {
 		// A fee coin of X on the chain: it comes home by its claim.
 		state.lock().unwrap().txs.push(paying(x, 1_000_000, p2wpkh(&w.keys.onchain(RECEIVE, 0).unwrap())));
 		assert_eq!(needed(&w)["home_blocked"], Value::Null, "a fee coin held");
+	}
+
+	/// An operator for `genesis` serving `info`, its record witnessed, that
+	/// takes every participation but one giving up coin `taken`, which it
+	/// refuses `in_use`: its address, and the coins each participation asked.
+	fn operator_taking(info: Value, op_key: Keypair, genesis: elements::BlockHash, taken: String) -> (String, Arc<Mutex<Vec<Vec<String>>>>) {
+		let asked: Arc<Mutex<Vec<Vec<String>>>> = Default::default();
+		let seen = asked.clone();
+		let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("http://{}", listener.local_addr().unwrap());
+		std::thread::spawn(move || {
+			for stream in listener.incoming() {
+				let Ok(mut stream) = stream else { continue };
+				let mut reader = BufReader::new(stream.try_clone().unwrap());
+				let mut first = String::new();
+				let _ = reader.read_line(&mut first);
+				let mut length = 0usize;
+				loop {
+					let mut line = String::new();
+					if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+						break;
+					}
+					if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+						length = v.trim().parse().unwrap_or(0);
+					}
+				}
+				let mut body = vec![0u8; length];
+				if reader.read_exact(&mut body).is_err() {
+					continue;
+				}
+				let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+				let (status, out) = if first.contains("/v1/info") {
+					("200 OK", info.clone())
+				} else if first.contains("/v1/witness") {
+					let nonce: [u8; 32] = super::super::chain::unhex(req["nonce"].as_str().unwrap_or("")).unwrap().try_into().unwrap();
+					let digest = super::super::client::record_end_digest(&Chain::new(genesis), 0, &[0; 32], &nonce);
+					let sig = arca_covenant::sign::sign_digest(&op_key, &digest, &[1; 32]);
+					("200 OK", json!({"end": {"entry": 0, "hash": hex(&[0; 32]), "signature": hex(sig.as_ref())}, "head": null, "hashes": [],
+						"stopped": null}))
+				} else if first.contains("/v1/submit_participation") {
+					let mut gives: Vec<String> = req["inputs"].as_array().unwrap().iter()
+						.map(|i| i["leaf_id"].as_str().unwrap().to_string()).collect();
+					gives.sort();
+					let refused = gives.contains(&taken);
+					seen.lock().unwrap().push(gives);
+					if refused {
+						("422 Unprocessable Entity", json!({"error": {"code": "in_use", "message": format!("leaf {} is already given up", taken)}}))
+					} else {
+						("200 OK", json!({"state": "pending"}))
+					}
+				} else {
+					("200 OK", json!({}))
+				};
+				let out = out.to_string();
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, out.len(), out);
+			}
+		});
+		(url, asked)
+	}
+
+	/// arca #874: a refresh that names no coin leaves the coin held out as
+	/// spent by another device of the wallet, which the operator refuses
+	/// `in_use` with every coin beside it. Of three received coins of an
+	/// asset, one of them held, `refresh_received` and `participate`
+	/// (`refresh`) each refresh the two others and leave the held one live.
+	/// Naming the held coin still asks for it.
+	#[test]
+	fn a_refresh_naming_no_coin_leaves_the_coin_held_as_spent_elsewhere() {
+		use super::super::command;
+		use super::super::pay::tests::{make_coin_at_depth_from, mock_pay_node};
+		let _serial = super::super::chain::gap_serial();
+		let op_key = Keypair::from_seckey_slice(&Secp256k1::new(), &[13; 32]).unwrap();
+		let op = op_key.x_only_public_key().0;
+		let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+		let keys = super::super::keys::Keys::new(mnemonic, 0, 1).unwrap();
+		let sender = super::super::keys::Keys::new("legal winner thank year wave sausage worth useful legal winner thank yellow", 0, 1).unwrap();
+		let x = asset(23);
+		let (_, genesis) = mock_pay_node(vec![], None);
+		let coins: Vec<_> = [(100_000, 0x10), (90_000, 0x50), (80_000, 0x90)].into_iter()
+			.map(|(value, seed)| make_coin_at_depth_from(&sender, &keys, &op_key, genesis, x, value, 1, seed)).collect();
+		let ids: Vec<String> = coins.iter().map(|c| c.1.id.to_string()).collect();
+		let held = ids[0].clone();
+		let mut free = ids[1..].to_vec();
+		free.sort();
+		let info = json!({
+			"genesis_hash": genesis.to_string(), "operator": op.to_string(), "signer_record": null, "depth_limit": 5,
+			"assets": [{"asset": x.to_string(), "min_leaf": "1000", "fundable": "10000000"}],
+			"fees": {"floors": [{"asset": x.to_string(), "floor_per_kvb": "1000"}], "margin_multiple": 4, "max_margin_multiple": 25,
+				"refresh_ppm": 0, "refresh_base": "0"},
+			"participations": {"withdraw": true},
+		});
+
+		for cmd in ["refresh_received", "participate"] {
+			let (node, _) = mock_pay_node(coins.iter().map(|c| c.2.clone()).collect(), Some((x, 100_000_000)));
+			let (server, asked) = operator_taking(info.clone(), op_key, genesis, held.clone());
+			let dir = std::env::temp_dir().join(format!("arca-speed-unit-{}-874-{}", std::process::id(), cmd));
+			let _ = std::fs::remove_dir_all(&dir);
+			std::fs::create_dir_all(&dir).unwrap();
+			std::fs::write(dir.join(super::super::wallet::MNEMONIC_FILE), mnemonic).unwrap();
+			let store = super::super::store::Store::open(&dir.join(super::super::wallet::DB_FILE)).unwrap();
+			for (k, v) in [
+				("server", server.as_str()), ("node_url", node.as_str()), ("account", "0"),
+				("exit_delay_units", "254"), ("min_exit_delay_units", "254"), ("max_exit_delay_units", "338"),
+				("genesis", &genesis.to_string()), ("chain_name", "elementsregtest"), ("operator", &op.to_string()),
+				("spent_elsewhere", &json!({ held.clone(): NOW + 900 }).to_string()),
+			] {
+				store.set_meta(k, v).unwrap();
+			}
+			for (record, valid, tx, nonce) in &coins {
+				let id = valid.id.to_string();
+				store.put_nonce(nonce, &keys.leaf_xonly(nonce).unwrap().serialize(), "receive").unwrap();
+				store.use_nonce(nonce, &id).unwrap();
+				store.put_coin(&CoinRow {
+					leaf_id: id, owner_nonce: *nonce, kind: "transfer".into(), asset: x.to_string(), value: valid.value,
+					record: record.to_bytes().unwrap(), salt: valid.leaf.salt, state: "live".into(), note: String::new(),
+					expiry: u32::MAX, bases: vec![tx.txid().to_string()], spent_by: None,
+				}).unwrap();
+			}
+			drop(store);
+			let mut w = Wallet::open(&dir).unwrap();
+			let state = |w: &Wallet, l: &str| w.store.coin(l).unwrap().unwrap().state;
+
+			let v = if cmd == "refresh_received" {
+				let v = command::run(&mut w, cmd, &json!({})).unwrap()["result"].clone();
+				assert_eq!(v["left"].as_array().unwrap().iter().map(|l| l["leaf_id"].as_str().unwrap()).collect::<Vec<_>>(), [held.as_str()],
+					"the held coin is left, said with why: {}", v);
+				v
+			} else {
+				let q = command::run(&mut w, "quote", &json!({})).unwrap()["result"].clone();
+				command::run(&mut w, cmd, &json!({"shown": q["coins"]})).unwrap()["result"].clone()
+			};
+			assert!(v["participations"].as_array().unwrap().iter().all(|p| p["error"].is_null()), "{}: {}", cmd, v);
+			assert_eq!(*asked.lock().unwrap(), [free.clone()], "{}: the two others in one participation: {}", cmd, v);
+			for l in &free {
+				assert_eq!(state(&w, l), "given", "{}: {}", cmd, v);
+			}
+			assert_eq!(state(&w, &held), "live", "{}: {}", cmd, v);
+			assert!(w.spent_elsewhere().unwrap().contains(&held), "{}: still held", cmd);
+
+			// Named, it is asked for as before.
+			let named = json!({"leaves": [held.clone()]});
+			if cmd == "refresh_received" {
+				assert!(command::run(&mut w, cmd, &named).is_err(), "the operator refuses it");
+				assert_eq!(asked.lock().unwrap().last(), Some(&vec![held.clone()]));
+			} else {
+				let q = command::run(&mut w, "quote", &named).unwrap()["result"].clone();
+				assert_eq!(q["coins"][0]["leaf_id"], held.as_str(), "{}", q);
+			}
+			drop(w);
+			let _ = std::fs::remove_dir_all(&dir);
+		}
 	}
 
 	/// The audit of #736: after a stop of the operator's signer, `sync` takes

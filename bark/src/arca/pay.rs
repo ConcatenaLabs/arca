@@ -12114,12 +12114,28 @@ pub(crate) mod tests {
 		depth: usize,
 		seed: u8,
 	) -> (CoinRecord, ValidCoin, elements::Transaction, [u8; 32]) {
+		make_coin_at_depth_from(keys, keys, op_key, genesis, asset, value, depth, seed)
+	}
+
+	/// [`make_coin_at_depth`], the board it starts from `sender`'s: with a
+	/// depth of at least 1, a coin `keys` received from another wallet.
+	#[allow(clippy::too_many_arguments)]
+	pub(crate) fn make_coin_at_depth_from(
+		sender: &super::super::keys::Keys,
+		keys: &super::super::keys::Keys,
+		op_key: &elements::secp256k1_zkp::Keypair,
+		genesis: elements::BlockHash,
+		asset: AssetId,
+		value: u64,
+		depth: usize,
+		seed: u8,
+	) -> (CoinRecord, ValidCoin, elements::Transaction, [u8; 32]) {
 		let op = op_key.x_only_public_key().0;
 		let chain = arca_covenant::Chain::new(genesis);
 		let policy = WalletPolicy::new(chain, op, arca_covenant::MedianTime::from_consensus(1_800_000_000).unwrap());
 		let mut nonce = [seed; 32];
 		let op_nonce = [seed.wrapping_add(1); 32];
-		let owner = keys.leaf_xonly(&nonce).unwrap();
+		let owner = sender.leaf_xonly(&nonce).unwrap();
 		let board = arca_covenant::BoardRecord {
 			template: arca_covenant::Template::Board1,
 			owner, owner_nonce: nonce, operator_nonce: op_nonce,
@@ -12151,7 +12167,7 @@ pub(crate) mod tests {
 				inputs: vec![(valid.clone(), cp_val)],
 				outputs: explicit.clone(),
 			};
-			let owner_key = keys.leaf(&nonce).unwrap();
+			let owner_key = if step == 0 { sender } else { keys }.leaf(&nonce).unwrap();
 			let owner_cp = sign(&owner_key, &plan.checkpoint_message(0).unwrap().digest);
 			let owner_re = sign(&owner_key, &plan.reassignment_message(0).unwrap().digest);
 			let op_cp = sign(op_key, &plan.checkpoint_message(0).unwrap().digest);
