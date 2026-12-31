@@ -365,6 +365,15 @@ fn env_count(name: &str) -> usize {
 	std::env::var(name).ok().map(|v| v.trim().parse::<usize>().unwrap_or(1)).unwrap_or(0)
 }
 
+/// Issue and list any plain assets that were not already issued for Lightning.
+fn issue_more_assets(r: &mut Running, p: &mut Profiles, more: usize) {
+	for i in p.more.len()..more {
+		let m = tokio::task::block_in_place(|| r.purse.issue(&r.rt, &format!("asset M{}", i), 100_000_000_000_000));
+		node::list_fee_asset(&r.rt, m, 100_000_000);
+		p.more.push(m);
+	}
+}
+
 /// The server with what `ARCA_OPERATOR_SUPERVISED`, `ARCA_OPERATOR_ISSUER`
 /// and `ARCA_OPERATOR_MORE_ASSETS` ask: the assets issued, the signer started
 /// again reading freezes from the chain's node and minting through the
@@ -392,11 +401,9 @@ async fn serve_profiles(r: &mut Running, p: &mut Profiles) {
 			p.supervised_all.push(z);
 		}
 	}
-	for i in 0..more {
-		let m = tokio::task::block_in_place(|| r.purse.issue(&r.rt, &format!("asset M{}", i), 100_000_000_000_000));
-		node::list_fee_asset(&r.rt, m, 100_000_000);
+	issue_more_assets(r, p, more);
+	for &m in &p.more {
 		sections.push(AssetSection::new(m, common::running::MIN_LEAF));
-		p.more.push(m);
 	}
 	if issuer {
 		let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("browsers-issuer{}", std::process::id()));
@@ -652,7 +659,7 @@ async fn handle(r: &mut Running, path: &str, b: &Value) -> Result<Value, String>
 /// The server on SeqLN's chain, with its SeqLN node in X that receives and
 /// a channel to a node of its own; its Lightning terms short except a
 /// payment's timeout, four to eight days out.
-async fn with_lightning() -> (Running, Vec<sequentia_ext::lightning::LightningNode>) {
+async fn with_lightning(profiles: &mut Profiles) -> (Running, Vec<LightningNode>) {
 	let lnd = common::lightning::lightningd("operator_for_browsers").expect("ARCA_OPERATOR_LIGHTNING needs LIGHTNINGD_EXEC");
 	let mut r = Running::start_seqln(|c, _, _| {
 		c.fees.lightning_ppm = 1_000;
@@ -666,6 +673,8 @@ async fn with_lightning() -> (Running, Vec<sequentia_ext::lightning::LightningNo
 		finality_knobs(c);
 		no_sweep_knob(c);
 	}).await;
+	// Both SeqLN nodes read the chain's fee exchange rates at startup.
+	issue_more_assets(&mut r, profiles, env_count("ARCA_OPERATOR_MORE_ASSETS"));
 	let x = r.x;
 	let (ox, px) = tokio::task::block_in_place(|| {
 		let ox = common::lightning::node(&r.rt, &mut r.purse, &lnd, "browsers-o", true, x, 2_000_000_000);
@@ -798,8 +807,9 @@ fn no_sweep_knob(c: &mut server::server::Config) {
 #[ignore = "a server kept running for a wallet outside this process; run by hand"]
 async fn operator_for_browsers() {
 	let addr = std::env::var("ARCA_OPERATOR_CONTROL").unwrap_or_else(|_| "127.0.0.1:18640".into());
+	let mut profiles = Profiles::default();
 	let (mut r, _nodes) = match std::env::var_os("ARCA_OPERATOR_LIGHTNING") {
-		Some(_) => with_lightning().await,
+		Some(_) => with_lightning(&mut profiles).await,
 		None if std::env::var_os("ARCA_OPERATOR_ISSUER").is_some() => (Running::start_on(&["-evbparams=simplicity:-1:::"], |_, _, _| {}).await, vec![]),
 		// Batches without a sweep when ARCA_OPERATOR_NO_SWEEP names a horizon (no_sweep_knob).
 		None => (Running::start_with(|c, _, _| {
@@ -807,7 +817,6 @@ async fn operator_for_browsers() {
 			no_sweep_knob(c);
 		}).await, vec![]),
 	};
-	let mut profiles = Profiles::default();
 	serve_profiles(&mut r, &mut profiles).await;
 	// Channel leaves in every plain asset, up to the capacity asked.
 	if let Ok(c) = std::env::var("ARCA_OPERATOR_CHANNELS") {
