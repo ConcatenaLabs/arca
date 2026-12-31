@@ -463,13 +463,9 @@ fn copy_wallet(from: &Arca, to: &Arca) {
 /// coin on the chain under its own key and takes it home.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_watchtower_answers_a_sender_who_takes_an_earlier_coin_home() {
-	// R's exit is asked once a block until it reads `claimed`; at depth 0
-	// the claim is final before the next ask, which then finds nothing to
-	// exit: a deeper anchor depth than the default, set here.
 	let mut r = Running::start_with(|c, _, _| {
 		c.watcher.unroll_at_release = false;
 		c.watcher.enabled = false;
-		c.finality.anchor_depth = common::running::DEEPER_ANCHOR_DEPTH;
 	}).await;
 	let (url, node) = (r.url(), r.node_url());
 	let x = r.x.to_string();
@@ -571,20 +567,26 @@ async fn a_watchtower_answers_a_sender_who_takes_an_earlier_coin_home() {
 	let c = rc.ok(&["coins"]).as_array().unwrap().iter().find(|c| c["leaf_id"] == coin.as_str()).cloned().unwrap();
 	println!("R's coin on return: {} {} | {}", c["state"], c["kept_safe_note"], c["note"]);
 	assert_eq!(c["kept_safe"], true, "{}", c);
-	let mut claimed = Value::Null;
+	// R's sync may have published the claim already. At depth 0 its
+	// first certified block makes it final, leaving nothing to exit.
+	let mut claimed = s1["exits"].as_array().and_then(|exits| exits.iter().rfind(|e| e["leaf_id"] == coin.as_str()))
+		.cloned().unwrap_or(Value::Null);
 	for _ in 0..6 {
-		r.produce().await;
-		tokio::task::block_in_place(|| common::node::advance_mtp(&r.rt, 512));
-		let e = rc.ok(&["exit", &coin]);
-		if e["state"] == "claimed" {
-			claimed = e;
+		if matches!(claimed["state"].as_str(), Some("claimed" | "exited")) {
 			break;
 		}
+		r.produce().await;
+		tokio::task::block_in_place(|| common::node::advance_mtp(&r.rt, 512));
+		claimed = rc.ok(&["exit", &coin]);
 	}
 	println!("R's claim: {}", claimed);
-	assert_eq!(claimed["state"], "claimed", "R takes its coin home");
+	let txid = match claimed["state"].as_str() {
+		Some("claimed") => &claimed["claim"]["txid"],
+		Some("exited") => &claimed["claim"],
+		_ => panic!("R did not take its coin home: {}", claimed),
+	};
 	r.produce().await;
-	let claim = elements::Txid::from_str(claimed["claim"]["txid"].as_str().unwrap()).unwrap();
+	let claim = elements::Txid::from_str(txid.as_str().unwrap()).unwrap();
 	let tx = r.rt.client().raw_transaction(&claim).unwrap();
 	let paid = tx.output[0].value.explicit().unwrap();
 	println!("R's claim {} pays {} of X", claim, paid);
