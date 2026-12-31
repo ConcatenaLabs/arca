@@ -3147,6 +3147,19 @@ mod tests {
 	use super::*;
 
 	#[test]
+	fn a_new_epoch_restarts_both_settled_and_unfinished_reads() {
+		let old = [1; 8];
+		let new = [2; 8];
+		let settled = format!("{}:9000000000000.{}", hex(&old), i64::MAX);
+		let unfinished = format!("{}:W9000000000001:42", hex(&old));
+		assert_eq!(settled_cursor(&settled, &old).unwrap(), Since::Past(9000000000000, i64::MAX));
+		assert_eq!(settled_cursor(&unfinished, &old).unwrap(), Since::Whole { start: Some(9000000000001), after: 42 });
+		for cursor in [settled, unfinished] {
+			assert_eq!(settled_cursor(&cursor, &new).unwrap(), Since::Whole { start: None, after: 0 });
+		}
+	}
+
+	#[test]
 	fn leaf_data_serializes_pending_even_when_zero() {
 		let empty = serde_json::json!({"leaves": []});
 		let mut page: api::LeafData = serde_json::from_value(empty.clone()).unwrap();

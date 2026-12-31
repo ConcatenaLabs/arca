@@ -1017,6 +1017,15 @@ fn node_client(config: &Config) -> Result<Client, StartError> {
 	Ok(Client::new(config.node.rpc_url.clone(), auth))
 }
 
+/// Draw a new epoch for settled cursors after loading a dump, before
+/// serving again. Like startup, reset served transactions only if the
+/// database counter is behind them.
+pub async fn redraw_cursor_epoch(config: &Config) -> Result<serde_json::Value, StartError> {
+	let store = Store::connect_with(&config.database, config.database_pool.settings()).await.map_err(err("the database"))?;
+	let epoch = store.prepare_cursor_epoch(true).await.map_err(err("the database"))?;
+	Ok(serde_json::json!({"epoch": crate::signer::hex(&epoch)}))
+}
+
 /// The salts the signer's record no longer needs: each leaf whose coin rests
 /// on batches alone, every one of them past its last expiry at the tip the
 /// database followed, or collected, and its checkpoint's. A batch past its
@@ -2323,8 +2332,7 @@ impl Server {
 			})
 		});
 
-		// The settled cursors' epoch, a new one on a database restored from a dump
-		// ([`Store::cursor_epoch_at_start`]).
+		// Redraw the settled cursors' epoch on a detected restore ([`Store::cursor_epoch_at_start`]).
 		store.cursor_epoch_at_start().await.map_err(err("the database"))?;
 		let app = Arc::new(App {
 			store: store.clone(), params: params.clone(), boards: boards.clone(), cosigner: cosigner.clone(),

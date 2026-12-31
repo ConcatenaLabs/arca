@@ -469,11 +469,26 @@ async fn a_wallets_leaves_are_served_to_its_mailbox_key_with_how_each_was_given_
 		let past = settled(&format!("{}:9.{}", epoch, all[1]["cursor"].as_str().unwrap()), 100, &[], &[]).ok();
 		assert_eq!(past["leaves"].as_array().unwrap().len(), 1, "{}", past);
 
-		// A database restored from a dump starts its transaction counter
-		// again: the server, starting on it, finds its counter behind the
-		// transactions its leaves were served at, and starts a new epoch, its
-		// leaves served at transaction 0. A cursor of the old epoch reads from
-		// the first leaf.
+		// Same identity, counter past every served transaction, but a wallet
+		// holds a cursor beyond the counter. Only the operator knows a dump
+		// was loaded. Redrawing the epoch leaves the served transactions alone.
+		let ahead = format!("{}:9000000000000.{}", epoch, i64::MAX);
+		assert_eq!(hex(&r.db.store.cursor_epoch_at_start().await.unwrap()), epoch);
+		assert!(settled(&ahead, 100, &[], &[]).ok()["leaves"].as_array().unwrap().is_empty());
+		let redrawn = server::server::redraw_cursor_epoch(&r.config).await.unwrap();
+		assert_ne!(redrawn["epoch"], epoch);
+		let epoch = hex(&r.db.store.cursor_epoch_at_start().await.unwrap());
+		assert_eq!(redrawn["epoch"], epoch);
+		let again = settled(&ahead, 100, &[], &[]).ok();
+		assert_eq!(again["leaves"].as_array().unwrap().len(), all.len());
+		since = again["next"].as_str().unwrap().to_string();
+		assert!(since.starts_with(&format!("{}:", epoch)));
+		let past = settled(&format!("{}:9.{}", epoch, all[1]["cursor"].as_str().unwrap()), 100, &[], &[]).ok();
+		assert_eq!(past["leaves"].as_array().unwrap().len(), 1, "{}", past);
+
+		// With the counter behind the transactions its leaves were served
+		// at, startup alone draws a new epoch and sets those transactions to
+		// 0. A cursor of the old epoch reads from the first leaf.
 		sql.execute("UPDATE leaf_served SET served_xid = '9000000000000'::xid8 WHERE mailbox_key = $1",
 			&[&&xonly(&a_mailbox).serialize()[..]]).await.unwrap();
 		let new_epoch = r.db.store.cursor_epoch_at_start().await.unwrap();

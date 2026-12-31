@@ -254,7 +254,7 @@ impl Store {
 	/// database is not the one the cursors were drawn on, since every cursor
 	/// a wallet holds might then lie past the leaves made from now on:
 	/// - its transaction counter is behind a transaction its leaves were
-	///   served at (restored from a dump, whose counter starts again): it
+	///   served at (a dump loaded into a cluster with a lower counter): it
 	///   then also sets every served transaction to 0, so the leaves made
 	///   from now on lie past every cursor of the new epoch;
 	/// - its identity changed (the cluster's system identifier and its
@@ -262,7 +262,14 @@ impl Store {
 	///   recovered to an earlier point in time, or a standby promoted, whose
 	///   counter runs on from a point behind what the wallets read.
 	/// A wallet holding a cursor of the old epoch reads from the first leaf.
+	/// A dump loaded with the same identity and a counter past every served
+	/// transaction looks like an ordinary restart. The operator runs
+	/// `arcad <config.toml> redraw-cursor-epoch` before starting in that case.
 	pub async fn cursor_epoch_at_start(&self) -> Result<[u8; 8], StoreError> {
+		self.prepare_cursor_epoch(false).await
+	}
+
+	pub(crate) async fn prepare_cursor_epoch(&self, force: bool) -> Result<[u8; 8], StoreError> {
 		let mut conn = self.conn().await?;
 		let identity = database_identity(&**conn).await;
 		let tx = conn.transaction().await?;
@@ -279,7 +286,7 @@ impl Store {
 		// An identity unread, or none kept yet, raises nothing.
 		let moved = |kept: &Option<String>| matches!((kept, &identity), (Some(k), Some(i)) if k != i);
 		let epoch = match kept {
-			Some(r) if !behind && !moved(&r.get(1)) => {
+			Some(r) if !force && !behind && !moved(&r.get(1)) => {
 				let e: Vec<u8> = r.get(0);
 				if identity.is_some() {
 					tx.execute("UPDATE leaf_cursor_epoch SET identity = $1", &[&identity]).await?;
@@ -295,6 +302,8 @@ impl Store {
 					tx.batch_execute("UPDATE leaf_served SET served_xid = '0'::xid8 WHERE served_xid <> '0'::xid8;
 						UPDATE leaf SET made_xid = NULL WHERE made_xid IS NOT NULL;
 						UPDATE leaf_mailbox SET bound_xid = NULL WHERE bound_xid IS NOT NULL;").await?;
+				} else if force {
+					log::warn!("the operator requested a new epoch for settled cursors. Every wallet reads from the first leaf at its next catch-up");
 				} else if let Some(k) = kept.and_then(|r| r.get::<_, Option<String>>(1)) {
 					log::warn!("the database is not the one the settled cursors were drawn on (its identity was {}, is {}: restored into \
 						another cluster, recovered to an earlier point, or a standby promoted): the settled cursors start a new epoch, and \
