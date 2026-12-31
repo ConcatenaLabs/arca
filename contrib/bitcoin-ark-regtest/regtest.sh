@@ -37,7 +37,50 @@ peer() { $CLN/lightning-cli --lightning-dir=$H/peer --network=regtest "$@"; }
 admin() { $CAPTAIND rpc --addr "http://127.0.0.1:$ADMIN_PORT" "$@"; }
 rec() { echo "$1 $2" >> $H/pids; }
 wait_for() { local t=$1; shift; local i; for i in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; echo "timed out: $*" >&2; return 1; }
-mine() { btc generatetoaddress "$1" "$(cat $H/miner.addr)" >/dev/null; }
+generate() { btc generatetoaddress "$1" "$(cat $H/miner.addr)" >/dev/null; }
+mine() { generate "$1" && wait_captaind_tip; }
+
+# Read the highest processed block and check for the target in the same snapshot.
+# The background miner may have added more blocks by the time we check.
+captaind_tip_status() {
+  $PGBIN/psql -XqtA -h 127.0.0.1 -p $PG_PORT -U postgres -d bark_captaind -c "
+    SELECT height, hash, EXISTS (SELECT 1 FROM captaind_block WHERE hash = '$1')
+    FROM captaind_block ORDER BY height DESC LIMIT 1"
+}
+
+# While captaind catches up during a sync pass it can refuse a board whose lifetime
+# the wallet counts from bitcoind's tip. Wait for that hash, since a reorg can
+# replace a block at the same height. Skip the wait if captaind is already stopped.
+wait_captaind_tip() {
+  local pid tip row height hash found btc_height
+  local highest=-1 highest_hash= started=$SECONDS last_progress=$SECONDS
+  pid=$(awk '$1=="captaind"{p=$2} END{print p}' $H/pids)
+  { [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; } || return 0
+  tip=$(btc getbestblockhash) || return 1
+  while true; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      echo "captaind ($pid) exited while waiting for $tip; see $H/log/captaind.log" >&2
+      return 1
+    fi
+    if row=$(captaind_tip_status "$tip" 2>/dev/null); then
+      IFS='|' read -r height hash found <<< "$row"
+      [ "$found" = t ] && return 0
+      if [[ -n $height && ( $height -gt $highest || ( $height -eq $highest && $hash != "$highest_hash" ) ) ]]; then
+        highest=$height
+        highest_hash=$hash
+        last_progress=$SECONDS
+      fi
+    else
+      height=unknown
+    fi
+    if (( SECONDS - last_progress >= 120 || SECONDS - started >= 600 )); then
+      btc_height=$(btc getblockcount) || btc_height=unknown
+      echo "timed out waiting for captaind to index $tip (captaind_block max height: ${height:-empty}, current bitcoind height: ${btc_height:-unknown}); see $H/log/captaind.log" >&2
+      return 1
+    fi
+    sleep 1
+  done
+}
 
 up() {
   mkdir -p $H/btc $H/gw $H/peer $H/captaind $H/log
@@ -160,7 +203,7 @@ limits() {
 }
 
 miner_start() {   # a block every $1 seconds, while it runs
-  ( while true; do mine 1 || true; sleep "$1"; done ) > /dev/null 2>&1 &
+  ( while true; do generate 1 || true; sleep "$1"; done ) > /dev/null 2>&1 &
   echo $! > $H/miner.pid
   echo "miner $(cat $H/miner.pid)"
 }
