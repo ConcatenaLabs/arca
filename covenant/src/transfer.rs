@@ -88,7 +88,8 @@
 //! (its receipt form, [`WalletPolicy::receipt`]);
 //! every preimage opens its entry and every authorisation is the leaf owner's,
 //! usable now; every pair verifies; no reassignment creates more of an asset
-//! than its checkpoints hold; every leaf a reassignment creates along the
+//! than its checkpoints hold; no `vest-1` leaf ([`crate::claim`]) is spent
+//! before its vest time; every leaf a reassignment creates along the
 //! coin's lineage, whoever owns it, has an exit delay within the policy's
 //! bounds; the coin's output is the leaf its record names, for the receiver's
 //! key and the nonce it published, and the sender's creator nonce; no coin is
@@ -529,6 +530,8 @@ pub enum TransferError {
 	#[error("input {0}: a coin of an htlc-2 lock is spent by its claim, with a preimage that opens its hash, or by its refund; \
 		no other coin names a path")]
 	LockSpend(usize),
+	#[error("input {input}: the vest-1 leaf it spends vests at median time {vest}, after now ({now}): nothing moves it before then")]
+	Vesting { input: usize, vest: u32, now: u32 },
 }
 
 impl TransferError {
@@ -574,6 +577,7 @@ impl TransferError {
 			NotAnOrder | Fill(_) => "fill",
 			CheckpointExit(_) => "template",
 			LockSpend(_) => "lock",
+			Vesting { .. } => "vesting",
 		}
 	}
 }
@@ -1270,9 +1274,11 @@ fn spend_hash(inputs: &[(LeafId, [u8; 32])], values: &[u64], outputs: &[Explicit
 
 /// Checks each input of a reassignment or a fill against the coin it
 /// resolved to: its checkpoint's value, the pair into the checkpoint and the
-/// pair over `outputs`; adds what the checkpoints hold to `held`. `before`
-/// are the outputs the spend's inputs before them spend (a fill's order
-/// coin), which a `vtxo-2` checkpoint's pair names with the checkpoints.
+/// pair over `outputs`, and that at `now` a lock refunded has timed out and
+/// a `vest-1` leaf spent has vested; adds what the checkpoints hold to
+/// `held`. `before` are the outputs the spend's inputs before them spend (a
+/// fill's order coin), which a `vtxo-2` checkpoint's pair names with the
+/// checkpoints.
 fn check_inputs(inputs: &[TransferInput], coins: Vec<ValidCoin>, outputs: &[ExplicitOutput], before: &[TxOut],
 	now: MedianTime, held: &mut Vec<(AssetId, u64)>) -> Result<Vec<ValidInput>, TransferError>
 {
@@ -1286,6 +1292,11 @@ fn check_inputs(inputs: &[TransferInput], coins: Vec<ValidCoin>, outputs: &[Expl
 			(Some(policy), Some(spend)) => spend.check_at(&policy, now).map_err(|_| TransferError::LockSpend(k + first))?,
 			(None, None) => {},
 			_ => return Err(TransferError::LockSpend(k + first)),
+		}
+		// The pair into the checkpoint spends the leaf by its collaborative
+		// path, which no transaction takes before `V`.
+		if let Some(v) = coin.leaf.vest().filter(|v| *v > now) {
+			return Err(TransferError::Vesting { input: k + first, vest: v.to_consensus_u32(), now: now.to_consensus_u32() });
 		}
 		named.push(ExplicitOutput::new(coin.asset, input.checkpoint_value,
 			coin.checkpoint_spent(input.lock, input.exit, input.checkpoint_value).script_pubkey()).txout());
@@ -1369,29 +1380,31 @@ impl CoinRecord {
 	}
 
 	/// The latest consensus time referenced in this coin's lineage: unroll
-	/// authorisations, accumulator exit authorisations, and the timeout of any
-	/// `htlc-2` lock spent via `REFUND-C`. Used by historical resolvers that
-	/// check a coin's structure independent of the current chain tip.
+	/// authorisations, accumulator exit authorisations, the timeout of any
+	/// `htlc-2` lock spent via `REFUND-C`, and the vest time of any `vest-1`
+	/// leaf spent (not of one the coin itself is, which is held before it).
+	/// Used by historical resolvers that check a coin's structure independent
+	/// of the current chain tip.
 	pub fn latest_time(&self) -> u32 {
-		let lock_timeout = |coin: &CoinRecord| -> u32 {
-			match coin {
-				CoinRecord::Transfer(t) => t.leaf.lock.map_or(0, |l| l.timeout.to_consensus_u32()),
-				_ => 0,
-			}
+		// The time from which an input's coin may be spent as the input
+		// spends it.
+		let spendable_from = |i: &TransferInput| -> u32 {
+			let refund = match (&i.coin, i.lock) {
+				(CoinRecord::Transfer(t), Some(LockSpend::Refund)) => t.leaf.lock.map(|l| l.timeout),
+				_ => None,
+			};
+			let vest = i.coin.lapse().and_then(|l| l.vest);
+			refund.max(vest).map_or(0, |t| t.to_consensus_u32())
 		};
 		match self {
 			CoinRecord::Leaf { auths, .. } => auths.iter().map(|(_, t)| t.to_consensus_u32()).max().unwrap_or(0),
 			CoinRecord::Accumulator { auth, .. } => auth.1.to_consensus_u32(),
 			CoinRecord::Board(_) => 0,
-			CoinRecord::Transfer(t) => t.inputs.iter().map(|i| {
-				let refund_t = if matches!(i.lock, Some(LockSpend::Refund)) { lock_timeout(&i.coin) } else { 0 };
-				i.coin.latest_time().max(refund_t)
-			}).max().unwrap_or(0),
+			CoinRecord::Transfer(t) => t.inputs.iter().map(|i| i.coin.latest_time().max(spendable_from(i))).max().unwrap_or(0),
 			CoinRecord::Fill(f) => {
 				let mut m = f.fill.order.latest_time();
 				for i in &f.fill.inputs {
-					let refund_t = if matches!(i.lock, Some(LockSpend::Refund)) { lock_timeout(&i.coin) } else { 0 };
-					m = m.max(i.coin.latest_time()).max(refund_t);
+					m = m.max(i.coin.latest_time()).max(spendable_from(i));
 				}
 				m
 			},

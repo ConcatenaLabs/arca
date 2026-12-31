@@ -494,7 +494,10 @@ nodes carry `[UNROLL, RECLAIM]` with RECLAIM (and RECLAIM-D) behind the same
   that is not final before `V`. What no script can stop is a holder signing
   away, before `V`, a spend that confirms only after it, as with any time
   lock; so an operator co-signs no spend of a `vest-1` leaf before `V`, and
-  no off-chain coin rests on one before it vests.
+  no off-chain coin rests on one before it vests: `CoinRecord::resolve`, and
+  so `validate`, refuses a coin whose lineage spends one whose `V` lies after
+  the policy's `now` (`TransferError::Vesting`). The leaf itself, held and not
+  spent, validates before `V`.
 - **A pair names `V`.** The collaborative message starts with `K ‖ V` (`V`
   as u32), so a pair made for a vesting leaf spends no other leaf, and a pair
   over `vtxo-1`'s `K` spends no vesting leaf.
@@ -877,7 +880,8 @@ from the record and the transactions its bases came from alone: every batch leaf
 validates against its round, and every board against its board transaction,
 under the receiver's policy, every preimage and authorisation
 is good and usable now, every pair verifies, no reassignment creates more than
-its checkpoints hold, every leaf in the lineage (whoever owns it) has an exit
+its checkpoints hold, no `vest-1` leaf in the lineage is spent before its vest
+time, every leaf in the lineage (whoever owns it) has an exit
 delay within the policy's bounds, the coin's output is the leaf the record names
 for the receiver's key and nonce and the sender's creator nonce, no coin is
 spent by two reassignments or at two inputs of one anywhere in the record (two
@@ -1658,6 +1662,11 @@ need `SEQUENTIA_DIR` set to a node checkout with its consensus library built
   spend and the RECLAIM confirm; an unclaimed leaf's lapse is refused until
   `D` and then confirms. A second test pays a hundred holders from one batch
   output and takes one leaf out alone after `V`.
+- `tests/vest_transfer.rs`: from records alone, a coin a reassignment makes of a
+  `vest-1` leaf, one a second reassignment makes of that coin, and each coin of
+  a fill whose taker pays with a `vest-1` leaf: each is refused before `V`
+  (`TransferError::Vesting`) and validates from `V` on, and resolves at
+  `CoinRecord::latest_time`; the leaf itself validates before `V`.
 - `tests/regtest.rs`: on an anchored regtest chain, the checkpoint and
   reassignment chain, the forfeit and the entry it releases, `htlc-1`, the swap of
   two leaves in two assets, the entry's sweep behind the token and the notice, and
