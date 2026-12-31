@@ -3,13 +3,12 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
 
 use elements::{AssetId, LockTime, OutPoint, Script, Transaction, TxIn, TxOut};
 use serde_json::{json, Value};
 
 use sequentia_ext::regtest::Regtest;
-use sequentia_ext::{explicit_txout, fee_txout, AssetAmount, BlockHeaderExt, TxOutExt};
+use sequentia_ext::{explicit_txout, fee_txout, AssetAmount, TxOutExt};
 
 /// A fresh chain under its own directory.
 pub fn start() -> Regtest {
@@ -153,55 +152,10 @@ pub fn list_fee_asset(rt: &Regtest, asset: AssetId, rate: u64) {
 	let _: Value = rt.client().call("setfeeexchangerates", &[Value::Object(rates)]).unwrap();
 }
 
-/// Track a single monotonic high-water mark so unrelated heights or reorgs
-/// cannot keep a stalled wait alive.
-pub(super) struct ProgressWait {
-	start: Instant,
-	moved: Instant,
-	best: Option<u64>,
-	stall: Duration,
-	max: Duration,
-}
-
-impl ProgressWait {
-	pub(super) fn new(stall: Duration, max: Duration) -> Self {
-		let start = Instant::now();
-		Self { start, moved: start, best: None, stall, max }
-	}
-
-	pub(super) fn check(&mut self, metric: Option<u64>, what: std::fmt::Arguments<'_>) {
-		let now = Instant::now();
-		if metric > self.best {
-			self.best = metric;
-			self.moved = now;
-		}
-		let elapsed = now - self.start;
-		let stalled = now - self.moved;
-		assert!(stalled < self.stall && elapsed < self.max,
-			"{what}: best={:?}, current={metric:?}, elapsed={elapsed:?}, stalled={stalled:?}",
-			self.best);
-	}
-}
-
 /// Buries everything in the chain two Bitcoin blocks deep.
 pub fn bury(rt: &Regtest) {
 	rt.mine_parent(2).unwrap();
-	let target = rt.parent.client().block_count().unwrap();
-	let mut progress = ProgressWait::new(Duration::from_secs(60), Duration::from_secs(300));
-	loop {
-		rt.produce_block().unwrap();
-		let tip = rt.client().best_block_hash().unwrap();
-		let header = rt.client().block_header(&tip).unwrap();
-		let anchor = header.bitcoin_anchor().height as u64;
-		if anchor >= target {
-			return;
-		}
-		progress.check(
-			Some(anchor),
-			format_args!("the tip did not anchor to parent height {target} (tip={})", header.height),
-		);
-		std::thread::sleep(Duration::from_millis(500));
-	}
+	rt.anchor_to_parent_tip().unwrap();
 }
 
 pub fn median_time(rt: &Regtest) -> u32 {
