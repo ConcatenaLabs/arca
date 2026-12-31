@@ -39,7 +39,9 @@ use bark::arca::{command, Wallet};
 use common::cli::Arca;
 use common::running::{keypair, Running};
 use server::bond::BondSection;
+use server::rounds::{Built, RoundError};
 use server::store::RoundState;
+use server::wallet::WalletError;
 
 fn unhex(h: &str) -> Vec<u8> {
 	(0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap()).collect()
@@ -126,10 +128,29 @@ fn pay_refused(from: &Arca, to: &Arca, asset: AssetId, amount: u64, why: &str) -
 	from.refused(&["send", &req, "--amount", &amount.to_string(), "--asset", &asset.to_string()], why)
 }
 
+async fn build_rounds(r: &Running) -> Vec<Built> {
+	// A poll can withdraw finality between the funding check and issuer
+	// selection even at a fixed tip. On this legacy chain a bad anchor
+	// advances the epoch, even if the next poll has already restored it.
+	let finality = &r.server.finality;
+	let (_, epoch) = finality.steady_explicit_floor().await;
+	let (mut built, mut errs) = r.server.rounds.run_rounds().await.unwrap();
+	if built.is_empty()
+		&& matches!(errs.as_slice(), [(_, RoundError::Wallet(WalletError::TooFewCoins { have: 0, .. }))])
+		&& finality.steady_explicit_floor().await.1 != epoch
+	{
+		finality.sync().await.unwrap();
+		assert!(finality.anchor_ok(), "the anchor is still unavailable: {:?}", errs);
+		(built, errs) = r.server.rounds.run_rounds().await.unwrap();
+		assert!(!built.is_empty(), "no round after the anchor recovered: {:?}", errs);
+	}
+	assert!(errs.is_empty(), "{:?}", errs);
+	built
+}
+
 /// Every round the operator can build now, each made final.
 async fn rounds_final(r: &Running) {
-	let (built, errs) = r.server.rounds.run_rounds().await.unwrap();
-	assert!(errs.is_empty(), "{:?}", errs);
+	let built = build_rounds(r).await;
 	r.produce().await;
 	r.bury().await;
 	for b in &built {
@@ -856,6 +877,56 @@ async fn a_channel_counts_its_owners_side_and_is_coming_back_not_spendable() {
 	for w in [&a, &b] {
 		let _ = std::fs::remove_dir_all(&w.dir);
 	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_round_losing_its_anchor_after_the_funding_check_builds_at_the_same_tip() {
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+	let mut r = Running::start().await;
+	let x = r.x;
+	let w = Arca::new("CP anchor");
+	boarded(&mut r, &w, &[(x, 3_000_000)]).await;
+	w.ok(&["participate"]);
+
+	// Drive the polls ourselves so none can restore the anchor before selection.
+	let proxy = common::proxy::Proxy::start(r.node_url().trim_end_matches('/'));
+	r.config.node.rpc_url = format!("{}/", proxy.url);
+	r.restart_server().await;
+	r.server.stop();
+	let f = r.server.finality.clone();
+	f.sync().await.unwrap();
+	let tip = r.rt.client().best_block_hash().unwrap();
+	let (_, epoch) = f.steady_explicit_floor().await;
+	assert_eq!(r.server.wallet.issuing_coins(None).await.unwrap(), 3);
+
+	// The first relay floor prices the batch for the funding check. The
+	// second prices it for the build, before the wallet chooses an issuer.
+	let runtime = tokio::runtime::Handle::current();
+	let floors = AtomicUsize::new(0);
+	let withdraw = AtomicBool::new(false);
+	let wallet = r.server.wallet.clone();
+	proxy.rewrite(Some(Arc::new(move |_, req, _, reply| {
+		if req["method"] == "getmempoolinfo" && floors.fetch_add(1, Ordering::SeqCst) == 1 {
+			withdraw.store(true, Ordering::SeqCst);
+			runtime.block_on(f.sync()).unwrap();
+			assert!(!f.anchor_ok());
+			assert_eq!(runtime.block_on(wallet.issuing_coins(None)).unwrap(), 0);
+		}
+		if req["method"] == "getanchorstatus" && withdraw.swap(false, Ordering::SeqCst) {
+			reply["result"]["anchorstatus"] = json!("no_connection");
+		}
+		None
+	})));
+	let built = build_rounds(&r).await;
+	proxy.rewrite(None);
+	assert_ne!(r.server.finality.steady_explicit_floor().await.1, epoch, "expected a failed anchor check");
+	assert_eq!(built.len(), 1);
+	assert_eq!(built[0].participations, 1);
+	assert!(r.server.finality.anchor_ok());
+	assert_eq!(r.rt.client().best_block_hash().unwrap(), tip);
+	let _ = std::fs::remove_dir_all(&w.dir);
 }
 
 #[tokio::test(flavor = "multi_thread")]
