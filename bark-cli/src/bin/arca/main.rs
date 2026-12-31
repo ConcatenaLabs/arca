@@ -403,7 +403,8 @@ enum Cmd {
 		budget_ms: Option<u64>,
 	},
 	/// The refresh fee of each coin a participation would give up (every
-	/// live coin when none is named), priced by its asset's schedule, before
+	/// live coin when none is named, but one held out as spent by another
+	/// device of the wallet), priced by its asset's schedule, before
 	/// anything is signed: what `participate --shown` takes.
 	Quote {
 		#[arg(long = "leaf")]
@@ -420,7 +421,8 @@ enum Cmd {
 		pieces: Option<u64>,
 	},
 	/// Takes part in the next round with the coins named (every live coin
-	/// when none is), for one new leaf per asset, or for leaves of
+	/// when none is, but one held out as spent by another device of the
+	/// wallet), for one new leaf per asset, or for leaves of
 	/// `--piece`.
 	#[command(alias = "refresh")]
 	Participate {
