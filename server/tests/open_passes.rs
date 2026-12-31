@@ -70,6 +70,8 @@ async fn logs_hold_every_open_item() {
 	let mut r = Running::start_with(|c, y| {
 		c.assets.push(AssetSection::new(y, common::running::MIN_LEAF));
 		c.batches.no_sweep = true;
+		// Four independent claims, each spending two board forfeits.
+		c.watcher.max_claim_inputs = 2;
 		c.finality.anchor_depth = 0;
 		c.assets[0].in_flight_cap = Some("100000000000000".into());
 	}).await;
@@ -194,6 +196,17 @@ async fn logs_hold_every_open_item() {
 	// 2. Random writes, the server running again: its tasks answer them as
 	// they answer the chain, which makes more of the states the passes read.
 	r.restart_server().await;
+	// Lose each claim and one of its two forfeits. This opens one board
+	// and leaves the other forfeit unclaimed per pair, so three random
+	// writes cannot close them all. The nursery can make pending
+	// transactions final again between checks.
+	c.batch_execute("UPDATE nursery_tx SET state = 'lost' WHERE txid IN (
+		SELECT txid FROM watcher_tx WHERE kind = 'claim'
+		UNION ALL
+		(SELECT DISTINCT ON (wi.txid) wi.prev_txid FROM watcher_input wi
+		 JOIN watcher_tx f ON f.txid = wi.prev_txid AND f.kind = 'forfeit'
+		 WHERE wi.prev_vout = 0 ORDER BY wi.txid, wi.prev_txid))").await.unwrap();
+
 	let seed: u64 = std::env::var("OPEN_PASSES_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(0x09e4_5eed);
 	println!("seed {}", seed);
 	let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
