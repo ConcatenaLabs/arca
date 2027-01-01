@@ -324,7 +324,8 @@ struct Payout<T> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FeeStatus {
 	/// Per fee asset: what the pool holds, and what the forfeits waiting for
-	/// their claim, and those published this pass, take of it.
+	/// their claim, and those published this pass, take of it. Empty after
+	/// a pass in which no board needed the pool.
 	pub pools: BTreeMap<AssetId, (u64, u64)>,
 	/// Board forfeits held back for block space, and for the fee pool.
 	pub held_for_space: usize,
@@ -3509,11 +3510,13 @@ impl Watcher {
 	/// be claimed: see the [module documentation](self).
 	async fn recover_boards(&self, _now: MedianTime) -> Result<(), WatcherError> {
 		let board_ids = self.store.boards_to_recover().await?;
-		let mut waiting = if board_ids.is_empty() { 0 } else { self.waiting_vbytes().await? };
+		// Read once, when a board first needs each: most passes have none that
+		// does, and the fee pools are a read of every unspent wallet coin.
+		let mut waiting: Option<u64> = None;
+		let mut pools: Option<BTreeMap<AssetId, (u64, u64)>> = None;
 		let mut held_back = 0usize;
 		let mut held_for_fees = 0usize;
 		let mut atoms: HashSet<i64> = HashSet::new();
-		let mut pools = self.fee_pools().await?;
 		for chunk in board_ids.chunks(SIGHTING_BATCH) {
 			let gen_before = self.finality.disconnect_gen();
 			let boards_map = self.store.boards_by_ids(chunk).await?;
@@ -3614,7 +3617,11 @@ impl Watcher {
 					continue;
 				}
 				// Paced: within the block share, and claimable in time.
-				if waiting >= self.config.block_share_vbytes || !self.claimed_in_time(waiting, f.forfeit.refund_delay_units) {
+				let waiting = match &mut waiting {
+					Some(w) => w,
+					None => waiting.insert(self.waiting_vbytes().await?),
+				};
+				if *waiting >= self.config.block_share_vbytes || !self.claimed_in_time(*waiting, f.forfeit.refund_delay_units) {
 					held_back += 1;
 					continue;
 				}
@@ -3625,6 +3632,10 @@ impl Watcher {
 				// fee-rate or pause changes cannot bypass the pool check.
 				let asset = AssetId::from_byte_array(leaf.asset);
 				if let Some((fa, cost)) = self.coin_cost(asset).await? {
+					let pools = match &mut pools {
+						Some(p) => p,
+						None => pools.insert(self.fee_pools().await?),
+					};
 					let (pool, owed) = pools.entry(fa).or_insert((0, 0));
 					if owed.saturating_add(cost).saturating_mul(2) > *pool {
 						held_for_fees += 1;
@@ -3648,7 +3659,7 @@ impl Watcher {
 					Ok::<_, WatcherError>(done.map(|_| vsize))
 				}.await;
 				if let Some(Some(vsize)) = Self::item(&format!("the board {}", hex(&b.leaf_id)), r)? {
-					waiting += vsize + CLAIM_INPUT_VSIZE;
+					*waiting += vsize + CLAIM_INPUT_VSIZE;
 					// The round's atom of `M`, so the claim need not wait for it.
 					if atoms.insert(f.round_id) {
 						let r = self.connector_atom(f.round_id).await;
@@ -3659,8 +3670,9 @@ impl Watcher {
 		}
 		if held_back > 0 {
 			log::info!("watcher: {} board forfeit(s) wait for block space: {} vB of the watcher's wait for a block (share {})",
-				held_back, waiting, self.config.block_share_vbytes);
+				held_back, waiting.unwrap_or(0), self.config.block_share_vbytes);
 		}
+		let pools = pools.unwrap_or_default();
 		for (fa, (pool, owed)) in &pools {
 			if held_for_fees > 0 || owed.saturating_mul(2) > *pool {
 				log::warn!("watcher: the fee pool cannot cover what is outstanding: it holds {} of {} and the claims of the forfeits \

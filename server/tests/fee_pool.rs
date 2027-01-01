@@ -213,3 +213,57 @@ async fn no_forfeit_goes_out_unfunded() {
 	println!("funded: RESULT: {} forfeits, {} claimed, {} refunded", N, claimed(&l), refunded);
 	assert_eq!((claimed(&l), refunded), (N, 0));
 }
+
+/// The space waiting for a block and the fee pools are read only for a board
+/// that gets as far as needing them: not on a pass with no board, nor on one
+/// whose every board has its forfeit out already. A watcher transaction that
+/// does not decode stands in the nursery to tell: reading the space waiting
+/// fails on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_with_no_board_to_publish_reads_neither_space_nor_pools() {
+	let d = RelativeTime::from_units(8).unwrap();
+	let mut r = Running::start_with(|c, y| {
+		c.exit_delay_units = Some((8, 8));
+		c.assets.push(server::server::AssetSection::new(y, common::running::MIN_LEAF));
+	}).await;
+	let (x, y) = (r.x, r.y);
+	r.fund_wallet_in(x, 50_000_000).await;
+	r.fund_wallet_in(x, 50_000_000).await;
+	r.fund_wallet_in(y, 50_000_000).await;
+	r.produce().await;
+	r.bury().await;
+	r.synced().await;
+	let (db, conn) = tokio_postgres::connect(&r.db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(conn);
+	let spoil = "INSERT INTO nursery_tx (txid, tx, kind) VALUES (decode(repeat('ee', 32), 'hex'), '\\x00', 'wallet');
+		INSERT INTO watcher_tx (txid, kind, subject, detail) VALUES (decode(repeat('ee', 32), 'hex'), 'release', '\\x01', 'test')";
+	let mend = "DELETE FROM watcher_tx WHERE txid = decode(repeat('ee', 32), 'hex');
+		DELETE FROM nursery_tx WHERE txid = decode(repeat('ee', 32), 'hex')";
+
+	// No board at all.
+	r.server.watcher.pass().await.unwrap();
+	assert!(r.server.watcher.fee_status().pools.is_empty(), "no board: the pools are not read");
+
+	// Eight boards to publish: the space is read before any goes out, and the
+	// pool carries the cost of every one of them.
+	eight_boards_of_y(&mut r, d).await;
+	r.synced().await;
+	db.batch_execute(spoil).await.unwrap();
+	let e = r.server.watcher.pass().await.unwrap_err().to_string();
+	db.batch_execute(mend).await.unwrap();
+	assert!(e.contains("a watcher transaction"), "the space waiting is read for a board to publish: {}", e);
+	assert_eq!(log(&r).await.iter().filter(|w| w.kind == "forfeit").count(), 0);
+	r.server.watcher.pass().await.unwrap();
+	assert_eq!(log(&r).await.iter().filter(|w| w.kind == "forfeit").count(), N);
+	let (pool, owed) = r.server.watcher.fee_status().pools[&x];
+	assert!(owed > 0 && owed % N as u64 == 0 && owed * 2 <= pool, "eight equal costs, covered twice over: {} of {}", owed, pool);
+
+	// The boards are still listed, each with its forfeit out.
+	assert_eq!(r.server.store.boards_to_recover().await.unwrap().len(), N);
+	db.batch_execute(spoil).await.unwrap();
+	let pass = r.server.watcher.pass().await;
+	db.batch_execute(mend).await.unwrap();
+	pass.unwrap();
+	assert!(r.server.watcher.fee_status().pools.is_empty(), "no board left to publish: the pools are not read");
+	assert_eq!(log(&r).await.iter().filter(|w| w.kind == "forfeit").count(), N);
+}
