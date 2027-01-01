@@ -97,11 +97,12 @@ async fn create_board_pay_refresh_swap_rollback_and_exit() {
 	println!("A's board before burial: {}", coin(&c, &a_board)["note"]);
 	r.bury().await;
 	r.synced().await;
-	let c = a.ok(&["coins"]);
-	assert_eq!(coin(&c, &a_board)["state"], "live", "the board is final");
 	r.wait("the server to credit both boards", || {
 		a.ok(&["boards"])[0]["server"]["state"] == "credited" && b.ok(&["boards"])[0]["server"]["state"] == "credited"
 	}).await;
+	a.ok(&["sync"]);
+	let c = a.ok(&["coins"]);
+	assert_eq!(coin(&c, &a_board)["state"], "live", "the board is final");
 	b.ok(&["sync"]);
 	assert_eq!(coin(&b.ok(&["coins"]), &b_board)["state"], "live");
 
