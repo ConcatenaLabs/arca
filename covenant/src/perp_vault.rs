@@ -36,6 +36,8 @@ pub const FLUSH_THRESHOLD: u64 = 1_441;
 // sequentia-contracts v1 descriptor roots.
 const ANCHOR_CMR: &str = "f416e96297125dc81095fe01ec013358b5af1650da94d68de8799a00346f272c";
 const DRIP_CMR: &str = "1a176032f6cc58f8f1f99e6ff39f817d5b02599588c02fd9fb9520d2c20f5010";
+const ORACLE_BOND_2_CMR: &str = "a784e8cde1b0f480c5109eb7d7800127a3f0515110a7d6390146851b91c719a8";
+const RECEIPT_CMR: &str = "bff929f0fa17d2b14baa4fb4230e202f2380073d88d15c80c1f72a661a0d8c40";
 
 fn contract(cmr: [u8; 32], data: &[u8]) -> TapOutput {
 	TapOutput::with_nodes(vec![(1, TapNode::Simplicity(cmr)), (1, TapNode::Hidden(tapdata(data)))])
@@ -121,6 +123,13 @@ impl PerpVaultEpoch {
 
 	fn cmr_set_hash(&self) -> [u8; 32] {
 		sha256(&[self.perp_vault_cmr, self.contest_cmr, self.liq_contest_cmr].concat())
+	}
+
+	/// Bind a pledge receipt to this vault's token and contract roots.
+	pub fn vault_binding_hash(&self) -> [u8; 32] {
+		let anchor = FromHex::from_hex(ANCHOR_CMR).expect("principal-anchor root");
+		let bond = FromHex::from_hex(ORACLE_BOND_2_CMR).expect("oracle-bond-2 root");
+		sha256(&[self.vault_token_asset, anchor, self.cmr_set_hash(), bond].concat())
 	}
 
 	/// Principal TapData preimage. The state domain starts with the vault
@@ -257,7 +266,7 @@ impl PerpVaultEpoch {
 	pub fn exit(&self, genesis: BlockHash, funding: Txid) -> Result<PerpVaultSpend, PerpVaultError> {
 		let inputs = self.inputs(funding, Sequence(self.exit_delta.into()))?;
 		let tx = assemble(LockTime::ZERO, inputs, &self.landing_outputs(), &FeeSource::Reserve, FINAL)?;
-		PerpVaultSpend::new(self, genesis, tx, false)
+		PerpVaultSpend::new(self, genesis, tx, None)
 	}
 
 	fn inputs(
@@ -287,21 +296,21 @@ fn anchor(token: [u8; 32], vault: [u8; 32], epoch: u64, set: [u8; 32]) -> TapOut
 /// The token id comes from the epoch. Status 0 is ACTIVE and 1 is RELEASED.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PledgeReceipt {
-	pub cmr: [u8; 32],
 	pub static_hash: [u8; 32],
 	pub credit_expired: bool,
 	pub seize_expired: bool,
 }
 
 impl PledgeReceipt {
-	/// Receipt TapData as read by seqdex/oracle-bond-2. Only a certified
+	/// The 107-byte TapData of seqdex/btc-pledge-receipt. Only a certified
 	/// receipt would carry a nonzero expected_sha_outputs.
-	pub fn taproot(&self, epoch: u64, released: bool) -> TapOutput {
+	pub fn taproot(&self, vault_binding_hash: [u8; 32], epoch: u64, released: bool) -> TapOutput {
 		let mut b = self.static_hash.to_vec();
+		b.extend(vault_binding_hash);
 		b.extend(epoch.to_le_bytes());
 		b.extend([u8::from(self.credit_expired), u8::from(self.seize_expired), u8::from(released)]);
 		b.extend([0; 32]);
-		contract(self.cmr, &b)
+		contract(FromHex::from_hex(RECEIPT_CMR).expect("btc-pledge-receipt root"), &b)
 	}
 }
 
@@ -349,6 +358,9 @@ impl PerpVaultEpoch {
 		if self.funding_epoch.checked_add(1) != Some(next.funding_epoch)
 			|| self.vault_id != next.vault_id
 			|| self.vault_token_asset != next.vault_token_asset
+			|| self.perp_vault_cmr != next.perp_vault_cmr
+			|| self.contest_cmr != next.contest_cmr
+			|| self.liq_contest_cmr != next.liq_contest_cmr
 			|| self.settle_asset != next.settle_asset
 			|| self.trader_key != next.trader_key
 			|| self.clearing_key != next.clearing_key
@@ -368,7 +380,9 @@ impl PerpVaultEpoch {
 			let id = asset_bytes(asset);
 			id == self.vault_token_asset || Some(id) == self.pledge_token_asset || Some(id) == next.pledge_token_asset
 		};
-		let ordinary = |o: &ExplicitOutput| !reserved(o.asset) && o.value > 0 && !o.script_pubkey.is_empty();
+		let ordinary = |o: &ExplicitOutput| {
+			!reserved(o.asset) && o.value > 0 && !o.script_pubkey.is_empty() && !o.script_pubkey.is_op_return()
+		};
 		let mut issued = None;
 		match (self.pledge_token_asset, next.pledge_token_asset, &plan.pledge) {
 			(None, None, PledgeChange::None) => {}
@@ -387,8 +401,8 @@ impl PerpVaultEpoch {
 				statement.extend(receipt.static_hash);
 				outputs.push(ExplicitOutput::new(self.settle(), 0, Script::new_op_return(&statement)));
 				// Issuance supplies this one output separately from the input margins.
-				issued =
-					Some(ExplicitOutput::new(token, 1, receipt.taproot(next.funding_epoch, false).script_pubkey()));
+				let active = receipt.taproot(self.vault_binding_hash(), next.funding_epoch, false);
+				issued = Some(ExplicitOutput::new(token, 1, active.script_pubkey()));
 			}
 			(Some(id), _, PledgeChange::Rebind { receipt, outpoint } | PledgeChange::Release { receipt, outpoint }) => {
 				let release = matches!(plan.pledge, PledgeChange::Release { .. });
@@ -398,10 +412,11 @@ impl PerpVaultEpoch {
 					return Err(Error::Pledge);
 				}
 				let asset = AssetId::from_byte_array(id);
-				let active = receipt.taproot(self.funding_epoch, false);
+				let binding = self.vault_binding_hash();
+				let active = receipt.taproot(binding, self.funding_epoch, false);
 				inputs.push((*outpoint, ExplicitOutput::new(asset, 1, active.script_pubkey()).txout(), FINAL));
 				let epoch = if release { self.funding_epoch } else { next.funding_epoch };
-				outputs.push(ExplicitOutput::new(asset, 1, receipt.taproot(epoch, release).script_pubkey()));
+				outputs.push(ExplicitOutput::new(asset, 1, receipt.taproot(binding, epoch, release).script_pubkey()));
 			}
 			_ => return Err(Error::Pledge),
 		}
@@ -438,7 +453,7 @@ impl PerpVaultEpoch {
 		if total.is_none_or(|v| v > MAX_VALUE) {
 			return Err(Error::Balance);
 		}
-		PerpVaultSpend::new(self, genesis, spend, true)
+		PerpVaultSpend::new(self, genesis, spend, Some(plan))
 	}
 }
 
@@ -455,6 +470,7 @@ pub enum VaultSignatures<'a> {
 #[derive(Debug, Clone)]
 pub struct PerpVaultSpend {
 	unsigned: UnrollTx,
+	spv_input: Option<usize>,
 	sighashes: [[u8; 32]; 2],
 	script: Script,
 	control: Vec<u8>,
@@ -468,20 +484,21 @@ impl PerpVaultSpend {
 		epoch: &PerpVaultEpoch,
 		genesis: BlockHash,
 		unsigned: UnrollTx,
-		splice: bool,
+		splice: Option<&Splice>,
 	) -> Result<Self, PerpVaultError> {
-		let script = if splice { epoch.collab_script() } else { epoch.exit_script() };
+		let script = if splice.is_some() { epoch.collab_script() } else { epoch.exit_script() };
 		let control = epoch.taproot().control_block(&script).expect("vault leaf");
 		let digest =
 			|i| script_spend_sighash(&unsigned.tx, i, &unsigned.prevouts, &script, genesis).map_err(SpendError::from);
 		Ok(Self {
 			sighashes: [digest(0)?, digest(1)?],
 			unsigned,
+			spv_input: splice.filter(|p| matches!(p.pledge, PledgeChange::Register { .. })).map(|_| 2),
 			script,
 			control,
 			trader: epoch.trader_key,
 			clearing: epoch.clearing_key,
-			operator: splice.then_some(epoch.operator_key),
+			operator: splice.map(|_| epoch.operator_key),
 		})
 	}
 
@@ -543,15 +560,19 @@ impl PerpVaultSpend {
 	/// Verify the entire agreed transaction, including all prevouts,
 	/// sequences, issuance, output ordering, fee and witness shape. For a
 	/// receipt, SPV proof or deposit the caller must additionally validate
-	/// that input's script with the chain interpreter.
+	/// that input's script with the chain interpreter. Only the registration
+	/// proof input may carry a pegin witness.
 	pub fn verify_with(
 		&self,
 		spend: &UnrollTx,
 		verify_input: impl Fn(&UnrollTx, usize) -> bool,
 	) -> Result<(), PerpVaultError> {
 		let mut expected = self.unsigned.clone();
-		for (input, actual) in expected.tx.input.iter_mut().zip(&spend.tx.input) {
+		for (i, (input, actual)) in expected.tx.input.iter_mut().zip(&spend.tx.input).enumerate() {
 			input.witness.script_witness.clone_from(&actual.witness.script_witness);
+			if self.spv_input == Some(i) {
+				input.witness.pegin_witness.clone_from(&actual.witness.pegin_witness);
+			}
 		}
 		if &expected != spend {
 			return Err(PerpVaultError::Transaction);
@@ -779,24 +800,66 @@ mod tests {
 		}
 	}
 
-	// A one-node Simplicity UNIT program stands in for the external
-	// receipt contract. Its witness still has to open the exact TapData.
 	fn receipt() -> PledgeReceipt {
-		PledgeReceipt {
-			cmr: FromHex::from_hex("c40a10263f7436b4160acbef1c36fba4be4d95df181a968afeab5eac247adff7").unwrap(),
-			static_hash: [23; 32],
-			credit_expired: true,
-			seize_expired: false,
-		}
+		PledgeReceipt { static_hash: [23; 32], credit_expired: true, seize_expired: false }
 	}
 
-	fn receipt_input(e: PerpVaultEpoch) -> Vec<Vec<u8>> {
-		let r = receipt();
-		let cb = r
-			.taproot(e.funding_epoch, false)
-			.control_block_at(&Script::from(r.cmr.to_vec()), crate::collab::simplicity_version())
-			.unwrap();
-		vec![vec![], vec![0x24], r.cmr.to_vec(), cb]
+	#[test]
+	fn receipt_matches_contract_vector() {
+		let r = PledgeReceipt {
+			static_hash: FromHex::from_hex("1850116f2b960a6e6f05cf2c8a5dfa81e61c3a5626595d023af1e2a5ed3b22b2").unwrap(),
+			credit_expired: false,
+			seize_expired: false,
+		};
+		let binding = FromHex::from_hex("76826c5098f20ebcd52ed702dcae0918ef4ee31213befa2f7b242ffa38eb90e9").unwrap();
+		assert_eq!(
+			r.taproot(binding, 8, false).script_pubkey().as_bytes(),
+			Vec::from_hex("51203dca4f5665cfc6f93b019cb694c9c93a7a14977cae2439b398e03e4b535d0be0").unwrap()
+		);
+	}
+
+	// Check CO_SPEND_VTXO_SPLICE independently of the receipt builder.
+	// The receipt's two signatures and Simplicity program are supplied externally.
+	fn check_receipt_splice(s: &PerpVaultSpend, signed: &UnrollTx, e: PerpVaultEpoch, release: bool) {
+		let token = AssetId::from_byte_array(e.vault_token_asset);
+		assert_eq!(signed.tx.input[1].previous_output, OutPoint::new(funding(), 1));
+		assert_eq!(signed.prevouts[1], ExplicitOutput::new(token, 2, e.script_pubkey()).txout());
+		assert_eq!(signed.tx.input[2].previous_output, point());
+		for input in &signed.tx.input[1..=2] {
+			assert!(!input.has_issuance() && !input.is_pegin);
+			assert!(crate::witness::annex(&input.witness.script_witness).is_none());
+		}
+		let binding = e.vault_binding_hash();
+		assert_eq!(
+			binding,
+			<[u8; 32]>::from_hex("ebf17a4dd71a41da6a868da3fd865bedf23e87fd96a72f3f52d5b23ddf669410").unwrap()
+		);
+		let asset = AssetId::from_byte_array(e.pledge_token_asset.unwrap());
+		let coin = |cmr, epoch: u64, released: bool| {
+			let mut data = [0; 107];
+			data[..32].copy_from_slice(&receipt().static_hash);
+			data[32..64].copy_from_slice(&binding);
+			data[64..72].copy_from_slice(&epoch.to_le_bytes());
+			data[72] = 1; // credit expired
+			data[74] = u8::from(released);
+			ExplicitOutput::new(asset, 1, contract(cmr, &data).script_pubkey()).txout()
+		};
+		let cmr = FromHex::from_hex(RECEIPT_CMR).unwrap();
+		let epoch = if release { e.funding_epoch } else { e.funding_epoch + 1 };
+		assert_eq!(signed.prevouts[2], coin(cmr, e.funding_epoch, false));
+		assert_eq!(signed.tx.output[2], coin(cmr, epoch, release));
+		assert!(check_external(signed, 0) && check_external(signed, 1));
+		assert_eq!(s.verify(signed), Err(PerpVaultError::External(2)));
+		let mut wrong_cmr = signed.clone();
+		wrong_cmr.prevouts[2] = coin([0; 32], e.funding_epoch, false);
+		assert_eq!(s.verify_with(&wrong_cmr, |_, _| true), Err(PerpVaultError::Transaction));
+		reject_pegin(s, signed, 2);
+	}
+
+	fn reject_pegin(s: &PerpVaultSpend, signed: &UnrollTx, i: usize) {
+		let mut bad = signed.clone();
+		bad.tx.input[i].witness.pegin_witness = vec![vec![1]];
+		assert_eq!(s.verify_with(&bad, |_, _| true), Err(PerpVaultError::Transaction));
 	}
 
 	fn check_external(spend: &UnrollTx, i: usize) -> bool {
@@ -817,23 +880,16 @@ mod tests {
 					p.pledge = PledgeChange::Rebind { receipt: receipt(), outpoint: point() };
 				}
 				let s = e.splice(genesis(), funding(), &p).unwrap();
-				let mut signed = collab(&s);
+				let signed = collab(&s);
 				let out = &signed.tx.output;
 				assert_eq!(out[0], p.next.funding_outputs().unwrap()[0].txout());
 				assert_eq!(out[1].asset.explicit(), Some(AssetId::from_byte_array(e.vault_token_asset)));
 				assert_eq!(out[1].value.explicit(), Some(2));
-				if let Some(id) = pledge {
-					assert_eq!(
-						out[2],
-						ExplicitOutput::new(
-							AssetId::from_byte_array(id),
-							1,
-							receipt().taproot(p.next.funding_epoch, false).script_pubkey()
-						)
-						.txout()
-					);
-					assert!(s.verify(&signed).is_err());
-					signed.tx.input[2].witness.script_witness = receipt_input(e);
+				if pledge.is_some() {
+					check_receipt_splice(&s, &signed, e, false);
+				} else {
+					s.verify(&signed).unwrap();
+					consensus(&signed);
 				}
 				let fees: Vec<_> = out.iter().filter(|o| o.script_pubkey == staker_fee_drip()).collect();
 				if pending == 1_440 {
@@ -844,8 +900,6 @@ mod tests {
 					assert_eq!(p.next.committed_fee_floor, 0);
 				}
 				assert_eq!(out.last(), Some(&TxOut::new_fee(100, e.settle())));
-				s.verify_with(&signed, check_external).unwrap();
-				consensus(&signed);
 			}
 		}
 	}
@@ -868,14 +922,21 @@ mod tests {
 		signed.tx.input[2].witness.script_witness = proof.witness(&Script::from(vec![0x51]), vec![]);
 		reg.verify_with(&signed, check_external).unwrap();
 		consensus(&signed);
+		signed.tx.input[2].witness.pegin_witness = vec![vec![1, 2, 3]];
+		assert_eq!(reg.verify(&signed), Err(PerpVaultError::External(2)));
+		reg.verify_with(&signed, |spend, i| i == 2 && spend.tx.input[i].witness.pegin_witness == [vec![1, 2, 3]])
+			.unwrap();
+		reject_pegin(&reg, &signed, 0);
+		reject_pegin(&reg, &signed, 1);
 		let issuance = signed.tx.input[0].asset_issuance;
 		assert_eq!(issuance.amount, Value::Explicit(1));
 		assert_eq!(issuance.inflation_keys, Value::Null);
 		assert_eq!(signed.tx.input[0].issuance_ids().0, id);
-		assert_eq!(signed.tx.output[2], ExplicitOutput::new(id, 1, r.taproot(8, false).script_pubkey()).txout());
+		let active_receipt = r.taproot(e.vault_binding_hash(), 8, false);
+		assert_eq!(signed.tx.output[2], ExplicitOutput::new(id, 1, active_receipt.script_pubkey()).txout());
 		assert_eq!(&signed.tx.output[3].script_pubkey.as_bytes()[..6], b"\x6a\x24SQP1");
 		signed.tx.input[0].asset_issuance.amount = Value::Explicit(2);
-		assert!(reg.verify_with(&signed, check_external).is_err());
+		assert_eq!(reg.verify_with(&signed, check_external), Err(PerpVaultError::Transaction));
 
 		let active = p.next;
 		let mut release = plan(active, 1_441);
@@ -884,11 +945,9 @@ mod tests {
 		release.pledge = PledgeChange::Release { receipt: receipt(), outpoint: point() };
 		let s = active.splice(genesis(), funding(), &release).unwrap();
 		let mut signed = collab(&s);
-		signed.tx.input[2].witness.script_witness = receipt_input(active);
-		s.verify_with(&signed, check_external).unwrap();
-		assert_eq!(signed.tx.output[2], ExplicitOutput::new(id, 1, receipt().taproot(8, true).script_pubkey()).txout());
+		check_receipt_splice(&s, &signed, active, true);
 		signed.tx.output.remove(2);
-		assert!(s.verify_with(&signed, check_external).is_err());
+		assert_eq!(s.verify_with(&signed, check_external), Err(PerpVaultError::Transaction));
 	}
 
 	#[test]
@@ -896,6 +955,14 @@ mod tests {
 		let e = epoch();
 		let mut p = plan(e, 1_440);
 		let next = p.next;
+		for changed in [
+			PerpVaultEpoch { perp_vault_cmr: [0; 32], ..next },
+			PerpVaultEpoch { contest_cmr: [0; 32], ..next },
+			PerpVaultEpoch { liq_contest_cmr: [0; 32], ..next },
+		] {
+			p.next = changed;
+			assert!(matches!(e.splice(genesis(), funding(), &p), Err(PerpVaultError::Continuity)));
+		}
 		for invalid in [
 			PerpVaultEpoch { funding_epoch: 7, ..next },
 			PerpVaultEpoch { funding_epoch: 9, ..next },
@@ -942,9 +1009,8 @@ mod tests {
 		release.next.pledge_token_asset = None;
 		release.pledge = PledgeChange::Release { receipt: receipt(), outpoint: point() };
 		let splice = e.splice(genesis(), funding(), &release).unwrap();
-		let mut proposed = collab(&splice);
-		proposed.tx.input[2].witness.script_witness = receipt_input(e);
-		splice.verify_with(&proposed, check_external).unwrap();
+		let proposed = collab(&splice);
+		check_receipt_splice(&splice, &proposed, e, true);
 		saved.tx = elements::encode::deserialize(&wire).unwrap();
 		assert_eq!(saved.tx.input.len(), 2);
 		e.exit(genesis(), funding()).unwrap().verify(&saved).unwrap();
@@ -1037,6 +1103,7 @@ mod tests {
 		}
 		s.verify_with(&signed, check_external).unwrap();
 		consensus(&signed);
+		reject_pegin(&s, &signed, 2);
 		assert_eq!(signed.tx.output.last(), Some(&TxOut::new_fee(100, other)));
 		for fee in [0, 99, 101] {
 			assert!(e.splice(genesis(), funding(), &Splice { fee, ..p.clone() }).is_err());
@@ -1051,6 +1118,8 @@ mod tests {
 		reject(|p| p.deposits[1].0 = point());
 		reject(|p| p.withdrawals[0].asset = p.next.settle());
 		reject(|p| p.withdrawals[0].script_pubkey = staker_fee_drip());
+		reject(|p| p.withdrawals[0].script_pubkey = Script::new_op_return(&[1]));
+		reject(|p| p.deposits[0].1.script_pubkey = Script::new_op_return(&[1]));
 		reject(|p| p.deposits[0].1.asset = AssetId::from_byte_array(p.next.vault_token_asset));
 	}
 }
