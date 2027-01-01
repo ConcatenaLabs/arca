@@ -128,6 +128,18 @@ Every path reads the same settings, described line by line in
   Bitcoin ark watchtower takes. Empty, any ark's.
 - `BUILD_JOBS`: 2 unless the machine has more than 8 GB of memory to spare.
 
+### PostgreSQL
+
+Set `idle_in_transaction_session_timeout` for every login role on the
+cluster. For the native bundle's default role, for example, run
+
+    ALTER ROLE "arca-bundle" SET idle_in_transaction_session_timeout = '2min';
+
+Reconnect for it to take effect. A write left open in any database holds
+back every wallet's settled cursor. At three minutes arcad logs the age and
+database if it can see the write in `pg_stat_activity`. See
+[Keeping the database](../server/README.md#keeping-the-database).
+
 ## Path 1: Docker Compose
 
 Every daemon runs in a container of its own, from one image built from this

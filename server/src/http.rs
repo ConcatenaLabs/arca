@@ -147,7 +147,8 @@ pub struct App {
 /// database. Each part is read again, in the background, once older than its
 /// own age ([`FLOORS_FOR`], [`RECORD_HEAD_FOR`], [`BOND_FOR`],
 /// [`crate::rounds::FUNDABLE_FOR`], [`OWED_FOR`]); `info` only waits on a part
-/// never read yet.
+/// never read yet. The server samples cursor lag every 5 s even when no one
+/// asks.
 #[derive(Default)]
 pub struct InfoParts {
 	/// The node's floor in every asset served; `None` when the node did not
@@ -162,6 +163,8 @@ pub struct InfoParts {
 	pub fundable: Arc<Fresh<Option<BTreeMap<AssetId, u64>>>>,
 	/// What is owed for swept coins, per asset: total and coins.
 	pub owed: Arc<Fresh<Option<BTreeMap<[u8; 32], (u64, u64)>>>>,
+	/// The last sample for both public calls. Only the log names the database.
+	pub cursor_lag_seconds: Arc<Fresh<u64>>,
 	/// What is in flight of each asset.
 	pub in_flight: Arc<Fresh<Option<BTreeMap<[u8; 32], u64>>>>,
 	/// `chain`'s reads of the database: the rounds waiting for finality and
@@ -1101,6 +1104,7 @@ async fn chain_progress(State(app): State<Arc<App>>) -> Result<Json<api::ChainPr
 			})).collect(),
 		rounds_waiting_count: waiting.len() as u64,
 		reads: Some(reads),
+		cursor_lag_seconds: app.info_parts.cursor_lag_seconds.peek(),
 		database_pool: Some({
 			let p = app.store.pool_status();
 			api::DatabasePoolInfo {
@@ -1274,7 +1278,7 @@ async fn info(State(app): State<Arc<App>>) -> Json<api::Info> {
 		mailbox_reads: MAX_MAILBOX_READS as u32,
 		batched_reads: MAX_BATCHED_READS as u32,
 		leaf_data: api::LeafDataInfo { page: LEAF_PAGE, held: LEAF_HELD, leaf_ids: LEAF_PAGE,
-			epoch: cursor_epoch },
+			epoch: cursor_epoch, cursor_lag_seconds: parts.cursor_lag_seconds.peek() },
 		checkpoint_exit: app.params.checkpoint_exit,
 		landing_2_only: app.params.landing_2_only,
 		offboards: api::OffboardsInfo { unlock_within_seconds: app.watcher.as_ref().map_or(0, |w| w.unlock_within_seconds()) },
@@ -3156,6 +3160,19 @@ mod tests {
 		assert_eq!(settled_cursor(&unfinished, &old).unwrap(), Since::Whole { start: Some(9000000000001), after: 42 });
 		for cursor in [settled, unfinished] {
 			assert_eq!(settled_cursor(&cursor, &new).unwrap(), Since::Whole { start: None, after: 0 });
+		}
+	}
+
+	#[test]
+	fn cursor_lag_is_optional_and_reports_zero_seconds() {
+		let old = serde_json::json!({"page": 100, "held": 400, "leaf_ids": 100, "epoch": "0123456789abcdef"});
+		let mut info: api::LeafDataInfo = serde_json::from_value(old.clone()).unwrap();
+		assert_eq!(serde_json::to_value(&info).unwrap(), old);
+		for seconds in [0, 180] {
+			info.cursor_lag_seconds = Some(seconds);
+			let value = serde_json::to_value(&info).unwrap();
+			assert_eq!(value["cursor_lag_seconds"], seconds);
+			assert_eq!(serde_json::from_value::<api::LeafDataInfo>(value).unwrap(), info);
 		}
 	}
 
