@@ -153,7 +153,20 @@ jobs:
       - name: The harness's logs
         if: failure()
         run: |
-          for f in "$RUNNER_TEMP"/h/log/*.log; do echo "=== $f"; tail -n 60 "$f"; done
+          # Keep the server's wallet creation output out of the job log.
+          for f in "$RUNNER_TEMP"/h/log/{bitcoind,initdb,pg,gw,peer,captaind}.log; do
+            [ -f "$f" ] || continue
+            echo "=== $f"
+            tail -n 60 "$f"
+          done
+
+      - name: Keep the Bitcoin ark server log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitcoin-ark-server-log
+          path: ${{ runner.temp }}/h/log/captaind.log
+          if-no-files-found: ignore
 
       - name: Stop the ark
         if: always()

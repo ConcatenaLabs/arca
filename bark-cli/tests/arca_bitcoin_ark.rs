@@ -64,12 +64,34 @@ fn write_mnemonic(a: &Arca, m: &str) {
 }
 
 /// Bark's own JSON, through `arca bitcoin`.
-fn bark(a: &Arca, args: &[&str]) -> Value {
+fn try_bark(a: &Arca, args: &[&str]) -> Result<Value, String> {
 	let out = tokio::task::block_in_place(|| Command::new(env!("CARGO_BIN_EXE_arca")).arg("--datadir").arg(&a.dir)
 		.arg("bitcoin").arg("--quiet").args(args).output().unwrap());
-	assert!(out.status.success(), "arca bitcoin {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
-	serde_json::from_slice(&out.stdout).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&out.stdout).trim().to_string()))
+	if !out.status.success() {
+		return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+	}
+	Ok(serde_json::from_slice(&out.stdout).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&out.stdout).trim().to_string())))
 }
+fn bark(a: &Arca, args: &[&str]) -> Value {
+	try_bark(a, args).unwrap_or_else(|err| panic!("arca bitcoin {:?}: {}", args, err))
+}
+
+fn refresh_all(a: &Arca) -> Value {
+	let args = ["refresh", "--all"];
+	let err = match try_bark(a, &args) {
+		Ok(value) => return value,
+		Err(err) => err,
+	};
+	let failed_by_server = err.trim_end().strip_suffix(" failed by server")
+		.and_then(|s| s.rsplit_once("round failed: round "))
+		.is_some_and(|(_, id)| id.parse::<u64>().is_ok());
+	assert!(failed_by_server, "arca bitcoin {:?}: {}", args, err);
+
+	// A fresh interactive refresh waits for the next round to start.
+	println!("{}\nRetrying arca bitcoin refresh --all once in the next round after a server round failure.", err.trim_end());
+	bark(a, &args)
+}
+
 fn spendable(a: &Arca) -> u64 {
 	bark(a, &["balance"])["spendable_sat"].as_u64().unwrap()
 }
@@ -253,7 +275,7 @@ async fn btc_boards_pays_receives_refreshes_and_exits_in_a_bitcoin_ark() {
 
 	// A refresh: every leaf replaced by one from a round.
 	let old: Vec<Value> = bark(&a, &["vtxos"]).as_array().unwrap().iter().map(|v| v["id"].clone()).collect();
-	println!("refresh: {}", bark(&a, &["refresh", "--all"]));
+	println!("refresh: {}", refresh_all(&a));
 	until(&a, 180, "the refresh", || {
 		let now = bark(&a, &["vtxos"]);
 		let live: Vec<&Value> = now.as_array().unwrap().iter().filter(|v| v["state"]["type"] == "spendable").collect();
