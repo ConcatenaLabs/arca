@@ -133,11 +133,7 @@ async fn paid_inside(r: &Running, q: &Arca, p: &Arca, hash: &str, amount: u64, t
 #[tokio::test(flavor = "multi_thread")]
 async fn a_receive_under_a_given_hash_waits_for_its_preimage_and_is_claimed_with_it() {
 	let Some(lnd) = lightningd("a_receive_under_a_given_hash_waits_for_its_preimage_and_is_claimed_with_it") else { return };
-	// The exit is asked once a block until the claim is seen; at depth 0 the
-	// claim is final before the next ask, which then finds nothing to exit:
-	// a deeper anchor depth than the default, set here.
 	let mut r = Running::start_seqln(|c, _, _| {
-		c.finality.anchor_depth = common::running::DEEPER_ANCHOR_DEPTH;
 		c.fees.lightning_ppm = 1_000;
 		c.lightning.operator_delay_units = 1;
 		c.lightning.owner_delay_units = 2;
@@ -292,21 +288,25 @@ async fn a_receive_under_a_given_hash_waits_for_its_preimage_and_is_claimed_with
 	q2.ok(&["sync"]);
 	let leaf3 = received_leaf(&q2, &h3);
 	q2.ok(&["lightning", "preimage", &h3, &hex(&pre3)]);
-	let mut claim_seen = false;
 	for i in 0..12 {
 		let e = q2.ok(&["exit", &leaf3]);
 		println!("LH exit {}: state {} next {} error {}", i, e["state"], e["next"], e["error"]);
+		// The claim is final, at depth 0 from its first certified block: an
+		// exit asked again would be refused, with nothing left to exit.
+		if e["state"] == "exited" {
+			break;
+		}
 		r.produce().await;
-		let lk = q2.ok(&["lightning", "lookup", &h3]);
-		if lk["state"] == "claimed" {
-			println!("LH the operator read the preimage on the chain: {}", lk);
-			assert_eq!(lk["preimage"].as_str(), Some(hex(&pre3).as_str()));
-			claim_seen = true;
+		if q2.ok(&["lightning", "lookup", &h3])["state"] == "claimed" {
 			break;
 		}
 		advance(&r, 700).await;
 	}
-	assert!(claim_seen, "the claim on the chain with the given preimage settles the payment");
+	r.wait("the claim on the chain with the given preimage to settle the payment",
+		|| q2.ok(&["lightning", "lookup", &h3])["state"] == "claimed").await;
+	let lk = q2.ok(&["lightning", "lookup", &h3]);
+	println!("LH the operator read the preimage on the chain: {}", lk);
+	assert_eq!(lk["preimage"].as_str(), Some(hex(&pre3).as_str()));
 	let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
 	loop {
 		p.ok(&["sync"]);
