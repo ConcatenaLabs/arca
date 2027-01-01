@@ -3328,7 +3328,8 @@ forfeit with its claim; the rest are held back, and the pass logs that the
 pool cannot cover what is outstanding. The operator's metrics
 (`metrics_listen`, `GET /metrics` in the text format Prometheus reads) give
 the pool and what is outstanding per fee asset
-(`arca_watcher_fee_pool`, `arca_watcher_fee_outstanding`) and the board
+(`arca_watcher_fee_pool`, `arca_watcher_fee_outstanding`; absent after a pass
+in which no board forfeit needed the pool) and the board
 forfeits held back for block space or for the pool
 (`arca_watcher_forfeits_held`), and the seconds since the watcher's last pass
 ended, or since it started while its first runs

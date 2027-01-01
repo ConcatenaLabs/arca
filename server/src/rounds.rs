@@ -4779,8 +4779,11 @@ impl Rounds {
 						Ok(VoidCheck::DeadFinal) if !fin.in_chain() => newly_dead.push(r.round_id),
 						Ok(_) => {},
 						Err(e) => {
-							log::warn!("round {} ({}), dropped unbroadcast: its own coin could not be spent now: {}", r.round_id,
-								txid, e);
+							let msg = e.to_string();
+							if said_anew(&r.txid, "void", &msg) {
+								log::warn!("round {} ({}), dropped unbroadcast: its own coin could not be spent now: {}", r.round_id,
+									txid, msg);
+							}
 						},
 					}
 				} else if !fin.in_chain() {
@@ -6643,6 +6646,25 @@ async fn run_loop<R: RoundRunner, C: Clock>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A dropped round's coin that cannot be spent is said once while the
+	/// reason stands, again when it changes, and for each round and topic
+	/// apart.
+	#[test]
+	fn a_standing_reason_is_said_once_and_a_changed_one_again() {
+		let (a, b) = ([0xa1; 32], [0xb2; 32]);
+		let raced = RoundError::from(WalletError::Raced).to_string();
+		let chain = RoundError::Chain("no answer".into()).to_string();
+		assert!(said_anew(&a, "void", &raced), "the first time");
+		assert!(!said_anew(&a, "void", &raced));
+		assert!(!said_anew(&a, "void", &raced));
+		assert!(said_anew(&a, "void", &chain), "another reason");
+		assert!(!said_anew(&a, "void", &chain));
+		assert!(said_anew(&a, "void", &raced), "the first reason again, after another");
+		assert!(said_anew(&b, "void", &raced), "another round");
+		assert!(said_anew(&a, "kill", &raced), "another topic");
+		assert!(!said_anew(&a, "void", &raced), "neither disturbs the first");
+	}
 
 	/// A held round's forfeit window runs from when it was built while the
 	/// server serves, so the chain's clock moving on while it runs ends it on
