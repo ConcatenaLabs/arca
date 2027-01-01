@@ -392,8 +392,18 @@ fn returning_swap(w: &Arca, given: &str) -> Value {
 		.unwrap_or_else(|| panic!("{}: no swap returns coin {}: {}", w.name, given, all))
 }
 
+/// An operator that offers the exit, whatever `ARCA_TEST_CHECKPOINT_EXIT`
+/// says: these tests are of that feature.
+fn exit_on() -> impl FnOnce(&mut server::server::Config, AssetId, AssetId) {
+	|c, _, _| c.checkpoint_exit = true
+}
+
+/// [`exit_on`], with the operator's watcher off.
 fn watcher_off() -> impl FnOnce(&mut server::server::Config, AssetId, AssetId) {
-	|c, _, _| c.watcher.enabled = false
+	|c, _, _| {
+		c.checkpoint_exit = true;
+		c.watcher.enabled = false;
+	}
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -554,7 +564,7 @@ async fn old_and_new_wallets_swap_without_the_exit_in_both_roles() {
 		return;
 	};
 	let older = std::path::Path::new(&older);
-	let mut r = Running::start().await;
+	let mut r = Running::start_with(exit_on()).await;
 	let sw = swap(&mut r, "CE5 old maker", Arca::built_from("CE5 old A", older), Arca::new("CE5 new C"), false).await;
 	let sw2 = swap(&mut r, "CE5 new maker", Arca::new("CE5 new A"), Arca::built_from("CE5 old C", older), false).await;
 	// Two wallets of this build trade with the exit: every coin of the
@@ -693,7 +703,7 @@ async fn a_watchtower_holds_the_trade_before_it_is_done_and_answers_a_pull_out()
 /// a wallet that requires the exit refuses each trade before signing.
 #[tokio::test(flavor = "multi_thread")]
 async fn older_parties_get_no_coin_of_the_newer_format() {
-	let mut r = Running::start().await;
+	let mut r = Running::start_with(exit_on()).await;
 	let sw = swap(&mut r, "CE8", Arca::new("CE8 A"), Arca::new("CE8 C"), true).await;
 	let (url, node, x, y) = (r.url(), r.node_url(), r.x, r.y);
 	let (xs, ys) = (x.to_string(), y.to_string());
@@ -858,6 +868,7 @@ async fn a_taker_of_the_newer_format_and_an_older_resting_maker() {
 	};
 	let older = std::path::PathBuf::from(older);
 	let mut r = Running::start_with(|c, x, _| {
+		c.checkpoint_exit = true;
 		c.assets[0] = server::server::AssetSection::new(x, 1_000);
 	}).await;
 	let (x, y) = (r.x, r.y);
