@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 use super::coins::{insert_coin, NewCoin};
+use super::chain::FinalPass;
 use super::{array32, hex, Store, StoreError};
 use tokio_postgres::GenericClient;
 
@@ -255,7 +256,7 @@ fn u64_of(v: i64, what: &str) -> Result<u64, StoreError> {
 	u64::try_from(v).map_err(|_| StoreError::Corrupt(format!("{} {}", what, v)))
 }
 
-const ROUND_COLUMNS: &str = "r.round_id, r.txid, r.tx, r.state, r.fee_asset, r.fee, r.created_mtp, c.vout, c.connector_asset, r.final_mtp";
+pub(super) const ROUND_COLUMNS: &str = "r.round_id, r.txid, r.tx, r.state, r.fee_asset, r.fee, r.created_mtp, c.vout, c.connector_asset, r.final_mtp";
 
 fn round_row(r: &tokio_postgres::Row) -> Result<RoundRow, StoreError> {
 	Ok(RoundRow {
@@ -920,18 +921,10 @@ impl Store {
 	/// above (when `certification` is required), or with the anchor of its
 	/// block buried fewer than `anchor_depth` Bitcoin blocks under the tip's
 	/// ([`crate::chain::FinalityService::status`] while the tip's anchor is
-	/// ok), oldest first. One statement, which reads the recent blocks and
-	/// indexes only (`chain::unfinal_with`).
+	/// ok), oldest first.
 	pub async fn rounds_final_not_final(&self, certification: bool, anchor_depth: u64) -> Result<Vec<RoundRow>, StoreError> {
-		self.prune_unblocked().await?;
-		let conn = self.conn().await?;
-		let floor: Option<i64> = None;
-		let rows = conn.query(
-			&format!("WITH {} SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id
-				WHERE r.state = 'final' AND r.txid IN (SELECT txid FROM unfinal) ORDER BY r.round_id",
-				super::chain::unfinal_with("SELECT txid FROM round WHERE state = 'final'"), ROUND_COLUMNS),
-			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
-		).await?;
+		let pass = FinalPass::Rounds { include_lost: false };
+		let rows = self.unfinal_rows(pass, certification, anchor_depth, None).await?;
 		rows.iter().map(round_row).collect()
 	}
 
@@ -942,21 +935,8 @@ impl Store {
 	pub async fn rounds_final_not_final_above(&self, certification: bool, anchor_depth: u64, steady_floor: Option<u64>)
 		-> Result<Vec<RoundRow>, StoreError>
 	{
-		self.prune_unblocked().await?;
-		let conn = self.conn().await?;
-		let floor = steady_floor.map(|h| i64::try_from(h).unwrap_or(i64::MAX));
-		let rows = conn.query(
-			&format!("WITH {} SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id
-				WHERE r.state = 'final'
-				  AND r.txid IN (
-				    SELECT txid FROM unfinal
-				    UNION
-				    SELECT txid FROM nursery_tx WHERE state = 'lost'
-				  )
-				ORDER BY r.round_id",
-				super::chain::unfinal_with("SELECT txid FROM round WHERE state = 'final'"), ROUND_COLUMNS),
-			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
-		).await?;
+		let pass = FinalPass::Rounds { include_lost: true };
+		let rows = self.unfinal_rows(pass, certification, anchor_depth, steady_floor).await?;
 		rows.iter().map(round_row).collect()
 	}
 
@@ -1020,7 +1000,7 @@ impl Store {
 				_ => {},
 			}
 		}
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(n == 1)
 	}
 
@@ -1036,7 +1016,7 @@ impl Store {
 		if n == 1 {
 			super::staker_fees::flush_staker_fees_for_rounds_in(&t, &[round_id]).await?;
 		}
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(n == 1)
 	}
 

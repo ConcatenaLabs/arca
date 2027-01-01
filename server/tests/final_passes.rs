@@ -67,6 +67,13 @@ fn txid(i: u32) -> [u8; 32] {
 	t
 }
 
+fn board_leaf(i: u32, vout: u8) -> [u8; 32] {
+	let mut leaf = txid(i);
+	leaf[30] = 0x1e;
+	leaf[31] = vout;
+	leaf
+}
+
 struct World {
 	db: TestDb,
 	sql: tokio_postgres::Client,
@@ -101,9 +108,7 @@ impl World {
 			).await.unwrap();
 			if i % BOARD_EVERY == 0 {
 				for vout in 0..2i32 {
-					let mut leaf = txid(i);
-					leaf[31] = vout as u8;
-					leaf[30] = 0x1e;
+					let leaf = board_leaf(i, vout as u8);
 					sql.execute(
 						"INSERT INTO board (leaf_id, record, txid, vout, tx, state, created_at)
 						 VALUES ($1, '\\x00', $2, $3, '\\x00', 'pending', now() + $4 * interval '1 s')",
@@ -178,9 +183,7 @@ impl World {
 	}
 
 	async fn board(&self, i: u32, vout: u8, state: &str) {
-		let mut leaf = txid(i);
-		leaf[31] = vout;
-		leaf[30] = 0x1e;
+		let leaf = board_leaf(i, vout);
 		self.sql.execute("UPDATE board SET state = $2::text::board_state WHERE leaf_id = $1", &[&&leaf[..], &state]).await.unwrap();
 	}
 
@@ -507,4 +510,228 @@ async fn steady_floor_union_and_watcher_unconfirmed() {
 
 	let unconf = w.db.store.watcher_unconfirmed().await.unwrap();
 	assert_eq!(unconf, vec![vec![0x20u8]], "only pending unblocked watcher_tx rows must be returned");
+}
+
+#[tokio::test]
+async fn empty_passes_skip_the_full_query_across_forward_progress() {
+	let mut w = World::new().await;
+	let store = w.db.store.clone();
+	let check = || async {
+		assert!(store.nursery_final_not_final_above(true, 2, None).await.unwrap().is_empty());
+		assert!(store.boards_credited_not_final_above(true, 2, None).await.unwrap().is_empty());
+		assert!(store.rounds_final_not_final_above(true, 2, None).await.unwrap().is_empty());
+	};
+	w.append(5000, false, &[0, 1]).await;
+	check().await;
+	// Both the full statement and pruning must access this table. Only
+	// the two height probes can complete while the other session holds it.
+	w.sql.batch_execute("BEGIN; LOCK TABLE tx_unblocked IN ACCESS EXCLUSIVE MODE").await.unwrap();
+	tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		check().await;
+		w.append(5000, false, &[2]).await;
+		check().await;
+		w.append(5001, false, &[3]).await;
+		check().await;
+		w.certify(0, true).await;
+		check().await;
+	}).await.expect("a cached pass touched tx_unblocked");
+	w.sql.batch_execute("ROLLBACK").await.unwrap();
+}
+
+#[tokio::test]
+async fn disconnect_and_unblocked_trigger_invalidate_clones() {
+	let mut w = World::new().await;
+	w.append(5000, false, &[]).await;
+	w.append(5000, false, &[0]).await;
+	let store = w.db.store.clone();
+	w.nursery(0, NurseryState::Final).await;
+	let read = || store.nursery_final_not_final(false, 0);
+	assert!(read().await.unwrap().is_empty());
+	// Neither observed height changes on this rollback.
+	w.rollback(1).await;
+	assert_eq!(read().await.unwrap()[0].txid, txid(0));
+	assert_eq!(read().await.unwrap()[0].txid, txid(0));
+
+	// Isolate V53's insert on a metadata update, with no state change.
+	w.sql.execute("DELETE FROM tx_unblocked", &[]).await.unwrap();
+	assert!(read().await.unwrap().is_empty());
+	w.db.store.nursery_broadcast(&txid(0), "repeated").await.unwrap();
+	assert_eq!(read().await.unwrap()[0].txid, txid(0));
+}
+
+#[tokio::test]
+async fn heights_floors_and_requirements_must_still_cover_the_pass() {
+	let mut w = World::new().await;
+	w.append(5000, false, &[0]).await;
+	w.append(5002, false, &[]).await;
+	w.nursery(0, NurseryState::Final).await;
+	let s = &w.db.store;
+	let read = |floor| s.nursery_final_not_final_above(true, 2, floor);
+	for lower in [Some(99), None] {
+		assert!(read(Some(100)).await.unwrap().is_empty());
+		assert_eq!(read(lower).await.unwrap()[0].txid, txid(0));
+	}
+	assert!(s.nursery_final_not_final(false, 2).await.unwrap().is_empty());
+	assert_eq!(read(None).await.unwrap().len(), 1);
+	assert!(s.nursery_final_not_final(false, 2).await.unwrap().is_empty());
+	assert_eq!(s.nursery_final_not_final(false, 3).await.unwrap().len(), 1);
+
+	// External height changes bypass both generation counters.
+	w.sql.execute("UPDATE block SET certified = true WHERE height = 100", &[]).await.unwrap();
+	assert!(read(None).await.unwrap().is_empty());
+	assert_eq!(read(Some(99)).await.unwrap().len(), 1);
+	assert!(read(None).await.unwrap().is_empty());
+	w.sql.execute("UPDATE block SET certified = false", &[]).await.unwrap();
+	assert_eq!(read(None).await.unwrap().len(), 1);
+	assert!(s.nursery_final_not_final(false, 2).await.unwrap().is_empty());
+	w.sql.execute("UPDATE block SET anchor_height = 5001 WHERE height = 101", &[]).await.unwrap();
+	assert_eq!(s.nursery_final_not_final(false, 2).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn single_and_batch_writes_invalidate_each_pass() {
+	use server::store::RoundState;
+	use NurseryState::{Final, Lost, Pending};
+	let mut w = World::new().await;
+	let s = w.db.store.clone();
+	let nursery = || s.nursery_final_not_final_above(true, 0, None);
+	let boards = || s.boards_credited_not_final_above(true, 0, None);
+	let rounds = || s.rounds_final_not_final_above(true, 0, None);
+	let leaf = board_leaf(0, 0);
+
+	assert!(nursery().await.unwrap().is_empty());
+	w.nursery(0, Final).await;
+	assert_eq!(nursery().await.unwrap()[0].txid, txid(0));
+	w.nursery(0, Pending).await;
+	assert!(nursery().await.unwrap().is_empty());
+	s.nursery_set_states_batch(&[txid(0), txid(1)], Pending, Final).await.unwrap();
+	assert_eq!(nursery().await.unwrap().len(), 2);
+
+	assert!(boards().await.unwrap().is_empty());
+	assert!(s.credit_board(&leaf).await.unwrap());
+	assert_eq!(boards().await.unwrap()[0].leaf_id, leaf);
+	assert!(s.uncredit_board(&leaf).await.unwrap());
+	assert!(boards().await.unwrap().is_empty());
+	s.credit_boards_batch(&[leaf]).await.unwrap();
+	assert_eq!(boards().await.unwrap()[0].leaf_id, leaf);
+
+	assert!(rounds().await.unwrap().is_empty());
+	assert!(s.mark_round_final(1001, 0).await.unwrap());
+	assert_eq!(rounds().await.unwrap()[0].round_id, 1001);
+	s.unfinalize_rounds_batch(&[1001]).await.unwrap();
+	assert!(rounds().await.unwrap().is_empty());
+	s.finalize_rounds_batch(&[1001], 0).await.unwrap();
+	assert_eq!(rounds().await.unwrap()[0].round_id, 1001);
+	s.retire_round(1001).await.unwrap();
+	assert!(rounds().await.unwrap().is_empty());
+	assert!(s.restore_round(1001, &[], 0, &[]).await.unwrap().is_some());
+	assert_eq!(rounds().await.unwrap()[0].round_id, 1001);
+	assert!(s.set_round_state(1001, RoundState::Final, RoundState::Broadcast).await.unwrap());
+	assert!(rounds().await.unwrap().is_empty());
+	assert!(s.set_round_state(1001, RoundState::Broadcast, RoundState::Final).await.unwrap());
+	assert_eq!(rounds().await.unwrap()[0].round_id, 1001);
+
+	// The lowest location passes. Only the lost branch should surface
+	// either transaction, even when the higher location is uncertified.
+	w.append(5000, true, &[0, 1]).await;
+	w.append(5001, false, &[0, 1]).await;
+	assert!(nursery().await.unwrap().is_empty());
+	assert!(boards().await.unwrap().is_empty());
+	w.nursery(0, Lost).await;
+	assert_eq!(boards().await.unwrap()[0].leaf_id, leaf);
+	assert!(rounds().await.unwrap().is_empty());
+	s.nursery_set_states_batch(&[txid(1)], Final, Lost).await.unwrap();
+	assert_eq!(rounds().await.unwrap()[0].round_id, 1001);
+	// The original APIs only inspect the chain. Their empty results
+	// cannot satisfy calls that also inspect lost nursery transactions.
+	assert!(s.boards_credited_not_final(true, 0).await.unwrap().is_empty());
+	assert!(s.rounds_final_not_final(true, 0).await.unwrap().is_empty());
+	assert_eq!(boards().await.unwrap().len(), 1);
+	assert_eq!(rounds().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn above_matches_full_history_with_lost_unblocked_and_repeated_transactions() {
+	let mut w = World::new().await;
+	w.append(5000, true, &[0, 1, 4, 6]).await;
+	w.append(5002, false, &[0, 1, 8, 11]).await;
+	w.all_final().await;
+	for i in [4, 6, 8, 11] {
+		w.nursery(i, NurseryState::Lost).await;
+	}
+	// The first two transactions are covered by their older location.
+	// The next two are buried but lost. The last two fail both tests.
+	// All remaining final rows are in no block.
+	let s = &w.db.store;
+	let params: [&(dyn tokio_postgres::types::ToSql + Sync); 2] = [&true, &2i64];
+	let expected: Vec<Vec<u8>> = w.sql.query(&oracle_nursery(), &params).await.unwrap()
+		.iter().map(|r| r.get(0)).collect();
+	let rows = s.nursery_final_not_final_above(true, 2, None).await.unwrap();
+	assert_eq!(rows.iter().map(|r| r.txid.to_vec()).collect::<Vec<_>>(), expected);
+
+	let boards = oracle("", "SELECT leaf_id FROM board WHERE state = 'credited'
+		AND txid NOT IN (SELECT txid FROM still EXCEPT SELECT txid FROM nursery_tx WHERE state = 'lost')
+		ORDER BY created_at");
+	let expected: Vec<Vec<u8>> = w.sql.query(&boards, &params).await.unwrap().iter().map(|r| r.get(0)).collect();
+	let rows = s.boards_credited_not_final_above(true, 2, None).await.unwrap();
+	assert_eq!(rows.iter().map(|r| r.leaf_id.to_vec()).collect::<Vec<_>>(), expected);
+
+	let rounds = oracle("", "SELECT r.round_id FROM round r JOIN connector_output c ON c.round_id = r.round_id
+		WHERE r.state = 'final'
+		AND r.txid NOT IN (SELECT txid FROM still EXCEPT SELECT txid FROM nursery_tx WHERE state = 'lost')
+		ORDER BY r.round_id");
+	let expected: Vec<i64> = w.sql.query(&rounds, &params).await.unwrap().iter().map(|r| r.get(0)).collect();
+	let rows = s.rounds_final_not_final_above(true, 2, None).await.unwrap();
+	assert_eq!(rows.iter().map(|r| r.round_id).collect::<Vec<_>>(), expected);
+}
+
+#[tokio::test]
+async fn discovering_an_earlier_location_can_reduce_anchor_depth() {
+	let mut w = World::new().await;
+	w.append(5001, true, &[]).await;
+	w.append(5000, true, &[0]).await;
+	w.append(5002, false, &[]).await;
+	w.nursery(0, NurseryState::Final).await;
+	let s = &w.db.store;
+	assert!(s.nursery_final_not_final(true, 2).await.unwrap().is_empty());
+	s.record_tx_block(&txid(0), &w.chain[0].hash).await.unwrap();
+	assert_eq!(s.nursery_final_not_final(true, 2).await.unwrap()[0].txid, txid(0));
+}
+
+#[tokio::test]
+async fn cancelled_caller_cannot_cache_an_empty_result_before_postgres_commits() {
+	let w = World::new().await;
+	let store = w.db.store.clone();
+	let read = || store.nursery_final_not_final(true, 2);
+	assert!(read().await.unwrap().is_empty());
+
+	// Hold COMMIT in a deferred trigger in this test's database.
+	w.sql.batch_execute("
+		CREATE FUNCTION wait_at_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+		BEGIN
+			PERFORM pg_advisory_xact_lock(42);
+			RETURN NEW;
+		END $$;
+		CREATE CONSTRAINT TRIGGER wait_at_commit AFTER UPDATE ON nursery_tx
+			DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wait_at_commit();
+		SELECT pg_advisory_lock(42);
+	").await.unwrap();
+	let writer = store.clone();
+	let task = tokio::spawn(async move { writer.nursery_set_state(&txid(0), NurseryState::Final).await });
+	tokio::time::timeout(std::time::Duration::from_secs(5), async {
+		while !w.sql.query_one(
+			"SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
+			 AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))", &[],
+		).await.unwrap().get::<_, bool>(0) {
+			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+		}
+	}).await.expect("writer reached COMMIT");
+	task.abort();
+	assert!(task.await.unwrap_err().is_cancelled());
+	assert!(read().await.unwrap().is_empty());
+
+	w.sql.batch_execute("SELECT pg_advisory_unlock(42)").await.unwrap();
+	// Wait for the writer to release the updated row.
+	w.sql.query_one("SELECT txid FROM nursery_tx WHERE txid = $1 FOR UPDATE", &[&&txid(0)[..]]).await.unwrap();
+	assert_eq!(read().await.unwrap()[0].txid, txid(0));
 }

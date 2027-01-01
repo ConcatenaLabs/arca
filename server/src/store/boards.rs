@@ -2,6 +2,7 @@
 //! them out.
 
 use super::coins::insert_coin;
+use super::chain::FinalPass;
 use super::{array32, NewCoin, Store, StoreError};
 
 /// Where a board stands.
@@ -52,7 +53,7 @@ pub struct BoardRow {
 	pub uncredits: i32,
 }
 
-const BOARD_COLUMNS: &str = "leaf_id, record, txid, vout, tx, state::text, credits, uncredits";
+pub(super) const BOARD_COLUMNS: &str = "leaf_id, record, txid, vout, tx, state::text, credits, uncredits";
 
 fn board_row(r: &tokio_postgres::Row) -> Result<BoardRow, StoreError> {
 	Ok(BoardRow {
@@ -167,17 +168,10 @@ impl Store {
 	/// above (when `certification` is required), or with the anchor of its
 	/// block buried fewer than `anchor_depth` Bitcoin blocks under the tip's
 	/// ([`crate::chain::FinalityService::status`] while the tip's anchor is
-	/// ok), oldest first. One statement, which reads the recent blocks and
-	/// indexes only (`chain::unfinal_with`).
+	/// ok), oldest first.
 	pub async fn boards_credited_not_final(&self, certification: bool, anchor_depth: u64) -> Result<Vec<BoardRow>, StoreError> {
-		let conn = self.conn().await?;
-		let floor: Option<i64> = None;
-		let rows = conn.query(
-			&format!("WITH {} SELECT {} FROM board WHERE state = 'credited' AND txid IN (SELECT txid FROM unfinal)
-				ORDER BY created_at",
-				super::chain::unfinal_with("SELECT txid FROM board WHERE state = 'credited'"), BOARD_COLUMNS),
-			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
-		).await?;
+		let pass = FinalPass::Boards { include_lost: false };
+		let rows = self.unfinal_rows(pass, certification, anchor_depth, None).await?;
 		rows.iter().map(board_row).collect()
 	}
 
@@ -188,19 +182,8 @@ impl Store {
 	pub async fn boards_credited_not_final_above(&self, certification: bool, anchor_depth: u64, steady_floor: Option<u64>)
 		-> Result<Vec<BoardRow>, StoreError>
 	{
-		let conn = self.conn().await?;
-		let floor = steady_floor.map(|h| i64::try_from(h).unwrap_or(i64::MAX));
-		let rows = conn.query(
-			&format!("WITH {} SELECT {} FROM board WHERE state = 'credited'
-				AND txid IN (
-				  SELECT txid FROM unfinal
-				  UNION
-				  SELECT txid FROM nursery_tx WHERE state = 'lost'
-				)
-				ORDER BY created_at",
-				super::chain::unfinal_with("SELECT txid FROM board WHERE state = 'credited'"), BOARD_COLUMNS),
-			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
-		).await?;
+		let pass = FinalPass::Boards { include_lost: true };
+		let rows = self.unfinal_rows(pass, certification, anchor_depth, steady_floor).await?;
 		rows.iter().map(board_row).collect()
 	}
 
@@ -218,7 +201,7 @@ impl Store {
 			t.execute("UPDATE leaf SET state = 'live', updated_at = now() WHERE leaf_id = $1 AND state = 'pending'",
 				&[&&leaf_id[..]]).await?;
 		}
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(n == 1)
 	}
 
@@ -236,7 +219,7 @@ impl Store {
 			t.execute("UPDATE leaf SET state = 'pending', updated_at = now() WHERE leaf_id = $1 AND state = 'live'",
 				&[&&leaf_id[..]]).await?;
 		}
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(n == 1)
 	}
 
@@ -299,7 +282,7 @@ impl Store {
 				).await?;
 			}
 		}
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(transitioned.into_iter().collect())
 	}
 
@@ -362,7 +345,7 @@ impl Store {
 				).await?;
 			}
 		}
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(transitioned.into_iter().collect())
 	}
 
@@ -383,7 +366,7 @@ impl Store {
 		t.execute("UPDATE board SET state = 'lost', credited_at = NULL WHERE leaf_id = $1", &[&&leaf_id[..]]).await?;
 		t.execute("UPDATE leaf SET state = 'lost', updated_at = now() WHERE leaf_id = $1 AND state IN ('pending', 'live')",
 			&[&&leaf_id[..]]).await?;
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(())
 	}
 }

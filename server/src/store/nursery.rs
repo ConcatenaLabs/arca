@@ -1,6 +1,7 @@
 //! The nursery's transactions, and the outpoints watched for spends.
 
 use std::collections::{HashMap, HashSet};
+use super::chain::FinalPass;
 use super::{array32, Store, StoreError};
 
 /// Where a transaction in the nursery stands.
@@ -60,7 +61,7 @@ pub struct NurseryRow {
 	pub last_result: Option<String>,
 }
 
-const NURSERY_COLUMNS: &str = "txid, tx, kind, fee_asset, fee, state::text, broadcasts, last_result";
+pub(super) const NURSERY_COLUMNS: &str = "txid, tx, kind, fee_asset, fee, state::text, broadcasts, last_result";
 
 fn nursery_row(r: &tokio_postgres::Row) -> Result<NurseryRow, StoreError> {
 	let fee_asset: Option<Vec<u8>> = r.get(3);
@@ -168,8 +169,7 @@ impl Store {
 	/// above (when `certification` is required), or with the anchor of their
 	/// block buried fewer than `anchor_depth` Bitcoin blocks under the tip's
 	/// ([`crate::chain::FinalityService::status`] while the tip's anchor is
-	/// ok). One statement, which reads the recent blocks and indexes only
-	/// (`chain::unfinal_with`).
+	/// ok).
 	pub async fn nursery_final_not_final(&self, certification: bool, anchor_depth: u64) -> Result<Vec<NurseryRow>, StoreError> {
 		self.nursery_final_not_final_above(certification, anchor_depth, None).await
 	}
@@ -180,20 +180,16 @@ impl Store {
 	pub async fn nursery_final_not_final_above(&self, certification: bool, anchor_depth: u64, steady_floor: Option<u64>)
 		-> Result<Vec<NurseryRow>, StoreError>
 	{
-		let conn = self.conn().await?;
-		let floor = steady_floor.map(|h| i64::try_from(h).unwrap_or(i64::MAX));
-		let rows = conn.query(
-			&format!("WITH {} SELECT {} FROM nursery_tx WHERE state = 'final' AND txid IN (SELECT txid FROM unfinal)
-				ORDER BY created_at, txid",
-				super::chain::unfinal_with("SELECT txid FROM nursery_tx WHERE state = 'final'"), NURSERY_COLUMNS),
-			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &floor],
-		).await?;
+		let pass = FinalPass::Nursery;
+		let rows = self.unfinal_rows(pass, certification, anchor_depth, steady_floor).await?;
 		rows.iter().map(nursery_row).collect()
 	}
 
 	pub async fn nursery_set_state(&self, txid: &[u8; 32], state: NurseryState) -> Result<(), StoreError> {
-		let conn = self.conn().await?;
-		conn.execute("UPDATE nursery_tx SET state = $2::text::nursery_state WHERE txid = $1", &[&&txid[..], &state.as_str()]).await?;
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		t.execute("UPDATE nursery_tx SET state = $2::text::nursery_state WHERE txid = $1", &[&&txid[..], &state.as_str()]).await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(())
 	}
 
@@ -240,17 +236,25 @@ impl Store {
 		for r in rows {
 			updated.insert(array32(r.get(0), "nursery_tx.txid")?);
 		}
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(updated)
 	}
 
 	/// Records a broadcast of `txid` and what the node said.
 	pub async fn nursery_broadcast(&self, txid: &[u8; 32], result: &str) -> Result<(), StoreError> {
-		let conn = self.conn().await?;
-		conn.execute(
-			"UPDATE nursery_tx SET broadcasts = broadcasts + 1, last_broadcast_at = now(), last_result = $2 WHERE txid = $1",
+		let mut conn = self.conn().await?;
+		let t = conn.transaction().await?;
+		// V53 runs final_unblocked even for updates to broadcast metadata.
+		let row = t.query_opt(
+			"UPDATE nursery_tx SET broadcasts = broadcasts + 1, last_broadcast_at = now(), last_result = $2
+			 WHERE txid = $1 RETURNING state = 'final'",
 			&[&&txid[..], &result],
 		).await?;
+		if row.is_some_and(|r| r.get(0)) {
+			self.unfinal.commit_finals(t).await?;
+		} else {
+			t.commit().await?;
+		}
 		Ok(())
 	}
 

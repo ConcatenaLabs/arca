@@ -1244,7 +1244,7 @@ async fn v61_block_certified_index_and_sighted_htlcs() {
 
 	conn.batch_execute("ANALYZE block; SET enable_seqscan = off;").await.unwrap();
 	for sql in [
-		"EXPLAIN SELECT height FROM block WHERE certified = true ORDER BY height DESC LIMIT 1",
+		"EXPLAIN SELECT height FROM block WHERE certified >= TRUE ORDER BY certified, height DESC LIMIT 1",
 		"EXPLAIN SELECT EXISTS (SELECT 1 FROM block WHERE certified = true AND height >= 20)",
 	] {
 		let plan: String = conn.query(sql, &[]).await.unwrap()
