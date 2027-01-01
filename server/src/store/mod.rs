@@ -502,6 +502,7 @@ pub struct Store {
 	/// Where the logs of the passes over the whole history stand in this
 	/// process ([`open`]).
 	open: std::sync::Arc<std::sync::Mutex<open::OpenState>>,
+	unfinal: chain::UnfinalCache,
 }
 
 /// A connection taken for reads from one snapshot ([`Store::reader`]).
@@ -641,6 +642,7 @@ impl Store {
 			head_seen: Default::default(),
 			node_step_locks: Arc::new(crate::delegations::NodeStepLocks::new()),
 			open: Default::default(),
+			unfinal: Default::default(),
 		};
 		store.migrate().await?;
 		Ok(store)

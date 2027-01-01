@@ -980,7 +980,7 @@ impl Store {
 		}
 		// Reconcile prior rounds even if staker_fee_bps is now zero.
 		super::staker_fees::flush_staker_fees_for_rounds_in(&t, &transitioned).await?;
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(transitioned.into_iter().map(|rid| (rid, credited_by_round.get(&rid).copied().unwrap_or(0))).collect())
 	}
 
@@ -1081,7 +1081,7 @@ impl Store {
 			}
 		}
 		super::staker_fees::unflush_staker_fees_for_rounds_in(&t, &transitioned).await?;
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(transitioned.into_iter().map(|rid| (rid, uncredited_by_round.get(&rid).copied().unwrap_or(0))).collect())
 	}
 
@@ -1105,7 +1105,7 @@ impl Store {
 		}
 		t.execute("DELETE FROM forfeit WHERE round_id = $1", &[&round_id]).await?;
 		let again = retire_in(&t, round_id, &std::collections::HashSet::new()).await?.unwrap_or_default();
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(Some(again))
 	}
 
@@ -1123,7 +1123,7 @@ impl Store {
 		let mut conn = self.conn().await?;
 		let t = conn.transaction().await?;
 		let again = retire_in(&t, round_id, &std::collections::HashSet::new()).await?.unwrap_or_default();
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(again)
 	}
 
@@ -1345,7 +1345,7 @@ impl Store {
 			      OR txid = (SELECT txid FROM round WHERE round_id = $1))",
 			&[&round_id],
 		).await?;
-		t.commit().await?;
+		self.unfinal.commit_finals(t).await?;
 		Ok(Some(out))
 	}
 

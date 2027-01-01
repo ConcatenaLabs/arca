@@ -6,6 +6,10 @@
 //! crash between two blocks leaves the record whole and the next pass picks
 //! up where it stopped.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use super::{array32, Store, StoreError};
 
 /// One block of the active chain, as stored.
@@ -84,6 +88,216 @@ fn i64_of(v: u64) -> i64 {
 	i64::try_from(v).expect("a chain height or time fits in i64")
 }
 
+// The boolean range is exactly TRUE. Keeping both sort keys lets PostgreSQL
+// seek directly into V61's (certified, height DESC) index. With equality it
+// can discard the first key and walk the entire uncertified tail backwards.
+const HIGHEST_CERTIFIED: &str =
+	"SELECT height FROM block WHERE certified >= TRUE ORDER BY certified, height DESC LIMIT 1";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FinalPass {
+	Nursery,
+	Boards { include_lost: bool },
+	Rounds { include_lost: bool },
+}
+
+impl FinalPass {
+	fn slot(self) -> usize {
+		match self {
+			Self::Nursery => 0,
+			Self::Boards { .. } => 1,
+			Self::Rounds { .. } => 2,
+		}
+	}
+
+	fn statement(self) -> String {
+		let lost = |include| if include { "UNION SELECT txid FROM nursery_tx WHERE state = 'lost'" } else { "" };
+		match self {
+			Self::Nursery => format!(
+				"WITH {} SELECT {} FROM nursery_tx WHERE state = 'final'
+				 AND txid IN (SELECT txid FROM unfinal) ORDER BY created_at, txid",
+				unfinal_with("SELECT txid FROM nursery_tx WHERE state = 'final'"), super::nursery::NURSERY_COLUMNS),
+			Self::Boards { include_lost } => format!(
+				"WITH {} SELECT {} FROM board WHERE state = 'credited'
+				 AND txid IN (SELECT txid FROM unfinal {}) ORDER BY created_at",
+				unfinal_with("SELECT txid FROM board WHERE state = 'credited'"), super::boards::BOARD_COLUMNS, lost(include_lost)),
+			Self::Rounds { include_lost } => format!(
+				"WITH {} SELECT {} FROM round r JOIN connector_output c ON c.round_id = r.round_id
+				 WHERE r.state = 'final' AND r.txid IN (SELECT txid FROM unfinal {}) ORDER BY r.round_id",
+				unfinal_with("SELECT txid FROM round WHERE state = 'final'"), super::rounds::ROUND_COLUMNS, lost(include_lost)),
+		}
+	}
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Generations {
+	disconnect_gen: u64,
+	final_gen: u64,
+}
+
+#[derive(Clone, Copy)]
+struct Clean {
+	generations: Generations,
+	pass: FinalPass,
+	certification: bool,
+	anchor_depth: u64,
+	cert_height: Option<i64>,
+	anchor_height: Option<i64>,
+	fast_floor: Option<i64>,
+	checked_at: Instant,
+}
+
+impl Clean {
+	fn covers(&self, current: &Self) -> bool {
+		self.generations == current.generations && self.pass == current.pass
+			&& self.certification == current.certification && self.anchor_depth == current.anchor_depth
+			&& current.cert_height >= self.cert_height && current.anchor_height >= self.anchor_height
+			&& current.fast_floor >= self.fast_floor
+			// A newly supplied floor replaces the certified height in SQL.
+			&& current.fast_floor.or(current.cert_height) >= self.fast_floor.or(self.cert_height)
+			&& self.checked_at.elapsed() < Duration::from_secs(60)
+	}
+}
+
+#[derive(Default)]
+struct Passes {
+	clean: [Option<Clean>; 3],
+	writers: usize,
+	interrupted: bool,
+}
+
+/// Shared by all clones of the server's Store. Independent database clients
+/// cannot invalidate these entries, so even a hit never extends the lifetime.
+#[derive(Clone, Default)]
+pub(super) struct UnfinalCache {
+	chain_disconnect_gen: Arc<AtomicU64>,
+	final_mutation_gen: Arc<AtomicU64>,
+	passes: Arc<Mutex<Passes>>,
+}
+
+struct Commit<'a> {
+	cache: &'a UnfinalCache,
+	finals: bool,
+	completed: bool,
+}
+
+impl Drop for Commit<'_> {
+	fn drop(&mut self) {
+		let mut passes = self.cache.passes.lock().unwrap();
+		self.cache.bump(self.finals);
+		passes.writers -= 1;
+		passes.interrupted |= !self.completed;
+	}
+}
+
+impl UnfinalCache {
+	fn generations(&self) -> Generations {
+		Generations {
+			disconnect_gen: self.chain_disconnect_gen.load(Ordering::Acquire),
+			final_gen: self.final_mutation_gen.load(Ordering::Acquire),
+		}
+	}
+
+	fn bump(&self, finals: bool) {
+		// V53 can also insert tx_unblocked on a final or credited write.
+		self.chain_disconnect_gen.fetch_add(1, Ordering::AcqRel);
+		if finals {
+			self.final_mutation_gen.fetch_add(1, Ordering::AcqRel);
+		}
+	}
+
+	// Count overlapping commits too. A reader could otherwise both start
+	// and finish between a writer's two bumps. No lock spans a database wait.
+	fn begin_commit(&self, finals: bool) -> Commit<'_> {
+		let mut passes = self.passes.lock().unwrap();
+		passes.writers += 1;
+		self.bump(finals);
+		Commit { cache: self, finals, completed: false }
+	}
+
+	async fn commit(&self, tx: tokio_postgres::Transaction<'_>, finals: bool) -> Result<(), StoreError> {
+		let mut guard = self.begin_commit(finals);
+		tx.commit().await?;
+		guard.completed = true;
+		Ok(())
+	}
+
+	// PostgreSQL may still commit after the caller drops its future.
+	// Every affected write already had an xid before COMMIT. Only resume
+	// caching once a fresh snapshot has no older transaction left.
+	async fn recover_interrupted(&self, conn: &tokio_postgres::Client) -> Result<(), StoreError> {
+		let before = self.generations();
+		if self.passes.lock().unwrap().interrupted {
+			let settled: bool = conn.query_one(
+				"SELECT pg_snapshot_xmin(pg_current_snapshot()) >= pg_current_xact_id()", &[],
+			).await?.get(0);
+			let mut passes = self.passes.lock().unwrap();
+			if settled && before == self.generations() {
+				self.bump(false);
+				passes.interrupted = false;
+			}
+		}
+		Ok(())
+	}
+
+	pub(super) async fn commit_finals(&self, tx: tokio_postgres::Transaction<'_>) -> Result<(), StoreError> {
+		self.commit(tx, true).await
+	}
+
+	fn hit(&self, current: &Clean) -> bool {
+		let passes = self.passes.lock().unwrap();
+		!passes.interrupted && passes.writers == 0 && current.generations == self.generations()
+			&& passes.clean[current.pass.slot()].is_some_and(|entry| entry.covers(current))
+	}
+
+	fn finish(&self, current: Clean, empty: bool) {
+		let mut passes = self.passes.lock().unwrap();
+		let stable = !passes.interrupted && passes.writers == 0 && current.generations == self.generations();
+		passes.clean[current.pass.slot()] = (empty && stable).then_some(current);
+	}
+}
+
+async fn heights(conn: &(impl tokio_postgres::GenericClient + Sync)) -> Result<(Option<i64>, Option<i64>), StoreError> {
+	let row = conn.query_one(&format!(
+		"SELECT (SELECT anchor_height FROM block ORDER BY height DESC LIMIT 1), ({HIGHEST_CERTIFIED})"
+	), &[]).await?;
+	Ok((row.get(0), row.get(1)))
+}
+
+impl Store {
+	pub(super) async fn unfinal_rows(&self, pass: FinalPass, certification: bool, anchor_depth: u64, steady_floor: Option<u64>)
+		-> Result<Vec<tokio_postgres::Row>, StoreError>
+	{
+		let mut conn = self.conn().await?;
+		let fast_floor = steady_floor.map(|h| i64::try_from(h).unwrap_or(i64::MAX));
+		let generations = self.unfinal.generations();
+		let (anchor_height, cert_height) = heights(&**conn).await?;
+		let mut check = Clean {
+			generations, pass, certification, anchor_depth, cert_height, anchor_height, fast_floor, checked_at: Instant::now(),
+		};
+		if self.unfinal.hit(&check) {
+			return Ok(vec![]);
+		}
+
+		if matches!(pass, FinalPass::Rounds { .. }) {
+			self.prune_unblocked_on(&mut conn).await?;
+		}
+		self.unfinal.recover_interrupted(&conn).await?;
+		// An append can move the anchor in either direction. Cache exactly
+		// the heights the full query used, even if the tip moves mid-pass.
+		check.generations = self.unfinal.generations();
+		check.checked_at = Instant::now();
+		let tx = conn.build_transaction().isolation_level(tokio_postgres::IsolationLevel::RepeatableRead)
+			.read_only(true).start().await?;
+		(check.anchor_height, check.cert_height) = heights(&tx).await?;
+		let rows = tx.query(&pass.statement(),
+			&[&certification, &i64::try_from(anchor_depth).unwrap_or(i64::MAX), &fast_floor]).await?;
+		tx.commit().await?;
+		self.unfinal.finish(check, rows.is_empty());
+		Ok(rows)
+	}
+}
+
 /// The common table expressions, for a statement's `WITH`, that end in
 /// `unfinal (txid)`: of the transactions `finals` selects (a query of one
 /// column, `txid`), those not final as the store follows the chain. A
@@ -101,7 +315,7 @@ fn i64_of(v: u64) -> i64 {
 ///   `block (anchor_height)`. They are taken as one array first, so the
 ///   planner sizes what follows by its length.
 /// - A transaction whose lowest block fails is held by one of those blocks,
-///   so the candidates are what they hold (`tx_block (block_hash)`). Each
+///   so intersect what they hold (`tx_block (block_hash)`) with `finals`. Each
 ///   one's lowest block is then looked up over all its blocks, through
 ///   `tx_block`'s key: a transaction also held by a lower block that passes
 ///   is final.
@@ -115,14 +329,15 @@ fn i64_of(v: u64) -> i64 {
 ///   the indexes of the finals, rather than every final transaction there
 ///   is ([`Store::prune_unblocked`] keeps it short).
 ///
-pub(super) fn unfinal_with(finals: &str) -> String {
+fn unfinal_with(finals: &str) -> String {
 	format!(
 		"tip AS (SELECT anchor_height AS a FROM block ORDER BY height DESC LIMIT 1),
 		 cert AS (SELECT CASE WHEN $3::bigint IS NOT NULL THEN $3::bigint
-		                      ELSE (SELECT height FROM block WHERE certified = true ORDER BY height DESC LIMIT 1) END AS h),
+		                      ELSE ({HIGHEST_CERTIFIED}) END AS h),
 		 near AS (SELECT DISTINCT t.txid FROM tx_block t WHERE t.block_hash = ANY (ARRAY(
 		           SELECT hash FROM block WHERE $1 AND height > coalesce((SELECT h FROM cert), -1)
-		           UNION ALL SELECT hash FROM block WHERE anchor_height > (SELECT a FROM tip) - $2))),
+		           UNION ALL SELECT hash FROM block WHERE anchor_height > (SELECT a FROM tip) - $2))
+		           AND t.txid IN ({finals})),
 		 loc AS (SELECT near.txid, l.height, l.anchor_height FROM near, LATERAL (
 		           SELECT b.height, b.anchor_height FROM tx_block t JOIN block b ON b.hash = t.block_hash
 		           WHERE t.txid = near.txid ORDER BY b.height LIMIT 1) l),
@@ -130,8 +345,7 @@ pub(super) fn unfinal_with(finals: &str) -> String {
 		             WHERE ((NOT $1 OR loc.height <= cert.h) AND GREATEST(tip.a - loc.anchor_height, 0) >= $2) IS NOT TRUE
 		             UNION ALL
 		             SELECT u.txid FROM (SELECT DISTINCT txid FROM tx_unblocked) u
-		             WHERE u.txid IN ({}) AND NOT EXISTS (SELECT 1 FROM tx_block t WHERE t.txid = u.txid))",
-		finals,
+		             WHERE u.txid IN ({finals}) AND NOT EXISTS (SELECT 1 FROM tx_block t WHERE t.txid = u.txid))",
 	)
 }
 
@@ -274,13 +488,16 @@ impl Store {
 	pub async fn connect_block(&self, block: &BlockRow, scan: &Scan) -> Result<(), StoreError> {
 		let mut conn = self.conn().await?;
 		let tx = conn.transaction().await?;
-		tx.execute(
-			&format!("INSERT INTO block ({}) VALUES ($1, $2, $3, $4, $5, $6, $7)", BLOCK_COLUMNS),
+		// Heights are unique and the chain follower appends in order. A
+		// backfill could change the lowest block of a known transaction.
+		let backfill = tx.query_one(
+			&format!("INSERT INTO block ({}) VALUES ($1, $2, $3, $4, $5, $6, $7)
+				RETURNING EXISTS (SELECT 1 FROM block WHERE height > $2)", BLOCK_COLUMNS),
 			&[
 				&&block.hash[..], &i64_of(block.height), &&block.prev_hash[..], &i64_of(block.anchor_height),
 				&&block.anchor_hash[..], &i64_of(block.median_time), &block.certified,
 			],
-		).await?;
+		).await?.get::<_, bool>(0);
 		// Coins first, so a coin created and spent in one block is found spent.
 		record_wallet_coins(&tx, scan, &block.hash).await?;
 		record_scan(&tx, scan, "block").await?;
@@ -294,7 +511,11 @@ impl Store {
 		).await?;
 		tx.execute("INSERT INTO chain_event (kind, height, hash) VALUES ('connected', $1, $2)",
 			&[&i64_of(block.height), &&block.hash[..]]).await?;
-		tx.commit().await?;
+		if backfill {
+			self.unfinal.commit(tx, false).await?;
+		} else {
+			tx.commit().await?;
+		}
 		Ok(())
 	}
 
@@ -320,14 +541,20 @@ impl Store {
 		tx.execute("DELETE FROM block WHERE hash = $1", &[&&hash[..]]).await?;
 		tx.execute("INSERT INTO chain_event (kind, height, hash) VALUES ('disconnected', $1, $2)",
 			&[&i64_of(block.height), &&hash[..]]).await?;
-		tx.commit().await?;
+		self.unfinal.commit(tx, false).await?;
 		Ok(held)
 	}
 
 	/// Sets whether the committee has certified the block `hash`.
 	pub async fn set_certified(&self, hash: &[u8; 32], certified: bool) -> Result<(), StoreError> {
-		let conn = self.conn().await?;
-		conn.execute("UPDATE block SET certified = $2 WHERE hash = $1", &[&&hash[..], &certified]).await?;
+		let mut conn = self.conn().await?;
+		if certified {
+			conn.execute("UPDATE block SET certified = true WHERE hash = $1", &[&&hash[..]]).await?;
+		} else {
+			let tx = conn.transaction().await?;
+			tx.execute("UPDATE block SET certified = false WHERE hash = $1", &[&&hash[..]]).await?;
+			self.unfinal.commit(tx, false).await?;
+		}
 		Ok(())
 	}
 
@@ -396,7 +623,7 @@ impl Store {
 	/// The height of the highest certified block the store follows, if any.
 	pub async fn highest_certified(&self) -> Result<Option<u64>, StoreError> {
 		let conn = self.conn().await?;
-		let r = conn.query_opt("SELECT height FROM block WHERE certified = true ORDER BY height DESC LIMIT 1", &[]).await?;
+		let r = conn.query_opt(HIGHEST_CERTIFIED, &[]).await?;
 		Ok(r.map(|r| r.get::<_, i64>(0).max(0) as u64))
 	}
 
@@ -442,13 +669,20 @@ impl Store {
 
 	/// Records that the stored block `block` holds the watched `txid`.
 	pub async fn record_tx_block(&self, txid: &[u8; 32], block: &[u8; 32]) -> Result<(), StoreError> {
-		let conn = self.conn().await?;
-		conn.execute(
+		let mut conn = self.conn().await?;
+		let tx = conn.transaction().await?;
+		let inserted = tx.execute(
 			"INSERT INTO tx_block (txid, block_hash) SELECT $1, $2
 			 WHERE EXISTS (SELECT 1 FROM block WHERE hash = $2) AND EXISTS (SELECT 1 FROM watched_tx WHERE txid = $1)
 			 ON CONFLICT DO NOTHING",
 			&[&&txid[..], &&block[..]],
 		).await?;
+		// A newly discovered earlier block may have a higher anchor.
+		if inserted != 0 {
+			self.unfinal.commit(tx, false).await?;
+		} else {
+			tx.commit().await?;
+		}
 		Ok(())
 	}
 
@@ -573,13 +807,68 @@ impl Store {
 	/// writes a new one in its own transaction, which this statement's
 	/// snapshot does not see and so does not remove.
 	pub async fn prune_unblocked(&self) -> Result<u64, StoreError> {
-		let conn = self.conn().await?;
-		Ok(conn.execute(
+		let mut conn = self.conn().await?;
+		self.prune_unblocked_on(&mut conn).await
+	}
+
+	async fn prune_unblocked_on(&self, conn: &mut tokio_postgres::Client) -> Result<u64, StoreError> {
+		let tx = conn.transaction().await?;
+		let removed = tx.execute(
 			"DELETE FROM tx_unblocked u WHERE EXISTS (SELECT 1 FROM tx_block t WHERE t.txid = u.txid)
 			 OR NOT (EXISTS (SELECT 1 FROM nursery_tx n WHERE n.txid = u.txid AND n.state = 'final')
 			      OR EXISTS (SELECT 1 FROM round r WHERE r.txid = u.txid AND r.state = 'final')
 			      OR EXISTS (SELECT 1 FROM board b WHERE b.txid = u.txid AND b.state = 'credited'))",
 			&[],
-		).await?)
+		).await?;
+		if removed != 0 {
+			self.unfinal.commit(tx, false).await?;
+		} else {
+			tx.commit().await?;
+		}
+		Ok(removed)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn only_an_uninterrupted_empty_pass_can_be_reused() {
+		let cache = UnfinalCache::default();
+		let writer = cache.clone();
+		let mut check = Clean {
+			generations: cache.generations(), pass: FinalPass::Nursery, certification: true,
+			anchor_depth: 2, cert_height: None, anchor_height: None, fast_floor: None, checked_at: Instant::now(),
+		};
+		cache.finish(check, true);
+		assert!(cache.hit(&check));
+
+		// A commit starts after the reader sampled its generations.
+		let mut commit = writer.begin_commit(true);
+		cache.finish(check, true);
+		assert!(cache.passes.lock().unwrap().clean[0].is_none());
+		// Another reader runs entirely inside the commit window.
+		check.generations = cache.generations();
+		cache.finish(check, true);
+		assert!(!cache.hit(&check));
+		commit.completed = true;
+		drop(commit);
+		cache.finish(check, true);
+		assert!(cache.passes.lock().unwrap().clean[0].is_none());
+
+		check.generations = cache.generations();
+		cache.finish(check, true);
+		assert!(cache.hit(&check));
+		cache.finish(check, false);
+		assert!(!cache.hit(&check));
+		cache.finish(Clean { checked_at: check.checked_at - Duration::from_secs(60), ..check }, true);
+		assert!(!cache.hit(&check));
+
+		// A cancelled commit has no known outcome yet.
+		drop(writer.begin_commit(false));
+		check.generations = cache.generations();
+		cache.finish(check, true);
+		assert!(!cache.hit(&check));
 	}
 }
