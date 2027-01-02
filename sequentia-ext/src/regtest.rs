@@ -11,10 +11,12 @@
 //! [`Regtest::produce_block`] builds from the mempool. A proof-of-stake chain
 //! takes no block from `generateblock` or `generatetodescriptor`.
 
+use std::fs::{File, TryLockError};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::rpc::{Auth, Client};
@@ -168,26 +170,70 @@ impl Drop for Daemon {
 }
 
 /// The ports [`free_port`] gives out: below those a system hands out by
-/// itself (from 32768 on Linux, 49152 elsewhere), so that no listener bound
-/// to port 0 and no outgoing connection takes one before the process it was
-/// given to has bound it, or while that process restarts.
+/// itself unless told otherwise (from 32768 on Linux, 49152 elsewhere), so
+/// that no listener bound to port 0 and no outgoing connection takes one
+/// before the process it was given to has bound it, or while that process
+/// restarts. A Linux system told otherwise says so: [`system_ports`].
 const PORTS: std::ops::Range<u16> = 20_000..32_000;
 
+/// The first and last port this system hands out by itself, where it says so.
+fn system_ports() -> Option<(u16, u16)> {
+	static RANGE: OnceLock<Option<(u16, u16)>> = OnceLock::new();
+	*RANGE.get_or_init(|| {
+		let range = std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range").ok()?;
+		let mut ends = range.split_whitespace().map(|p| p.parse().ok());
+		Some((ends.next()??, ends.next()??))
+	})
+}
+
+/// The port of [`PORTS`] to try at step `n` from the place `first`, if any.
+/// The first round passes over the ports in `system`, and a second tries
+/// those alone, once no other is left.
+fn candidate(first: u32, n: u32, system: Option<(u16, u16)>) -> Option<u16> {
+	let span = PORTS.len() as u32;
+	let port = PORTS.start + ((first + n) % span) as u16;
+	let handed_out = system.is_some_and(|(low, high)| (low..=high).contains(&port));
+	(handed_out == (n >= span)).then_some(port)
+}
+
+/// Locks `port` against every other test process for as long as the file is
+/// kept, or returns `None` when one of them has it. The system drops the lock
+/// with the process, however that ends, so a file left behind locks nothing.
+fn lock_port(port: u16) -> Option<File> {
+	let dir = std::env::temp_dir().join("arca-test-ports");
+	let path = dir.join(format!("{port}.lock"));
+	let file = std::fs::create_dir_all(&dir)
+		.and_then(|()| File::options().create(true).write(true).truncate(false).open(&path))
+		.unwrap_or_else(|e| panic!("cannot open the port lock {}: {}", path.display(), e));
+	match file.try_lock() {
+		Ok(()) => Some(file),
+		Err(TryLockError::WouldBlock) => None,
+		Err(TryLockError::Error(e)) => panic!("cannot lock {}: {}", path.display(), e),
+	}
+}
+
 /// A port free on 127.0.0.1 for a process the caller starts, given to no
-/// other caller in this process. A port the system picks for a listener
-/// closed at once can be picked again before the process it was meant for
-/// binds it: two tests running at once then start their nodes on one port.
+/// other caller in this process, nor in another while this one runs. A port
+/// the system picks for a listener closed at once can be picked again before
+/// the process it was meant for binds it: two tests running at once then
+/// start their nodes on one port.
 pub fn free_port() -> u16 {
-	static GIVEN: AtomicU32 = AtomicU32::new(0);
-	let span = u32::from(PORTS.end - PORTS.start);
 	// Each test process starts at a place of its own, away from another's
 	// running beside it.
-	let first = std::process::id().wrapping_mul(61) % span;
+	free_port_from(std::process::id().wrapping_mul(61) % PORTS.len() as u32)
+}
+
+fn free_port_from(first: u32) -> u16 {
+	static GIVEN: AtomicU32 = AtomicU32::new(0);
+	/// The locks on the ports given out, held until the process exits.
+	static LOCKS: Mutex<Vec<File>> = Mutex::new(Vec::new());
 	loop {
 		let n = GIVEN.fetch_add(1, Ordering::SeqCst);
-		assert!(n < span, "every port of {:?} was given out or is taken", PORTS);
-		let port = PORTS.start + ((first + n) % span) as u16;
+		assert!(n < 2 * PORTS.len() as u32, "every port of {:?} was given out or is taken", PORTS);
+		let Some(port) = candidate(first, n, system_ports()) else { continue };
+		let Some(lock) = lock_port(port) else { continue };
 		if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+			LOCKS.lock().unwrap().push(lock);
 			return port;
 		}
 	}
@@ -468,5 +514,54 @@ mod tests {
 		});
 		assert!(all.iter().all(|p| PORTS.contains(p)), "{:?}", all);
 		assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len(), "a port given out twice: {:?}", all);
+	}
+
+	/// Processes at once, as test binaries run side by side are, each get
+	/// ports no other was given, even when all start at the same place. Each
+	/// child is this test again, and holds its ports until its input closes.
+	#[test]
+	fn a_port_is_given_to_one_process() {
+		use std::io::{BufRead, BufReader, Read};
+		const CHILD: &str = "SEQUENTIA_REGTEST_PORTS_CHILD";
+		if std::env::var_os(CHILD).is_some() {
+			let ports: Vec<String> = (0..20).map(|_| free_port_from(0).to_string()).collect();
+			println!("\nports {}", ports.join(" "));
+			let _ = std::io::stdin().read_to_end(&mut Vec::new());
+			return;
+		}
+		let mut children: Vec<Child> = (0..6).map(|_| {
+			Command::new(std::env::current_exe().unwrap())
+				.args(["--exact", "regtest::tests::a_port_is_given_to_one_process", "--nocapture"])
+				.env(CHILD, "1").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap()
+		}).collect();
+		// Every child has printed its ports before the first is let go.
+		let mut outputs: Vec<_> = children.iter_mut().map(|c| BufReader::new(c.stdout.take().unwrap())).collect();
+		let all: Vec<u16> = outputs.iter_mut().flat_map(|out| {
+			let line = out.lines().map(|l| l.unwrap()).find(|l| l.starts_with("ports ")).expect("a child printed no ports");
+			line.split(' ').skip(1).map(|p| p.parse().unwrap()).collect::<Vec<u16>>()
+		}).collect();
+		for c in &mut children {
+			drop(c.stdin.take());
+			assert!(c.wait().unwrap().success());
+		}
+		assert_eq!(all.len(), 6 * 20);
+		assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len(), "a port given to two processes: {:?}", all);
+	}
+
+	/// The ports the system hands out by itself come last, and every port
+	/// comes once, whatever the system's range.
+	#[test]
+	fn the_systems_own_ports_come_last() {
+		let span = PORTS.len() as u32;
+		for (system, outside) in [
+			(None, 12_000), (Some((32_768, 60_999)), 12_000), (Some((25_000, 60_999)), 5_000), (Some((1_024, 65_535)), 0),
+		] {
+			let handed_out = |p: &u16| system.is_some_and(|(low, high)| (low..=high).contains(p));
+			let mut ports: Vec<u16> = (0..2 * span).filter_map(|n| candidate(7_000, n, system)).collect();
+			assert!(!ports[..outside].iter().any(handed_out), "{:?}", system);
+			assert!(ports[outside..].iter().all(handed_out), "{:?}", system);
+			ports.sort();
+			assert!(ports.into_iter().eq(PORTS), "{:?}", system);
+		}
 	}
 }
