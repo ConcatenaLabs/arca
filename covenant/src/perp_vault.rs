@@ -35,6 +35,7 @@ pub const FLUSH_THRESHOLD: u64 = 1_441;
 
 // sequentia-contracts v1 descriptor roots.
 const ANCHOR_CMR: &str = "f416e96297125dc81095fe01ec013358b5af1650da94d68de8799a00346f272c";
+const AUX_ESCROW_CMR: &str = "a5b951e8b1f8ca6cbac8104cd80a1028558a78f5b70c74cb57f6ccf2cc865156";
 const DRIP_CMR: &str = "1a176032f6cc58f8f1f99e6ff39f817d5b02599588c02fd9fb9520d2c20f5010";
 const ORACLE_BOND_2_CMR: &str = "a784e8cde1b0f480c5109eb7d7800127a3f0515110a7d6390146851b91c719a8";
 const RECEIPT_CMR: &str = "bff929f0fa17d2b14baa4fb4230e202f2380073d88d15c80c1f72a661a0d8c40";
@@ -161,6 +162,24 @@ impl PerpVaultEpoch {
 
 	pub fn anchor(&self) -> TapOutput {
 		anchor(self.vault_token_asset, self.vault_id, self.funding_epoch, self.cmr_set_hash())
+	}
+
+	/// seqdex/perp-aux-escrow uses the companion's big-endian funding epoch.
+	pub fn aux_escrow(&self, asset: [u8; 32]) -> TapOutput {
+		let anchor = FromHex::from_hex(ANCHOR_CMR).expect("principal-anchor root");
+		self.aux_escrow_with_roots(asset, anchor, self.cmr_set_hash())
+	}
+
+	fn aux_escrow_with_roots(&self, asset: [u8; 32], anchor: [u8; 32], set: [u8; 32]) -> TapOutput {
+		let mut b = self.vault_token_asset.to_vec();
+		b.extend(self.vault_id);
+		b.extend(self.funding_epoch.to_be_bytes());
+		b.extend(anchor);
+		b.extend(set);
+		b.extend(asset);
+		b.extend(self.trader_key.serialize());
+		b.extend(self.clearing_key.serialize());
+		contract(FromHex::from_hex(AUX_ESCROW_CMR).expect("perp-aux-escrow root"), &b)
 	}
 
 	pub fn landing_outputs(&self) -> [ExplicitOutput; 2] {
@@ -335,8 +354,8 @@ pub enum PledgeChange {
 }
 
 /// Agreed terms of the splice. Additional coins fund deposits or the fee.
-/// Withdrawals include change. The fee is always the last output and must
-/// equal the entire remaining margin, down to the atom.
+/// Withdrawals include change and the next epoch's auxiliary escrows.
+/// The fee is the last output and must equal the entire remaining margin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Splice {
 	pub next: PerpVaultEpoch,
@@ -706,6 +725,31 @@ mod tests {
 			staker_fee_drip().as_bytes(),
 			Vec::from_hex("5120583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c").unwrap()
 		);
+	}
+
+	#[test]
+	fn aux_escrow_matches_contract_vector() {
+		// seqdex_perp_aux_escrow/vectors.json, data leaf first, parity 0, later epoch.
+		// The descriptor uses fixture roots in place of the deployed anchor and set.
+		let bytes = |s: &str| <[u8; 32]>::from_hex(s).unwrap();
+		let e = PerpVaultEpoch {
+			vault_token_asset: bytes("b29fdf410159ecb6feaa5a2df99ae685c060973e10e14840bb8cd12f85187a3d"),
+			vault_id: bytes("5d7c1751dec44567f11c93915eaa87c43d58a4d7403cee4e585465148e2add90"),
+			funding_epoch: 0x0102_0304_0506_0708,
+			trader_key: "f72d0ba618772394a44d5f5b6aaaf5351520325526fabd4574417135f14ea1e2".parse().unwrap(),
+			clearing_key: "4fb0dc79eae330e94f1646cdd8a3aedd0d8f048db176bcd108ef6d048526ea1d".parse().unwrap(),
+			..epoch()
+		};
+		let asset = bytes("3698be27fceced59102f56840dc318c992e327a3039a50a99c72135018bbb498");
+		let anchor = bytes("ff563a2b437da2b4889250259e8fadfa8f531140da5675b2a0b3598567c2e12a");
+		let set = bytes("c5f5c54557da512985a0ebcd2e062544068d8f88ee7d1732d25ad3565ee7668d");
+		assert_eq!(
+			e.aux_escrow_with_roots(asset, anchor, set).script_pubkey().as_bytes(),
+			Vec::from_hex("5120f6bac804fc5c6a4cc39e101227c9d78d2407cc0e3ca92a6a20c329e5b933c547").unwrap()
+		);
+		let anchor = bytes("f416e96297125dc81095fe01ec013358b5af1650da94d68de8799a00346f272c");
+		let set = sha256(&[e.perp_vault_cmr, e.contest_cmr, e.liq_contest_cmr].concat());
+		assert_eq!(e.aux_escrow(asset).script_pubkey(), e.aux_escrow_with_roots(asset, anchor, set).script_pubkey());
 	}
 
 	#[test]
