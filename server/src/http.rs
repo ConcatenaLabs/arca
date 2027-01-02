@@ -65,7 +65,7 @@ use crate::fresh::{Fresh, Turn};
 use crate::cosign::{CosignError, Cosigner, InputRequest, OutputRequest, TransferRequest};
 use crate::params::{FeeSchedule, Params};
 use crate::forfeits::{AuthsRequest, ForfeitError, ForfeitLeaves, ForfeitRequest, Forfeits, ReleaseRequest};
-use crate::rounds::{RoundError, Rounds};
+use crate::rounds::{ActiveCoins, RoundError, Rounds};
 use crate::participations::{self as part, ParticipationError, ParticipationRequest, Participations, Status};
 use crate::signer::{hex, parse_amount, unhex, unhex32};
 use crate::auth::ChallengeError;
@@ -2054,7 +2054,7 @@ async fn holding_back(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
 		return Err(Refusal::malformed(format!("{} keys; a holding_back read names at most {}", req.keys.len(), owed::MAX_OWED_KEYS)));
 	}
 	let mut ids = req.leaf_ids.iter().map(|l| unhex32(l)).collect::<Result<Vec<_>, _>>().map_err(Refusal::malformed)?;
-	if req.keys.is_empty() {
+	let held = if req.keys.is_empty() {
 		if !app.holding_back_unauthenticated {
 			return Err(Refusal::new(StatusCode::UNAUTHORIZED, "unauthenticated",
 				"a holding_back read names the keys whose coins it asks after, each signing a fresh challenge".to_string()));
@@ -2063,6 +2063,8 @@ async fn holding_back(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
 		// batch leaves themselves. A payment's coins (the payee's, the payer's
 		// change) tell whose coins share a node, which is for proven keys only.
 		ids = app.store.batch_leaves_among(&ids).await?;
+		// Only a read proving keys may learn that other holders are at hand.
+		crate::rounds::holding_back(&app.store, &ids, &ActiveCoins::default()).await?
 	} else {
 		let challenge = req.challenge.clone().ok_or_else(|| Refusal::malformed("a holding_back read that names keys names their challenge"))?;
 		let mut keys = Vec::with_capacity(req.keys.len());
@@ -2075,8 +2077,9 @@ async fn holding_back(State(app): State<Arc<App>>, ConnectInfo(peer): ConnectInf
 		// Their holder is at hand: a node waiting on these and on another
 		// holder's coins is named to that holder too.
 		app.rounds.active.mark(ids.iter().copied(), &keys);
-	}
-	let leaves = app.rounds.holding_back(&ids).await?.into_iter()
+		app.rounds.holding_back(&ids).await?
+	};
+	let leaves = held.into_iter()
 		.map(|(l, back)| api::HoldingBackLeaf { leaf_id: hex(&l), back: back.to_string() }).collect();
 	Ok(Json(api::HoldingBack { leaves }))
 }

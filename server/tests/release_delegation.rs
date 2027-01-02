@@ -1948,6 +1948,14 @@ async fn a_keyless_read_is_asked_after_batch_leaves_alone() {
 	let leaves = holding_back_by(&r, &[&c[1], &c[2], &c[3]], &[]);
 	println!("no key, asked after U1, U2 and U3: {:?}", leaves);
 	assert_eq!(leaves.len(), 3, "the batch leaves are answered as older libraries ask");
+
+	// U3 is unspent again, but its holder is still at hand after giving it up.
+	let (id3, _) = submit(&r, &[&c[3]], &[keypair("KL U3 2")]);
+	assert_eq!(withdraw(&r, &id3, &[&c[3]])["state"], "void");
+	let pair = [&c[1], &c[2]];
+	assert!(holding_back_by(&r, &pair, &[]).is_empty(), "a keyless read cannot see U3's recent participation");
+	assert_eq!(holding_back(&r, &pair), leaves[..2]);
+
 	let paid = pay(&r, &c[1], &[(keypair("KL P"), 400_000), (keypair("KL U1 change"), 0)], true);
 	let (p, change) = (&paid[0], &paid[1]);
 	let a = r.http.post("holding_back", &holding_back_body(&r, &[p, change, &c[2], &c[3]], &[]));
@@ -2257,6 +2265,7 @@ async fn two_holders_at_rest_on_a_node_are_each_named() {
 	let q0 = holding_back(&r, &[&c[2]]);
 	println!("Q asks after U2 after the keyless read: {:?}", q0);
 	assert!(q0.is_empty(), "a read proving no key marks nobody at hand");
+	assert!(holding_back_by(&r, &[&c[1]], &[]).is_empty(), "a keyless read cannot see Q's recent read");
 	let p1 = holding_back(&r, &[&c[1]]);
 	println!("P asks after U1, Q at hand since: {:?}", p1);
 	assert_eq!(p1, vec![(hex(&c[1].held.id.0), VALUE.to_string())]);
