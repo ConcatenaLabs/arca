@@ -557,7 +557,7 @@ impl Wallet {
 	/// the leg of a cross-chain swap paid to another party, names them in its
 	/// refusal ([`Error::SettleFirst`], which `settle_first` puts through),
 	/// and a leg the wallet locks over Lightning puts them through the next
-	/// round itself ([`Self::settle_proceeds`]).
+	/// round itself ([`Self::lightning_pay_spend`]).
 	///
 	/// What goes now (`give_up`): while the wallet sets an instant limit,
 	/// the coins the rules name and no other (each rule's own: the arriving
