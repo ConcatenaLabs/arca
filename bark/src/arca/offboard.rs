@@ -1794,7 +1794,7 @@ mod test {
 						if call["params"][0].as_str() == Some(genesis_hash_str.as_str()) { json!(genesis_hex) } else { json!(block1_hex) }
 					},
 					"gettxout" => json!({"value": 1}),
-					"scantxoutset" => json!({"unspents": []}),
+					"scantxoutset" => json!({"success": true, "unspents": []}),
 					"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Transaction not in mempool"}}),
 					other => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", other)}}),
 				};

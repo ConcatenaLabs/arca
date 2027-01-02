@@ -6478,7 +6478,7 @@ pub(crate) mod tests {
 						}
 					},
 					"gettxout" => json!({"value": 1}),
-					"scantxoutset" => json!({"unspents": []}),
+					"scantxoutset" => json!({"success": true, "unspents": []}),
 					"getmempoolentry" => return json!({"id": id, "result": null, "error": {"code": -5, "message": "Transaction not in mempool"}}),
 					other => return json!({"id": id, "result": null, "error": {"code": -32601, "message": format!("Method not found: {}", other)}}),
 				};
@@ -7794,6 +7794,7 @@ pub(crate) mod tests {
 						_ => json!(&block1_hash_str),
 					},
 					"gettxout" => json!({"confirmations": 1, "value": 1.0}),
+					"scantxoutset" => json!({"success": true, "unspents": []}),
 					_ => Value::Null,
 				};
 				json!({"id": id, "result": result, "error": Value::Null})
