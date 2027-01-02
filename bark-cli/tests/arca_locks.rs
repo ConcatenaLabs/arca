@@ -441,7 +441,7 @@ impl Tower {
 	fn new(name: &str, server: &str, node: &str) -> Tower {
 		let wallet = Arca::new(name);
 		wallet.ok(&create_args(server, node));
-		let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+		let port = sequentia_ext::regtest::free_port();
 		let listen = format!("127.0.0.1:{}", port);
 		let log = std::fs::File::create(wallet.dir.join("serve.log")).unwrap();
 		let child = std::process::Command::new(env!("CARGO_BIN_EXE_arca")).arg("--datadir").arg(&wallet.dir)

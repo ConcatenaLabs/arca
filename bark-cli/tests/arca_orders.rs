@@ -160,7 +160,7 @@ impl Relay {
 				the order itself");
 			return None;
 		};
-		let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+		let port = sequentia_ext::regtest::free_port();
 		let child = std::process::Command::new(exe).args(["-listen", &format!("127.0.0.1:{}", port),
 			"-node-rpc", &format!("127.0.0.1:{}", r.rt.node.rpc_port()), "-node-rpc-user", "arca", "-node-rpc-pass", "arca",
 			"-arca-operator", &r.url(), "-watch-interval", "1s"])

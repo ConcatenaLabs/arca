@@ -1,7 +1,7 @@
 //! `arca-keeper` in its own process, on a port of its own, as on another
 //! machine than the signer: it holds the heads of the signer's record.
 
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -47,7 +47,7 @@ impl KeeperProcess {
 		let file = dir.join("keeper.key");
 		std::fs::write(&file, hex(&key.secret_bytes())).unwrap();
 		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-		let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+		let port = sequentia_ext::regtest::free_port();
 		let mut k = KeeperProcess { child: None, dir, addr: format!("127.0.0.1:{}", port), key: *key, operator, genesis };
 		let made = k.command().arg("--create").output().unwrap();
 		assert!(made.status.success(), "the keeper's heads file: {}", String::from_utf8_lossy(&made.stderr));

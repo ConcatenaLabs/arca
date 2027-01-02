@@ -19,10 +19,7 @@ fn hex(b: &[u8]) -> String {
 	b.iter().map(|x| format!("{:02x}", x)).collect()
 }
 
-/// A free port on this machine.
-pub fn free_port() -> u16 {
-	TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
+pub use sequentia_ext::regtest::free_port;
 
 pub struct KeeperProcess {
 	child: Option<Child>,

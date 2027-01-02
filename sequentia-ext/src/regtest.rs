@@ -14,6 +14,7 @@
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::rpc::{Auth, Client};
@@ -101,11 +102,23 @@ impl Daemon {
 			.spawn().map_err(|e| format!("cannot start {}: {}", exe.display(), e))
 	}
 
+	/// Waits until this node answers. Another node on the same port would
+	/// answer as well, whatever became of this one, and the two tests would
+	/// share one chain: the answer counts only from the node that logs in
+	/// this one's data directory.
 	fn wait_ready(&mut self) -> Result<(), String> {
 		let start = Instant::now();
 		loop {
-			match self.client.block_count() {
-				Ok(_) => return Ok(()),
+			match self.client.call::<serde_json::Value>("getrpcinfo", &[]).and_then(|i| self.client.block_count().map(|_| i)) {
+				Ok(info) => {
+					let log = info["logpath"].as_str().unwrap_or_default();
+					let datadir = self.datadir.canonicalize().map_err(|e| format!("{}: {}", self.datadir.display(), e))?;
+					if !Path::new(log).canonicalize().is_ok_and(|l| l.starts_with(&datadir)) {
+						return Err(format!("the node answering on port {} logs in {:?}, not under {}: another node holds the port",
+							self.rpc_port, log, self.datadir.display()));
+					}
+					return Ok(());
+				},
 				Err(e) => {
 					if let Ok(Some(status)) = self.child.try_wait() {
 						return Err(format!("sequentiad exited ({}) before answering; see {}",
@@ -154,8 +167,30 @@ impl Drop for Daemon {
 	}
 }
 
-fn free_port() -> u16 {
-	TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+/// The ports [`free_port`] gives out: below those a system hands out by
+/// itself (from 32768 on Linux, 49152 elsewhere), so that no listener bound
+/// to port 0 and no outgoing connection takes one before the process it was
+/// given to has bound it, or while that process restarts.
+const PORTS: std::ops::Range<u16> = 20_000..32_000;
+
+/// A port free on 127.0.0.1 for a process the caller starts, given to no
+/// other caller in this process. A port the system picks for a listener
+/// closed at once can be picked again before the process it was meant for
+/// binds it: two tests running at once then start their nodes on one port.
+pub fn free_port() -> u16 {
+	static GIVEN: AtomicU32 = AtomicU32::new(0);
+	let span = u32::from(PORTS.end - PORTS.start);
+	// Each test process starts at a place of its own, away from another's
+	// running beside it.
+	let first = std::process::id().wrapping_mul(61) % span;
+	loop {
+		let n = GIVEN.fetch_add(1, Ordering::SeqCst);
+		assert!(n < span, "every port of {:?} was given out or is taken", PORTS);
+		let port = PORTS.start + ((first + n) % span) as u16;
+		if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+			return port;
+		}
+	}
 }
 
 /// A Sequentia regtest chain anchored to a Bitcoin regtest parent.
@@ -416,5 +451,22 @@ impl Regtest {
 	/// The `-chain` the Sequentia node runs.
 	pub fn chain_name(&self) -> String {
 		self.node.args.iter().find_map(|a| a.strip_prefix("-chain=")).unwrap_or("elementsregtest").to_string()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// Callers at once, as the tests of one binary are, each get ports no
+	/// other was given, and none the system gives out by itself.
+	#[test]
+	fn a_port_is_given_out_once() {
+		let all: Vec<u16> = std::thread::scope(|s| {
+			let callers: Vec<_> = (0..8).map(|_| s.spawn(|| (0..50).map(|_| free_port()).collect::<Vec<u16>>())).collect();
+			callers.into_iter().flat_map(|c| c.join().unwrap()).collect()
+		});
+		assert!(all.iter().all(|p| PORTS.contains(p)), "{:?}", all);
+		assert_eq!(all.iter().collect::<std::collections::HashSet<_>>().len(), all.len(), "a port given out twice: {:?}", all);
 	}
 }
