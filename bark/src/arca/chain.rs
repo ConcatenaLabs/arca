@@ -184,6 +184,12 @@ pub const REDO_REACH: usize = 64;
 /// on a new look, and each further one needs another to arrive meanwhile.
 const LOCATE_READS: usize = 5;
 
+/// The most looks at the view [`ChainSource::coins_at`] scans the set of
+/// unspent outputs in when the scan names another block than the view's tip:
+/// a scan that a block came before is made again on a new look, and a node
+/// whose scans never agree with its tip is an error.
+const SCAN_LOOKS: usize = 3;
+
 /// How far above a block the wallet looks for a committee certificate.
 const CERT_LOOKAHEAD: u64 = 200;
 
@@ -3543,11 +3549,17 @@ impl ChainSource {
 	///
 	/// Scripts scanned for before in this view are answered from what that
 	/// scan found ([`Memo::scanned`]); only the others are scanned for.
+	///
+	/// A scan another client of the node aborted (`success` not true) holds
+	/// only part of the set: an error, never kept, so the next call scans
+	/// again (arca #684). One that names another block than the view's tip is
+	/// made again on a new look, in [`SCAN_LOOKS`] looks at most.
 	pub fn coins_at(&self, scripts: &[Script]) -> Result<Vec<(OutPoint, TxOut, u64)>, Error> {
 		if scripts.is_empty() {
 			return Ok(vec![]);
 		}
-		let found = loop {
+		let mut looks = 1;
+		let found = 'view: loop {
 			// The view as it stands now: a look that is due is made first, and
 			// drops what an earlier view scanned.
 			let (drops, missing, tip, carried, pre_cached) = {
@@ -3593,7 +3605,8 @@ impl ChainSource {
 				while let Some(part) = parts.pop_front() {
 					let descs: Vec<Value> = part.iter().map(|s| json!(format!("raw({})", hex(s.as_bytes())))).collect();
 					self.memo.lock().expect("the chain memo").scans += 1;
-					let v: Value = match self.call("scantxoutset", &[json!("start"), Value::Array(descs)]) {
+					let params = [json!("start"), Value::Array(descs)];
+					let v: Value = match self.call("scantxoutset", &params) {
 						Ok(v) => v,
 						Err(e) if part.len() > SCAN_MOST && scan_too_large(&e) => {
 							self.scan_most.store(SCAN_MOST as u64, Ordering::SeqCst);
@@ -3605,8 +3618,31 @@ impl ChainSource {
 						Err(e) => return Err(node(e)),
 					};
 					// A scan another client aborted answers part of the set
-					// (`success` false, arca #684): never carried to another view.
-					let best = v["bestblock"].as_str().and_then(|h| BlockHash::from_str(h).ok()).filter(|_| v["success"] == json!(true));
+					// (`success` false, arca #684): no answer of the view, so
+					// the raw answer the read kept goes as well.
+					if v["success"] != json!(true) {
+						self.evict_view_call("scantxoutset", &params);
+						return Err(Error::Node(format!(
+							"the node did not complete the scan of its unspent outputs (success: {})", v["success"],
+						)));
+					}
+					let best = v["bestblock"].as_str().and_then(|h| BlockHash::from_str(h).ok());
+					if let (Some(best), Some(tip)) = (best, tip) && best != tip {
+						let mut m = self.memo.lock().expect("the chain memo");
+						// Where the view moved meanwhile, the scan may be the
+						// new view's own: it is read again there as it is.
+						if m.view_drops == drops {
+							m.remove_view(&Self::read_key("scantxoutset", &params));
+							m.looked = None;
+							if looks == SCAN_LOOKS {
+								return Err(Error::Node(format!(
+									"the node scanned its unspent outputs at block {} while its tip is {}", best, tip,
+								)));
+							}
+							looks += 1;
+						}
+						continue 'view;
+					}
 					at = Some(match at {
 						None => best,
 						Some(a) if a == best => a,
@@ -7178,9 +7214,9 @@ mod test {
 	}
 
 	/// A scan answered `success: false` (another client aborted it, arca
-	/// #684) is kept for its own view and never carried to the next one.
+	/// #684) is an error, kept neither for its own view nor for the next one.
 	#[test]
-	fn an_aborted_scan_is_never_carried() {
+	fn an_aborted_scan_is_never_kept() {
 		let _serial = serial();
 		let Some((_dir, r, url)) = regtest_node() else { return };
 		let direct = ChainSource::new(&url, Some("arca"), Some("arca"), None);
@@ -7192,14 +7228,135 @@ mod test {
 		r.produce_block().unwrap();
 		let chain = ChainSource::new(&aborting_proxy(url.clone(), 1), Some("arca"), Some("arca"), None);
 		gap(); chain.new_command();
-		let first = coins_of(&chain, std::slice::from_ref(&c));
-		assert!(first.is_empty(), "the first scan was answered as aborted");
+		assert!(chain.coins_at(std::slice::from_ref(&c)).is_err(), "the first scan was answered as aborted");
+		assert!(coins_of(&chain, std::slice::from_ref(&c)).iter().any(|(op, _)| op.txid == to_c.txid()), "asked again in the same view");
 		r.produce_block().unwrap();
 		gap(); chain.new_command();
 		let got = coins_of(&chain, std::slice::from_ref(&c));
 		let fresh = coins_of(&ChainSource::new(&url, Some("arca"), Some("arca"), None), std::slice::from_ref(&c));
 		assert!(fresh.iter().any(|(op, _)| op.txid == to_c.txid()), "the fresh answer has the coin");
 		assert_eq!(got, fresh, "an aborted scan's answer was carried into the next view");
+	}
+
+	/// A node holding one coin that pays `script`, at the tip `tip` names,
+	/// whose scans of the set of unspent outputs answer what `scan` makes of
+	/// how many came before and of the coin.
+	fn scans_answered(
+		script: &Script,
+		tip: impl Fn() -> String + Send + Sync + 'static,
+		scan: impl Fn(u64, Value) -> Value + Send + Sync + 'static,
+	) -> (ChainSource, OutPoint, Arc<Mutex<(usize, HashMap<String, usize>)>>) {
+		let asset = AssetId::from_slice(&[7; 32]).unwrap();
+		let tx = spend_to(OutPoint::new(Txid::from_str(&"01".repeat(32)).unwrap(), 0), asset, 100_000, script.clone());
+		let (raw, coin) = (hex(&elements::encode::serialize(&tx)), OutPoint::new(tx.txid(), 0));
+		let unspent = json!({"txid": coin.txid.to_string(), "vout": 0, "scriptPubKey": hex(script.as_bytes()), "height": 1});
+		let scans = AtomicU64::new(0);
+		let (url, counts) = spawn_mock_rpc(move |call| {
+			let id = call["id"].clone();
+			let result = match call["method"].as_str().unwrap_or("") {
+				"getblockchaininfo" => json!({"bestblockhash": tip(), "blocks": 1}),
+				"getanchorstatus" => json!({"validateanchor": true, "anchorstatus": "ok"}),
+				"getrawmempool" => json!([]),
+				"getrawtransaction" => json!(raw),
+				"scantxoutset" => scan(scans.fetch_add(1, Ordering::SeqCst), unspent.clone()),
+				_ => return json!({"id": id, "result": null, "error": {"code": -32601, "message": "Method not found"}}),
+			};
+			json!({"id": id, "result": result, "error": null})
+		});
+		(ChainSource::new(&url, Some("u"), Some("p"), None).held_still(), coin, counts)
+	}
+
+	/// A scan whose `success` is anything but `true` (another client aborted
+	/// it, arca #684) is an error, whatever part of the set it names, and is
+	/// kept nowhere: the next call in the same view scans again and finds the
+	/// coin. Before, its part of the set was the view's answer until the tip
+	/// moved.
+	#[test]
+	fn a_scan_that_did_not_succeed_is_an_error_and_is_not_kept() {
+		let script = Script::from(vec![0x51]);
+		let tip = "11".repeat(32);
+		for (what, success, partial) in [
+			("aborted, nothing found", Some(json!(false)), false),
+			("aborted, part of the set found", Some(json!(false)), true),
+			("no success named", None, false),
+			("no success named, a coin found", None, true),
+			("success a string", Some(json!("true")), true),
+			("success null", Some(Value::Null), true),
+			("success a number", Some(json!(1)), true),
+		] {
+			let best = tip.clone();
+			let tip = tip.clone();
+			let (chain, coin, counts) = scans_answered(&script, move || tip.clone(), move |n, unspent| {
+				if n > 0 {
+					return json!({"success": true, "bestblock": best, "unspents": [unspent]});
+				}
+				let mut v = json!({"bestblock": best, "unspents": if partial { vec![unspent] } else { vec![] }});
+				if let Some(s) = &success {
+					v["success"] = s.clone();
+				}
+				v
+			});
+			let asked = |m: &str| counts.lock().unwrap().1.get(m).copied().unwrap_or(0);
+			let first = chain.coins_at(std::slice::from_ref(&script));
+			assert!(matches!(first, Err(Error::Node(_))), "{}: {:?}", what, first);
+			assert!(!chain.is_scanned(&script), "{}: kept for the view", what);
+			let drops = chain.view_drops();
+			let again = chain.coins_at(std::slice::from_ref(&script)).unwrap();
+			assert_eq!(again.iter().map(|(op, _, h)| (*op, *h)).collect::<Vec<_>>(), vec![(coin, 1)], "{}", what);
+			assert_eq!(chain.view_drops(), drops, "{}: the same view", what);
+			assert_eq!((asked("scantxoutset"), asked("getblockchaininfo")), (2, 1), "{}", what);
+			// The answer that succeeded is kept.
+			assert!(chain.is_scanned(&script), "{}", what);
+			chain.coins_at(std::slice::from_ref(&script)).unwrap();
+			assert_eq!(asked("scantxoutset"), 2, "{}", what);
+		}
+		// An empty answer, as from a route that drops the node's fields.
+		let (chain, _, _) = scans_answered(&script, move || tip.clone(), |_, _| json!({}));
+		assert!(matches!(chain.coins_at(std::slice::from_ref(&script)), Err(Error::Node(_))));
+		assert!(!chain.is_scanned(&script));
+	}
+
+	/// A block that comes between the look at the view and the scan: the scan
+	/// names the new block, so it is not kept for the old view but made again
+	/// on a new look, and kept for the view it is of.
+	#[test]
+	fn a_scan_at_another_block_is_made_again_on_a_new_look() {
+		let script = Script::from(vec![0x51]);
+		let (old, new) = ("11".repeat(32), "22".repeat(32));
+		let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let (at, best) = (moved.clone(), new.clone());
+		let now = new.clone();
+		let (chain, coin, counts) = scans_answered(&script, move || if at.load(Ordering::SeqCst) { now.clone() } else { old.clone() },
+			move |_, unspent| {
+				moved.store(true, Ordering::SeqCst);
+				json!({"success": true, "bestblock": best, "unspents": [unspent]})
+			});
+		let found = chain.coins_at(std::slice::from_ref(&script)).unwrap();
+		assert_eq!(found.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(), vec![coin]);
+		let asked = |m: &str| counts.lock().unwrap().1.get(m).copied().unwrap_or(0);
+		assert_eq!((asked("scantxoutset"), asked("getblockchaininfo")), (2, 2), "one scan and one look more");
+		let m = chain.memo.lock().unwrap();
+		assert_eq!(m.key.as_ref().unwrap().tip, new);
+		assert_eq!(m.scanned_at.get(&script), Some(&BlockHash::from_str(&new).unwrap()), "kept at the block it was read at");
+	}
+
+	/// A node whose scans never name its tip is asked in [`SCAN_LOOKS`] looks,
+	/// then is an error; nothing it answered is kept, and the next call finds
+	/// the coin once its scans agree with its tip.
+	#[test]
+	fn a_scan_that_never_names_the_tip_is_a_bounded_error() {
+		let script = Script::from(vec![0x51]);
+		let (chain, coin, counts) = scans_answered(&script, || "11".repeat(32), |n, unspent| {
+			let best = if n < SCAN_LOOKS as u64 { "22".repeat(32) } else { "11".repeat(32) };
+			json!({"success": true, "bestblock": best, "unspents": [unspent]})
+		});
+		let first = chain.coins_at(std::slice::from_ref(&script));
+		assert!(matches!(first, Err(Error::Node(_))), "{:?}", first);
+		assert!(!chain.is_scanned(&script));
+		assert_eq!(counts.lock().unwrap().1["scantxoutset"], SCAN_LOOKS);
+		let again = chain.coins_at(std::slice::from_ref(&script)).unwrap();
+		assert_eq!(again.iter().map(|(op, _, _)| *op).collect::<Vec<_>>(), vec![coin]);
+		assert_eq!(counts.lock().unwrap().1["scantxoutset"], SCAN_LOOKS + 1);
 	}
 
 	// ---- The searches over the block index, against the searches they replaced ----
