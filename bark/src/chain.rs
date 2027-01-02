@@ -35,18 +35,27 @@ use crate::daemon::tip_watcher::{TipSource, TipWatcher};
 
 pub use crate::config::{BitcoinParent, TESTNET5};
 
+/// The chain source returned a valid genesis hash for a different network.
+#[derive(Debug, thiserror::Error)]
+#[error("Bitcoin genesis mismatch for {network}: {hash}")]
+pub struct GenesisMismatch {
+	network: &'static str,
+	hash: BlockHash,
+}
+
 impl BitcoinParent {
 	/// Check the parent independently of the wallet library's network enum.
 	pub fn check_genesis(&self, hash: &str) -> anyhow::Result<()> {
 		let hash = BlockHash::from_str(hash.trim()).context("invalid Bitcoin genesis hash")?;
 		if hash != BlockHash::from_str(self.genesis)? {
-			bail!("Bitcoin genesis mismatch for {}: {}", self.name, hash);
+			bail!(GenesisMismatch { network: self.name, hash });
 		}
 		Ok(())
 	}
 
 	#[cfg(feature = "arca")]
 	pub fn check_esplora(&self, url: &str) -> anyhow::Result<()> {
+		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 		let url = crate::utils::url_with_default_https_scheme(url);
 		let res = minreq::get(format!("{}/block-height/0", url.trim_end_matches('/'))).with_timeout(30).send()?;
 		if res.status_code != 200 {
@@ -1496,6 +1505,12 @@ mod test {
 	use super::*;
 	use std::str::FromStr;
 
+	#[cfg(feature = "arca")]
+	#[test]
+	fn testnet5_esplora_https_returns_connection_error() {
+		assert!(TESTNET5.check_esplora("https://127.0.0.1:1").is_err());
+	}
+
 	#[test]
 	fn testnet5_parent_is_distinct_from_testnet4() {
 		assert_eq!(TESTNET5.name, "testnet5");
@@ -1508,7 +1523,8 @@ mod test {
 		)).unwrap();
 		assert_eq!(TESTNET5.pow_limit_bits, header.bits.to_consensus());
 		TESTNET5.check_genesis(&header.block_hash().to_string()).unwrap();
-		assert!(TESTNET5.check_genesis(&genesis_block(Network::Testnet4).block_hash().to_string()).is_err());
+		let wrong = genesis_block(Network::Testnet4).block_hash().to_string();
+		assert!(TESTNET5.check_genesis(&wrong).unwrap_err().is::<GenesisMismatch>());
 		assert!(TESTNET5.check_genesis("").is_err());
 	}
 

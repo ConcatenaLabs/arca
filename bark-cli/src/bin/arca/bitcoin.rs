@@ -30,7 +30,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use bark::arca::Error;
-use bark::chain::TESTNET5;
+use bark::chain::{GenesisMismatch, TESTNET5};
 use serde_json::{json, Value};
 
 /// Bark's binary: the one `ARCA_BARK_EXEC` names, else the one beside this
@@ -424,7 +424,13 @@ pub fn create(datadir: &Path, o: CreateOpts) -> Result<Value, Error> {
 		},
 		(None, Some(url)) => {
 			if o.network == TESTNET5.name {
-				TESTNET5.check_esplora(url).map_err(|e| Error::Refused(e.to_string()))?;
+				TESTNET5.check_esplora(url).map_err(|e| {
+					if e.is::<GenesisMismatch>() {
+						Error::Refused(e.to_string())
+					} else {
+						Error::Io(e.to_string())
+					}
+				})?;
 			}
 			json!({"esplora": {"url": url}})
 		},
