@@ -1125,7 +1125,7 @@ async fn supervised_htlc4_locks_watchtower_and_restore_end_to_end() {
 	tower_wallet.ok(&create_args(&url, &node_url));
 	r.pay_to(script(&tower_wallet.ok(&["address"])), r.x, 10_000_000);
 	r.produce().await;
-	let t_port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+	let t_port = sequentia_ext::regtest::free_port();
 	let t_listen = format!("127.0.0.1:{}", t_port);
 	let t_url = format!("http://{}", t_listen);
 	let t_log = std::fs::File::create(tower_wallet.dir.join("serve.log")).unwrap();

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::regtest::Regtest;
+use crate::regtest::{free_port, Regtest};
 use crate::{AssetId, Script};
 
 /// The `lightningd` named by `LIGHTNINGD_EXEC`, when it is set.
@@ -35,10 +35,6 @@ pub fn lightningd_from_env() -> Option<PathBuf> {
 pub fn hold_plugin(lightningd: &Path) -> PathBuf {
 	lightningd.parent().and_then(|d| d.parent()).map(|root| root.join("contrib/holdinvoice-seq/holdinvoice.py"))
 		.unwrap_or_else(|| PathBuf::from("holdinvoice.py"))
-}
-
-fn free_port() -> u16 {
-	std::net::TcpListener::bind("127.0.0.1:0").and_then(|l| l.local_addr()).map(|a| a.port()).expect("a free port")
 }
 
 /// A Bitcoin Core regtest node, for a Lightning node on Bitcoin. It is

@@ -1155,7 +1155,7 @@ impl TlsServer {
 				"-subj", "/CN=127.0.0.1", "-keyout"]).arg(dir.join("key.pem")).arg("-out").arg(dir.join("cert.pem"))
 			.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().expect("openssl");
 		assert!(ok.success());
-		let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+		let port = sequentia_ext::regtest::free_port();
 		let child = std::process::Command::new("openssl")
 			.args(["s_server", "-quiet", "-www", "-accept", &port.to_string(), "-cert"]).arg(dir.join("cert.pem"))
 			.arg("-key").arg(dir.join("key.pem"))
@@ -1801,9 +1801,16 @@ fn taken_unsigned(said: &Value) -> Option<Value> {
 /// nothing for it (no forfeit, no release), takes the new leaf, and holds the
 /// coin it gave up as `handed`: counted nowhere, exitable. Its balance is
 /// the lost wallet's, the coin counted once.
+///
+/// The coin given up is exitable while its board is unspent, and no longer:
+/// the lost wallet handed the operator its forfeit, and the operator's
+/// watcher publishes that from the board on its next pass once the round is
+/// final. The watcher is off here, so the board stands when the exit is
+/// quoted; `a_released_leaf_is_taken_unsigned_from_an_operator_without_declines`
+/// takes the leaf so with it on.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restored_wallet_takes_a_released_leaf_of_a_final_round_signing_nothing() {
-	let mut r = Running::start().await;
+	let mut r = Running::start_with(|c, _, _| c.watcher.enabled = false).await;
 	let x = r.x;
 	let c = Arca::new("F11D");
 	let url = r.url();
