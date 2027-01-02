@@ -40,6 +40,7 @@ struct Inner {
 	/// Whether blocks carry certificates at all.
 	committee: bool,
 	salt: u64,
+	rate_reads: usize,
 	rates: std::collections::BTreeMap<AssetId, u64>,
 }
 
@@ -66,7 +67,7 @@ impl FakeChain {
 		let mut inner = Inner {
 			blocks: HashMap::new(), active: vec![], mempool: vec![],
 			anchor: AnchorStatus { validated: true, status: "ok".into() }, committee, salt: 0,
-			rates: Default::default(),
+			rate_reads: 0, rates: Default::default(),
 		};
 		inner.push(None, 100, true, vec![]);
 		FakeChain { inner: Mutex::new(inner), tx_delay: Mutex::new(std::time::Duration::ZERO) }
@@ -80,6 +81,16 @@ impl FakeChain {
 		let mined: Vec<Txid> = txs.iter().map(|t| t.txid()).collect();
 		i.mempool.retain(|t| !mined.contains(&t.txid()));
 		i.push(Some(tip), anchor, certified, txs)
+	}
+
+	/// One parent block on a named branch, with the chain clock held fixed.
+	pub fn mine_on_branch(&self, branch: u32, anchor: u32, mtp: u64, txs: Vec<Transaction>) -> BlockHash {
+		let hash = self.mine(anchor, false, txs);
+		let mut i = self.inner.lock().unwrap();
+		let header = &mut i.blocks.get_mut(&hash).unwrap().header;
+		header.anchor.block_hash = BlockHash::from_raw_hash(sha256d::Hash::hash(&[branch.to_le_bytes(), anchor.to_le_bytes()].concat()));
+		header.median_time = mtp;
+		hash
 	}
 
 	/// Drops the active chain above `height`; its transactions go back to the
@@ -141,6 +152,10 @@ impl FakeChain {
 	/// Makes every read of one transaction take `d`.
 	pub fn set_transaction_delay(&self, d: std::time::Duration) {
 		*self.tx_delay.lock().unwrap() = d;
+	}
+
+	pub fn rate_reads(&self) -> usize {
+		self.inner.lock().unwrap().rate_reads
 	}
 
 	pub fn set_rate(&self, asset: AssetId, rate: u64) {
@@ -254,7 +269,9 @@ impl ChainSource for FakeChain {
 	}
 
 	fn fee_rates(&self) -> Result<std::collections::BTreeMap<AssetId, u64>, ChainError> {
-		Ok(self.inner.lock().unwrap().rates.clone())
+		let mut i = self.inner.lock().unwrap();
+		i.rate_reads += 1;
+		Ok(i.rates.clone())
 	}
 
 	fn relay_floor_per_kvb(&self) -> Result<u64, ChainError> {

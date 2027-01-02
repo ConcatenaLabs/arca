@@ -126,6 +126,11 @@ pub(crate) fn pays_nothing_more(s: &Value) -> bool {
 	matches!(s["state"].as_str(), Some("offered" | "taken" | "lapsed" | "abandoned" | "btc_failed" | "cancelled"))
 }
 
+// BOLT11 identifies all Bitcoin testnets by the same currency.
+fn invoice_network_matches(net: &str, ark: &str) -> bool {
+	net == ark || (net == "testnet" && matches!(ark, "testnet3" | "testnet4" | "testnet5"))
+}
+
 fn wall_now() -> u64 {
 	web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
@@ -250,8 +255,7 @@ impl Wallet {
 		}
 		let net = network_of(&inv.currency).map(|n| n.0).unwrap_or("");
 		let ark_net = ark_info["network"].as_str().unwrap_or("");
-		let same = net == ark_net || (net == "testnet" && matches!(ark_net, "testnet4" | "testnet3"));
-		if !same {
+		if !invoice_network_matches(net, ark_net) {
 			return Err(Error::Refused(format!("the swap's invoice is for {}, and the Bitcoin ark runs on {}", net, ark_net)));
 		}
 		if inv.amount_msat != Some(sats * 1000) {
@@ -1217,6 +1221,16 @@ impl Wallet {
 #[cfg(test)]
 mod test {
 	use super::*;
+
+	#[test]
+	fn testnet5_accepts_only_the_testnet_invoice_currency() {
+		for currency in ["tb", "bc", "tbs", "bcrt"] {
+			let (net, _) = network_of(currency).unwrap();
+			assert_eq!(invoice_network_matches(net, "testnet5"), currency == "tb");
+		}
+		assert!(invoice_network_matches("testnet", "testnet4"));
+		assert!(!invoice_network_matches("testnet", "testnet6"));
+	}
 
 	#[test]
 	fn the_bitcoin_legs_latest_moment_is_the_later_of_the_invoice_and_the_chain_claim() {

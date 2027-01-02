@@ -30,6 +30,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use bark::arca::Error;
+use bark::chain::{GenesisMismatch, TESTNET5};
 use serde_json::{json, Value};
 
 /// Bark's binary: the one `ARCA_BARK_EXEC` names, else the one beside this
@@ -308,7 +309,7 @@ fn base64(data: &[u8]) -> String {
 pub const MIN_BITCOIND_VERSION: u64 = 29_00_00;
 
 /// One call of the Bitcoin Core node's JSON-RPC: its result.
-fn bitcoind_call(o: &CreateOpts, method: &str) -> Result<Value, Error> {
+fn bitcoind_call(o: &CreateOpts, method: &str, params: &[u32]) -> Result<Value, Error> {
 	let url = o.bitcoind.as_deref().unwrap_or("");
 	let auth = match (&o.bitcoind_cookie, &o.bitcoind_user, &o.bitcoind_password) {
 		(Some(c), _, _) => std::fs::read_to_string(c).map_err(|e| Error::Io(format!("{}: {}", c, e)))?.trim().to_string(),
@@ -316,7 +317,7 @@ fn bitcoind_call(o: &CreateOpts, method: &str) -> Result<Value, Error> {
 		_ => return Err(Error::Parse("name the Bitcoin Core node's cookie (--bitcoind-cookie) or its user (--bitcoind-user) and \
 			password (ARCA_BITCOIND_PASSWORD)".into())),
 	};
-	let body = json!({"jsonrpc": "1.0", "id": "arca", "method": method, "params": []}).to_string();
+	let body = json!({"jsonrpc": "1.0", "id": "arca", "method": method, "params": params}).to_string();
 	let r = minreq::post(url).with_header("Authorization", format!("Basic {}", base64(auth.as_bytes())))
 		.with_header("Content-Type", "application/json").with_body(body).with_timeout(30).send()
 		.map_err(|e| Error::Io(format!("the Bitcoin Core node at {}: {}", url, e)))?;
@@ -332,14 +333,18 @@ fn bitcoind_call(o: &CreateOpts, method: &str) -> Result<Value, Error> {
 /// wallet made from a mnemonic scans its chain from a birthday, and a wallet
 /// with no history on Bitcoin has none before now.
 fn bitcoind_check(o: &CreateOpts) -> Result<u32, Error> {
-	let net = bitcoind_call(o, "getnetworkinfo")?;
+	let net = bitcoind_call(o, "getnetworkinfo", &[])?;
 	let version = net["version"].as_u64().unwrap_or(0);
 	if version < MIN_BITCOIND_VERSION {
 		return Err(Error::Refused(format!("the Bitcoin Core node at {} is {} (version {}): Bark's client needs Bitcoin Core 29 or \
 			later as its chain source, or an Esplora server; nothing was created", o.bitcoind.as_deref().unwrap_or(""),
 			net["subversion"].as_str().unwrap_or("?"), version)));
 	}
-	let tip = bitcoind_call(o, "getblockcount")?;
+	if o.network == TESTNET5.name {
+		let genesis = bitcoind_call(o, "getblockhash", &[0])?;
+		TESTNET5.check_genesis(genesis.as_str().unwrap_or("")).map_err(|e| Error::Refused(e.to_string()))?;
+	}
+	let tip = bitcoind_call(o, "getblockcount", &[])?;
 	tip.as_u64().map(|h| h as u32).ok_or_else(|| Error::Io(format!("getblockcount answered {}", tip)))
 }
 
@@ -417,7 +422,18 @@ pub fn create(datadir: &Path, o: CreateOpts) -> Result<Value, Error> {
 			};
 			json!({"bitcoind": {"bitcoind": url, "bitcoind_auth": auth}})
 		},
-		(None, Some(url)) => json!({"esplora": {"url": url}}),
+		(None, Some(url)) => {
+			if o.network == TESTNET5.name {
+				TESTNET5.check_esplora(url).map_err(|e| {
+					if e.is::<GenesisMismatch>() {
+						Error::Refused(e.to_string())
+					} else {
+						Error::Io(e.to_string())
+					}
+				})?;
+			}
+			json!({"esplora": {"url": url}})
+		},
 		_ => return Err(Error::Parse("name one chain source: a Bitcoin Core node (--bitcoind, version 29 or later) or an Esplora \
 			server (--esplora)".into())),
 	};

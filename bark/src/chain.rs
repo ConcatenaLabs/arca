@@ -33,6 +33,38 @@ use bitcoind_async_client::traits::{Broadcaster, Reader};
 
 use crate::daemon::tip_watcher::{TipSource, TipWatcher};
 
+pub use crate::config::{BitcoinParent, TESTNET5};
+
+/// The chain source returned a valid genesis hash for a different network.
+#[derive(Debug, thiserror::Error)]
+#[error("Bitcoin genesis mismatch for {network}: {hash}")]
+pub struct GenesisMismatch {
+	network: &'static str,
+	hash: BlockHash,
+}
+
+impl BitcoinParent {
+	/// Check the parent independently of the wallet library's network enum.
+	pub fn check_genesis(&self, hash: &str) -> anyhow::Result<()> {
+		let hash = BlockHash::from_str(hash.trim()).context("invalid Bitcoin genesis hash")?;
+		if hash != BlockHash::from_str(self.genesis)? {
+			bail!(GenesisMismatch { network: self.name, hash });
+		}
+		Ok(())
+	}
+
+	#[cfg(feature = "arca")]
+	pub fn check_esplora(&self, url: &str) -> anyhow::Result<()> {
+		let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+		let url = crate::utils::url_with_default_https_scheme(url);
+		let res = minreq::get(format!("{}/block-height/0", url.trim_end_matches('/'))).with_timeout(30).send()?;
+		if res.status_code != 200 {
+			bail!("Esplora genesis lookup returned HTTP {}", res.status_code);
+		}
+		self.check_genesis(res.as_str()?)
+	}
+}
+
 const FEE_RATE_TARGET_CONF_FAST: u16 = 1;
 const FEE_RATE_TARGET_CONF_REGULAR: u16 = 3;
 const FEE_RATE_TARGET_CONF_SLOW: u16 = 6;
@@ -1472,6 +1504,29 @@ fn classify_submit_package_errors<'a>(
 mod test {
 	use super::*;
 	use std::str::FromStr;
+
+	#[cfg(feature = "arca")]
+	#[test]
+	fn testnet5_esplora_https_returns_connection_error() {
+		assert!(TESTNET5.check_esplora("https://127.0.0.1:1").is_err());
+	}
+
+	#[test]
+	fn testnet5_parent_is_distinct_from_testnet4() {
+		assert_eq!(TESTNET5.name, "testnet5");
+		assert_eq!(TESTNET5.magic.to_be_bytes(), *b"FIVE");
+		assert_eq!(TESTNET5.p2p_port, 18353);
+		// The serialized genesis header from BIP 95.
+		let header: bitcoin::block::Header = bitcoin::consensus::encode::deserialize_hex(concat!(
+			"00c030220000000000000000000000000000000000000000000000000000000000000000",
+			"8de2a6b556ecb56779c34481ede767f09b2ae214f37ab1ad34085b5cb699588c91ebf76affff0f1a31913d65",
+		)).unwrap();
+		assert_eq!(TESTNET5.pow_limit_bits, header.bits.to_consensus());
+		TESTNET5.check_genesis(&header.block_hash().to_string()).unwrap();
+		let wrong = genesis_block(Network::Testnet4).block_hash().to_string();
+		assert!(TESTNET5.check_genesis(&wrong).unwrap_err().is::<GenesisMismatch>());
+		assert!(TESTNET5.check_genesis("").is_err());
+	}
 
 	#[test]
 	fn classify_package_errors_attributes_root_cause_in_package_order() {
