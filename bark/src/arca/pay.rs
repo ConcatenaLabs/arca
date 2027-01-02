@@ -7528,7 +7528,18 @@ pub(crate) mod tests {
 		let mut leaves = vec![];
 		let mut explicit_outs = vec![];
 		for out in req_outputs {
-			let o = Out::from_json(out).unwrap();
+			let mut o = Out::from_json(out).unwrap();
+			// The leaf of a payment over Lightning, which no wallet reads
+			// from another's words.
+			if let Some(h) = out.get("htlc") {
+				assert_eq!(h["direction"], json!(arca_covenant::HtlcDirection::Send.name()));
+				o.leaf.htlc = Some(arca_covenant::HtlcTerms {
+					direction: arca_covenant::HtlcDirection::Send,
+					payment_hash: unhex32(h["payment_hash"].as_str().unwrap()).unwrap(),
+					timeout: arca_covenant::MedianTime::from_consensus(h["timeout"].as_u64().unwrap() as u32).unwrap(),
+					operator_delay: RelativeTime::from_units(h["operator_delay_units"].as_u64().unwrap() as u16).unwrap(),
+				});
+			}
 			let spk = o.leaf.policy(op, chain).script_pubkey();
 			explicit_outs.push(ExplicitOutput::new(o.asset, o.value, spk));
 			leaves.push(o.leaf);
@@ -10971,12 +10982,14 @@ pub(crate) mod tests {
 
 	/// An operator for [`margin_bound_fixture_served`]: it serves `info`,
 	/// witnesses its signer's record (empty), co-signs every transfer of
-	/// `boards` as the server does, answers `participation_status` of
+	/// `boards`, and every payment over Lightning from them, which it is then
+	/// paying, as the server does, answers `participation_status` of
 	/// participation `p` with `statuses[p]` (pending at its first attempt
 	/// when not named) and every `withdraw_participation` with the
-	/// participation void and its coins given back, answers anything else
-	/// with `{}`, and notes in `asked` the path of every request it
-	/// answered, in order.
+	/// participation void and its coins given back, refuses its `n`th
+	/// `submit_participation` with the error `statuses["submission n"]` when
+	/// named, answers anything else with `{}`, and notes in `asked` the path
+	/// of every request it answered, in order.
 	fn cosigning_operator(info: Value, boards: Vec<(arca_covenant::BoardRecord, elements::Transaction)>,
 		op_key: elements::secp256k1_zkp::Keypair, genesis: elements::BlockHash, asked: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 		statuses: BTreeMap<String, Value>) -> String
@@ -11002,10 +11015,24 @@ pub(crate) mod tests {
 				let mut body = vec![0u8; length];
 				let _ = reader.read_exact(&mut body);
 				let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
-				asked.lock().unwrap().push(path.clone());
-				let answer = if path.starts_with("/v1/cosign_transfer") {
+				let submissions = {
+					let mut asked = asked.lock().unwrap();
+					asked.push(path.clone());
+					asked.iter().filter(|p| p.starts_with("/v1/submit_participation")).count()
+				};
+				let refused = statuses.get(&format!("submission {}", submissions)).filter(|_| path.starts_with("/v1/submit_participation"));
+				let status = if refused.is_some() { "422 Unprocessable Entity" } else { "200 OK" };
+				let answer = if let Some(error) = refused {
+					json!({"error": error})
+				} else if path.starts_with("/v1/cosign_transfer") {
 					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 					json!({"transfer_id": "t-send", "outputs": cosign_mock_transfer(&req, &boards, &op_key, genesis), "signer_record": Value::Null})
+				} else if path == "/v1/lightning_send" {
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let outputs = cosign_mock_transfer(&req, &boards, &op_key, genesis);
+					let hash = super::super::lightning::parse_invoice(req["invoice"].as_str().unwrap_or("")).map(|i| hex(&i.payment_hash));
+					json!({"payment": {"payment_hash": hash.unwrap_or_default(), "htlc_leaf_id": outputs[0]["leaf_id"], "state": "paying"},
+						"cosigned": {"transfer_id": "t-pay", "outputs": outputs, "signer_record": Value::Null}})
 				} else if path.starts_with("/v1/witness") {
 					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
 					let nonce = unhex32(req["nonce"].as_str().unwrap_or("")).unwrap_or([0; 32]);
@@ -11024,8 +11051,8 @@ pub(crate) mod tests {
 				} else {
 					json!({})
 				}.to_string();
-				let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-					answer.len(), answer);
+				let _ = write!(stream, "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+					status, answer.len(), answer);
 			}
 		});
 		server

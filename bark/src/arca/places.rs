@@ -1128,6 +1128,7 @@ impl Wallet {
 	/// lineage, and refreshing its coin cancels the order), of a channel, or
 	/// held out as spent by another device of the wallet (`elsewhere`,
 	/// [`Wallet::spent_elsewhere`]), which is not the wallet's to move.
+	#[cfg(test)]
 	fn live_proceeds(places: &Places, asset: Option<AssetId>, elsewhere: &BTreeSet<String>) -> Vec<String> {
 		let asset = asset.map(|a| a.to_string());
 		places.coins.iter()
@@ -1140,6 +1141,7 @@ impl Wallet {
 	/// for a cross-chain leg whose refusal names `named`
 	/// ([`Error::SettleFirst`]): those of them [`Self::live_proceeds`]
 	/// allows. None with no limit set: nothing bars proceeds then.
+	#[cfg(test)]
 	pub(crate) fn proceeds_to_settle(&self, asset: AssetId, named: &[String]) -> Result<Vec<String>, Error> {
 		if self.own_instant_limit()?.is_none() {
 			return Ok(vec![]);
@@ -1158,6 +1160,7 @@ impl Wallet {
 	/// that needs them takes it back while it waits, as any. Answers what it
 	/// gave up (0 when none, or with no limit set) and each coin it could
 	/// not, with why: a coin that fails holds back none of the others.
+	#[cfg(test)]
 	pub(crate) fn settle_proceeds(&mut self, asset: AssetId, named: &[String]) -> Result<(u64, Vec<(String, String)>), Error> {
 		let ids = self.proceeds_to_settle(asset, named)?;
 		if ids.is_empty() {
@@ -1183,6 +1186,7 @@ impl Wallet {
 
 	/// Gives up each of `ids` alone by `give`, every one whatever another
 	/// met: those given up, and those not with why (leaf id, reason).
+	#[cfg(test)]
 	fn give_each(ids: Vec<String>, mut give: impl FnMut(&str) -> Result<(), Error>) -> (Vec<String>, Vec<(String, String)>) {
 		let (mut given, mut failed) = (vec![], vec![]);
 		for id in ids {
@@ -1303,15 +1307,16 @@ impl Wallet {
 			match self.refresh_quote(&give, max_fee_ppm) {
 				Ok(mut q) => {
 					cut(&mut q);
-					self.participate(q, None)?;
-					settling.extend(give);
+					let answer = self.participate(q, None);
+					self.sort_given(give, &answer, &mut settling, &mut left)?;
+					answer?;
 				},
 				Err(_) => for id in give {
 					match self.refresh_quote(std::slice::from_ref(&id), max_fee_ppm) {
 						Ok(mut q) => {
 							cut(&mut q);
-							self.participate(q, None)?;
-							settling.push(id);
+							let answer = self.participate(q, None);
+							self.sort_given(vec![id], &answer, &mut settling, &mut left)?;
 						},
 						Err(e) => left.push(json!({"leaf_id": id, "why": e.to_string()})),
 					}
@@ -1320,7 +1325,6 @@ impl Wallet {
 		}
 		if !settling.is_empty() {
 			rounds.push(None);
-			self.keep_settling(&settling)?;
 		}
 		let ready = settling.is_empty() && waiting.is_empty();
 		let mut v = json!({"settling": settling, "waiting": waiting, "done": done, "left": left, "ready": ready});
@@ -1331,6 +1335,36 @@ impl Wallet {
 			v["waiting_for"] = json!(w.step.name());
 		}
 		Ok(v)
+	}
+
+	/// Sorts `ids`, whose refresh [`Self::participate`] answered with
+	/// `answer`, for [`Self::settle_first_spread`]: into `settling` those
+	/// given up, kept at once from any payment or trade that would take them
+	/// back ([`Self::keep_settling`]), whatever the coins after them meet;
+	/// into `left`, with why, those the operator did not take. More than
+	/// [`super::round::MAX_GIVEN`] coins go in several participations, and it
+	/// may take some of them alone; one it could not be asked to take now
+	/// stands, its coins given up.
+	fn sort_given(&self, ids: Vec<String>, answer: &Result<Value, Error>, settling: &mut Vec<String>, left: &mut Vec<Value>)
+		-> Result<(), Error>
+	{
+		let mut given = vec![];
+		for id in ids {
+			if self.store.coin(&id)?.is_some_and(|c| c.state == "given") {
+				given.push(id);
+				continue;
+			}
+			let why = match answer {
+				Ok(v) => v["participations"].as_array().into_iter().flatten()
+					.find(|p| p["gives"].as_array().is_some_and(|g| g.iter().any(|l| l.as_str() == Some(&id))))
+					.and_then(|p| p["error"].as_str()).unwrap_or("the operator did not take it").to_string(),
+				Err(e) => e.to_string(),
+			};
+			left.push(json!({"leaf_id": id, "why": why}));
+		}
+		self.keep_settling(&given)?;
+		settling.extend(given);
+		Ok(())
 	}
 
 	/// How [`Self::settle_first_spread`] cuts a refresh of `asset`: pieces
