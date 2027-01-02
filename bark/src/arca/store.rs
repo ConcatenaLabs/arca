@@ -1467,13 +1467,15 @@ impl Store {
 		self.conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM coin", [], |r| r.get(0)).map_err(db)
 	}
 
-	/// Deletes every key of `keys` in one transaction: all of them or none.
+	/// Deletes every key of `keys` in one transaction: all of them or, should
+	/// any write fail or the program stop part way, none.
 	pub fn delete_metas(&self, keys: &[&str]) -> Result<(), Error> {
-		let tx = self.conn.unchecked_transaction().map_err(db)?;
-		for k in keys {
-			tx.execute("DELETE FROM meta WHERE key = ?1", params![k]).map_err(db)?;
-		}
-		tx.commit().map_err(db)
+		self.all_or_nothing(|s| {
+			for k in keys {
+				s.conn.execute("DELETE FROM meta WHERE key = ?1", params![k]).map_err(db)?;
+			}
+			Ok(())
+		})
 	}
 
 	pub fn coin_by_salt(&self, salt: &[u8; 32]) -> Result<Option<CoinRow>, Error> {
@@ -4337,6 +4339,18 @@ mod tests {
 			s.all_or_nothing(|s| s.set_meta("f", "1"))
 		}).unwrap();
 		assert_eq!((s.meta("d").unwrap(), s.meta("e").unwrap(), s.meta("f").unwrap()), (Some("1".into()), None, Some("1".into())));
+		assert!(s.conn.is_autocommit());
+
+		// `delete_metas` runs whole or not at all on its own and within an open transaction.
+		s.atomically(|s| {
+			assert!(s.all_or_nothing(|s| {
+				s.delete_metas(&["b", "c"])?;
+				Err::<(), _>(Error::Store("stopped".into()))
+			}).is_err());
+			assert_eq!((s.meta("b").unwrap(), s.meta("c").unwrap()), (Some("1".into()), Some("1".into())));
+			s.delete_metas(&["b", "c"])
+		}).unwrap();
+		assert_eq!((s.meta("b").unwrap(), s.meta("c").unwrap()), (None, None));
 		assert!(s.conn.is_autocommit());
 	}
 

@@ -1142,7 +1142,9 @@ impl Wallet {
 		};
 		let mnemonic = std::fs::read_to_string(datadir.join(MNEMONIC_FILE))
 			.map_err(|e| Error::Io(format!("{}: {}", datadir.join(MNEMONIC_FILE).display(), e)))?;
-		Self::assemble(datadir.to_path_buf(), store, mnemonic.trim(), node_password)
+		let w = Self::assemble(datadir.to_path_buf(), store, mnemonic.trim(), node_password)?;
+		w.clear_stray_history_ids()?;
+		Ok(w)
 	}
 
 	/// Opens another handle to this wallet's store on disk, with its own SQLite
@@ -1172,7 +1174,10 @@ impl Wallet {
 		}
 		let w = Self::assemble(PathBuf::new(), store, mnemonic.trim(), node_password)?;
 		match w.store.meta("mailbox_key")? {
-			Some(k) if k == w.keys.mailbox()?.x_only_public_key().0.to_string() => Ok(w),
+			Some(k) if k == w.keys.mailbox()?.x_only_public_key().0.to_string() => {
+				w.clear_stray_history_ids()?;
+				Ok(w)
+			},
 			Some(_) => Err(Error::Refused("this store holds the wallet of another mnemonic".into())),
 			None => Err(Error::Refused("this store names no mailbox key, so it cannot tell whether the mnemonic is its own".into())),
 		}
