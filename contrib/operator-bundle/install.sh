@@ -63,7 +63,7 @@ case $CAPTAIND_FROM in source|release) ;; *) echo "CAPTAIND_FROM is source or re
 # the same worth in every asset, whatever its price. Empty: CHANNEL_ATOMS.
 : "${CHANNEL_USD:=}"
 [ -z "$CHANNEL_USD" ] || [[ $CHANNEL_USD =~ ^[0-9]+([.][0-9]+)?$ ]] || die "CHANNEL_USD is an amount in the reference currency, such as 1000"
-: "${SEQ_RPC_PORT:=18884}" "${SEQ_P2P_PORT:=18885}" "${BTC_RPC_PORT:=48332}" "${BTC_P2P_PORT:=48333}" "${FEE_PROXY_PORT:=48342}"
+: "${SEQ_RPC_PORT:=18884}" "${SEQ_P2P_PORT:=18885}" "${BTC_RPC_PORT:=48332}" "${FEE_PROXY_PORT:=48342}"
 : "${PG_PORT:=5433}" "${ARCAD_PORT:=3535}" "${ARCAD_METRICS_PORT:=3536}" "${SEQLN_PORT:=9835}" "${CLN_PORT:=9935}"
 : "${CLN_GRPC_PORT:=9937}" "${HOLD_GRPC_PORT:=9938}" "${CAPTAIND_PORT:=3545}" "${CAPTAIND_ADMIN_PORT:=3546}" "${CAPTAIND_INTEGRATION_PORT:=3547}"
 : "${PRICE_SERVER_PORT:=18890}"
@@ -137,9 +137,10 @@ case "$SEQ_CHAIN" in
   *) SEQ_SUB=$SEQ_CHAIN; : "${SEQLN_NETWORK:=sequentia-regtest}";;
 esac
 case "$BTC_CHAIN" in
-  testnet4) BTC_SUB=testnet4; BARK_NET=testnet4;; regtest) BTC_SUB=regtest; BARK_NET=regtest;; signet) BTC_SUB=signet; BARK_NET=signet;;
+  testnet5) BTC_SUB=testnet5; BARK_NET=testnet5; : "${BTC_P2P_PORT:=18353}";;
+  testnet4|regtest|signet) BTC_SUB=$BTC_CHAIN; BARK_NET=$BTC_CHAIN; : "${BTC_P2P_PORT:=48333}";;
   main|bitcoin) die "this bundle is for test networks: BTC_CHAIN=$BTC_CHAIN is refused";;
-  *) die "BTC_CHAIN is testnet4, signet or regtest: $BTC_CHAIN";;
+  *) die "BTC_CHAIN is testnet4, testnet5, signet or regtest: $BTC_CHAIN";;
 esac
 as_user() { runuser -u "$USER_" -- "$@"; }
 SEQCLI=("$OPT/sequentia/bin/sequentia-cli" -conf="$ETC/sequentia.conf" -datadir="$LIB/sequentia")

@@ -1417,7 +1417,12 @@ token `barkd` writes in that directory, then stops it and deletes the token.
     arca bitcoin create --testnet4 --ark https://ark.example.org --esplora https://esplora.example.org/testnet4/api
 
 The network is one of `--testnet4` (the network the Sequentia testnet anchors
-to), `--mainnet`, `--signet`, `--mutinynet` and `--regtest`. The chain source
+to), `--testnet5` (BIP 95), `--mainnet`, `--signet`, `--mutinynet` and `--regtest`.
+For `--testnet5`, Arca checks the Bitcoin genesis hash before handing off to
+Bark. Use a matching ark and Testnet 5 builds of `bark` and `barkd` via
+`ARCA_BARK_EXEC` and `ARCA_BARKD_EXEC`. The bundled wallet, browser wallet
+and Bitcoin watchtower use a Bitcoin library without a Testnet 5 variant.
+The chain source
 is a Bitcoin Core node of version 29 or later, with `-txindex`, named by its
 RPC address and its cookie (or `--bitcoind-user`, the password in
 `ARCA_BITCOIND_PASSWORD`, never on the command line), or an Esplora server. An
@@ -2852,7 +2857,7 @@ the leaf claimed with the preimage once held), takes on the chain every coin who
 | `lock ready H [--need S]`, `lock paid H`, `lock unpaid H`, `lock claim H PREIMAGE`, `lock preimage H PREIMAGE`, `lock refund H`, `lock status H`, `lock list` | Whether the payee's lock is held; the payee's mark that it pays for the preimage, so the lock goes home from its home date, and its clearing once that payment failed for good; its claim; a preimage learnt elsewhere, kept and claimed with; the payer's refund from the timeout; the operator's word on the hash; every lock |
 | `btc-swap list`, `btc-swap cancel SWAP` | Every swap with its state and log, and the legs a restore found; cancels a swap the wallet has locked nothing of |
 | `refusals` | Every refusal the wallet made, with its reason |
-| `bitcoin create (--testnet4 \| --mainnet \| --signet \| --mutinynet \| --regtest) --ark URL (--bitcoind URL (--bitcoind-cookie F \| --bitcoind-user U) \| --esplora URL) [--birthday-height H]` | Makes the wallet's Bitcoin ark wallet from its own mnemonic, through Bark's daemon (see The Bitcoin side): the network, the ark, the chain source (no password), the height it scans from and what the ark's server says of itself |
+| `bitcoin create (--testnet4 \| --testnet5 \| --mainnet \| --signet \| --mutinynet \| --regtest) --ark URL (--bitcoind URL (--bitcoind-cookie F \| --bitcoind-user U) \| --esplora URL) [--birthday-height H]` | Makes the wallet's Bitcoin ark wallet from its own mnemonic, through Bark's daemon (see The Bitcoin side): the network, the ark, the chain source (no password), the height it scans from and what the ark's server says of itself |
 | `bitcoin [--] ARGS…` | Runs Bark's `bark` with `--datadir <datadir>/bitcoin` and the arguments given: the wallet's Bitcoin side. Put `--` before an argument `arca` would read itself, such as `--help` |
 
 A coin's states: `pending` (what it rests on is not final), `live`, `offered`

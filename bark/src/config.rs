@@ -11,6 +11,26 @@ use crate::chain::ChainSourceSpec;
 use crate::secret::Secret;
 
 
+/// Bitcoin parent parameters for an external node and ark. These are
+/// independent of the networks the local wallet can store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BitcoinParent {
+	pub name: &'static str,
+	pub magic: u32,
+	pub p2p_port: u16,
+	pub pow_limit_bits: u32,
+	pub genesis: &'static str,
+}
+
+/// BIP 95. The parent node handles proof of work and difficulty adjustment.
+pub const TESTNET5: BitcoinParent = BitcoinParent {
+	name: "testnet5",
+	magic: 0x46495645,
+	p2p_port: 18353,
+	pow_limit_bits: 0x1a0fffff,
+	genesis: "00000000000008c1637e7d3252dc1c333d4546fd6fff6a474b200d674a91d497",
+};
+
 /// Networks bark can be used on
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BarkNetwork {

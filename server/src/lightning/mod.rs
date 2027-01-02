@@ -49,7 +49,16 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SEQUENTIA_NETWORKS: &[&str] = &["sequentia", "sequentia-testnet", "sequentia-regtest"];
 
 /// The networks the Bitcoin node may run on.
-pub const BITCOIN_NETWORKS: &[&str] = &["bitcoin", "testnet4", "testnet", "signet", "regtest"];
+pub const BITCOIN_NETWORKS: &[&str] = &["bitcoin", "testnet4", "testnet5", "testnet", "signet", "regtest"];
+
+#[test]
+fn testnet5_is_only_a_bitcoin_network() {
+	for name in ["testnet4", "testnet5"] {
+		assert!(BITCOIN_NETWORKS.contains(&name));
+		assert!(!SEQUENTIA_NETWORKS.contains(&name));
+	}
+	assert!(!BITCOIN_NETWORKS.contains(&"testnet6"));
+}
 
 /// How much of a node's channels one payment may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

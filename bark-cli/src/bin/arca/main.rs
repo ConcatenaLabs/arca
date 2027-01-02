@@ -1349,6 +1349,9 @@ struct BitcoinCreate {
 	/// Bitcoin's testnet4, the network the Sequentia testnet anchors to.
 	#[arg(long, group = "network")]
 	testnet4: bool,
+	/// BIP 95 parent. Requires a Testnet 5 capable Bitcoin ark and Bark daemon.
+	#[arg(long, group = "network")]
+	testnet5: bool,
 	#[arg(long, group = "network")]
 	mainnet: bool,
 	#[arg(long, group = "network")]
@@ -1380,13 +1383,23 @@ struct BitcoinCreate {
 	birthday_height: Option<u32>,
 }
 
+#[test]
+fn testnet5_is_an_explicit_bitcoin_choice() {
+	let args = ["create", "--ark", "https://ark.example", "--esplora", "https://blocks.example"];
+	let parse = |flags: &[&str]| BitcoinCreate::try_parse_from(args.iter().chain(flags).copied());
+	assert!(parse(&["--testnet5"]).unwrap().testnet5);
+	assert!(!parse(&["--testnet4"]).unwrap().testnet5);
+	assert!(parse(&["--testnet4", "--testnet5"]).is_err());
+	assert!(parse(&["--testnet6"]).is_err());
+}
+
 fn bitcoin(datadir: &Path, args: &[String]) -> Result<Value, bark::arca::Error> {
 	if args.first().map(|a| a.as_str()) == Some("create") {
 		let c = BitcoinCreate::try_parse_from(std::iter::once("arca bitcoin create".to_string()).chain(args[1..].iter().cloned()))
 			.map_err(|e| bark::arca::Error::Parse(e.to_string()))?;
-		let network = [("testnet4", c.testnet4), ("mainnet", c.mainnet), ("signet", c.signet), ("mutinynet", c.mutinynet),
-			("regtest", c.regtest)].into_iter().find(|(_, on)| *on).map(|(n, _)| n.to_string())
-			.ok_or_else(|| bark::arca::Error::Parse("name the Bitcoin network: --testnet4, --mainnet, --signet, --mutinynet or \
+		let network = [(bark::chain::TESTNET5.name, c.testnet5), ("testnet4", c.testnet4), ("mainnet", c.mainnet),
+			("signet", c.signet), ("mutinynet", c.mutinynet), ("regtest", c.regtest)].into_iter().find(|(_, on)| *on).map(|(n, _)| n.to_string())
+			.ok_or_else(|| bark::arca::Error::Parse("name the Bitcoin network: --testnet4, --testnet5, --mainnet, --signet, --mutinynet or \
 				--regtest".into()))?;
 		return bitcoin::create(datadir, bitcoin::CreateOpts {
 			network, ark: c.ark, bitcoind: c.bitcoind, bitcoind_cookie: c.bitcoind_cookie, bitcoind_user: c.bitcoind_user,
