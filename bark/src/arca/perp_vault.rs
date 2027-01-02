@@ -9,9 +9,10 @@
 //! builds and checks the two vault spends.
 
 use arca_covenant::perp_vault::{PledgeChange, PledgeReceipt};
-use arca_covenant::script::{ExplicitOutput, sha256};
+use arca_covenant::record::MAX_VALUE;
+use arca_covenant::script::{ExplicitOutput, asset_bytes, sha256};
 use arca_covenant::sign::verify_digest;
-use arca_covenant::{PerpVaultEpoch, PerpVaultError, PerpVaultSpend, Splice, UnrollTx};
+use arca_covenant::{PerpVaultEpoch, PerpVaultError, PerpVaultSpend, Splice, UnrollTx, connector_asset};
 use elements::hashes::Hash;
 use elements::secp256k1_zkp::{XOnlyPublicKey, schnorr::Signature};
 use elements::{AssetId, BlockHash, OutPoint, Transaction, Txid};
@@ -29,7 +30,7 @@ fn covenant(e: PerpVaultError) -> Error {
 }
 
 /// The exact section 4.2 portfolio bytes and both signatures. Portfolio
-/// valuation and position checks belong to the portfolio verifier.
+/// valuation and market-specific checks belong to the portfolio verifier.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClosingState {
@@ -41,7 +42,9 @@ pub struct ClosingState {
 struct Balances<'a> {
 	seq: u64,
 	fees: u64,
+	aux_balances: &'a [u8],
 	pledge: &'a [u8],
+	registration: Option<OutPoint>,
 }
 
 impl ClosingState {
@@ -53,45 +56,78 @@ impl ClosingState {
 		)
 	}
 
-	// Read only the fields needed for recovery and continuity. Check the
-	// variable-length framing before accepting a signed tuple.
+	// Check the tuple bounds from perp_state.simf before accepting a signed state.
 	fn balances(&self, epoch: &PerpVaultEpoch) -> Result<Balances<'_>, Error> {
+		const PRICE: std::ops::RangeInclusive<u64> = 1..=10_000_000_000_000_000;
 		let invalid = || refused("invalid closing state");
 		let bytes = &self.state;
 		let aux = *bytes.get(64).ok_or_else(invalid)? as usize;
 		let time = u32::from_le_bytes(bytes[8..12].try_into().expect("fixed state header"));
 		let height = u32::from_le_bytes(bytes[12..16].try_into().expect("fixed state header"));
-		if aux > 2 || time < 500_000_000 || height >= 500_000_000 {
+		let realized = i128::from_le_bytes(bytes[48..64].try_into().expect("fixed state header"));
+		if aux > 2 || time < 500_000_000 || height >= 500_000_000 || realized.unsigned_abs() > 10u128.pow(18) {
 			return Err(invalid());
 		}
-		let word = |start| u64::from_le_bytes(bytes[start..start + 8].try_into().expect("fixed state header"));
+		let amount = |b: &[u8]| u64::from_le_bytes(b.try_into().expect("fixed amount width"));
+		let word = |start| amount(&bytes[start..start + 8]);
 		let fees = word(32);
 		let bond = word(40);
 		let total = [word(16), word(24), fees, bond].into_iter().try_fold(0u64, u64::checked_add);
 		if total != Some(epoch.settle_total) || fees < epoch.committed_fee_floor {
 			return Err(invalid());
 		}
+		let (prices, tail) = bytes[65..].split_at_checked(8 * aux).ok_or_else(invalid)?;
+		let (aux_balances, tail) = tail.split_at_checked(8 * aux).ok_or_else(invalid)?;
+		let held = aux_balances.chunks_exact(8).map(amount).try_fold(epoch.settle_total, u64::checked_add);
+		if held.is_none_or(|v| v > MAX_VALUE) || prices.chunks_exact(8).map(amount).any(|p| !PRICE.contains(&p)) {
+			return Err(invalid());
+		}
 		// PledgeStatic has 258 fixed bytes including its script length.
-		let tail = bytes.get(65 + 16 * aux..).ok_or_else(invalid)?;
 		let script_len = *tail.get(177).ok_or_else(invalid)? as usize;
 		let (pledge, positions) = tail.split_at_checked(258 + script_len).ok_or_else(invalid)?;
 		let (&count, entries) = positions.split_first().ok_or_else(invalid)?;
 		if script_len > 34 || count > 16 || entries.len() != 34 * usize::from(count) {
 			return Err(invalid());
 		}
-		match epoch.pledge_token_asset {
-			None if bond == 0 && pledge.iter().all(|b| *b == 0) => {}
+		let registration = match epoch.pledge_token_asset {
+			None if bond == 0 && pledge.iter().all(|b| *b == 0) => None,
 			Some(asset) if pledge[0] == 1 && pledge[1..33] == asset => {
-				// The minimum release bond immediately precedes the 32-byte vault key.
-				let end = pledge.len() - 32;
-				let minimum = u64::from_le_bytes(pledge[end - 8..end].try_into().expect("fixed bond width"));
-				if minimum == 0 || bond < minimum {
+				let reg: OutPoint = elements::encode::deserialize(&pledge[33..69]).map_err(|_| invalid())?;
+				let sats = amount(&pledge[69..77]);
+				// Heights and minimum release bond follow the script and release hash.
+				let heights = &pledge[210 + script_len..];
+				let fund = u32::from_le_bytes(heights[..4].try_into().expect("fixed height width"));
+				let longstop = u32::from_le_bytes(heights[4..8].try_into().expect("fixed height width"));
+				let minimum = amount(&heights[8..16]);
+				if asset_bytes(connector_asset(reg.txid, reg.vout)) != asset
+					|| !(50_000..=2_100_000_000_000_000).contains(&sats)
+					|| longstop >= 500_000_000
+					|| !matches!(longstop.checked_sub(fund), Some(4_320..=4_608))
+					|| minimum == 0
+					|| bond < minimum
+				{
 					return Err(invalid());
 				}
+				Some(reg)
 			}
 			_ => return Err(invalid()),
+		};
+		let mut least_market = 0;
+		for position in entries.chunks_exact(34) {
+			let market = u16::from_le_bytes(position[..2].try_into().expect("fixed market width"));
+			let q = i64::from_le_bytes(position[2..10].try_into().expect("fixed quantity width"));
+			let price = amount(&position[10..18]);
+			let funding = i128::from_le_bytes(position[18..].try_into().expect("fixed funding width"));
+			if !(least_market..=255).contains(&market)
+				|| !(1..=10_000_000_000_000_000).contains(&q.unsigned_abs())
+				|| !PRICE.contains(&price)
+				|| funding.unsigned_abs() > (10u128.pow(20) << 32)
+			{
+				return Err(invalid());
+			}
+			least_market = market + 1;
 		}
-		Ok(Balances { seq: word(0), fees, pledge })
+		Ok(Balances { seq: word(0), fees, aux_balances, pledge, registration })
 	}
 
 	fn verify(&self, genesis: BlockHash, epoch: &PerpVaultEpoch) -> Result<Balances<'_>, Error> {
@@ -226,9 +262,17 @@ impl Pending {
 
 	fn verify(&self, genesis: BlockHash, current: &EpochRecord, closing: Balances<'_>) -> Result<(), Error> {
 		let next = self.next.verify(genesis)?;
+		if next.seq == u64::MAX {
+			return Err(refused("successor sequence exhausted"));
+		}
 		let pledge = match &self.pledge {
 			Change::None => PledgeChange::None,
-			Change::Register(r, p, coin) => PledgeChange::Register { receipt: *r, proof: (*p, coin.0.clone()) },
+			Change::Register(r, p, coin) => {
+				if next.registration != Some(current.funding()) {
+					return Err(refused("wrong pledge registration outpoint"));
+				}
+				PledgeChange::Register { receipt: *r, proof: (*p, coin.0.clone()) }
+			}
 			Change::Rebind(r, p) => {
 				if next.pledge != closing.pledge {
 					return Err(refused("rebind changed the pledge"));
@@ -372,7 +416,11 @@ impl Wallet {
 			let current = &mut vault.current;
 			let old = current.closing.balances(&current.epoch)?;
 			let new = state.balances(&current.epoch)?;
-			if new.seq <= old.seq || new.fees < old.fees || new.pledge != old.pledge {
+			if new.seq <= old.seq
+				|| new.fees < old.fees
+				|| new.pledge != old.pledge
+				|| new.aux_balances != old.aux_balances
+			{
 				return Err(refused("stale or inconsistent closing state"));
 			}
 			current.closing = state;
@@ -418,6 +466,7 @@ impl Wallet {
 	/// Promote only the exact persisted splice once it passes wallet finality.
 	/// Returns false while the transaction is absent or not yet final.
 	pub fn confirm_perp_splice(&self, id: &[u8; 32], txid: Txid) -> Result<bool, Error> {
+		self.chain.new_command();
 		self.confirm_perp_splice_with(id, txid, |txid| self.chain.finality(txid))
 	}
 
@@ -495,12 +544,17 @@ mod tests {
 		if let Some(asset) = e.pledge_token_asset {
 			pledge[0] = 1;
 			pledge[1..33].copy_from_slice(&asset);
+			pledge[33..65].copy_from_slice(funding(&epoch()).txid().as_byte_array());
 			pledge[69..77].copy_from_slice(&50_000u64.to_le_bytes());
 			pledge[214..218].copy_from_slice(&4_320u32.to_le_bytes());
 			pledge[218..226].copy_from_slice(&bond.to_le_bytes());
 		}
 		state.extend(pledge);
 		state.push(0);
+		sign_state(e, state)
+	}
+
+	fn sign_state(e: &PerpVaultEpoch, state: Vec<u8>) -> ClosingState {
 		let hash = ClosingState::digest(&state, BlockHash::all_zeros(), e);
 		ClosingState {
 			state,
@@ -676,9 +730,143 @@ mod tests {
 	}
 
 	#[test]
+	fn auxiliary_prices_can_change_but_balances_and_count_cannot() {
+		let wallet = wallet_for_tests("http://127.0.0.1:1/");
+		let e = epoch();
+		let tx = funding(&e);
+		let with_aux = |seq, price: u64, balance: u64| {
+			let mut bytes = state(&e, seq, 20).state;
+			bytes[64] = 2;
+			bytes.splice(65..65, [1, price, 3, balance].into_iter().flat_map(u64::to_le_bytes));
+			sign_state(&e, bytes)
+		};
+		let mut initial = record(e, tx.txid());
+		initial.closing = with_aux(0, 2, 4);
+		wallet.open_perp_vault(&tx, initial).unwrap();
+		let latest = with_aux(1, 10_000_000_000_000_000, 4);
+		wallet.update_perp_state(&ID, latest.clone()).unwrap();
+		for bad in [with_aux(2, 2, 5), state(&e, 2, 20), with_aux(2, 0, 4), with_aux(2, 10_000_000_000_000_001, 4)] {
+			assert!(wallet.update_perp_state(&ID, bad).is_err());
+		}
+		assert_eq!(wallet.perp_vault(&ID).unwrap().closing, latest);
+		let limit = MAX_VALUE - e.settle_total - 3;
+		assert!(with_aux(2, 1, limit).balances(&e).is_ok());
+		for excess in [limit + 1, u64::MAX] {
+			assert!(with_aux(2, 1, excess).balances(&e).is_err());
+		}
+	}
+
+	#[test]
+	fn closing_state_bounds_realized_pnl_and_ordered_positions() {
+		let e = epoch();
+		let mut closing = state(&e, 0, 20);
+		let pnl = 10i128.pow(18);
+		let funding = 10i128.pow(20) << 32;
+		let size = 10i64.pow(16);
+		closing.state[48..64].copy_from_slice(&(-pnl).to_le_bytes());
+		*closing.state.last_mut().unwrap() = 2;
+		for (market, q, price, index) in [(0u16, -size, 1u64, -funding), (255, size, size as u64, funding)] {
+			closing.state.extend(market.to_le_bytes());
+			closing.state.extend(q.to_le_bytes());
+			closing.state.extend(price.to_le_bytes());
+			closing.state.extend(index.to_le_bytes());
+		}
+		assert!(closing.balances(&e).is_ok());
+		let second = closing.state.len() - 34;
+		let reject = |offset: usize, value: &[u8]| {
+			let mut bad = closing.clone();
+			bad.state[offset..offset + value.len()].copy_from_slice(value);
+			assert!(bad.balances(&e).is_err());
+		};
+		reject(48, &(pnl + 1).to_le_bytes());
+		reject(second, &0u16.to_le_bytes());
+		reject(second, &256u16.to_le_bytes());
+		reject(second + 2, &0i64.to_le_bytes());
+		reject(second + 2, &(-size - 1).to_le_bytes());
+		reject(second + 10, &0u64.to_le_bytes());
+		reject(second + 10, &(size as u64 + 1).to_le_bytes());
+		reject(second + 18, &(-funding - 1).to_le_bytes());
+	}
+
+	#[test]
+	fn pledge_bounds_follow_the_variable_length_script() {
+		let token = connector_asset(funding(&epoch()).txid(), 0);
+		let e = PerpVaultEpoch { pledge_token_asset: Some(asset_bytes(token)), ..epoch() };
+		let mut closing = state(&e, 0, 20);
+		closing.state[65 + 177] = 34;
+		closing.state.splice(65 + 178..65 + 178, [1; 34]);
+		let mut valid = |sats: u64, fund: u32, longstop: u32| {
+			let pledge = &mut closing.state[65..];
+			pledge[69..77].copy_from_slice(&sats.to_le_bytes());
+			pledge[244..248].copy_from_slice(&fund.to_le_bytes());
+			pledge[248..252].copy_from_slice(&longstop.to_le_bytes());
+			closing.balances(&e).is_ok()
+		};
+		assert!(valid(2_100_000_000_000_000, 1, 4_609));
+		assert!(!valid(2_100_000_000_000_001, 1, 4_609));
+		assert!(!valid(49_999, 1, 4_609));
+		assert!(!valid(50_000, 1, 4_320));
+		assert!(!valid(50_000, 1, 4_610));
+		assert!(!valid(50_000, 499_995_680, 500_000_000));
+		assert!(!valid(50_000, 2, 1));
+	}
+
+	#[test]
+	fn splice_flushes_fees_and_requires_an_updatable_successor() {
+		let wallet = open();
+		wallet.update_perp_state(&ID, state(&epoch(), 1, 1_441)).unwrap();
+		let mut p = plan();
+		p.pending_staker_fees = 1_441;
+		p.next.settle_total -= 1_441;
+		assert!(wallet.perp_splice(&p).is_err());
+		p.next.committed_fee_floor = 0;
+		let (prepared, signed, next) = proposal(&wallet, &p);
+		for closing in [state(&p.next, 0, 1), state(&p.next, u64::MAX, 0)] {
+			let bad = EpochRecord { closing, ..next.clone() };
+			assert!(wallet.propose_perp_splice(prepared.clone(), &signed, bad, |_, _| false).is_err());
+		}
+		wallet.propose_perp_splice(prepared, &signed, next.clone(), |_, _| false).unwrap();
+		assert_eq!(wallet.pending_perp_vault(&ID).unwrap(), Some(next));
+	}
+
+	#[test]
+	fn register_binds_the_funding_outpoint_and_release_clears_the_pledge() {
+		let wallet = open();
+		let current = wallet.perp_vault(&ID).unwrap();
+		let receipt = PledgeReceipt { static_hash: [18; 32], credit_expired: false, seize_expired: false };
+		let point = OutPoint::new(Txid::from_byte_array([17; 32]), 2);
+		let mut p = plan();
+		let coin = ExplicitOutput::new(p.fee_asset, 1, current.epoch.taproot().script_pubkey());
+		p.pledge = PledgeChange::Register { receipt, proof: (point, coin.clone()) };
+		p.withdrawals.push(coin);
+		p.next.pledge_token_asset = Some(asset_bytes(connector_asset(current.funding_txid, 0)));
+		let (prepared, mut signed, next) = proposal(&wallet, &p);
+		signed.tx.input[2].witness.script_witness = vec![vec![1]];
+		let mut bad = next.clone();
+		bad.closing.state[65 + 65] = 1; // Registration vout must be zero.
+		bad.closing = sign_state(&p.next, bad.closing.state);
+		assert!(wallet.propose_perp_splice(prepared.clone(), &signed, bad, |_, i| i == 2).is_err());
+		wallet.propose_perp_splice(prepared, &signed, next.clone(), |_, i| i == 2).unwrap();
+		let confirmed = |_: &Txid| Ok(Finality::Final { height: 100, depth: 6 });
+		assert!(wallet.confirm_perp_splice_with(&ID, next.funding_txid, confirmed).unwrap());
+		assert_eq!(wallet.perp_vault(&ID).unwrap(), next);
+
+		let mut release = plan();
+		release.next.funding_epoch = 2;
+		release.next.settle_total = next.epoch.settle_total - release.fee;
+		release.pledge = PledgeChange::Release { receipt, outpoint: OutPoint::new(next.funding_txid, 2) };
+		let (prepared, mut signed, released) = proposal(&wallet, &release);
+		signed.tx.input[2].witness.script_witness = vec![vec![1]];
+		wallet.propose_perp_splice(prepared, &signed, released.clone(), |_, i| i == 2).unwrap();
+		assert!(wallet.confirm_perp_splice_with(&ID, released.funding_txid, confirmed).unwrap());
+		assert_eq!(wallet.perp_vault(&ID).unwrap(), released);
+	}
+
+	#[test]
 	fn rebind_requires_the_verified_receipt_and_keeps_the_pledged_exit() {
 		let wallet = wallet_for_tests("http://127.0.0.1:1/");
-		let e = PerpVaultEpoch { pledge_token_asset: Some([19; 32]), ..epoch() };
+		let token = connector_asset(funding(&epoch()).txid(), 0);
+		let e = PerpVaultEpoch { pledge_token_asset: Some(asset_bytes(token)), ..epoch() };
 		let tx = funding(&e);
 		let old = record(e, tx.txid());
 		wallet.open_perp_vault(&tx, old.clone()).unwrap();
