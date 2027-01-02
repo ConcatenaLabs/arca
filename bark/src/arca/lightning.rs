@@ -368,12 +368,14 @@ impl Wallet {
 	/// [`Self::lightning_pay_shown`] for a spend of `spend`: the leg of a
 	/// cross-chain swap paid to another party takes no trade proceeds while
 	/// the wallet sets an instant limit ([`super::places`]); a payment
-	/// ([`super::places::Spend::Pay`]) takes them as any coin. When proceeds
-	/// would have paid the leg, the refusal names them
-	/// ([`Error::SettleFirst`]) and they go into the next round at once
-	/// ([`Self::settle_proceeds`]: never a resting order's coin, nor one held
-	/// out as spent elsewhere): the leg goes ahead once that round has made
-	/// them the wallet's own.
+	/// ([`super::places::Spend::Pay`]) takes them as any coin. When coins
+	/// that need a round first would have paid the leg (trade proceeds,
+	/// coins at the operator's depth limit, coins too near their exit date
+	/// for the lock), the refusal names them ([`Error::SettleFirst`]), and
+	/// those still the wallet's to give up go into the next round at once
+	/// ([`Self::settle_for_leg`]): the leg, asked again, goes ahead once
+	/// that round has made them coins it can spend. A payment gives up
+	/// nothing by itself: its refusal is the caller's to act on.
 	pub(crate) fn lightning_pay_spend(&mut self, invoice: &str, from: Option<AssetId>, max_fee_ppm: Option<u64>, timeout: Option<u32>,
 		shown: Option<&Value>, spend: super::places::Spend) -> Result<Value, Error>
 	{
@@ -407,25 +409,16 @@ impl Wallet {
 				.map_err(|e| invoice_short(info, asset, max_fee_ppm.unwrap_or(super::DEFAULT_MAX_FEE_PPM), e))?;
 			Self::pay_as_shown(&Self::pay_quote_of(&p, &inputs, margin, change), shown)?;
 		}
-		// Proceeds a cross-chain leg may not spend are named by the
+		// The coins a cross-chain leg waits for a round of are named by the
 		// selection ([`Error::SettleFirst`]); the leg's swap goes on asking
 		// until it lapses, so those named go into the next round now, and it
-		// goes ahead once that round has made them the wallet's own. The
+		// goes ahead once that round has made them coins it can spend. The
 		// refusal is the answer whatever that refresh meets: what it waits
 		// for is the round, and a refresh that could not be made is noted.
 		let (inputs, margin, change) = match self.choose_coins_alone_first(info, asset, value + fee, &htlc_out, min, spend, outlive) {
 			Err(e @ Error::SettleFirst { .. }) if spend == super::places::Spend::CrossChain => {
-				let named = match &e {
-					Error::SettleFirst { coins, .. } => coins.clone(),
-					_ => vec![],
-				};
-				let what = format!("putting the trade proceeds of asset {} a cross-chain leg waits for through the next round", asset);
-				// Logging never replaces the refusal.
-				match self.settle_proceeds(asset, &named) {
-					Err(why) => { let _ = self.store.refused(&what, &why.to_string()); },
-					Ok((_, failed)) => for (coin, why) in failed {
-						let _ = self.store.refused(&format!("{} (coin {})", what, coin), &why);
-					},
+				if let Error::SettleFirst { coins, .. } = &e {
+					self.settle_for_leg(asset, coins);
 				}
 				return Err(e);
 			},
@@ -463,6 +456,62 @@ impl Wallet {
 			"change": if change > 0 { json!(change.to_string()) } else { Value::Null },
 			"transfer": answer,
 		}))
+	}
+
+	/// The coins of `named`, which the refusal of a cross-chain leg of
+	/// `asset` names ([`Error::SettleFirst`]), that the wallet gives up by
+	/// itself for the leg, each once: live coins of `asset`, whatever they
+	/// need the round for. Left out, whatever names them:
+	/// - a resting order's coin, whose refresh cancels the order;
+	/// - a coin held out as spent by another device of the wallet
+	///   ([`Self::spent_elsewhere`]), and a coin of a plan
+	///   ([`Self::planned_coins`]), neither the wallet's to move;
+	/// - a channel coin, which a refresh would close;
+	/// - a board the operator holds lost, which settles in no round;
+	/// - a coin not live (not final yet, or given up already), which waits
+	///   for its round as it is.
+	fn leg_coins_to_settle(&self, asset: AssetId, named: &[String]) -> Result<Vec<String>, Error> {
+		let asset = asset.to_string();
+		let elsewhere = self.spent_elsewhere()?;
+		let planned = self.planned_coins()?;
+		let mut eligible: Vec<String> = vec![];
+		for id in named {
+			if eligible.contains(id) {
+				continue;
+			}
+			let Some(c) = self.store.coin(id)? else { continue };
+			let lost_board = c.kind == "board" && c.note.contains(super::wallet::BOARD_LOST);
+			if c.asset == asset && c.state == "live" && !lost_board && !super::resting::is_order_coin(&c)
+				&& !elsewhere.contains(&c.leaf_id) && !planned.contains(&c.leaf_id) && self.channel_worth(&c)?.is_none()
+			{
+				eligible.push(c.leaf_id);
+			}
+		}
+		Ok(eligible)
+	}
+
+	/// Puts through the operator's next round the coins of `named` that
+	/// [`Self::leg_coins_to_settle`] allows, for a cross-chain leg of `asset`
+	/// that waits for them, within the wallet's own fee bound
+	/// ([`Self::settle_first`]: no payment or trade takes them back while
+	/// they wait). Asked again while they wait, it gives up nothing twice.
+	/// It answers nothing, as the leg's refusal stands whatever it meets: a
+	/// settle that fails, and each coin left out of the round, is noted in
+	/// the wallet's refusals, and a note that cannot be kept is dropped.
+	fn settle_for_leg(&mut self, asset: AssetId, named: &[String]) {
+		let what = format!("putting the coins of asset {} a cross-chain leg waits for through the next round", asset);
+		let settled = match self.leg_coins_to_settle(asset, named) {
+			Ok(eligible) if eligible.is_empty() => return,
+			Ok(eligible) => self.settle_first(&eligible, None, None),
+			Err(e) => Err(e),
+		};
+		match settled {
+			Err(why) => { let _ = self.store.refused(&what, &why.to_string()); },
+			Ok(v) => for left in v["left"].as_array().into_iter().flatten() {
+				let _ = self.store.refused(&format!("{} (coin {})", what, left["leaf_id"].as_str().unwrap_or("?")),
+					left["why"].as_str().unwrap_or("left out of the round"));
+			},
+		}
 	}
 
 	/// Verifies before signing or quoting an outgoing Lightning payment that,
@@ -2118,6 +2167,178 @@ mod test {
 		}
 		assert!(asked.lock().unwrap().iter().all(|p| !p.starts_with("/v1/withdraw_participation")
 			&& !p.starts_with("/v1/lightning_send") && !p.starts_with("/v1/cosign_transfer")));
+		drop(w);
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// The `info` of an operator that serves the fixtures' asset over
+	/// Lightning with a send timeout of three days, taking `extra`.
+	fn leg_info(asset: AssetId, extra: Value) -> Value {
+		let mut info = json!({
+			"assets": [{"asset": asset.to_string(), "min_leaf": "1000", "fees": {"lightning_ppm": 0}, "lightning": {"state": "up"}}],
+			"lightning": {"send": {"operator_delay_units": 1, "owner_delay_units": 2, "timeout_seconds": 3 * 86_400}}
+		});
+		info.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+		info
+	}
+
+	/// The coins given up in each participation the wallet made.
+	fn given_up(w: &Wallet) -> Vec<Vec<String>> {
+		w.store.participations().unwrap().iter().map(|p| serde_json::from_str(&p.2).unwrap()).collect()
+	}
+
+	/// What the wallet noted of the coins it puts through a round for a leg.
+	fn leg_notes(w: &Wallet) -> Vec<(String, String)> {
+		w.store.refusals().unwrap().into_iter().map(|(_, what, why)| (what, why))
+			.filter(|(what, _)| what.contains("a cross-chain leg waits for")).collect()
+	}
+
+	/// arca #922: a cross-chain leg that waits for a round of coins that are
+	/// no trade proceeds (no instant limit is set here, so nothing is), one
+	/// at the operator's depth limit or one too near its exit date for the
+	/// lock, puts the coin through the next round itself. The coins its
+	/// refusal names beside it, one held out as spent by another device and
+	/// one not final yet, go into no round of this wallet's. The refusal is
+	/// the leg's answer, and the leg asked again submits nothing twice. A
+	/// payment refused the same way gives up nothing by itself.
+	#[test]
+	fn a_cross_chain_leg_puts_through_a_round_the_live_coins_it_waits_for() {
+		use super::super::pay::tests::send_fixture_of;
+		use super::super::places::Spend;
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let wall = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs();
+		let invoice = super::super::restore::tests::test_bolt11_at(asset, 600_000, &[42; 32], wall);
+		// The fixtures' chain stands at median time 1,800,000,000. The lock
+		// takes its timeout of three days, the exit delay and a day.
+		let near = 1_800_000_000 + 5 * 86_400 + 3_600;
+		for (tag, expiry, extra, why) in [
+			("depth", 1_900_000_000, json!({"depth_limit": 0}), "at the operator's depth limit"),
+			("expiry", near, json!({}), "too near their exit date"),
+		] {
+			let (mut w, _, _, asked, ids, dir) = send_fixture_of(&format!("leg-settles-{}", tag),
+				&[(200_000, expiry), (300_000, expiry), (250_000, expiry)], leg_info(asset, extra), Default::default());
+			let (waits, elsewhere, pending) = (&ids[0], &ids[1], &ids[2]);
+			w.store.set_meta("spent_elsewhere", &json!({ elsewhere.clone(): 1_800_003_600u32 }).to_string()).unwrap();
+			w.store.set_coin_state(pending, "pending", "not final yet").unwrap();
+			let submitted = || asked.lock().unwrap().iter().filter(|p| p.starts_with("/v1/submit_participation")).count();
+			let state = |w: &Wallet, l: &str| w.store.coin(l).unwrap().unwrap().state;
+
+			let e = w.lightning_pay_spend(&invoice, Some(asset), None, None, None, Spend::Pay).unwrap_err();
+			assert!(matches!(e, Error::SettleFirst { .. }), "{}: {:?}", tag, e);
+			assert_eq!((submitted(), given_up(&w).len()), (0, 0), "{}: a payment gives up nothing by itself", tag);
+
+			for pass in 0..2 {
+				let e = w.lightning_pay_spend(&invoice, Some(asset), None, None, None, Spend::CrossChain).unwrap_err();
+				let Error::SettleFirst { coins, message, .. } = e else { panic!("{}: {:?}", tag, e) };
+				for l in &ids {
+					assert!(coins.contains(l), "{}: the refusal names {}: {:?}", tag, l, coins);
+				}
+				if pass == 0 {
+					assert!(message.contains(why), "{}: {}", tag, message);
+				}
+				assert_eq!(submitted(), 1, "{}: one participation, submitted once", tag);
+				assert_eq!(given_up(&w), vec![vec![waits.clone()]], "{}: the coin it waits for, and no other", tag);
+				assert_eq!(state(&w, waits), "given", "{}", tag);
+				assert_eq!(state(&w, elsewhere), "live", "{}", tag);
+				assert_eq!(state(&w, pending), "pending", "{}", tag);
+				assert!(w.settle_asked().unwrap().contains(waits), "{}: no payment takes it back", tag);
+			}
+			assert_eq!(leg_notes(&w), vec![], "{}", tag);
+			drop(w);
+			let _ = std::fs::remove_dir_all(dir);
+		}
+	}
+
+	/// arca #922: of the coins a leg's refusal names, whatever it names, only
+	/// a live plain coin of the leg's asset goes into a round, and once. A
+	/// resting order's coin never does, as its refresh cancels the order; nor
+	/// a coin held out as spent by another device, one of a plan, one given
+	/// up already, one not final yet, one of another asset, a board the
+	/// operator holds lost, or a coin the wallet does not hold.
+	#[test]
+	fn a_cross_chain_leg_puts_no_order_or_held_coin_through_a_round() {
+		use arca_covenant::order::{OrderLeafTerms, OrderTerms, SeqdexOrder, SeqdexVersion};
+		use arca_covenant::tree::{LeafSpec, ReserveRule, Tree, TreeParams};
+		use arca_covenant::{ClockSchedule, CoinRecord, Template};
+		use super::super::pay::tests::send_fixture_of;
+		use super::super::store::CoinRow;
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let other = AssetId::from_slice(&[10; 32]).unwrap();
+		let (mut w, _, _, asked, ids, dir) = send_fixture_of("leg-settles-named", &[(200_000, 1_900_000_000); 7],
+			leg_info(asset, json!({})), Default::default());
+		let [good, elsewhere, planned, given, pending, lost, foreign] = <[String; 7]>::try_from(ids).unwrap();
+		w.store.set_meta("spent_elsewhere", &json!({ elsewhere.clone(): 1_800_003_600u32 }).to_string()).unwrap();
+		w.store.put_plan("plan", &planned, &json!({"steps": []}).to_string(), "open").unwrap();
+		w.store.set_coin_state(&given, "given", "participation of a refresh").unwrap();
+		w.store.set_coin_state(&pending, "pending", "not final yet").unwrap();
+		w.store.set_coin_state(&lost, "live", &format!("{}{}", super::super::wallet::BOARD_LOST, lost)).unwrap();
+		w.store.conn_for_tests().execute("UPDATE coin SET asset = ?2 WHERE leaf_id = ?1", [&foreign, &other.to_string()]).unwrap();
+
+		// An order of the wallet's resting in a round's leaf.
+		let party = |n: u8| elements::secp256k1_zkp::Keypair::from_seckey_slice(&elements::secp256k1_zkp::Secp256k1::new(), &[n; 32])
+			.unwrap().x_only_public_key().0;
+		let (nonce, delay, far) = ([0x51; 32], RelativeTime::from_units(254).unwrap(), 1_900_000_000);
+		let owner = w.keys.leaf_xonly(&nonce).unwrap();
+		let terms = OrderLeafTerms {
+			landed: SeqdexOrder { terms: OrderTerms { asset_a: asset, asset_b: other, rate_num: 1, rate_den: 1, min_lot: 1_000 },
+				maker: [0x61; 32], expiry: far, refund_key: party(62), version: SeqdexVersion::V2 },
+			credits: [71u8, 72, 73, 74].map(|k| party(k).serialize()),
+		};
+		let schedule = ClockSchedule::new(AssetId::from_slice(&[0x41; 32]).unwrap(), w.operator, delay,
+			vec![MedianTime::from_consensus(far).unwrap()]).unwrap();
+		let tree = Tree::build(TreeParams { asset, chain: w.genesis, schedule, burn: false, delegated_reclaim: false, radix: 4,
+			reserve: ReserveRule::Fixed { node: 1_000, entry: 1_000 }, min_leaf: 1_000 },
+			&[LeafSpec { claim: None, template: Template::Order3, owner, value: 200_000, owner_nonce: nonce, operator_nonce: nonce,
+				exit_delay: delay, unlock_hash: [0x44; 32], htlc: None, order: Some(terms), landing: None, channel: None }]).unwrap();
+		let record = tree.record(0);
+		let order = hex(&[0x52; 32]);
+		w.store.put_nonce(&nonce, &owner.serialize(), "order").unwrap();
+		w.store.put_coin(&CoinRow {
+			leaf_id: order.clone(), owner_nonce: nonce, kind: "batch".into(), asset: asset.to_string(), value: 200_000,
+			salt: record.salt(), record: CoinRecord::Leaf { record, preimage: [0x44; 32], auths: vec![] }.to_bytes().unwrap(),
+			state: "live".into(), note: String::new(), expiry: far, bases: vec![], spent_by: None,
+		}).unwrap();
+		assert!(super::super::resting::is_order_coin(&w.store.coin(&order).unwrap().unwrap()));
+
+		let held = [&order, &elsewhere, &planned, &given, &pending, &lost, &foreign, &hex(&[0x53; 32])].map(|l| l.to_string());
+		for l in &held {
+			assert_eq!(w.leg_coins_to_settle(asset, std::slice::from_ref(l)).unwrap(), Vec::<String>::new(), "{}", l);
+		}
+		let before: Vec<_> = held.iter().map(|l| w.store.coin(l).unwrap().map(|c| (c.state, c.note))).collect();
+		let submitted = || asked.lock().unwrap().iter().filter(|p| p.starts_with("/v1/submit_participation")).count();
+		w.settle_for_leg(asset, &held);
+		assert_eq!((submitted(), given_up(&w).len()), (0, 0), "nothing named may go: nothing is asked");
+
+		let named = [vec![good.clone()], held.to_vec(), vec![good.clone()]].concat();
+		assert_eq!(w.leg_coins_to_settle(asset, &named).unwrap(), vec![good.clone()]);
+		w.settle_for_leg(asset, &named);
+		assert_eq!(submitted(), 1);
+		assert_eq!(given_up(&w), vec![vec![good.clone()]]);
+		assert_eq!(w.store.coin(&good).unwrap().unwrap().state, "given");
+		let after: Vec<_> = held.iter().map(|l| w.store.coin(l).unwrap().map(|c| (c.state, c.note))).collect();
+		assert_eq!(after, before, "every other coin as it was");
+		assert_eq!(leg_notes(&w), vec![]);
+		drop(w);
+		let _ = std::fs::remove_dir_all(dir);
+	}
+
+	/// arca #922: a coin that no refresh can be quoted for within the
+	/// wallet's own fee bound stays live, and the wallet notes why.
+	#[test]
+	fn a_coin_a_cross_chain_leg_cannot_put_through_a_round_is_noted() {
+		use super::super::pay::tests::send_fixture_of;
+		let _serial = super::super::chain::gap_serial();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let (mut w, _, _, _, ids, dir) = send_fixture_of("leg-settles-noted", &[(200_000, 1_900_000_000)],
+			leg_info(asset, json!({"fees": {"refresh_ppm": 0, "refresh_base": "100000"}})), Default::default());
+		w.settle_for_leg(asset, &ids);
+		assert_eq!(w.store.coin(&ids[0]).unwrap().unwrap().state, "live");
+		assert_eq!(given_up(&w).len(), 0);
+		let notes = leg_notes(&w);
+		assert_eq!(notes.len(), 1, "{:?}", notes);
+		assert!(notes[0].0.contains(&ids[0]) && notes[0].1.contains("refresh fee of 100000"), "{:?}", notes);
 		drop(w);
 		let _ = std::fs::remove_dir_all(dir);
 	}
