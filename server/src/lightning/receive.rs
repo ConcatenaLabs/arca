@@ -1008,7 +1008,9 @@ impl Receives {
 			},
 			ParticipationState::Released => {
 				if let Some(pre) = r.early_preimage {
-					if now < timeout + self.config.operator_delay.seconds() {
+					// Not taken any more, the payment is decided below: by a
+					// claim on the chain, or failed back.
+					if self.preimage_taken(r, now).await?.is_ok() {
 						if self.store.claim_receive(&hash, &pre).await? {
 							log::info!("lightning: the payment of hash {}: its participation is released, claiming with the stored preimage",
 								hex(&hash));
