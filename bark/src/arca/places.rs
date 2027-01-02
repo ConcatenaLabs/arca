@@ -271,6 +271,9 @@ struct Sorted {
 	/// ([`Wallet::in_refused_rounds`]), with that round: it waits for no
 	/// round, and is counted in no wait.
 	refused: Vec<(String, String)>,
+	/// Coins held by an open trade (`offered` or `sending`): neither given up
+	/// in a refresh nor ready until that trade is through.
+	in_trade: Vec<String>,
 }
 
 /// What [`Wallet::final_within`] answers: the most seconds a round still
@@ -1206,12 +1209,15 @@ impl Wallet {
 	/// spent yet: their round not final, or final with the operator's
 	/// preimage for them still to come. One the wallet no longer holds and
 	/// whose round left it coins it can spend is through (`done`); one the
-	/// operator would not take now stays live, with why (`left`), and one
+	/// operator would not take now stays live, with why (`left`), one
 	/// given up in a refresh whose round the wallet refused is left too, with
-	/// why: no round brings it back, and no wait counts it. Asked again
+	/// why (no round brings it back, and no wait counts it), and so is one
+	/// held by an open trade (`offered` or `sending`), which is neither given
+	/// up nor ready until that trade is through. Asked again
 	/// it gives up nothing twice, so a program asks it again while it waits.
-	/// `ready` once nothing named is settling or waiting: the spend can be
-	/// asked again, and pays. While not ready, `final_in_seconds` is the
+	/// `ready` once nothing named is settling, waiting or held by an open
+	/// trade: the spend can be asked again, and pays. While a round or a
+	/// hold is waited for, `final_in_seconds` is the
 	/// most it should take from now, read from where each round stands on
 	/// the chain, the operator's round interval and block time, and the
 	/// anchor depth it counts finality at ([`Self::final_within`]), and
@@ -1266,12 +1272,14 @@ impl Wallet {
 		} else {
 			return Err(Error::Parse("name the coins to settle, or the asset".into()));
 		};
-		let Sorted { give, waiting, done, mut rounds, held_left, refused } = self.sorted(ids)?;
+		let Sorted { give, waiting, done, mut rounds, held_left, refused, in_trade } = self.sorted(ids)?;
 		// A coin of a refresh whose round the wallet refused waits for no
 		// round: it is the wallet's again once the operator gives it back.
 		let mut left: Vec<Value> = refused.into_iter().map(|(id, round)| json!({"leaf_id": id, "why": format!("given up in a refresh \
 			whose round {} the wallet refused: no round brings it back; it is live again once the operator voids that refresh or lets \
 			it expire, and goes into a round anew then", round)})).collect();
+		let open_trade = !in_trade.is_empty();
+		left.extend(in_trade.into_iter().map(|id| json!({"leaf_id": id, "why": "held by an open trade"})));
 		let mut settling = vec![];
 		// With `spread`, each asset on its own, so each is cut by its own
 		// plan; else all together.
@@ -1322,9 +1330,9 @@ impl Wallet {
 			rounds.push(None);
 			self.keep_settling(&settling)?;
 		}
-		let ready = settling.is_empty() && waiting.is_empty();
+		let ready = settling.is_empty() && waiting.is_empty() && !open_trade;
 		let mut v = json!({"settling": settling, "waiting": waiting, "done": done, "left": left, "ready": ready});
-		if !ready {
+		if !rounds.is_empty() || held_left.is_some() {
 			let w = self.wait_with_holds(&info, &rounds, held_left)?;
 			v["final_in_seconds"] = json!(w.most);
 			v["usual_in_seconds"] = json!(w.usual);
@@ -1375,9 +1383,10 @@ impl Wallet {
 	/// the ones that wait for a round as they are (including a live channel
 	/// coin whose round is not final yet), the ones that are through
 	/// (including a live final channel coin, which an offboard round settles
-	/// directly without refreshing or closing the channel), and the round
-	/// each waiting one waits for (`None` or empty for one not built yet; a
-	/// live one, once given up, waits for one not built yet).
+	/// directly without refreshing or closing the channel), the ones left out
+	/// of any round (a refused round's, or held by an open trade), and the
+	/// round each waiting one waits for (`None` or empty for one not built
+	/// yet; a live one, once given up, waits for one not built yet).
 	fn sorted(&self, ids: Vec<String>) -> Result<Sorted, Error> {
 		let (mut give, mut waiting, mut done) = (vec![], vec![], vec![]);
 		let mut rounds: Vec<Option<String>> = vec![];
@@ -1386,6 +1395,7 @@ impl Wallet {
 		let mut held_left: Option<u64> = None;
 		let refused_rounds = self.in_refused_rounds()?;
 		let mut refused = vec![];
+		let mut in_trade = vec![];
 		for id in ids {
 			let Some(c) = self.store.coin(&id)? else {
 				done.push(id);
@@ -1438,10 +1448,11 @@ impl Wallet {
 					},
 					None => done.push(id),
 				},
+				"offered" | "sending" => in_trade.push(id),
 				_ => done.push(id),
 			}
 		}
-		Ok(Sorted { give, waiting, done, rounds, held_left, refused })
+		Ok(Sorted { give, waiting, done, rounds, held_left, refused, in_trade })
 	}
 
 	/// The wait of `rounds` together: the round furthest from done names the
@@ -2596,5 +2607,195 @@ mod place_tests {
 			let q = h.places(lim);
 			assert_eq!((q.of(&end), q.of(&second), q.counted), (p.of(&end), p.of(&second), p.counted), "history: {}", history);
 		}
+	}
+
+	/// arca #856: a coin held by an open trade (`offered` in a swap or
+	/// `sending` in a transfer or fill) is reported under `left` as held by
+	/// an open trade, never under `done`, and keeps `ready` `false` without
+	/// stating a zero-second round release wait. Once the trade completes,
+	/// the coin is `spent` and `done` (`ready: true`); if the trade is
+	/// cancelled and the coin returns `live`, `settle_first` gives it up in
+	/// a refresh. Existing `refused`, `live`, `given`, `pending`,
+	/// `forfeited` and `spent` sorting stays intact.
+	#[test]
+	fn settle_first_leaves_open_trade_coins_not_ready_and_preserves_other_states() {
+		let _serial = super::super::chain::gap_serial();
+		let (mut w, info, x, _, ids, dir) = super::super::pay::tests::margin_bound_fixture_with(
+			"places-856-open-trade",
+			&[(500_000, FAR), (600_000, FAR), (700_000, FAR), (800_000, FAR), (900_000, FAR), (1_000_000, FAR), (1_100_000, FAR), (1_200_000, FAR)],
+			150, None, None, 25, json!({}),
+		);
+		{
+			use std::io::{BufRead, BufReader, Read, Write};
+			let op_key = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap();
+			let genesis = w.genesis;
+			let served_info = info.clone();
+			let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+			let url = format!("http://{}", listener.local_addr().unwrap());
+			std::thread::spawn(move || {
+				for stream in listener.incoming() {
+					let Ok(mut stream) = stream else { continue };
+					let mut reader = BufReader::new(stream.try_clone().unwrap());
+					let mut first = String::new();
+					let _ = reader.read_line(&mut first);
+					let mut length = 0usize;
+					loop {
+						let mut line = String::new();
+						if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+							break;
+						}
+						if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+							length = v.trim().parse().unwrap_or(0);
+						}
+					}
+					let mut body = vec![0u8; length];
+					if reader.read_exact(&mut body).is_err() {
+						continue;
+					}
+					let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+					let out = if first.contains("/v1/info") {
+						served_info.clone()
+					} else if first.contains("/v1/witness") {
+						let nonce: [u8; 32] = super::super::chain::unhex(req["nonce"].as_str().unwrap_or("")).unwrap().try_into().unwrap();
+						let digest = super::super::client::record_end_digest(&genesis, 0, &[0; 32], &nonce);
+						let sig = arca_covenant::sign::sign_digest(&op_key, &digest, &[1; 32]);
+						json!({"end": {"entry": 0, "hash": hex(&[0; 32]), "signature": hex(sig.as_ref())}, "head": null, "hashes": [], "stopped": null})
+					} else if first.contains("/v1/submit_participation") {
+						json!({"state": "pending"})
+					} else {
+						json!({})
+					};
+					let out = out.to_string();
+					let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+						out.len(), out);
+				}
+			});
+			w.server = super::super::client::ServerClient::new(&url).unwrap();
+		}
+		let offered = ids[0].clone();
+		let sending = ids[1].clone();
+		let live = ids[2].clone();
+		let given = ids[3].clone();
+		let pending = ids[4].clone();
+		let forfeited = ids[5].clone();
+		let spent_done = ids[6].clone();
+		let refused = ids[7].clone();
+
+		w.store.set_coin_state(&offered, "offered", "swap s_open").unwrap();
+		w.store.set_coin_state(&sending, "sending", "transfer request 1").unwrap();
+
+		// Each open-trade state alone, and both together: in `left` with why,
+		// absent from `done`, `ready` is `false`, and no round wait is stated.
+		for query in [vec![offered.clone()], vec![sending.clone()], vec![offered.clone(), sending.clone()]] {
+			let s = w.settle_first(&query, None, None).unwrap();
+			assert_eq!(s["settling"], json!([]), "{}", s);
+			assert_eq!(s["waiting"], json!([]), "{}", s);
+			assert_eq!(s["done"], json!([]), "{}", s);
+			assert_eq!(s["ready"], json!(false), "{}", s);
+			assert!(s.get("final_in_seconds").is_none(), "no round bounds an open trade: {}", s);
+			assert!(s.get("usual_in_seconds").is_none(), "{}", s);
+			assert!(s.get("waiting_for").is_none(), "{}", s);
+			let expected_left: Vec<Value> = query.iter()
+				.map(|id| json!({"leaf_id": id, "why": "held by an open trade"})).collect();
+			assert_eq!(s["left"], json!(expected_left), "{}", s);
+			assert_eq!(w.settle_wait(&query), None);
+		}
+
+		// Set up `given`, `pending`, `forfeited`, `spent` and `refused` coins.
+		let pid_given = hex(&[0x31; 32]);
+		let body_given = json!({"inputs": [{"leaf_id": given}], "outputs": [{"leaf": {"asset": x.to_string(), "value": "800000"}}]});
+		w.store.put_participation(&pid_given, &body_given.to_string(), &json!([given]).to_string(), "[]").unwrap();
+		w.store.set_participation(&pid_given, "pending", None, None).unwrap();
+		w.store.set_coin_state(&given, "given", &format!("participation {}", pid_given)).unwrap();
+
+		w.store.set_coin_state(&pending, "pending", "arriving").unwrap();
+
+		let pid_forf = hex(&[0x32; 32]);
+		let round_forf = hex(&[0x42; 32]);
+		let body_forf = json!({"inputs": [{"leaf_id": forfeited}], "outputs": [{"leaf": {"asset": x.to_string(), "value": "1000000"}}]});
+		w.store.put_participation(&pid_forf, &body_forf.to_string(), &json!([forfeited]).to_string(), "[]").unwrap();
+		w.store.set_participation(&pid_forf, "forfeiting", None, Some(&round_forf)).unwrap();
+		w.store.set_coin_state(&forfeited, "forfeited", &format!("participation {}", pid_forf)).unwrap();
+
+		w.store.set_coin_spent(&spent_done, "completed trade").unwrap();
+
+		let pid_ref = hex(&[0x33; 32]);
+		let round_ref = hex(&[0x43; 32]);
+		let body_ref = json!({"inputs": [{"leaf_id": refused}], "outputs": [{"leaf": {"asset": x.to_string(), "value": "1200000"}}]});
+		w.store.put_participation(&pid_ref, &body_ref.to_string(), &json!([refused]).to_string(), "[]").unwrap();
+		w.store.set_participation(&pid_ref, "pending", None, None).unwrap();
+		w.store.set_coin_state(&refused, "given", &format!("participation {}", pid_ref)).unwrap();
+		w.refused_round(&pid_ref, &json!({"state": "issued", "round": {"txid": round_ref}}), std::slice::from_ref(&refused),
+			Error::Refused("the round fails the wallet's checks".into())).unwrap();
+
+		// A refused-round coin alone stays in `left` with `ready: true` and no wait.
+		let s_ref = w.settle_first(std::slice::from_ref(&refused), None, None).unwrap();
+		assert_eq!(s_ref["ready"], json!(true), "{}", s_ref);
+		assert_eq!(s_ref["done"], json!([]), "{}", s_ref);
+		assert_eq!(s_ref["left"].as_array().unwrap().len(), 1, "{}", s_ref);
+		assert!(s_ref["left"][0]["why"].as_str().unwrap().contains(&round_ref), "{}", s_ref);
+		assert!(s_ref.get("final_in_seconds").is_none(), "{}", s_ref);
+
+		// A refused-round coin together with an open-trade coin keeps `ready: false`
+		// and still states no round wait while no round waits.
+		let s_ref_open = w.settle_first(&[refused.clone(), offered.clone()], None, None).unwrap();
+		assert_eq!(s_ref_open["ready"], json!(false), "{}", s_ref_open);
+		assert_eq!(s_ref_open["done"], json!([]), "{}", s_ref_open);
+		assert_eq!(s_ref_open["left"].as_array().unwrap().len(), 2, "{}", s_ref_open);
+		assert!(s_ref_open.get("final_in_seconds").is_none(), "{}", s_ref_open);
+
+		// All states together: `live` settles, `given`/`pending`/`forfeited` wait,
+		// `spent` is done, `refused` and open-trade coins are left, `ready` is false
+		// with the round wait stated.
+		let all = vec![offered.clone(), sending.clone(), live.clone(), given.clone(), pending.clone(), forfeited.clone(), spent_done.clone(), refused.clone()];
+		let s_all = w.settle_first(&all, None, None).unwrap();
+		assert_eq!(s_all["settling"], json!([live]), "{}", s_all);
+		assert_eq!(s_all["waiting"], json!([given, pending, forfeited]), "{}", s_all);
+		assert_eq!(s_all["done"], json!([spent_done]), "{}", s_all);
+		assert_eq!(s_all["ready"], json!(false), "{}", s_all);
+		let one = w.final_within(&info, None).unwrap();
+		let forf_wait = w.final_within(&info, Some(&round_forf)).unwrap();
+		assert_eq!(s_all["final_in_seconds"], json!(one.most.max(forf_wait.most)), "{}", s_all);
+		assert_eq!(s_all["usual_in_seconds"], json!(one.usual.max(forf_wait.usual)), "{}", s_all);
+		assert_eq!(s_all["waiting_for"], json!("round"), "{}", s_all);
+		let left_map: BTreeMap<String, String> = s_all["left"].as_array().unwrap().iter()
+			.map(|v| (v["leaf_id"].as_str().unwrap().to_string(), v["why"].as_str().unwrap().to_string())).collect();
+		assert_eq!(left_map.len(), 3, "{}", s_all);
+		assert_eq!(left_map.get(&offered).map(String::as_str), Some("held by an open trade"));
+		assert_eq!(left_map.get(&sending).map(String::as_str), Some("held by an open trade"));
+		assert!(left_map.get(&refused).unwrap().contains(&round_ref));
+
+		// Once `sending` completes (marked `spent`) while `offered` is still open,
+		// `sending` moves to `done` and `offered` still holds `ready` false.
+		w.store.set_coin_spent(&sending, "transfer completed").unwrap();
+		let s_half = w.settle_first(&[offered.clone(), sending.clone()], None, None).unwrap();
+		assert_eq!(s_half["done"], json!([sending]), "{}", s_half);
+		assert_eq!(s_half["left"], json!([{"leaf_id": offered, "why": "held by an open trade"}]), "{}", s_half);
+		assert_eq!(s_half["ready"], json!(false), "{}", s_half);
+
+		// If the open swap is cancelled (`offered` returns `live`), `settle_first`
+		// gives it up in a refresh; once its trade or round finishes (`spent`), it is
+		// `done` and `ready` is `true`.
+		w.store.set_coin_state(&offered, "live", "").unwrap();
+		let s_cancelled = w.settle_first(std::slice::from_ref(&offered), None, None).unwrap();
+		assert_eq!(s_cancelled["settling"], json!([offered]), "{}", s_cancelled);
+		assert_eq!(s_cancelled["left"], json!([]), "{}", s_cancelled);
+		assert_eq!(s_cancelled["ready"], json!(false), "{}", s_cancelled);
+		assert_eq!(s_cancelled["waiting_for"], json!("round"), "{}", s_cancelled);
+
+		// Release the participation so `made_by_round_waits` sees no waiting round.
+		for (pid, _, g, ..) in w.store.participations().unwrap() {
+			if g.contains(&offered) {
+				w.store.set_participation(&pid, "released", None, Some(&hex(&[0x55; 32]))).unwrap();
+			}
+		}
+		w.store.set_coin_spent(&offered, "round released").unwrap();
+		let s_done = w.settle_first(&[offered.clone(), sending.clone()], None, None).unwrap();
+		assert_eq!(s_done["done"], json!([offered, sending]), "{}", s_done);
+		assert_eq!(s_done["left"], json!([]), "{}", s_done);
+		assert_eq!(s_done["ready"], json!(true), "{}", s_done);
+
+		drop(w);
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
