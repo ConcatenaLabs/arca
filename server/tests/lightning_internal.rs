@@ -18,14 +18,16 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use elements::hashes::Hash;
 use elements::secp256k1_zkp::schnorr::Signature;
 use elements::secp256k1_zkp::Keypair;
-use elements::{AssetId, Transaction};
+use elements::{AssetId, OutPoint, Script, Transaction};
 use serde_json::{json, Value};
 
 use arca_covenant::sign::sign_digest;
 use arca_covenant::{CoinRecord, HtlcDirection, HtlcTerms, LeafRecord, MedianTime, RelativeTime, ValidCoin, ValidLeaf, WalletPolicy};
 use sequentia_ext::lightning::{call_at, LightningNode};
+use sequentia_ext::{explicit_txout, AssetAmount};
 use server::chain::{ChainSource, FinalityConfig, FinalityService};
 use server::cosign::Cosigner;
 use server::lightning::receive::{ReceiveConfig, Receives};
@@ -37,7 +39,7 @@ use server::wallet::{SpendFrom, Wallet, WalletConfig, POOL_COINS};
 
 use common::client::{hex, new_leaf, random32, transfer_body, unhex, Answer, Held};
 use common::db::TestDb;
-use common::fake::FakeChain;
+use common::fake::{tx, FakeChain};
 use common::keys::{keypair, xonly, MNEMONIC};
 use common::lightning::{channel_balance, gateway, Gateway};
 use common::rounds::{advance_mtp, created, credited_board, mtp, round_final};
@@ -749,4 +751,139 @@ async fn a_status_promotes_an_early_preimage_while_a_pass_holds_the_gate() {
 	assert_eq!((r.state, r.preimage), (ReceiveState::Claimed, Some(preimage)));
 	assert_eq!(store.receive(&open).await.unwrap().unwrap().state, ReceiveState::Open);
 	let _ = std::fs::remove_file(&socket);
+}
+
+/// Where the leaf of a payment into the tree stands on the chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+	OffChain,
+	Unspent,
+	/// Claimed by its owner, which reveals the preimage.
+	Claimed,
+	/// Spent with no preimage revealed, as the operator's refund spends it.
+	Refunded,
+}
+
+/// A pass promotes the early preimage of a released payment only while a
+/// preimage is taken: until the timeout and the operator's delay with the
+/// leaf off the chain, until the timeout alone once it was seen there. Past
+/// that, a claim on the chain still decides the payment, and the payment
+/// whose leaf can no longer be claimed is failed back. Needs only
+/// `ARCA_TEST_POSTGRES`: the chain is the test's own, and payments held by a
+/// send ask no node.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pass_promotes_an_early_preimage_only_while_it_is_taken() {
+	use ReceiveState::{Accepted, Cancelled, Claimed};
+	const VALUE: u64 = 1_000;
+	let delay = RelativeTime::from_units(1).unwrap();
+	let d = delay.seconds();
+	// What the leaf is, how long past its timeout the chain is, and the state
+	// a pass leaves the payment in.
+	let cases = [
+		(Leaf::OffChain, 0, Claimed),
+		(Leaf::OffChain, d - 1, Claimed),
+		(Leaf::OffChain, d, Accepted),
+		(Leaf::Unspent, 0, Claimed),
+		(Leaf::Unspent, 1, Accepted),
+		(Leaf::Unspent, d - 1, Accepted),
+		(Leaf::Unspent, d + 3_601, Accepted),
+		(Leaf::Claimed, 1, Claimed),
+		(Leaf::Claimed, d + 3_601, Claimed),
+		(Leaf::Refunded, 1, Accepted),
+		(Leaf::Refunded, d + 3_601, Cancelled),
+	];
+
+	let db = TestDb::new().await;
+	let store = &db.store;
+	let chain = Arc::new(FakeChain::new(true));
+	let finality = FinalityService::new(store.clone(), chain.clone(), FinalityConfig::buried_two()).await.unwrap();
+	finality.sync().await.unwrap();
+	let operator = xonly(&keypair("operator"));
+	let params = Arc::new(Params::new(arca_covenant::Chain::new(chain.genesis().unwrap()), operator, BTreeMap::new()));
+	let gateway = server::lightning::Gateway::new(&GatewayConfig {
+		legs: vec![], bitcoin: None, poll: Duration::from_secs(3600), policy_asset: None,
+	});
+	let wallet = Arc::new(Wallet::new(store.clone(), finality.clone(), operator, WalletConfig {
+		mnemonic: MNEMONIC.into(), fee_multiple: 1, spend_from: SpendFrom::Final, pool_coins: POOL_COINS,
+	}).unwrap());
+	// No signer listens: nothing here is co-signed.
+	let cosigner = Cosigner::new(store.clone(), finality.clone(), params.clone(), SignerClient::new("/nonexistent/arca-signer.sock"));
+	let receives = Receives::new(store.clone(), params, gateway, cosigner, finality.clone(), wallet, ReceiveConfig {
+		operator_delay: delay, window_seconds: WINDOW, invoice_expiry_seconds: 900, block_seconds: 60, cap_ppm: 100_000, stall_seconds: 3600,
+	});
+
+	// Each payment's leaf, made by a final round and released to its owner.
+	let (sql, conn) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(conn);
+	let asset = [0xaa; 32];
+	let round: i64 = sql.query_one("INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp) VALUES ($1, '\\x00', 'final', $2, 1, 1)
+		RETURNING round_id", &[&&random32()[..], &&asset[..]]).await.unwrap().get(0);
+	let mut payments = vec![];
+	let (mut made, mut spends) = (vec![], vec![]);
+	for (i, (at, _, _)) in cases.iter().enumerate() {
+		let preimage = random32();
+		let hash = arca_covenant::script::sha256(&preimage);
+		let (leaf, owner, nonce, spk) = (random32(), random32(), store.issue_nonce().await.unwrap(), random32());
+		let pid = server::lightning::receive::participation_id(&hash);
+		store.insert_receive(&NewReceive {
+			payment_hash: hash, asset, amount: VALUE + 1, fee: 1, invoice: hex(&hash), expires_at: u32::MAX as u64, owner_key: owner,
+			owner_nonce: random32(), exit_delay_units: EXIT_UNITS, landing: None, landing_allowance: None, record_formats: vec![],
+		}).await.unwrap();
+		sql.execute("INSERT INTO arca_script (script_pubkey, kind, leaf_id) VALUES ($1, 'leaf', $2)",
+			&[&&spk[..], &&leaf[..]]).await.unwrap();
+		sql.execute("INSERT INTO leaf (leaf_id, kind, asset, value, owner_key, script_pubkey, hops, record, state)
+			VALUES ($1, 'batch', $2, $3, $4, $5, 0, '\\x00', 'live')",
+			&[&&leaf[..], &&asset[..], &(VALUE as i64), &&owner[..], &&spk[..]]).await.unwrap();
+		sql.execute("INSERT INTO participation (participation_id, unlock_hash, preimage, round_id, state, refund_delay_units)
+			VALUES ($1, $2, $3, $4, 'released', 1)", &[&&pid[..], &&random32()[..], &&random32()[..], &round]).await.unwrap();
+		sql.execute("INSERT INTO participation_output (participation_id, idx, kind, asset, value, template, owner_key, owner_nonce,
+			exit_delay_units, operator_nonce, leaf_id) VALUES ($1, 0, 'leaf', $2, $3, 'htlc-1', $4, $5, $6, $7, $8)",
+			&[&&pid[..], &&asset[..], &(VALUE as i64), &&owner[..], &&random32()[..], &(EXIT_UNITS as i32), &&nonce[..],
+				&&leaf[..]]).await.unwrap();
+
+		let mut exit = tx(&format!("exit {}", i));
+		let value = AssetAmount { asset: AssetId::from_byte_array(asset), amount: VALUE };
+		exit.output = vec![explicit_txout(value, Script::from(spk.to_vec()))];
+		let out = OutPoint::new(exit.txid(), 0);
+		let mut spend = tx(&format!("spend {}", i));
+		spend.input[0].previous_output = out;
+		spend.input[0].witness.script_witness = match at {
+			Leaf::Claimed => vec![vec![1; 64], preimage.to_vec()],
+			_ => vec![vec![1; 64]],
+		};
+		payments.push((hash, preimage, pid, spk, out, spend.txid()));
+		if *at != Leaf::OffChain {
+			made.push(exit);
+		}
+		if matches!(at, Leaf::Claimed | Leaf::Refunded) {
+			spends.push(spend);
+		}
+	}
+
+	// The service sights the leaves itself as it follows the chain.
+	chain.mine(101, true, made);
+	chain.mine(102, true, spends);
+	finality.sync().await.unwrap();
+	let now = store.tip_block().await.unwrap().expect("a block followed").median_time;
+	for ((at, past, _), (hash, preimage, pid, spk, ..)) in cases.iter().zip(&payments) {
+		assert_eq!(store.sightings_of(spk).await.unwrap().len(), (*at != Leaf::OffChain) as usize, "sightings of a leaf {:?}", at);
+		assert!(store.accept_receive_held_by_send(hash, pid, (now - past) as u32, now as u32 + 20_000).await.unwrap());
+		assert!(store.store_receive_preimage(hash, preimage).await.unwrap());
+	}
+
+	receives.pass().await.unwrap();
+
+	for ((at, past, want), (hash, preimage, _, _, out, spender)) in cases.iter().zip(&payments) {
+		let what = format!("a leaf {:?}, {} s past its timeout", at, past);
+		let r = store.receive(hash).await.unwrap().unwrap();
+		assert_eq!(r.state, *want, "{}", what);
+		assert_eq!((r.preimage, r.settled), ((*want == Claimed).then_some(*preimage), *want == Claimed), "{}", what);
+		assert_eq!(r.early_preimage, (*want == Accepted).then_some(*preimage), "{}", what);
+		assert_eq!(r.failed_back, *want == Cancelled, "{}", what);
+		// The early preimage and the one a claim reveals are the same: that
+		// the chain was asked shows in the spender it recorded.
+		let seen = store.outpoint_spender(&out.txid.to_byte_array(), out.vout).await.unwrap();
+		let spent = matches!(at, Leaf::Claimed | Leaf::Refunded);
+		assert_eq!(seen, spent.then_some(spender.to_byte_array()), "the spender of {}", what);
+	}
 }
