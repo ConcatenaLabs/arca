@@ -444,6 +444,9 @@ impl Pending {
 struct Vault {
 	current: EpochRecord,
 	pending: Option<Pending>,
+	// Closing signatures bind the epoch but omit the funding txid.
+	#[serde(default)]
+	retired_next_seq: Option<u64>,
 }
 
 fn key(id: &[u8; 32]) -> String {
@@ -451,12 +454,25 @@ fn key(id: &[u8; 32]) -> String {
 }
 
 impl Vault {
+	fn check_next_seq(&self, next: &EpochRecord) -> Result<(), Error> {
+		if let Some(retired) = self.retired_next_seq
+			&& next.closing.balances(&next.epoch)?.seq <= retired
+		{
+			return Err(refused("successor must advance past abandoned closing states"));
+		}
+		Ok(())
+	}
+
 	fn verify(&self, genesis: BlockHash, id: &[u8; 32]) -> Result<(), Error> {
 		if &self.current.epoch.vault_id != id {
 			return Err(refused("wrong vault"));
 		}
+		if self.retired_next_seq == Some(u64::MAX) {
+			return Err(refused("invalid retired successor sequence"));
+		}
 		let checked = self.current.verify(genesis)?;
 		if let Some(pending) = &self.pending {
+			self.check_next_seq(&pending.next)?;
 			pending.verify(genesis, &self.current, checked)?;
 		}
 		Ok(())
@@ -526,7 +542,7 @@ impl Wallet {
 			return Err(refused("wrong vault funding"));
 		}
 		let id = record.epoch.vault_id;
-		let vault = Vault { current: record, pending: None };
+		let vault = Vault { current: record, pending: None, retired_next_seq: None };
 		vault.verify(self.genesis.genesis_hash(), &id)?;
 		let key = key(&id);
 		if !self.store.set_metas_if_absent(&key, &[(&key, vault.encode()?)])? {
@@ -577,6 +593,7 @@ impl Wallet {
 			if next.epoch != plan.next || next.funding_txid != spend.unsigned().tx.txid() {
 				return Err(refused("unexpected splice proposal"));
 			}
+			vault.check_next_seq(&next)?;
 			vault.pending = Some(Pending::new(plan, next));
 			Ok(PreparedSplice { spend })
 		})
@@ -609,7 +626,7 @@ impl Wallet {
 		Ok(self.load_vault(id)?.pending.and_then(|p| p.signed.map(|s| s.0)))
 	}
 
-	/// Resume state updates only when a final spend of an external deposit
+	/// Resume state updates only when a final spend of an external splice input
 	/// makes the pending splice impossible and leaves both vault coins intact.
 	pub fn abandon_perp_splice(&self, id: &[u8; 32], conflicting_tx: &Transaction) -> Result<bool, Error> {
 		self.chain.new_command();
@@ -624,19 +641,27 @@ impl Wallet {
 	) -> Result<bool, Error> {
 		self.update_vault(id, |vault| {
 			let pending = vault.pending.as_ref().ok_or_else(|| refused("no pending splice"))?;
+			let current = &vault.current;
+			let plan = pending.plan(current.closing.balances(&current.epoch)?.fees);
+			let spend = current.splice(self.genesis.genesis_hash(), &plan)?;
 			let txid = conflicting_tx.txid();
 			// A peg-in references a separate parent-chain coin.
 			let spends = |point| conflicting_tx.input.iter().any(|i| !i.is_pegin && i.previous_output == point);
 			if txid == pending.next.funding_txid
-				|| spends(vault.current.funding())
-				|| spends(vault.current.vault_token())
-				|| !pending.deposits.iter().any(|(point, _)| spends(*point))
+				|| spends(current.funding())
+				|| spends(current.vault_token())
+				|| !spend.unsigned().tx.input.iter().any(|i| {
+					let point = i.previous_output;
+					point != current.funding() && point != current.vault_token() && spends(point)
+				})
 			{
-				return Err(refused("expected a conflicting external deposit spend"));
+				return Err(refused("expected a conflicting spend of an external splice input"));
 			}
 			if !finality(&txid)?.is_final() {
 				return Ok(false);
 			}
+			let seq = pending.next.closing.balances(&pending.next.epoch)?.seq;
+			vault.retired_next_seq = Some(vault.retired_next_seq.map_or(seq, |prev| prev.max(seq)));
 			vault.pending = None;
 			Ok(true)
 		})
@@ -667,6 +692,7 @@ impl Wallet {
 				return Ok(false);
 			}
 			vault.current = vault.pending.take().expect("checked above").next;
+			vault.retired_next_seq = None;
 			Ok(true)
 		})
 	}
@@ -689,7 +715,7 @@ mod tests {
 
 	const BOND: u64 = 100_000_000;
 
-	// Encode independently in the field order of tests/perp/fixtures.rs.
+	// Encode independently in the field order of sequentia-contracts/tests/perp/fixtures.rs.
 	fn terms(aux: &[([u8; 32], u64)], pledge: Option<&[u8]>) -> Vec<u8> {
 		let mut bytes = vec![1];
 		bytes.extend([0; 6 * 32 + 2 * 32]);
@@ -971,6 +997,62 @@ mod tests {
 		assert_eq!(wallet.perp_vault(&ID).unwrap(), old);
 		reject(&conflict);
 		wallet.update_perp_state(&ID, state(&epoch(), 1, 20)).unwrap();
+	}
+
+	#[test]
+	fn abandoned_sequence_only_applies_to_the_next_epoch() {
+		let wallet = open();
+		abandon_at_seq(&wallet, 5);
+		let mut vault = wallet.load_vault(&ID).unwrap();
+		assert_eq!(vault.retired_next_seq, Some(5));
+		vault.retired_next_seq = Some(u64::MAX);
+		assert!(Vault::decode(&vault.encode().unwrap(), BlockHash::all_zeros(), &ID).is_err());
+
+		let mut p = plan();
+		let mut next = successor(&wallet, &p);
+		for seq in [5, 4] {
+			next.closing = state(&p.next, seq, p.next.committed_fee_floor);
+			assert!(wallet.propose_perp_splice(&p, next.clone()).is_err());
+		}
+		next.closing = state(&p.next, 6, p.next.committed_fee_floor);
+		let txid = next.funding_txid;
+		wallet.propose_perp_splice(&p, next).unwrap();
+		let mut vault = wallet.load_vault(&ID).unwrap();
+		vault.retired_next_seq = Some(6);
+		assert!(Vault::decode(&vault.encode().unwrap(), BlockHash::all_zeros(), &ID).is_err());
+
+		let confirmed = |_: &Txid| Ok(Finality::Final { height: 100, depth: 6 });
+		assert!(wallet.confirm_perp_splice_with(&ID, txid, confirmed).unwrap());
+		assert_eq!(wallet.load_vault(&ID).unwrap().retired_next_seq, None);
+		p.next.funding_epoch = 2;
+		p.next.settle_total -= p.fee;
+		wallet.propose_perp_splice(&p, successor(&wallet, &p)).unwrap();
+	}
+
+	fn abandon_at_seq(wallet: &Wallet, seq: u64) {
+		let mut p = plan();
+		let point = OutPoint::new(Txid::from_byte_array([17; 32]), 3);
+		p.deposits.push((point, ExplicitOutput::new(p.fee_asset, 100, epoch().script_pubkey())));
+		p.next.settle_total += 100;
+		let mut next = successor(wallet, &p);
+		next.closing = state(&p.next, seq, p.next.committed_fee_floor);
+		wallet.propose_perp_splice(&p, next).unwrap();
+		let mut conflict = funding(&epoch());
+		conflict.input[0].previous_output = point;
+		let confirmed = |_: &Txid| Ok(Finality::Final { height: 100, depth: 6 });
+		assert!(wallet.abandon_perp_splice_with(&ID, &conflict, confirmed).unwrap());
+	}
+
+	#[test]
+	fn abandoning_last_valid_sequence_prevents_retry() {
+		let wallet = open();
+		abandon_at_seq(&wallet, u64::MAX - 1);
+		let p = plan();
+		let mut next = successor(&wallet, &p);
+		for seq in [0, u64::MAX - 1, u64::MAX] {
+			next.closing = state(&p.next, seq, p.next.committed_fee_floor);
+			assert!(wallet.propose_perp_splice(&p, next.clone()).is_err());
+		}
 	}
 
 	#[test]
@@ -1387,6 +1469,13 @@ mod tests {
 			.unwrap();
 		assert_eq!(wallet.perp_vault(&ID).unwrap(), old);
 		assert_eq!(wallet.pending_perp_vault(&ID).unwrap(), Some(next));
+
+		let mut conflict = funding(&e);
+		conflict.input[0].previous_output = outpoint;
+		let confirmed = |_: &Txid| Ok(Finality::Final { height: 100, depth: 6 });
+		assert!(wallet.abandon_perp_splice_with(&ID, &conflict, confirmed).unwrap());
+		assert!(wallet.pending_perp_vault(&ID).unwrap().is_none());
+		assert_eq!(wallet.perp_vault(&ID).unwrap(), old);
 	}
 
 	#[test]
