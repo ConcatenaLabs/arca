@@ -123,6 +123,7 @@ pub mod offboard;
 pub mod order;
 pub mod owed;
 mod pay;
+pub mod perp_vault;
 pub mod places;
 pub mod plan;
 mod restore;
