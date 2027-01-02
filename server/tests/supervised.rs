@@ -1105,7 +1105,10 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 	let rx1_key = keypair("m2 htlc3 rx1");
 	let rx1_nonce = random32();
 	let rx1_pid = sha256(&[b"m2-rx1".as_slice(), &rx1_hash].concat());
-	let rx1_timeout = mtp(&r).to_consensus_u32() + 14_400;
+	// Locked as long as the operator locks a received leaf: the server's own pass over
+	// its payments voids a pending one with less than its exit delay and half the window left.
+	let rx1_lock = r.server.receives.config().needed_lock_seconds(exit_delay());
+	let rx1_timeout = mtp(&r).to_consensus_u32() + u32::try_from(rx1_lock).unwrap();
 	let op_delay = RelativeTime::from_units(1).unwrap();
 	r.server.store.insert_receive(&NewReceive {
 		payment_hash: rx1_hash,
@@ -1157,7 +1160,14 @@ async fn supervised_htlc3_mixed_round_pause_reorg_and_watcher_payout_fallback() 
 		record_formats: arca_covenant::RECORD_FORMATS.iter().map(|s| (*s).to_string()).collect(),
 		arriving: vec![],
 	}).await.unwrap();
-	r.server.store.accept_receive(&rx1_hash, &rx1_pid, rx1_timeout, 500).await.unwrap();
+	assert!(r.server.store.accept_receive(&rx1_hash, &rx1_pid, rx1_timeout, 500).await.unwrap());
+
+	// The pass the server makes on its own every two seconds, made here between the
+	// payment's acceptance and its round: the leaf must still be wanted after it.
+	r.server.receives.pass().await.unwrap();
+	let rx1_p = r.server.store.participation(&rx1_pid).await.unwrap().expect("rx1 participation");
+	assert_eq!((rx1_p.state, rx1_p.void_reason), (ParticipationState::Pending, None),
+		"a pass over the payments must leave an accepted receive pending for its round");
 
 	let mixed_round = r.server.rounds.run_round().await.unwrap().expect("mixed round built");
 	r.produce().await;
