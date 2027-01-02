@@ -139,7 +139,7 @@ jobs:
       - name: The Lightning nodes' logs
         if: failure()
         run: |
-          for f in target/tmp/cln*/log; do echo "=== $f"; tail -n 80 "$f"; done
+          for f in target/tmp/cln*/log; do [ -f "$f" ] || continue; echo "=== $f"; tail -n 80 "$f"; done
 
       # Kept only to be read above: none goes into the build cache.
       - name: Drop the kept nodes

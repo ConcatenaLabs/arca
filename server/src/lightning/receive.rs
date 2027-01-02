@@ -337,9 +337,11 @@ pub struct Receives {
 	/// The operator's on-chain wallet: the pool a leaf is funded from.
 	wallet: Arc<crate::wallet::Wallet>,
 	config: ReceiveConfig,
-	/// Held by every step that decides a payment: a request, a pass, a
-	/// claim. A preimage is never recorded while the payment is being failed
-	/// back, nor the other way round.
+	/// Held by every step that decides a payment (a request, a pass, a
+	/// claim) but one: [`Receives::status`] promotes an early preimage
+	/// without it. The store alone keeps a preimage from being recorded on a
+	/// payment failed back, and the other way round: each is one update of a
+	/// payment still undecided, and only the first finds it so.
 	gate: Mutex<()>,
 }
 
@@ -397,12 +399,17 @@ impl Receives {
 	/// preimage and its participation is now `released` within the claim
 	/// deadline, promotes it to `claimed` and schedules resolution in the
 	/// background so callers observe the preimage with no tick delay and
-	/// without blocking on node calls.
+	/// without blocking on node calls. The promotion is the store's atomic
+	/// move from `accepted` ([`Store::claim_receive`]) and never takes the
+	/// payments' gate: a status neither waits for a step that holds it, nor
+	/// holds one up, nor misses the promotion because of one. When another
+	/// step decides the payment first, its decision is what is answered.
 	pub async fn status(self: &Arc<Self>, hash: &[u8; 32]) -> Result<Option<ReceiveRow>, ReceiveError> {
 		let Some(r) = self.store.receive(hash).await? else { return Ok(None) };
-		if r.state != ReceiveState::Accepted || r.early_preimage.is_none() {
+		if r.state != ReceiveState::Accepted {
 			return Ok(Some(r));
 		}
+		let Some(pre) = r.early_preimage else { return Ok(Some(r)) };
 		let Some(pid) = r.participation_id else { return Ok(Some(r)) };
 		let Some(p) = self.store.participation(&pid).await? else { return Ok(Some(r)) };
 		if !matches!(p.state, ParticipationState::Released) {
@@ -418,30 +425,7 @@ impl Receives {
 		if self.preimage_taken(&r, now).await?.is_err() {
 			return Ok(Some(r));
 		}
-		let Ok(_gate) = self.gate.try_lock() else { return Ok(Some(r)) };
-		let Some(r) = self.store.receive(hash).await? else { return Ok(None) };
-		if r.state != ReceiveState::Accepted {
-			return Ok(Some(r));
-		}
-		let (Some(pre), Some(pid)) = (r.early_preimage, r.participation_id) else {
-			return Ok(Some(r));
-		};
-		let Some(p) = self.store.participation(&pid).await? else { return Ok(Some(r)) };
-		if !matches!(p.state, ParticipationState::Released) {
-			return Ok(Some(r));
-		}
-		let now = match self.now().await {
-			Ok(t) => t.to_consensus_u32() as u64,
-			Err(e) => {
-				log::debug!("lightning: checking claim deadline for {}: {}", hex(hash), e);
-				return Ok(Some(r));
-			},
-		};
-		if self.preimage_taken(&r, now).await?.is_err() {
-			return Ok(Some(r));
-		}
 		let promoted = self.store.claim_receive(hash, &pre).await?;
-		drop(_gate);
 		if promoted {
 			log::info!("lightning: the payment of hash {}: its participation is released, claiming with the stored preimage",
 				hex(hash));

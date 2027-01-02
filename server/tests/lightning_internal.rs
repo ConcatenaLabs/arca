@@ -13,7 +13,10 @@
 
 mod common;
 
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use elements::secp256k1_zkp::schnorr::Signature;
 use elements::secp256k1_zkp::Keypair;
@@ -23,9 +26,19 @@ use serde_json::{json, Value};
 use arca_covenant::sign::sign_digest;
 use arca_covenant::{CoinRecord, HtlcDirection, HtlcTerms, LeafRecord, MedianTime, RelativeTime, ValidCoin, ValidLeaf, WalletPolicy};
 use sequentia_ext::lightning::{call_at, LightningNode};
+use server::chain::{ChainSource, FinalityConfig, FinalityService};
+use server::cosign::Cosigner;
+use server::lightning::receive::{ReceiveConfig, Receives};
+use server::lightning::{GatewayConfig, LegConfig, PaymentLimit};
+use server::params::Params;
+use server::signer::SignerClient;
+use server::store::{NewReceive, ReceiveState};
+use server::wallet::{SpendFrom, Wallet, WalletConfig, POOL_COINS};
 
 use common::client::{hex, new_leaf, random32, transfer_body, unhex, Answer, Held};
-use common::keys::xonly;
+use common::db::TestDb;
+use common::fake::FakeChain;
+use common::keys::{keypair, xonly, MNEMONIC};
 use common::lightning::{channel_balance, gateway, Gateway};
 use common::rounds::{advance_mtp, created, credited_board, mtp, round_final};
 
@@ -651,4 +664,89 @@ async fn an_early_preimage_is_not_promoted_when_released_after_deadline() {
 	assert!(back["outputs"][0]["record"].is_string(), "{}", back);
 	refused("the receiver's claim once failed back", g.r.http.post("lightning_receive_claim", &claim_body(&g, &w, &held, &round,
 		&w.preimage)), "htlc");
+}
+
+/// A status promotes an early-posted preimage whose participation is released
+/// while another step holds the payments' gate: here a pass waiting on a node
+/// that took its call and does not answer. The background resolution needs no
+/// gate either. Needs only `ARCA_TEST_POSTGRES`: the chain and the node are
+/// the test's own.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_promotes_an_early_preimage_while_a_pass_holds_the_gate() {
+	let db = TestDb::new().await;
+	let store = &db.store;
+	let chain = Arc::new(FakeChain::new(true));
+	let finality = FinalityService::new(store.clone(), chain.clone(), FinalityConfig::buried_two()).await.unwrap();
+	finality.sync().await.unwrap();
+	let now = store.tip_block().await.unwrap().expect("a block followed").median_time as u32;
+
+	let asset = AssetId::from_byte_array([0xaa; 32]);
+	let socket = std::env::temp_dir().join(format!("arca-silent-node-{}.sock", hex(&random32()[..8])));
+	let node = tokio::net::UnixListener::bind(&socket).unwrap();
+	let gateway = server::lightning::Gateway::new(&GatewayConfig {
+		legs: vec![LegConfig { asset, rpc: socket.clone(), limit: PaymentLimit::default() }],
+		bitcoin: None, poll: Duration::from_secs(3600), policy_asset: None,
+	});
+	let operator = xonly(&keypair("operator"));
+	let params = Arc::new(Params::new(arca_covenant::Chain::new(chain.genesis().unwrap()), operator, BTreeMap::new()));
+	let wallet = Arc::new(Wallet::new(store.clone(), finality.clone(), operator, WalletConfig {
+		mnemonic: MNEMONIC.into(), fee_multiple: 1, spend_from: SpendFrom::Final, pool_coins: POOL_COINS,
+	}).unwrap());
+	// No signer listens: nothing here is co-signed.
+	let cosigner = Cosigner::new(store.clone(), finality.clone(), params.clone(), SignerClient::new(socket.with_extension("signer")));
+	let receives = Receives::new(store.clone(), params, gateway, cosigner, finality, wallet, ReceiveConfig {
+		operator_delay: RelativeTime::from_units(1).unwrap(), window_seconds: WINDOW, invoice_expiry_seconds: 900, block_seconds: 60,
+		cap_ppm: 100_000, stall_seconds: 3600,
+	});
+
+	// One payment held by a send, its preimage posted early and its
+	// participation released since; another still open, which a pass asks the
+	// node about.
+	let (preimage, open) = (random32(), random32());
+	let hash = arca_covenant::script::sha256(&preimage);
+	for payment_hash in [hash, open] {
+		store.insert_receive(&NewReceive {
+			payment_hash, asset: [0xaa; 32], amount: 100_000, fee: fee(100_000), invoice: hex(&payment_hash), expires_at: u32::MAX as u64,
+			owner_key: random32(), owner_nonce: random32(), exit_delay_units: EXIT_UNITS, landing: None, landing_allowance: None,
+			record_formats: vec![],
+		}).await.unwrap();
+	}
+	let (sql, conn) = tokio_postgres::connect(&db.url, tokio_postgres::NoTls).await.unwrap();
+	tokio::spawn(conn);
+	let round: i64 = sql.query_one("INSERT INTO round (txid, tx, state, fee_asset, fee, created_mtp) VALUES ($1, $2, 'final', $3, 1, $4)
+		RETURNING round_id", &[&&random32()[..], &&[0u8][..], &&[0xaau8; 32][..], &(now as i64)]).await.unwrap().get(0);
+	let pid = server::lightning::receive::participation_id(&hash);
+	sql.execute("INSERT INTO participation (participation_id, unlock_hash, preimage, round_id, state, refund_delay_units)
+		VALUES ($1, $2, $3, $4, 'released', 1)", &[&&pid[..], &&random32()[..], &&random32()[..], &round]).await.unwrap();
+	assert!(store.accept_receive_held_by_send(&hash, &pid, now + 10_000, now + 20_000).await.unwrap());
+	assert!(store.store_receive_preimage(&hash, &preimage).await.unwrap());
+
+	// The pass takes the gate before it calls the node, so it holds the gate
+	// from the node's side of the call on, until the call ends.
+	let passing = receives.clone();
+	let pass = tokio::spawn(async move { passing.pass().await });
+	let (call, _) = tokio::time::timeout(Duration::from_secs(10), node.accept()).await.expect("the pass calls the node").unwrap();
+
+	let r = receives.status(&hash).await.unwrap().unwrap();
+	assert!(!pass.is_finished(), "the pass must hold the gate throughout the status");
+	assert_eq!((r.state, r.preimage, r.early_preimage), (ReceiveState::Claimed, Some(preimage), None),
+		"a status must promote the early preimage while the gate is held");
+	let mut settled = r.settled;
+	for _ in 0..100 {
+		if settled {
+			break;
+		}
+		tokio::time::sleep(Duration::from_millis(20)).await;
+		settled = receives.status(&hash).await.unwrap().unwrap().settled;
+	}
+	assert!(settled, "the promoted payment must be resolved in the background");
+	assert!(!pass.is_finished(), "the pass must hold the gate until the payment is resolved");
+
+	// The node hangs up: the pass ends, the promoted payment left as it was.
+	drop((call, node));
+	pass.await.unwrap().unwrap();
+	let r = store.receive(&hash).await.unwrap().unwrap();
+	assert_eq!((r.state, r.preimage), (ReceiveState::Claimed, Some(preimage)));
+	assert_eq!(store.receive(&open).await.unwrap().unwrap().state, ReceiveState::Open);
+	let _ = std::fs::remove_file(&socket);
 }
