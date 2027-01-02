@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use elements::hashes::Hash;
+use elements::Txid;
 use serde_json::{json, Value};
 
 use common::db::TestDb;
@@ -34,6 +35,26 @@ fn drain(rx: &mut tokio::sync::broadcast::Receiver<ChainEvent>) -> Vec<ChainEven
 		v.push(e);
 	}
 	v
+}
+
+/// Asserts that `statuses` and `status` both answer `expected` for every
+/// txid: with all of them in one batch, in either order, and each in a batch
+/// of its own.
+async fn assert_statuses_as_status(f: &FinalityService, expected: &[(Txid, Finality)], when: &str) {
+	let mut ids: Vec<Txid> = expected.iter().map(|(txid, _)| *txid).collect();
+	let mut batches: Vec<Vec<Txid>> = ids.iter().map(|txid| vec![*txid]).collect();
+	batches.push(ids.clone());
+	ids.reverse();
+	batches.push(ids);
+	for batch in batches {
+		let many = f.statuses(&batch).await.unwrap();
+		assert_eq!(many.len(), batch.len(), "{when}: one answer for each txid");
+		for (txid, want) in expected.iter().filter(|(txid, _)| batch.contains(txid)) {
+			let one = f.status(txid).await.unwrap();
+			assert_eq!(many[txid], one, "{when}: statuses answers as status, in a batch of {}", batch.len());
+			assert_eq!(one, *want, "{when}");
+		}
+	}
 }
 
 #[tokio::test]
@@ -201,6 +222,220 @@ async fn invalid_activation_depth_cannot_release_the_legacy_tail_at_zero() {
 		assert_eq!(f.latest_final().await.unwrap(), if valid { Some((3, first)) } else { Some((0, genesis)) });
 		chain.set_explicit(&tip, true, 1);
 	}
+}
+
+#[tokio::test]
+async fn statuses_answers_as_status_on_certificates() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let f = service(&db, &chain).await;
+	let [first, second, twin, third, fourth, fifth, pending, unwatched] =
+		["first", "second", "twin", "third", "fourth", "fifth", "pending", "unwatched"].map(tx);
+	let [a, b, b_twin, c, d, e, p, u] =
+		[&first, &second, &twin, &third, &fourth, &fifth, &pending, &unwatched].map(|t| t.txid());
+	for txid in [a, b, b_twin, c, d, e, p] {
+		f.watch(txid, "wallet").await.unwrap();
+	}
+	let absent = |txid| (txid, Finality::NotInChain);
+	assert_statuses_as_status(&f, &[a, b, b_twin, c, d, e, p, u].map(absent), "nothing mined").await;
+
+	// Blocks 2 and 3 are not certified, though the anchor of block 2 is buried.
+	chain.to_mempool(pending);
+	let b1 = chain.mine(100, true, vec![first]);
+	let b2 = chain.mine(101, false, vec![second.clone(), twin]);
+	let b3 = chain.mine(103, false, vec![third.clone()]);
+	f.sync().await.unwrap();
+	assert_statuses_as_status(&f, &[
+		(a, Finality::Final { height: 1, block: b1, depth: 3 }),
+		(b, Finality::Unsettled { height: 2, block: b2 }),
+		(b_twin, Finality::Unsettled { height: 2, block: b2 }),
+		(c, Finality::Unsettled { height: 3, block: b3 }),
+		absent(d), absent(e), absent(p), absent(u),
+	], "two blocks not certified").await;
+
+	// The certificate of block 2 arrives late, and says nothing of block 3.
+	chain.certify(&b2);
+	f.sync().await.unwrap();
+	assert_statuses_as_status(&f, &[
+		(a, Finality::Final { height: 1, block: b1, depth: 3 }),
+		(b, Finality::Final { height: 2, block: b2, depth: 2 }),
+		(b_twin, Finality::Final { height: 2, block: b2, depth: 2 }),
+		(c, Finality::Unsettled { height: 3, block: b3 }),
+		absent(d), absent(e), absent(p), absent(u),
+	], "a late certificate").await;
+
+	// Block 4 is certified, and block 3 by it, without a certificate of its own.
+	let b4 = chain.mine(105, true, vec![fourth]);
+	f.sync().await.unwrap();
+	assert!(!db.store.block_at(3).await.unwrap().unwrap().certified);
+	assert_statuses_as_status(&f, &[
+		(a, Finality::Final { height: 1, block: b1, depth: 5 }),
+		(b, Finality::Final { height: 2, block: b2, depth: 4 }),
+		(b_twin, Finality::Final { height: 2, block: b2, depth: 4 }),
+		(c, Finality::Final { height: 3, block: b3, depth: 2 }),
+		(d, Finality::Settled { height: 4, block: b4, depth: 0 }),
+		absent(e), absent(p), absent(u),
+	], "a certified descendant").await;
+
+	// The tip's anchor goes stale: however deep, nothing is final.
+	let b5 = chain.mine(107, false, vec![fifth]);
+	chain.set_anchor_status(true, "stale");
+	f.sync().await.unwrap();
+	assert!(!f.anchor_ok());
+	assert_statuses_as_status(&f, &[
+		(a, Finality::Settled { height: 1, block: b1, depth: 7 }),
+		(b, Finality::Settled { height: 2, block: b2, depth: 6 }),
+		(b_twin, Finality::Settled { height: 2, block: b2, depth: 6 }),
+		(c, Finality::Settled { height: 3, block: b3, depth: 4 }),
+		(d, Finality::Settled { height: 4, block: b4, depth: 2 }),
+		(e, Finality::Unsettled { height: 5, block: b5 }),
+		absent(p), absent(u),
+	], "a stale anchor").await;
+	chain.set_anchor_status(true, "ok");
+	f.sync().await.unwrap();
+	assert!(f.anchor_ok());
+	assert_statuses_as_status(&f, &[
+		(a, Finality::Final { height: 1, block: b1, depth: 7 }),
+		(b, Finality::Final { height: 2, block: b2, depth: 6 }),
+		(b_twin, Finality::Final { height: 2, block: b2, depth: 6 }),
+		(c, Finality::Final { height: 3, block: b3, depth: 4 }),
+		(d, Finality::Final { height: 4, block: b4, depth: 2 }),
+		(e, Finality::Unsettled { height: 5, block: b5 }),
+		absent(p), absent(u),
+	], "the anchor ok again").await;
+
+	// Blocks 3 to 5 go, certified and not. The third transaction confirms
+	// again, in a block nothing certifies.
+	chain.rewind_to(2);
+	let c3 = chain.mine(104, false, vec![third]);
+	f.sync().await.unwrap();
+	let after_reorg = [
+		(a, Finality::Final { height: 1, block: b1, depth: 4 }),
+		(b, Finality::Final { height: 2, block: b2, depth: 3 }),
+		(b_twin, Finality::Final { height: 2, block: b2, depth: 3 }),
+		(c, Finality::Unsettled { height: 3, block: c3 }),
+		absent(d), absent(e), absent(p), absent(u),
+	];
+	assert_statuses_as_status(&f, &after_reorg, "a reorg").await;
+
+	// A service started again over the same store, before and after its first
+	// pass.
+	drop(f);
+	let f = service(&db, &chain).await;
+	assert_statuses_as_status(&f, &after_reorg, "a restart, before the first pass").await;
+	f.sync().await.unwrap();
+	assert_statuses_as_status(&f, &after_reorg, "a restart").await;
+
+	// Started again while the anchor is stale.
+	drop(f);
+	chain.set_anchor_status(true, "stale");
+	let f = service(&db, &chain).await;
+	assert!(!f.anchor_ok());
+	let stale = [
+		(a, Finality::Settled { height: 1, block: b1, depth: 4 }),
+		(b, Finality::Settled { height: 2, block: b2, depth: 3 }),
+		(b_twin, Finality::Settled { height: 2, block: b2, depth: 3 }),
+		(c, Finality::Unsettled { height: 3, block: c3 }),
+		absent(d), absent(e), absent(p), absent(u),
+	];
+	assert_statuses_as_status(&f, &stale, "a restart on a stale anchor, before the first pass").await;
+	f.sync().await.unwrap();
+	assert_statuses_as_status(&f, &stale, "a restart on a stale anchor").await;
+
+	// The chain reorganises while no service runs.
+	drop(f);
+	chain.set_anchor_status(true, "ok");
+	chain.rewind_to(1);
+	let d2 = chain.mine(105, true, vec![second]);
+	let f = service(&db, &chain).await;
+	f.sync().await.unwrap();
+	assert_statuses_as_status(&f, &[
+		(a, Finality::Final { height: 1, block: b1, depth: 5 }),
+		(b, Finality::Settled { height: 2, block: d2, depth: 0 }),
+		absent(b_twin), absent(c), absent(d), absent(e), absent(p), absent(u),
+	], "a reorg while stopped").await;
+}
+
+#[tokio::test]
+async fn statuses_answers_as_status_on_explicit_proofs() {
+	let db = TestDb::new().await;
+	let chain = Arc::new(FakeChain::new(true));
+	let f = service(&db, &chain).await;
+	let [certified, tail, first, second, third, unwatched] =
+		["certified", "tail", "first", "second", "third", "unwatched"].map(tx);
+	let [l, t, a, b, c, u] = [&certified, &tail, &first, &second, &third, &unwatched].map(|t| t.txid());
+	for txid in [l, t, a, b, c] {
+		f.watch(txid, "wallet").await.unwrap();
+	}
+
+	// A certified legacy block, one left without a certificate, and three
+	// explicit blocks whose proofs are still to come.
+	let b1 = chain.mine(100, true, vec![certified]);
+	let b2 = chain.mine(101, false, vec![tail]);
+	let b3 = chain.mine(102, false, vec![first]);
+	let b4 = chain.mine(103, false, vec![second.clone()]);
+	let b5 = chain.mine(104, false, vec![third]);
+	for (block, depth) in [(&b3, 3), (&b4, 2), (&b5, 1)] {
+		chain.set_explicit(block, false, depth);
+	}
+	f.sync().await.unwrap();
+	assert_statuses_as_status(&f, &[
+		(l, Finality::Final { height: 1, block: b1, depth: 4 }),
+		(t, Finality::Unsettled { height: 2, block: b2 }),
+		(a, Finality::Unsettled { height: 3, block: b3 }),
+		(b, Finality::Unsettled { height: 4, block: b4 }),
+		(c, Finality::Unsettled { height: 5, block: b5 }),
+		(u, Finality::NotInChain),
+	], "no explicit proof yet").await;
+
+	// The first explicit block's proof arrives late, and settles the legacy
+	// block below it. The tip's proof settles no explicit block but its own.
+	chain.set_explicit(&b3, true, 3);
+	chain.set_explicit(&b5, true, 1);
+	f.sync().await.unwrap();
+	assert_statuses_as_status(&f, &[
+		(l, Finality::Final { height: 1, block: b1, depth: 4 }),
+		(t, Finality::Final { height: 2, block: b2, depth: 3 }),
+		(a, Finality::Final { height: 3, block: b3, depth: 2 }),
+		(b, Finality::Unsettled { height: 4, block: b4 }),
+		(c, Finality::Settled { height: 5, block: b5, depth: 0 }),
+		(u, Finality::NotInChain),
+	], "a late explicit proof").await;
+
+	chain.set_anchor_status(true, "stale");
+	f.sync().await.unwrap();
+	assert!(!f.anchor_ok());
+	assert_statuses_as_status(&f, &[
+		(l, Finality::Settled { height: 1, block: b1, depth: 4 }),
+		(t, Finality::Settled { height: 2, block: b2, depth: 3 }),
+		(a, Finality::Settled { height: 3, block: b3, depth: 2 }),
+		(b, Finality::Unsettled { height: 4, block: b4 }),
+		(c, Finality::Settled { height: 5, block: b5, depth: 0 }),
+		(u, Finality::NotInChain),
+	], "a stale anchor").await;
+	chain.set_anchor_status(true, "ok");
+
+	// Blocks 4 and 5 go, and the second transaction confirms again in a block
+	// without its proof.
+	chain.rewind_to(3);
+	let c4 = chain.mine(105, false, vec![second]);
+	chain.set_explicit(&c4, false, 1);
+	f.sync().await.unwrap();
+	let after_reorg = [
+		(l, Finality::Final { height: 1, block: b1, depth: 5 }),
+		(t, Finality::Final { height: 2, block: b2, depth: 4 }),
+		(a, Finality::Final { height: 3, block: b3, depth: 3 }),
+		(b, Finality::Unsettled { height: 4, block: c4 }),
+		(c, Finality::NotInChain),
+		(u, Finality::NotInChain),
+	];
+	assert_statuses_as_status(&f, &after_reorg, "a reorg").await;
+
+	drop(f);
+	let f = service(&db, &chain).await;
+	assert_statuses_as_status(&f, &after_reorg, "a restart, before the first pass").await;
+	f.sync().await.unwrap();
+	assert_statuses_as_status(&f, &after_reorg, "a restart").await;
 }
 
 #[tokio::test]
