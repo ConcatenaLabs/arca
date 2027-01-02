@@ -3669,12 +3669,29 @@ impl Wallet {
 			}
 		}
 		if left.is_empty() {
-			// The list and its ids together, so a program stopped between the
+			// The ids and the list together, so a program stopped between the
 			// two never leaves ids with no list.
-			self.store.delete_metas(&[RESTORE_HISTORY, RESTORE_HISTORY_IDS, HISTORY_FAILED])
+			self.store.delete_metas(&[RESTORE_HISTORY_IDS, RESTORE_HISTORY, HISTORY_FAILED])
 		} else {
 			self.store.set_metas(&[(RESTORE_HISTORY, Value::Array(left).to_string()), (RESTORE_HISTORY_IDS, Value::Array(history_ids).to_string())])
 		}
+	}
+
+	/// Clears stray [`RESTORE_HISTORY_IDS`] (and [`HISTORY_FAILED`]) when
+	/// [`RESTORE_HISTORY`] is empty, and sets the next catch-up to read from
+	/// the first leaf so no listed coin was passed over for good.
+	pub(crate) fn clear_stray_history_ids(&self) -> Result<(), Error> {
+		let has_ids = self.store.meta(RESTORE_HISTORY_IDS)?.is_some();
+		if (!has_ids && self.store.meta(RESTORE_HISTORY)?.is_none()) || !self.history()?.is_empty() {
+			return Ok(());
+		}
+		self.store.all_or_nothing(|_| {
+			self.store.delete_metas(&[RESTORE_HISTORY_IDS, RESTORE_HISTORY, HISTORY_FAILED])?;
+			if has_ids && self.store.meta(CATCH_UP_READ)?.is_some() {
+				self.catch_up_from_the_start()?;
+			}
+			Ok(())
+		})
 	}
 
 	fn history(&self) -> Result<Vec<Value>, Error> {
@@ -3760,6 +3777,7 @@ impl Wallet {
 		self.backfill_unindexed_fills()?;
 		let all = self.history()?;
 		if all.is_empty() {
+			self.clear_stray_history_ids()?;
 			return Ok(None);
 		}
 		let info = self.server_info()?;
@@ -3891,13 +3909,16 @@ impl Wallet {
 		let new = if whole { None } else { Some(self.store.coin_ids_since(since)?) };
 		notes.extend(self.held_records_spend(new.as_ref())?);
 		self.lower_birthday_of(new.as_ref(), &[])?;
-		self.keep_history(&rest)?;
-		self.store.set_metas(&[(HISTORY_LOOKED, looked.to_string()), (HISTORY_PACE, pace.to_string())])?;
-		// The history done, the next catch-up reads from the first leaf: what
-		// the steps left untaken is looked at again with the rest.
-		if whole {
-			self.catch_up_from_the_start()?;
-		}
+		self.store.all_or_nothing(|_| {
+			self.keep_history(&rest)?;
+			self.store.set_metas(&[(HISTORY_LOOKED, looked.to_string()), (HISTORY_PACE, pace.to_string())])?;
+			// The history done, the next catch-up reads from the first leaf: what
+			// the steps left untaken is looked at again with the rest.
+			if whole {
+				self.catch_up_from_the_start()?;
+			}
+			Ok(())
+		})?;
 		for v in restored.iter_mut() {
 			if let Some(c) = self.store.coin(v["leaf_id"].as_str().unwrap_or(""))? {
 				v["state"] = json!(c.state);
@@ -17357,5 +17378,142 @@ pub(crate) mod tests {
 		w.store.set_meta(HISTORY_FAILED, &now.to_string()).unwrap();
 		w.keep_history(&[]).unwrap();
 		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), None);
+	}
+
+	/// `keep_history(&[])` deletes `restore_history_ids` and `restore_history`
+	/// atomically (aborting mid-way leaves both intact), and reopening a store
+	/// or running `restore_history` when `restore_history` is empty clears any
+	/// stray `restore_history_ids`, clears `history.loading` in `balance` and
+	/// `history_left` in `sync_schedule`, resets catch-up to read from the
+	/// first leaf, and lets the mailbox and catch-up accept the previously
+	/// listed coins.
+	#[test]
+	fn keep_history_and_reopen_recover_stray_ids_when_list_is_empty() {
+		let _serial = super::super::chain::gap_serial();
+		let genesis = elements::BlockHash::all_zeros();
+		let op = Keypair::from_seckey_slice(&Secp256k1::new(), &[7; 32]).unwrap().x_only_public_key().0;
+		let keys = super::super::keys::Keys::new(TEST_MNEMONIC, 0, 1).unwrap();
+		let nonce = [0x58u8; 32];
+		let owner = keys.leaf_xonly(&nonce).unwrap();
+		let asset = AssetId::from_slice(&[9; 32]).unwrap();
+		let board = arca_covenant::BoardRecord {
+			template: Template::Board1,
+			owner,
+			owner_nonce: nonce,
+			operator_nonce: [0x85u8; 32],
+			exit_delay: RelativeTime::from_units(254).unwrap(),
+			asset,
+			value: 100_000,
+			chain: arca_covenant::Chain::new(genesis),
+			operator: op,
+			landing: None,
+		};
+		let board_tx = elements::Transaction {
+			version: 2,
+			lock_time: elements::LockTime::ZERO,
+			input: vec![elements::TxIn { previous_output: elements::OutPoint::new(elements::Txid::from_byte_array([0xad; 32]), 0), ..Default::default() }],
+			output: vec![board.output().txout()],
+		};
+		let actual = board.leaf_id().to_string();
+		let record_bytes = CoinRecord::Board(board).to_bytes().unwrap();
+		let node = mock_multi_tx_node(vec![board_tx.clone()], asset);
+		let server = super::super::wallet::operator_answering(json!({"state": "credited", "keepers": {"keys": [], "required": 0}}));
+		let entry = json!({
+			"leaf_id": actual,
+			"kind": "board",
+			"owner": hex(&owner.serialize()),
+			"owner_nonce": hex(&nonce),
+			"record": hex(&record_bytes),
+			"board": {"txid": board_tx.txid().to_string()},
+		});
+
+		let dir = std::env::temp_dir().join(format!("arca-806-{}-{}", std::process::id(), unix_now()));
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let db_path = dir.join("arca.sqlite");
+		std::fs::write(dir.join("mnemonic"), TEST_MNEMONIC).unwrap();
+		std::fs::write(dir.join("node_password"), "p").unwrap();
+
+		let mut w = wallet_at(&db_path, &server, &node, genesis, op, true);
+		let now = w.now().unwrap().to_consensus_u32();
+		w.store.set_meta(super::super::wallet::LAST_SYNC, &now.to_string()).unwrap();
+
+		// 1. Mid-way failure between deleting `restore_history_ids` and deleting
+		// `restore_history` rolls back whole and never leaves stray ids.
+		w.keep_history(std::slice::from_ref(&entry)).unwrap();
+		w.store.set_meta(HISTORY_FAILED, &now.to_string()).unwrap();
+		assert_eq!(w.balance().unwrap()["history"], json!({"loading": true, "left": 1}));
+		w.store.conn_for_tests().execute_batch(
+			"CREATE TEMP TRIGGER abort_second_delete BEFORE DELETE ON meta
+			 WHEN OLD.key = 'restore_history' BEGIN
+			   SELECT RAISE(ABORT, 'stopped between the two deletes');
+			 END;"
+		).unwrap();
+		assert!(w.keep_history(&[]).is_err(), "simulated stop between the two deletes must fail");
+		assert_eq!(w.history().unwrap().len(), 1, "list must remain intact on rollback");
+		assert_eq!(w.history_ids().unwrap(), BTreeSet::from([actual.clone()]), "ids must remain consistent with list on rollback");
+		w.store.conn_for_tests().execute_batch("DROP TRIGGER abort_second_delete;").unwrap();
+
+		// 2. Normal `keep_history(&[])` completion deletes both cleanly.
+		w.keep_history(&[]).unwrap();
+		assert_eq!(w.store.meta(RESTORE_HISTORY).unwrap(), None);
+		assert_eq!(w.store.meta(RESTORE_HISTORY_IDS).unwrap(), None);
+		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), None);
+		assert_eq!(w.balance().unwrap().get("history"), None);
+		assert_eq!(w.sync_schedule().unwrap().get("history_left"), None);
+
+		// 3. Simulated crash between the two separate deletes on an older build:
+		// `restore_history` is gone while `restore_history_ids` still holds `actual`.
+		w.keep_history(std::slice::from_ref(&entry)).unwrap();
+		w.store.set_meta(HISTORY_FAILED, &now.to_string()).unwrap();
+		let mut settled_read = CatchUpRead::default();
+		settled_read.since = Some("e1:42".into());
+		settled_read.whole_at = Some(1_800_000_000);
+		w.keep_catch_up_read(&settled_read).unwrap();
+		w.store.delete_meta(RESTORE_HISTORY).unwrap();
+
+		// Before reopen or `restore_history`, observe the exact wedged state:
+		assert_eq!(w.history().unwrap().len(), 0);
+		assert_eq!(w.balance().unwrap()["history"], json!({"loading": true, "left": 1}));
+		assert!(w.by_id_tracked(std::slice::from_ref(&actual)).unwrap().contains(&actual));
+		w.store.put_nonce(&nonce, &owner.serialize(), "board").unwrap();
+		let skipped = w.accept_coin_as(&record_bytes, &actual, "mailbox", false).unwrap();
+		assert_eq!(skipped["already_held"], json!("history"), "{}", skipped);
+		drop(w);
+
+		// Reopening via `Wallet::open` clears the stray ids, clears `history.loading`,
+		// resets catch-up to read from the first leaf, and unblocks mailbox + catch-up.
+		let mut w = Wallet::open(&dir).unwrap();
+		assert_eq!(w.store.meta(RESTORE_HISTORY).unwrap(), None);
+		assert_eq!(w.store.meta(RESTORE_HISTORY_IDS).unwrap(), None);
+		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), None);
+		assert_eq!(w.history_left().unwrap(), 0);
+		assert_eq!(w.balance().unwrap().get("history"), None, "history.loading must clear on reopen");
+		let sched = w.sync_schedule().unwrap();
+		assert_eq!((&sched["due"], sched.get("history_left")), (&json!(false), None), "{}", sched);
+		assert_eq!(w.catch_up_read().unwrap().whole_at, None, "catch-up must re-read from the start after stray ids clear");
+		assert!(!w.by_id_tracked(std::slice::from_ref(&actual)).unwrap().contains(&actual));
+
+		// Also verify `restore_history` on an already-open wallet clears stray ids
+		// when `restore_history` is empty (`"[]"`).
+		w.store.set_meta(RESTORE_HISTORY, "[]").unwrap();
+		w.store.set_meta(RESTORE_HISTORY_IDS, &json!([actual]).to_string()).unwrap();
+		w.store.set_meta(HISTORY_FAILED, &now.to_string()).unwrap();
+		w.keep_catch_up_read(&settled_read).unwrap();
+		assert_eq!(w.balance().unwrap()["history"], json!({"loading": true, "left": 1}));
+		assert!(w.restore_history().unwrap().is_none());
+		assert_eq!(w.store.meta(RESTORE_HISTORY).unwrap(), None);
+		assert_eq!(w.store.meta(RESTORE_HISTORY_IDS).unwrap(), None);
+		assert_eq!(w.store.meta(HISTORY_FAILED).unwrap(), None);
+		assert_eq!(w.balance().unwrap().get("history"), None);
+		assert_eq!(w.catch_up_read().unwrap().whole_at, None);
+
+		// Mailbox now accepts and stores the coin rather than skipping it as `history`.
+		let accepted = w.accept_coin_as(&record_bytes, &actual, "mailbox", false).unwrap();
+		assert_eq!(accepted["leaf_id"], json!(actual), "{}", accepted);
+		assert!(accepted.get("already_held").is_none(), "{}", accepted);
+		assert_eq!(w.store.coin(&actual).unwrap().unwrap().state, "live");
+
+		let _ = std::fs::remove_dir_all(&dir);
 	}
 }
